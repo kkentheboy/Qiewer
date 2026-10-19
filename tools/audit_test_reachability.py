@@ -23,6 +23,7 @@ MANUAL_GATES = {
     "test_gui_stress.py": "Interactive GUI stress run; not suitable for ordinary CTest.",
     "test_progressive_draft_delivery.py": "Bounded local Viewer Draft transport/presentation check; requires an interactive Windows desktop and Pillow.",
     "test_input_routing.py": "Bounded production WndProc/Edit/focus input checks with action sinks and project-local fixtures; requires a Windows desktop and Pillow.",
+    "test_pr66_settings_gui.py": "Bounded native Settings navigation, viewport, focus and ComboBox checks with project-local fixtures; requires an interactive Windows desktop and Pillow. Run with Qiewer.exe and a new project artifact directory.",
     "test_zoom_stress.py": "Interactive input/zoom stress run; requires a live Viewer window.",
     "test_explorer_icon_registration.py": "Installed-state Windows registry/Explorer acceptance.",
     "test_png_corpus.py": "External PNG corpus acceptance; requires local corpus assets.",

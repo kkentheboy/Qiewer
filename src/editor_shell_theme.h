@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <algorithm>
 #include <cmath>
+#include "ui/lucide_icons.h"
 
 namespace qiewer::editorshell {
 
@@ -117,84 +118,42 @@ inline void DrawHistoryPane(HDC dc, const InspectorSplit& split, HFONT font,
 }
 
 enum class ToolGlyph { Optimize, Color, Crop, Mask, Annotation, Select, Text, Image, Transform, Batch, Cluster,
-    Undo, Redo, Menu, Exit, Save, History, ChevronDown, ChevronUp };
+    Undo, Redo, Menu, Exit, Save, History, ChevronDown, ChevronUp, ChevronLeft, ChevronRight };
 
 inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyph glyph) noexcept {
-    // Draw at 4x and downsample onto the already-painted button. Native button
-    // captions remain intact for accessibility and the existing tooltips.
-    const int w = rect.right - rect.left, h = rect.bottom - rect.top;
-    if (!target || w <= 0 || h <= 0) return;
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bitmap = CreateCompatibleBitmap(target, w * 4, h * 4);
-    if (!dc || !bitmap) { if (bitmap) DeleteObject(bitmap); if (dc) DeleteDC(dc); return; }
-    const HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
-    StretchBlt(dc, 0, 0, w * 4, h * 4, target, rect.left, rect.top, w, h, SRCCOPY);
-    const int extent = w < h ? w : h;
-    const float size = extent * kToolGlyphScale;
-    const auto x = [=](int v) { return w * 2 + static_cast<int>(std::lround(v * size / 6.0f)); };
-    const auto y = [=](int v) { return h * 2 + static_cast<int>(std::lround(v * size / 6.0f)); };
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, static_cast<int>(std::lround((extent / 6 + 1) * kToolGlyphScale))), color);
-    const HGDIOBJ oldPen = SelectObject(dc, pen);
-    const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    const auto line = [&](int a, int b, int c, int d) { MoveToEx(dc, x(a), y(b), nullptr); LineTo(dc, x(c), y(d)); };
-    const auto box = [&](int a, int b, int c, int d) { Rectangle(dc, x(a), y(b), x(c), y(d)); };
+    using qiewer::lucide::Icon;
+    Icon icon{};
     switch (glyph) {
-        case ToolGlyph::Undo:
-        case ToolGlyph::Redo: {
-            const int d = glyph == ToolGlyph::Undo ? 1 : -1;
-            line(-8*d, -1, -3*d, -6); line(-8*d, -1, -3*d, 4);
-            line(-8*d, -1, 1*d, -1); line(1*d, -1, 6*d, 2); line(6*d, 2, 6*d, 8); break;
-        }
-        case ToolGlyph::Menu:
-            for (int a : {-7, 0, 7}) Ellipse(dc, x(a-1), y(-1), x(a+1), y(1)); break;
-        case ToolGlyph::Exit:
-            line(-5,-8,-9,-8); line(-9,-8,-9,8); line(-9,8,-5,8);
-            line(-4,0,9,0); line(9,0,4,-5); line(9,0,4,5); break;
-        case ToolGlyph::Save:
-            box(-8,-8,8,8); box(-4,-8,4,-2); box(-4,3,4,8); break;
-        case ToolGlyph::History:
-            Ellipse(dc,x(-8),y(-8),x(8),y(8)); line(0,-5,0,0); line(0,0,4,2); break;
-        case ToolGlyph::ChevronDown: line(-6,-3,0,3); line(0,3,6,-3); break;
-        case ToolGlyph::ChevronUp: line(-6,3,0,-3); line(0,-3,6,3); break;
-        case ToolGlyph::Optimize:
-            line(-8, 8, 5, -5); line(2, -9, 2, -5); line(0, -7, 4, -7);
-            line(7, -2, 7, 2); line(5, 0, 9, 0); break;
-        case ToolGlyph::Color:
-            line(-9, -6, 9, -6); line(-9, 0, 9, 0); line(-9, 6, 9, 6);
-            box(-5, -8, -2, -4); box(2, -2, 5, 2); box(-2, 4, 1, 8); break;
-        case ToolGlyph::Crop:
-            line(-5, -10, -5, 5); line(-5, 5, 10, 5);
-            line(-10, -5, 5, -5); line(5, -5, 5, 10); break;
-        case ToolGlyph::Mask:
-            Ellipse(dc, x(-4), y(-8), x(4), y(0));
-            line(-7, 8, -7, 5); line(-7, 5, -3, 2); line(-3, 2, 3, 2); line(3, 2, 7, 5);
-            line(7, 5, 7, 8); line(-10, -10, -6, -10); line(-10, -10, -10, -6);
-            line(10, 10, 6, 10); line(10, 10, 10, 6); break;
-        case ToolGlyph::Annotation:
-            line(-8, 8, -6, 2); line(-6, 2, 5, -9); line(5, -9, 9, -5);
-            line(9, -5, -2, 6); line(-2, 6, -8, 8); line(2, -6, 6, -2); break;
-        case ToolGlyph::Select:
-            line(-7, -9, -7, 7); line(-7, 7, -2, 2); line(-2, 2, 2, 9);
-            line(2, 9, 5, 7); line(5, 7, 1, 0); line(1, 0, 7, 0); line(7, 0, -7, -9); break;
-        case ToolGlyph::Text:
-            line(-8, -7, 8, -7); line(-8, -7, -8, -4); line(8, -7, 8, -4);
-            line(0, -7, 0, 8); line(-4, 8, 4, 8); break;
-        case ToolGlyph::Image:
-            box(-9, -8, 9, 8); line(-8, 6, -2, -1); line(-2, -1, 2, 3); line(2, 3, 5, 0); line(5, 0, 8, 4);
-            Ellipse(dc, x(2), y(-6), x(6), y(-2)); break;
-        case ToolGlyph::Transform:
-            box(-7, -7, 7, 7); for (int a : {-8, 6}) for (int b : {-8, 6}) box(a, b, a + 2, b + 2); break;
-        case ToolGlyph::Batch:
-            box(-5, -8, 8, 4); line(-8, -4, -8, 8); line(-8, 8, 4, 8); break;
-        case ToolGlyph::Cluster:
-            Ellipse(dc, x(-9), y(-7), x(1), y(3)); Ellipse(dc, x(-1), y(-7), x(9), y(3));
-            Ellipse(dc, x(-5), y(0), x(5), y(10)); break;
+        case ToolGlyph::Optimize: icon = Icon::WandSparkles; break;
+        case ToolGlyph::Color: icon = Icon::SlidersHorizontal; break;
+        case ToolGlyph::Crop: icon = Icon::Crop; break;
+        case ToolGlyph::Mask: icon = Icon::ScanFace; break;
+        case ToolGlyph::Annotation: icon = Icon::Pencil; break;
+        case ToolGlyph::Select: icon = Icon::MousePointer2; break;
+        case ToolGlyph::Text: icon = Icon::Type; break;
+        case ToolGlyph::Image: icon = Icon::Image; break;
+        case ToolGlyph::Transform: icon = Icon::Scan; break;
+        case ToolGlyph::Batch: icon = Icon::Copy; break;
+        case ToolGlyph::Cluster: icon = Icon::Shapes; break;
+        case ToolGlyph::Undo: icon = Icon::Undo2; break;
+        case ToolGlyph::Redo: icon = Icon::Redo2; break;
+        case ToolGlyph::Menu: icon = Icon::Ellipsis; break;
+        case ToolGlyph::Exit: icon = Icon::LogOut; break;
+        case ToolGlyph::Save: icon = Icon::Save; break;
+        case ToolGlyph::History: icon = Icon::RotateCcw; break;
+        case ToolGlyph::ChevronDown: icon = Icon::ChevronDown; break;
+        case ToolGlyph::ChevronUp: icon = Icon::ChevronUp; break;
+        case ToolGlyph::ChevronLeft: icon = Icon::ChevronLeft; break;
+        case ToolGlyph::ChevronRight: icon = Icon::ChevronRight; break;
     }
-    SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
-    const int oldStretch = SetStretchBltMode(target, HALFTONE);
-    StretchBlt(target, rect.left, rect.top, w, h, dc, 0, 0, w * 4, h * 4, SRCCOPY);
-    SetStretchBltMode(target, oldStretch);
-    SelectObject(dc, oldBitmap); DeleteObject(bitmap); DeleteDC(dc);
+    const int extent = static_cast<int>(std::lround(
+        std::min(rect.right - rect.left, rect.bottom - rect.top) * kToolGlyphScale));
+    const int left = (rect.left + rect.right - extent) / 2;
+    const int top = (rect.top + rect.bottom - extent) / 2;
+    const RECT iconRect{left, top, left + extent, top + extent};
+    // The external editor shell keeps the stock Lucide stroke; the main
+    // viewer toolbar uses the slightly lighter default Draw overload.
+    qiewer::lucide::Draw(target, iconRect, icon, color, qiewer::lucide::kDefaultStrokeWidth);
 }
 
 struct ButtonVisual {

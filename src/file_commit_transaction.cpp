@@ -1,18 +1,28 @@
 #include "file_commit_transaction.h"
 
 #include <windows.h>
+#include <aclapi.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <limits>
+#include <sstream>
+#include <utility>
 #include <vector>
 
 namespace fasticc {
 namespace {
+
+bool HasStableIdentity(const FileIdentityRecord& identity) noexcept;
+bool MatchesStableIdentity(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept;
 
 struct ScopedFileHandle {
     HANDLE value = INVALID_HANDLE_VALUE;
@@ -29,88 +39,32 @@ struct ScopedFileHandle {
     }
 };
 
-bool QueryQuickFingerprint(const std::wstring& path, std::uint64_t& fingerprint) {
-    fingerprint = 0u;
-    HANDLE file = CreateFileW(
-        path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
-        CloseHandle(file);
+bool QueryHandleFileInfo(
+    HANDLE file,
+    BY_HANDLE_FILE_INFORMATION& info) noexcept {
+    std::memset(&info, 0, sizeof(info));
+    return file != INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandle(file, &info) != FALSE;
+}
+
+bool IsRegularFileHandle(
+    HANDLE file,
+    BY_HANDLE_FILE_INFORMATION* infoOut = nullptr) noexcept {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!QueryHandleFileInfo(file, info)) return false;
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        SetLastError(ERROR_NOT_SUPPORTED);
         return false;
     }
-    constexpr DWORD kSampleBytes = 64u * 1024u;
-    std::vector<BYTE> buffer(kSampleBytes);
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&](const BYTE* data, std::size_t count) {
-        for (std::size_t index = 0; index < count; ++index) {
-            hash ^= static_cast<std::uint64_t>(data[index]);
-            hash *= 1099511628211ull;
-        }
-    };
-    const std::uint64_t fileBytes = static_cast<std::uint64_t>(size.QuadPart);
-    mix(reinterpret_cast<const BYTE*>(&fileBytes), sizeof(fileBytes));
-    DWORD got = 0u;
-    const DWORD headBytes = static_cast<DWORD>(std::min<std::uint64_t>(fileBytes, kSampleBytes));
-    bool ok = true;
-    if (headBytes > 0u) {
-        ok = ReadFile(file, buffer.data(), headBytes, &got, nullptr) != FALSE && got == headBytes;
-        if (ok) mix(buffer.data(), got);
-    }
-    if (ok && fileBytes > kSampleBytes) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = static_cast<LONGLONG>(fileBytes - std::min<std::uint64_t>(fileBytes, kSampleBytes));
-        ok = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) != FALSE;
-        if (ok) {
-            got = 0u;
-            const DWORD tailBytes = static_cast<DWORD>(std::min<std::uint64_t>(fileBytes, kSampleBytes));
-            ok = ReadFile(file, buffer.data(), tailBytes, &got, nullptr) != FALSE && got == tailBytes;
-            if (ok) mix(buffer.data(), got);
-        }
-    }
-    CloseHandle(file);
-    if (!ok) return false;
-    fingerprint = hash;
+    if (infoOut) *infoOut = info;
     return true;
-}
-
-bool ProcessStillRunning(DWORD processId) {
-    if (processId == 0u) return false;
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, processId);
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
-    const DWORD wait = WaitForSingleObject(process, 0u);
-    CloseHandle(process);
-    return wait == WAIT_TIMEOUT;
-}
-
-void CleanupStaleSiblingBackups(const std::filesystem::path& root) {
-    std::error_code error;
-    if (!std::filesystem::is_directory(root, error) || error) return;
-    const std::wstring prefix = L"qiewer_undo_";
-    for (std::filesystem::directory_iterator iterator(root, error), end;
-         !error && iterator != end; iterator.increment(error)) {
-        if (!iterator->is_regular_file(error) || error) continue;
-        const std::wstring name = iterator->path().filename().wstring();
-        if (name.rfind(prefix, 0u) != 0u) continue;
-        const std::size_t pidEnd = name.find(L'_', prefix.size());
-        if (pidEnd == std::wstring::npos) continue;
-        const std::wstring pidText = name.substr(prefix.size(), pidEnd - prefix.size());
-        wchar_t* parseEnd = nullptr;
-        const unsigned long parsed = wcstoul(pidText.c_str(), &parseEnd, 10);
-        if (!parseEnd || *parseEnd != L'\0' || parsed == 0ul ||
-            parsed > std::numeric_limits<DWORD>::max()) {
-            continue;
-        }
-        const DWORD ownerPid = static_cast<DWORD>(parsed);
-        if (ownerPid == GetCurrentProcessId() || ProcessStillRunning(ownerPid)) continue;
-        DeleteFileW(iterator->path().c_str());
-    }
 }
 
 std::wstring UniqueBackupLeaf() {
     static std::atomic<std::uint64_t> sequence{0u};
+    // Recovery copies are independent objects and must not be mistaken for
+    // legacy PID-owned Undo files by stale cleanup.  The containing
+    // `.qiewer_undo` directory remains the discovery authority.
     return std::wstring(L"qiewer_recovery_") +
         std::to_wstring(GetCurrentProcessId()) + L"_" +
         std::to_wstring(GetTickCount64()) + L"_" +
@@ -129,88 +83,41 @@ bool SameStableFileObject(
         left.fileIndex == right.fileIndex;
 }
 
-// A source-lock failure happens before ReplaceSource has acquired its normal
-// stage handle.  If the caller supplied the identity captured after encoding,
-// reopen the stage and delete only that exact object.  Without that identity a
-// pathname may now resolve to a third-party file, so retain the path for the
-// caller instead of deleting by name.
-bool TryDeleteExpectedStage(
-    const std::wstring& stagedPath,
-    const FileIdentityRecord* expectedStageIdentity,
-    bool& retained) noexcept {
-    retained = false;
-    if (stagedPath.empty()) return false;
-    if (!expectedStageIdentity || !expectedStageIdentity->valid ||
-        !expectedStageIdentity->hasStableFileId) {
-        retained = true;
+HANDLE OpenExclusiveDeleteHandle(const std::wstring& path, DWORD extraAccess = 0u) noexcept {
+    HANDLE file = CreateFileW(
+        path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | extraAccess,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return file;
+    if (!IsRegularFileHandle(file)) {
+        const DWORD lastError = GetLastError();
+        const DWORD error = lastError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : lastError;
+        CloseHandle(file);
+        SetLastError(error);
+        return INVALID_HANDLE_VALUE;
+    }
+    return file;
+}
+
+bool DeleteHandleObject(
+    HANDLE file,
+    const FileIdentityRecord& expectedIdentity) noexcept {
+    if (file == INVALID_HANDLE_VALUE || !HasStableIdentity(expectedIdentity)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ScopedFileHandle stage(CreateFileW(
-        stagedPath.c_str(), DELETE | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (stage.value == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        retained = error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+    const FileIdentityRecord current = QueryFileHandleIdentity(file);
+    if (!MatchesStableIdentity(expectedIdentity, current)) {
+        SetLastError(ERROR_INVALID_DATA);
         return false;
     }
-    const FileIdentityRecord current = QueryFileHandleIdentity(stage.value);
-    if (!SameFileIdentity(*expectedStageIdentity, current)) {
-        retained = true;
-        return false;
-    }
-    FILE_DISPOSITION_INFO disposition{TRUE};
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
     if (!SetFileInformationByHandle(
-            stage.value, FileDispositionInfo, &disposition, sizeof(disposition))) {
-        retained = true;
+            file, FileDispositionInfo, &disposition, sizeof(disposition))) {
         return false;
     }
     return true;
-}
-
-void RetainStagePathNoThrow(
-    FileCommitPublishResult& result,
-    const std::wstring& stagedPath) noexcept {
-    try {
-        result.stagedPath = stagedPath;
-    } catch (...) {
-        result.stagedPath.clear();
-    }
-}
-
-void SetPublishErrorNoThrow(
-    FileCommitPublishResult& result,
-    const wchar_t* message) noexcept {
-    try {
-        result.error = message ? message : L"文件提交失败。";
-    } catch (...) {
-        result.error.clear();
-    }
-}
-
-void SetWin32PublishErrorNoThrow(
-    FileCommitPublishResult& result,
-    const wchar_t* prefix,
-    DWORD error) noexcept {
-    try {
-        result.error = Win32ErrorText(prefix, error);
-    } catch (...) {
-        SetPublishErrorNoThrow(result, L"文件提交失败。");
-    }
-}
-
-void SetRecoveryPublishErrorNoThrow(FileCommitPublishResult& result) noexcept {
-    try {
-        result.error = L"目标被其他程序占用，未覆盖该对象。原文件保留于：" +
-            result.recoveryPath;
-    } catch (...) {
-        SetPublishErrorNoThrow(result, L"目标被其他程序占用，原文件恢复副本已保留。");
-    }
-}
-
-HANDLE OpenExclusiveDeleteHandle(const std::wstring& path) noexcept {
-    return CreateFileW(
-        path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 bool RenameFileHandleWithoutReplacement(
@@ -329,106 +236,1935 @@ bool RecoverStagedObject(
     }
 }
 
+bool HasStableIdentity(const FileIdentityRecord& identity) noexcept {
+    return identity.valid && identity.hasStableFileId;
+}
+
+bool MatchesStableIdentity(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept {
+    return HasStableIdentity(expected) && HasStableIdentity(actual) &&
+        SameStableFileObject(expected, actual) && SameFileIdentity(expected, actual);
+}
+
+void RetainStagePathNoThrow(
+    FileCommitPublishResult& result,
+    const std::wstring& stagedPath) noexcept {
+    try {
+        result.stagedPath = stagedPath;
+    } catch (...) {
+        result.stagedPath.clear();
+    }
+}
+
+// A rename can legitimately advance NTFS ChangeTime while the object is
+// still the prepared version named by a journal.  Commit-phase inspection
+// therefore keeps the stable object id plus size/last-write version, while
+// checkpoint restore continues to require the complete captured identity.
+bool MatchesStableVersion(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept {
+    return HasStableIdentity(expected) && HasStableIdentity(actual) &&
+        SameStableFileObject(expected, actual) &&
+        expected.fileSize == actual.fileSize &&
+        CompareFileTime(&expected.lastWrite, &actual.lastWrite) == 0;
+}
+
+constexpr LONGLONG kMaximumZoneBytes = 1024ll * 1024ll;
+
+bool QuerySupportedDataStreams(
+    HANDLE file,
+    bool& hasZone,
+    DWORD& error) {
+    error = ERROR_SUCCESS;
+    hasZone = false;
+    constexpr std::size_t kInitialBytes = 64u * 1024u;
+    constexpr std::size_t kMaximumBytes = 16u * 1024u * 1024u;
+    try {
+        for (std::size_t capacity = kInitialBytes;;) {
+            std::vector<BYTE> buffer(capacity);
+            if (!GetFileInformationByHandleEx(
+                    file, FileStreamInfo, buffer.data(), static_cast<DWORD>(buffer.size()))) {
+                error = GetLastError();
+                if (error == ERROR_MORE_DATA && capacity < kMaximumBytes) {
+                    capacity = std::min(kMaximumBytes, capacity * 2u);
+                    continue;
+                }
+                return false;
+            }
+
+            std::size_t offset = 0u;
+            bool sawStream = false;
+            for (;;) {
+                if (offset > buffer.size() ||
+                    buffer.size() - offset < offsetof(FILE_STREAM_INFO, StreamName)) {
+                    error = ERROR_INVALID_DATA;
+                    return false;
+                }
+                auto* stream = reinterpret_cast<const FILE_STREAM_INFO*>(
+                    buffer.data() + offset);
+                const std::size_t nameOffset = offsetof(FILE_STREAM_INFO, StreamName);
+                if ((stream->StreamNameLength % sizeof(wchar_t)) != 0u ||
+                    stream->StreamNameLength > buffer.size() - offset - nameOffset) {
+                    error = ERROR_INVALID_DATA;
+                    return false;
+                }
+                const std::wstring name(
+                    stream->StreamName,
+                    stream->StreamNameLength / sizeof(wchar_t));
+                if (name.size() == std::size(L":Zone.Identifier:$DATA") - 1u &&
+                    _wcsicmp(name.c_str(), L":Zone.Identifier:$DATA") == 0 && !hasZone &&
+                    stream->StreamSize.QuadPart >= 0 &&
+                    stream->StreamSize.QuadPart <= kMaximumZoneBytes) {
+                    hasZone = true;
+                } else if (name != L"::$DATA") {
+                    // A replacement that silently drops an ADS is unsafe. Keep
+                    // the original object untouched and make the caller report
+                    // the refusal instead of trying to copy opaque metadata.
+                    error = ERROR_INVALID_DATA;
+                    return false;
+                }
+                sawStream = true;
+                if (stream->NextEntryOffset == 0u) return sawStream;
+                if (stream->NextEntryOffset < nameOffset ||
+                    stream->NextEntryOffset > buffer.size() - offset) {
+                    error = ERROR_INVALID_DATA;
+                    return false;
+                }
+                offset += stream->NextEntryOffset;
+            }
+        }
+    } catch (...) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+}
+
+// Backup APIs address streams through the protected file object, rather than
+// reopening a mutable pathname with an ADS suffix. No backup/restore privilege
+// or security-descriptor processing is enabled.
+struct ScopedBackupContext {
+    HANDLE file;
+    bool writing = false;
+    LPVOID context = nullptr;
+    bool Finish(DWORD& error) {
+        DWORD ignored = 0;
+        const BOOL ok = writing
+            ? BackupWrite(file, nullptr, 0, &ignored, TRUE, FALSE, &context)
+            : BackupRead(file, nullptr, 0, &ignored, TRUE, FALSE, &context);
+        if (!ok) error = GetLastError();
+        return ok != FALSE;
+    }
+    ~ScopedBackupContext() {
+        if (!context) return;
+        DWORD ignored = 0;
+        if (writing) BackupWrite(file, nullptr, 0, &ignored, TRUE, FALSE, &context);
+        else BackupRead(file, nullptr, 0, &ignored, TRUE, FALSE, &context);
+    }
+};
+
+// Named streams have independent read/write sharing. Pin an existing Zone
+// stream as well as the base object, so an ADS writer cannot alter provenance
+// during copying/publication. The path only locates a candidate: its handle
+// must identify the already-protected base object before any stream I/O.
+bool PinZoneIdentifier(HANDLE file, ScopedFileHandle& zone, DWORD access, DWORD& error) {
+    bool present = false;
+    if (!QuerySupportedDataStreams(file, present, error)) return false;
+    if (!present) return true;
+    std::vector<wchar_t> path(32768u);
+    const DWORD length = GetFinalPathNameByHandleW(file, path.data(), static_cast<DWORD>(path.size()),
+        FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!length || length >= path.size()) {
+        error = length ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+        return false;
+    }
+    const std::wstring name = std::wstring(path.data(), length) + L":Zone.Identifier";
+    zone.reset(CreateFileW(name.c_str(), access, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (zone.value == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
+    if (!SameStableFileObject(QueryFileHandleIdentity(file), QueryFileHandleIdentity(zone.value))) {
+        error = ERROR_INVALID_DATA;
+        zone.reset();
+        return false;
+    }
+    return true;
+}
+
+bool ReadZoneIdentifier(HANDLE file, bool& present, std::vector<BYTE>& bytes, DWORD& error) {
+    bytes.clear();
+    if (!QuerySupportedDataStreams(file, present, error)) return false;
+    if (!present) return true;
+    ScopedBackupContext backup{file};
+    const auto readExact = [&](BYTE* destination, DWORD count) {
+        DWORD offset = 0;
+        while (offset < count) {
+            DWORD read = 0;
+            if (!BackupRead(file, destination + offset, count - offset, &read,
+                    FALSE, FALSE, &backup.context)) { error = GetLastError(); return false; }
+            if (!read) { error = ERROR_INVALID_DATA; return false; }
+            offset += read;
+        }
+        return true;
+    };
+    for (unsigned entry = 0; entry < 64u; ++entry) {
+        WIN32_STREAM_ID header{};
+        constexpr DWORD headerBytes = offsetof(WIN32_STREAM_ID, cStreamName);
+        if (!readExact(reinterpret_cast<BYTE*>(&header), headerBytes)) return false;
+        if (header.dwStreamNameSize > 1024u || header.dwStreamNameSize % sizeof(wchar_t) ||
+            header.Size.QuadPart < 0) { error = ERROR_INVALID_DATA; return false; }
+        std::wstring name(header.dwStreamNameSize / sizeof(wchar_t), L'\0');
+        if (!readExact(reinterpret_cast<BYTE*>(name.data()), header.dwStreamNameSize)) return false;
+        if (header.dwStreamId == BACKUP_ALTERNATE_DATA) {
+            if (name.size() != std::size(L":Zone.Identifier:$DATA") - 1u ||
+                _wcsicmp(name.c_str(), L":Zone.Identifier:$DATA") != 0 ||
+                header.dwStreamAttributes != 0u ||
+                header.Size.QuadPart > kMaximumZoneBytes) { error = ERROR_NOT_SUPPORTED; return false; }
+            bytes.resize(static_cast<std::size_t>(header.Size.QuadPart));
+            return readExact(bytes.data(), static_cast<DWORD>(bytes.size())) && backup.Finish(error);
+        }
+        if (header.Size.QuadPart) {
+            DWORD low = 0, high = 0;
+            if (!BackupSeek(file, header.Size.LowPart, header.Size.HighPart, &low, &high,
+                    &backup.context) || low != header.Size.LowPart || high != static_cast<DWORD>(header.Size.HighPart)) {
+                error = GetLastError();
+                if (!error) error = ERROR_INVALID_DATA;
+                return false;
+            }
+        }
+    }
+    error = ERROR_INVALID_DATA;
+    return false;
+}
+
+bool PreserveZoneIdentifier(HANDLE source, HANDLE staged, DWORD& error) {
+    bool sourcePresent = false, stagedPresent = false;
+    std::vector<BYTE> sourceBytes, stagedBytes;
+    if (!ReadZoneIdentifier(source, sourcePresent, sourceBytes, error) ||
+        !ReadZoneIdentifier(staged, stagedPresent, stagedBytes, error)) return false;
+    if (stagedPresent) {
+        if (sourcePresent && sourceBytes == stagedBytes) return true;
+        error = ERROR_INVALID_DATA;
+        return false;
+    }
+    if (!sourcePresent) return true;
+    const std::wstring name = L":Zone.Identifier:$DATA";
+    constexpr DWORD headerBytes = offsetof(WIN32_STREAM_ID, cStreamName);
+    std::vector<BYTE> packet(headerBytes + name.size() * sizeof(wchar_t) + sourceBytes.size());
+    WIN32_STREAM_ID header{};
+    header.dwStreamId = BACKUP_ALTERNATE_DATA;
+    header.Size.QuadPart = static_cast<LONGLONG>(sourceBytes.size());
+    header.dwStreamNameSize = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    std::memcpy(packet.data(), &header, headerBytes);
+    std::memcpy(packet.data() + headerBytes, name.data(), header.dwStreamNameSize);
+    if (!sourceBytes.empty()) std::memcpy(packet.data() + headerBytes + header.dwStreamNameSize,
+        sourceBytes.data(), sourceBytes.size());
+    {
+        ScopedBackupContext backup{staged, true};
+        DWORD written = 0;
+        if (!BackupWrite(staged, packet.data(), static_cast<DWORD>(packet.size()), &written,
+                FALSE, FALSE, &backup.context)) { error = GetLastError(); return false; }
+        if (written != packet.size()) { error = ERROR_WRITE_FAULT; return false; }
+        if (!backup.Finish(error)) return false;
+    }
+    if (!FlushFileBuffers(staged) ||
+        !ReadZoneIdentifier(staged, stagedPresent, stagedBytes, error)) {
+        if (!error) error = GetLastError();
+        return false;
+    }
+    if (!stagedPresent || stagedBytes != sourceBytes) { error = ERROR_INVALID_DATA; return false; }
+    return true;
+}
+
+bool SameOwnerAndDacl(
+    HANDLE left,
+    HANDLE right,
+    DWORD& error) noexcept {
+    error = ERROR_SUCCESS;
+    PSECURITY_DESCRIPTOR leftDescriptor = nullptr;
+    PSECURITY_DESCRIPTOR rightDescriptor = nullptr;
+    PSID leftOwner = nullptr;
+    PSID rightOwner = nullptr;
+    PACL leftDacl = nullptr;
+    PACL rightDacl = nullptr;
+
+    DWORD status = GetSecurityInfo(
+        left, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &leftOwner, nullptr, &leftDacl, nullptr, &leftDescriptor);
+    if (status != ERROR_SUCCESS) {
+        error = status;
+        return false;
+    }
+    status = GetSecurityInfo(
+        right, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &rightOwner, nullptr, &rightDacl, nullptr, &rightDescriptor);
+    if (status != ERROR_SUCCESS) {
+        error = status;
+        (void)LocalFree(leftDescriptor);
+        return false;
+    }
+
+    BOOL leftDaclPresent = FALSE;
+    BOOL leftDaclDefaulted = FALSE;
+    BOOL rightDaclPresent = FALSE;
+    BOOL rightDaclDefaulted = FALSE;
+    const bool descriptorShapeValid =
+        GetSecurityDescriptorDacl(
+            leftDescriptor, &leftDaclPresent, &leftDacl, &leftDaclDefaulted) != FALSE &&
+        GetSecurityDescriptorDacl(
+            rightDescriptor, &rightDaclPresent, &rightDacl, &rightDaclDefaulted) != FALSE;
+    bool ownersEqual = false;
+    bool daclEqual = false;
+    if (descriptorShapeValid) {
+        ownersEqual = (leftOwner == nullptr || rightOwner == nullptr)
+            ? leftOwner == rightOwner
+            : EqualSid(leftOwner, rightOwner) != FALSE;
+        if (leftDaclPresent != rightDaclPresent) {
+            daclEqual = false;
+        } else if (!leftDaclPresent ||
+                   (leftDacl == nullptr && rightDacl == nullptr)) {
+            daclEqual = true;
+        } else if (leftDacl != nullptr && rightDacl != nullptr &&
+                   IsValidAcl(leftDacl) != FALSE && IsValidAcl(rightDacl) != FALSE) {
+            ACL_SIZE_INFORMATION leftSize{};
+            ACL_SIZE_INFORMATION rightSize{};
+            daclEqual = GetAclInformation(
+                    leftDacl, &leftSize, sizeof(leftSize), AclSizeInformation) != FALSE &&
+                GetAclInformation(
+                    rightDacl, &rightSize, sizeof(rightSize), AclSizeInformation) != FALSE &&
+                leftSize.AclBytesInUse == rightSize.AclBytesInUse &&
+                std::memcmp(leftDacl, rightDacl, leftSize.AclBytesInUse) == 0;
+        }
+    }
+
+    (void)leftDaclDefaulted;
+    (void)rightDaclDefaulted;
+
+    (void)LocalFree(leftDescriptor);
+    (void)LocalFree(rightDescriptor);
+    if (!descriptorShapeValid || !ownersEqual || !daclEqual) {
+        error = descriptorShapeValid ? ERROR_INVALID_DATA : GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
+        return false;
+    }
+    return true;
+}
+
+bool ValidateReplaceMetadataBase(
+    HANDLE original,
+    HANDLE staged,
+    DWORD& error) {
+    error = ERROR_SUCCESS;
+    BY_HANDLE_FILE_INFORMATION originalInfo{};
+    BY_HANDLE_FILE_INFORMATION stagedInfo{};
+    if (!IsRegularFileHandle(original, &originalInfo) ||
+        !IsRegularFileHandle(staged, &stagedInfo)) {
+        error = GetLastError() == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : GetLastError();
+        return false;
+    }
+    if ((originalInfo.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0u ||
+        (stagedInfo.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0u) {
+        // The byte-copy path cannot preserve EFS receiver metadata.  Refuse
+        // the operation rather than producing an apparently successful
+        // plaintext or differently protected object.
+        error = ERROR_NOT_SUPPORTED;
+        return false;
+    }
+    if ((originalInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u) {
+        error = ERROR_NOT_SUPPORTED;
+        return false;
+    }
+    if (originalInfo.nNumberOfLinks != 1u || stagedInfo.nNumberOfLinks != 1u) {
+        error = ERROR_INVALID_DATA;
+        return false;
+    }
+    bool originalZone = false, stagedZone = false;
+    if (!QuerySupportedDataStreams(original, originalZone, error) ||
+        !QuerySupportedDataStreams(staged, stagedZone, error)) {
+        return false;
+    }
+    return SameOwnerAndDacl(original, staged, error);
+}
+
+bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
+    if (!ValidateReplaceMetadataBase(original, staged, error)) return false;
+    bool originalZone = false, stagedZone = false;
+    std::vector<BYTE> originalBytes, stagedBytes;
+    if (!ReadZoneIdentifier(original, originalZone, originalBytes, error) ||
+        !ReadZoneIdentifier(staged, stagedZone, stagedBytes, error)) return false;
+    if (originalZone != stagedZone || originalBytes != stagedBytes) {
+        error = ERROR_INVALID_DATA;
+        return false;
+    }
+    return true;
+}
+
+// The transaction already checked that the source/stage owner and ACL bytes
+// match. Preserve ordinary metadata on that held, authorized stage; never
+// relax the owner/ACL admission check or reopen a mutable pathname.
+bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
+    bool preserveTimes, DWORD& error) {
+    BY_HANDLE_FILE_INFORMATION sourceInfo{}, stageInfo{};
+    if (!GetFileInformationByHandle(original, &sourceInfo) ||
+        !GetFileInformationByHandle(staged, &stageInfo)) {
+        error = GetLastError();
+        return false;
+    }
+    constexpr DWORD unsupported = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+        FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_READONLY;
+    constexpr DWORD ordinary = FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE |
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED |
+        FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    if ((sourceInfo.dwFileAttributes & unsupported) != 0u ||
+        (stageInfo.dwFileAttributes & unsupported) != 0u ||
+        sourceInfo.dwVolumeSerialNumber != stageInfo.dwVolumeSerialNumber ||
+        (sourceInfo.dwFileAttributes & ~ordinary) !=
+            (stageInfo.dwFileAttributes & ~ordinary)) {
+        error = ERROR_NOT_SUPPORTED;
+        return false;
+    }
+    DWORD securityBytes = 0u;
+    GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION, nullptr, 0u, &securityBytes);
+    std::vector<BYTE> security(securityBytes);
+    SECURITY_DESCRIPTOR_CONTROL sourceControl{};
+    DWORD revision = 0u;
+    if (security.empty() || !GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION,
+            security.data(), securityBytes, &securityBytes) ||
+        !GetSecurityDescriptorControl(security.data(), &sourceControl, &revision)) {
+        error = GetLastError();
+        return false;
+    }
+    DWORD initialBytes = 0u;
+    GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &initialBytes);
+    std::vector<BYTE> initialSecurity(initialBytes);
+    SECURITY_DESCRIPTOR_CONTROL initialControl{};
+    if (initialSecurity.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
+            initialSecurity.data(), initialBytes, &initialBytes) ||
+        !GetSecurityDescriptorControl(initialSecurity.data(), &initialControl, &revision)) {
+        error = GetLastError();
+        return false;
+    }
+    const bool protectionChanged = (initialControl & SE_DACL_PROTECTED) !=
+        (sourceControl & SE_DACL_PROTECTED);
+    FILE_BASIC_INFO attributes{};
+    attributes.FileAttributes = sourceInfo.dwFileAttributes & ordinary;
+    if (!attributes.FileAttributes) attributes.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(staged, FileBasicInfo, &attributes, sizeof(attributes)) ||
+        (protectionChanged && !SetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION |
+            ((sourceControl & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION :
+                UNPROTECTED_DACL_SECURITY_INFORMATION), security.data())) ||
+        !SetFileTime(staged, &sourceInfo.ftCreationTime,
+            preserveTimes ? &sourceInfo.ftLastAccessTime : nullptr,
+            preserveTimes ? &sourceInfo.ftLastWriteTime : nullptr)) {
+        error = GetLastError();
+        return false;
+    }
+    DWORD verifiedBytes = 0u;
+    GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &verifiedBytes);
+    std::vector<BYTE> verified(verifiedBytes);
+    SECURITY_DESCRIPTOR_CONTROL stageControl{};
+    if (verified.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
+            verified.data(), verifiedBytes, &verifiedBytes) ||
+        !GetSecurityDescriptorControl(verified.data(), &stageControl, &revision) ||
+        (stageControl & SE_DACL_PROTECTED) != (sourceControl & SE_DACL_PROTECTED) ||
+        !SameOwnerAndDacl(original, staged, error)) {
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
+        return false;
+    }
+    return true;
+}
+
+bool ControlledGuiTestEnabled() noexcept {
+    wchar_t controlled[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", controlled,
+        static_cast<DWORD>(std::size(controlled)));
+    return length == 1u && controlled[0] == L'1';
+}
+
+bool FailPublishNewPostIdentityForControlledTest() noexcept {
+    if (!ControlledGuiTestEnabled()) return false;
+    wchar_t enabled[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", enabled,
+        static_cast<DWORD>(std::size(enabled)));
+    return length == 1u && enabled[0] == L'1';
+}
+
+// Controlled production-route evidence may hold the commit after the original
+// object has been moved, so a close request can be observed while the durable
+// journal and the transaction lease are both live.  This seam is inert unless
+// the existing controlled-GUI marker is set; the named event is created by the
+// external test before the worker starts.  It is deliberately bounded so an
+// environment value cannot turn a normal commit into an unbounded wait.
+void DelayAfterOriginalMovedForControlledTest() noexcept {
+    if (!ControlledGuiTestEnabled()) return;
+
+    wchar_t eventName[256]{};
+    const DWORD eventLength = GetEnvironmentVariableW(
+        L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT", eventName,
+        static_cast<DWORD>(std::size(eventName)));
+    if (eventLength == 0u || eventLength >= std::size(eventName)) return;
+    const HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (!event) return;
+    SetEvent(event);
+    CloseHandle(event);
+
+    wchar_t delayText[32]{};
+    const DWORD delayLength = GetEnvironmentVariableW(
+        L"QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS", delayText,
+        static_cast<DWORD>(std::size(delayText)));
+    if (delayLength == 0u || delayLength >= std::size(delayText)) return;
+    wchar_t* end = nullptr;
+    const unsigned long delay = std::wcstoul(delayText, &end, 10);
+    if (end == delayText || *end != L'\0') return;
+    Sleep(static_cast<DWORD>(std::min(delay, 70000ul)));
+}
+
+// Copy from the already-open source object.  Callers use this for checkpoints
+// so the bytes copied and the identity checked come from the same handle; a
+// second pathname open would reintroduce a replacement/reparse race between
+// the caller's protection check and the copy.
+FileCommitPublishResult CopyHandleToNewSibling(
+    HANDLE sourceHandle,
+    const FileIdentityRecord& expectedSource,
+    const std::wstring& destination,
+    const std::function<bool()>& shouldCancel = {}) {
+    FileCommitPublishResult result;
+    if (sourceHandle == INVALID_HANDLE_VALUE || destination.empty() ||
+        !HasStableIdentity(expectedSource)) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"撤销备份源句柄或目标路径无效。";
+        return result;
+    }
+
+    const FileIdentityRecord before = QueryFileHandleIdentity(sourceHandle);
+    if (!MatchesStableIdentity(expectedSource, before)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"撤销备份源对象身份或版本已变化。";
+        return result;
+    }
+    LARGE_INTEGER offset{};
+    if (!SetFilePointerEx(sourceHandle, offset, nullptr, FILE_BEGIN)) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法定位撤销备份源句柄：", result.errorCode);
+        return result;
+    }
+
+    static std::atomic<std::uint64_t> restoreSequence{0u};
+    const std::filesystem::path parent = std::filesystem::path(destination).parent_path();
+    ScopedFileHandle stage;
+    std::wstring stagingPath;
+    DWORD openError = ERROR_ALREADY_EXISTS;
+    for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+        stagingPath = (parent / (L".qiewer_undo_restore_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(restoreSequence.fetch_add(1u, std::memory_order_relaxed)) +
+            L".staging")).wstring();
+        stage.reset(CreateFileW(
+            stagingPath.c_str(), GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (stage.value != INVALID_HANDLE_VALUE) break;
+        openError = GetLastError();
+        if (openError != ERROR_ALREADY_EXISTS && openError != ERROR_FILE_EXISTS) break;
+    }
+    if (stage.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = openError;
+        result.error = Win32ErrorText(L"无法创建恢复暂存对象。Windows 错误代码：", openError);
+        return result;
+    }
+    const auto discardOwnedStage = [&]() {
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        SetFileInformationByHandle(
+            stage.value, FileDispositionInfo, &disposition, sizeof(disposition));
+    };
+
+    DWORD metadataError = ERROR_SUCCESS;
+    ScopedFileHandle sourceZone, stageZone;
+    if (!PinZoneIdentifier(sourceHandle, sourceZone, GENERIC_READ, metadataError) ||
+        !ValidateReplaceMetadataBase(sourceHandle, stage.value, metadataError) ||
+        !PreserveZoneIdentifier(sourceHandle, stage.value, metadataError) ||
+        !PinZoneIdentifier(stage.value, stageZone, GENERIC_READ | GENERIC_WRITE, metadataError) ||
+        (stageZone.value != INVALID_HANDLE_VALUE && !FlushFileBuffers(stageZone.value)) ||
+        !ValidateReplaceMetadata(sourceHandle, stage.value, metadataError)) {
+        discardOwnedStage();
+        result.errorCode = metadataError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : metadataError;
+        result.error = L"源文件与独立副本暂存对象的元数据不支持安全复制（只读、加密、硬链接、附加数据流或所有者/DACL 不匹配）。";
+        return result;
+    }
+
+    // BackupRead may have advanced the default stream while locating the ADS.
+    if (!SetFilePointerEx(sourceHandle, offset, nullptr, FILE_BEGIN) ||
+        !SetFilePointerEx(stage.value, offset, nullptr, FILE_BEGIN)) {
+        discardOwnedStage();
+        result.errorCode = GetLastError();
+        result.error = L"无法复位独立副本的数据流。";
+        return result;
+    }
+
+    constexpr DWORD kChunk = 1024u * 1024u;
+    std::vector<BYTE> buffer(kChunk);
+    std::uint64_t copied = 0u;
+    bool ok = true;
+    DWORD failure = ERROR_SUCCESS;
+    for (;;) {
+        bool cancellationRequested = false;
+        try {
+            cancellationRequested = shouldCancel && shouldCancel();
+        } catch (...) {
+            cancellationRequested = true;
+        }
+        if (cancellationRequested) {
+            failure = ERROR_CANCELLED;
+            ok = false;
+            break;
+        }
+        DWORD read = 0u;
+        if (!ReadFile(sourceHandle, buffer.data(), kChunk, &read, nullptr)) {
+            failure = GetLastError();
+            ok = false;
+            break;
+        }
+        if (read == 0u) break;
+        DWORD writtenOffset = 0u;
+        while (writtenOffset < read) {
+            DWORD written = 0u;
+            if (!WriteFile(stage.value, buffer.data() + writtenOffset,
+                    read - writtenOffset, &written, nullptr) || written == 0u) {
+                failure = GetLastError();
+                if (failure == ERROR_SUCCESS) failure = ERROR_WRITE_FAULT;
+                ok = false;
+                break;
+            }
+            writtenOffset += written;
+        }
+        if (!ok) break;
+        copied += read;
+    }
+    if (ok && !FlushFileBuffers(stage.value)) {
+        failure = GetLastError();
+        ok = false;
+    }
+    const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle);
+    const FileIdentityRecord stageIdentity = QueryFileHandleIdentity(stage.value);
+    if (ok && (copied != before.fileSize ||
+        !MatchesStableIdentity(before, sourceAfter) ||
+        !HasStableIdentity(stageIdentity) || stageIdentity.fileSize != copied ||
+        SameStableFileObject(before, stageIdentity))) {
+        failure = ERROR_INVALID_DATA;
+        ok = false;
+    }
+    if (!ok) {
+        discardOwnedStage();
+        result.errorCode = failure == ERROR_SUCCESS ? ERROR_INVALID_DATA : failure;
+        result.error = Win32ErrorText(L"恢复副本准备或核验失败。Windows 错误代码：", result.errorCode);
+        return result;
+    }
+
+    DWORD renameError = ERROR_SUCCESS;
+    if (!RenameFileHandleWithoutReplacement(stage.value, destination, renameError)) {
+        discardOwnedStage();
+        result.errorCode = renameError;
+        result.error = Win32ErrorText(L"目标已被占用或无法无覆盖恢复。Windows 错误代码：", renameError);
+        return result;
+    }
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(stageIdentity, committed)) {
+        // Rename may already have committed. Do not delete by either name.
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"恢复文件已发布，但提交对象身份无法确认；备份保留供人工核对。";
+        return result;
+    }
+    result.committed = true;
+    result.committedPath = destination;
+    result.committedIdentity = committed;
+    return result;
+}
+
+constexpr std::size_t kMaxRecoveryPathChars = 32768u;
+constexpr std::size_t kMaxRecoveryEntries = 1024u;
+constexpr std::size_t kMaxRecoveryTextBytes = 1024u * 1024u;
+
+using RecoveryFields = std::vector<std::pair<std::wstring, std::wstring>>;
+
+bool EndsWithInsensitive(
+    const std::wstring& value,
+    const wchar_t* suffix) noexcept {
+    if (!suffix) return false;
+    const std::wstring tail(suffix);
+    return value.size() >= tail.size() &&
+        _wcsicmp(value.c_str() + value.size() - tail.size(), tail.c_str()) == 0;
+}
+
+std::wstring FieldValue(
+    const RecoveryFields& fields,
+    const std::wstring& key) {
+    for (const auto& field : fields) {
+        if (field.first == key) return field.second;
+    }
+    return {};
+}
+
+bool ParseUnsigned(
+    const std::wstring& text,
+    std::uint64_t& value) noexcept {
+    if (text.empty()) return false;
+    wchar_t* end = nullptr;
+    const unsigned long long parsed = std::wcstoull(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != L'\0') return false;
+    value = static_cast<std::uint64_t>(parsed);
+    return true;
+}
+
+bool ParseSigned(
+    const std::wstring& text,
+    std::int64_t& value) noexcept {
+    if (text.empty()) return false;
+    wchar_t* end = nullptr;
+    const long long parsed = std::wcstoll(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != L'\0') return false;
+    value = static_cast<std::int64_t>(parsed);
+    return true;
+}
+
+FileIdentityRecord ParsePersistedIdentity(
+    const RecoveryFields& fields,
+    const std::wstring& prefix,
+    bool allowUnprefixed = false) noexcept {
+    FileIdentityRecord identity;
+    const auto valueFor = [&](const wchar_t* suffix) {
+        std::wstring value = FieldValue(fields, prefix + L"_" + suffix);
+        if (value.empty() && allowUnprefixed) value = FieldValue(fields, suffix);
+        return value;
+    };
+    std::uint64_t value = 0u;
+    const std::wstring volume = valueFor(L"volume");
+    const std::wstring fileId = valueFor(L"fileid");
+    if (!ParseUnsigned(volume, value) || value > (std::numeric_limits<DWORD>::max)())
+        return identity;
+    identity.volumeSerialNumber = static_cast<DWORD>(value);
+    if (!ParseUnsigned(fileId, value) || value == 0u) return FileIdentityRecord{};
+    identity.fileIndex = value;
+    identity.hasStableFileId = true;
+
+    const std::wstring size = valueFor(L"size");
+    if (!size.empty() && ParseUnsigned(size, value)) identity.fileSize = value;
+    std::uint64_t high = 0u;
+    std::uint64_t low = 0u;
+    const std::wstring lastWriteHigh = valueFor(L"lastwrite_high");
+    const std::wstring lastWriteLow = valueFor(L"lastwrite_low");
+    if (!lastWriteHigh.empty() && !lastWriteLow.empty() &&
+        ParseUnsigned(lastWriteHigh, high) && ParseUnsigned(lastWriteLow, low) &&
+        high <= (std::numeric_limits<DWORD>::max)() &&
+        low <= (std::numeric_limits<DWORD>::max)()) {
+        identity.lastWrite.dwHighDateTime = static_cast<DWORD>(high);
+        identity.lastWrite.dwLowDateTime = static_cast<DWORD>(low);
+    }
+    const std::wstring change = valueFor(L"change");
+    if (!change.empty() && ParseSigned(change, identity.changeTime))
+        identity.hasChangeTime = true;
+    identity.valid = true;
+    return identity;
+}
+
+void AppendPersistedIdentity(
+    std::wstring& text,
+    const std::wstring& prefix,
+    const FileIdentityRecord& identity) {
+    text += prefix + L"_valid=" + (identity.valid ? L"1" : L"0") + L"\r\n";
+    text += prefix + L"_stable=" + (identity.hasStableFileId ? L"1" : L"0") + L"\r\n";
+    if (!identity.valid || !identity.hasStableFileId) return;
+    text += prefix + L"_volume=" + std::to_wstring(identity.volumeSerialNumber) + L"\r\n";
+    text += prefix + L"_fileid=" + std::to_wstring(identity.fileIndex) + L"\r\n";
+    text += prefix + L"_size=" + std::to_wstring(identity.fileSize) + L"\r\n";
+    text += prefix + L"_lastwrite_high=" +
+        std::to_wstring(identity.lastWrite.dwHighDateTime) + L"\r\n";
+    text += prefix + L"_lastwrite_low=" +
+        std::to_wstring(identity.lastWrite.dwLowDateTime) + L"\r\n";
+    if (identity.hasChangeTime)
+        text += prefix + L"_change=" + std::to_wstring(identity.changeTime) + L"\r\n";
+}
+
+bool WriteFlushedText(
+    HANDLE file,
+    const std::wstring& text,
+    DWORD& error) noexcept {
+    error = ERROR_SUCCESS;
+    if (file == INVALID_HANDLE_VALUE ||
+        text.size() > (std::numeric_limits<DWORD>::max)() / sizeof(wchar_t)) {
+        error = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN) ||
+        !SetEndOfFile(file)) {
+        error = GetLastError();
+        return false;
+    }
+    const DWORD bytes = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+    DWORD written = 0u;
+    if (bytes != 0u && (!WriteFile(file, text.data(), bytes, &written, nullptr) ||
+            written != bytes)) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_WRITE_FAULT;
+        return false;
+    }
+    if (!FlushFileBuffers(file)) {
+        error = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+constexpr wchar_t kJournalFramePrefix[] = L"QIEWER_JOURNAL_FRAME_V1\nlength=";
+constexpr wchar_t kJournalFrameSuffix[] = L"\nQIEWER_JOURNAL_FRAME_END_V1\n";
+
+bool AppendFlushedJournalFrame(
+    HANDLE file,
+    const std::wstring& text,
+    DWORD& error) noexcept {
+    error = ERROR_SUCCESS;
+    if (file == INVALID_HANDLE_VALUE ||
+        text.size() > (std::numeric_limits<DWORD>::max)() / sizeof(wchar_t)) {
+        error = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    try {
+        const std::wstring frame = std::wstring(kJournalFramePrefix) +
+            std::to_wstring(text.size()) + L"\n" + text + kJournalFrameSuffix;
+        if (frame.size() > (std::numeric_limits<DWORD>::max)() / sizeof(wchar_t)) {
+            error = ERROR_FILE_TOO_LARGE;
+            return false;
+        }
+        LARGE_INTEGER end{};
+        if (!SetFilePointerEx(file, end, nullptr, FILE_END)) {
+            error = GetLastError();
+            return false;
+        }
+        const BYTE* bytes = reinterpret_cast<const BYTE*>(frame.data());
+        DWORD remaining = static_cast<DWORD>(frame.size() * sizeof(wchar_t));
+        while (remaining != 0u) {
+            DWORD written = 0u;
+            if (!WriteFile(file, bytes, remaining, &written, nullptr) || written == 0u) {
+                error = GetLastError();
+                if (error == ERROR_SUCCESS) error = ERROR_WRITE_FAULT;
+                return false;
+            }
+            bytes += written;
+            remaining -= written;
+        }
+        if (!FlushFileBuffers(file)) {
+            error = GetLastError();
+            return false;
+        }
+        return true;
+    } catch (...) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+}
+
+bool CreateFlushedTextFile(
+    const std::wstring& path,
+    const std::wstring& text,
+    FileIdentityRecord& identity,
+    DWORD& error) noexcept {
+    identity = FileIdentityRecord{};
+    if (path.empty() || path.size() > kMaxRecoveryPathChars) {
+        error = ERROR_FILENAME_EXCED_RANGE;
+        return false;
+    }
+    ScopedFileHandle file(CreateFileW(
+        path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_WRITE_THROUGH, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    if (!WriteFlushedText(file.value, text, error)) return false;
+    const FileIdentityRecord beforeClose = QueryFileHandleIdentity(file.value);
+    if (!HasStableIdentity(beforeClose)) {
+        error = ERROR_INVALID_DATA;
+        return false;
+    }
+    // NTFS may finalize LastWrite/ChangeTime when the writer handle closes.
+    // Return the post-close identity that discovery will observe, while still
+    // rejecting a pathname replacement between close and that observation.
+    file.reset();
+    identity = QueryFileIdentity(path, false);
+    if (!HasStableIdentity(identity) ||
+        !SameStableFileObject(beforeClose, identity) ||
+        identity.fileSize != text.size() * sizeof(wchar_t)) {
+        error = ERROR_INVALID_DATA;
+        return false;
+    }
+    return true;
+}
+
+bool ReadBoundedTextFromHandle(
+    HANDLE file,
+    std::wstring& text,
+    DWORD& error,
+    bool& tooLarge,
+    bool toleratePartialTrailingByte = false) noexcept {
+    text.clear();
+    tooLarge = false;
+    if (file == INVALID_HANDLE_VALUE) {
+        error = ERROR_INVALID_HANDLE;
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+        error = GetLastError();
+        return false;
+    }
+    if (static_cast<std::uint64_t>(size.QuadPart) > kMaxRecoveryTextBytes) {
+        error = ERROR_FILE_TOO_LARGE;
+        tooLarge = true;
+        return false;
+    }
+    try {
+        std::vector<BYTE> bytes(static_cast<std::size_t>(size.QuadPart));
+        std::size_t offset = 0u;
+        LARGE_INTEGER zero{};
+        if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN)) {
+            error = GetLastError();
+            return false;
+        }
+        while (offset < bytes.size()) {
+            const DWORD request = static_cast<DWORD>(std::min<std::size_t>(
+                bytes.size() - offset, (std::numeric_limits<DWORD>::max)()));
+            DWORD read = 0u;
+            if (!ReadFile(file, bytes.data() + offset, request, &read, nullptr)) {
+                error = GetLastError();
+                return false;
+            }
+            if (read == 0u) break;
+            offset += read;
+        }
+        if (offset != bytes.size()) {
+            error = ERROR_INVALID_DATA;
+            return false;
+        }
+        if ((bytes.size() % sizeof(wchar_t)) != 0u) {
+            if (!toleratePartialTrailingByte) {
+                error = ERROR_INVALID_DATA;
+                return false;
+            }
+            // A process can be terminated after writing one byte of the next
+            // UTF-16 code unit.  The complete frames before that tail remain
+            // parseable; discard only the incomplete trailing byte.
+            bytes.resize(bytes.size() - (bytes.size() % sizeof(wchar_t)));
+        }
+        std::size_t start = 0u;
+        if (bytes.size() >= sizeof(wchar_t) && bytes[0] == 0xffu && bytes[1] == 0xfeu)
+            start = sizeof(wchar_t);
+        const std::size_t chars = (bytes.size() - start) / sizeof(wchar_t);
+        text.resize(chars);
+        if (chars != 0u) std::memcpy(text.data(), bytes.data() + start, chars * sizeof(wchar_t));
+        return true;
+    } catch (...) {
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        text.clear();
+        tooLarge = false;
+        return false;
+    }
+}
+
+bool ReadBoundedText(
+    const std::wstring& path,
+    std::wstring& text,
+    DWORD& error,
+    bool& tooLarge,
+    bool toleratePartialTrailingByte = false) noexcept {
+    ScopedFileHandle file(CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        text.clear();
+        tooLarge = false;
+        return false;
+    }
+    return ReadBoundedTextFromHandle(
+        file.value, text, error, tooLarge, toleratePartialTrailingByte);
+}
+
+RecoveryFields ParseRecoveryFields(
+    const std::wstring& text,
+    std::wstring& header) {
+    RecoveryFields fields;
+    header.clear();
+    std::size_t begin = 0u;
+    bool first = true;
+    while (begin <= text.size()) {
+        const std::size_t end = text.find_first_of(L"\r\n", begin);
+        std::wstring line = text.substr(begin,
+            end == std::wstring::npos ? std::wstring::npos : end - begin);
+        if (!line.empty() && first) {
+            if (line.size() >= 1u && line[0] == 0xfeff) line.erase(0u, 1u);
+        }
+        if (!line.empty()) {
+            const std::size_t split = line.find(L'=');
+            if (split == std::wstring::npos) {
+                if (first && header.empty()) header = line;
+            } else {
+                fields.emplace_back(line.substr(0u, split), line.substr(split + 1u));
+            }
+        }
+        first = false;
+        if (end == std::wstring::npos) break;
+        begin = end + 1u;
+        while (begin < text.size() && (text[begin] == L'\r' || text[begin] == L'\n')) ++begin;
+        if (begin == text.size()) break;
+    }
+    return fields;
+}
+
+bool ExtractLatestCompleteJournalFrame(
+    const std::wstring& text,
+    std::wstring& payload) {
+    try {
+        payload.clear();
+        const std::wstring prefix(kJournalFramePrefix);
+        const std::wstring suffix(kJournalFrameSuffix);
+        std::size_t cursor = 0u;
+        bool found = false;
+        while (cursor < text.size()) {
+            const std::size_t marker = text.find(prefix, cursor);
+            if (marker == std::wstring::npos) break;
+            const std::size_t lengthStart = marker + prefix.size();
+            const std::size_t lengthEnd = text.find(L'\n', lengthStart);
+            if (lengthEnd == std::wstring::npos) break;
+            std::uint64_t payloadLength = 0u;
+            if (!ParseUnsigned(text.substr(lengthStart, lengthEnd - lengthStart), payloadLength) ||
+                payloadLength > kMaxRecoveryTextBytes / sizeof(wchar_t)) {
+                cursor = lengthEnd + 1u;
+                continue;
+            }
+            const std::size_t payloadStart = lengthEnd + 1u;
+            if (payloadLength > (std::numeric_limits<std::size_t>::max)() - payloadStart) break;
+            const std::size_t payloadEnd = payloadStart + static_cast<std::size_t>(payloadLength);
+            if (payloadEnd > text.size() ||
+                suffix.size() > text.size() - payloadEnd ||
+                text.compare(payloadEnd, suffix.size(), suffix) != 0) {
+                // This is an incomplete or malformed tail. Continue looking in
+                // case a later complete marker exists in a diagnostic fixture, but
+                // never use the incomplete payload itself.
+                cursor = lengthEnd + 1u;
+                continue;
+            }
+            payload.assign(text, payloadStart, static_cast<std::size_t>(payloadLength));
+            found = true;
+            cursor = payloadEnd + suffix.size();
+        }
+        return found;
+    } catch (...) {
+        payload.clear();
+        return false;
+    }
+}
+
+void AppendDiagnostic(
+    FileCommitRecoveryRecord& record,
+    const std::wstring& message) {
+    if (message.empty()) return;
+    if (!record.diagnostic.empty()) record.diagnostic += L"; ";
+    record.diagnostic += message;
+}
+
+bool SameObjectOrStable(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept {
+    return MatchesStableIdentity(expected, actual);
+}
+
+bool IsMissingPath(const std::wstring& path) noexcept {
+    if (path.empty()) return true;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) return false;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+void FinalizeCheckpointRecord(FileCommitRecoveryRecord& record) {
+    record.hasMapping = !record.mappingPath.empty();
+    if (!record.hasMapping || record.originalPath.empty() || record.recoveryPath.empty()) {
+        record.state = FileCommitRecoveryState::Malformed;
+        AppendDiagnostic(record, L"checkpoint 映射缺少原路径、恢复路径或映射路径");
+        return;
+    }
+    if (!HasStableIdentity(record.mappingIdentity))
+        record.mappingIdentity = QueryFileIdentity(record.mappingPath, false);
+    if (!HasStableIdentity(record.mappingIdentity)) {
+        record.state = FileCommitRecoveryState::IdentityMismatch;
+        AppendDiagnostic(record, L"checkpoint 映射文件身份无法确认");
+        return;
+    }
+    const FileIdentityRecord checkpoint = QueryFileIdentity(record.recoveryPath, false);
+    record.recoveryIdentity = checkpoint;
+    if (!HasStableIdentity(record.checkpointIdentity) || !HasStableIdentity(checkpoint)) {
+        record.state = FileCommitRecoveryState::SourceMissing;
+        AppendDiagnostic(record, L"checkpoint 对象不存在或身份无法确认");
+        return;
+    }
+    if (!SameObjectOrStable(record.checkpointIdentity, checkpoint)) {
+        record.state = FileCommitRecoveryState::IdentityMismatch;
+        AppendDiagnostic(record, L"checkpoint 映射身份与当前对象不一致");
+        return;
+    }
+    const FileIdentityRecord expectedOriginal = record.originalIdentity;
+    if (!HasStableIdentity(expectedOriginal)) {
+        record.state = FileCommitRecoveryState::IdentityMismatch;
+        AppendDiagnostic(record, L"checkpoint 映射缺少稳定的源对象身份");
+        return;
+    }
+    const FileIdentityRecord original = QueryFileIdentity(record.originalPath, false);
+    record.sourceIdentity = expectedOriginal;
+    if (!HasStableIdentity(original)) {
+        record.state = FileCommitRecoveryState::Prepared;
+        AppendDiagnostic(record, L"目标路径当前为空，等待显式恢复");
+        return;
+    }
+    if (HasStableIdentity(expectedOriginal) &&
+        !SameStableFileObject(expectedOriginal, original)) {
+        record.state = FileCommitRecoveryState::TargetOccupied;
+        AppendDiagnostic(record, L"目标路径已有不同对象，拒绝覆盖");
+        return;
+    }
+    if (HasStableIdentity(expectedOriginal) &&
+        !MatchesStableIdentity(expectedOriginal, original)) {
+        record.state = FileCommitRecoveryState::IdentityMismatch;
+        AppendDiagnostic(record, L"目标路径对象版本与 checkpoint 映射不一致");
+        return;
+    }
+    record.state = FileCommitRecoveryState::Prepared;
+    AppendDiagnostic(record, L"checkpoint 与映射身份相符，等待显式恢复");
+}
+
+void FinalizeJournalRecord(
+    FileCommitRecoveryRecord& record,
+    const std::wstring& stage) {
+    record.identity = record.originalIdentity;
+    record.sourceIdentity = record.originalIdentity;
+    const FileIdentityRecord expectedOriginal = record.originalIdentity;
+    const FileIdentityRecord original = QueryFileIdentity(record.originalPath, false);
+    record.recoveryIdentity = QueryFileIdentity(record.recoveryPath, false);
+    if (record.originalPath.empty() || record.recoveryPath.empty()) {
+        record.state = FileCommitRecoveryState::Malformed;
+        AppendDiagnostic(record, L"journal 缺少 source 或 recovery 路径");
+        return;
+    }
+    record.sourceIdentity = expectedOriginal;
+    if (record.legacy) {
+        record.state = FileCommitRecoveryState::Legacy;
+        AppendDiagnostic(record, L"legacy journal 仅保留诊断，未自动恢复");
+        return;
+    }
+    const bool originalMatches = HasStableIdentity(expectedOriginal) &&
+        HasStableIdentity(original) && MatchesStableVersion(expectedOriginal, original);
+    const bool recoveryMatches = HasStableIdentity(expectedOriginal) &&
+        HasStableIdentity(record.recoveryIdentity) &&
+        MatchesStableVersion(expectedOriginal, record.recoveryIdentity);
+    // A replace journal keeps the prepared path separate from the recovery
+    // path.  Once the staged object has been renamed to source, the prepared
+    // pathname is expected to be absent; the source handle itself is the
+    // publication fact.  Recycle journals use the recovery path as their
+    // prepared/staging path and must not be classified as published here.
+    const bool preparedPublished = record.preparedPath != record.recoveryPath &&
+        HasStableIdentity(record.preparedIdentity) &&
+        HasStableIdentity(original) &&
+        MatchesStableVersion(record.preparedIdentity, original);
+    if (stage == L"prepared" || stage == L"original_moved" ||
+        stage == L"source_moved" || stage == L"callback_pending") {
+        if (!HasStableIdentity(record.preparedIdentity) || record.preparedPath.empty()) {
+            record.state = FileCommitRecoveryState::IdentityMismatch;
+            AppendDiagnostic(record, L"journal 阶段缺少 prepared identity 或路径");
+            return;
+        }
+        const FileIdentityRecord prepared = QueryFileIdentity(record.preparedPath, false);
+        if (!HasStableIdentity(prepared)) {
+            if (!preparedPublished) {
+                record.state = FileCommitRecoveryState::SourceMissing;
+                AppendDiagnostic(record, L"prepared 对象不存在或身份无法确认");
+                return;
+            }
+        }
+        if (HasStableIdentity(prepared) &&
+            !SameStableFileObject(record.preparedIdentity, prepared)) {
+            record.state = FileCommitRecoveryState::TargetOccupied;
+            AppendDiagnostic(record, L"prepared 路径已有不同对象，未自动处理");
+            return;
+        }
+        if (HasStableIdentity(prepared) &&
+            !MatchesStableVersion(record.preparedIdentity, prepared)) {
+            record.state = FileCommitRecoveryState::IdentityMismatch;
+            AppendDiagnostic(record, L"prepared 对象版本与 journal 不一致");
+            return;
+        }
+    }
+    if (stage == L"prepared") {
+        if (preparedPublished) {
+            record.state = FileCommitRecoveryState::Published;
+            AppendDiagnostic(record, L"prepared 对象已发布但 journal 仍停留在 prepared，拒绝重复恢复");
+        } else if (recoveryMatches && !HasStableIdentity(original)) {
+            record.state = FileCommitRecoveryState::OriginalMoved;
+            AppendDiagnostic(record, L"prepared journal 已确认原对象移入 recovery，等待显式恢复");
+        } else if (HasStableIdentity(original) && !originalMatches) {
+            record.state = FileCommitRecoveryState::TargetOccupied;
+            AppendDiagnostic(record, L"prepared 阶段原路径已有不同对象");
+        } else {
+            record.state = FileCommitRecoveryState::Prepared;
+            AppendDiagnostic(record, L"prepared journal 等待事务继续");
+        }
+        return;
+    }
+    if (stage == L"original_moved" || stage == L"source_moved" ||
+        stage == L"callback_pending") {
+        if (preparedPublished) {
+            record.state = FileCommitRecoveryState::Published;
+            AppendDiagnostic(record, L"prepared 对象已发布但 journal 末标记缺失，拒绝重复恢复");
+        } else if (HasStableIdentity(original) && !originalMatches) {
+            record.state = FileCommitRecoveryState::TargetOccupied;
+            AppendDiagnostic(record, L"恢复目标已有不同对象，拒绝覆盖");
+        } else if (recoveryMatches) {
+            record.state = FileCommitRecoveryState::OriginalMoved;
+            AppendDiagnostic(record, L"原对象仍在恢复路径，等待显式处理");
+        } else {
+            record.state = FileCommitRecoveryState::IdentityMismatch;
+            AppendDiagnostic(record, L"journal 路径与原对象身份不相符");
+        }
+        return;
+    }
+    if (stage == L"published") {
+        if (HasStableIdentity(original) && HasStableIdentity(record.preparedIdentity) &&
+            MatchesStableVersion(record.preparedIdentity, original)) {
+            record.state = FileCommitRecoveryState::Published;
+            AppendDiagnostic(record, L"prepared 对象已发布，等待清理登记");
+        } else if (HasStableIdentity(original) && !originalMatches) {
+            record.state = FileCommitRecoveryState::TargetOccupied;
+            AppendDiagnostic(record, L"published 阶段目标对象身份不符");
+        } else {
+            record.state = FileCommitRecoveryState::IdentityMismatch;
+            AppendDiagnostic(record, L"published 阶段缺少可验证的提交身份");
+        }
+        return;
+    }
+    if (stage == L"recycled") {
+        record.state = FileCommitRecoveryState::Recycled;
+        AppendDiagnostic(record, L"recycle 已标记完成，journal 保留供诊断");
+        return;
+    }
+    if (stage == L"recovered") {
+        record.state = FileCommitRecoveryState::Recovered;
+        AppendDiagnostic(record, L"暂存对象已恢复，journal 保留供诊断");
+        return;
+    }
+    record.state = FileCommitRecoveryState::Unknown;
+    AppendDiagnostic(record, L"未知 journal 阶段，未自动处理");
+}
+
+FileCommitRecoveryRecord ParseCheckpointMappingText(
+    const std::wstring& path,
+    const std::wstring& text,
+    const FileIdentityRecord* protectedMappingIdentity = nullptr) {
+    FileCommitRecoveryRecord record;
+    record.mappingPath = path;
+    record.hasMapping = true;
+    if (protectedMappingIdentity) record.mappingIdentity = *protectedMappingIdentity;
+    std::wstring header;
+    const RecoveryFields fields = ParseRecoveryFields(text, header);
+    if (header != L"QIEWER_CHECKPOINT_MAP_V2") {
+        record.state = FileCommitRecoveryState::Legacy;
+        record.legacy = true;
+        AppendDiagnostic(record, L"未知或 legacy checkpoint 映射，原文件保留");
+        return record;
+    }
+    record.version = 2u;
+    record.originalPath = FieldValue(fields, L"original");
+    record.recoveryPath = FieldValue(fields, L"checkpoint");
+    record.originalIdentity = ParsePersistedIdentity(fields, L"source");
+    record.sourceIdentity = record.originalIdentity;
+    record.checkpointIdentity = ParsePersistedIdentity(fields, L"checkpoint");
+    record.identity = record.checkpointIdentity;
+    FinalizeCheckpointRecord(record);
+    return record;
+}
+
+FileCommitRecoveryRecord ParseCheckpointMapping(
+    const std::wstring& path) {
+    DWORD error = ERROR_SUCCESS;
+    bool tooLarge = false;
+    std::wstring text;
+    if (!ReadBoundedText(path, text, error, tooLarge)) {
+        FileCommitRecoveryRecord record;
+        record.mappingPath = path;
+        record.hasMapping = true;
+        record.state = tooLarge ? FileCommitRecoveryState::Malformed : FileCommitRecoveryState::Unknown;
+        AppendDiagnostic(record, tooLarge ? L"checkpoint 映射超过长度上限，原文件保留" :
+            Win32ErrorText(L"无法读取 checkpoint 映射，原文件保留：", error));
+        return record;
+    }
+    return ParseCheckpointMappingText(path, text, nullptr);
+}
+
+FileCommitRecoveryRecord ParseJournal(
+    const std::wstring& path);
+
+FileCommitRecoveryRecord ParseJournalText(
+    const std::wstring& path,
+    const std::wstring& text,
+    const FileIdentityRecord* protectedJournalIdentity = nullptr) {
+    FileCommitRecoveryRecord record;
+    record.journalPath = path;
+    record.hasJournal = true;
+    if (protectedJournalIdentity) record.journalIdentity = *protectedJournalIdentity;
+    std::wstring framedText;
+    const std::wstring& parsedText = ExtractLatestCompleteJournalFrame(text, framedText)
+        ? framedText : text;
+    std::wstring header;
+    const RecoveryFields fields = ParseRecoveryFields(parsedText, header);
+    const bool replace = header == L"QIEWER_REPLACE_V2" || header == L"QIEWER_REPLACE_V1";
+    const bool recycle = header == L"QIEWER_RECYCLE_V2" || header == L"QIEWER_RECYCLE_V1";
+    if (!replace && !recycle) {
+        record.state = FileCommitRecoveryState::Legacy;
+        record.legacy = true;
+        AppendDiagnostic(record, L"未知或 legacy journal，原文件保留");
+        return record;
+    }
+    record.legacy = header == L"QIEWER_REPLACE_V1" || header == L"QIEWER_RECYCLE_V1";
+    const std::wstring version = FieldValue(fields, L"version");
+    // A V2 header without an explicit version is still legacy/diagnostic.
+    // The recovery API must never infer a writable format from a truncated
+    // or partially flushed record.
+    record.version = 0u;
+    if (!version.empty()) {
+        std::uint64_t parsed = 0u;
+        if (!ParseUnsigned(version, parsed) || parsed > 255u) {
+            record.state = FileCommitRecoveryState::Malformed;
+            AppendDiagnostic(record, L"journal version 无效，原文件保留");
+            return record;
+        }
+        record.version = static_cast<std::uint32_t>(parsed);
+    }
+    record.stage = FieldValue(fields, L"stage");
+    record.originalPath = FieldValue(fields, L"source");
+    record.recoveryPath = replace ? FieldValue(fields, L"recovery") :
+        FieldValue(fields, L"staging");
+    record.preparedPath = replace ? FieldValue(fields, L"prepared") :
+        FieldValue(fields, L"staging");
+    if (record.preparedPath.empty() && replace) record.preparedPath = FieldValue(fields, L"stage");
+    record.originalIdentity = ParsePersistedIdentity(fields, L"original", true);
+    if (!HasStableIdentity(record.originalIdentity))
+        record.originalIdentity = ParsePersistedIdentity(fields, L"source", true);
+    record.preparedIdentity = replace
+        ? ParsePersistedIdentity(fields, L"prepared")
+        : ParsePersistedIdentity(fields, L"staged");
+    if (!HasStableIdentity(record.preparedIdentity))
+        record.preparedIdentity = ParsePersistedIdentity(fields, L"prepared");
+    record.identity = record.originalIdentity;
+    record.sourceIdentity = record.originalIdentity;
+    if (record.version < 2u || record.stage.empty()) record.legacy = true;
+    if (!record.legacy && record.stage.empty()) record.stage = L"unknown";
+    FinalizeJournalRecord(record, record.stage);
+    return record;
+}
+
+FileCommitRecoveryRecord ParseJournal(
+    const std::wstring& path) {
+    FileCommitRecoveryRecord record;
+    record.journalPath = path;
+    record.hasJournal = true;
+    DWORD error = ERROR_SUCCESS;
+    bool tooLarge = false;
+    std::wstring text;
+    if (!ReadBoundedText(path, text, error, tooLarge, true)) {
+        record.state = tooLarge ? FileCommitRecoveryState::Malformed : FileCommitRecoveryState::Unknown;
+        AppendDiagnostic(record, tooLarge ? L"journal 超过长度上限，原文件保留" :
+            Win32ErrorText(L"无法读取 journal，原文件保留：", error));
+        return record;
+    }
+    record.journalIdentity = QueryFileIdentity(path, false);
+    return ParseJournalText(path, text, &record.journalIdentity);
+}
+
+void MergeRecoveryRecord(
+    std::vector<FileCommitRecoveryRecord>& records,
+    FileCommitRecoveryRecord&& incoming) {
+    for (auto& existing : records) {
+        if (existing.originalPath.empty() || incoming.originalPath.empty() ||
+            existing.recoveryPath.empty() || incoming.recoveryPath.empty() ||
+            existing.originalPath != incoming.originalPath ||
+            existing.recoveryPath != incoming.recoveryPath) continue;
+        if (existing.journalPath.empty()) existing.journalPath = incoming.journalPath;
+        if (existing.mappingPath.empty()) existing.mappingPath = incoming.mappingPath;
+        if (existing.preparedPath.empty()) existing.preparedPath = incoming.preparedPath;
+        existing.hasJournal = existing.hasJournal || incoming.hasJournal;
+        existing.hasMapping = existing.hasMapping || incoming.hasMapping;
+        if (HasStableIdentity(incoming.journalIdentity)) existing.journalIdentity = incoming.journalIdentity;
+        if (HasStableIdentity(incoming.originalIdentity)) existing.originalIdentity = incoming.originalIdentity;
+        if (HasStableIdentity(incoming.preparedIdentity)) existing.preparedIdentity = incoming.preparedIdentity;
+        if (HasStableIdentity(incoming.checkpointIdentity)) existing.checkpointIdentity = incoming.checkpointIdentity;
+        if (HasStableIdentity(incoming.mappingIdentity)) existing.mappingIdentity = incoming.mappingIdentity;
+        if (incoming.version != 0u) existing.version = incoming.version;
+        if (!incoming.stage.empty()) existing.stage = incoming.stage;
+        // A merged record is writable only when every contributing artifact
+        // is a recognized non-legacy record.  Do not let a valid-looking map
+        // hide a legacy journal that describes the same paths.
+        existing.legacy = existing.legacy || incoming.legacy;
+        if (existing.state == FileCommitRecoveryState::Unknown ||
+            existing.state == FileCommitRecoveryState::Legacy)
+            existing.state = incoming.state;
+        AppendDiagnostic(existing, incoming.diagnostic);
+        return;
+    }
+    records.push_back(std::move(incoming));
+}
+
+bool IsRecoveryArtifact(const std::wstring& leaf) noexcept {
+    return EndsWithInsensitive(leaf, L".journal") || EndsWithInsensitive(leaf, L".map");
+}
+
+void AddScanDiagnostic(
+    std::vector<FileCommitRecoveryRecord>& records,
+    const std::wstring& path,
+    const std::wstring& diagnostic) {
+    FileCommitRecoveryRecord record;
+    record.journalPath = path;
+    record.state = FileCommitRecoveryState::Malformed;
+    record.diagnostic = diagnostic;
+    records.push_back(std::move(record));
+}
+
+void ScanRecoveryDirectory(
+    const std::wstring& directory,
+    bool includeUndoChild,
+    std::vector<FileCommitRecoveryRecord>& records,
+    std::size_t& entryCount) {
+    if (directory.empty() || directory.size() > kMaxRecoveryPathChars) {
+        AddScanDiagnostic(records, directory, L"recovery 扫描路径超过长度上限");
+        return;
+    }
+    const DWORD attributes = GetFileAttributesW(directory.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        // The optional fallback Undo directory does not exist until a first
+        // checkpoint is created. There is no recovery artifact to announce in
+        // an absent directory. Preserve diagnostics for access/I/O failures.
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            AddScanDiagnostic(records, directory, Win32ErrorText(L"recovery 目录无法读取：", error));
+        return;
+    }
+    if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        AddScanDiagnostic(records, directory, L"recovery 目录不存在或是 reparse point，未递归");
+        return;
+    }
+    // Bound recovery candidates, not unrelated photos in the entered folder.
+    // Filter enumeration also prevents thousands of ordinary files from hiding
+    // a real recovery record beyond the old directory-entry cutoff.
+    const auto enumerate = [&](const wchar_t* wildcard) {
+        const auto pattern = (std::filesystem::path(directory) / wildcard).wstring();
+        WIN32_FIND_DATAW data{};
+        const HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+        if (find == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                AddScanDiagnostic(records, directory, Win32ErrorText(L"recovery 目录枚举失败：", error));
+            return true;
+        }
+        struct FindGuard {
+            HANDLE handle;
+            ~FindGuard() { FindClose(handle); }
+        } findGuard{find};
+        for (;;) {
+            const std::wstring leaf = data.cFileName;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u && IsRecoveryArtifact(leaf)) {
+                if (entryCount >= kMaxRecoveryEntries) {
+                    AddScanDiagnostic(records, directory, L"recovery 目录条目超过上限，剩余条目保留");
+                    return false;
+                }
+                ++entryCount;
+                const std::wstring child = (std::filesystem::path(directory) / leaf).wstring();
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                    // Preserve the existing no-follow rule for artifacts too.
+                } else if (child.size() > kMaxRecoveryPathChars) {
+                    AddScanDiagnostic(records, child, L"recovery 文件路径超过长度上限，原文件保留");
+                } else if (EndsWithInsensitive(leaf, L".map")) {
+                    MergeRecoveryRecord(records, ParseCheckpointMapping(child));
+                } else {
+                    MergeRecoveryRecord(records, ParseJournal(child));
+                }
+            }
+            if (!FindNextFileW(find, &data)) {
+                const DWORD error = GetLastError();
+                if (error != ERROR_NO_MORE_FILES)
+                    AddScanDiagnostic(records, directory, Win32ErrorText(L"recovery 目录枚举失败：", error));
+                return true;
+            }
+        }
+    };
+    if (!enumerate(L"*.journal") || !enumerate(L"*.map")) return;
+    if (includeUndoChild)
+        ScanRecoveryDirectory((std::filesystem::path(directory) / L".qiewer_undo").wstring(),
+            false, records, entryCount);
+}
+
+FileCommitPublishResult RestoreJournalRecovery(
+    const FileCommitRecoveryRecord& record,
+    const FileIdentityRecord& expectedRecovery) {
+    FileCommitPublishResult result;
+    result.recoveryPath = record.recoveryPath;
+    const bool recoverableStage = record.stage == L"prepared" ||
+        record.stage == L"original_moved" ||
+        record.stage == L"source_moved" || record.stage == L"callback_pending";
+    if (!record.hasJournal || record.journalPath.empty() ||
+        record.originalPath.empty() || record.recoveryPath.empty() ||
+        record.legacy || record.version < 2u || !recoverableStage ||
+        !HasStableIdentity(expectedRecovery) ||
+        !HasStableIdentity(record.recoveryIdentity) ||
+        !MatchesStableIdentity(record.recoveryIdentity, expectedRecovery) ||
+        record.state != FileCommitRecoveryState::OriginalMoved ||
+        record.state == FileCommitRecoveryState::TargetOccupied ||
+        record.state == FileCommitRecoveryState::Malformed ||
+        record.state == FileCommitRecoveryState::Legacy) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"恢复记录缺少可验证的 V2 journal 或处于拒绝恢复状态。";
+        return result;
+    }
+    if (!HasStableIdentity(record.journalIdentity)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"journal 身份无法确认，未执行恢复。";
+        return result;
+    }
+
+    // Keep the exact journal object open with write/delete sharing denied.
+    // Every parsed byte and the eventual cleanup decision must refer to this
+    // same object; reopening by path after discovery would accept a replaced
+    // journal or mapping.
+    ScopedFileHandle journal(CreateFileW(
+        record.journalPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (journal.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法保护恢复 journal，未执行恢复：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord currentJournal = QueryFileHandleIdentity(journal.value);
+    if (!MatchesStableIdentity(record.journalIdentity, currentJournal)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"恢复 journal 身份已变化，未执行恢复。";
+        return result;
+    }
+
+    DWORD journalReadError = ERROR_SUCCESS;
+    bool journalTooLarge = false;
+    std::wstring journalText;
+    if (!ReadBoundedTextFromHandle(
+            journal.value, journalText, journalReadError, journalTooLarge, true)) {
+        result.errorCode = journalReadError;
+        result.error = journalTooLarge
+            ? L"恢复 journal 超过长度上限，未执行恢复。"
+            : Win32ErrorText(L"无法读取恢复 journal，未执行恢复：", journalReadError);
+        return result;
+    }
+    const FileCommitRecoveryRecord parsed = ParseJournalText(
+        record.journalPath, journalText, &currentJournal);
+    if (parsed.legacy || parsed.version < 2u ||
+        parsed.stage != record.stage ||
+        parsed.originalPath != record.originalPath ||
+        parsed.recoveryPath != record.recoveryPath ||
+        !HasStableIdentity(parsed.originalIdentity) ||
+        !HasStableIdentity(parsed.preparedIdentity) ||
+        !HasStableIdentity(parsed.recoveryIdentity) ||
+        !MatchesStableIdentity(parsed.journalIdentity, record.journalIdentity) ||
+        !MatchesStableVersion(parsed.originalIdentity, parsed.recoveryIdentity) ||
+        parsed.state != FileCommitRecoveryState::OriginalMoved) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"恢复 journal 内容、阶段或对象版本无法与发现记录相符，未执行恢复。";
+        return result;
+    }
+    const FileIdentityRecord currentRecovery = QueryFileIdentity(record.recoveryPath, false);
+    if (!MatchesStableIdentity(expectedRecovery, currentRecovery) ||
+        !MatchesStableVersion(parsed.originalIdentity, currentRecovery)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"恢复对象身份或版本已变化，未执行恢复。";
+        return result;
+    }
+
+    const DWORD targetAttributes = GetFileAttributesW(record.originalPath.c_str());
+    if (targetAttributes != INVALID_FILE_ATTRIBUTES) {
+        result.errorCode = ERROR_FILE_EXISTS;
+        result.error = L"恢复目标已有占位对象，拒绝覆盖。";
+        return result;
+    }
+    const DWORD targetError = GetLastError();
+    if (targetError != ERROR_FILE_NOT_FOUND && targetError != ERROR_PATH_NOT_FOUND) {
+        result.errorCode = targetError;
+        result.error = Win32ErrorText(L"恢复目标状态无法确认，未执行恢复：", targetError);
+        return result;
+    }
+
+    result = FileCommitTransaction::RestoreCheckpointNew(
+        record.recoveryPath, record.originalPath, expectedRecovery);
+    result.recoveryPath = record.recoveryPath;
+    if (!result.committed) return result;
+
+    // Publishing the copy does not consume the recovery object.  Only the
+    // exact journal object that authorized this recovery is cleaned up.
+    if (!DeleteHandleObject(journal.value, record.journalIdentity)) {
+        result.error = L"恢复副本已发布，但自身 journal 清理失败，journal 已保留。";
+    }
+    return result;
+}
+
 } // namespace
 
 FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     const std::wstring& source,
     const std::wstring& fallbackUndoRoot,
-    const FileIdentityRecord* expectedIdentity) {
+    const FileIdentityRecord* expectedIdentity,
+    const std::function<bool()>& shouldCancel) {
     FileCommitBackupResult result;
-    if (source.empty() || GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        result.error = L"源文件不存在，无法建立撤销备份。";
-        return result;
-    }
-    const FileIdentityRecord identity = QueryFileIdentity(source);
-    if (!identity.valid) {
-        result.error = L"无法确认源文件身份，未建立撤销备份。";
-        return result;
-    }
-    if (expectedIdentity && expectedIdentity->valid &&
-        !SameFileIdentity(*expectedIdentity, identity)) {
-        result.error = L"原文件已变化，未建立撤销备份。";
+    if (source.empty()) {
+        result.error = L"源文件路径无效，未建立撤销备份。";
         return result;
     }
 
-    std::uint64_t fingerprint = 0u;
-    const bool haveFingerprint = QueryQuickFingerprint(source, fingerprint);
-    const auto verifyTransition = [&](const std::wstring& backup) {
-        const FileIdentityRecord after = QueryFileIdentity(source);
-        if (!SameFileIdentityIgnoringChangeTime(identity, after)) {
-            DeleteFileW(backup.c_str());
+    // Deny write and delete sharing for the lifetime of the physical copy.
+    // Any already-open writer makes this open fail rather than producing a
+    // mutable or torn Undo checkpoint. The read lease also pins the pathname.
+    ScopedFileHandle sourceHandle(CreateFileW(
+        source.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (sourceHandle.value == INVALID_HANDLE_VALUE) {
+        result.error = Win32ErrorText(
+            L"无法独占读取源文件（可能正在被其他程序编辑），未建立撤销备份。Windows 错误代码：",
+            GetLastError());
+        return result;
+    }
+    if (!IsRegularFileHandle(sourceHandle.value)) {
+        result.error = L"撤销备份源不是普通文件或是 reparse 对象，未建立撤销备份。";
+        return result;
+    }
+    const FileIdentityRecord identity = QueryFileHandleIdentity(sourceHandle.value);
+    if (!identity.valid || !identity.hasStableFileId ||
+        (expectedIdentity && expectedIdentity->valid &&
+         !SameFileIdentity(*expectedIdentity, identity))) {
+        result.error = L"无法确认未变化的源文件身份，未建立撤销备份。";
+        return result;
+    }
+
+    bool cancellationRequested = false;
+    const auto tryIndependentCopy = [&](const std::filesystem::path& directory) {
+        // Keep space available for unrelated user/system writes. This is only
+        // a preflight reserve, not a substitute for handling ERROR_DISK_FULL.
+        constexpr std::uint64_t kFreeSpaceReserve = 128ull * 1024ull * 1024ull;
+        ULARGE_INTEGER freeBytes{};
+        if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr) ||
+            identity.fileSize > (std::numeric_limits<std::uint64_t>::max)() - kFreeSpaceReserve ||
+            freeBytes.QuadPart < identity.fileSize + kFreeSpaceReserve) {
+            result.error = L"磁盘可用空间不足以安全创建独立撤销副本（需为其他写入预留空间）。";
             return false;
         }
-        if (haveFingerprint) {
-            std::uint64_t afterFingerprint = 0u;
-            if (!QueryQuickFingerprint(source, afterFingerprint) || afterFingerprint != fingerprint) {
-                DeleteFileW(backup.c_str());
-                return false;
-            }
+        const std::wstring ready = (directory / UniqueBackupLeaf()).wstring();
+        // Reuse the protected source handle held by CreateUndoCheckpoint.  The
+        // copy must not reopen `source` by pathname after this identity check.
+        const FileCommitPublishResult published = CopyHandleToNewSibling(
+            sourceHandle.value, identity, ready, shouldCancel);
+        if (!published.committed) {
+            cancellationRequested = published.errorCode == ERROR_CANCELLED;
+            result.error = published.error.empty()
+                ? L"无法创建独立撤销副本。" : published.error;
+            return false;
         }
-        result.backupPath = backup;
-        result.sourceIdentity = after;
+        const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle.value);
+        const FileIdentityRecord pathAfter = QueryFileIdentity(source);
+        const FileIdentityRecord& copyIdentity = published.committedIdentity;
+        const bool valid = copyIdentity.valid && copyIdentity.hasStableFileId &&
+            copyIdentity.fileSize == identity.fileSize &&
+            !SameStableFileObject(copyIdentity, identity) &&
+            SameFileIdentity(identity, sourceAfter) &&
+            SameFileIdentity(identity, pathAfter);
+        if (!valid) {
+            // Only delete the actual checkpoint we just created, never a
+            // third-party object that may occupy its pathname.
+            DeleteOwnedFile(ready, copyIdentity);
+            result.error = L"复制期间源文件或撤销副本身份无法验证，未建立撤销备份。";
+            return false;
+        }
+        const std::wstring mappingPath = ready + L".map";
+        std::wstring mapping = L"QIEWER_CHECKPOINT_MAP_V2\r\nversion=2\r\noriginal=" +
+            source + L"\r\ncheckpoint=" + ready + L"\r\n";
+        AppendPersistedIdentity(mapping, L"source", sourceAfter);
+        AppendPersistedIdentity(mapping, L"checkpoint", copyIdentity);
+        FileIdentityRecord mappingIdentity;
+        DWORD mappingError = ERROR_SUCCESS;
+        if (!CreateFlushedTextFile(
+                mappingPath, mapping, mappingIdentity, mappingError)) {
+            // The mapping is part of the durable checkpoint contract.  Keep
+            // both objects for read-only discovery when its write/flush is
+            // uncertain; a caller must not treat this failed result as an
+            // owned, restorable checkpoint or delete either path by name.
+            result.backupPath = ready;
+            result.mappingPath = mappingPath;
+            result.sourceIdentity = sourceAfter;
+            result.checkpointIdentity = copyIdentity;
+            result.mappingIdentity = mappingIdentity;
+            result.error = Win32ErrorText(
+                L"撤销备份映射未能持久化，checkpoint 与映射已保留供只读发现：", mappingError);
+            return false;
+        }
+        result.backupPath = ready;
+        result.mappingPath = mappingPath;
+        result.sourceIdentity = sourceAfter;
+        result.checkpointIdentity = copyIdentity;
+        result.mappingIdentity = mappingIdentity;
+        result.error.clear();
         return true;
     };
 
     const std::filesystem::path sourceFolder = std::filesystem::path(source).parent_path();
     const std::filesystem::path siblingRoot = sourceFolder / L".qiewer_undo";
-    std::error_code siblingError;
-    const bool createdSiblingRoot = std::filesystem::create_directory(siblingRoot, siblingError);
-    siblingError.clear();
-    const bool siblingRootIsDirectory = std::filesystem::is_directory(siblingRoot, siblingError);
-    if (!siblingError && siblingRootIsDirectory) {
-        CleanupStaleSiblingBackups(siblingRoot);
+    std::error_code directoryError;
+    const bool createdSiblingRoot = std::filesystem::create_directory(siblingRoot, directoryError);
+    directoryError.clear();
+    if (std::filesystem::is_directory(siblingRoot, directoryError) && !directoryError) {
         if (createdSiblingRoot) {
             const DWORD attributes = GetFileAttributesW(siblingRoot.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_HIDDEN) == 0u) {
                 SetFileAttributesW(siblingRoot.c_str(), attributes | FILE_ATTRIBUTE_HIDDEN);
             }
         }
-        const std::filesystem::path sibling = siblingRoot / UniqueBackupLeaf();
-        if (CopyFileW(source.c_str(), sibling.c_str(), TRUE)) {
-            if (verifyTransition(sibling.wstring())) return result;
-            result.error = L"建立撤销备份后检测到源文件变化。";
-            return result;
-        }
-        if (createdSiblingRoot) {
-            std::error_code cleanupError;
-            std::filesystem::remove(siblingRoot, cleanupError);
-        }
+        if (tryIndependentCopy(siblingRoot)) return result;
+        if (cancellationRequested) return result;
     }
 
-    if (fallbackUndoRoot.empty()) {
-        result.error = L"当前文件系统不支持快速撤销备份。";
-        return result;
+    // A fallback root may be on another volume. Its backup is still a real
+    // copy, never a hard link. The exclusive source lease remains held.
+    if (!fallbackUndoRoot.empty()) {
+        const std::filesystem::path fallbackRoot(fallbackUndoRoot);
+        std::error_code fallbackError;
+        std::filesystem::create_directories(fallbackRoot, fallbackError);
+        if (!fallbackError && tryIndependentCopy(fallbackRoot)) return result;
+        if (cancellationRequested) return result;
     }
-    const std::filesystem::path root(fallbackUndoRoot);
-    std::error_code error;
-    std::filesystem::create_directories(root, error);
-    if (error) {
-        result.error = L"无法创建撤销备份目录。";
-        return result;
-    }
-    const std::filesystem::path output = root /
-        (std::filesystem::path(source).filename().wstring() + L"." + UniqueBackupLeaf());
-    if (!CopyFileW(source.c_str(), output.c_str(), TRUE)) {
-        result.error = Win32ErrorText(L"无法复制撤销备份，Windows 错误代码：", GetLastError());
-        return result;
-    }
-    if (!verifyTransition(output.wstring())) {
-        result.error = L"建立撤销备份后检测到源文件变化。";
-        return result;
-    }
+    if (result.error.empty()) result.error = L"无法为当前文件建立独立撤销备份。";
     return result;
 }
 
-void FileCommitTransaction::DeleteUndoCheckpoint(const std::wstring& backup) noexcept {
-    if (backup.empty()) return;
-    DeleteFileW(backup.c_str());
-    const std::filesystem::path parent = std::filesystem::path(backup).parent_path();
-    if (_wcsicmp(parent.filename().c_str(), L".qiewer_undo") == 0) {
-        std::error_code error;
-        std::filesystem::remove(parent, error);
+bool FileCommitTransaction::DeleteUndoCheckpoint(
+    const std::wstring& backup,
+    const FileIdentityRecord& expectedCheckpoint) noexcept {
+    try {
+        if (backup.empty() || !HasStableIdentity(expectedCheckpoint)) return false;
+        // Protect and validate the private mapping before consuming the
+        // checkpoint.  A foreign file placed at the derived .map name must
+        // never become deletion authority merely because the checkpoint path
+        // itself still matches.
+        const std::wstring mappingPath = backup + L".map";
+        ScopedFileHandle mapping(CreateFileW(
+            mappingPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_HIDDEN, nullptr));
+        if (mapping.value != INVALID_HANDLE_VALUE) {
+            const FileIdentityRecord mappingIdentity = QueryFileHandleIdentity(mapping.value);
+            if (!HasStableIdentity(mappingIdentity)) return false;
+            DWORD readError = ERROR_SUCCESS;
+            bool tooLarge = false;
+            std::wstring mappingText;
+            if (!ReadBoundedTextFromHandle(
+                    mapping.value, mappingText, readError, tooLarge)) return false;
+            const FileCommitRecoveryRecord mapped = ParseCheckpointMappingText(
+                mappingPath, mappingText, &mappingIdentity);
+            if (mapped.legacy || mapped.state == FileCommitRecoveryState::Malformed ||
+                mapped.recoveryPath != backup ||
+                !HasStableIdentity(mapped.checkpointIdentity) ||
+                !MatchesStableIdentity(mapped.checkpointIdentity, expectedCheckpoint)) {
+                return false;
+            }
+            if (!DeleteOwnedFile(backup, expectedCheckpoint)) return false;
+            return DeleteHandleObject(mapping.value, mappingIdentity);
+        }
+        const DWORD mappingError = GetLastError();
+        if (mappingError != ERROR_FILE_NOT_FOUND && mappingError != ERROR_PATH_NOT_FOUND)
+            return false;
+        if (!DeleteOwnedFile(backup, expectedCheckpoint)) return false;
+        const std::filesystem::path parent = std::filesystem::path(backup).parent_path();
+        if (_wcsicmp(parent.filename().c_str(), L".qiewer_undo") == 0) {
+            std::error_code error;
+            std::filesystem::remove(parent, error);
+        }
+        return true;
+    } catch (...) {
+        return false;
     }
+}
+
+bool FileCommitTransaction::DeleteOwnedFile(
+    const std::wstring& path,
+    const FileIdentityRecord& expectedIdentity) noexcept {
+    if (path.empty() || !expectedIdentity.valid || !expectedIdentity.hasStableFileId) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    ScopedFileHandle file(OpenExclusiveDeleteHandle(path));
+    if (file.value == INVALID_HANDLE_VALUE) return false;
+    return DeleteHandleObject(file.value, expectedIdentity);
+}
+
+FileCommitPublishResult FileCommitTransaction::RestoreCheckpointNew(
+    const std::wstring& checkpoint,
+    const std::wstring& destination,
+    const FileIdentityRecord& expectedCheckpoint) {
+    FileCommitPublishResult result;
+    if (checkpoint.empty() || destination.empty() ||
+        !HasStableIdentity(expectedCheckpoint)) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"撤销备份、身份或目标路径无效。";
+        return result;
+    }
+    // This handle is the source of every ReadFile. Never reopen checkpoint
+    // by pathname for the data copy (rename/alias races).
+    ScopedFileHandle source(CreateFileW(
+        checkpoint.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr));
+    if (source.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法保护撤销备份。Windows 错误代码：", result.errorCode);
+        return result;
+    }
+    if (!IsRegularFileHandle(source.value)) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = L"撤销备份不是普通文件或是 reparse 对象，拒绝恢复。";
+        return result;
+    }
+    const FileIdentityRecord before = QueryFileHandleIdentity(source.value);
+    if (!before.valid || !before.hasStableFileId) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"撤销备份缺少稳定文件身份。";
+        return result;
+    }
+    if (!MatchesStableIdentity(expectedCheckpoint, before)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"撤销备份对象身份或内容版本已变化，拒绝恢复。";
+        return result;
+    }
+    return CopyHandleToNewSibling(source.value, before, destination);
+}
+
+std::vector<FileCommitRecoveryRecord> FileCommitTransaction::DiscoverRecovery(
+    const std::wstring& directory) {
+    std::vector<FileCommitRecoveryRecord> records;
+    try {
+        std::size_t entryCount = 0u;
+        ScanRecoveryDirectory(directory, true, records, entryCount);
+    } catch (...) {
+        AddScanDiagnostic(records, directory, L"recovery 发现过程发生异常，未知文件保留");
+    }
+    return records;
+}
+
+FileCommitPublishResult FileCommitTransaction::RestoreRecoveredCheckpoint(
+    const FileCommitRecoveryRecord& record,
+    const FileIdentityRecord& expectedCheckpoint) {
+    if (!record.hasMapping && record.hasJournal) {
+        return RestoreJournalRecovery(record, expectedCheckpoint);
+    }
+    FileCommitPublishResult result;
+    result.recoveryPath = record.recoveryPath;
+    if (!record.hasMapping || record.mappingPath.empty() ||
+        record.mappingPath != record.recoveryPath + L".map" ||
+        record.originalPath.empty() || record.recoveryPath.empty() ||
+        !HasStableIdentity(expectedCheckpoint) || record.legacy ||
+        record.state == FileCommitRecoveryState::TargetOccupied ||
+        record.state == FileCommitRecoveryState::Malformed ||
+        record.state == FileCommitRecoveryState::Legacy) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"恢复记录缺少可验证的 checkpoint 映射或处于拒绝恢复状态。";
+        return result;
+    }
+    if (HasStableIdentity(record.checkpointIdentity) &&
+        !MatchesStableIdentity(record.checkpointIdentity, expectedCheckpoint)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"调用方提供的 checkpoint 身份与发现记录不一致。";
+        return result;
+    }
+
+    // Hold the mapping object with write/delete sharing denied.  Every byte
+    // parsed below and the later cleanup decision then refer to this same
+    // object; a second pathname open could otherwise accept an attacker or a
+    // concurrent writer's replacement between validation and publication.
+    ScopedFileHandle mapping(CreateFileW(
+        record.mappingPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_HIDDEN, nullptr));
+    if (mapping.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法保护 checkpoint 映射，未执行恢复：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord currentMapping = QueryFileHandleIdentity(mapping.value);
+    if (!HasStableIdentity(record.mappingIdentity) ||
+        !MatchesStableIdentity(record.mappingIdentity, currentMapping)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"checkpoint 映射身份已变化，未执行恢复。";
+        return result;
+    }
+    DWORD mappingReadError = ERROR_SUCCESS;
+    bool mappingTooLarge = false;
+    std::wstring mappingText;
+    if (!ReadBoundedTextFromHandle(
+            mapping.value, mappingText, mappingReadError, mappingTooLarge)) {
+        result.errorCode = mappingReadError;
+        result.error = mappingTooLarge
+            ? L"checkpoint 映射超过长度上限，未执行恢复。"
+            : Win32ErrorText(L"无法读取 checkpoint 映射，未执行恢复：", mappingReadError);
+        return result;
+    }
+    const FileCommitRecoveryRecord mapped = ParseCheckpointMappingText(
+        record.mappingPath, mappingText, &currentMapping);
+    if (mapped.state == FileCommitRecoveryState::Malformed || mapped.legacy ||
+        mapped.originalPath != record.originalPath ||
+        mapped.recoveryPath != record.recoveryPath ||
+        !HasStableIdentity(mapped.sourceIdentity) ||
+        !HasStableIdentity(mapped.checkpointIdentity) ||
+        !MatchesStableIdentity(mapped.checkpointIdentity, expectedCheckpoint)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"checkpoint 映射内容与期望身份或路径不一致，未执行恢复。";
+        return result;
+    }
+
+    const DWORD targetAttributes = GetFileAttributesW(record.originalPath.c_str());
+    if (targetAttributes != INVALID_FILE_ATTRIBUTES) {
+        result.errorCode = ERROR_FILE_EXISTS;
+        result.error = L"恢复目标已有占位对象，拒绝覆盖。";
+        return result;
+    }
+    const DWORD targetError = GetLastError();
+    if (targetError != ERROR_FILE_NOT_FOUND && targetError != ERROR_PATH_NOT_FOUND) {
+        result.errorCode = targetError;
+        result.error = Win32ErrorText(L"恢复目标状态无法确认，未执行恢复：", targetError);
+        return result;
+    }
+
+    result = RestoreCheckpointNew(
+        record.recoveryPath, record.originalPath, expectedCheckpoint);
+    result.recoveryPath = record.recoveryPath;
+    if (!result.committed) return result;
+
+    // Publication succeeded while the validated mapping handle remained
+    // protected.  Delete only that original object through the same handle;
+    // the checkpoint itself is deliberately retained for a later explicit
+    // identity-bound cleanup.
+    if (!DeleteHandleObject(mapping.value, record.mappingIdentity))
+        result.error = L"恢复已发布，但自身 checkpoint 映射清理失败，映射已保留。";
+    return result;
 }
 
 FileCommitPublishResult FileCommitTransaction::ReplaceSource(
@@ -436,242 +2172,201 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     const std::wstring& stagedPath,
     const FileIdentityRecord* expectedIdentity,
     bool preserveTimes,
-    const FileIdentityRecord* expectedStageIdentity) {
+    const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
+    if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
     if (source.empty() || stagedPath.empty() || !expectedIdentity ||
         !expectedIdentity->valid || !expectedIdentity->hasStableFileId) {
         result.errorCode = ERROR_INVALID_PARAMETER;
-        if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"提交前需要稳定的源文件身份。");
+        result.error = L"原位保存缺少源文件稳定版本身份，未覆盖任何文件。";
         return result;
     }
 
-    // Denying write/delete sharing excludes both existing writers and future
-    // path replacement for the entire object-bound transition. Never fall back
-    // to a path-based replace if this lock cannot be acquired.
-    ScopedFileHandle original(CreateFileW(source.c_str(),
-        DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    // Both open handles reject external write/delete sharing while the
+    // transaction moves the exact objects, not pathnames checked earlier.
+    ScopedFileHandle original(OpenExclusiveDeleteHandle(source, GENERIC_READ));
     if (original.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
-        bool retained = false;
-        TryDeleteExpectedStage(stagedPath, expectedStageIdentity, retained);
-        if (retained) RetainStagePathNoThrow(result, stagedPath);
-        SetWin32PublishErrorNoThrow(
-            result, L"无法锁定源文件进行提交。Windows 错误代码：", result.errorCode);
+        result.error = Win32ErrorText(L"无法锁定原始文件对象：", result.errorCode);
         return result;
     }
-    ScopedFileHandle stage(CreateFileW(stagedPath.c_str(),
-        DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
-        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    const FileIdentityRecord before = QueryFileHandleIdentity(original.value);
+    if (!SameStableFileObject(*expectedIdentity, before) ||
+        !SameFileIdentity(*expectedIdentity, before)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"源文件的实际对象或版本已变更，拒绝覆盖。";
+        return result;
+    }
+
+    ScopedFileHandle stage(CreateFileW(
+        stagedPath.c_str(),
+        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (stage.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
-        RetainStagePathNoThrow(result, stagedPath);
-        SetWin32PublishErrorNoThrow(
-            result, L"无法锁定本次暂存文件。Windows 错误代码：", result.errorCode);
+        result.error = Win32ErrorText(L"无法保护暂存对象：", result.errorCode);
         return result;
     }
-    const auto discardStage = [&]() {
-        FILE_DISPOSITION_INFO disposition{TRUE};
-        // Delete the held object, never whatever might now resolve at a path.
-        if (!SetFileInformationByHandle(stage.value, FileDispositionInfo,
-                &disposition, sizeof(disposition))) {
-            RetainStagePathNoThrow(result, stagedPath);
+    FileIdentityRecord prepared = QueryFileHandleIdentity(stage.value);
+    if (!prepared.valid || !prepared.hasStableFileId ||
+        SameStableFileObject(before, prepared) ||
+        (expectedStaged && (!expectedStaged->valid || !expectedStaged->hasStableFileId ||
+            !SameFileIdentity(*expectedStaged, prepared)))) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"暂存对象身份不可用或与原文件共享对象，拒绝覆盖。";
+        return result;
+    }
+
+    DWORD metadataError = ERROR_SUCCESS;
+    ScopedFileHandle originalZone, stagedZone;
+    const bool metadataReady = PinZoneIdentifier(original.value, originalZone, GENERIC_READ, metadataError) &&
+        ValidateReplaceMetadataBase(original.value, stage.value, metadataError) &&
+        PreserveReplacementMetadata(original.value, stage.value, preserveTimes, metadataError) &&
+        PreserveZoneIdentifier(original.value, stage.value, metadataError) &&
+        PinZoneIdentifier(stage.value, stagedZone, GENERIC_READ | GENERIC_WRITE, metadataError) &&
+        (stagedZone.value == INVALID_HANDLE_VALUE || FlushFileBuffers(stagedZone.value)) &&
+        ValidateReplaceMetadata(original.value, stage.value, metadataError);
+    const auto metadataStage = QueryFileHandleIdentity(stage.value);
+    if (SameStableFileObject(prepared, metadataStage)) result.retainedStagedIdentity = metadataStage;
+    if (!metadataReady) {
+        result.errorCode = metadataError == ERROR_SUCCESS ? ERROR_INVALID_DATA : metadataError;
+        result.error = L"原文件与暂存对象的只读、硬链接、附加数据流或所有者/DACL 元数据不满足安全替换条件。";
+        return result;
+    }
+
+    const auto preparedAfterMetadata = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(prepared, preparedAfterMetadata) ||
+        prepared.fileSize != preparedAfterMetadata.fileSize) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"保留来源信息后的暂存对象身份或大小发生变化。";
+        return result;
+    }
+    prepared = preparedAfterMetadata;
+
+    if (!MatchesStableIdentity(before, QueryFileHandleIdentity(original.value))) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"元数据准备期间源文件版本发生变化，未覆盖原文件。";
+        return result;
+    }
+
+    // Persist recovery intent BEFORE moving the original. A crash between
+    // these two handle renames leaves the original object in the recorded
+    // recovery path. Do not infer success from the destination pathname.
+    static std::atomic<std::uint64_t> transactionSequence{0u};
+    const std::filesystem::path parent = std::filesystem::path(source).parent_path();
+    std::wstring recoveryPath, journalPath;
+    ScopedFileHandle journal;
+    for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
+        const std::wstring token = std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(transactionSequence.fetch_add(1u, std::memory_order_relaxed));
+        recoveryPath = (parent / (L".qiewer_replace_" + token + L".recovery")).wstring();
+        journalPath = (parent / (L".qiewer_replace_" + token + L".journal")).wstring();
+        journal.reset(CreateFileW(journalPath.c_str(), GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr));
+        if (journal.value != INVALID_HANDLE_VALUE) break;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+            result.errorCode = error;
+            result.error = Win32ErrorText(L"无法建立恢复责任记录：", error);
+            return result;
         }
+    }
+    if (journal.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = ERROR_ALREADY_EXISTS;
+        result.error = L"无法取得唯一恢复事务记录名。";
+        return result;
+    }
+    const auto disposition = [](HANDLE object) {
+        FILE_DISPOSITION_INFO info{};
+        info.DeleteFile = TRUE;
+        return SetFileInformationByHandle(object, FileDispositionInfo,
+            &info, sizeof(info)) != FALSE;
     };
-    const FileIdentityRecord originalIdentity = QueryFileHandleIdentity(original.value);
-    const FileIdentityRecord stageIdentity = QueryFileHandleIdentity(stage.value);
-    if (expectedStageIdentity && !SameFileIdentity(*expectedStageIdentity, stageIdentity)) {
-        result.errorCode = ERROR_INVALID_DATA;
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"暂存路径上的对象已变化，未触碰该对象或源文件。");
+    const auto clearJournal = [&]() { return disposition(journal.value); };
+    const auto journalText = [&](const wchar_t* stage,
+        const FileIdentityRecord* committed) {
+        std::wstring text = L"QIEWER_REPLACE_V2\r\nversion=2\r\nstage=" +
+            std::wstring(stage ? stage : L"unknown") + L"\r\nsource=" + source +
+            L"\r\nrecovery=" + recoveryPath + L"\r\nprepared=" + stagedPath + L"\r\n";
+        AppendPersistedIdentity(text, L"original", before);
+        AppendPersistedIdentity(text, L"prepared", prepared);
+        if (committed) AppendPersistedIdentity(text, L"committed", *committed);
+        return text;
+    };
+    DWORD journalError = ERROR_SUCCESS;
+    if (!AppendFlushedJournalFrame(
+            journal.value, journalText(L"prepared", nullptr), journalError)) {
+        result.errorCode = journalError == ERROR_SUCCESS ? ERROR_WRITE_FAULT : journalError;
+        result.error = L"持久恢复记录写入失败，未移动或覆盖原文件。";
+        clearJournal();
         return result;
     }
-    if (!SameFileIdentity(*expectedIdentity, originalIdentity) ||
-        !stageIdentity.valid || !stageIdentity.hasStableFileId ||
-        SameStableFileObject(originalIdentity, stageIdentity) ||
-        originalIdentity.volumeSerialNumber != stageIdentity.volumeSerialNumber) {
-        result.errorCode = ERROR_INVALID_DATA;
-        result.error = L"源文件身份已变化、暂存对象无效或不在同一卷，未提交。";
-        discardStage();
-        return result;
-    }
+    bool journalUpdateFailed = false;
 
-    BY_HANDLE_FILE_INFORMATION sourceInfo{}, stageInfo{};
-    if (!GetFileInformationByHandle(original.value, &sourceInfo) ||
-        !GetFileInformationByHandle(stage.value, &stageInfo)) {
-        result.errorCode = GetLastError();
-        result.error = L"无法读取提交对象属性。";
-        discardStage();
+    DWORD renameError = ERROR_SUCCESS;
+    if (!RenameFileHandleWithoutReplacement(original.value, recoveryPath, renameError)) {
+        result.errorCode = renameError;
+        result.error = Win32ErrorText(L"无法安全移动原件，原路径未提交：", renameError);
+        clearJournal();
         return result;
     }
-    // These attributes require filesystem-specific merge semantics. Refuse
-    // rather than silently dropping metadata or following a reparse target.
-    constexpr DWORD unsupported = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
-        FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_READONLY;
-    if ((sourceInfo.dwFileAttributes & unsupported) != 0u ||
-        (stageInfo.dwFileAttributes & unsupported) != 0u) {
-        result.errorCode = ERROR_NOT_SUPPORTED;
-        result.error = L"当前对象包含只读、重解析、压缩或加密属性，安全覆盖不支持该文件。";
-        discardStage();
-        return result;
+    if (!AppendFlushedJournalFrame(
+            journal.value, journalText(L"original_moved", nullptr), journalError)) {
+        journalUpdateFailed = true;
     }
-    WIN32_FIND_STREAM_DATA streamData{};
-    HANDLE streamSearch = FindFirstStreamW(source.c_str(), FindStreamInfoStandard, &streamData, 0);
-    bool supportedStreams = true;
-    if (streamSearch != INVALID_HANDLE_VALUE) {
-        do {
-            if (wcscmp(streamData.cStreamName, L"::$DATA") != 0) supportedStreams = false;
-        } while (FindNextStreamW(streamSearch, &streamData));
-        const DWORD enumerationError = GetLastError();
-        FindClose(streamSearch);
-        if (enumerationError != ERROR_HANDLE_EOF) supportedStreams = false;
-    } else if (GetLastError() != ERROR_HANDLE_EOF) {
-        supportedStreams = false;
-    }
-    if (!supportedStreams) {
-        result.errorCode = ERROR_NOT_SUPPORTED;
-        result.error = L"源文件包含附加数据流或无法确认其数据流，已保留原文件。";
-        discardStage();
-        return result;
-    }
-
-    // Preserve ordinary DOS attributes by handle as well as permissions/times.
-    // Filesystem-specific storage attributes cannot be safely recreated here.
-    constexpr DWORD supportedAttributes = FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE |
-        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED |
-        FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
-    if ((sourceInfo.dwFileAttributes & ~supportedAttributes) !=
-        (stageInfo.dwFileAttributes & ~supportedAttributes)) {
-        result.errorCode = ERROR_NOT_SUPPORTED;
-        result.error = L"源文件包含尚不支持的存储属性，已保留原文件。";
-        discardStage();
-        return result;
-    }
-    FILE_BASIC_INFO preservedAttributes{};
-    preservedAttributes.FileAttributes = sourceInfo.dwFileAttributes & supportedAttributes;
-    if (!preservedAttributes.FileAttributes) preservedAttributes.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-    if (!SetFileInformationByHandle(stage.value, FileBasicInfo,
-            &preservedAttributes, sizeof(preservedAttributes))) {
-        result.errorCode = GetLastError();
-        result.error = L"无法保留源文件属性，未提交。";
-        discardStage();
-        return result;
-    }
-
-    DWORD securityBytes = 0u;
-    GetKernelObjectSecurity(original.value, DACL_SECURITY_INFORMATION, nullptr, 0u, &securityBytes);
-    std::vector<BYTE> security(securityBytes);
-    SECURITY_DESCRIPTOR_CONTROL securityControl{};
-    DWORD securityRevision = 0u;
-    if (security.empty() || !GetKernelObjectSecurity(original.value, DACL_SECURITY_INFORMATION,
-            security.data(), securityBytes, &securityBytes) ||
-        !GetSecurityDescriptorControl(security.data(), &securityControl, &securityRevision) ||
-        !SetKernelObjectSecurity(stage.value, DACL_SECURITY_INFORMATION |
-            ((securityControl & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION :
-                UNPROTECTED_DACL_SECURITY_INFORMATION), security.data()) ||
-        !SetFileTime(stage.value, &sourceInfo.ftCreationTime,
-            preserveTimes ? &sourceInfo.ftLastAccessTime : nullptr,
-            preserveTimes ? &sourceInfo.ftLastWriteTime : nullptr)) {
-        result.errorCode = GetLastError();
-        result.error = L"无法保留源文件访问权限或时间，未提交。";
-        discardStage();
-        return result;
-    }
-
-    DWORD stageSecurityBytes = 0u;
-    GetKernelObjectSecurity(stage.value, DACL_SECURITY_INFORMATION, nullptr, 0u, &stageSecurityBytes);
-    std::vector<BYTE> verifiedSecurity(stageSecurityBytes);
-    SECURITY_DESCRIPTOR_CONTROL verifiedControl{};
-    DWORD verifiedRevision = 0u;
-    if (verifiedSecurity.empty() || !GetKernelObjectSecurity(stage.value, DACL_SECURITY_INFORMATION,
-            verifiedSecurity.data(), stageSecurityBytes, &stageSecurityBytes) ||
-        !GetSecurityDescriptorControl(verifiedSecurity.data(), &verifiedControl, &verifiedRevision) ||
-        (verifiedControl & SE_DACL_PROTECTED) != (securityControl & SE_DACL_PROTECTED)) {
-        result.errorCode = ERROR_INVALID_SECURITY_DESCR;
-        SetPublishErrorNoThrow(result, L"Cannot preserve source DACL inheritance protection; source retained.");
-        discardStage();
-        return result;
-    }
-
-    // All result strings needed on success are allocated before moving either
-    // object. The old object stays locked at its unique recovery name until
-    // the new object is published without replacement.
-    const std::wstring destination = std::filesystem::absolute(source).wstring();
-    result.committedPath = source;
-    static std::atomic<std::uint64_t> replacementSequence{0u};
-    DWORD error = ERROR_SUCCESS;
-    bool moved = false;
-    for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
-        result.recoveryPath = RecycleStagingPath(destination,
-            replacementSequence.fetch_add(1u, std::memory_order_relaxed));
-        bool renamed = false;
-        try {
-            renamed = RenameFileHandleWithoutReplacement(original.value, result.recoveryPath, error);
-        } catch (...) {
-            result.recoveryPath.clear();
-            result.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-            SetPublishErrorNoThrow(result, L"无法分配源文件恢复路径，未提交。");
-            discardStage();
-            return result;
-        }
-        if (renamed) {
-            moved = true;
-            break;
-        }
-        if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
-    }
-    if (!moved) {
-        result.recoveryPath.clear();
-        result.errorCode = error;
-        result.error = Win32ErrorText(L"无法暂存原文件，未提交。Windows 错误代码：", error);
-        discardStage();
-        return result;
-    }
-    bool published = false;
-    try {
-        published = RenameFileHandleWithoutReplacement(stage.value, destination, error);
-    } catch (...) {
-        // The old object has already moved.  Keep both the recovery name and
-        // the unconsumed stage visible if allocation fails before the second
-        // handle-bound rename can be attempted.
-        result.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"无法分配新文件发布路径，原文件恢复副本与暂存文件均已保留。");
-        return result;
-    }
-    if (!published) {
-        result.errorCode = error;
-        DWORD recoveryError = ERROR_SUCCESS;
-        bool restored = false;
-        try {
-            restored = RenameFileHandleWithoutReplacement(original.value, destination, recoveryError);
-        } catch (...) {
-            result.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-            RetainStagePathNoThrow(result, stagedPath);
-            SetRecoveryPublishErrorNoThrow(result);
-            return result;
-        }
+    if (!journalUpdateFailed) DelayAfterOriginalMovedForControlledTest();
+    if (!RenameFileHandleWithoutReplacement(stage.value, source, renameError)) {
+        // A competing file may have occupied source. NEVER use replace-existing
+        // for rollback or publication, and never delete the competing object.
+        DWORD restoreError = ERROR_SUCCESS;
+        const bool restored = RenameFileHandleWithoutReplacement(
+            original.value, source, restoreError);
         if (restored) {
-            result.recoveryPath.clear();
-            SetPublishErrorNoThrow(result, L"新文件未能发布，原文件已恢复。");
+            clearJournal();
+            result.errorCode = renameError;
+            result.error = Win32ErrorText(L"目标被占用或发布失败，原件已无覆盖恢复：", renameError);
         } else {
-            SetRecoveryPublishErrorNoThrow(result);
+            result.errorCode = restoreError;
+            result.recoveryPath = recoveryPath;
+            result.error = L"发布失败且原路径被占用；原文件和持久事务记录保留于：" +
+                recoveryPath + L"；" + journalPath;
         }
-        discardStage();
         return result;
     }
+
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(prepared, committed)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.recoveryPath = recoveryPath;
+        result.error = L"发布结果无法确认，未销毁原文件恢复件：" + recoveryPath +
+            L"；事务记录：" + journalPath;
+        return result;
+    }
+
     result.committed = true;
-    result.committedIdentity = QueryFileHandleIdentity(stage.value);
-    FILE_DISPOSITION_INFO disposition{TRUE};
-    if (SetFileInformationByHandle(original.value, FileDispositionInfo, &disposition, sizeof(disposition))) {
-        result.recoveryPath.clear();
-    } else {
-        try {
-            result.error = L"保存已完成；旧文件恢复副本保留于：" + result.recoveryPath;
-        } catch (...) {
-            SetPublishErrorNoThrow(result, L"保存已完成；旧文件恢复副本已保留。");
+    result.committedPath = source;
+    result.committedIdentity = committed;
+    result.stagedPath.clear();
+    if (!AppendFlushedJournalFrame(
+            journal.value, journalText(L"published", &committed), journalError)) {
+        journalUpdateFailed = true;
+    }
+    if (disposition(original.value)) {
+        if (journalUpdateFailed) {
+            result.error = L"提交已完成，但恢复事务记录阶段刷新失败，记录已保留：" + journalPath;
+        } else if (!clearJournal()) {
+            result.error = L"提交已完成，但恢复事务记录清理失败：" + journalPath;
         }
+    } else {
+        // Source is safely committed, but its predecessor remains an owned
+        // recovery object until a separate, identity-checked cleanup.
+        result.recoveryPath = recoveryPath;
+        result.error = L"提交成功，但旧源恢复件和事务记录仍需检查：" +
+            recoveryPath + L"；" + journalPath;
+        if (journalUpdateFailed) result.error += L"；事务记录阶段刷新失败";
     }
     return result;
 }
@@ -679,61 +2374,60 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
 FileCommitPublishResult FileCommitTransaction::PublishNew(
     const std::wstring& stagedPath,
     const std::wstring& destination,
-    const FileIdentityRecord* expectedStageIdentity) {
+    const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
+    if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
     if (stagedPath.empty() || destination.empty()) {
         result.errorCode = ERROR_INVALID_PARAMETER;
-        if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"提交路径无效。");
+        result.error = L"提交路径无效。";
         return result;
     }
-    ScopedFileHandle stage(CreateFileW(stagedPath.c_str(),
-        DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    ScopedFileHandle stage(OpenExclusiveDeleteHandle(stagedPath));
     if (stage.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"无法锁定本次暂存对象。");
+        result.error = Win32ErrorText(L"无法取得暂存文件句柄：", result.errorCode);
         return result;
     }
-    const auto identity = QueryFileHandleIdentity(stage.value);
-    if (expectedStageIdentity && !SameFileIdentity(*expectedStageIdentity, identity)) {
+    const FileIdentityRecord before = QueryFileHandleIdentity(stage.value);
+    if (!before.valid || !before.hasStableFileId ||
+        (expectedStaged && (!expectedStaged->valid || !expectedStaged->hasStableFileId ||
+            !SameFileIdentity(*expectedStaged, before)))) {
         result.errorCode = ERROR_INVALID_DATA;
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"暂存路径上的对象已变化，未触碰该对象或目标。");
+        result.error = L"暂存文件没有稳定对象身份。";
         return result;
     }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!identity.valid || !identity.hasStableFileId ||
-        !GetFileInformationByHandle(stage.value, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0u) {
-        result.errorCode = ERROR_INVALID_DATA;
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"暂存对象身份或类型无效，未发布。");
-        return result;
-    }
-    result.committedPath = destination;
     DWORD error = ERROR_SUCCESS;
-    bool published = false;
-    try {
-        published = RenameFileHandleWithoutReplacement(stage.value,
-            std::filesystem::absolute(destination).wstring(), error);
-    } catch (...) {
-        result.errorCode = ERROR_NOT_ENOUGH_MEMORY;
-        RetainStagePathNoThrow(result, stagedPath);
-        SetPublishErrorNoThrow(result, L"无法分配新文件发布路径，目标未覆盖，暂存文件已保留。");
+    if (!RenameFileHandleWithoutReplacement(stage.value, destination, error)) {
+        FILE_DISPOSITION_INFO cleanup{};
+        cleanup.DeleteFile = TRUE;
+        if (SetFileInformationByHandle(stage.value, FileDispositionInfo, &cleanup, sizeof(cleanup)))
+            result.stagedPath.clear();
+        result.errorCode = error;
+        result.error = Win32ErrorText(L"目标无法无覆盖发布：", error);
         return result;
     }
-    if (!published) {
-        result.errorCode = error;
-        FILE_DISPOSITION_INFO disposition{TRUE};
-        if (!SetFileInformationByHandle(stage.value, FileDispositionInfo, &disposition, sizeof(disposition)))
-            RetainStagePathNoThrow(result, stagedPath);
-        result.error = Win32ErrorText(L"无法发布文件，未覆盖目标。Windows 错误代码：", error);
+    // The destination has become the published name as soon as the handle
+    // rename succeeds. Preserve it before the confirmation query so callers
+    // can explain where to inspect an ambiguous result without treating it as
+    // a recovery object or cleanup authority.
+    result.committedPath = destination;
+    if (FailPublishNewPostIdentityForControlledTest()) {
+        result.publicationUnknown = true;
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"发布操作已经返回，但提交对象身份未确认；最终路径：" + destination;
+        return result;
+    }
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(before, committed)) {
+        result.publicationUnknown = true;
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"发布操作已经返回，但提交对象身份未确认；最终路径：" + destination;
         return result;
     }
     result.committed = true;
-    result.committedIdentity = QueryFileHandleIdentity(stage.value);
+    result.committedPath = destination;
+    result.committedIdentity = committed;
+    result.stagedPath.clear();
     return result;
 }
 
@@ -765,22 +2459,65 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
 
     static std::atomic<std::uint64_t> stagingSequence{0u};
     std::wstring stagingPath;
+    std::wstring journalPath;
     FileIdentityRecord stagedIdentity{};
     DWORD renameError = ERROR_SUCCESS;
     bool renamed = false;
+    bool journalUpdateFailed = false;
+    ScopedFileHandle journal;
+    const auto clearJournal = [&]() {
+        if (journal.value == INVALID_HANDLE_VALUE) return false;
+        FILE_DISPOSITION_INFO dispose{};
+        dispose.DeleteFile = TRUE;
+        return SetFileInformationByHandle(
+            journal.value, FileDispositionInfo, &dispose, sizeof(dispose)) != FALSE;
+    };
+    const auto journalText = [&](const wchar_t* stage,
+        const FileIdentityRecord* staged) {
+        std::wstring text = L"QIEWER_RECYCLE_V2\r\nversion=2\r\nstage=" +
+            std::wstring(stage ? stage : L"unknown") + L"\r\nsource=" + source +
+            L"\r\nstaging=" + stagingPath + L"\r\n";
+        AppendPersistedIdentity(text, L"original", openedIdentity);
+        AppendPersistedIdentity(text, L"prepared", openedIdentity);
+        if (staged) AppendPersistedIdentity(text, L"staged", *staged);
+        return text;
+    };
+    DWORD journalWriteError = ERROR_SUCCESS;
     try {
         for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
             stagingPath = RecycleStagingPath(
                 source, stagingSequence.fetch_add(1u, std::memory_order_relaxed));
-            // Capture the only recovery name before the handle rename. If the
-            // rename or a later diagnostic allocation throws, this path remains
-            // available to the caller without touching another object.
+            journalPath = stagingPath + L".journal";
             result.recoveryPath = stagingPath;
-            if (RenameFileHandleWithoutReplacement(sourceHandle.value, stagingPath, renameError)) {
-                renamed = true;
+            // Durable intent MUST precede the source-to-stage rename. An
+            // interrupted process cannot rely on a transient in-memory path.
+            journal.reset(CreateFileW(journalPath.c_str(),
+                GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr));
+            if (journal.value == INVALID_HANDLE_VALUE) {
+                renameError = GetLastError();
+                if (renameError == ERROR_ALREADY_EXISTS || renameError == ERROR_FILE_EXISTS)
+                    continue;
                 break;
             }
-            result.recoveryPath.clear();
+            if (!AppendFlushedJournalFrame(
+                    journal.value, journalText(L"prepared", nullptr), journalWriteError)) {
+                renameError = journalWriteError == ERROR_SUCCESS
+                    ? ERROR_WRITE_FAULT : journalWriteError;
+                clearJournal();
+                break;
+            }
+            if (RenameFileHandleWithoutReplacement(sourceHandle.value, stagingPath, renameError)) {
+                renamed = true;
+                stagedIdentity = QueryFileHandleIdentity(sourceHandle.value);
+                if (!AppendFlushedJournalFrame(
+                        journal.value, journalText(L"source_moved", &stagedIdentity), journalWriteError)) {
+                    journalUpdateFailed = true;
+                }
+                break;
+            }
+            clearJournal();
+            journal.reset();
             if (renameError != ERROR_ALREADY_EXISTS && renameError != ERROR_FILE_EXISTS) break;
         }
         if (!renamed) {
@@ -820,6 +2557,7 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
         try {
             if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
                 result.recoveryPath.clear();
+                clearJournal();
             }
         } catch (...) {
             result.recoveryPath = stagingPath;
@@ -828,6 +2566,10 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
         return result;
     }
 
+    if (!AppendFlushedJournalFrame(
+            journal.value, journalText(L"callback_pending", &stagedIdentity), journalWriteError)) {
+        journalUpdateFailed = true;
+    }
     bool callbackSucceeded = false;
     try {
         callbackSucceeded = recoverableRecycleCallback(stagingPath);
@@ -837,17 +2579,25 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
     }
 
     const StagedObjectState stagedState = InspectStagedObject(stagingPath, stagedIdentity);
-    if (stagedState == StagedObjectState::Missing ||
-        (stagedState == StagedObjectState::DifferentObject && callbackSucceeded)) {
+    if (stagedState == StagedObjectState::Missing) {
         result.recoveryPath.clear();
         if (callbackSucceeded) {
             result.recycled = true;
             result.errorCode = ERROR_SUCCESS;
-            result.error.clear();
+            if (!AppendFlushedJournalFrame(
+                    journal.value, journalText(L"recycled", &stagedIdentity), journalWriteError)) {
+                journalUpdateFailed = true;
+            }
+            if (journalUpdateFailed) {
+                result.error = L"回收已完成，但持久事务记录阶段刷新失败，记录已保留：" + journalPath;
+            } else {
+                result.error.clear();
+                clearJournal();
+            }
             return result;
         }
         if (result.errorCode == ERROR_SUCCESS) result.errorCode = ERROR_FUNCTION_FAILED;
-        if (result.error.empty()) result.error = L"回收操作未完成，暂存对象已无法恢复。";
+        result.error = L"回收适配器失败且暂存对象已失踪；持久事务记录保留：" + journalPath;
         return result;
     }
 
@@ -874,6 +2624,14 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
     }
     if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
         result.recoveryPath.clear();
+        if (!AppendFlushedJournalFrame(
+                journal.value, journalText(L"recovered", &stagedIdentity), journalWriteError)) {
+            journalUpdateFailed = true;
+        }
+        if (!journalUpdateFailed) clearJournal();
+        else result.error += L"；事务记录阶段刷新失败，记录已保留";
+    } else {
+        result.error += L"; persistent recovery journal=" + journalPath;
     }
     return result;
 }

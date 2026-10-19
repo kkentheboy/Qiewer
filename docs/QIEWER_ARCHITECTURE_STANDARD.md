@@ -116,8 +116,19 @@ specified in `QIEWER_DOCUMENT_MODEL.md`; no helper becomes a save/session owner.
 Unsaved quick raster edits use that same session without requiring a visible
 workspace transition. Promotion to the edit workspace preserves source, action
 history and saved-state comparison. Ordinary browse transactions that write the
-source directly retain their existing file-transaction authority. Recipe/preview
+source directly retain their existing file-transaction authority.
+Their checkpoint/recovery records remain with existing ordinary/deleted Undo
+owners; FileCommitTransaction executes and discovers durable physical evidence.
+Explicit recovery reuses the existing deleted-Undo executor, without a global
+recovery Manager or a second writable Session/history authority. Recipe/preview
 pixels are projections and cannot establish a second dirty/history authority.
+
+Export and persistence staging extend the existing file-execution layer.
+Creator handles establish temporary-object ownership; publication and cleanup
+consume that evidence rather than trusting a generated pathname. AI keeps its
+existing export authorization, PDF keeps its session export token, and settings
+keeps its locked merge/DPAPI owner. None of these adapters becomes a Session,
+generation or global transaction owner.
 
 Restore SDK execution is owned by an explicit `RestoreExecutionService` held by
 the Viewer composition root. The service may serialize SDK calls internally,
@@ -151,6 +162,15 @@ See `docs/QIEWER_DOCUMENT_MODEL.md`.
 
 ## 7. Process boundary
 
+Native recycle availability is a read-only capability of the existing
+OperationGate policy. DeletePhotoAsset rejects an unavailable capability before
+dirty/tool/OCR, save, checkpoint or worker side effects. DeleteSource transports
+the originally captured member identities in EditCommitPostAction; only a trusted
+in-place transaction result may replace the primary source identity. RecipeSaveRuntime
+and the existing post-action authority retain request/currentness ownership.
+Conversion, compression and Split report successful outputs independently from
+source retention; existing disk Undo and recovery obligations remain intact.
+
 Process isolation is an execution boundary, not a business-state boundary.
 
 - normal 2D browse presentation: every accepted user navigation advances the same image generation, but a discrete step/thumbnail jump/Home/End stays on the normal first-frame path and may present an already-prefetched viewport/GPU frame immediately. The bounded FastView lane is entered only after Windows reports a real held-key `WM_KEYDOWN` autorepeat; separate manual taps never synthesize fast mode. `WM_KEYUP` is the authoritative end of a held-key burst and immediately retires transient FastView and resolves/promotes the exact final target instead of adding the 340 ms browse-settle delay. The longer settle timer remains only a fallback/recovery authority where no reliable release edge exists. The first current-target frame has first-presentation authority. A discrete cache miss may run a cache/Explorer/embedded-thumbnail-only first-frame fallback without entering held-key FastView; if no target pixels are cheaply available, the last complete presentation remains visible and non-editable until the target frame commits. The awaiting-first-frame state is semantic and remains active even when UI animation is disabled; the first successful parent paint after target acceptance is logged as the navigation visual acknowledgement. DeferredPreview2D uses the same stale-while-revalidate rule across the D2D/D3D presentation-owner boundary, so navigation never clears to blank merely because HDR/EXR work is still preparing. The reverse owner handoff is symmetric: when leaving PreviewCore for an ordinary raster, the old PreviewCore child remains physically visible until the new raster has completed a full successful D2D EndDraw; only then is the stale child hidden. Its normal Browse2D HDR/EXR payload is constrained to the current canvas (with bounded oversample and the retained-owner soft quota) before GPU upload/cache retention; full-resolution HDR data belongs to explicit Advanced/detail work rather than the browse working set. Once that first target frame exists, Foreground/Upgrade/native quality results are data-only until the shared 200 ms stable-presentation gate accepts the still-current lane ticket/generation/path and preserves the current view transform. `ImageCacheRuntime` retains bounded Proxy and Native CPU quality independently; same-identity Native reuse stays behind that quality-replacement gate. GPU Proxy residency retains a protected budget floor, and the settled N±1/N±2 ordinary-raster hot ring may be prewarmed on GPU so a discrete navigation can reduce to GPU hit + paint. The navigation HUD is presentation-only: discrete taps produce one-shot passes, while persistent looping is entered only from a real held-key autorepeat. There is no RAW-only navigation debounce or second preview authority. Speculative folder prefetch keeps the current target at P0 and does not build a full directional window while held-key navigation is active. After navigation settles, ordinary raster browsing builds the bounded hardware-adaptive directional working set from F3.1 (64 GiB healthy-memory anchor: ahead 8 / behind 4); the nearest two usable neighbours on each side are the hot ring and reach Viewport Ready before warm-window work. Idle current Native is admitted only after the current target and existing hot-ring N±1/N±2 entries are Viewport Ready, while RAW keeps constrained preview/full-development rules and all background work yields to new navigation.
@@ -172,7 +192,28 @@ pathological progressive-CMYK JPEG deferral remain separate policies.
 
 See `docs/QIEWER_PROCESS_BOUNDARY.md`.
 
+RAW/JPEG group browsing is an opt-in projection owned by FolderBrowseRuntime.
+It changes target selection in the existing ordinary navigation path, not file,
+generation, cache, edit or transaction ownership. The old companion preference
+and its default remain independent. Complete scan evidence establishes group
+eligibility; a bounded Explorer view can group only members whose order is known
+within that view. Member selection opens the real source through the existing
+load path. Current-member operations retain source identity and transaction/
+recovery checks, including the native-recycle T05 refusal.
+
 ## 8. Color authority and fast-path protection
+
+External multi-file drops reuse FolderBrowseRuntime's initial-path request and
+scan authority. After the existing dirty confirmation accepts a resolved input,
+FolderBrowseRuntime owns its explicit ordered source; ViewerApp's existing file
+vector is a navigation/presentation projection. Installing it cancels old scan
+tickets and deferred Explorer/folder work. It does not create another load
+generation or automatically expand the collection into its containing directory.
+An accepted ordinary Open switches back to the existing folder source.
+Compare retains its existing pane/role admission; additional dropped files are
+explicitly reported instead of replacing other panes or spawning many windows.
+Recent notifications are bounded, window-local display records only; transaction
+recovery, Undo and save currentness retain their existing authorities.
 
 The only allowed color direction is:
 

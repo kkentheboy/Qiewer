@@ -16,6 +16,17 @@ struct BrowseNavigationState {
     bool visualBurst = false;
 };
 
+// Presentation-only state for the persistent navigation ribbon. The owning
+// ViewerApp keeps this value alongside its other presentation state; this
+// runtime only computes the next phase and never owns navigation/session
+// lifecycle. `phase` is normalized to [0, 1), while `lastUpdateMs` is used to
+// integrate elapsed time instead of deriving phase from an animation epoch.
+struct NavigationRibbonPhaseState {
+    double phase = 0.0;
+    std::uint64_t lastUpdateMs = 0u;
+    bool hasLastUpdate = false;
+};
+
 // Fit quality is measured in visible pixels, independently of source/native size.
 // Dimensions are the decoder's oriented dimensions; callers swap viewport axes
 // for a quarter-turn presentation. Unknown source dimensions cannot prove ready.
@@ -32,6 +43,38 @@ BrowseNavigationState AdvanceBrowseNavigation(
     std::uint64_t nowMs,
     std::uint64_t burstWindowMs = 180u,
     bool persistentVisualBurst = false) noexcept;
+
+// Start a new persistent ribbon motion epoch at phase zero. Callers should
+// use this when a new held-key epoch starts after release or a direction/mode
+// transition that is not part of the existing continuous motion.
+NavigationRibbonPhaseState StartNavigationRibbonPhase(
+    std::uint64_t nowMs) noexcept;
+
+// Advance a persistent ribbon by a bounded monotonic time delta. A changed
+// travelMs affects only future deltas, so changing speed preserves phase.
+// A long pause is recorded as observed but contributes at most maxDeltaMs;
+// this bounds catch-up, but does not promise that the capped delta cannot
+// cross a cycle when maxDeltaMs is at least one travel period. A backwards
+// clock sample contributes no motion and becomes the new baseline. Invalid
+// travelMs leaves the phase unchanged.
+NavigationRibbonPhaseState AdvanceNavigationRibbonPhase(
+    NavigationRibbonPhaseState state,
+    std::uint64_t nowMs,
+    float travelMs,
+    std::uint64_t maxDeltaMs = 250u) noexcept;
+
+// Preserve the existing one-shot behavior: a discrete pass progresses from
+// 0 to 1 once and never wraps, even when the persistent ribbon uses an
+// accumulated phase.
+float CalculateNavigationRibbonOneShotPhase(
+    std::uint64_t elapsedMs,
+    float travelMs) noexcept;
+
+// Keep the established presentation semantics for direction reversal: a
+// presentation phase is clamped to [0, 1] and mirrored for reverse navigation
+// rather than resetting or becoming a second navigation owner. Keeping the
+// upper endpoint preserves the completed one-shot state.
+float ApplyNavigationRibbonDirection(float phase, int direction) noexcept;
 
 std::size_t WrapBrowseIndex(
     std::size_t currentIndex,

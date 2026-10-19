@@ -89,7 +89,8 @@ int main() {
             assert(!result.committed && !result.recoveryPath.empty());
             assert(Read(raceSourcePath) == "third-party-claim");
             assert(Read(result.recoveryPath) == "original");
-            assert(!std::filesystem::exists(raceStagePath));
+            assert(result.stagedPath == raceStagePath.wstring());
+            assert(Read(raceStagePath) == "edited");
         } else {
             assert(result.committed && result.recoveryPath.empty());
             assert(Read(raceSourcePath) == "edited");
@@ -103,9 +104,19 @@ int main() {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     assert(writer != INVALID_HANDLE_VALUE);
     const auto identity = fasticc::QueryFileIdentity(raceSourcePath.wstring());
+    // A live writer makes a snapshot ambiguous. Mainline now refuses it
+    // rather than copying concurrently; the later unleased source still gets
+    // an independent object, so subsequent source writes cannot mutate Undo.
+    const auto refusedCheckpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        raceSourcePath.wstring(), (root / L"undo").wstring(), &identity);
+    assert(!refusedCheckpoint.Succeeded());
+    CloseHandle(writer);
     const auto checkpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
         raceSourcePath.wstring(), (root / L"undo").wstring(), &identity);
     assert(checkpoint.Succeeded());
+    writer = CreateFileW(raceSourcePath.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    assert(writer != INVALID_HANDLE_VALUE);
     assert(!fasticc::SameFileIdentityIgnoringChangeTime(checkpoint.sourceIdentity,
         fasticc::QueryFileIdentity(checkpoint.backupPath)));
     DWORD written = 0u;
@@ -128,9 +139,9 @@ int main() {
     CloseHandle(writer);
 
     // A ReplaceSource source-lock failure happens before the transaction can
-    // acquire its normal stage handle.  A verified stage identity permits an
-    // object-bound cleanup; without one the path is retained for the caller,
-    // because the name may now resolve to a third-party object.
+    // acquire its normal stage handle. Mainline retains the stage and reports
+    // it to the owner, even with a captured identity. The owner can perform
+    // identity-bound cleanup; no pathname is silently deleted here.
     const auto earlyLockedSource = makeSource(L"early-locked-source.bin", "early-locked");
     const auto earlyOwnedStage = makeSource(L"early-owned-stage.bin", "early-edited");
     const auto earlySourceIdentity = fasticc::QueryFileIdentity(earlyLockedSource.wstring());
@@ -142,9 +153,9 @@ int main() {
     const auto earlyOwnedResult = fasticc::FileCommitTransaction::ReplaceSource(
         earlyLockedSource.wstring(), earlyOwnedStage.wstring(), &earlySourceIdentity, false,
         &earlyStageIdentity);
-    assert(!earlyOwnedResult.committed && earlyOwnedResult.stagedPath.empty());
+    assert(!earlyOwnedResult.committed && earlyOwnedResult.stagedPath == earlyOwnedStage.wstring());
     assert(Read(earlyLockedSource) == "early-locked");
-    assert(!std::filesystem::exists(earlyOwnedStage));
+    assert(Read(earlyOwnedStage) == "early-edited");
     CloseHandle(earlyLock);
 
     const auto earlyRetainedSource = makeSource(L"early-retained-source.bin", "early-retained");

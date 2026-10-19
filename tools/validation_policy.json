@@ -10,15 +10,45 @@
   },
   "groups": {
     "docs": ["AGENTS.md", "docs/**", "README.md"],
-    "validation": ["build_release.bat", "build_release_core.bat", "tools/run_validation.ps1", "tools/validation_policy.json", "tools/run_windows_validation.bat", "tools/test_*.py", "tools/validate_source*.py", ".github/workflows/**"],
+    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**"],
     "png": ["src/png_*", "src/custom_compression*", "src/compression_runtime*", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
     "restore": ["src/restore_*", "src/auto_optimize*", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
     "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
     "installer": ["installer/**", "version.iss"],
-    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "CMakeLists.txt"]
+    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "tools/*.cpp", "tools/*.h", "CMakeLists.txt"]
   },
+  "tooling_tests": [
+    {
+      "paths": ["tools/test_ui_interaction_contract.py"],
+      "tests": ["tools/test_ui_interaction_contract.py"]
+    },
+    {
+      "paths": ["tools/setup_pdfium_runtime.ps1", "tools/bootstrap_core_archives.ps1", "tools/bootstrap_deps.ps1", "tools/tests/test_dependency_inputs.ps1", ".github/workflows/qiewer-windows-gate.yml", ".github/workflows/restore-sdk-auto-optimize.yml"],
+      "tests": ["tools/tests/test_dependency_inputs.ps1"]
+    },
+    {
+      "paths": ["tools/test_pr66_settings_gui.py"],
+      "tests": [{"path": "tools/test_pr66_settings_gui.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "--scroll-cycles", "3"]}]
+    },
+    {
+      "paths": ["tools/test_other_path_production.py"],
+      "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}]
+    },
+    {
+      "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/tests/test_validation_policy.ps1"],
+      "tests": ["tools/tests/test_validation_policy.ps1"]
+    },
+    {
+      "paths": ["build_release.bat", "build_release_core.bat", "tools/run_windows_validation.bat", "tools/test_release_validation_target_coverage.py", "tools/test_release_cleanup_safety_contract.py"],
+      "tests": ["tools/test_release_validation_target_coverage.py"]
+    },
+    {
+      "paths": ["tools/validate_source*.py", "tools/contract_effective_sources.py", "tools/test_installer_selected_default_associations_contract.py"],
+      "tests": ["tools/validate_source.py", "tools/test_installer_selected_default_associations_contract.py"]
+    }
+  ],
   "soak": {
     "label": "soak",
     "evidence_path": "out/validation/soak-evidence.json",

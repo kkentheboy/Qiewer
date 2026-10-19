@@ -4,6 +4,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fasticc {
 
@@ -44,6 +46,15 @@ struct EditCommitPostAction {
     EditCommitPostActionKind kind = EditCommitPostActionKind::None;
     std::wstring path;
     std::int64_t index = -1;
+    // DeleteSource also carries the browse/image-load generation observed at
+    // request time.  It is a read-only currentness token; the load owner still
+    // decides whether the generation remains current.
+    std::uint64_t sourceViewGeneration = 0u;
+    // DeleteSource carries the immutable source set captured when the action
+    // was requested.  The first member is the logical source in `path`; any
+    // remaining members are its already-paired companions.  An output path or
+    // a later directory scan must never replace this evidence.
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> deleteSourceMembers;
 };
 
 struct ViewerSaveRequest {
@@ -115,6 +126,27 @@ struct EditCommitTicket {
 
     bool Valid() const noexcept { return id != 0u && source.Valid(); }
 };
+
+struct DeleteSourcePostActionResolution {
+    bool valid = false;
+    bool usedCommittedIdentity = false;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> members;
+
+    bool Valid() const noexcept { return valid && !members.empty(); }
+};
+
+// Resolve a DeleteSource action against the source captured by an asynchronous
+// save.  `sourcePath` is the result's original source path and `outputPath` is
+// the published output, if any.  A copy output never participates in target
+// selection.  For an in-place commit, the transaction's trusted committed
+// identity replaces only the captured primary member; a mutable pathname is
+// never used to manufacture that identity.
+DeleteSourcePostActionResolution ResolveDeleteSourcePostAction(
+    const EditCommitPostAction& action,
+    const SourceRevisionToken& originalSource,
+    const std::wstring& sourcePath,
+    const std::wstring& outputPath,
+    const FileIdentityRecord* committedIdentity = nullptr);
 
 // Single authority for EditWorkspace disk-commit intent/lifecycle.  Rendering and
 // physical file publication remain owned by RecipeSaveRuntime/ViewerApp for this

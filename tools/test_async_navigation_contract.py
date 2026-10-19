@@ -707,6 +707,57 @@ else:
          order_ready.find('!folderBrowse_.CanCommitScan(result->work.ticket)') < first_order_mutation,
          'late Explorer order result can mutate or replay a newer PendingNavigationIntent before authority rejection')
 
+# RAW/JPEG group projection refreshes are still owned by FolderBrowseRuntime.
+# Bind the exact requested path before starting the scan. Settings opened from
+# Sequence records a derived refresh request there; the existing Sequence
+# owner returns to Normal before this refresh is dispatched.
+raw_group_refresh_start = main.find('void RefreshRawJpegGroupBrowseProjection()')
+raw_group_refresh_end = main.find('void OpenSettings(', raw_group_refresh_start)
+raw_group_refresh = main[raw_group_refresh_start:raw_group_refresh_end] if (
+    raw_group_refresh_start >= 0 and raw_group_refresh_end > raw_group_refresh_start) else ''
+need(raw_group_refresh and
+     'folderBrowse_.RequestRawJpegGroupProjectionRefresh();' in raw_group_refresh and
+     'workspaceMode_ == WorkspaceMode::Normal &&' in raw_group_refresh and
+     'const std::wstring requestedPath = CurrentSourcePath();' in raw_group_refresh and
+     'folderBrowse_.SetPendingFolderPath(requestedPath);' in raw_group_refresh and
+     raw_group_refresh.find('SetPendingFolderPath(requestedPath)') <
+         raw_group_refresh.find('QueueFolderScan(requestedPath,') and
+     'folderBrowse_.FolderScanPending()' in raw_group_refresh and
+     'folderBrowse_.ConsumeRawJpegGroupProjectionRefresh();' in raw_group_refresh,
+     'RAW/JPEG settings refresh does not retain deferred state until the shared folder scan is accepted')
+
+sequence_toggle_start = main.find('void SetSequencePreviewEnabled(bool enabled)')
+sequence_toggle_end = main.find('void SyncCurrentIndexToPath(', sequence_toggle_start)
+sequence_toggle = main[sequence_toggle_start:sequence_toggle_end] if (
+    sequence_toggle_start >= 0 and sequence_toggle_end > sequence_toggle_start) else ''
+need(sequence_toggle and
+     'const bool wasSequenceWorkspace = IsSequenceWorkspace();' in sequence_toggle and
+     'if (!enabled && wasSequenceWorkspace &&' in sequence_toggle and
+     'folderBrowse_.RawJpegGroupProjectionRefreshPending()' in sequence_toggle and
+     'RefreshRawJpegGroupBrowseProjection();' in sequence_toggle and
+     sequence_toggle.find('SetWorkspaceMode(enabled ? WorkspaceMode::Sequence : WorkspaceMode::Normal);') <
+         sequence_toggle.find('RefreshRawJpegGroupBrowseProjection();'),
+     'Sequence exit does not hand RAW/JPEG projection refresh back to the Normal workspace owner')
+
+# Explorer order may expose the other physical member of the current RAW/JPEG
+# pair at a window edge. That path must fall through to the group-local step,
+# otherwise replay consumes one step without leaving the current group.
+pending_replay_start = browse_order.find('void ProcessPendingNavigationIntent()')
+pending_replay_end = len(browse_order)
+pending_replay = browse_order[pending_replay_start:pending_replay_end] if (
+    pending_replay_start >= 0 and pending_replay_end > pending_replay_start) else ''
+need(pending_replay and
+     'const auto currentOther = groupNavigationActive' in pending_replay and
+     'folderBrowse_.OtherMember(target)' in pending_replay and
+     'const bool sameGroupTarget = currentOther && *currentOther == *index;' in pending_replay and
+     'if (!sameGroupTarget &&' in pending_replay and
+     pending_replay.find('sameGroupTarget') < pending_replay.find('IsRawJpegGroupRepresentative(*index)'),
+     'Explorer order replay can still accept the current RAW/JPEG pair member as a new group')
+
+need('if (!IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle)))' in browse_order and
+     'return std::nullopt;' in browse_order[browse_order.find('if (!IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle)))'):],
+     'RAW/JPEG Explorer projection can still trust a closed bounded source window')
+
 pipeline_snapshot_start = main.find('void LogPipelineRuntimeSnapshot(')
 pipeline_snapshot_end = main.find('void InvalidateCurrentImageInfoArea()', pipeline_snapshot_start)
 if pipeline_snapshot_start < 0 or pipeline_snapshot_end < 0:
@@ -1026,7 +1077,7 @@ else:
     need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
          'if (queued && authority.generation != 0u)' in rotate,
          'failed queued rotation does not roll back its direct-disk transaction')
-save_ready_start = main.find('void HandleRecipeSaveReadyResult(RecipeSaveAsyncResult* rawResult, bool delivered)')
+save_ready_start = main.find('void HandleRecipeSaveReadyResult(')
 save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
 if save_ready_start < 0 or save_ready_end < 0:
     failures.append('HandleRecipeSaveReady missing for rotation failure contract')
@@ -1139,6 +1190,12 @@ benchmark_check = subprocess.run(
     capture_output=True, text=True)
 need(benchmark_check.returncode == 0,
      'navigation benchmark correlation self-test failed: ' + benchmark_check.stdout + benchmark_check.stderr)
+
+gui_input_check = subprocess.run(
+    [sys.executable, str(root / 'tools' / 'test_gui_stress.py'), '--self-test'],
+    capture_output=True, text=True)
+need(gui_input_check.returncode == 0,
+     'GUI stress input protocol self-test failed: ' + gui_input_check.stdout + gui_input_check.stderr)
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

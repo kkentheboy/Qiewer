@@ -6,6 +6,74 @@
         folderBrowse_.ReplaceNavigationIndex(std::move(index));
     }
 
+    bool RawJpegGroupNavigationActive() const noexcept {
+        return settings_.rawJpegGroupBrowse && workspaceMode_ == WorkspaceMode::Normal &&
+            !files_.empty() && currentIndex_ < files_.size() &&
+            folderBrowse_.RawJpegGroupProjectionUsable();
+    }
+
+    bool IsRawJpegGroupRepresentative(std::size_t index) const {
+        const auto members = folderBrowse_.SameGroupIndices(index);
+        return members.empty() || members.front() == index;
+    }
+
+    std::optional<std::size_t> RawJpegGroupLocalNeighbour(
+        std::size_t currentIndex, int direction) const {
+        if (!RawJpegGroupNavigationActive() || direction == 0 || currentIndex >= files_.size()) {
+            return std::nullopt;
+        }
+        // The complete scan projection is the only source available without
+        // Explorer order. Resolve one group at a time and cycle within the
+        // committed local file list while skipping non-2D entries.
+        std::size_t probe = currentIndex;
+        for (std::size_t attempts = 0u; attempts < files_.size(); ++attempts) {
+            const auto next = folderBrowse_.ResolveGroupStep(probe, direction);
+            if (!next) return std::nullopt;
+            const auto currentOther = folderBrowse_.OtherMember(currentIndex);
+            if (*next == currentIndex || (currentOther && *next == *currentOther)) return currentIndex;
+            probe = *next;
+            if (probe < files_.size() && BrowseContentKindForPath(files_[probe]) == BrowseContentKind::Image2D) {
+                return probe;
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::size_t> RawJpegGroupNeighbour(
+        std::size_t currentIndex, int direction) const {
+        if (!RawJpegGroupNavigationActive() || direction == 0 || currentIndex >= files_.size()) {
+            return std::nullopt;
+        }
+
+        const auto& window = folderBrowse_.OrderWindow();
+        if (!window.usable()) {
+            return RawJpegGroupLocalNeighbour(currentIndex, direction);
+        }
+        // A retained bounded order is only authoritative while its source
+        // window is alive.  This const adapter leaves retirement to the
+        // existing ExplorerNeighbourPath/order fallback, then local grouping
+        // can continue without borrowing a stale view.
+        if (!IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle))) {
+            return std::nullopt;
+        }
+
+        std::vector<std::size_t> orderedIndices;
+        orderedIndices.reserve(window.items.size());
+        for (const auto& item : window.items) {
+            if (!item.regularFile || BrowseContentKindForPath(item.displayPath) != BrowseContentKind::Image2D) continue;
+            const auto index = folderBrowse_.FindNavigationIndex(item.logicalPathKey);
+            if (!index || *index >= files_.size() || LogicalCacheKey(files_[*index]) != item.logicalPathKey) continue;
+            orderedIndices.push_back(*index);
+        }
+        const auto target = folderBrowse_.ResolveGroupStepInOrder(
+            currentIndex, direction, orderedIndices, false);
+        if (!target || *target >= files_.size() ||
+            BrowseContentKindForPath(files_[*target]) != BrowseContentKind::Image2D) {
+            return std::nullopt;
+        }
+        return target;
+    }
+
     std::optional<std::size_t> NavigationIndexForPath(const std::wstring& path) {
         const auto key = LogicalCacheKey(path);
         auto index = folderBrowse_.FindNavigationIndex(key);
@@ -58,6 +126,7 @@
     }
 
     void QueueExplorerOrderWork(fasticc::ExplorerOrderWork work) {
+        if (folderBrowse_.HasExplicitInputSource()) return;
         RetireStaleExplorerOrderPending();
         if (work.generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(work.ticket)) {
@@ -155,6 +224,7 @@
     }
 
     void HandleExplorerOrderReady(std::unique_ptr<ExplorerOrderAsyncResult> result) {
+        if (folderBrowse_.HasExplicitInputSource()) return;
         if (!result || result->work.serial == 0u ||
             result->work.serial != explorerOrderPendingSerial_ ||
             result->work.generation != folderBrowse_.CurrentScanGeneration() ||
@@ -189,11 +259,19 @@
             }
             // Keep one canonical navigation identity, aligned to the local index by B1 keys.
             RebuildNavigationIndex();
+            bool appendedNavigationFile = false;
             for (const auto& item : result->window.items) {
                 if (!item.regularFile || !fasticc::IsBrowseableFileExtension(item.displayPath) ||
                     BrowseContentKindForPath(item.displayPath) != BrowseContentKind::Image2D) continue;
-                if (!folderBrowse_.FindNavigationIndex(LogicalCacheKey(item.displayPath))) files_.push_back(item.displayPath);
+                if (!folderBrowse_.FindNavigationIndex(LogicalCacheKey(item.displayPath))) {
+                    files_.push_back(item.displayPath);
+                    appendedNavigationFile = true;
+                }
             }
+            // An Explorer extension can append paths that were outside the
+            // committed full-scan source.  Until a new full scan rebuilds the
+            // projection, its complete-list uniqueness is no longer proven.
+            if (appendedNavigationFile) folderBrowse_.ClearRawJpegGroupProjection();
             RebuildNavigationIndex();
             sequenceSession_.ResetCandidateFlags(files_.size());
             if (result->work.request.extend && window.usable()) {
@@ -310,6 +388,7 @@
         }
 
         const BrowseContentKind targetKind = BrowseContentKind::Image2D;
+        const bool groupNavigationActive = RawJpegGroupNavigationActive();
         size_t target = (ToolbarRotationAutoSaveDisplayedSourceMatches() &&
             toolbarRotationAutoSave_.deferredTarget &&
             *toolbarRotationAutoSave_.deferredTarget < files_.size())
@@ -321,12 +400,25 @@
             ? static_cast<std::uint64_t>(-(stepDelta + 1)) + 1u
             : static_cast<std::uint64_t>(stepDelta);
         while (stepsRemaining > 0u) {
+            if (groupNavigationActive) {
+                if (const auto groupedTarget = RawJpegGroupNeighbour(target, replayDirection)) {
+                    target = *groupedTarget;
+                    --stepsRemaining;
+                    continue;
+                }
+            }
             const auto explorerTarget = ExplorerNeighbourPath(files_[target], replayDirection);
             if (explorerTarget && !explorerTarget->empty()) {
                 if (const auto index = NavigationIndexForPath(*explorerTarget)) {
-                    target = *index;
-                    --stepsRemaining;
-                    continue;
+                    const auto currentOther = groupNavigationActive
+                        ? folderBrowse_.OtherMember(target) : std::nullopt;
+                    const bool sameGroupTarget = currentOther && *currentOther == *index;
+                    if (!sameGroupTarget &&
+                        (!groupNavigationActive || IsRawJpegGroupRepresentative(*index))) {
+                        target = *index;
+                        --stepsRemaining;
+                        continue;
+                    }
                 }
                 folderBrowse_.OrderWindow() = {};
                 fasticc::AppendDiagnosticLogVerbose(
@@ -337,12 +429,25 @@
                     L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
             }
 
-            target = fasticc::AdvanceNavigationCandidateIndex(
-                target, files_.size(), replayDirection, stepsRemaining,
-                [&](std::size_t index) {
-                    return BrowseContentKindForPath(files_[index]) == targetKind;
-                });
-            stepsRemaining = 0u;
+            if (groupNavigationActive) {
+                while (stepsRemaining > 0u) {
+                    const auto localTarget = RawJpegGroupLocalNeighbour(target, replayDirection);
+                    if (!localTarget) break;
+                    target = *localTarget;
+                    --stepsRemaining;
+                }
+                // An unavailable local projection leaves the current target in
+                // place; the old physical-index fallback is intentionally not
+                // allowed to split a RAW/JPEG group.
+                stepsRemaining = 0u;
+            } else {
+                target = fasticc::AdvanceNavigationCandidateIndex(
+                    target, files_.size(), replayDirection, stepsRemaining,
+                    [&](std::size_t index) {
+                        return BrowseContentKindForPath(files_[index]) == targetKind;
+                    });
+                stepsRemaining = 0u;
+            }
         }
 
         if (target == currentIndex_) {

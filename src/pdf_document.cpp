@@ -1,5 +1,8 @@
 #include "pdf_document.h"
 
+#include "file_commit_transaction.h"
+#include "file_identity.h"
+
 #include <windows.h>
 #include <shcore.h>
 #include <roapi.h>
@@ -381,7 +384,9 @@ void FitDpi(float pageWidthDip, float pageHeightDip, std::uint32_t dpi,
 bool CopyRandomAccessStreamToFile(
     winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
     const std::wstring& outputPath, std::wstring& error,
-    const std::atomic<bool>* cancel) {
+    const std::atomic<bool>* cancel,
+    FileIdentityRecord* committedIdentity = nullptr) {
+    if (committedIdentity) *committedIdentity = {};
     rendered.Seek(0u);
     IStream* stream = nullptr;
     if (FAILED(CreateStreamOverRandomAccessStream(winrt::get_unknown(rendered), IID_PPV_ARGS(&stream))) || !stream) {
@@ -395,13 +400,16 @@ bool CopyRandomAccessStreamToFile(
     HANDLE output = INVALID_HANDLE_VALUE;
     std::wstring temporaryPath;
     // The worker supplies a request-specific envelope path.  Use a second
-    // deterministic sibling inside that envelope so the host can remove both
-    // layers after terminating this process, without scanning user files.
+    // deterministic sibling inside that envelope.  The worker owns both
+    // creator handles; if the host terminates the process before identity is
+    // returned, the host retains the unknown layers instead of deleting by
+    // pathname.
     const bool workerEnvelope =
         outputPath.find(kPdfWorkerExportEnvelopeMarker) != std::wstring::npos;
     if (workerEnvelope) {
         temporaryPath = outputPath + kPdfWorkerExportInnerSuffix;
-        output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+        output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ, nullptr,
             CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr);
     }
     if (!workerEnvelope) {
@@ -410,7 +418,8 @@ bool CopyRandomAccessStreamToFile(
             temporaryPath = outputPath + L".qiewer-pdf-tmp-" +
                 std::to_wstring(GetCurrentProcessId()) + L"-" +
                 std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(serial);
-            output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+            output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+                FILE_SHARE_READ, nullptr,
                 CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr);
         }
     }
@@ -449,18 +458,40 @@ bool CopyRandomAccessStreamToFile(
         if (cancel && cancel->load(std::memory_order_relaxed)) error = L"已取消";
         ok = false;
     }
-    CloseHandle(output);
+    const auto deleteOwnedStage = [&]() noexcept {
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        return SetFileInformationByHandle(
+            output, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+    };
     if (!ok) {
         if (error.empty()) error = L"写入 PDF 临时 PNG 失败";
-        DeleteFileW(temporaryPath.c_str());
+        if (!deleteOwnedStage()) {
+            if (!error.empty()) error += L"；";
+            error += L"PDF 暂存对象的创建句柄清理失败，暂存路径已保留：" + temporaryPath;
+        }
+        CloseHandle(output);
         return false;
     }
-    if (!MoveFileExW(temporaryPath.c_str(), outputPath.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temporaryPath.c_str());
-        error = L"提交 PDF PNG 失败";
+    const FileIdentityRecord stagedIdentity = QueryFileHandleIdentity(output);
+    if (!stagedIdentity.valid || !stagedIdentity.hasStableFileId) {
+        if (!deleteOwnedStage()) {
+            error = L"PDF 暂存对象身份查询失败且创建句柄清理失败，暂存路径已保留：" + temporaryPath;
+        } else {
+            error = L"PDF 暂存对象没有稳定身份";
+        }
+        CloseHandle(output);
         return false;
     }
+    CloseHandle(output);
+
+    const FileCommitPublishResult published = FileCommitTransaction::PublishNew(
+        temporaryPath, outputPath, &stagedIdentity);
+    if (!published.committed) {
+        error = published.error.empty() ? L"提交 PDF PNG 失败" : published.error;
+        return false;
+    }
+    if (committedIdentity) *committedIdentity = published.committedIdentity;
     return true;
 }
 
@@ -718,17 +749,19 @@ bool PdfDocumentSession::RenderPreviewBatch(const std::vector<std::uint32_t>& pa
 }
 
 bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
-    std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe) {
+    std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
+    FileIdentityRecord* committedIdentity) {
     error.clear();
     if (!impl_ || pageIndex >= PageCount()) { error = L"PDF 页码无效"; return false; }
-    return impl_->Invoke(probe, [this, pageIndex, &outputPath, targetDpi, &error](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, pageIndex, &outputPath, targetDpi, &error, committedIdentity](const std::atomic<bool>* localCancel) {
         PdfPageDescriptor descriptor{};
         if (!ReadPageDescriptor(impl_->document, pageIndex, descriptor, error)) return false;
         std::uint32_t w = 0u, h = 0u;
         FitDpi(descriptor.widthDip, descriptor.heightDip, targetDpi, w, h);
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
         if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
-        return CopyRandomAccessStreamToFile(rendered, outputPath, error, localCancel);
+        return CopyRandomAccessStreamToFile(
+            rendered, outputPath, error, localCancel, committedIdentity);
     });
 }
 

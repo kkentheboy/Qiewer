@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../../src/file_identity.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -137,6 +139,7 @@ struct RgbRaster {
 };
 
 struct SaveReport {
+    fasticc::FileIdentityRecord stagedIdentity{};
     bool thumbnail_refreshed = false;
     std::string thumbnail_note;
 };
@@ -282,7 +285,8 @@ public:
 
     SaveReport saveAs(
         const std::filesystem::path& path,
-        const JpegEncoder& jpegEncoder = {});
+        const JpegEncoder& jpegEncoder = {},
+        bool createNew = false);
 
     uint16_t version() const noexcept { return version_; }
     uint16_t depth() const noexcept { return depth_; }

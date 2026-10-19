@@ -2889,7 +2889,7 @@ std::vector<uint8_t> readAll(const std::filesystem::path& p) {
     return d;
 }
 
-void writeAll(const std::filesystem::path& p, const std::vector<uint8_t>& d) {
+fasticc::FileIdentityRecord writeAll(const std::filesystem::path& p, const std::vector<uint8_t>& d, bool createNew) {
     std::wstring context;
     try {
         context = L"bytes=" + std::to_wstring(static_cast<std::uint64_t>(d.size()));
@@ -2899,10 +2899,35 @@ void writeAll(const std::filesystem::path& p, const std::vector<uint8_t>& d) {
     fasticc::ScopedPerformanceStage timing(
         fasticc::PerformanceStage::PsdSaveWrite, context);
     try {
+        if (createNew) {
+            HANDLE file = CreateFileW(p.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+                FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+            if (file == INVALID_HANDLE_VALUE) fail("Cannot create owned PSD stage; path already exists or is inaccessible.");
+            struct CloseFile { HANDLE file; ~CloseFile() { CloseHandle(file); } } owned{file};
+            std::size_t offset = 0u;
+            while (offset < d.size()) {
+                const DWORD count = static_cast<DWORD>(std::min<std::size_t>(d.size() - offset, 1024u * 1024u));
+                DWORD written = 0u;
+                if (!WriteFile(file, d.data() + offset, count, &written, nullptr) || written != count) {
+                    FILE_DISPOSITION_INFO remove{}; remove.DeleteFile = TRUE;
+                    SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+                    fail("Failed writing owned PSD stage; original unchanged.");
+                }
+                offset += written;
+            }
+            FILETIME finished{}; GetSystemTimeAsFileTime(&finished);
+            if (!SetFileTime(file, nullptr, nullptr, &finished) || !FlushFileBuffers(file))
+                fail("Cannot flush owned PSD stage.");
+            const auto identity = fasticc::QueryFileHandleIdentity(file);
+            if (!identity.valid || !identity.hasStableFileId || identity.fileSize != d.size())
+                fail("Cannot identify complete owned PSD stage.");
+            return identity;
+        }
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         if (!f) fail("Cannot create output PSD/PSB file.");
         if (!d.empty()) f.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
         if (!f) fail("Failed while writing PSD/PSB file.");
+        return {};
     } catch (...) {
         fasticc::PerformanceMetrics::Global().EmitEvent(
             fasticc::PerformanceStage::PsdSaveWrite, context, L"failed");
@@ -4814,7 +4839,7 @@ std::vector<uint8_t> Document::buildFile() {
     if (txt2BlockIndex) txt2Working = document_blocks_[*txt2BlockIndex].data;
 
     auto applyLayerRename = [&](LayerRecord& layer, const std::string& utf8) {
-        const std::string pascal = pascalFallbackFromUtf8(utf8);
+        const std::string pascalName = pascalFallbackFromUtf8(utf8);
         if (layer.pascal_prefix_size > layer.extra_prefix.size()) {
             fail("Layer-name prefix metadata is inconsistent.");
         }
@@ -4822,11 +4847,11 @@ std::vector<uint8_t> Document::buildFile() {
         std::vector<uint8_t> rebuiltPrefix(
             layer.extra_prefix.begin(),
             layer.extra_prefix.begin() + static_cast<std::ptrdiff_t>(layer.pascal_prefix_size));
-        rebuiltPrefix.push_back(static_cast<uint8_t>(pascal.size()));
-        rebuiltPrefix.insert(rebuiltPrefix.end(), pascal.begin(), pascal.end());
+        rebuiltPrefix.push_back(static_cast<uint8_t>(pascalName.size()));
+        rebuiltPrefix.insert(rebuiltPrefix.end(), pascalName.begin(), pascalName.end());
         while (rebuiltPrefix.size() % 4u) rebuiltPrefix.push_back(0);
         layer.extra_prefix = std::move(rebuiltPrefix);
-        layer.pascal_name = pascal;
+        layer.pascal_name = pascalName;
 
         bool foundLuni = false;
         for (auto& block : layer.blocks) {
@@ -5119,7 +5144,8 @@ std::vector<uint8_t> Document::buildFile() {
 
 SaveReport Document::saveAs(
     const std::filesystem::path& path,
-    const JpegEncoder& jpegEncoder) {
+    const JpegEncoder& jpegEncoder,
+    bool createNew) {
     const auto serializeContext = PsdCoreMetricsContext(
         width_, height_, layers_.size(), 0);
     std::vector<uint8_t> out;
@@ -5172,7 +5198,7 @@ SaveReport Document::saveAs(
         report.thumbnail_note = "thumbnail encoder not supplied";
     }
 
-    writeAll(path, out);
+    report.stagedIdentity = writeAll(path, out, createNew);
     for (auto& e : text_layers_) {
         e.new_text_utf8.reset();
         e.new_font_postscript.reset();

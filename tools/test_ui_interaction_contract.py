@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import sys
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
@@ -12,6 +13,8 @@ edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 operation_gate = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.cpp').exists() else ''
+operation_gate_h = (ROOT / 'src/operation_gate.h').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.h').exists() else ''
+tooltip_catalog = (ROOT / 'src/tooltip_catalog.cpp').read_text(encoding='utf-8')
 
 failures = []
 def require(condition, message):
@@ -94,7 +97,9 @@ require('const double activeAspect = ActiveCropAspect();' in main,
         'crop dragging does not use the active preset aspect')
 require('for (int third = 1; third <= 2; ++third)' in main,
         'crop thirds grid is missing')
-require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in main,
+require('cropAspectButton_ = CreateOwnerButton(L"自由"' in main and
+        'case kButtonCropAspectMenu: icon = Icon::ChevronDown;' in main and
+        'DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);' in main,
         'crop aspect selector does not advertise its dropdown interaction')
 toolbar_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 crop_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar_layout else 'if (effectiveMode == WorkspaceMode::Crop)'
@@ -154,6 +159,23 @@ require('CurrentOperationGate().CanDelete().allowed' in main and
         'state_.recipeSaveBusy' in operation_gate and
         'state_.fileCommitBusy' in operation_gate,
         'destructive Delete hotkey is not protected by the shared async-source OperationGate')
+
+# Native recycle is one capability projection. Settings keeps the historical
+# value visible but disables the control, while its tooltip reads the same
+# reason source used by other UI surfaces.
+require('#include "operation_gate.h"' in settings and
+        'OperationGate::NativeRecycleAvailable()' in settings and
+        'SetWindowTextW(state.replaceSourceAfterFormatChange' in settings and
+        'L"格式转换后回收原文件"' in settings and
+        'L"格式转换后回收原文件（当前不可用，原文件保留）"' in settings and
+        'EnableWindow(state.replaceSourceAfterFormatChange' in settings,
+        'Settings does not label, disable, and retain the unavailable native-recycle preference')
+require('#include "operation_gate.h"' in tooltip_catalog and
+        'OperationGate::NativeRecycleUnavailableReason()' in tooltip_catalog,
+        'Settings recycle tooltip does not use the shared native-recycle capability reason')
+require('NativeRecycleAvailable' in operation_gate_h and
+        'NativeRecycleUnavailableReason' in operation_gate_h,
+        'OperationGate native-recycle capability declaration is missing')
 
 # Visual-state semantics: no retired Selection destructive toolbar action remains.
 require('const bool dangerAction = false;' in main,
@@ -258,7 +280,8 @@ require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPrese
         'crop aspect switching still resets composition instead of preserving center/area')
 require('DragQueryPoint(drop, &dropPoint)' in main and
         'ComparePaneAtPoint(point.x, point.y)' in main and
-        'HandleDroppedImagePath(selected, dropPoint, hasClientDropPoint, count)' in main,
+        'HandleDroppedImagePaths(paths, dropPoint, hasClientDropPoint, count)' in main and
+        'HandleDroppedImagePath(paths.front(), point, hasPoint, 1u)' in main,
         'Explorer compare drop does not honor the actual pane under the pointer')
 require('bool CanReplaceCompareRole(CompareRole role) const noexcept' in main and
         'if (role == CompareRole::Original)' in main and
@@ -588,6 +611,239 @@ toolbar_background_draw = paint_block.find('DrawToolbarBackground();')
 require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
         file_info_draw < toolbar_background_draw,
         'file info must be painted before the toolbar background so it stays below the toolbar')
+
+# PR66 manual-help interaction regression. The real Win32 pointer and native
+# BN_CLICKED paths must both close/consume help before dispatching edit/PDF commands.
+button_down = block(main, '            case WM_LBUTTONDOWN: {', '            case WM_MOUSEMOVE: {')
+# The popup must own a double-click as well as its first single-click.  Keep
+# this check semantic: either the shared guidance router or its popup hit-test
+# may provide the guard, but it must run before any underlying image/editor
+# action and retain the matching mouse-up.
+button_double_click = block(main, '            case WM_LBUTTONDBLCLK: {', '            case WM_GESTURE: {')
+double_click_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    button_double_click)
+double_click_guard_offset = double_click_guard.start() if double_click_guard else -1
+double_click_actions = [
+    offset for offset in (
+        button_double_click.find('ToggleFitAndActual('),
+        button_double_click.find('ToggleCompareFitAndActual('),
+        button_double_click.find('ConfirmCrop('),
+        button_double_click.find('ConfirmEditorCrop('),
+        button_double_click.find('HandleSplitDoubleClick('),
+    ) if offset >= 0
+]
+require(double_click_guard is not None and
+        all(double_click_guard_offset < offset for offset in double_click_actions) and
+        'SetCapture(hwnd_)' in button_double_click and
+        'modeGuidanceConsumedMainMouseDown_' in button_double_click,
+        'manual-help popup double-click can reach the underlying fit/editor action')
+# Match the actual guarded block, not a retired one-line spelling of the same check.
+# Preserve the input ownership contract: claim mouse-down, capture its matching
+# release, then return before any history/editor/PDF pointer handler runs.
+guidance_click = re.search(
+    r'if\s*\(\s*HandleModeGuidanceClick\(x,\s*y\)\s*\)\s*\{'
+    r'(?P<body>.*?)\n\s*\}',
+    button_down, re.S)
+guidance_body = guidance_click.group('body') if guidance_click else ''
+guidance_offset = guidance_click.start() if guidance_click else -1
+claim_offset = guidance_body.find('modeGuidanceConsumedMainMouseDown_ = true;')
+capture_offset = guidance_body.find('SetCapture(hwnd_);')
+return_offset = guidance_body.find('return 0;')
+require(guidance_click is not None and
+        0 <= claim_offset < capture_offset < return_offset and
+        0 <= guidance_offset < button_down.find('HandleEditHistoryClick(x, y)') and
+        0 <= guidance_offset < button_down.find('EditorChromeContainsPoint(x, y)') and
+        0 <= guidance_offset < button_down.find('pdfRuntime_.PageSelectionActive()'),
+        'FullEditor/PDF native pointer owners can swallow the manual help button')
+button_up_start = main.rfind('            case WM_LBUTTONUP: {')
+button_up_end = main.find('            case WM_CAPTURECHANGED: {', button_up_start)
+button_up = main[button_up_start:button_up_end] if button_up_start >= 0 and button_up_end >= 0 else ''
+left_release_guard = button_up.find('modeGuidanceConsumedMainMouseDown_')
+left_release_dispatch = button_up.find('DispatchPointerInteractionUp(')
+require(left_release_guard >= 0 and
+        'ReleaseCapture()' in button_up and
+        (left_release_dispatch < 0 or left_release_guard < left_release_dispatch),
+        'manual-help popup mouse-down does not consume its matching main-window release')
+right_down = block(main, '            case WM_RBUTTONDOWN:', '            case WM_RBUTTONUP:')
+right_up = block(main, '            case WM_RBUTTONUP:', '            case WM_LBUTTONDBLCLK: {')
+right_guidance_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    right_down)
+right_guidance_offset = right_guidance_guard.start() if right_guidance_guard else -1
+right_actions = [
+    offset for offset in (
+        right_down.find('BeginRedactRightLoopGesture('),
+        right_down.find('HandleTemporaryGroupRightButtonDown('),
+        right_down.find('ShowImageContextMenu('),
+    ) if offset >= 0
+]
+require(right_guidance_guard is not None and
+        all(right_guidance_offset < offset for offset in right_actions) and
+        'modeGuidanceConsumedRightMouseDown_' in right_down and
+        'suppressNextContextMenu_' in right_down and
+        'SetCapture(hwnd_)' in right_down,
+        'manual-help popup right-click can start an underlying gesture')
+right_release_guard = right_up.find('modeGuidanceConsumedRightMouseDown_')
+right_release_dispatch = right_up.find('DispatchPointerInteractionRightUp(')
+require(right_release_guard >= 0 and
+        'ReleaseCapture()' in right_up and
+        (right_release_dispatch < 0 or right_release_guard < right_release_dispatch),
+        'manual-help popup right-click does not consume its matching release')
+context_menu = block(main, '            case WM_CONTEXTMENU:', '            case WM_MENUSELECT:')
+context_guidance_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    context_menu)
+context_guidance_offset = context_guidance_guard.start() if context_guidance_guard else -1
+context_actions = [
+    offset for offset in (
+        context_menu.find('ShowNormalThumbnailBrowserContextMenu('),
+        context_menu.find('ShowSplitBoundaryContextMenu('),
+        context_menu.find('ShowCompareThumbnailBrowserContextMenu('),
+        context_menu.find('ShowComparePaneContextMenu('),
+        context_menu.find('ShowImageContextMenu('),
+    ) if offset >= 0
+]
+require(context_guidance_guard is not None and
+        all(context_guidance_offset < offset for offset in context_actions) and
+        'GetFocus() == modeHelpButton_' in context_menu,
+        'manual-help popup/context-menu path can open an underlying context menu')
+wm_command = block(main, '            case WM_COMMAND:', '            case WM_DROPFILES:')
+button_subclass = block(main, '    static LRESULT CALLBACK ToolbarButtonWndProc(', '    void SubclassToolbarButton(')
+require('kButtonModeGuidanceHelp' in wm_command and
+        'reinterpret_cast<HWND>(lParam) == modeHelpButton_' in wm_command and
+        'GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner")' in wm_command and
+        'message == WM_LBUTTONDOWN' in button_subclass and
+        'hwnd != app->modeHelpButton_' in button_subclass and
+        'app->CloseModeGuidancePopup();' in button_subclass and
+        button_subclass.find('app->CloseModeGuidancePopup();') <
+        button_subclass.find('const EditorParameterKind editorParameter'),
+        'native toolbar mouse press must dismiss and consume before dangerous native commands')
+enter_route_start = button_subclass.find('hwnd == app->modeHelpButton_')
+enter_route_end = button_subclass.find('message == WM_LBUTTONDOWN', enter_route_start)
+enter_route = (button_subclass[enter_route_start:enter_route_end]
+               if enter_route_start >= 0 and enter_route_end >= 0 else '')
+require('message == WM_KEYDOWN' in enter_route and
+        'wParam == VK_RETURN' in enter_route and
+        'SendMessageW' in enter_route and
+        'BM_CLICK' in enter_route,
+        'focused native help Enter does not use the button owner BN_CLICKED path')
+require('Owned child keyboard activation is allowed to continue.' in wm_command and
+        'GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr' in wm_command and
+        wm_command.find('HandleCommand(') > wm_command.find('CloseModeGuidancePopup();'),
+        'native keyboard BN_CLICKED is incorrectly classified as a mouse click')
+require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
+        'GetNextDlgTabItem(' in button_subclass and
+        'CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp' in main and
+        'DrawFocusRect(item->hDC, &rect)' in main and
+        'SetFocus(modeHelpButton_)' in main,
+        'mode help needs an accessible tab-stop and Enter/Space button owner')
+require('void HideModeGuidanceHelpControl()' in main and
+        'if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);' in main and
+        main.count('HideModeGuidanceHelpControl();') >= 5,
+        'hidden mode help button must retire child keyboard focus')
+help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void EnsureUiFeedbackTickerRunning()')
+require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
+        'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
+        'manual-help open/close animation is still gated by obsolete 60s expiry')
+help_text = block(main, '    std::wstring BuildModeGuidanceText()', '    void DrawModeGuidanceOverlay()')
+help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
+guidance_text = help_text or help_draw
+viewport_bindings = block(main, '    void AppendModeGuidanceViewportBindings(',
+                         '    std::wstring BuildModeGuidanceText()')
+require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in guidance_text and
+        'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in guidance_text and
+        'settings_.wheelBehavior' in guidance_text and
+        'ShortcutActionAllowed(action, context)' in main and
+        'FixedShortcutFallback(binding, context)' in main,
+        'manual-help text must project real bindings, action context and fallback policy')
+
+require('key == VK_F1 && settings_.showModeHelpButton' in main and
+        'fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key))' in main,
+        'manual guidance has no unbound-F1 keyboard alternative')
+settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHelpNavigationFromScroll(')
+settings_measure = block(settings, 'void MeasureSettingsLayout(', 'int ActiveSettingsContentHeightLogical(')
+settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
+                        'void ScrollSettingsHorizontalTo(')
+dynamic_text_layout = block(settings, 'void RefreshSettingsDynamicTextLayout(',
+                            'void RefreshEditorDisplayControls(')
+require('state.layoutDirty = true;' in dynamic_text_layout and
+        'if (!state.tabVisibilityInitialized) return;' in dynamic_text_layout and
+        'UpdateSettingsScrollInfo(state, true);' in dynamic_text_layout,
+        'dynamic wrapped text must invalidate cached geometry and refresh an initialized dialog')
+for start, end in (
+        ('void RefreshEditorDisplayControls(', 'bool ExistingExecutable('),
+        ('void ApplyThumbnailProviderStatus(', 'bool ConsumePendingThumbnailCheck('),
+        ('void StartThumbnailProviderCheck(', 'void PopulateSettingsControls(')):
+    require('RefreshSettingsDynamicTextLayout(state);' in block(settings, start, end),
+            f'{start} leaves async text changes in stale measured layout')
+require('state.narrowLayout = logicalWidth < 900' in settings_measure and
+        'state.measuredCards = state.sectionCards' in settings_measure and
+        'state.measuredControls = state.controls' in settings_measure and
+        'item.x = left + 12' in settings_measure and
+        'nextCardY += card.height + 12' in settings_measure and
+        'for (const ControlPlacement& placement : state.measuredControls)' in settings_layout and
+        'state.measuredCards' in settings and
+        'SB_HORZ' in settings_scroll,
+        'settings must actually reflow all existing HWNDs into one column at narrow DPI viewports')
+require('case WM_HSCROLL:' in settings and 'ScrollSettingsHorizontalTo(*state, next);' in settings,
+        'settings horizontal fallback does not dispatch scrollbar input')
+
+require('(modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)' in main,
+        'closing guidance popup permits click or wheel-through during fade')
+require('const bool fading = modeGuidancePopupAnimating_;' in main and
+        'return fading || IsDangerousActionClick(x, y);' in main,
+        'closing guidance fade must consume outside pointer presses')
+require('id == kButtonModeGuidanceHelp' in main and
+        'case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark;' in main and
+        'DrawToolbarGlyph(item->hDC, id, rect, text, pressed);' in main and
+        'qiewer::lucide::Draw(dc, glyph, icon, color);' in main,
+        'native accessible help control must visibly render the explicit question mark')
+require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
+        'FullEditor guidance is measured without the safe canvas')
+# Split/Chroma must project the configured Fit/Actual bindings at render time;
+# the old fixed 0/1 labels become wrong as soon as the user remaps shortcuts.
+split_help = block(guidance_text, 'else if (IsSplitMode()) {', 'else if (IsChromaMode()) {')
+chroma_help = block(guidance_text, 'else if (IsChromaMode()) {',
+                    'else if (workspaceMode_ == WorkspaceMode::CompressionCompare)')
+for label, region in (('Split', split_help), ('Chroma', chroma_help)):
+    require(region and
+            'AppendModeGuidanceViewportBindings' in region and
+            'ShortcutAction::Fit' in viewport_bindings and
+            'ShortcutAction::Actual' in viewport_bindings and
+            ('ModeGuidanceBoundAction' in viewport_bindings or
+             'ModeGuidanceShortcutLabel' in viewport_bindings or
+             'ResolveConfiguredShortcut' in viewport_bindings),
+            f'{label} guidance does not project the configured Fit/Actual bindings')
+    require('0 适应' not in region and '1 实际' not in region,
+            f'{label} guidance still hard-codes the default 0/1 Fit/Actual labels')
+require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
+        'switching settings sections may retain focus in a hidden page')
+toolbar_layout = block(main, '    void LayoutToolbarButtons()', '    static void SetControlEnabledIfChanged(')
+dedicated_crop = block(toolbar_layout,
+    '        if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {',
+    '        if (compareWorkspace) {')
+require('if (!customCompressionCrop_) add(kButtonOpen);' in main and
+        'show(openButton_, true);' in dedicated_crop and
+        'place(openButton_, x, rowY, buttonSize, buttonSize)' in dedicated_crop and
+        dedicated_crop.find('show(openButton_, true);') < dedicated_crop.find('finishLayout();') and
+        'return;' in dedicated_crop,
+        'dedicated Crop returns before shared Normal layout; Open must be reachable there')
+require('SetCapture(hwnd); // route the matching mouse-up' in button_subclass and
+        'message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd' in button_subclass and
+        'ReleaseCapture();' in button_subclass,
+        'native mouse-down consumption does not own or consume its matching release')
+require('if (modeGuidancePopupOpen_) {' in block(main,
+        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl') and
+        'CancelToolbarAutoHideIdleTimer();' in block(main,
+        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl'),
+        'mode help popup cannot hold the normal auto-hide chrome visible')
+
+helper_result = subprocess.run(
+    [sys.executable, str(ROOT / 'tools/test_navigation_ribbon_cleanup.py'), '--self-test'],
+    cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+require(helper_result.returncode == 0,
+        'navigation ribbon pixel helpers failed: ' + helper_result.stdout + helper_result.stderr)
 
 if failures:
     print('UI INTERACTION CONTRACT FAILED')

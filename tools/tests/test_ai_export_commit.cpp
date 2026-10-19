@@ -9,6 +9,7 @@
 #endif
 
 #include <windows.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <atomic>
@@ -25,16 +26,14 @@
 #include <thread>
 #include <vector>
 
-// Keep this source-local include so the test can call the anonymous production
-// helpers that guard an export and publish its PNG.  The static AI library
-// still supplies AiElementDocument and the shared transaction implementation.
-#include "../../external/AiElementEdit/src/ai_element_worker.cpp"
+#include "../../external/AiElementEdit/src/ai_element_document.h"
 
 namespace {
 
 using qiewer::aiedit::AiDocumentSnapshot;
 using qiewer::aiedit::detail::AiElementDocument;
-using qiewer::aiedit::detail::AiExportAuthorization;
+using qiewer::aiedit::detail::AiExportFileResult;
+using qiewer::aiedit::detail::AiExportTarget;
 
 constexpr char kPngSignature[] = "\x89PNG\r\n\x1a\n";
 
@@ -111,18 +110,15 @@ bool HasOwnedStage(const std::filesystem::path& root) {
     return false;
 }
 
-AiExportAuthorization AuthorizationFor(
-    const std::filesystem::path& source,
-    const fasticc::FileIdentityRecord& sourceIdentity,
+AiExportTarget TargetFor(
     const std::filesystem::path& target,
     bool targetExists) {
-    AiExportAuthorization authorization;
-    authorization.sourcePath = source.wstring();
-    authorization.sourceIdentity = sourceIdentity;
-    authorization.targetPath = target.wstring();
-    authorization.targetExists = targetExists;
-    if (targetExists) authorization.targetIdentity = fasticc::QueryFileIdentity(target.wstring());
-    return authorization;
+    AiExportTarget request;
+    request.destination = target.wstring();
+    request.allowReplace = targetExists;
+    if (targetExists)
+        request.expectedIdentity = fasticc::QueryFileIdentity(target.wstring(), false);
+    return request;
 }
 
 bool OpenEnumeratedDocument(
@@ -135,11 +131,11 @@ bool OpenEnumeratedDocument(
     return false;
 }
 
-bool HasExpectedPngPath(const std::vector<std::wstring>& paths, const std::filesystem::path& target) {
-    for (const auto& path : paths) {
-        if (_wcsicmp(path.c_str(), target.wstring().c_str()) == 0) return true;
-    }
-    return false;
+bool ExportSelection(
+    AiElementDocument& document, std::uint32_t pageIndex,
+    const std::vector<std::uint64_t>& ids, std::uint32_t dpi,
+    const AiExportTarget& target, AiExportFileResult& result, std::wstring& error) {
+    return document.SaveSelectionPng(pageIndex, ids, dpi, target, &result, error);
 }
 
 } // namespace
@@ -204,19 +200,17 @@ int main() {
         "create existing target sentinel");
     auto failureDocument = std::unique_ptr<AiElementDocument>();
     ok = ok && OpenEnumeratedDocument(source, failureDocument);
-    const auto failureAuthorization = AuthorizationFor(
-        source, sourceIdentity, failedTarget, true);
+    const auto failureTarget = TargetFor(failedTarget, true);
+    AiExportFileResult failureArtifact{};
     bool failureResult = true;
-    std::vector<std::wstring> failurePaths;
-    std::wstring failureWarning;
     std::wstring failureError;
     std::exception_ptr failureException;
     if (failureDocument) {
         std::thread noApartment([&] {
             try {
-                failureResult = qiewer::aiedit::detail::ExportPngWithAuthorization(
-                    *failureDocument, pageIndex, ids, 96u, failureAuthorization,
-                    failurePaths, failureWarning, failureError);
+                failureResult = ExportSelection(
+                    *failureDocument, pageIndex, ids, 96u, failureTarget,
+                    failureArtifact, failureError);
             } catch (...) {
                 failureException = std::current_exception();
             }
@@ -232,39 +226,37 @@ int main() {
 
     // An explicitly authorized existing target is replaced only after a real
     // PNG has been encoded to the sibling stage.
-    const auto replaceAuthorization = AuthorizationFor(
-        source, sourceIdentity, failedTarget, true);
-    std::vector<std::wstring> replacePaths;
-    std::wstring replaceWarning;
+    const auto replaceTarget = TargetFor(failedTarget, true);
+    AiExportFileResult replaceArtifact{};
     std::wstring replaceError;
-    const bool replaced = qiewer::aiedit::detail::ExportPngWithAuthorization(
-        *document, pageIndex, ids, 96u, replaceAuthorization,
-        replacePaths, replaceWarning, replaceError);
+    const bool replaced = ExportSelection(
+        *document, pageIndex, ids, 96u, replaceTarget, replaceArtifact, replaceError);
     ok = ok && Check(replaced, "authorized existing target is replaced", replaceError);
     const auto replacedBytes = ReadBytes(failedTarget);
     ok = ok && Check(IsPng(replacedBytes), "replaced target contains PNG bytes");
-    ok = ok && Check(HasExpectedPngPath(replacePaths, failedTarget),
+    ok = ok && Check(_wcsicmp(replaceArtifact.committedPath.c_str(),
+        failedTarget.wstring().c_str()) == 0,
         "replacement reports the committed target path");
     ok = ok && Check(!HasOwnedStage(root), "successful replacement leaves no stage");
 
     // An absent destination is published with CREATE_NEW semantics.
     const auto newTarget = root / L"new-target.png";
-    const auto newAuthorization = AuthorizationFor(source, sourceIdentity, newTarget, false);
-    std::vector<std::wstring> newPaths;
-    std::wstring newWarning;
+    const auto newTargetRequest = TargetFor(newTarget, false);
+    AiExportFileResult newArtifact{};
     std::wstring newError;
-    const bool published = qiewer::aiedit::detail::ExportPngWithAuthorization(
-        *document, pageIndex, ids, 96u, newAuthorization, newPaths, newWarning, newError);
+    const bool published = ExportSelection(
+        *document, pageIndex, ids, 96u, newTargetRequest, newArtifact, newError);
     ok = ok && Check(published, "authorized new target is published", newError);
     ok = ok && Check(IsPng(ReadBytes(newTarget)), "new target contains PNG bytes");
-    ok = ok && Check(HasExpectedPngPath(newPaths, newTarget),
+    ok = ok && Check(_wcsicmp(newArtifact.committedPath.c_str(),
+        newTarget.wstring().c_str()) == 0,
         "new publication reports the committed target path");
     ok = ok && Check(!HasOwnedStage(root), "successful new publication leaves no stage");
 
     // Claim an absent destination after the stage is created.  The worker
     // must reject the stale authorization and preserve that outsider object.
     const auto racedTarget = root / L"raced-target.png";
-    const auto racePrefix = L"." + racedTarget.filename().wstring() + L".qiewer-ai-stage-";
+    const auto racePrefix = racedTarget.filename().wstring() + L".qiewer-ai-stage-";
     const std::string outsiderBytes = "third-party-claim-must-survive";
     std::atomic_bool stopClaimant{false};
     std::atomic_bool claimed{false};
@@ -285,12 +277,11 @@ int main() {
             std::this_thread::yield();
         }
     });
-    const auto raceAuthorization = AuthorizationFor(source, sourceIdentity, racedTarget, false);
-    std::vector<std::wstring> racePaths;
-    std::wstring raceWarning;
+    const auto raceTarget = TargetFor(racedTarget, false);
+    AiExportFileResult raceArtifact{};
     std::wstring raceError;
-    const bool raceResult = qiewer::aiedit::detail::ExportPngWithAuthorization(
-        *document, pageIndex, ids, 600u, raceAuthorization, racePaths, raceWarning, raceError);
+    const bool raceResult = ExportSelection(
+        *document, pageIndex, ids, 600u, raceTarget, raceArtifact, raceError);
     stopClaimant.store(true, std::memory_order_release);
     claimant.join();
     ok = ok && Check(claimed.load(std::memory_order_acquire),
@@ -304,10 +295,11 @@ int main() {
     // The source itself and a hard-link alias are both physical aliases and
     // must be rejected before any stage is created.
     std::wstring aliasError;
-    auto samePathAuthorization = AuthorizationFor(
-        source, sourceIdentity, source, true);
-    ok = ok && Check(!qiewer::aiedit::detail::ValidateExportAuthorization(
-        samePathAuthorization, aliasError), "source path is rejected as export target", aliasError);
+    const auto samePathTarget = TargetFor(source, true);
+    AiExportFileResult samePathArtifact{};
+    ok = ok && Check(!ExportSelection(
+        *document, pageIndex, ids, 96u, samePathTarget, samePathArtifact, aliasError),
+        "source path is rejected as export target", aliasError);
 
     const auto hardlink = root / L"source-hardlink.ai";
     const BOOL hardlinkCreated = CreateHardLinkW(hardlink.c_str(), source.c_str(), nullptr);
@@ -326,12 +318,11 @@ int main() {
     }
     ok = ok && Check(hardlinkCreated != FALSE, "create real hard-link alias in test_artifacts");
     if (hardlinkCreated && IsRegularFile(hardlink)) {
-        const auto currentSourceIdentity = fasticc::QueryFileIdentity(source.wstring());
-        auto hardlinkAuthorization = AuthorizationFor(
-            source, currentSourceIdentity, hardlink, true);
+        const auto hardlinkTarget = TargetFor(hardlink, true);
+        AiExportFileResult hardlinkArtifact{};
         aliasError.clear();
-        ok = ok && Check(!qiewer::aiedit::detail::ValidateExportAuthorization(
-            hardlinkAuthorization, aliasError),
+        ok = ok && Check(!ExportSelection(
+            *document, pageIndex, ids, 96u, hardlinkTarget, hardlinkArtifact, aliasError),
             "physical hard-link alias is rejected as export target", aliasError);
     }
 

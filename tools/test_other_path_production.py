@@ -19,7 +19,7 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
-STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd"}
+STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd"}
 STRUCTURED_EXTENSIONS = {
     "psd": {".psd", ".psb"},
     "ai": {".ai"},
@@ -415,6 +415,22 @@ def _send_controlled_message(hwnd: int, case: int, timeout_ms: int = ENTRY_TIMEO
     }
 
 
+def _wait_raw_group_scan_idle(process, hwnd: int, timeout: float = 30.0, case: int = 28) -> None:
+    """Wait through the production FolderBrowseRuntime scan owner only."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"unexpected exit {process.returncode} waiting for RAW/JPEG scan")
+        pending = gui.ULONG_PTR()
+        sent = gui.user32.SendMessageTimeoutW(
+            hwnd, CONTROLLED_TEST_MESSAGE, case, 100,
+            gui.SMTO_ABORTIFHUNG, 2000, ctypes.byref(pending))
+        if sent and pending.value == 0:
+            return
+        time.sleep(0.05)
+    raise AssertionError("RAW/JPEG FolderBrowseRuntime scan did not become idle")
+
+
 def _write_structured_summary(run: Path, summary: dict[str, object]) -> Path:
     path = run / "structured_edit_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -460,17 +476,28 @@ def main() -> int:
         13: "PREFETCH_ALIAS_TEST",
         14: "PREFETCH_HANDOFF_TEST",
         22: "SPLIT_PRODUCTION_TEST",
-        23: "DELETE_RECOVERY_TEST",
+        23: "FILE_SAFETY_TEST",
+        24: "FILE_SAFETY_SHUTDOWN",
+        26: "RAW_PAIR_SAFETY_TEST",
+        27: "RAW_EXTRACTION_TEST",
+        28: "RAW_GROUP_TEST",
+        29: "RECOVERY_NOTICE_TEST",
+        30: "JPEG_CROP_ENCODING_TEST",
+        31: "JPEG_CROP_ENCODING_TEST",
+        32: "THUMBNAIL_TRANSITION_BADGE_TEST",
+        33: "POST_ACTION_IDENTITY_TEST",
+        34: "DROP_COLLECTION_TEST",
+        35: "DELETE_RECOVERY_TEST",
     }
-    structured_case = case in (18, 19, 20, 21)
+    structured_case = case in (18, 19, 20, 21, 25)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-15, 18-23")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
-    if case in (13, 18, 19, 20, 21) and sample_path is None:
+    if case in (13, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32) and sample_path is None:
         print(f"NOT RUN case={case} reason=an explicit real sample is required")
         return 3
     if sample_path is not None and not sample_path.is_file():
@@ -494,9 +521,31 @@ def main() -> int:
     elif case == 8:
         fixture_sources = {"fruits.jpg": "fruits.jpg", "basketball1.png": "basketball1.png"}
         fixtures = tuple(fixture_sources)
-    elif case == 13:
+    elif case in (13, 26, 27, 28, 32):
         fixture_sources = {"fruits.jpg": "fruits.jpg", "alias.jpg": "aloeL.jpg", "replacement.jpg": "aloeR.jpg"}
-        fixtures = ("fruits.jpg",)
+        if case in (27, 28, 32):
+            jpeg_source = sample_path.with_suffix(".JPG")
+            if not jpeg_source.is_file():
+                raise ValueError("Sony production case requires its real same-stem .JPG sample")
+            fixture_sources["alias.jpg"] = str(jpeg_source)
+        if case == 28:
+            fixture_sources.update({
+                "sequence001.jpg": "fruits.jpg",
+                "sequence002.jpg": "fruits.jpg",
+                "sequence003.jpg": "fruits.jpg",
+            })
+            # Keep OFF->Normal and ON->Normal as independent Viewer runs.  The
+            # first run exercises the legacy companion projection restored by
+            # disabling grouping in Sequence; the second starts OFF and
+            # enables grouping in Sequence.
+            fixtures = ("fruits.jpg", "sequence001.jpg", "sequence001.jpg")
+        elif case == 32:
+            # Run the same real ARW grid twice so clean provenance preserves the
+            # existing frozen transition lifecycle and simulated Shell provenance
+            # proves the production handoff refuses to freeze the tile.
+            fixtures = ("fruits.jpg", "fruits.jpg")
+        else:
+            fixtures = ("fruits.jpg",)
     elif case == 12:
         # Keep the numbered sequence in one format so the real production
         # detector can own it. aloeL is 1282x1110 (large enough to expose a
@@ -514,6 +563,9 @@ def main() -> int:
         fixture_sources = {"fruits.jpg": "fruits.jpg"}
         fixtures = ("fruits.jpg",)
 
+    if case in (30, 31):
+        fixture_sources = {"fruits.jpg": str(sample_path)}
+
     structured_status = 0
     for index, name in enumerate(fixtures):
         run = root / str(index)
@@ -524,20 +576,35 @@ def main() -> int:
             shutil.copyfile(sample_path, source)
             provenance_lines = [f"{source.name} <- {sample_path}"]
         else:
+            sequence_fixture_names = {"sequence001.jpg", "sequence002.jpg", "sequence003.jpg"}
             for output_name, sample_name in fixture_sources.items():
+                if case == 28 and index == 0 and output_name in sequence_fixture_names:
+                    continue
                 shutil.copyfile(samples / sample_name, run / output_name)
+            if case == 31:
+                # shutil.copyfile intentionally copies only the default stream.
+                # Carry the actual user download provenance into this owned
+                # fixture; all product mutations remain inside the test root.
+                zone = Path(str(sample_path) + ":Zone.Identifier").read_bytes()
+                Path(str(run / name) + ":Zone.Identifier").write_bytes(zone)
             if handoff_sample:
                 # Both paths refer to the same real photographic bytes. The second
                 # path makes a real A→B→A interruption available to the UI test.
                 shutil.copyfile(handoff_sample, run / "fruits.jpg")
                 shutil.copyfile(handoff_sample, run / "foldback.jpg")
-            raw_source = sample_path if case == 13 else None
+            raw_source = sample_path if case in (13, 26, 27, 28, 32) else None
             if raw_source:
                 shutil.copyfile(raw_source, run / "alias.ARW")
             source = run / name
+            if case == 29:
+                # Real large-folder failure: unrelated entries used to consume
+                # the recovery limit on both ordinary and thumbnail entry.
+                for entry in range(1100):
+                    (run / f"ordinary-file-{entry:04d}.bin").write_bytes(b"ordinary fixture")
             provenance_lines = [
                 f"{output_name} <- {samples / sample_name}"
                 for output_name, sample_name in fixture_sources.items()
+                if not (case == 28 and index == 0 and output_name in sequence_fixture_names)
             ]
             if raw_source:
                 provenance_lines.append(f"alias.ARW <- {raw_source}")
@@ -545,11 +612,17 @@ def main() -> int:
                 provenance_lines.append(f"fruits.jpg, foldback.jpg <- {handoff_sample}")
         (run / "provenance.txt").write_text("\n".join(provenance_lines) + "\n", encoding="utf-8")
         (run / "settings.ini").write_text(
-            "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
-            "[Session]\nOpenLastOnStartup=0\n", encoding="utf-8")
+            "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n" +
+            ("BrowseSortMode=1\n" if case == 28 else "") +
+            "[Session]\nOpenLastOnStartup=0\n" +
+            ("[General]\nRawJpegGroupBrowse=" + ("1" if index != 2 else "0") + "\n"
+             if case == 28 else ("[General]\nPreferRasterCompanion=0\n" if case == 32 else "")), encoding="utf-8")
         os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
         os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
         os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(run)
+        if case == 32:
+            os.environ["QIEWER_CONTROLLED_THUMBNAIL_TRANSITION_BADGE_MODE"] = (
+                "clean" if index == 0 else "badged")
         if handoff_sample:
             # Fit proxies intentionally use a single upload. This existing
             # benchmark mode requests Native so the real multi-chunk path runs.
@@ -559,8 +632,171 @@ def main() -> int:
         os.environ["TEMP"] = str(run)
         os.environ["TMP"] = str(run)
         log = run / "Logs/Qiewer.log"
+        commit_event = None
+        if case == 24:
+            gui.kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            gui.kernel32.CreateEventW.restype = wintypes.HANDLE
+            name = f"Local\\QiewerPr67SlowCommit-{os.getpid()}-{time.monotonic_ns()}"
+            commit_event = gui.kernel32.CreateEventW(None, True, False, name)
+            if not commit_event: raise ctypes.WinError()
+            os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT"] = name
+            os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS"] = "65000"
         with viewer(exe, source) as (process, hwnd):
             time.sleep(2)
+            if case == 29:
+                _wait_raw_group_scan_idle(process, hwnd, case=29)
+                for phase in (0, 1, 2):
+                    result = gui.ULONG_PTR()
+                    if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 29, phase,
+                            gui.SMTO_ABORTIFHUNG, 10000, ctypes.byref(result)) or result.value:
+                        raise AssertionError(f"recovery notice phase {phase} failed: " + _read_log(log)[-5000:])
+                    wait_for(process, log, f"PHASE {phase} PASS", timeout=5)
+                    _wait_raw_group_scan_idle(process, hwnd, case=29)
+                print("PASS case=29 large ordinary/thumbnail folder has no false startup warning; actual malformed journal still warns and remains preserved")
+                continue
+            if case == 32:
+                wait_for(process, log, "[VIEWPORT_READY]", timeout=15)
+                for phase in (0, 1):
+                    before = len(_read_log(log))
+                    result = gui.ULONG_PTR()
+                    if not gui.user32.SendMessageTimeoutW(
+                            hwnd, CONTROLLED_TEST_MESSAGE, 32, phase,
+                            gui.SMTO_ABORTIFHUNG, 30000, ctypes.byref(result)) or result.value:
+                        raise AssertionError(
+                            f"thumbnail transition badge phase {phase} failed result={result.value}: "
+                            + _read_log(log)[-4000:])
+                    text = wait_for(process, log, f"PHASE {phase} PASS", timeout=10)
+                    phase_lines = [line for line in text[before:].splitlines()
+                                   if "[THUMBNAIL_TRANSITION_BADGE_TEST]" in line and
+                                   f"PHASE {phase} PASS" in line]
+                    if not phase_lines:
+                        raise AssertionError(
+                            f"thumbnail transition badge phase {phase} has no PASS evidence")
+                    if phase == 0:
+                        _wait_raw_group_scan_idle(process, hwnd, timeout=30, case=32)
+                phase200_passed = False
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        raise AssertionError(
+                            "thumbnail transition badge process exited before RAW commit: " +
+                            _read_log(log)[-4000:])
+                    result = gui.ULONG_PTR()
+                    sent = gui.user32.SendMessageTimeoutW(
+                        hwnd, CONTROLLED_TEST_MESSAGE, 32, 200,
+                        gui.SMTO_ABORTIFHUNG, 2000, ctypes.byref(result))
+                    if sent and result.value == 0:
+                        phase200_passed = True
+                        break
+                    time.sleep(0.10)
+                if not phase200_passed:
+                    diagnostic_result = gui.ULONG_PTR()
+                    diagnostic_sent = gui.user32.SendMessageTimeoutW(
+                        hwnd, CONTROLLED_TEST_MESSAGE, 32, 2,
+                        gui.SMTO_ABORTIFHUNG, 30000, ctypes.byref(diagnostic_result))
+                    raise AssertionError(
+                        "thumbnail transition badge RAW target did not commit and close within 30 seconds: " +
+                        f"phase2_sent={bool(diagnostic_sent)} phase2_result={diagnostic_result.value} " +
+                        _read_log(log)[-5000:])
+                before = len(_read_log(log))
+                result = gui.ULONG_PTR()
+                if not gui.user32.SendMessageTimeoutW(
+                        hwnd, CONTROLLED_TEST_MESSAGE, 32, 2,
+                        gui.SMTO_ABORTIFHUNG, 30000, ctypes.byref(result)) or result.value:
+                    raise AssertionError(
+                        f"thumbnail transition badge phase 2 failed result={result.value}: " +
+                        _read_log(log)[-4000:])
+                text = wait_for(process, log, "PHASE 2 PASS", timeout=10)
+                phase_lines = [line for line in text[before:].splitlines()
+                               if "[THUMBNAIL_TRANSITION_BADGE_TEST]" in line and
+                               "PHASE 2 PASS" in line]
+                if not phase_lines:
+                    raise AssertionError("thumbnail transition badge phase 2 has no PASS evidence")
+                complete = wait_for(process, log, "COMPLETE failures=", timeout=10)
+                if not any("[THUMBNAIL_TRANSITION_BADGE_TEST]" in line and
+                           "COMPLETE failures=0" in line for line in complete.splitlines()):
+                    raise AssertionError("thumbnail transition badge case did not complete cleanly")
+                mode = "clean" if index == 0 else "badged"
+                print(f"PASS case=32 mode={mode} real_sample=alias.ARW+alias.jpg")
+                continue
+            if case == 28:
+                _wait_raw_group_scan_idle(process, hwnd)
+                wait_for(process, log, "[VIEWPORT_READY]", timeout=15)
+                if index == 0:
+                    phases = range(12)
+                    scan_phases = {5, 8}
+                    no_draw_phases = {5, 7, 8}
+                elif index == 1:
+                    phases = range(20, 23)
+                    scan_phases = {21}
+                    no_draw_phases = {20, 21}
+                else:
+                    phases = range(30, 33)
+                    scan_phases = {31}
+                    no_draw_phases = {30, 31}
+                # Phase 11's bounded order is installed by the controlled
+                # Viewer entry using its own HWND; it never enumerates Shell or
+                # borrows a real Explorer window.
+                for phase in phases:
+                    before = len(_read_log(log))
+                    result = gui.ULONG_PTR()
+                    if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 28, phase,
+                            gui.SMTO_ABORTIFHUNG, 10000, ctypes.byref(result)) or result.value:
+                        raise AssertionError(f"RAW/JPEG group phase {phase} failed result={result.value}: " + _read_log(log)[-3500:])
+                    text = wait_for(process, log, f"PHASE {phase} PASS", timeout=5)
+                    phase_lines = [line for line in text[before:].splitlines()
+                                   if "[RAW_GROUP_TEST]" in line and f"PHASE {phase} PASS" in line]
+                    if not phase_lines or "request=" not in phase_lines[-1]:
+                        raise AssertionError(f"group phase {phase} has no target identity")
+                    target = phase_lines[-1].split("request=", 1)[1].strip().casefold()
+                    if phase in scan_phases:
+                        _wait_raw_group_scan_idle(process, hwnd)
+                        continue
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline and process.poll() is None:
+                        if phase in no_draw_phases:
+                            break
+                        observed = _read_log(log)[before:]
+                        if any("[NAV_TARGET_VISUAL_ACK]" in line and
+                               line.casefold().endswith("path=" + target) for line in observed.splitlines()):
+                            break
+                        time.sleep(0.025)
+                    else:
+                        raise AssertionError(f"group phase {phase} never reached the matching EndDraw target: {target}")
+                if index == 0:
+                    print("PASS case=28 real group navigation/member switch/Home/End, path-bound re-enable scan, bounded OrderWindow replay and T05 refusal; matching target EndDraw; no source mutations")
+                elif index == 1:
+                    print("PASS case=28 Sequence OFF->Normal restores the legacy companion projection, preserves SequenceSession catalog, and reaches post-exit EndDraw")
+                else:
+                    print("PASS case=28 Sequence ON->Normal commits the path-bound RAW/JPEG projection, preserves SequenceSession catalog, and reaches post-exit EndDraw")
+                continue
+            if case == 24:
+                result = gui.ULONG_PTR()
+                if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, case, 0,
+                        gui.SMTO_ABORTIFHUNG, 10000, ctypes.byref(result)) or result.value:
+                    raise AssertionError("long production commit could not start")
+                if gui.kernel32.WaitForSingleObject(commit_event, 15000) != 0:
+                    raise AssertionError("actual original-moved journal event was not signalled")
+                close_started = time.monotonic()
+                if not gui.user32.PostMessageW(hwnd, gui.WM_CLOSE, 0, 0): raise ctypes.WinError()
+                # Observe beyond the previous 62 second termination window. The
+                # original process handle remains owned by this bounded test.
+                time.sleep(63)
+                if process.poll() is not None:
+                    raise AssertionError(f"Viewer exited during dangerous commit after {time.monotonic()-close_started:.2f}s")
+                process.wait(timeout=30)
+                text = log.read_text(encoding="utf-8", errors="replace")
+                if process.returncode != 0 or "COMPLETE committed=1" not in text or "active=0" not in text:
+                    raise AssertionError("long commit/close did not finish safely: " + text[-6000:])
+                if not (run / "slow-original.png").is_file() or (run / "slow-stage.png").exists():
+                    raise AssertionError("production commit did not publish complete source")
+                from PIL import Image
+                with Image.open(run / "slow-original.png") as image: image.load()
+                gui.kernel32.CloseHandle(commit_event)
+                os.environ.pop("QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT", None)
+                os.environ.pop("QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS", None)
+                print(f"PASS case=24 actual source displacement + WM_CLOSE + 63s alive; normal exit {time.monotonic()-close_started:.2f}s")
+                continue
             if structured_case:
                 with _structured_metrics_sampler(process, hwnd, structured_kind) as metrics_state:
                     entry_case = 18 if structured_kind == "psd" else 19
@@ -569,6 +805,18 @@ def main() -> int:
                     entry_observation = _observe_structured(
                         process, log, structured_kind, STRUCTURED_OBSERVE_SECONDS,
                         metrics_state, entry_start_index)
+                    if case == 25:
+                        result = gui.ULONG_PTR()
+                        if not entry_request["sent"] or entry_request["return_code"] != 0:
+                            raise AssertionError("PSD production entry failed before save sequence")
+                        ok = gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 25, 0,
+                            gui.SMTO_ABORTIFHUNG, 120000, ctypes.byref(result))
+                        text = _read_log(log)
+                        evidence = [line for line in text.splitlines() if "controlled_save_sequence_complete" in line]
+                        if not ok or result.value or not any("failures=0" in line and "exit_saved_closed=1" in line for line in evidence):
+                            raise AssertionError(f"PSD actual save sequence failed result={result.value}: " + "\n".join(evidence))
+                        print(f"PASS case=25 actual Ctrl+S twice, save-copy/source/alias refusal, external conflict, reopen and exit-save; copy={source}")
+                        continue
                     sequence_request = sequence_observation = None
                     if case == 21:
                         sequence_start_index = len(metrics_state["samples"])
@@ -632,7 +880,7 @@ def main() -> int:
 
             result = gui.ULONG_PTR()
             started = time.monotonic()
-            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22) else 30000
+            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22, 23, 26, 30) else 30000
 
             def execute():
                 if not gui.user32.SendMessageTimeoutW(
@@ -669,7 +917,7 @@ def main() -> int:
                     if not any(f"[{tag}]" in line and "PASS " in line and
                                assertion in line for line in text.splitlines()):
                         raise AssertionError(f"real Native fixture did not exercise: {assertion}")
-            tested_sample = "alias.ARW+alias.jpg" if case == 13 else name
+            tested_sample = "alias.ARW+alias.jpg" if case in (13, 26, 27, 28) else name
             print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
         print(f"PASS test-created Viewer exited; artifacts={run}")
     return structured_status

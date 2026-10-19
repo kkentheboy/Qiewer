@@ -248,6 +248,183 @@ int main(){
     runtime.SetFolderScanPending(true);
     Check(runtime.PendingFolderPath() == L"folder-A" && runtime.FolderScanPending(), "folder pending state is runtime-owned");
 
+    // An explicit external collection uses the existing folder scan ticket as
+    // its cancellation authority.  It does not mint a second generation or
+    // retain stale deferred/order/companion projections from the old source.
+    const auto oldScanTicket = runtime.BeginScanAuthority(L"folder-A-before-drop");
+    Check(runtime.CanCommitScan(oldScanTicket), "old scan ticket starts current before explicit source install");
+    runtime.SetDeferredFolderScan(L"folder-A", generation);
+    Check(runtime.MarkDeferredFolderScanMessageQueued(), "old deferred scan should be queued before explicit install");
+    runtime.SetOrderSource(77u);
+    runtime.SetDirectoryOrderSource(true);
+    fasticc::ExplorerOrderWork previousSourceOrder;
+    previousSourceOrder.generation = generation;
+    previousSourceOrder.ticket = oldScanTicket;
+    previousSourceOrder.request.currentPath = L"old-order.jpg";
+    runtime.SetOrderContext(previousSourceOrder);
+    runtime.QueueOrderWork(previousSourceOrder);
+    const auto staleKey = runtime.KeyForPath(L"C:\\old-drop\\old.jpg");
+    std::unordered_map<fasticc::LogicalPathKey, std::size_t> staleNavigation{
+        {staleKey, 3u}};
+    runtime.ReplaceNavigationIndex(std::move(staleNavigation));
+    runtime.RequestRawJpegGroupProjectionRefresh();
+    const auto staleRawKey = runtime.KeyForPath(L"C:\\old-drop\\old.raw");
+    const auto staleRawStem = runtime.KeyForPath(L"C:\\old-drop\\old");
+    runtime.ReplaceCompanionIndex(
+        std::unordered_set<fasticc::LogicalPathKey>{staleRawKey},
+        std::unordered_map<fasticc::LogicalPathKey, std::wstring>{{staleRawStem, L"old.jpg"}});
+    const std::vector<std::wstring> explicitPaths{
+        L"C:\\drop\\third.jpg", L"C:\\drop\\first.png", L"C:\\drop\\second.webp"};
+    Check(runtime.InstallExplicitInputSource(explicitPaths),
+        "non-empty explicit input source should install");
+    Check(!runtime.CanCommitScan(oldScanTicket),
+        "explicit source install must cancel the previous scan ticket");
+    Check(runtime.HasExplicitInputSource() && runtime.ExplicitInputSource() == explicitPaths,
+        "explicit source preserves the accepted order");
+    Check(runtime.PendingFolderPath().empty() && !runtime.FolderScanPending() &&
+        !runtime.TakeDeferredFolderScan() && runtime.OrderContext().request.currentPath.empty() &&
+        runtime.OrderSource() == 0u && !runtime.TakeDirectoryOrderSource() &&
+        !runtime.FindNavigationIndex(staleKey) &&
+        !runtime.RawJpegGroupProjectionRefreshPending() &&
+        !runtime.IsRawRasterCompanion(staleRawKey),
+        "explicit source install clears stale scan/order/deferred/companion projections");
+    Check(!runtime.InstallExplicitInputSource(std::vector<std::wstring>{}),
+        "empty explicit source install must be rejected");
+    Check(runtime.ExplicitInputSource() == explicitPaths,
+        "empty explicit source install must preserve the committed source");
+    Check(runtime.ReplaceExplicitInputSourcePath(1u, L"C:\\drop\\first-replaced.png") &&
+        runtime.ExplicitInputSource()[1] == L"C:\\drop\\first-replaced.png",
+        "explicit source path replacement preserves collection position");
+    Check(!runtime.ReplaceExplicitInputSourcePath(1u, L""),
+        "empty explicit source replacement must be rejected");
+    Check(runtime.RemoveExplicitInputSourcePath(0u) && runtime.ExplicitInputSource().size() == 2u &&
+        runtime.ExplicitInputSource()[0] == L"C:\\drop\\first-replaced.png",
+        "explicit source path removal shifts the existing projection");
+    runtime.ClearExplicitInputSource();
+    Check(!runtime.HasExplicitInputSource() && runtime.ExplicitInputSource().empty(),
+        "explicit source clear removes only the committed collection projection");
+    Check(!runtime.RemoveExplicitInputSourcePath(0u),
+        "removing from an empty explicit source must be rejected");
+
+    fasticc::InitialPathResolveRequest inputRequest;
+    inputRequest.requestedPath = explicitPaths.front();
+    inputRequest.orderedInputPaths = explicitPaths;
+    inputRequest.inputCount = 5u;
+    Check(inputRequest.orderedInputPaths == explicitPaths && inputRequest.inputCount == 5u,
+        "initial path request carries ordered input paths and raw input count");
+
+    // The RAW/JPEG browse projection is derived from one committed physical
+    // order.  Keep this pure fixture independent from filesystem enumeration
+    // so non-adjacent members, case policy, and ambiguous cardinality remain
+    // explicit regression coverage.
+    fasticc::FolderBrowseRuntime groupRuntime;
+    const std::vector<std::wstring> groupPaths{
+        L"C:\\qiewer-group\\scene.JPG",             // 0: pair with 4
+        L"C:\\qiewer-group\\orphan.txt",            // 1: singleton
+        L"C:\\qiewer-group\\multi.arw",             // 2: multi-RAW bucket
+        L"C:\\other-qiewer-group\\scene.ARW",       // 3: cross-directory
+        L"C:\\qiewer-group\\scene.ARW",             // 4: non-adjacent pair member
+        L"C:\\qiewer-group\\multi.cr2",             // 5: multi-RAW bucket
+        L"C:\\qiewer-group\\multi.jpg",             // 6: multi-JPEG bucket
+        L"C:\\qiewer-group\\multi.jpeg",            // 7: multi-JPEG bucket
+        L"C:\\qiewer-group\\tail.JPEG",             // 8: pair with 10
+        L"C:\\other-qiewer-group\\tail.arw",        // 9: cross-directory
+        L"C:\\qiewer-group\\tail.arw",              // 10: non-adjacent pair member
+        L"C:\\qiewer-group\\raw-only.arw",          // 11: singleton
+    };
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, false, false);
+    Check(groupRuntime.RawJpegGroupProjectionUsable(), "complete RAW/JPEG projection is usable");
+    Check(groupRuntime.FirstGroupRepresentative() == std::optional<std::size_t>(0u) &&
+        groupRuntime.LastGroupRepresentative() == std::optional<std::size_t>(11u),
+        "group representatives follow first physical positions");
+    Check(groupRuntime.SameGroupIndices(0u) == std::vector<std::size_t>({0u, 4u}) &&
+        groupRuntime.SameGroupIndices(4u) == std::vector<std::size_t>({0u, 4u}),
+        "non-adjacent RAW/JPEG members map to one physical group");
+    Check(groupRuntime.OtherMember(0u) == std::optional<std::size_t>(4u) &&
+        groupRuntime.OtherMember(4u) == std::optional<std::size_t>(0u),
+        "other member returns the opposite physical file index");
+    Check(groupRuntime.SameGroupIndices(2u).size() == 1u &&
+        groupRuntime.SameGroupIndices(5u).size() == 1u &&
+        groupRuntime.SameGroupIndices(6u).size() == 1u &&
+        groupRuntime.SameGroupIndices(7u).size() == 1u,
+        "multiple RAW or JPEG variants remain independent singletons");
+    Check(groupRuntime.SameGroupIndices(3u).size() == 1u &&
+        groupRuntime.SameGroupIndices(9u).size() == 1u,
+        "same-stem members in different directories never pair");
+    Check(!groupRuntime.OtherMember(1u) && !groupRuntime.OtherMember(2u),
+        "singleton group has no other member");
+    Check(groupRuntime.ResolveGroupStep(0u, 1) == std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStep(1u, -1) == std::optional<std::size_t>(0u) &&
+        groupRuntime.ResolveGroupStep(0u, -1) == std::optional<std::size_t>(11u) &&
+        groupRuntime.ResolveGroupStep(11u, 1) == std::optional<std::size_t>(0u) &&
+        groupRuntime.ResolveGroupStep(4u, 0) == std::optional<std::size_t>(4u),
+        "group step resolves representatives with direction wrap");
+    const std::vector<std::size_t> explorerFullOrder{4u, 1u, 0u, 2u, 5u, 6u, 7u, 8u, 3u, 10u, 9u, 11u};
+    Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerFullOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerFullOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(0u, 0, explorerFullOrder) ==
+            std::optional<std::size_t>(4u),
+        "complete Explorer window groups both non-adjacent members by window order");
+    Check(!groupRuntime.ResolveGroupStepInOrder(4u, -1, explorerFullOrder) &&
+        !groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder) &&
+        groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder, true) ==
+            std::optional<std::size_t>(4u) &&
+        !groupRuntime.ResolveGroupStepInOrder(99u, 1, explorerFullOrder),
+        "Explorer window edges and an absent current item do not guess without wrap");
+    const std::vector<std::size_t> explorerPartialOrder{4u, 1u, 2u, 5u, 6u, 7u, 8u, 3u, 9u, 11u};
+    Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerPartialOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerPartialOrder) ==
+            std::optional<std::size_t>(3u) &&
+        !groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerPartialOrder) &&
+        !groupRuntime.ResolveGroupStepInOrder(10u, 1, explorerPartialOrder),
+        "partial Explorer window keeps a single known member as a singleton");
+    auto explorerReversedOrder = explorerFullOrder;
+    std::reverse(explorerReversedOrder.begin(), explorerReversedOrder.end());
+    Check(groupRuntime.ResolveGroupStepInOrder(8u, 0, explorerReversedOrder) ==
+            std::optional<std::size_t>(10u) &&
+        groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerReversedOrder) ==
+            std::optional<std::size_t>(3u) &&
+        groupRuntime.ResolveGroupStepInOrder(4u, 0, explorerReversedOrder) ==
+            std::optional<std::size_t>(0u),
+        "reversed Explorer order chooses the first member in that order as representative");
+    std::cout << "RAW_JPEG_GROUP_EXPLORER_WINDOW=PASS\n";
+    const std::vector<std::wstring> casePaths{
+        L"C:\\qiewer-case\\Frame.JPG",
+        L"C:\\qiewer-case\\frame.ARW",
+    };
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Sensitive, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u).size() == 1u &&
+        groupRuntime.SameGroupIndices(1u).size() == 1u,
+        "sensitive case policy keeps case-only stems separate");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Insensitive, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u) == std::vector<std::size_t>({0u, 1u}),
+        "insensitive case policy pairs case-only stems");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Unknown, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u).size() == 1u &&
+        groupRuntime.SameGroupIndices(1u).size() == 1u,
+        "unknown case policy never guesses a RAW/JPEG pair");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, false, false, false);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() &&
+        !groupRuntime.FirstGroupRepresentative() && groupRuntime.SameGroupIndices(0u).empty(),
+        "incomplete scan cannot claim a unique group mapping");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, true, false);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() && !groupRuntime.OtherMember(0u),
+        "provisional scan cannot claim a unique group mapping");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, false, true);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() && !groupRuntime.LastGroupRepresentative(),
+        "truncated scan cannot claim a unique group mapping");
+    std::cout << "RAW_JPEG_GROUP_PROJECTION=PASS\n";
+
     fasticc::FolderScanRequest request{};
     request.generation = generation;
     request.path = L"folder-A";
@@ -264,6 +441,9 @@ int main(){
 
     const auto rawKey = runtime.KeyForPath(L"a.raw");
     const auto stemKey = runtime.KeyForPath(L"a");
+    Check(rawKey.CasePolicy() == fasticc::PathCasePolicy::Unknown &&
+        stemKey.CasePolicy() == fasticc::PathCasePolicy::Unknown,
+        "unknown case policy stays explicit in the owner-only companion fixture");
     std::unordered_set<fasticc::LogicalPathKey> raw{rawKey};
     std::unordered_map<fasticc::LogicalPathKey,std::wstring> companions{{stemKey,L"a.jpg"}};
     runtime.ReplaceCompanionIndex(std::move(raw), std::move(companions));
@@ -353,6 +533,199 @@ int main(){
         Check(!entry.identity.valid, "fast enumeration does not fabricate trusted identity");
     std::cout << "PRODUCTION_FOLDER_SCAN=PASS CASE_SENSITIVE=" << (caseSensitive ? "PASS" : "NOT_TESTED")
         << " error=" << policyError << '\n';
+
+    // Two RAW formats with one raster stem are ambiguous. Both RAW files
+    // remain independently visible and neither is silently auto-paired.
+    const auto multiRawFolder = fixture / L"multiple-raw";
+    std::filesystem::create_directories(multiRawFolder);
+    const auto multiRaster = multiRawFolder / L"scene.jpg";
+    const auto multiRawArw = multiRawFolder / L"scene.arw";
+    const auto multiRawCr2 = multiRawFolder / L"scene.cr2";
+    const auto uniqueRaster = multiRawFolder / L"unique.jpg";
+    const auto uniqueRaw = multiRawFolder / L"unique.arw";
+    { std::ofstream f(multiRaster); f << "jpg"; }
+    { std::ofstream f(multiRawArw); f << "raw"; }
+    { std::ofstream f(multiRawCr2); f << "raw"; }
+    { std::ofstream f(uniqueRaster); f << "jpg"; }
+    { std::ofstream f(uniqueRaw); f << "raw"; }
+    const auto ambiguousFull = fasticc::ScanImageFolder(
+        multiRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+    Check(ambiguousFull.scanSucceeded, "multi RAW folder scan succeeds");
+    const auto rasterAsset = std::find_if(
+        ambiguousFull.assets.begin(), ambiguousFull.assets.end(),
+        [&](const auto& item) { return item.displayPath == multiRaster.wstring(); });
+    Check(rasterAsset != ambiguousFull.assets.end() && rasterAsset->rawPath.empty(),
+        "ambiguous multi RAW stem is never silently paired");
+    const auto uniqueFullAsset = std::find_if(
+        ambiguousFull.assets.begin(), ambiguousFull.assets.end(),
+        [&](const auto& item) { return item.displayPath == uniqueRaster.wstring(); });
+    Check(uniqueFullAsset != ambiguousFull.assets.end() &&
+        uniqueFullAsset->rawPath == uniqueRaw.wstring() &&
+        uniqueFullAsset->displayIdentity.valid && uniqueFullAsset->displayIdentity.hasStableFileId &&
+        uniqueFullAsset->rawIdentity.valid && uniqueFullAsset->rawIdentity.hasStableFileId,
+        "full unique RAW pair retains both captured member identities");
+    Check(std::find(ambiguousFull.rawRasterCompanionPaths.begin(),
+            ambiguousFull.rawRasterCompanionPaths.end(), uniqueRaster.wstring()) !=
+        ambiguousFull.rawRasterCompanionPaths.end(),
+        "full scan companion index contains the unique raster member");
+    Check(std::find(ambiguousFull.rawRasterCompanionPaths.begin(),
+            ambiguousFull.rawRasterCompanionPaths.end(), multiRaster.wstring()) ==
+        ambiguousFull.rawRasterCompanionPaths.end(),
+        "full scan companion index excludes the ambiguous raster member");
+    fasticc::FolderBrowseRuntime companionRuntime;
+    std::unordered_set<fasticc::LogicalPathKey> companionRawPaths;
+    std::unordered_map<fasticc::LogicalPathKey, std::wstring> companionByStem;
+    for (const auto& indexedCompanion : ambiguousFull.rawRasterCompanionPaths) {
+        const auto companionKey = fasticc::MakeLogicalPathKey(
+            indexedCompanion, ambiguousFull.capturedWorkingDirectory, ambiguousFull.pathCasePolicy);
+        const auto value = std::filesystem::path(indexedCompanion);
+        const auto stem = fasticc::MakeLogicalPathKey(
+            (value.parent_path() / value.stem()).wstring(),
+            ambiguousFull.capturedWorkingDirectory, ambiguousFull.pathCasePolicy);
+        companionRawPaths.insert(companionKey);
+        companionByStem.emplace(stem, indexedCompanion);
+    }
+    companionRuntime.ReplaceCompanionIndex(
+        std::move(companionRawPaths), std::move(companionByStem));
+    const auto uniqueRasterKey = fasticc::MakeLogicalPathKey(
+        uniqueRaster.wstring(), ambiguousFull.capturedWorkingDirectory,
+        ambiguousFull.pathCasePolicy);
+    const auto uniqueRasterStem = fasticc::MakeLogicalPathKey(
+        (uniqueRaster.parent_path() / uniqueRaster.stem()).wstring(),
+        ambiguousFull.capturedWorkingDirectory, ambiguousFull.pathCasePolicy);
+    const auto multiRasterKey = fasticc::MakeLogicalPathKey(
+        multiRaster.wstring(), ambiguousFull.capturedWorkingDirectory,
+        ambiguousFull.pathCasePolicy);
+    const auto multiRasterStem = fasticc::MakeLogicalPathKey(
+        (multiRaster.parent_path() / multiRaster.stem()).wstring(),
+        ambiguousFull.capturedWorkingDirectory, ambiguousFull.pathCasePolicy);
+    Check(companionRuntime.IsRawRasterCompanion(uniqueRasterKey),
+        "owner companion index retains the unique raster member");
+    Check(!companionRuntime.IsRawRasterCompanion(multiRasterKey),
+        "owner companion index excludes the ambiguous raster member");
+    const auto indexedUniqueCompanion =
+        companionRuntime.FindRasterCompanionByStem(uniqueRasterStem);
+    Check(indexedUniqueCompanion && *indexedUniqueCompanion == uniqueRaster.wstring(),
+        "owner companion index resolves the unique raster stem");
+    Check(!companionRuntime.FindRasterCompanionByStem(multiRasterStem),
+        "owner companion index has no ambiguous raster stem");
+    for (const auto& rawPath : {multiRawArw.wstring(), multiRawCr2.wstring()}) {
+        Check(std::find(ambiguousFull.files.begin(), ambiguousFull.files.end(), rawPath) !=
+            ambiguousFull.files.end(), "multi RAW member remains visible in full scan");
+    }
+    const auto ambiguousQuick = fasticc::ScanImageFolderNavigationList(
+        multiRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+    Check(ambiguousQuick.scanSucceeded, "fast multi RAW scan succeeds");
+    for (const auto& rawPath : {multiRawArw.wstring(), multiRawCr2.wstring()}) {
+        Check(std::find(ambiguousQuick.files.begin(), ambiguousQuick.files.end(), rawPath) !=
+            ambiguousQuick.files.end(), "multi RAW member remains visible in fast scan");
+    }
+    const auto quickRasterAsset = std::find_if(
+        ambiguousQuick.assets.begin(), ambiguousQuick.assets.end(),
+        [&](const auto& item) { return item.displayPath == multiRaster.wstring(); });
+    Check(quickRasterAsset != ambiguousQuick.assets.end() &&
+        quickRasterAsset->rawPath.empty() && !quickRasterAsset->displayIdentity.valid &&
+        !quickRasterAsset->rawIdentity.valid,
+        "fast ambiguous RAW asset has no pairing or delete-authorizing identities");
+    Check(ambiguousQuick.rawRasterCompanionPaths.empty(),
+        "fast ambiguous RAW scan does not publish an authoritative companion index");
+
+    // A project-owned case-sensitive directory is optional on Windows.  When
+    // the filesystem accepts the flag, verify the real scan path both pairs a
+    // same-stem RAW and keeps a case-only stem distinct; otherwise report the
+    // condition as NOT_TESTED rather than treating an insensitive scan as
+    // Sensitive evidence.
+    const auto actualFixturePolicy = fasticc::QueryFolderPathCasePolicy(fixture.wstring());
+    if (actualFixturePolicy == fasticc::PathCasePolicy::Sensitive) {
+        const auto sensitiveRaster = fixture / L"SensitiveScene.JPG";
+        const auto sensitiveRaw = fixture / L"SensitiveScene.ARW";
+        const auto sensitiveCaseRaster = fixture / L"CaseOnly.JPG";
+        const auto sensitiveCaseRaw = fixture / L"caseonly.ARW";
+        { std::ofstream f(sensitiveRaster); f << "jpg"; }
+        { std::ofstream f(sensitiveRaw); f << "raw"; }
+        { std::ofstream f(sensitiveCaseRaster); f << "jpg"; }
+        { std::ofstream f(sensitiveCaseRaw); f << "raw"; }
+        const auto sensitiveScan = fasticc::ScanImageFolder(
+            sensitiveRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+        Check(sensitiveScan.scanSucceeded &&
+            sensitiveScan.pathCasePolicy == fasticc::PathCasePolicy::Sensitive,
+            "Sensitive RAW fixture reports its actual case policy");
+        const auto sensitiveAsset = std::find_if(
+            sensitiveScan.assets.begin(), sensitiveScan.assets.end(),
+            [&](const auto& item) { return item.displayPath == sensitiveRaster.wstring(); });
+        Check(sensitiveAsset != sensitiveScan.assets.end() &&
+            sensitiveAsset->rawPath == sensitiveRaw.wstring() &&
+            sensitiveAsset->displayIdentity.valid && sensitiveAsset->displayIdentity.hasStableFileId &&
+            sensitiveAsset->rawIdentity.valid && sensitiveAsset->rawIdentity.hasStableFileId &&
+            fasticc::SameFileIdentity(
+                sensitiveAsset->displayIdentity,
+                fasticc::QueryFileIdentity(sensitiveRaster.wstring())) &&
+            fasticc::SameFileIdentity(
+                sensitiveAsset->rawIdentity,
+                fasticc::QueryFileIdentity(sensitiveRaw.wstring())),
+            "Sensitive full scan pairs same-stem RAW with both captured identities");
+        Check(std::find(sensitiveScan.rawRasterCompanionPaths.begin(),
+                sensitiveScan.rawRasterCompanionPaths.end(), sensitiveRaster.wstring()) !=
+            sensitiveScan.rawRasterCompanionPaths.end(),
+            "Sensitive companion index contains the same-stem raster");
+        const auto sensitiveCaseAsset = std::find_if(
+            sensitiveScan.assets.begin(), sensitiveScan.assets.end(),
+            [&](const auto& item) { return item.displayPath == sensitiveCaseRaster.wstring(); });
+        Check(sensitiveCaseAsset != sensitiveScan.assets.end() &&
+            sensitiveCaseAsset->rawPath.empty(),
+            "Sensitive case-only stem does not alias a RAW companion");
+        Check(std::find(sensitiveScan.rawRasterCompanionPaths.begin(),
+                sensitiveScan.rawRasterCompanionPaths.end(), sensitiveCaseRaster.wstring()) ==
+            sensitiveScan.rawRasterCompanionPaths.end(),
+            "Sensitive companion index excludes the case-only stem");
+        std::cout << "SENSITIVE_RAW_PAIRING=PASS\n";
+    } else {
+        std::cout << "SENSITIVE_RAW_PAIRING=NOT_TESTED policy=" <<
+            static_cast<int>(actualFixturePolicy) << " setup_error=" << policyError << '\n';
+    }
+
+    // Use a separate project-owned directory for the ordinary Windows
+    // insensitive case.  The test is conditional so an unusual host that
+    // reports Sensitive/Unknown cannot produce a false Insensitive pass.
+    const auto insensitiveRawFolder = fixture.parent_path() / L"b1-folder-insensitive-raw";
+    std::error_code insensitiveEc;
+    std::filesystem::remove_all(insensitiveRawFolder, insensitiveEc);
+    std::filesystem::create_directories(insensitiveRawFolder);
+    const auto actualInsensitivePolicy =
+        fasticc::QueryFolderPathCasePolicy(insensitiveRawFolder.wstring());
+    if (actualInsensitivePolicy == fasticc::PathCasePolicy::Insensitive) {
+        const auto insensitiveRaster = insensitiveRawFolder / L"InsensitiveScene.JPG";
+        const auto insensitiveRaw = insensitiveRawFolder / L"insensitivescene.ARW";
+        { std::ofstream f(insensitiveRaster); f << "jpg"; }
+        { std::ofstream f(insensitiveRaw); f << "raw"; }
+        const auto insensitiveScan = fasticc::ScanImageFolder(
+            insensitiveRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+        Check(insensitiveScan.scanSucceeded &&
+            insensitiveScan.pathCasePolicy == fasticc::PathCasePolicy::Insensitive,
+            "Insensitive RAW fixture reports its actual case policy");
+        const auto insensitiveAsset = std::find_if(
+            insensitiveScan.assets.begin(), insensitiveScan.assets.end(),
+            [&](const auto& item) { return item.displayPath == insensitiveRaster.wstring(); });
+        Check(insensitiveAsset != insensitiveScan.assets.end() &&
+            insensitiveAsset->rawPath == insensitiveRaw.wstring() &&
+            insensitiveAsset->displayIdentity.valid && insensitiveAsset->displayIdentity.hasStableFileId &&
+            insensitiveAsset->rawIdentity.valid && insensitiveAsset->rawIdentity.hasStableFileId &&
+            fasticc::SameFileIdentity(
+                insensitiveAsset->displayIdentity,
+                fasticc::QueryFileIdentity(insensitiveRaster.wstring())) &&
+            fasticc::SameFileIdentity(
+                insensitiveAsset->rawIdentity,
+                fasticc::QueryFileIdentity(insensitiveRaw.wstring())),
+            "Insensitive full scan pairs a case-only RAW stem with both captured identities");
+        Check(std::find(insensitiveScan.rawRasterCompanionPaths.begin(),
+                insensitiveScan.rawRasterCompanionPaths.end(), insensitiveRaster.wstring()) !=
+            insensitiveScan.rawRasterCompanionPaths.end(),
+            "Insensitive companion index contains the case-only raster pair");
+        std::cout << "INSENSITIVE_RAW_PAIRING=PASS\n";
+    } else {
+        std::cout << "INSENSITIVE_RAW_PAIRING=NOT_TESTED policy=" <<
+            static_cast<int>(actualInsensitivePolicy) << '\n';
+    }
 
     const auto initial = runtime.BeginInitialPathAuthority(L"image-A");
     Check(runtime.CanCommitInitialPath(initial), "initial-path ticket should start current");

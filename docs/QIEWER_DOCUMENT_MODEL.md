@@ -1,5 +1,11 @@
 # Qiewer Document Model
 
+Temporary-group user path state remains in its existing locked merge store.
+Successful publication now requests the existing AtomicFileWriter flush and
+write-through options. Busy/read-error/corrupt/unsupported admission and old
+version reading are unchanged. Process tests and flush requests do not establish
+a measured power-loss guarantee for the filesystem or storage hardware.
+
 Status: **Current**.
 
 ## 1. QiewerDocument = persistent content
@@ -113,7 +119,10 @@ ViewerApp           UI composition/presentation
 ```
 
 Raster C enters this same active workspace with a lightweight `QuickOverlay`
-presentation. Full editor controls are created only by explicit Full entry or
+presentation, without a separate top-right Full Editor promotion button. Quick
+crop shows a small, backed `快速裁切中` hint at the top of the safe viewport;
+the hint derives only from the active Quick crop presentation and retires on exit.
+Quick crop retains the existing commit, cancel and exit handlers. Full editor controls are created only by explicit Full entry or
 promotion. `ViewerApp` owns this discardable presentation choice, Inspector
 scroll and History visibility; none of them replaces Session dirty/history or
 the runtime/save ticket. Promotion reuses the same source, Session and history
@@ -138,6 +147,13 @@ with cubic ease-out over 280 ms; native children honor the host animation settin
 Dirty exit uses the existing raster/PSD save, discard and cancel paths. AI exposes
 selection export rather than source-document save, so Esc/close explains that
 unexported editing operations will be lost and defaults to continuing editing.
+AI PNG export encodes through a CREATE_NEW creator-handle stream and verifies
+that same staged object before publication. New outputs cannot overwrite an
+occupant. Explicit replacement carries the target identity captured before user
+confirmation into the existing FileCommitTransaction metadata/recovery protocol;
+the current AI source object and its aliases are never replacement targets.
+Successful items stay published on a later error/cancellation, and retained
+stage/recovery paths remain diagnostics of the existing AI owner.
 An unconfirmed PSD text draft is retained when Esc opens its close warning.
 When the existing PSD/PSB decoder uses the embedded-thumbnail fallback, the
 Inspector discloses its limited resolution. This is preview provenance, not
@@ -186,6 +202,18 @@ Split session remain intact, without a recycle/jump prompt.
 Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
 ## 5. PSD backend boundary
+
+Delete requests first consult OperationGate's native-recycle capability. The
+current unavailable capability leaves dirty/history, Chroma drafts, OCR and
+save/delete queues unchanged. A saved copy cannot become DeleteSource's target:
+the request carries its original source/member versions. In-place continuation
+uses only the trusted transaction's committed primary identity; companion
+versions remain unchanged. Save completion settles output/checkpoint obligations
+before retiring a stale continuation. Conversion/compression retain legitimate
+disk Undo checkpoints; a retained source needs replacement-only Undo and no
+pure-recycle backup. Split's current success choices retain the original and
+either open the first slice or stay on the source. The historical recycle setting
+remains persisted but disabled while the capability is unavailable.
 
 Current Final HEAD has:
 
@@ -308,8 +336,10 @@ Replacement preserves ordinary DOS attributes, the original DACL (including its
 inheritance protection), and creation time, and preserves all
 three file times when requested. It fails closed for missing/unstable source
 identity, cross-volume stages, live writable/delete handles, readonly,
-reparse-point, compressed/encrypted objects, and named data streams whose merge
-semantics are not implemented. These refusals preserve the source and report
+reparse-point, compressed/encrypted objects, mismatched owners/ACL bytes, and
+named data streams whose merge semantics are not implemented. The existing
+handle-based Zone.Identifier preservation remains supported; DACL inheritance
+protection is copied only after the existing owner/ACL admission succeeds. These refusals preserve the source and report
 the unsupported condition; they are not silent metadata loss or a path-based
 replacement fallback. `PublishNew` likewise holds and renames the stage object
 without overwriting a competing destination.
@@ -329,16 +359,19 @@ Ordinary image deletion projects the folder owner's case policy into JPG/RAW
 selection and deduplicates physical objects before checkpointing. The existing
 delete worker recycles each exact version through `RecycleSource`; the Shell
 adapter receives only a private staging path. Results notify only actually
-recycled members. Partially completed or uncertain members retain their private
-Undo copies and any transaction recovery path. A delivered ordinary delete
-record clears its in-flight retention flag and is bounded by the existing Undo
-history; only a record with unresolved members remains durable when history
-evicts it. A stale result, cancellation, failed post, or shutdown keeps the
-in-flight flag and persists an exclusive `.recovery.txt` note alongside every
-owned copy instead of deleting recovery material. New `qiewer_recovery_`
-checkpoint names are not candidates for legacy stale-PID cleanup. These are
-retained resources/notes of the existing deletion Undo owner, not a second
-History or generation authority.
+recycled members. A successful physical recycle with a durable-journal warning
+still reports that effect, but retains and surfaces the warning instead of
+claiming complete finalization. Partially completed or uncertain members retain
+their private Undo copies and any transaction recovery path. Delivered UI records follow
+the existing bounded Undo history, but evicting a record cannot discharge an
+independent physical checkpoint's recovery responsibility: its existing durable
+mapping and read-only discovery remain available. Only identity-verified complete
+restoration may retire the matching owned checkpoints. A stale result,
+cancellation, failed post, or shutdown also persists an exclusive `.recovery.txt`
+note alongside retained copies; the note is diagnostic, never replay or cleanup
+authority. New `qiewer_recovery_` checkpoint names are not candidates for legacy
+stale-PID cleanup. These are retained resources of the existing deletion Undo
+owner, not a second History or generation authority.
 
 Undo restores each member independently through no-overwrite publication.
 An occupied or missing destination does not block other members: successfully
@@ -412,3 +445,31 @@ resolver pending state prevents entry against the old source. The ordinary
 presentation housekeeping resumes it once current-source pixels are ready,
 including progressive and cached first-frame paths; there is no PSD-specific
 second pending edit authority.
+
+
+### PSD original-save physical publication (PR67, 2026-10-13)
+
+PsdQuickEdit remains the sole PSD document/session/edit/history owner. Its original-save route adapts the previously captured PSD open-version into the shared low-level FileIdentityRecord, validates the saved staging object, and delegates original publication to FileCommitTransaction::ReplaceSource. The transaction verifies the actual original and staged objects through protected handles, creates a flushed sibling recovery-intent record before displacement, and publishes without overwriting a third-party pathname occupant. Committed PSD version metadata derives from the actual committed object handle, never from reopening the mutable source pathname. A refused or uncertain publication preserves current edits/dirty state. Save Copy delegates to no-overwrite PublishNew. Directory-entered recovery discovery and explicit no-overwrite recovery use the existing file transaction and deleted-Undo executor, as specified in the Resource/Async Authority. Native Explorer Restore and isolated installer acceptance remain separate boundaries.
+
+
+### PSD stage cleanup after errors (PR67, 2026-10-13)
+
+PsdQuickEdit serializes with CREATE_NEW and obtains the staged PSD identity from the codec creator handle, carrying that identity through verification rather than re-adopting the pathname. Preparation failures may only delete a matching staged object via `FileCommitTransaction::DeleteOwnedFile`. A publication failure or uncertain result preserves the stage and recovery evidence; exception cleanup no longer deletes a temporary filename that may belong to a third party. PSD/PSB production round-trip evidence is recorded separately from static/low-level tests; failed saves preserve memory edits, dirty state and history.
+
+
+### Ambiguous multi-RAW browse pairing (PR67)
+
+FolderBrowseRuntime continues to own the scan snapshot and CasePolicy. Both provisional and full folder scans treat multiple RAW files with the same normalized stem as an ambiguous companion set: no RAW is selected from enumeration order, both RAWs remain visible when companion preference is enabled, and the raster asset has no automatic rawPath. Full-scan PhotoAsset member identities derive from the already captured fingerprints. Provisional assets without those identities cannot authorize paired deletion. PhotoAssetPaths refuses changed policy or either changed member version; DeletePhotoAsset transports these captured identities into the existing checkpoint preparation, which verifies each expected object through its protected source handle. An old scan therefore cannot adopt a replaced RAW between selection and preparation. Controlled production tests use project-local real JPG/RAW copies; unknown filesystem policy and native Explorer Restore are reported separately from logical-policy and refused-delete evidence.
+
+
+Ordinary disk EditSnapshot and deleted-asset Undo records carry the captured
+checkpoint identity/version. The low-level copy protects that expected object;
+a replaced or rewritten checkpoint cannot be restored or cleaned by its name.
+Discarding UI history does not silently delete a surviving unique recovery object.
+The current application recovery menu projects read-only discovered mappings onto
+the existing Undo executor after explicit user intent. It is not a second Session,
+history or persistent-document owner.
+
+PSD/PSB 属性控件的格式化显示不能回写成用户未请求的编辑：原始字号
+显示未变化时保留文档完整精度，实际输入变化才进入原文字编辑路径。
+CMYK 文字像素编辑继续安全拒绝；仅层名编辑使用原层数据保存。

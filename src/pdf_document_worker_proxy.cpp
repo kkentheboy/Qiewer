@@ -1,11 +1,19 @@
 #include "pdf_document.h"
 
+#include "file_identity.h"
 #include "ipc/pdf_worker_client_win.h"
 #include "pdf_inprocess_backend_abi.h"
 
+#include <Windows.h>
+
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cwchar>
 #include <cwctype>
+#include <iterator>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 namespace fasticc {
@@ -18,6 +26,61 @@ bool ShouldFallback(CallStatus status) noexcept {
     return status == CallStatus::Disabled || status == CallStatus::TransportFailed;
 }
 
+// An export has an external side effect.  Once its worker request has been
+// admitted, TransportFailed means that publication may have happened without
+// a response reaching the host.  Re-running the same output through the
+// in-process backend would create a second submission with no proof that the
+// first one did not commit.  Only a worker that was disabled before admission
+// is safe to route through the fallback backend.
+bool ShouldFallbackExport(CallStatus status) noexcept {
+    return status == CallStatus::Disabled;
+}
+
+// The fallback opener is deliberately kept behind the same opt-in controlled
+// test switch as the rest of the facade tests.  It gives the registered
+// facade test a deterministic window in which a second request can exercise
+// cancellation while waiting for the first opener, without changing normal
+// PDF load timing or introducing a production timeout policy.
+bool ControlledPdfTestHooksEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
+    return length == 1u && value[0] == L'1';
+}
+
+void DelayControlledFallbackOpenForTest() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t configured[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_FALLBACK_OPEN_DELAY_MS", configured,
+        static_cast<DWORD>(std::size(configured)));
+    if (length == 0u || length >= std::size(configured)) return;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(configured, &end, 10);
+    if (end == configured || *end != L'\0' || parsed == 0ul || parsed > 60000ul) return;
+    auto remaining = std::chrono::milliseconds(static_cast<long long>(parsed));
+    while (remaining.count() > 0) {
+        const auto slice = std::min(remaining, std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(slice);
+        remaining -= slice;
+    }
+}
+
+void SignalControlledFallbackOpenStartedForTest() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t eventName[512]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_FALLBACK_OPEN_STARTED_EVENT", eventName,
+        static_cast<DWORD>(std::size(eventName)));
+    if (length == 0u || length >= std::size(eventName)) return;
+    HANDLE signal = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (!signal) signal = CreateEventW(nullptr, TRUE, FALSE, eventName);
+    if (signal) {
+        SetEvent(signal);
+        CloseHandle(signal);
+    }
+}
+
 } // namespace
 
 struct PdfDocumentSession::Impl {
@@ -26,15 +89,85 @@ struct PdfDocumentSession::Impl {
     std::uint64_t sessionLease = 0u;
     std::shared_ptr<PdfDocumentSessionInProcess> fallback;
     mutable std::mutex fallbackMutex;
+    std::condition_variable fallbackCv;
+    bool fallbackOpening = false;
+    std::thread::id fallbackOpeningThread{};
 
     // Probe-based primary: used internally.
     std::shared_ptr<PdfDocumentSessionInProcess> EnsureFallback(
         std::wstring& error, const PdfCancellationProbe& probe) {
-        std::lock_guard<std::mutex> lock(fallbackMutex);
+        // Do not claim the shared opener for a request that is already stale.
+        // The probe is caller-owned and may re-enter this session, so it must
+        // remain outside fallbackMutex just like the expensive open below.
+        if (probe && probe()) {
+            error = L"已取消";
+            return {};
+        }
+        std::unique_lock<std::mutex> lock(fallbackMutex);
+        // Exactly one parser opens the fallback, but expensive work and
+        // cancellation/progress callbacks never execute under this mutex.
+        while (fallbackOpening) {
+            if (fallbackOpeningThread == std::this_thread::get_id()) {
+                error = L"PDF fallback 初始化期间发生重入";
+                return {};
+            }
+            fallbackCv.wait_for(lock, std::chrono::milliseconds(10));
+
+            // A waiter must be able to retire independently of the opener.
+            // Release the gate before invoking an arbitrary/re-entrant probe,
+            // then reacquire it before returning or retrying the state check.
+            lock.unlock();
+            const bool cancelled = probe && probe();
+            lock.lock();
+            if (cancelled) {
+                error = L"已取消";
+                return {};
+            }
+        }
         if (fallback) return fallback;
-        fallback = PdfDocumentSessionInProcess::Open(path, error, probe);
-        if (fallback) pageCount = fallback->PageCount();
+        fallbackOpening = true;
+        fallbackOpeningThread = std::this_thread::get_id();
+        lock.unlock();
+
+        std::shared_ptr<PdfDocumentSessionInProcess> candidate;
+        try {
+            SignalControlledFallbackOpenStartedForTest();
+            DelayControlledFallbackOpenForTest();
+            candidate = PdfDocumentSessionInProcess::Open(path, error, probe);
+        } catch (...) {
+            lock.lock();
+            fallbackOpening = false;
+            fallbackOpeningThread = {};
+            lock.unlock();
+            fallbackCv.notify_all();
+            throw;
+        }
+
+        // PageCount belongs to the local candidate, not the shared state
+        // lock; backend callbacks must never execute while it is held.
+        const std::uint32_t candidatePageCount = candidate ? candidate->PageCount() : 0u;
+        lock.lock();
+        if (candidate) {
+            fallback = std::move(candidate);
+            pageCount = candidatePageCount;
+            error.clear();
+        }
+        fallbackOpening = false;
+        fallbackOpeningThread = {};
+        const auto selected = fallback;
+        lock.unlock();
+        fallbackCv.notify_all();
+        return selected;
+    }
+
+    std::shared_ptr<PdfDocumentSessionInProcess> GetFallback() const {
+        std::lock_guard<std::mutex> lock(fallbackMutex);
         return fallback;
+    }
+
+    std::uint32_t GetPageCount() const {
+        std::lock_guard<std::mutex> lock(fallbackMutex);
+        return pageCount;
     }
 
     // Atomic adapter.
@@ -104,7 +237,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
 }
 
 std::uint32_t PdfDocumentSession::PageCount() const noexcept {
-    return impl_ ? impl_->pageCount : 0u;
+    return impl_ ? impl_->GetPageCount() : 0u;
 }
 
 const std::wstring& PdfDocumentSession::Path() const noexcept {
@@ -121,12 +254,12 @@ bool PdfDocumentSession::PageDescriptor(
     (void)highPriority;
     out = {};
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->PageDescriptor(pageIndex, out, error, probe, highPriority);
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->PageDescriptor(pageIndex, out, error, probe, highPriority);
     }
 
     const CallStatus remote = PdfWorkerClient::Shared().PageDescriptor(
@@ -158,12 +291,12 @@ bool PdfDocumentSession::RenderPreview(
     (void)highPriority;
     out.reset();
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPreview(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPreview(
             pageIndex, maximumEdge, out, error, probe, highPriority);
     }
 
@@ -203,19 +336,20 @@ bool PdfDocumentSession::RenderPreviewBatch(
         error = L"PDF 文档会话不可用";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPreviewBatch(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPreviewBatch(
             pageIndices, maximumEdge, out, descriptors, error, probe);
     }
 
     out.reserve(pageIndices.size());
     if (descriptors) descriptors->reserve(pageIndices.size());
+    const std::uint32_t totalPages = impl_->GetPageCount();
     for (const auto pageIndex : pageIndices) {
         if (probe()) {
             error = L"已取消";
             return false;
         }
-        if (pageIndex >= impl_->pageCount) continue;
+        if (pageIndex >= totalPages) continue;
         PdfPageDescriptor descriptor{};
         const CallStatus descStatus = PdfWorkerClient::Shared().PageDescriptor(
             impl_->path, pageIndex, descriptor, error, probe, 0u);
@@ -265,21 +399,33 @@ bool PdfDocumentSession::RenderPreviewBatch(
 bool PdfDocumentSession::RenderPng(
     std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error,
-    const PdfCancellationProbe& probe) {
+    const PdfCancellationProbe& probe, FileIdentityRecord* committedIdentity) {
+    if (committedIdentity) *committedIdentity = {};
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPng(
+            pageIndex, outputPath, targetDpi, error, probe, committedIdentity);
+    }
+    // Only the concrete backend can supply creator evidence. Reject this
+    // unsupported request before starting a remote side effect, rather than
+    // reporting failure after a successfully published file.
+    if (committedIdentity) {
+        error = L"远程 PDF 导出不支持返回提交对象身份，未执行导出";
+        return false;
     }
     const CallStatus remote = PdfWorkerClient::Shared().RenderPng(
         impl_->path, pageIndex, outputPath, targetDpi, error, probe, 0u);
-    if (remote == CallStatus::Success) return true;
-    if (!ShouldFallback(remote)) return false;
+    if (remote == CallStatus::Success) {
+        return true;
+    }
+    if (!ShouldFallbackExport(remote)) return false;
     auto fallback = impl_->EnsureFallback(error, probe);
-    return fallback && fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
+    return fallback && fallback->RenderPng(
+        pageIndex, outputPath, targetDpi, error, probe, committedIdentity);
 }
 
 // Atomic adapter
@@ -305,8 +451,8 @@ bool PdfDocumentSession::RenderPagesPng(
         error = L"PDF 文档会话不可用";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPagesPng(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPagesPng(
             pagesAndOutputs, targetDpi, error, probe, progress);
     }
 
@@ -323,7 +469,7 @@ bool PdfDocumentSession::RenderPagesPng(
             if (progress) progress(i + 1u, total);
             continue;
         }
-        if (!ShouldFallback(remote)) return false;
+        if (!ShouldFallbackExport(remote)) return false;
 
         auto fallback = impl_->EnsureFallback(error, probe);
         if (!fallback) return false;

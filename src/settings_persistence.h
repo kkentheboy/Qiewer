@@ -64,6 +64,11 @@ public:
     bool SaveWindowPlacement(const AppSettings& settings);
     const SettingsPersistenceOptions& options() const noexcept { return options_; }
     DWORD lastError() const noexcept { return lastError_; }
+    // The most recent failed Save may be retried only when no physical
+    // publication attempt was submitted. Publication ambiguity and durable
+    // recovery diagnostics deliberately disable automatic retry.
+    bool saveCanRetry() const noexcept { return saveCanRetry_; }
+    const std::wstring& inspectionPath() const noexcept { return inspectionPath_; }
     bool shortcutGroupFallbackOnLastLoad() const noexcept { return shortcutGroupFallbackOnLastLoad_; }
 
 private:
@@ -72,6 +77,8 @@ private:
     std::optional<AppSettings> baseline_;
     unsigned long tempSequence_ = 0u;
     DWORD lastError_ = ERROR_SUCCESS;
+    bool saveCanRetry_ = true;
+    std::wstring inspectionPath_;
     bool shortcutGroupFallbackOnLastLoad_ = false;
 };
 

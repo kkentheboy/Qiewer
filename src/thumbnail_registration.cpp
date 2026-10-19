@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -524,6 +525,76 @@ std::wstring TakeoverBackupKeyPath(const std::wstring& extension) {
     return std::wstring(L"Software\\Qiewer\\ThumbnailTakeoverBackup\\") + extension;
 }
 
+ThumbnailRegistryReadResult ReadRawValueFromOpenKey(HKEY key, const wchar_t* valueName,
+    ThumbnailRegistryValue& value) {
+    value = {};
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LSTATUS status = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) return ThumbnailRegistryReadResult::Missing;
+    if (status != ERROR_SUCCESS) return ThumbnailRegistryReadResult::Error;
+
+    value.type = type;
+    value.data.resize(bytes);
+    status = RegQueryValueExW(key, valueName, nullptr, &type,
+        value.data.empty() ? nullptr : reinterpret_cast<LPBYTE>(value.data.data()), &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        value = {};
+        return ThumbnailRegistryReadResult::Missing;
+    }
+    if (status != ERROR_SUCCESS) {
+        value = {};
+        return ThumbnailRegistryReadResult::Error;
+    }
+    if (bytes != value.data.size()) value.data.resize(bytes);
+    value.type = type;
+    value.present = true;
+    return ThumbnailRegistryReadResult::Present;
+}
+
+ThumbnailRegistryReadResult ReadRegistryRawValue(HKEY root, const std::wstring& keyPath,
+    const wchar_t* valueName, ThumbnailRegistryValue& value) {
+    value = {};
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, keyPath.c_str(), 0,
+        KEY_READ | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) {
+        return ThumbnailRegistryReadResult::Missing;
+    }
+    if (opened != ERROR_SUCCESS) return ThumbnailRegistryReadResult::Error;
+    const ThumbnailRegistryReadResult result = ReadRawValueFromOpenKey(key, valueName, value);
+    RegCloseKey(key);
+    return result;
+}
+
+bool WriteRegistryRawValue(HKEY root, const std::wstring& keyPath, const wchar_t* valueName,
+    const ThumbnailRegistryValue& value) {
+    if (!value.present || value.data.size() > 0xffffffffu) return false;
+    HKEY key = nullptr;
+    const LSTATUS created = RegCreateKeyExW(root, keyPath.c_str(), 0, nullptr, 0,
+        KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key, nullptr);
+    if (created != ERROR_SUCCESS) return false;
+    const LSTATUS status = RegSetValueExW(key, valueName, 0, value.type,
+        value.data.empty() ? nullptr : reinterpret_cast<const BYTE*>(value.data.data()),
+        static_cast<DWORD>(value.data.size()));
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS;
+}
+
+bool RegistryValueAsString(const ThumbnailRegistryValue& value, std::wstring& text) {
+    text.clear();
+    if (!value.present || (value.type != REG_SZ && value.type != REG_EXPAND_SZ) ||
+        value.data.size() % sizeof(wchar_t) != 0u) {
+        return false;
+    }
+    text.resize(value.data.size() / sizeof(wchar_t));
+    if (!text.empty()) {
+        std::memcpy(text.data(), value.data.data(), value.data.size());
+        if (text.back() == L'\0') text.pop_back();
+    }
+    return true;
+}
+
 ThumbnailRegistryReadResult ReadRegistryDefaultValue(HKEY root,
     const std::wstring& keyPath, std::wstring& value) {
     value.clear();
@@ -598,10 +669,52 @@ bool WriteRegistryDefaultValue(HKEY root, const std::wstring& keyPath,
     return written == ERROR_SUCCESS;
 }
 
-bool DeleteRegistryTree(HKEY root, const std::wstring& keyPath) {
-    const LSTATUS status = RegDeleteTreeW(root, keyPath.c_str());
-    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ||
-        status == ERROR_PATH_NOT_FOUND;
+bool DeleteRegistryValues(HKEY root, const std::wstring& keyPath,
+    const wchar_t* const* valueNames, std::size_t valueCount) {
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, keyPath.c_str(), 0,
+        KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return true;
+    if (opened != ERROR_SUCCESS) return false;
+
+    bool ok = true;
+    for (std::size_t index = 0; index < valueCount; ++index) {
+        const LSTATUS deleted = RegDeleteValueW(key, valueNames[index]);
+        if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND) ok = false;
+    }
+    RegCloseKey(key);
+    return ok;
+}
+
+bool DeleteRegistryStringValueIfOwned(HKEY root, const std::wstring& keyPath,
+    const wchar_t* valueName, const std::wstring& expected) {
+    if (expected.empty()) return true;
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, keyPath.c_str(), 0,
+        KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return true;
+    if (opened != ERROR_SUCCESS) return false;
+
+    ThumbnailRegistryValue current;
+    const ThumbnailRegistryReadResult read = ReadRawValueFromOpenKey(key, valueName, current);
+    if (read == ThumbnailRegistryReadResult::Missing) {
+        RegCloseKey(key);
+        return true;
+    }
+    if (read != ThumbnailRegistryReadResult::Present) {
+        RegCloseKey(key);
+        return false;
+    }
+    std::wstring currentText;
+    if (!RegistryValueAsString(current, currentText) ||
+        _wcsicmp(currentText.c_str(), expected.c_str()) != 0) {
+        RegCloseKey(key);
+        return true;
+    }
+
+    const LSTATUS deleted = RegDeleteValueW(key, valueName);
+    RegCloseKey(key);
+    return deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND;
 }
 
 bool ReadRegistryDword(HKEY root, const std::wstring& keyPath,
@@ -650,6 +763,50 @@ bool DeleteRegistryValue(HKEY root, const std::wstring& keyPath, const wchar_t* 
     const LSTATUS status = RegDeleteValueW(key, valueName);
     RegCloseKey(key);
     return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+}
+
+// Handler keys are shared registry containers. The historical helper name is
+// retained for callers, but it deliberately never prunes the container: a
+// named value or child key may be created after enumeration, and deleting the
+// key would be an unsafe recursive ownership assumption. Verify the expected
+// default and delete it on the same opened handle instead.
+bool DeleteRegistryDefaultAndPruneEmptyKey(HKEY root, const std::wstring& keyPath,
+    const std::wstring& expectedOwned) {
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, keyPath.c_str(), 0,
+        KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return true;
+    if (opened != ERROR_SUCCESS) return false;
+
+    ThumbnailRegistryValue current;
+    const ThumbnailRegistryReadResult read = ReadRawValueFromOpenKey(key, nullptr, current);
+    if (read == ThumbnailRegistryReadResult::Missing) {
+        RegCloseKey(key);
+        return true;
+    }
+    if (read != ThumbnailRegistryReadResult::Present) {
+        RegCloseKey(key);
+        return false;
+    }
+    std::wstring currentText;
+    if (!RegistryValueAsString(current, currentText) ||
+        _wcsicmp(currentText.c_str(), expectedOwned.c_str()) != 0) {
+        RegCloseKey(key);
+        return true;
+    }
+
+    const LSTATUS deleted = RegDeleteValueW(key, nullptr);
+    if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND) {
+        RegCloseKey(key);
+        return false;
+    }
+    // A concurrent writer can publish a new default immediately after the
+    // delete. Observe that result while retaining the same key handle; leave
+    // the shared container in place regardless.
+    ThumbnailRegistryValue after;
+    const ThumbnailRegistryReadResult verify = ReadRawValueFromOpenKey(key, nullptr, after);
+    RegCloseKey(key);
+    return verify == ThumbnailRegistryReadResult::Missing;
 }
 
 
@@ -864,6 +1021,12 @@ public:
             CurrentHandlerKeyPath(extension), value);
     }
 
+    ThumbnailRegistryReadResult ReadCurrentHandlerValue(const std::wstring& extension,
+        ThumbnailRegistryValue& value) override {
+        return ReadRegistryRawValue(HKEY_CURRENT_USER,
+            CurrentHandlerKeyPath(extension), nullptr, value);
+    }
+
     ThumbnailRegistryReadResult ReadEffectiveHandler(const std::wstring& extension,
         std::wstring& value) override {
         return ReadRegistryDefaultValue(HKEY_CLASSES_ROOT,
@@ -876,14 +1039,22 @@ public:
             CurrentHandlerKeyPath(extension), value);
     }
 
-    bool DeleteCurrentHandler(const std::wstring& extension) override {
-        return DeleteRegistryTree(HKEY_CURRENT_USER, CurrentHandlerKeyPath(extension));
+    bool WriteCurrentHandlerValue(const std::wstring& extension,
+        const ThumbnailRegistryValue& value) override {
+        return WriteRegistryRawValue(HKEY_CURRENT_USER,
+            CurrentHandlerKeyPath(extension), nullptr, value);
+    }
+
+    bool DeleteCurrentHandler(const std::wstring& extension,
+        const std::wstring& expectedOwned) override {
+        return DeleteRegistryDefaultAndPruneEmptyKey(
+            HKEY_CURRENT_USER, CurrentHandlerKeyPath(extension), expectedOwned);
     }
 
     ThumbnailRegistryReadResult ReadBackup(const std::wstring& extension,
-        bool& hadPrevious, std::wstring& previousHandler) override {
+        bool& hadPrevious, ThumbnailRegistryValue& previousHandler) override {
         hadPrevious = false;
-        previousHandler.clear();
+        previousHandler = {};
         HKEY key = nullptr;
         const LSTATUS opened = RegOpenKeyExW(HKEY_CURRENT_USER,
             BackupKeyPath(extension).c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &key);
@@ -891,36 +1062,24 @@ public:
             return ThumbnailRegistryReadResult::Missing;
         }
         if (opened != ERROR_SUCCESS) return ThumbnailRegistryReadResult::Error;
-        DWORD type = 0;
-        DWORD bytes = sizeof(DWORD);
-        DWORD storedHadPrevious = 0;
-        LSTATUS status = RegQueryValueExW(key, L"HadPrevious", nullptr, &type,
-            reinterpret_cast<LPBYTE>(&storedHadPrevious), &bytes);
-        if (status != ERROR_SUCCESS || type != REG_DWORD || bytes != sizeof(DWORD)) {
+        ThumbnailRegistryValue storedHadPrevious;
+        const ThumbnailRegistryReadResult hadResult = ReadRawValueFromOpenKey(
+            key, L"HadPrevious", storedHadPrevious);
+        if (hadResult != ThumbnailRegistryReadResult::Present ||
+            storedHadPrevious.type != REG_DWORD ||
+            storedHadPrevious.data.size() != sizeof(DWORD)) {
             RegCloseKey(key);
             return ThumbnailRegistryReadResult::Error;
         }
-        hadPrevious = storedHadPrevious != 0;
+        DWORD had = 0;
+        std::memcpy(&had, storedHadPrevious.data.data(), sizeof(had));
+        hadPrevious = had != 0;
         if (hadPrevious) {
-            type = 0;
-            bytes = 0;
-            status = RegQueryValueExW(key, L"PreviousHandler", nullptr, &type,
-                nullptr, &bytes);
-            if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
-                bytes > 1024u * sizeof(wchar_t)) {
+            const ThumbnailRegistryReadResult previousResult = ReadRawValueFromOpenKey(
+                key, L"PreviousHandler", previousHandler);
+            if (previousResult != ThumbnailRegistryReadResult::Present) {
                 RegCloseKey(key);
                 return ThumbnailRegistryReadResult::Error;
-            }
-            previousHandler.assign(bytes / sizeof(wchar_t), L'\0');
-            status = RegQueryValueExW(key, L"PreviousHandler", nullptr, &type,
-                previousHandler.empty() ? nullptr :
-                    reinterpret_cast<LPBYTE>(previousHandler.data()), &bytes);
-            if (status != ERROR_SUCCESS) {
-                RegCloseKey(key);
-                return ThumbnailRegistryReadResult::Error;
-            }
-            if (!previousHandler.empty() && previousHandler.back() == L'\0') {
-                previousHandler.pop_back();
             }
         }
         RegCloseKey(key);
@@ -928,7 +1087,7 @@ public:
     }
 
     bool WriteBackup(const std::wstring& extension, bool hadPrevious,
-        const std::wstring& previousHandler) override {
+        const ThumbnailRegistryValue& previousHandler) override {
         HKEY key = nullptr;
         const LSTATUS created = RegCreateKeyExW(HKEY_CURRENT_USER,
             BackupKeyPath(extension).c_str(), 0, nullptr, 0,
@@ -938,10 +1097,14 @@ public:
         LSTATUS status = RegSetValueExW(key, L"HadPrevious", 0, REG_DWORD,
             reinterpret_cast<const BYTE*>(&storedHadPrevious), sizeof(storedHadPrevious));
         if (status == ERROR_SUCCESS && hadPrevious) {
-            const DWORD bytes = static_cast<DWORD>((previousHandler.size() + 1u) *
-                sizeof(wchar_t));
-            status = RegSetValueExW(key, L"PreviousHandler", 0, REG_SZ,
-                reinterpret_cast<const BYTE*>(previousHandler.c_str()), bytes);
+            if (!previousHandler.present || previousHandler.data.size() > 0xffffffffu) {
+                status = ERROR_INVALID_DATA;
+            } else {
+                status = RegSetValueExW(key, L"PreviousHandler", 0, previousHandler.type,
+                    previousHandler.data.empty() ? nullptr :
+                        reinterpret_cast<const BYTE*>(previousHandler.data.data()),
+                    static_cast<DWORD>(previousHandler.data.size()));
+            }
         } else if (status == ERROR_SUCCESS) {
             const LSTATUS deleted = RegDeleteValueW(key, L"PreviousHandler");
             if (deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND) status = deleted;
@@ -951,7 +1114,10 @@ public:
     }
 
     bool DeleteBackup(const std::wstring& extension) override {
-        return DeleteRegistryTree(HKEY_CURRENT_USER, BackupKeyPath(extension));
+        static constexpr const wchar_t* kBackupValues[] = {
+            L"HadPrevious", L"PreviousHandler"};
+        return DeleteRegistryValues(HKEY_CURRENT_USER, BackupKeyPath(extension),
+            kBackupValues, std::size(kBackupValues));
     }
 };
 
@@ -1068,17 +1234,26 @@ bool BackupTakeoverPathOnce(const std::wstring& extension, const wchar_t* prefix
     DWORD ignored = 0;
     if (ReadRegistryDword(HKEY_CURRENT_USER, backup, hadName.c_str(), ignored)) return true;
 
-    std::wstring current;
-    const ThumbnailRegistryReadResult read = ReadRegistryDefaultValue(
-        HKEY_CURRENT_USER, userPath, current);
+    ThumbnailRegistryValue currentValue;
+    const ThumbnailRegistryReadResult read = ReadRegistryRawValue(
+        HKEY_CURRENT_USER, userPath, nullptr, currentValue);
     if (read == ThumbnailRegistryReadResult::Error) return false;
+    std::wstring current;
+    if (read == ThumbnailRegistryReadResult::Present &&
+        !RegistryValueAsString(currentValue, current)) {
+        // A non-string handler default is outside the takeover contract. Keep
+        // it untouched rather than overwriting a value that cannot be safely
+        // validated or restored by this path.
+        return false;
+    }
     const bool hadPrevious = read == ThumbnailRegistryReadResult::Present &&
-        IsValidThumbnailHandler(current) && !IsAnyQiewerThumbnailClsid(current);
-    // Write the completion marker last. If a string write fails, the next click
-    // retries the backup instead of treating a half-written record as complete.
+        IsValidThumbnailHandler(current) &&
+        !IsAnyQiewerThumbnailClsid(current);
+    // Write the completion marker last. If the raw value write fails, the next
+    // click retries the backup instead of treating a half-written record as complete.
     if (hadPrevious) {
-        if (!WriteRegistryStringValue(HKEY_CURRENT_USER, backup,
-                handlerName.c_str(), current)) return false;
+        if (!WriteRegistryRawValue(HKEY_CURRENT_USER, backup,
+                handlerName.c_str(), currentValue)) return false;
     } else if (!DeleteRegistryValue(HKEY_CURRENT_USER, backup, handlerName.c_str())) {
         return false;
     }
@@ -1162,14 +1337,18 @@ bool RestoreTakeoverPath(const std::wstring& extension, const wchar_t* prefix,
         hadName.c_str(), hadPrevious);
     bool restored = false;
     if (!haveBackup || hadPrevious == 0) {
-        restored = DeleteRegistryTree(HKEY_CURRENT_USER, userPath);
+        restored = DeleteRegistryDefaultAndPruneEmptyKey(
+            HKEY_CURRENT_USER, userPath, expectedClsid);
     } else {
+        ThumbnailRegistryValue previousValue;
         std::wstring previous;
-        if (!ReadRegistryString(HKEY_CURRENT_USER, backup, handlerName.c_str(), previous) ||
+        if (ReadRegistryRawValue(HKEY_CURRENT_USER, backup, handlerName.c_str(), previousValue) !=
+                ThumbnailRegistryReadResult::Present ||
+            !RegistryValueAsString(previousValue, previous) ||
             !IsValidThumbnailHandler(previous) || IsAnyQiewerThumbnailClsid(previous)) {
             return false;
         }
-        restored = WriteRegistryDefaultValue(HKEY_CURRENT_USER, userPath, previous);
+        restored = WriteRegistryRawValue(HKEY_CURRENT_USER, userPath, nullptr, previousValue);
     }
     return restored;
 }
@@ -1221,7 +1400,8 @@ bool RemoveGenericImageProgIdThumbnailBindingForCurrentUserIfOwned() {
     // remove an unexpected third-party value and never alter the provider CLSID.
     if (!IsAnyQiewerThumbnailClsid(current) &&
         _wcsicmp(current.c_str(), kLegacyWindowsPhotoThumbnailClsid) != 0) return true;
-    return DeleteRegistryTree(HKEY_CURRENT_USER, kUserQiewerImageProgIdThumbnailKey);
+    return DeleteRegistryDefaultAndPruneEmptyKey(
+        HKEY_CURRENT_USER, kUserQiewerImageProgIdThumbnailKey, current);
 }
 
 bool RemovePerUserQiewerProgIdThumbnailStateIfOwned() {
@@ -1248,7 +1428,8 @@ bool RemovePerUserQiewerProgIdThumbnailStateIfOwned() {
         }
         if (read == ThumbnailRegistryReadResult::Present &&
             (IsSameThumbnailHandler(current, binding.expected) || IsAnyQiewerThumbnailClsid(current))) {
-            ok = DeleteRegistryTree(HKEY_CURRENT_USER, binding.path) && ok;
+            ok = DeleteRegistryDefaultAndPruneEmptyKey(
+                HKEY_CURRENT_USER, binding.path, current) && ok;
         }
     }
     // Upgrade/uninstall migration: remove only the exact empty TypeOverlay value
@@ -1303,7 +1484,18 @@ bool RestoreTakeoverExtension(const std::wstring& extension, const std::wstring&
     const bool direct = RestoreTakeoverPath(extension, L"Direct", directPath, expectedClsid);
     const bool system = RestoreTakeoverPath(extension, L"System", systemPath, expectedClsid);
     if (direct && system && overlayMigrated && programOverlay) {
-        DeleteRegistryTree(HKEY_CURRENT_USER, TakeoverBackupKeyPath(extension));
+        static constexpr const wchar_t* kTakeoverBackupValues[] = {
+            L"DirectCaptured", L"DirectHadPrevious", L"DirectPreviousValue",
+            L"SystemCaptured", L"SystemHadPrevious", L"SystemPreviousValue",
+            L"ActualDefaultDirectCaptured", L"ActualDefaultDirectHadPrevious",
+            L"ActualDefaultDirectPreviousValue", L"ActualDefaultSystemCaptured",
+            L"ActualDefaultSystemHadPrevious", L"ActualDefaultSystemPreviousValue",
+            L"DirectTypeOverlayCaptured", L"DirectTypeOverlayHadPrevious",
+            L"DirectTypeOverlayPreviousValue", L"SystemTypeOverlayCaptured",
+            L"SystemTypeOverlayHadPrevious", L"SystemTypeOverlayPreviousValue",
+            L"DirectPreviousHandler", L"SystemPreviousHandler"};
+        DeleteRegistryValues(HKEY_CURRENT_USER, TakeoverBackupKeyPath(extension),
+            kTakeoverBackupValues, std::size(kTakeoverBackupValues));
     }
     return direct && system && overlayMigrated && programOverlay;
 }
@@ -1340,9 +1532,29 @@ ThumbnailTakeoverState QueryTakeoverState(const std::wstring& extension,
 }
 
 bool DeleteClass(HKEY root) {
-    const LSTATUS status = RegDeleteTreeW(root, kThumbnailClsidKey);
-    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND ||
-        status == ERROR_PATH_NOT_FOUND;
+    const std::wstring expectedDll = ProviderDllPath();
+    if (expectedDll.empty()) return true;
+    const std::wstring inproc = std::wstring(kThumbnailClsidKey) + L"\\InprocServer32";
+    std::wstring currentDll;
+    const ThumbnailRegistryReadResult currentResult = ReadRegistryDefaultValue(
+        root, inproc, currentDll);
+    if (currentResult == ThumbnailRegistryReadResult::Error) return false;
+    if (currentResult != ThumbnailRegistryReadResult::Present ||
+        _wcsicmp(currentDll.c_str(), expectedDll.c_str()) != 0) {
+        // A third party may have taken over this CLSID. Without the exact
+        // Qiewer module still registered, leave the whole class untouched.
+        return true;
+    }
+    bool ok = DeleteRegistryStringValueIfOwned(
+        root, kThumbnailClsidKey, nullptr, L"Qiewer Thumbnail Provider");
+    ok = DeleteRegistryStringValueIfOwned(
+        root, inproc, L"ThreadingModel", L"Apartment") && ok;
+    ok = DeleteRegistryStringValueIfOwned(
+        root, inproc, L"QiewerThumbnailVersion", kThumbnailVersion) && ok;
+    // Keep the module default as the final owned field. The preflight above
+    // prevents cleanup of a class whose module has already changed owner.
+    ok = DeleteRegistryStringValueIfOwned(root, inproc, nullptr, expectedDll) && ok;
+    return ok;
 }
 
 bool IsAccessDeniedResult(HRESULT result) {

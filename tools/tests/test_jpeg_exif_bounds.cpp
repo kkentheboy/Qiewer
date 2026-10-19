@@ -295,10 +295,12 @@ int main() {
     CHECK(fixtureBytes.size() >= 2u);
     CHECK(fixtureBytes[0] == 0xffu && fixtureBytes[1] == 0xd8u);
 
-    const auto root = SourceRoot() / "test_artifacts" / "jpeg_exif_bounds";
+    const auto root = SourceRoot() / "test_artifacts" /
+        (L"jpeg_exif_bounds_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()));
     std::error_code error;
-    std::filesystem::create_directories(root, error);
-    CHECK(!error);
+    const bool created = std::filesystem::create_directory(root, error);
+    CHECK(created && !error);
 
     for (const ByteOrder order : {ByteOrder::Little, ByteOrder::Big}) {
         const std::string suffix = IsLittle(order) ? "le" : "be";

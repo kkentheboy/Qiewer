@@ -716,7 +716,7 @@ def main() -> int:
         if token not in main_cpp and token not in owner_draw:
             failures.append(f"hover/chroma UI regression: missing {token}")
     glyph_body = extract_function(main_cpp, "void DrawToolbarGlyph(HDC dc, UINT id")
-    for token in ("Video/play symbol", "Rounded cog based on the supplied reference"):
+    for token in ("case kButtonSequence: icon = Icon::Video;", "case kButtonSettings: icon = Icon::Settings;"):
         if token not in glyph_body:
             failures.append(f"toolbar glyph regression: missing {token}")
     chroma_start = extract_function(main_cpp, "void StartChromaPreview(")
@@ -1007,7 +1007,8 @@ def main() -> int:
         failures.append("background RAW decode can re-enter isolated vendor fallback")
     raw_cpp_458 = (SRC / "raw_worker.cpp").read_text(encoding="utf-8")
     for token in ("NormalizeRawPreviewEdge", "ParseJpegCandidate", "PreviewDisplayRank",
-                  "BetterPreviewCandidate", "if (!enough()) scan(0u", "ExtractEmbeddedRawPreview"):
+                  "BetterPreviewCandidate", "if (!RawPreviewCancelled(shouldCancel) && !enough())",
+                  "scan(0u, std::min(length, kFastHeadBytes))", "ExtractEmbeddedRawPreview"):
         if token not in raw_cpp_458:
             failures.append(f"RAW preview selection/cache regression: missing {token}")
 
@@ -1069,9 +1070,10 @@ def main() -> int:
             "bool sequenceProxy = false",
             "PrefetchInFlightSatisfies",
         ), failures)
-    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp or \
-            "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" not in main_cpp:
-        failures.append("bounded Windows decoder shutdown/cancellation guard is missing")
+    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp:
+        failures.append("Windows decoder shutdown/cancellation guard is missing")
+    if "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" in main_cpp:
+        failures.append("shutdown watchdog must not terminate the application with active file recovery duties")
     if "TerminateProcess(GetCurrentProcess(), 0u)" in main_cpp:
         failures.append("shutdown watchdog can still fake a successful normal exit")
     load_current_4510 = extract_function(main_cpp, "void LoadCurrent(")
@@ -1221,7 +1223,9 @@ def main() -> int:
 
     undo_body = extract_function(main_cpp, "void UndoLastEdit()")
     for token in (
-        "ReplaceFileW(", "MoveFileExW(", "CopyFileW(",
+        'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")',
+        "FileCommitTransaction::ReplaceSource(",
+        "FileCommitTransaction::PublishNew(",
         "undoStack_.push_back(std::move(snapshot))",
         "redo.imageMatchesSource = false"):
         if token not in undo_body:
@@ -1501,7 +1505,8 @@ def main() -> int:
         failures.append("sequence prefetch state updates can still relayout/repaint the whole toolbar and flicker")
     if "fpsMarkerBrush" not in main_cpp or "fpsMarkerStep" not in main_cpp or "std::to_wstring(index)" not in main_cpp:
         failures.append("FPS interval orange timeline markers/labels are missing")
-    if "id == kButtonPrevious ? 1 : -1" not in main_cpp:
+    if "case kButtonPrevious: icon = Icon::ChevronLeft;" not in glyph_body or \
+            "case kButtonNext: icon = Icon::ChevronRight;" not in glyph_body:
         failures.append("previous/next chevron direction regression")
     normal_browser_prefetch = extract_function(main_cpp, "void QueueNormalThumbnailBrowserPrefetch()")
     compare_browser_prefetch = extract_function(main_cpp, "void QueueCompareEmptyPickerPrefetch(int pane)")
@@ -1978,9 +1983,9 @@ def main() -> int:
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
-    for token in ("CopyFileW",):
-        if token not in file_commit_4522:
-            failures.append(f"reversible delete backup missing from FileCommitTransaction: {token}")
+    if not any(token in file_commit_4522 for token in (
+            "CopyFileW", "CopyHandleToNewSibling(", "RestoreCheckpointNew(")):
+        failures.append("reversible delete independent backup missing from FileCommitTransaction")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
         failures.append("reversible delete backup bypasses FileCommitTransaction")
     if "kSynchronousBackupCopyLimit" in file_commit_4522:
@@ -2077,7 +2082,7 @@ def main() -> int:
         if token not in main_cpp:
             failures.append(f"4.5.26 pixel-safe PNG compression missing: {token}")
     for token in ("CompressionTransaction", "compression_.busy = true", "if (compression_.busy) return reject",
-                  "DeleteFileW(result->temporaryPath.c_str())"):
+                  "DeleteOwnedFile(result->temporaryPath, result->stagedIdentity)"):
         if token not in main_cpp:
             failures.append(f"compression transaction guard missing: {token}")
     file_scan_h_4526 = (SRC / "file_scan.h").read_text(encoding="utf-8")
@@ -2112,11 +2117,14 @@ def main() -> int:
     glyph_4528 = extract_function(main_cpp, "void DrawToolbarGlyph(")
     # Native vector supersampling preserves the antialiasing requirement while
     # avoiding the measured process-wide GDI+ decoder/toolbar contention.
-    if any(token not in glyph_4528 for token in (
-        "constexpr int kSupersample = 4", "HALFTONE", "ExtCreatePen",
-        "id == kButtonOpen", "SetMapMode(supersampledDc, MM_TEXT)",
-        "DeleteObject(supersampledBitmap)", "DeleteDC(supersampledDc)",
-    )):
+    lucide_renderer = (SRC / "ui/lucide_icons.h").read_text(encoding="utf-8")
+    if "case kButtonOpen: icon = Icon::FolderOpen;" not in glyph_4528 or \
+            "qiewer::lucide::Draw(dc, glyph, icon, color);" not in glyph_4528 or \
+            any(token not in lucide_renderer for token in (
+                "w * 4, h * 4", "HALFTONE", "ExtCreatePen", "PS_ENDCAP_ROUND",
+                "Stroke(dc, highResolution, icon, color)",
+                "DeleteObject(bitmap)", "DeleteDC(dc)", "DeleteObject(pen)")) or \
+            "Gdiplus::" in lucide_renderer:
         failures.append("4.5.28 open-folder glyph is not using anti-aliased vector drawing")
 
     # 4.5.29 PNG/AI/editor-routing/startup transaction regressions.
@@ -2166,7 +2174,9 @@ def main() -> int:
             "coldLaunchFirstFrame" not in startup_resolve_4529 or \
             "startupHasInitialPath_ && !startupInitialImageRecorded_ && !IsWindowVisible(hwnd_)" not in startup_resolve_4529 or \
             "std::min<UINT>(normalPreviewEdge, kStartupFirstFramePreviewEdge)" not in startup_resolve_4529 or \
-            "monitorProfilePath_, initialPreviewEdge" not in startup_resolve_4529:
+            "request.monitorProfilePath = monitorProfilePath_" not in startup_resolve_4529 or \
+            "request.maximumEdge = initialPreviewEdge" not in startup_resolve_4529 or \
+            "QueueInitialPathRequest(std::move(request))" not in startup_resolve_4529:
         failures.append("startup direct-file first frame is no longer a bounded draft before exact ViewportReady")
     startup_worker_4529 = extract_function(main_cpp, "void StartInitialPathResolveWorker()")
     open_initial_start_4529 = main_cpp.find("case kMessageOpenInitialPath:")
@@ -2346,7 +2356,7 @@ def main() -> int:
                   "ReadValidatedPngStructure"):
         if token not in png_reencode_4534:
             failures.append(f"4.5.34 PNG native reencode safety missing: {token}")
-    for token in ("sourceStructure.ihdr[9] == 4u", "CopyFileW(sourcePath.c_str(), outputPath.c_str(), FALSE)"):
+    for token in ("sourceStructure.ihdr[9] == 4u", "source, outputCreator, 0u,"):
         if token not in png_reencode_4534:
             failures.append(f"GrayAlpha PNG lossless compatibility fallback missing: {token}")
     if "SetResolution(" in png_reencode_4534 or "sourceHasPhysicalResolution" in main_cpp:
@@ -2690,7 +2700,8 @@ def main() -> int:
     save_chosen_4535 = extract_function(main_cpp, "bool SaveImageToChosenPath(")
     if "DeleteFileW(path.c_str())" in save_chosen_4535 or "MOVEFILE_REPLACE_EXISTING" in save_chosen_4535:
         failures.append("4.5.36 save-as-copy can still overwrite/delete a concurrently created destination")
-    if "FileCommitActivity commitActivity(activeFileCommitCount_)" not in save_chosen_4535:
+    if "FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_)" not in save_chosen_4535 or \
+            "if (!commitActivity.Allowed())" not in save_chosen_4535:
         failures.append("4.5.36 new-file publish is not visible to shutdown commit protection")
     if ".detach()" in settings_cpp:
         failures.append("4.5.36 settings still contains an untracked detached lifecycle thread")
@@ -2721,8 +2732,10 @@ def main() -> int:
     if "kMessageAcquireContextPopupCapture" not in rounded_popup_4536 or \
        "SetCapture(hwnd)" not in popup_proc_4536 or "WM_CAPTURECHANGED" not in popup_proc_4536:
         failures.append("rounded popup is not resilient to transient focus changes")
-    if "const int optimizeStrengthGap = Ui(2)" not in layout_toolbar_4536:
-        failures.append("auto-optimize and strength controls are not using the compact gap")
+    if "rowPlacements" not in layout_toolbar_4536 or "centeredLeft" not in layout_toolbar_4536 or \
+       "place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize)" not in layout_toolbar_4536 or \
+       "optimizeStrengthGap" in layout_toolbar_4536:
+        failures.append("toolbar does not center live controls without a retired strength slot")
     gui_stress_4536 = (ROOT / "tools" / "test_gui_stress.py").read_text(encoding="utf-8")
     if 'class_name.value == "QiewerWindow"' not in gui_stress_4536:
         failures.append("GUI tests can confuse tooltip windows with the Qiewer main window")
@@ -2744,15 +2757,33 @@ def main() -> int:
     for token in ("bool ExtractLargestEmbeddedJpeg(", "bool DecodePackBitsRow(", "bool ReadPsdDimensions("):
         if token not in main_cpp:
             failures.append(f"4.5.36 ICC refactor accidentally removed required PSD/RAW helper: {token}")
+    preflight_4535 = (ROOT / "tools" / "check_qiewer_instance_preflight.py").read_text(encoding="utf-8")
+    if "TerminateProcess" in preflight_4535 or "PROCESS_TERMINATE" in preflight_4535:
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
+    if "return 23" not in preflight_4535 or "find_qiewer_processes()" not in preflight_4535:
+        failures.append("build preflight must refuse running instances with a non-zero exit code")
     create_undo_4535 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
         failures.append("Undo backup bridge bypasses FileCommitTransaction")
-    if "CreateHardLinkW" in file_commit_4535 or "CopyFileW(source.c_str(), sibling.c_str(), TRUE)" not in file_commit_4535:
+    checkpoint_4535 = extract_function(
+        file_commit_4535, "FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(")
+    if "CreateHardLinkW" in file_commit_4535:
         failures.append("Undo checkpoints must be independent copies, not writable aliases of the source")
-    for token in ("SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"):
-        if token not in file_commit_4535:
-            failures.append(f"Undo backup transition guard missing from FileCommitTransaction: {token}")
+    copy_checkpoint = "CopyFileW(source.c_str(), sibling.c_str(), TRUE)" in file_commit_4535
+    handle_checkpoint = (
+        "CopyHandleToNewSibling(" in checkpoint_4535 and
+        "sourceHandle.value, identity, ready" in checkpoint_4535)
+    if not (copy_checkpoint or handle_checkpoint):
+        failures.append("Undo checkpoint must publish an independent copy")
+    copy_guards = all(token in file_commit_4535 for token in (
+        "SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"))
+    handle_guards = all(token in checkpoint_4535 for token in (
+        "SameStableFileObject(copyIdentity, identity)",
+        "SameFileIdentity(identity, sourceAfter)",
+        "DeleteOwnedFile(ready, copyIdentity)"))
+    if not (copy_guards or handle_guards):
+        failures.append("Undo checkpoint transition identity guards are missing")
     if "sourceIdentityAfterBackup" not in create_undo_4535:
         failures.append("Undo backup bridge no longer returns the post-checkpoint source identity")
     if "SetFileAttributesW(sibling.c_str()" in file_commit_4535:
@@ -2761,6 +2792,23 @@ def main() -> int:
         failures.append("Undo hard-link container is not isolated in a validated sibling directory")
     if "DeleteFileW(sibling.c_str())" in file_commit_4535 or "sequence.fetch_add" not in file_commit_4535:
         failures.append("Undo checkpoint naming can collide and delete an older hard-link backup")
+    pdf_fallback_4535 = (SRC / "pdf_document_worker_proxy.cpp").read_text(encoding="utf-8")
+    for token in ("fallbackCv.wait_for(lock, std::chrono::milliseconds(10))", "fallbackOpeningThread",
+                  "lock.unlock();", "PdfDocumentSessionInProcess::Open(path, error, probe)",
+                  "fallbackCv.notify_all()"):
+        if token not in pdf_fallback_4535:
+            failures.append(f"PDF fallback must initialize outside the state mutex: {token}")
+    deleted_undo_4535 = extract_function(main_cpp, "bool UndoLastDeletedAsset()")
+    restore_members_4535 = extract_function(main_cpp, "static void RestoreDeletedAssetUndoMembers(")
+    restore_execution_4535 = deleted_undo_4535
+    if "RestoreDeletedAssetUndoMembers(*result, cancelled)" in deleted_undo_4535:
+        restore_execution_4535 += restore_members_4535
+    if ("CreateHardLinkW(" in restore_execution_4535 or
+        "DeleteFileW(path.c_str())" in restore_execution_4535 or
+        "FileCommitTransaction::RestoreCheckpointNew(" not in restore_execution_4535):
+        failures.append("deleted-asset Undo must use independent staged restore without path-only rollback")
+    if "FileCommitTransaction::DeleteOwnedFile(" not in extract_function(main_cpp, "void UndoLastEdit()"):
+        failures.append("ordinary disk Undo replacement cleanup is not identity-bound")
     attach_undo_4535 = extract_function(main_cpp, "void AttachBackupToLatestUndo(")
     if "committedIdentity = QueryFileIdentity(original)" not in attach_undo_4535:
         failures.append("4.5.36 rotation/direct-save disk Undo lacks external-file modification guard")
@@ -2911,13 +2959,13 @@ def main() -> int:
     preflight_4537 = read_text_if_present(ROOT / "tools" / "check_qiewer_instance_preflight.py")
     require_tokens("release single-instance preflight", build_release_4537 + preflight_4537, (
         "check_qiewer_instance_preflight.py",
-        "TEST ENVIRONMENT CONTAMINATED",
         "QueryFullProcessImageNameW",
+        "find_qiewer_processes()",
         "preflight never terminates user processes",
         "return 23",
     ), failures)
     if "TerminateProcess" in preflight_4537 or "PROCESS_TERMINATE" in preflight_4537:
-        failures.append("release preflight must not terminate unowned user processes")
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
     require_tokens("release Python-gate exit propagation", build_release_4537, (
         "GUI_STRESS_ERROR=%ERRORLEVEL%",
         "ZOOM_STRESS_ERROR=%ERRORLEVEL%",

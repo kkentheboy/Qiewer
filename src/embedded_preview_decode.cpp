@@ -1,8 +1,10 @@
 #include "embedded_preview_decode.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 
@@ -305,6 +307,330 @@ bool StripAllJpegIccBlocks(const std::vector<BYTE>& bytes, std::vector<BYTE>& sa
     }
     if (!removed) sanitized.clear();
     return removed && sanitized.size() > 4u;
+}
+
+namespace {
+
+// These thresholds deliberately err toward retaining pixels.  A preview is
+// only cropped when the bars are opaque, every pixel in every removed row or
+// column is near black, the source aspect ratio calls for the crop, and the
+// retained area contains enough non-black content to reject a dark frame.
+constexpr BYTE kNearBlackChannel = 16u;
+constexpr BYTE kMinimumOpaqueAlpha = 224u;
+constexpr BYTE kMinimumContentChannel = 32u;
+constexpr UINT kMinimumCropPixels = 4u;
+constexpr std::uint64_t kMinimumRetainedPercent = 70u;
+constexpr double kAspectMismatchTolerance = 0.02;
+constexpr double kAspectMatchTolerance = 0.025;
+
+bool CheckedPbgraSize(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height,
+    std::size_t& requiredBytes) noexcept {
+    requiredBytes = 0u;
+    if (width == 0u || height == 0u) return false;
+    const std::uint64_t pixels = static_cast<std::uint64_t>(width) * height;
+    if (pixels > (std::numeric_limits<std::uint64_t>::max)() / 4ull) return false;
+    const std::uint64_t bytes = pixels * 4ull;
+    if (bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+        bytes > pbgra.size()) {
+        return false;
+    }
+    requiredBytes = static_cast<std::size_t>(bytes);
+    return true;
+}
+
+BYTE PbgraMaximumChannel(const BYTE* pixel) noexcept {
+    return (std::max)(pixel[0], (std::max)(pixel[1], pixel[2]));
+}
+
+bool IsOpaqueNearBlack(const BYTE* pixel) noexcept {
+    return pixel[3] >= kMinimumOpaqueAlpha &&
+        PbgraMaximumChannel(pixel) <= kNearBlackChannel;
+}
+
+bool IsNearBlackRow(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT row) noexcept {
+    const std::size_t rowOffset = static_cast<std::size_t>(row) * width * 4u;
+    for (UINT x = 0u; x < width; ++x) {
+        if (!IsOpaqueNearBlack(pbgra.data() + rowOffset + static_cast<std::size_t>(x) * 4u)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsNearBlackColumn(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height,
+    UINT column) noexcept {
+    for (UINT y = 0u; y < height; ++y) {
+        const std::size_t offset =
+            (static_cast<std::size_t>(y) * width + column) * 4u;
+        if (!IsOpaqueNearBlack(pbgra.data() + offset)) return false;
+    }
+    return true;
+}
+
+UINT CountNearBlackRowsFromTop(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height) noexcept {
+    UINT count = 0u;
+    while (count < height && IsNearBlackRow(pbgra, width, count)) ++count;
+    return count;
+}
+
+UINT CountNearBlackRowsFromBottom(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height) noexcept {
+    UINT count = 0u;
+    while (count < height && IsNearBlackRow(pbgra, width, height - count - 1u)) ++count;
+    return count;
+}
+
+UINT CountNearBlackColumnsFromLeft(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height) noexcept {
+    UINT count = 0u;
+    while (count < width && IsNearBlackColumn(pbgra, width, height, count)) ++count;
+    return count;
+}
+
+UINT CountNearBlackColumnsFromRight(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height) noexcept {
+    UINT count = 0u;
+    while (count < width && IsNearBlackColumn(pbgra, width, height, width - count - 1u)) ++count;
+    return count;
+}
+
+bool HasMeaningfulContent(
+    const std::vector<BYTE>& pbgra,
+    UINT thumbnailWidth,
+    const EmbeddedPreviewCropRect& crop) noexcept {
+    const std::uint64_t cropWidth = crop.right - crop.left;
+    const std::uint64_t cropHeight = crop.bottom - crop.top;
+    const std::uint64_t area = cropWidth * cropHeight;
+    const std::uint64_t required = (std::max<std::uint64_t>)(8ull, area / 1000ull);
+    std::uint64_t meaningful = 0u;
+    for (UINT y = crop.top; y < crop.bottom; ++y) {
+        const std::size_t rowOffset = static_cast<std::size_t>(y) * thumbnailWidth * 4u;
+        for (UINT x = crop.left; x < crop.right; ++x) {
+            const BYTE* pixel = pbgra.data() + rowOffset + static_cast<std::size_t>(x) * 4u;
+            if (pixel[3] >= kMinimumOpaqueAlpha &&
+                PbgraMaximumChannel(pixel) >= kMinimumContentChannel) {
+                if (++meaningful >= required) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IsAspectClose(UINT width, UINT height, UINT sourceWidth, UINT sourceHeight) noexcept {
+    if (width == 0u || height == 0u || sourceWidth == 0u || sourceHeight == 0u) return false;
+    const double actual = static_cast<double>(width) / static_cast<double>(height);
+    const double expected = static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight);
+    return std::abs(actual - expected) / expected <= kAspectMatchTolerance;
+}
+
+bool RetainsEnoughImage(UINT width, UINT height, UINT originalWidth, UINT originalHeight) noexcept {
+    return static_cast<std::uint64_t>(width) * 100ull >=
+            static_cast<std::uint64_t>(originalWidth) * kMinimumRetainedPercent &&
+        static_cast<std::uint64_t>(height) * 100ull >=
+            static_cast<std::uint64_t>(originalHeight) * kMinimumRetainedPercent;
+}
+
+EmbeddedPreviewCropRect FullPreviewRect(UINT width, UINT height) noexcept {
+    EmbeddedPreviewCropRect full;
+    full.right = width;
+    full.bottom = height;
+    return full;
+}
+
+EmbeddedPreviewCropRect TryHorizontalCrop(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height,
+    UINT sourceWidth,
+    UINT sourceHeight,
+    double thumbnailAspect,
+    double sourceAspect) noexcept {
+    EmbeddedPreviewCropRect full = FullPreviewRect(width, height);
+    if (!(sourceAspect > thumbnailAspect * (1.0 + kAspectMismatchTolerance))) return full;
+
+    const UINT topBars = CountNearBlackRowsFromTop(pbgra, width, height);
+    const UINT bottomBars = CountNearBlackRowsFromBottom(pbgra, width, height);
+    if (topBars == 0u || bottomBars == 0u ||
+        (topBars > bottomBars && topBars - bottomBars > 1u) ||
+        (bottomBars > topBars && bottomBars - topBars > 1u)) {
+        return full;
+    }
+
+    // Use the measured bars rather than forcing a rounded source-sized
+    // rectangle.  This keeps a one-pixel black row from surviving when a
+    // thumbnail's integer dimensions round the source ratio upward.
+    const UINT symmetricBars = (std::min)(topBars, bottomBars);
+    if (symmetricBars < (kMinimumCropPixels + 1u) / 2u ||
+        symmetricBars > (height - 1u) / 2u) {
+        return full;
+    }
+
+    EmbeddedPreviewCropRect candidate;
+    candidate.top = symmetricBars;
+    candidate.right = width;
+    candidate.bottom = height - symmetricBars;
+    candidate.cropped = true;
+    const UINT candidateHeight = candidate.bottom - candidate.top;
+    if (!RetainsEnoughImage(width, candidateHeight, width, height) ||
+        !IsAspectClose(width, candidateHeight, sourceWidth, sourceHeight) ||
+        !HasMeaningfulContent(pbgra, width, candidate)) {
+        return full;
+    }
+    return candidate;
+}
+
+EmbeddedPreviewCropRect TryVerticalCrop(
+    const std::vector<BYTE>& pbgra,
+    UINT width,
+    UINT height,
+    UINT sourceWidth,
+    UINT sourceHeight,
+    double thumbnailAspect,
+    double sourceAspect) noexcept {
+    EmbeddedPreviewCropRect full = FullPreviewRect(width, height);
+    if (!(sourceAspect < thumbnailAspect * (1.0 - kAspectMismatchTolerance))) return full;
+
+    const UINT leftBars = CountNearBlackColumnsFromLeft(pbgra, width, height);
+    const UINT rightBars = CountNearBlackColumnsFromRight(pbgra, width, height);
+    if (leftBars == 0u || rightBars == 0u ||
+        (leftBars > rightBars && leftBars - rightBars > 1u) ||
+        (rightBars > leftBars && rightBars - leftBars > 1u)) {
+        return full;
+    }
+
+    const UINT symmetricBars = (std::min)(leftBars, rightBars);
+    if (symmetricBars < (kMinimumCropPixels + 1u) / 2u ||
+        symmetricBars > (width - 1u) / 2u) {
+        return full;
+    }
+
+    EmbeddedPreviewCropRect candidate;
+    candidate.left = symmetricBars;
+    candidate.right = width - symmetricBars;
+    candidate.bottom = height;
+    candidate.cropped = true;
+    const UINT candidateWidth = candidate.right - candidate.left;
+    if (!RetainsEnoughImage(candidateWidth, height, width, height) ||
+        !IsAspectClose(candidateWidth, height, sourceWidth, sourceHeight) ||
+        !HasMeaningfulContent(pbgra, width, candidate)) {
+        return full;
+    }
+    return candidate;
+}
+
+}  // namespace
+
+EmbeddedPreviewCropRect DetectEmbeddedPreviewCrop(
+    const std::vector<BYTE>& pbgra,
+    UINT thumbnailWidth,
+    UINT thumbnailHeight,
+    UINT sourceWidth,
+    UINT sourceHeight) noexcept {
+    std::size_t requiredBytes = 0u;
+    const EmbeddedPreviewCropRect full = FullPreviewRect(thumbnailWidth, thumbnailHeight);
+    if (thumbnailWidth == 0u || thumbnailHeight == 0u) return {};
+    if (!CheckedPbgraSize(pbgra, thumbnailWidth, thumbnailHeight, requiredBytes) ||
+        sourceWidth == 0u || sourceHeight == 0u) {
+        return full;
+    }
+
+    const double thumbnailAspect = static_cast<double>(thumbnailWidth) /
+        static_cast<double>(thumbnailHeight);
+    const double sourceAspect = static_cast<double>(sourceWidth) /
+        static_cast<double>(sourceHeight);
+    if (!std::isfinite(thumbnailAspect) || !std::isfinite(sourceAspect) || sourceAspect <= 0.0) {
+        return full;
+    }
+    if (sourceAspect > thumbnailAspect) {
+        return TryHorizontalCrop(
+            pbgra, thumbnailWidth, thumbnailHeight, sourceWidth, sourceHeight,
+            thumbnailAspect, sourceAspect);
+    }
+    if (sourceAspect < thumbnailAspect) {
+        return TryVerticalCrop(
+            pbgra, thumbnailWidth, thumbnailHeight, sourceWidth, sourceHeight,
+            thumbnailAspect, sourceAspect);
+    }
+    return full;
+}
+
+bool CropEmbeddedPreviewPbgra(
+    const std::vector<BYTE>& pbgra,
+    UINT thumbnailWidth,
+    UINT thumbnailHeight,
+    const EmbeddedPreviewCropRect& crop,
+    std::vector<BYTE>& output,
+    UINT& outputWidth,
+    UINT& outputHeight) noexcept {
+    outputWidth = 0u;
+    outputHeight = 0u;
+
+    std::size_t requiredBytes = 0u;
+    if (!CheckedPbgraSize(pbgra, thumbnailWidth, thumbnailHeight, requiredBytes) ||
+        crop.left >= crop.right || crop.top >= crop.bottom ||
+        crop.right > thumbnailWidth || crop.bottom > thumbnailHeight) {
+        output.clear();
+        return false;
+    }
+    const UINT width = crop.right - crop.left;
+    const UINT height = crop.bottom - crop.top;
+    const std::uint64_t outputPixels64 = static_cast<std::uint64_t>(width) * height;
+    if (outputPixels64 > (std::numeric_limits<std::uint64_t>::max)() / 4ull) {
+        output.clear();
+        return false;
+    }
+    const std::uint64_t outputBytes64 = outputPixels64 * 4ull;
+    if (outputBytes64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+        output.clear();
+        return false;
+    }
+
+    try {
+        // Supporting the same vector as input and output keeps this helper
+        // useful at the decode boundary without requiring a second owner.
+        std::vector<BYTE> sourceCopy;
+        const std::vector<BYTE>* source = &pbgra;
+        if (&pbgra == &output) {
+            sourceCopy = pbgra;
+            source = &sourceCopy;
+        }
+        output.clear();
+        output.resize(static_cast<std::size_t>(outputBytes64));
+        const std::size_t outputStride = static_cast<std::size_t>(width) * 4u;
+        for (UINT y = 0u; y < height; ++y) {
+            const std::size_t sourceOffset =
+                (static_cast<std::size_t>(crop.top + y) * thumbnailWidth + crop.left) * 4u;
+            const std::size_t outputOffset = static_cast<std::size_t>(y) * outputStride;
+            std::copy_n(source->data() + sourceOffset, outputStride, output.data() + outputOffset);
+        }
+    } catch (const std::bad_alloc&) {
+        output.clear();
+        return false;
+    } catch (...) {
+        output.clear();
+        return false;
+    }
+    outputWidth = width;
+    outputHeight = height;
+    return true;
 }
 
 }  // namespace fasticc

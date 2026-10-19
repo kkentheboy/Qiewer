@@ -1,14 +1,19 @@
 #include "ai_element_document.h"
 #include "ai_native_pdf_bridge.h"
 
+#include "../../../src/file_commit_transaction.h"
+#include "../../../src/file_handle_stream.h"
+
 #include <windows.h>
 #include <wincodec.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cwchar>
 #include <filesystem>
 #include <limits>
+#include <new>
 #include <set>
 #include <unordered_set>
 
@@ -76,6 +81,119 @@ bool SameRect(const AiRectF& a, const AiRectF& b) noexcept {
     return a.Valid() && b.Valid() && std::fabs(a.left-b.left)<eps &&
         std::fabs(a.bottom-b.bottom)<eps && std::fabs(a.right-b.right)<eps &&
         std::fabs(a.top-b.top)<eps;
+}
+
+struct ScopedExportHandle final {
+    HANDLE value = INVALID_HANDLE_VALUE;
+
+    ScopedExportHandle() = default;
+    explicit ScopedExportHandle(HANDLE handle) noexcept : value(handle) {}
+    ScopedExportHandle(const ScopedExportHandle&) = delete;
+    ScopedExportHandle& operator=(const ScopedExportHandle&) = delete;
+    ~ScopedExportHandle() {
+        if (value != INVALID_HANDLE_VALUE && value != nullptr) CloseHandle(value);
+    }
+    HANDLE release() noexcept {
+        const HANDLE result = value;
+        value = INVALID_HANDLE_VALUE;
+        return result;
+    }
+};
+
+std::atomic<std::uint64_t> g_exportStageSequence{0u};
+
+bool MarkExportHandleForDelete(HANDLE file) noexcept {
+    if (file == INVALID_HANDLE_VALUE || file == nullptr) return false;
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    return SetFileInformationByHandle(
+        file, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+}
+
+std::filesystem::path ExportStagePath(const std::wstring& destination, std::uint32_t attempt) {
+    const std::filesystem::path finalPath(destination);
+    const std::wstring name = finalPath.filename().wstring() + L".qiewer-ai-stage-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64()) + L"-" +
+        std::to_wstring(g_exportStageSequence.fetch_add(1u, std::memory_order_relaxed)) +
+        L"-" + std::to_wstring(attempt) + L".tmp";
+    return finalPath.parent_path() / name;
+}
+
+HRESULT VerifyPngOnOwnedHandle(
+    IWICImagingFactory* factory, HANDLE file,
+    std::uint32_t expectedWidth, std::uint32_t expectedHeight) noexcept {
+    if (!factory || file == INVALID_HANDLE_VALUE || file == nullptr) return E_INVALIDARG;
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN))
+        return HRESULT_FROM_WIN32(GetLastError());
+    auto* fileStream = new (std::nothrow) fasticc::FileHandleStream(file);
+    if (!fileStream) return E_OUTOFMEMORY;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    HRESULT hr = factory->CreateDecoderFromStream(
+        fileStream, nullptr, WICDecodeMetadataCacheOnLoad, &decoder);
+    if (SUCCEEDED(hr)) {
+        UINT frameCount = 0u;
+        hr = decoder->GetFrameCount(&frameCount);
+        if (SUCCEEDED(hr) && frameCount == 0u) hr = WINCODEC_ERR_BADIMAGE;
+    }
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
+    UINT width = 0u, height = 0u;
+    if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
+    if (SUCCEEDED(hr) && (width != expectedWidth || height != expectedHeight))
+        hr = WINCODEC_ERR_BADIMAGE;
+    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(&converter);
+    if (SUCCEEDED(hr)) hr = converter->Initialize(
+        frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+        WICBitmapPaletteTypeCustom);
+    if (SUCCEEDED(hr)) {
+        WICRect firstPixel{0, 0, 1, 1};
+        std::array<BYTE, 4u> pixel{};
+        hr = converter->CopyPixels(&firstPixel, 4u, static_cast<UINT>(pixel.size()), pixel.data());
+    }
+    if (converter) converter->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    fileStream->Release();
+    return hr;
+}
+
+void RetainOwnedStageIfPresent(
+    const std::filesystem::path& stagePath,
+    const fasticc::FileIdentityRecord& expected,
+    AiExportFileResult* result) noexcept {
+    if (!result || stagePath.empty() || !expected.valid || !expected.hasStableFileId) return;
+    const auto current = fasticc::QueryFileIdentity(stagePath.wstring(), false);
+    if (fasticc::SameFileIdentity(expected, current))
+        result->retainedStagePath = stagePath.wstring();
+}
+
+void RetainUnknownStage(
+    const std::filesystem::path& stagePath, AiExportFileResult* result) noexcept {
+    if (!result || stagePath.empty() || !result->retainedStagePath.empty()) return;
+    const DWORD attributes = GetFileAttributesW(stagePath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+    }
+    result->retainedStagePath = stagePath.wstring();
+    result->retainedStageIdentityUnknown = true;
+}
+
+std::wstring ExportHresultText(HRESULT hr) {
+    wchar_t code[32]{};
+    swprintf_s(code, L"0x%08X", static_cast<unsigned>(hr));
+    return L"PNG 导出失败：" + std::wstring(code);
+}
+
+bool SamePhysicalFileObject(
+    const fasticc::FileIdentityRecord& left,
+    const fasticc::FileIdentityRecord& right) noexcept {
+    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
+        left.volumeSerialNumber == right.volumeSerialNumber &&
+        left.fileIndex == right.fileIndex;
 }
 
 float Clamp01(float v) { return std::max(0.0f, std::min(1.0f, v)); }
@@ -1065,17 +1183,109 @@ bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vect
     return true;
 }
 
-bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outputPath, std::wstring& error) {
-    if (bitmap.Empty() || outputPath.empty()) { error = L"PNG 导出参数无效"; return false; }
+bool AiElementDocument::SavePng(const AiBitmap& bitmap, const AiExportTarget& target,
+    AiExportFileResult* result, std::wstring& error,
+    const std::atomic<std::uint64_t>* cancelGeneration, std::uint64_t expectedGeneration) {
+    error.clear();
+    if (result) *result = {};
+    if (bitmap.Empty() || target.destination.empty()) {
+        error = L"PNG 导出参数无效";
+        return false;
+    }
+    if (target.allowReplace &&
+        (!target.expectedIdentity.valid || !target.expectedIdentity.hasStableFileId)) {
+        error = L"PNG 覆盖目标身份无效，已拒绝覆盖";
+        return false;
+    }
+    if (!target.allowReplace && target.expectedIdentity.valid) {
+        error = L"PNG 新建目标携带了未经授权的覆盖身份";
+        return false;
+    }
+    if (RenderCancelled(cancelGeneration, expectedGeneration)) {
+        if (result) result->errorCode = ERROR_CANCELLED;
+        error = L"AI PNG 导出已取消";
+        return false;
+    }
+
+    if (target.allowReplace && !source_.path.empty()) {
+        const auto sourceIdentity = fasticc::QueryFileIdentity(source_.path, false);
+        if (!sourceIdentity.valid || !sourceIdentity.hasStableFileId) {
+            if (result) result->errorCode = ERROR_INVALID_DATA;
+            error = L"PNG 覆盖前无法确认当前 AI 源文件身份，已拒绝覆盖";
+            return false;
+        }
+        if (SamePhysicalFileObject(sourceIdentity, target.expectedIdentity)) {
+            if (result) result->errorCode = ERROR_INVALID_DATA;
+            error = L"PNG 覆盖目标与当前 AI 源文件是同一个文件，已拒绝覆盖";
+            return false;
+        }
+    }
+
     IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        if (result) result->errorCode = static_cast<unsigned long>(hr);
+        error = ExportHresultText(hr);
+        return false;
+    }
+
+    std::filesystem::path stagePath;
+    ScopedExportHandle creator;
+    DWORD createError = ERROR_SUCCESS;
+    for (std::uint32_t attempt = 0u; attempt != 64u; ++attempt) {
+        stagePath = ExportStagePath(target.destination, attempt);
+        creator.value = CreateFileW(
+            stagePath.c_str(),
+            GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (creator.value != INVALID_HANDLE_VALUE) break;
+        createError = GetLastError();
+        if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS) break;
+    }
+    if (creator.value == INVALID_HANDLE_VALUE) {
+        factory->Release();
+        hr = HRESULT_FROM_WIN32(createError == ERROR_SUCCESS ? ERROR_FILE_EXISTS : createError);
+        if (result) result->errorCode = static_cast<unsigned long>(hr);
+        error = ExportHresultText(hr);
+        return false;
+    }
+
+    const fasticc::FileIdentityRecord createdIdentity =
+        fasticc::QueryFileHandleIdentity(creator.value);
+    const auto abandonStage = [&](HRESULT failure) {
+        if (result) result->errorCode = static_cast<unsigned long>(failure);
+        const auto currentIdentity = fasticc::QueryFileHandleIdentity(creator.value);
+        const bool disposed = MarkExportHandleForDelete(creator.value);
+        const HANDLE handle = creator.release();
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) CloseHandle(handle);
+        if (!disposed) {
+            if (currentIdentity.valid && currentIdentity.hasStableFileId)
+                RetainOwnedStageIfPresent(stagePath, currentIdentity, result);
+            if (result && result->retainedStagePath.empty())
+                RetainUnknownStage(stagePath, result);
+        }
+        error = ExportHresultText(failure);
+    };
+
+    if (!createdIdentity.valid || !createdIdentity.hasStableFileId) {
+        abandonStage(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        factory->Release();
+        return false;
+    }
+
     IWICStream* stream = nullptr;
+    IStream* fileStream = nullptr;
     IWICBitmapEncoder* encoder = nullptr;
     IWICBitmapFrameEncode* frame = nullptr;
     IPropertyBag2* props = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(outputPath.c_str(), GENERIC_WRITE);
+    hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) {
+        fileStream = new (std::nothrow) fasticc::FileHandleStream(creator.value);
+        if (!fileStream) hr = E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(fileStream);
     if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
     if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
     if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, &props);
@@ -1083,10 +1293,14 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outp
     if (SUCCEEDED(hr)) hr = frame->SetSize(bitmap.width, bitmap.height);
     WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
     if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
-    if (SUCCEEDED(hr) && format != GUID_WICPixelFormat32bppBGRA) hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-    const UINT stride = bitmap.width * 4u;
-    if (SUCCEEDED(hr)) hr = frame->WritePixels(bitmap.height, stride,
-        static_cast<UINT>(bitmap.bgra.size()), const_cast<BYTE*>(bitmap.bgra.data()));
+    if (SUCCEEDED(hr) && format != GUID_WICPixelFormat32bppBGRA)
+        hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    const std::uint64_t byteCount = static_cast<std::uint64_t>(bitmap.bgra.size());
+    const std::uint64_t stride64 = static_cast<std::uint64_t>(bitmap.width) * 4u;
+    if (SUCCEEDED(hr) && (stride64 > UINT_MAX || byteCount > UINT_MAX)) hr = E_INVALIDARG;
+    if (SUCCEEDED(hr)) hr = frame->WritePixels(
+        bitmap.height, static_cast<UINT>(stride64), static_cast<UINT>(byteCount),
+        const_cast<BYTE*>(bitmap.bgra.data()));
     if (SUCCEEDED(hr)) hr = frame->Commit();
     if (SUCCEEDED(hr)) hr = encoder->Commit();
     if (SUCCEEDED(hr)) hr = stream->Commit(STGC_DEFAULT);
@@ -1094,20 +1308,101 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outp
     if (frame) frame->Release();
     if (encoder) encoder->Release();
     if (stream) stream->Release();
-    if (factory) factory->Release();
+    if (fileStream) fileStream->Release();
+
+    if (SUCCEEDED(hr) && !FlushFileBuffers(creator.value))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    if (SUCCEEDED(hr) && RenderCancelled(cancelGeneration, expectedGeneration))
+        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (SUCCEEDED(hr)) hr = VerifyPngOnOwnedHandle(
+        factory, creator.value, bitmap.width, bitmap.height);
+    fasticc::FileIdentityRecord stagedIdentity = {};
+    if (SUCCEEDED(hr)) {
+        stagedIdentity = fasticc::QueryFileHandleIdentity(creator.value);
+        if (!stagedIdentity.valid || !stagedIdentity.hasStableFileId || stagedIdentity.fileSize == 0u)
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     if (FAILED(hr)) {
-        wchar_t code[32]{}; swprintf_s(code, L"0x%08X", static_cast<unsigned>(hr));
-        error = L"PNG 导出失败：" + std::wstring(code);
+        abandonStage(hr);
+        factory->Release();
         return false;
+    }
+    const HANDLE completedHandle = creator.release();
+    if (completedHandle != INVALID_HANDLE_VALUE && completedHandle != nullptr)
+        CloseHandle(completedHandle);
+    factory->Release();
+
+    if (RenderCancelled(cancelGeneration, expectedGeneration)) {
+        if (!fasticc::FileCommitTransaction::DeleteOwnedFile(
+            stagePath.wstring(), stagedIdentity)) {
+            RetainOwnedStageIfPresent(stagePath, stagedIdentity, result);
+            if (result && result->retainedStagePath.empty())
+                RetainUnknownStage(stagePath, result);
+        }
+        if (result) result->errorCode = ERROR_CANCELLED;
+        error = L"AI PNG 导出已取消";
+        return false;
+    }
+
+    const fasticc::FileIdentityRecord* expected =
+        target.allowReplace ? &target.expectedIdentity : nullptr;
+    const fasticc::FileCommitPublishResult publication = target.allowReplace
+        ? fasticc::FileCommitTransaction::ReplaceSource(
+            target.destination, stagePath.wstring(), expected, true, &stagedIdentity)
+        : fasticc::FileCommitTransaction::PublishNew(
+            stagePath.wstring(), target.destination, &stagedIdentity);
+    if (!publication.committed) {
+        if (result) {
+            result->errorCode = publication.errorCode;
+            result->recoveryPath = publication.recoveryPath;
+            if (publication.recoveryPath.empty()) {
+                const auto& staged = publication.retainedStagedIdentity.valid
+                    ? publication.retainedStagedIdentity : stagedIdentity;
+                RetainOwnedStageIfPresent(stagePath, staged, result);
+                if (result->retainedStagePath.empty())
+                    RetainUnknownStage(stagePath, result);
+            }
+        }
+        error = publication.error.empty() ? L"PNG 发布失败" : publication.error;
+        return false;
+    }
+    if (result) {
+        result->committed = true;
+        result->committedPath = publication.committedPath.empty()
+            ? target.destination : publication.committedPath;
+        result->committedIdentity = publication.committedIdentity;
+        if (!publication.error.empty() || !publication.recoveryPath.empty()) {
+            result->warning = publication.error.empty()
+                ? L"PNG 已发布，但恢复/清理仍需检查" : publication.error;
+            if (!publication.recoveryPath.empty()) {
+                result->recoveryPath = publication.recoveryPath;
+                result->warning += L" · 恢复对象已保留：" + publication.recoveryPath;
+            }
+        }
     }
     return true;
 }
 
-bool AiElementDocument::SaveSelectionPng(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
-    std::uint32_t dpi, const std::wstring& outputPath, std::wstring& error) {
+bool AiElementDocument::SaveSelectionPng(std::uint32_t pageIndex,
+    const std::vector<std::uint64_t>& ids, std::uint32_t dpi,
+    const AiExportTarget& target, AiExportFileResult* result, std::wstring& error,
+    const std::atomic<std::uint64_t>* cancelGeneration, std::uint64_t expectedGeneration) {
+    if (RenderCancelled(cancelGeneration, expectedGeneration)) {
+        if (result) *result = {};
+        error = L"AI PNG 导出已取消";
+        return false;
+    }
     AiBitmap bitmap;
     if (!RenderSelection(pageIndex, ids, dpi, true, bitmap, nullptr, error)) return false;
-    return SavePng(bitmap, outputPath, error);
+    return SavePng(bitmap, target, result, error, cancelGeneration, expectedGeneration);
+}
+
+bool AiElementDocument::SaveSelectionPng(std::uint32_t pageIndex,
+    const std::vector<std::uint64_t>& ids, std::uint32_t dpi,
+    const std::wstring& outputPath, std::wstring& error) {
+    AiExportTarget target;
+    target.destination = outputPath;
+    return SaveSelectionPng(pageIndex, ids, dpi, target, nullptr, error);
 }
 
 std::uint64_t AiElementDocument::HitTest(std::uint32_t pageIndex, float pageX, float pageY) const {

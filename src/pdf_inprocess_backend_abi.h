@@ -31,7 +31,8 @@ public:
     bool RenderPreviewBatch(const std::vector<std::uint32_t>&, std::uint32_t,
         std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>&,
         std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>*, std::wstring&, const std::atomic<bool>* = nullptr);
-    bool RenderPng(std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const PdfCancellationProbe&);
+    bool RenderPng(std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const PdfCancellationProbe&,
+        FileIdentityRecord* committedIdentity = nullptr);
     bool RenderPng(std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const std::atomic<bool>* = nullptr);
     bool RenderPagesPng(const std::vector<std::pair<std::uint32_t, std::wstring>>&, std::uint32_t, std::wstring&,
         const PdfCancellationProbe&, const std::function<void(std::size_t, std::size_t)>& = {});

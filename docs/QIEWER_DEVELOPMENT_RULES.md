@@ -114,7 +114,81 @@ distinct from human visual acceptance.
   changing the machine clipboard. It uses project-local fixtures/settings and
   closes its own process. This automated evidence does not replace visual review.
 
+Manual mode help remains one discardable ViewerApp presentation. Its native
+button uses the existing command path for keyboard activation; popup clicks,
+double-clicks, right-button gestures/context menus and wheels are consumed before
+image/editor owners, with matching releases and capture-loss cleanup. Existing
+pointer capture, IME and native text cancellation retain priority. A focused PDF
+search/page Edit cancels its search before help; canvas/button Escape closes help
+before cancelling the workspace. Closing animation retains the popup input
+surface until it finishes. Help text reads effective bindings and local tool
+routes; measured overflow scrolls inside the existing popup and cannot execute
+commands or write Session/history/settings state.
+
+Quick editing, AdvancedPreview and OCR split have a read-only F1 fallback on
+their parent canvas when no text/IME, configured binding, popup or pointer
+capture owns the key. Native PSD/AI canvas F1 uses each existing window's local
+help; native text controls retain key ownership. Recent notifications remain
+bounded display records accessible from the operations/context menu and cannot
+authorize recovery or replay a file action. Compression's committed summary
+reads the existing result's actual path, byte counts, dimensions and source
+retention outcome; unknown dimensions/format are displayed as unknown.
+
+Settings reflow uses its existing window owner and measured viewport. Native
+combo dropdowns close before controls move or hide; focus leaves fully hidden
+content for the active section navigation. The six navigation buttons compress
+within the available height above the fixed Save/Cancel footer. The bounded
+`tools/test_pr66_settings_gui.py` exercises these native controls and the help
+preference Save/Cancel path using project-local settings; current-DPI evidence
+does not replace cross-monitor or manual OCR-entry acceptance.
+
+Help topics reflow into a compact grid above the readable body at narrow widths.
+SettingsWindowState retains only derived layout descriptors and immutable help
+heading offsets; resize/DPI remeasures geometry, while scrolling moves the active
+page without remeasuring every page. Changes to wrapped editor/status text also
+invalidate derived geometry and reflow an initialized dialog on its UI thread.
+Native dropdown/focus retirement continues
+on that production path. Scroll timing reports include message handling and
+completed native painting; they do not stand in for monitor presentation FPS.
+Native Settings children retire when crossing the fixed header/footer vertically;
+horizontal overflow uses child window regions and the existing horizontal scroll
+range. Resize repaints the final fixed-shell geometry; scroll/page transitions
+retain pending parent paints while batching child moves with SWP_NOREDRAW.
+Fixed backdrops stay above scrolling HWNDs. Native scrollbar geometry and
+hit testing remain USER32-owned; nonclient drawing reads that geometry for a
+visible trough/thumb. Owner-draw hover is transient SettingsWindowState data,
+retired on leave/layout/destruction. The GUI capture path flushes production
+invalidation without forcing a whole-dialog erase, so header remnants remain
+observable in regression evidence.
+The mode-help utility shares the toolbar's button surface and size, immediately
+precedes Settings in browse/Sequence, and participates in centering the actual
+visible row. Overlay painting reads the native trigger rectangle instead of
+independently moving that toolbar control. Native toolbar and shared editor-rail
+icons use the bundled Lucide geometry, centered in the caller's button rectangle
+with the same two-unit stroke and supersampled GDI path. Text labels, live values,
+color swatches and sliders remain native presentation rather than icon data.
+
+Ordinary browse-wheel input within 180 ms of the preceding event continues one
+gesture around its first anchor. Moving the cursor between those events does not
+reselect the anchor. Retargeting retains the active animation frame clock and
+uses the existing detail debounce; navigation, pan, resize and view/mode changes
+retire gesture state. Other workspaces keep their own existing input policies.
+
 ## Validation timing
+
+Auto includes committed changes and tracked index/working-tree changes. New
+candidate files are supplied explicitly with ChangedFiles; unrelated untracked
+outputs are not discovered automatically. Mixed scopes execute their union.
+Tool behavior commands are selected by validation_policy.json; an unmapped tool
+or unknown scope reports NOT_RUN as failure. Full builds both Qiewer and the
+existing validation aggregate before non-soak CTest. Installer scope invokes
+the effective-source checks and actual formal Inno compilation; missing compiler
+or package inputs cannot be reported as completed validation.
+
+Unavailable native recycle is projected from OperationGate into delete commands,
+settings and Split. Delete refusal precedes dirty/tool/OCR/save/task effects.
+Settings preserve their historical preference while projecting it as unavailable;
+source retention and successful output publication are reported independently.
 
 `tools/validation_policy.json` remains the machine authority for validation
 classification and soak scope; `tools/run_validation.ps1` is the execution entry.
@@ -137,6 +211,24 @@ textures and environments; a filename cannot prove a change is 2D-only.
 The existing 15-minute duration and resource-growth assertions are unchanged.
 
 ## Dependency status
+
+PDFium preparation and local-cache import validate the upstream archive digest
+and the extracted DLL digest recorded by that verified installation in the
+existing REVISION.txt. This derived DLL value addresses the reproduced case
+where DLL bytes changed while the version marker remained intact; Git and a
+version string cannot identify those runtime bytes. Invalid/legacy cache
+evidence fails explicitly rather than being silently blessed or overwritten.
+OpenCV preparation always passes the existing pinned archive check before
+extraction; both Windows workflows reuse that preparation rather than accepting
+a tree solely because OpenCVConfig.cmake exists. These checks add no dependency
+version authority or automatic upgrade.
+
+Settings search is a read-only projection of existing native captions, nearby
+labels, sections, tooltips and shortcut definitions. It never indexes live
+credential/path inputs or writes settings while typing. Match selection uses
+the existing page, scroll and focus paths. Clearing search retires results
+without resetting configuration; default restoration retains the existing
+shortcut-group operation and its single default definition.
 
 Adopted/current:
 

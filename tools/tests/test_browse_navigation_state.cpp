@@ -1,6 +1,7 @@
 #include "browse_runtime.h"
 
 #include <cstdlib>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -69,9 +70,68 @@ void TestUniformDiscreteNavigation() {
     Check(state.fast && state.visualBurst, "real autorepeat remains distinct from uniform taps");
 }
 
+void TestNavigationRibbonPhaseContinuity() {
+    using fasticc::AdvanceNavigationRibbonPhase;
+    using fasticc::ApplyNavigationRibbonDirection;
+    using fasticc::CalculateNavigationRibbonOneShotPhase;
+    using fasticc::NavigationRibbonPhaseState;
+    using fasticc::StartNavigationRibbonPhase;
+
+    const auto Near = [](double actual, double expected, const char* message) {
+        Check(std::fabs(actual - expected) < 1.0e-6, message);
+    };
+
+    NavigationRibbonPhaseState state = StartNavigationRibbonPhase(1000u);
+    state = AdvanceNavigationRibbonPhase(state, 1900u, 1000.0f, 1000u);
+    Near(state.phase, 0.9, "persistent ribbon integrates the first monotonic delta");
+
+    // A cadence/travel change at the same sample must preserve the current
+    // phase. The old elapsed-time fmod path would recalculate 900/500 here
+    // and jump backwards from 0.9 to 0.8 in the equivalent sequence.
+    const double beforeSpeedChange = state.phase;
+    state = AdvanceNavigationRibbonPhase(state, 1900u, 500.0f, 1000u);
+    Near(state.phase, beforeSpeedChange,
+        "changing persistent travel speed preserves phase");
+    state = AdvanceNavigationRibbonPhase(state, 2000u, 500.0f, 1000u);
+    Near(state.phase, 0.1, "new speed applies only to subsequent elapsed time");
+
+    // A blocked UI thread must not replay an entire stale epoch on the next
+    // paint. The observed timestamp is consumed while the contribution is
+    // bounded to the configured catch-up window.
+    state = AdvanceNavigationRibbonPhase(state, 13000u, 500.0f, 250u);
+    Near(state.phase, 0.6, "long stop-frame catch-up is bounded and monotonic");
+    const double afterPause = state.phase;
+    state = AdvanceNavigationRibbonPhase(state, 12900u, 500.0f, 250u);
+    Near(state.phase, afterPause, "clock rollback contributes no backwards motion");
+    state = AdvanceNavigationRibbonPhase(state, 13000u, 500.0f, 250u);
+    Near(state.phase, 0.8, "rollback sample becomes the new time baseline");
+
+    Near(ApplyNavigationRibbonDirection(0.25f, 1), 0.25,
+        "forward persistent ribbon keeps accumulated phase");
+    Near(ApplyNavigationRibbonDirection(0.25f, -1), 0.75,
+        "reverse persistent ribbon mirrors phase without resetting it");
+    Near(ApplyNavigationRibbonDirection(1.0f, 1), 1.0,
+        "forward one-shot terminal phase remains complete");
+    Near(ApplyNavigationRibbonDirection(1.0f, -1), 0.0,
+        "reverse one-shot terminal phase mirrors to the start");
+
+    // Releasing and re-holding starts a fresh motion epoch under the caller's
+    // explicit state transition; the helper does not retain hidden lifecycle.
+    state = StartNavigationRibbonPhase(20000u);
+    Near(state.phase, 0.0, "new held epoch resets phase explicitly");
+
+    Near(CalculateNavigationRibbonOneShotPhase(250u, 1000.0f), 0.25,
+        "discrete one-shot phase retains linear progress");
+    Near(CalculateNavigationRibbonOneShotPhase(1500u, 1000.0f), 1.0,
+        "discrete one-shot phase remains clamped at completion");
+    Near(CalculateNavigationRibbonOneShotPhase(250u, 0.0f), 1.0,
+        "invalid one-shot travel completes safely without wrapping");
+}
+
 int main() {
     TestHeldKeyReleaseAndPrefetchPhaseSeparation();
     TestUniformDiscreteNavigation();
+    TestNavigationRibbonPhaseContinuity();
     using fasticc::RasterViewportReady;
     Check(RasterViewportReady(1600, 1200, 8000, 6000, 1280, 960), "Fit headroom is terminal");
     Check(!RasterViewportReady(720, 540, 8000, 6000, 1280, 960), "FastView remains fallback");

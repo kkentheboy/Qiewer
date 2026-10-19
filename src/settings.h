@@ -154,6 +154,7 @@ struct AppSettings {
     int wheelBehavior = 0;           // 0=Zoom, 1=Previous/Next, 2=Long-image scroll
     bool sequenceAutoLoop = true;
     bool preferRasterCompanion = true;
+    bool rawJpegGroupBrowse = false;
     bool overwriteOriginal = false;
     bool rotateAutoSave = false;
     bool autoFit = true;
@@ -177,6 +178,7 @@ struct AppSettings {
     bool confirmDelete = false;
     bool autoRefreshExternalChanges = true;
     bool uiAnimations = true;
+    bool showModeHelpButton = true;
     // User-editable shortcuts for the normal browser/common actions. Modal
     // workspaces keep their documented safety keys so a remap cannot make Esc/
     // Enter/selection confirmation unreachable.
@@ -395,10 +397,25 @@ enum class OcrConfigFocus : std::uint8_t {
     SecretKey
 };
 
+enum class SettingsSection : int {
+    General = 0,
+    Viewing = 1,
+    EditingOcr = 2,
+    FilesSystem = 3,
+    Shortcuts = 4,
+    Help = 5,
+};
+
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();
 bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
+// The most recent failed settings save may be queued again only when its
+// failure occurred before physical publication was submitted.
+bool SettingsSaveCanRetry() noexcept;
+// Final destination or durable recovery object to inspect after an ambiguous
+// or recovery-bearing save failure. Empty means no inspection path exists.
+std::wstring SettingsSaveInspectionPath();
 // Fast, independent persistence for the last real normal-window rectangle.
 // This deliberately bypasses the heavier merged settings writer so window
 // move/resize never waits on DPAPI/INI merge/cross-process settings retries.
@@ -407,7 +424,8 @@ SettingsDialogResult ShowSettingsDialog(
     HWND owner,
     HINSTANCE instance,
     AppSettings& settings,
-    OcrConfigFocus focus = OcrConfigFocus::None);
+    OcrConfigFocus focus = OcrConfigFocus::None,
+    SettingsSection initialSection = SettingsSection::General);
 bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExtensionMask);
 // Repairs stale per-user associations created from a development build so Explorer
 // no longer watches build\vscode\Qiewer.exe as an icon source. This is silent and

@@ -27,7 +27,7 @@ if exist "tools\test_v499_ai_element_workspace_contract.py" (
   "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
   if errorlevel 1 goto :failed
 )
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 
 if not exist "_deps\pdfium\bin\pdfium.dll" (
@@ -223,7 +223,7 @@ if errorlevel 1 (
 
 rem Actually start the linked GUI image once.  This catches loader failures such
 rem as STATUS_ORDINAL_NOT_FOUND even when Python is unavailable.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 start /wait "" "%QIEWER_EXE%" --qiewer-loader-smoke
 if errorlevel 1 (
@@ -233,7 +233,7 @@ if errorlevel 1 (
 
 rem Exercise the real Windows WIC PNG worker, including Adam7/interlaced, 16-bit,
 rem indexed+tRNS, metadata preservation, CRC rejection, and unsafe-chunk refusal.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_png_worker.py "%QIEWER_EXE%"
 set "PNG_WORKER_ERROR=%ERRORLEVEL%"
@@ -241,7 +241,7 @@ if not "%PNG_WORKER_ERROR%"=="0" goto :failed
 
 rem A short real-window pass catches failures that loader smoke cannot: image-open,
 rem folder navigation, async cancellation, and WM_CLOSE worker teardown.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_gui_stress.py "%QIEWER_EXE%" 1200 2
 set "GUI_STRESS_ERROR=%ERRORLEVEL%"
@@ -316,6 +316,8 @@ copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHo
 copy /y "build\QiewerModelWorker.exe" "%PACKAGE_STAGE%\QiewerModelWorker.exe" >nul || goto :failed
 
 rem Compile the installer from the private release stage.
+"%PYTHON_EXE%" tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json
+if errorlevel 1 goto :failed
 "%ISCC_EXE%" /Q installer\Qiewer.iss
 if errorlevel 1 (
   echo [ERROR] Inno Setup packaging failed.
@@ -339,15 +341,32 @@ exit /b 0
 
 :remove_dir_strict
 set "REMOVE_TARGET=%~1"
-if not exist "%REMOVE_TARGET%" exit /b 0
 set "QIEWER_REMOVE_PATH=%CD%\%REMOVE_TARGET%"
 set "QIEWER_RELEASE_EXE=%CD%\%REMOVE_TARGET%\Qiewer.exe"
+set "QIEWER_PROJECT_ROOT=%CD%"
+rem Resolve and validate the target before checking process state or existence.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$root=[IO.Path]::GetFullPath($env:QIEWER_PROJECT_ROOT); $dir=[IO.Path]::GetFullPath($env:QIEWER_REMOVE_PATH); if ($dir.Equals($root,[StringComparison]::OrdinalIgnoreCase) -or -not $dir.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing cleanup outside the current Qiewer project root.' }"
+set "QIEWER_PATH_ERROR=%ERRORLEVEL%"
+if not "%QIEWER_PATH_ERROR%"=="0" (
+  echo [ERROR] Refusing to clean a path outside the current Qiewer project root.
+  exit /b %QIEWER_PATH_ERROR%
+)
+if not exist "%REMOVE_TARGET%" exit /b 0
+rem Process names, PIDs, and executable paths are diagnostic only.  Never
+rem terminate an instance merely because it appears to match this artifact.
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%QIEWER_RELEASE_EXE%"
+set "QIEWER_CONFLICT_ERROR=%ERRORLEVEL%"
+if not "%QIEWER_CONFLICT_ERROR%"=="0" (
+  echo [ERROR] A potentially conflicting Qiewer.exe instance is running.
+  echo [ERROR] Close the affected instance and retry; no process was terminated.
+  exit /b %QIEWER_CONFLICT_ERROR%
+)
 echo [INFO] Removing generated directory: %QIEWER_REMOVE_PATH%
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop'; $dir=$env:QIEWER_REMOVE_PATH; $target=$env:QIEWER_RELEASE_EXE; " ^
-  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { throw ('Close Qiewer before cleaning generated outputs. PID=' + $_.Id) }; " ^
-  "Start-Sleep -Milliseconds 150; " ^
-  "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
+  "$ErrorActionPreference='Stop'; $root=[IO.Path]::GetFullPath($env:QIEWER_PROJECT_ROOT); $dir=[IO.Path]::GetFullPath($env:QIEWER_REMOVE_PATH); " ^
+  "if ($dir.Equals($root,[StringComparison]::OrdinalIgnoreCase) -or -not $dir.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing cleanup outside the current Qiewer project root.' }; " ^
+  "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { $entry=Get-Item -LiteralPath $dir -Force -ErrorAction Stop; if (-not $entry.PSIsContainer) { throw 'Cleanup target is not a directory.' }; if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to remove a reparse-point cleanup target.' }; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
 if errorlevel 1 (
   echo [ERROR] Failed to remove generated directory: %REMOVE_TARGET%
   exit /b 1

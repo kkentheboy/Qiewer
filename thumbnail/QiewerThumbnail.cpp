@@ -2087,6 +2087,85 @@ HRESULT WriteRegistryString(HKEY root, const std::wstring& keyPath, const wchar_
     return status == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(status);
 }
 
+std::wstring CurrentModulePath() noexcept {
+    wchar_t modulePath[32768]{};
+    const DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase),
+        modulePath, static_cast<DWORD>(std::size(modulePath)));
+    if (length == 0u || length >= std::size(modulePath)) return {};
+    return std::wstring(modulePath, length);
+}
+
+HRESULT DeleteRegistryStringValueIfOwned(HKEY root, const std::wstring& keyPath,
+    const wchar_t* valueName, const std::wstring& expected,
+    bool* matched = nullptr, bool removeValue = true) noexcept {
+    if (matched) *matched = false;
+    if (expected.empty()) return S_OK;
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, keyPath.c_str(), 0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return S_OK;
+    if (opened != ERROR_SUCCESS) return HRESULT_FROM_WIN32(opened);
+
+    DWORD type = 0u;
+    DWORD bytes = 0u;
+    LSTATUS status = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes == 0u || bytes % sizeof(wchar_t) != 0u) {
+        RegCloseKey(key);
+        return status == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(status);
+    }
+    std::vector<wchar_t> value(bytes / sizeof(wchar_t), L'\0');
+    status = RegQueryValueExW(key, valueName, nullptr, &type,
+        reinterpret_cast<LPBYTE>(value.data()), &bytes);
+    if (status != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return HRESULT_FROM_WIN32(status);
+    }
+    if (value.empty() || value.back() != L'\0' ||
+        _wcsicmp(value.data(), expected.c_str()) != 0) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+
+    if (matched) *matched = true;
+    if (!removeValue) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+
+    const LSTATUS deleted = RegDeleteValueW(key, valueName);
+    RegCloseKey(key);
+    if (deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND) return S_OK;
+    return HRESULT_FROM_WIN32(deleted);
+}
+
+HRESULT DeleteOwnedComClass(HKEY root, const wchar_t* classKey,
+    const wchar_t* description, const wchar_t* versionValueName) noexcept {
+    const std::wstring modulePath = CurrentModulePath();
+    if (modulePath.empty()) return S_OK;
+    const std::wstring inproc = std::wstring(classKey) + L"\\InprocServer32";
+    bool moduleOwned = false;
+    HRESULT current = DeleteRegistryStringValueIfOwned(
+        root, inproc, nullptr, modulePath, &moduleOwned, false);
+    if (FAILED(current) || !moduleOwned) return current;
+
+    HRESULT result = DeleteRegistryStringValueIfOwned(
+        root, classKey, nullptr, description ? description : L"");
+    current = DeleteRegistryStringValueIfOwned(root, inproc, L"ThreadingModel", L"Apartment");
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    current = DeleteRegistryStringValueIfOwned(root, inproc, versionValueName, kVersion);
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    if (FAILED(result)) return result;
+    // Remove the module default only after the other known Qiewer fields.
+    current = DeleteRegistryStringValueIfOwned(root, inproc, nullptr, modulePath);
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    return result;
+}
+
 HRESULT RegisterComClass(const wchar_t* classKey, const wchar_t* description,
     const wchar_t* versionValueName) noexcept {
     if (!classKey || !description || !versionValueName) return E_INVALIDARG;
@@ -2365,21 +2444,25 @@ HRESULT RegisterClass() noexcept {
         L"QiewerCompareDropVersion");
 }
 
-HRESULT DeleteComClass(const wchar_t* classKey) noexcept {
-    const LSTATUS machineStatus = RegDeleteTreeW(HKEY_LOCAL_MACHINE, classKey);
-    const LSTATUS userStatus = RegDeleteTreeW(HKEY_CURRENT_USER, classKey);
-    const bool machineOk = machineStatus == ERROR_SUCCESS || machineStatus == ERROR_FILE_NOT_FOUND;
-    const bool userOk = userStatus == ERROR_SUCCESS || userStatus == ERROR_FILE_NOT_FOUND;
-    if (!machineOk) return HRESULT_FROM_WIN32(machineStatus);
-    if (!userOk) return HRESULT_FROM_WIN32(userStatus);
-    return S_OK;
+HRESULT DeleteComClass(const wchar_t* classKey, const wchar_t* description,
+    const wchar_t* versionValueName) noexcept {
+    HRESULT result = DeleteOwnedComClass(
+        HKEY_LOCAL_MACHINE, classKey, description, versionValueName);
+    const HRESULT userResult = DeleteOwnedComClass(
+        HKEY_CURRENT_USER, classKey, description, versionValueName);
+    if (FAILED(result)) return result;
+    return userResult;
 }
 
 HRESULT UnregisterClass() noexcept {
-    const HRESULT thumbnail = DeleteComClass(kClassKey);
-    const HRESULT icon = DeleteComClass(kIconClassKey);
-    const HRESULT modelThumbnail = DeleteComClass(kModelThumbnailClassKey);
-    const HRESULT compare = DeleteComClass(kCompareDropClassKey);
+    const HRESULT thumbnail = DeleteComClass(kClassKey, L"Qiewer Thumbnail Provider",
+        L"QiewerThumbnailVersion");
+    const HRESULT icon = DeleteComClass(kIconClassKey, L"Qiewer Image Icon Handler",
+        L"QiewerIconHandlerVersion");
+    const HRESULT modelThumbnail = DeleteComClass(kModelThumbnailClassKey,
+        L"Qiewer 3D Model Thumbnail Provider", L"QiewerModelThumbnailVersion");
+    const HRESULT compare = DeleteComClass(kCompareDropClassKey,
+        L"Qiewer Compare Drop Target", L"QiewerCompareDropVersion");
     if (FAILED(thumbnail)) return thumbnail;
     if (FAILED(icon)) return icon;
     if (FAILED(modelThumbnail)) return modelThumbnail;

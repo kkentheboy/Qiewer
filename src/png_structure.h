@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <istream>
 #include <vector>
 
 namespace fasticc {
@@ -33,6 +34,11 @@ struct PngStructureInfo {
 
     bool interlaced() const noexcept { return ihdr[12] == 1u; }
 };
+
+PngStructureStatus ReadValidatedPngStructure(
+    std::istream& stream,
+    PngStructureInfo& info,
+    const std::function<bool()>& cancelled = {});
 
 PngStructureStatus ReadValidatedPngStructure(
     const std::filesystem::path& path,

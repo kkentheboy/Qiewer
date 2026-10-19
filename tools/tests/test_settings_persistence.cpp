@@ -1,3 +1,4 @@
+#include "atomic_file_writer.h"
 #include "settings_persistence.h"
 
 #include <filesystem>
@@ -47,9 +48,18 @@ int main() {
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
     CHECK(parsed.toolbarAutoHideSeconds == 0.25);
-    CHECK(!parsed.fileDetailsHidden);
+    CHECK(!parsed.fileDetailsHidden && parsed.showModeHelpButton);
+    const AppSettings invalidHelpValue = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\r\nShowModeHelpButton=not-a-number\r\n"));
+    CHECK(invalidHelpValue.showModeHelpButton);
+    const AppSettings disabledHelpValue = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\r\nShowModeHelpButton=0\r\n"));
+    CHECK(!disabledHelpValue.showModeHelpButton);
 
     const AppSettings defaultShortcuts;
+    CHECK(!defaultShortcuts.rawJpegGroupBrowse);
+    CHECK(defaultShortcuts.preferRasterCompanion);
+    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"General", L"RawJpegGroupBrowse") == L"0");
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_ESCAPE)) == ShortcutBindingStatus::Reserved);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_RETURN)) == ShortcutBindingStatus::Reserved);
@@ -97,13 +107,16 @@ int main() {
     roundTrip.normalWindowWidth = 1440;
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
+    roundTrip.showModeHelpButton = false;
+    roundTrip.rawJpegGroupBrowse = true;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeColorStrength") == std::wstring::npos);
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
-    CHECK(decodedRoundTrip.fileDetailsHidden);
+    CHECK(decodedRoundTrip.fileDetailsHidden && !decodedRoundTrip.showModeHelpButton);
+    CHECK(decodedRoundTrip.rawJpegGroupBrowse);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);
     CHECK(bytes.size() == kWindowPlacementRecordSize);
@@ -121,6 +134,7 @@ int main() {
     AppSettings current = baseline;
     disk.lastSequenceFps = 60;
     disk.normalWindowWidth = 1700;
+    disk.rawJpegGroupBrowse = true;
     current.cropJpegQuality = 77;
     current.fileDetailsHidden = true;
     current.normalWindowLeft = 111;
@@ -128,10 +142,20 @@ int main() {
     current.normalWindowWidth = 900;
     current.normalWindowHeight = 700;
     current.normalWindowDpi = 120;
+    current.showModeHelpButton = false;
     const AppSettings merged = MergeSettings(current, &baseline, disk);
     CHECK(merged.lastSequenceFps == 60 && merged.cropJpegQuality == 77);
-    CHECK(merged.fileDetailsHidden);
+    CHECK(merged.fileDetailsHidden && !merged.showModeHelpButton);
+    CHECK(merged.rawJpegGroupBrowse);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
+    AppSettings localRawGroup = baseline;
+    localRawGroup.rawJpegGroupBrowse = true;
+    const AppSettings localRawGroupWins = MergeSettings(localRawGroup, &baseline, baseline);
+    CHECK(localRawGroupWins.rawJpegGroupBrowse);
+    AppSettings diskHelpChanged = baseline;
+    diskHelpChanged.showModeHelpButton = false;
+    const AppSettings preservedDiskHelp = MergeSettings(baseline, &baseline, diskHelpChanged);
+    CHECK(!preservedDiskHelp.showModeHelpButton);
 
     AppSettings diskShortcutGroup = baseline;
     AppSettings currentShortcutGroup = baseline;
@@ -159,6 +183,91 @@ int main() {
     fs::remove_all(root, error);
     fs::create_directories(root, error);
     CHECK(!error);
+
+    // CREATE_NEW ownership must never remove or overwrite an object that
+    // happens to occupy the candidate stage pathname.
+    const fs::path occupiedStage = root / L"owned-stage-occupied.tmp";
+    {
+        std::ofstream occupied(occupiedStage, std::ios::binary);
+        occupied << "foreign-stage";
+    }
+    OwnedTemporaryFile rejectedStage;
+    CHECK(!OwnedTemporaryFile::CreateAt(
+        occupiedStage.wstring(), FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, rejectedStage));
+    std::string occupiedBytes;
+    {
+        std::ifstream occupied(occupiedStage, std::ios::binary);
+        occupiedBytes.assign(std::istreambuf_iterator<char>(occupied), std::istreambuf_iterator<char>());
+    }
+    CHECK(occupiedBytes == "foreign-stage");
+    const FileIdentityRecord occupiedIdentity = QueryFileIdentity(occupiedStage.wstring(), false);
+    {
+        OwnedTemporaryFile conflictStage;
+        const fs::path conflictPath = root / L"owned-conflict-stage.tmp";
+        CHECK(OwnedTemporaryFile::CreateAt(conflictPath.wstring(),
+            FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, conflictStage));
+        CHECK(!conflictStage.RenameTo(occupiedStage.wstring(), false));
+        CHECK(SameFileIdentity(occupiedIdentity, QueryFileIdentity(occupiedStage.wstring(), false)));
+        CHECK(conflictStage.Abandon());
+        CHECK(!fs::exists(conflictPath));
+    }
+    AtomicWriteOptions noReplace;
+    noReplace.moveFlags = 0u;
+    CHECK(!WriteFileAtomically(occupiedStage.wstring(), std::string_view("not-authorized"), noReplace));
+    CHECK(SameFileIdentity(occupiedIdentity, QueryFileIdentity(occupiedStage.wstring(), false)));
+
+    const fs::path ownedStagePath = root / L"owned-stage.tmp";
+    const fs::path ownedPublishedPath = root / L"owned-published.tmp";
+    OwnedTemporaryFile ownedStage;
+    CHECK(OwnedTemporaryFile::CreateAt(
+        ownedStagePath.wstring(), FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, ownedStage));
+    constexpr char ownedPayload[] = "handle-owned-stage";
+    DWORD ownedWritten = 0u;
+    CHECK(WriteFile(ownedStage.handle(), ownedPayload,
+        static_cast<DWORD>(sizeof(ownedPayload) - 1u), &ownedWritten, nullptr) != FALSE);
+    CHECK(ownedWritten == sizeof(ownedPayload) - 1u);
+    CHECK(FlushFileBuffers(ownedStage.handle()) != FALSE);
+    FileIdentityRecord ownedIdentity;
+    CHECK(ownedStage.CaptureIdentity(&ownedIdentity));
+    FileIdentityRecord publishedIdentity;
+    CHECK(ownedStage.RenameTo(ownedPublishedPath.wstring(), true, &publishedIdentity));
+    CHECK(SameFileIdentityIgnoringChangeTime(ownedIdentity, publishedIdentity));
+    CHECK(ownedStage.CloseForExternalCommit());
+    std::string publishedBytes;
+    {
+        std::ifstream published(ownedPublishedPath, std::ios::binary);
+        publishedBytes.assign(std::istreambuf_iterator<char>(published), std::istreambuf_iterator<char>());
+    }
+    CHECK(publishedBytes == ownedPayload);
+
+    const fs::path relativePublishedPath =
+        fs::path(L"settings_persistence_store_test") / L"owned-relative-published.tmp";
+    OwnedTemporaryFile relativeStage;
+    CHECK(OwnedTemporaryFile::CreateAt(
+        (root / L"owned-relative-stage.tmp").wstring(),
+        FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, relativeStage));
+    CHECK(relativeStage.RenameTo(relativePublishedPath.wstring(), true));
+    CHECK(relativeStage.CloseForExternalCommit());
+    CHECK(fs::exists(root / L"owned-relative-published.tmp"));
+
+    const fs::path atomicReplacementPath = root / L"atomic-replacement.bin";
+    constexpr char oldAtomicPayload[] = "old-atomic-value";
+    constexpr char newAtomicPayload[] = "new-atomic-value";
+    CHECK(WriteFileBytes(atomicReplacementPath.wstring(), oldAtomicPayload,
+        sizeof(oldAtomicPayload) - 1u));
+    AtomicWriteOptions atomicOptions;
+    atomicOptions.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    atomicOptions.flushFileBuffers = true;
+    CHECK(WriteFileAtomically(atomicReplacementPath.wstring(), newAtomicPayload,
+        sizeof(newAtomicPayload) - 1u, atomicOptions));
+    std::string atomicReplacementBytes;
+    {
+        std::ifstream replacement(atomicReplacementPath, std::ios::binary);
+        atomicReplacementBytes.assign(
+            std::istreambuf_iterator<char>(replacement), std::istreambuf_iterator<char>());
+    }
+    CHECK(atomicReplacementBytes == newAtomicPayload);
+
     SettingsPersistenceOptions options;
     options.settingsPath = (root / L"settings.ini").wstring();
     options.windowStatePath = (root / L"window_state.bin").wstring();
@@ -194,6 +303,9 @@ int main() {
     persisted.browseSortMode = 4;
     persisted.wheelBehavior = 2;
     persisted.ocrEngine = 1;
+    persisted.showModeHelpButton = false;
+    persisted.preferRasterCompanion = true;
+    persisted.rawJpegGroupBrowse = true;
     persisted.ocrSecretKey = L"unit-secret-not-plaintext";
     if (!store.Save(persisted)) {
         std::fwprintf(stderr, L"Save initial failed; GetLastError=%lu storeError=%lu cwd=%ls\\n",
@@ -216,6 +328,8 @@ int main() {
     CHECK(loaded.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
     CHECK(loaded.browseSortMode == 4 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
+    CHECK(!loaded.showModeHelpButton);
+    CHECK(loaded.preferRasterCompanion && loaded.rawJpegGroupBrowse);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
 
     const auto readDiskValue = [&](const wchar_t* section, const wchar_t* key) {
@@ -231,10 +345,13 @@ int main() {
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFrequentFolders") == L"C:\\frequent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
     CHECK(readDiskValue(L"Viewing", L"BrowseSortMode") == L"4");
+    CHECK(readDiskValue(L"Viewing", L"ShowModeHelpButton") == L"0");
+    CHECK(readDiskValue(L"General", L"PreferRasterCompanion") == L"1");
+    CHECK(readDiskValue(L"General", L"RawJpegGroupBrowse") == L"1");
     CHECK(readDiskValue(L"Interaction", L"WheelBehavior") == L"2");
     CHECK(readDiskValue(L"OCR", L"Engine") == L"1");
 
-    // A new store must retain the nine fields after an unrelated second save;
+    // A new store must retain the ten fields after an unrelated second save;
     // this exercises the disk merge and the published INI rather than only the
     // EncodeSettingsIni/DecodeSettingsIni memory round-trip.
     AppSettings unrelatedPersistenceEdit = loaded;
@@ -250,6 +367,8 @@ int main() {
     CHECK(afterUnrelatedSave.thumbnailFavoriteFolders == L"C:\\favorite");
     CHECK(afterUnrelatedSave.browseSortMode == 4 && afterUnrelatedSave.wheelBehavior == 2 &&
         afterUnrelatedSave.ocrEngine == 1);
+    CHECK(!afterUnrelatedSave.showModeHelpButton);
+    CHECK(afterUnrelatedSave.preferRasterCompanion && afterUnrelatedSave.rawJpegGroupBrowse);
 
     // An undecodable DPAPI value is retained across an unrelated save. An
     // explicit clear or replacement is still written through DPAPI rather
@@ -388,6 +507,7 @@ int main() {
     AppSettings secondSettings = second.Load();
     firstSettings.lastSequenceFps = 111;
     firstSettings.browseSortMode = 5;
+    firstSettings.showModeHelpButton = true;
     secondSettings.quickJpegQuality = 77;
     secondSettings.wheelBehavior = 1;
     bool firstSaved = false;
@@ -398,6 +518,7 @@ int main() {
     const AppSettings concurrentSaved = SettingsPersistenceStore(options).Load();
     CHECK(concurrentSaved.lastSequenceFps == 111 && concurrentSaved.quickJpegQuality == 77);
     CHECK(concurrentSaved.browseSortMode == 5 && concurrentSaved.wheelBehavior == 1);
+    CHECK(concurrentSaved.showModeHelpButton);
     CHECK(!concurrentSaved.thumbnailSidebarExpanded && concurrentSaved.thumbnailSidebarWidth == 333);
     CHECK(concurrentSaved.thumbnailSortMode == 5);
     CHECK(concurrentSaved.thumbnailRecentFolders == L"C:\\recent");
@@ -418,6 +539,27 @@ int main() {
     const AppSettings conflictLoaded = SettingsPersistenceStore(options).Load();
     CHECK(conflictLoaded.thumbnailSidebarWidth == 334);
     CHECK(conflictLoaded.browseSortMode == 5 && conflictLoaded.wheelBehavior == 1);
+
+    SettingsPersistenceOptions missingHelpOptions = options;
+    missingHelpOptions.settingsPath = (root / L"missing_show_help.ini").wstring();
+    missingHelpOptions.windowStatePath = (root / L"missing_show_help_window.bin").wstring();
+    missingHelpOptions.mutexName += L".missing-help";
+    missingHelpOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"Viewing", L"AutoFit", L"1",
+        missingHelpOptions.settingsPath.c_str()) != FALSE);
+    const AppSettings missingHelpLoaded = SettingsPersistenceStore(missingHelpOptions).Load();
+    CHECK(missingHelpLoaded.showModeHelpButton);
+    CHECK(!missingHelpLoaded.rawJpegGroupBrowse && missingHelpLoaded.preferRasterCompanion);
+
+    SettingsPersistenceOptions invalidHelpOptions = options;
+    invalidHelpOptions.settingsPath = (root / L"invalid_show_help.ini").wstring();
+    invalidHelpOptions.windowStatePath = (root / L"invalid_show_help_window.bin").wstring();
+    invalidHelpOptions.mutexName += L".invalid-help";
+    invalidHelpOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"Viewing", L"ShowModeHelpButton", L"not-a-number",
+        invalidHelpOptions.settingsPath.c_str()) != FALSE);
+    const AppSettings invalidHelpLoaded = SettingsPersistenceStore(invalidHelpOptions).Load();
+    CHECK(invalidHelpLoaded.showModeHelpButton);
 
     const fs::path blocked = root / L"blocked";
     { std::ofstream marker(blocked, std::ios::binary); marker << "x"; }
@@ -453,6 +595,29 @@ int main() {
     std::ifstream migratedFile(root / L"migrated.ini", std::ios::binary);
     const std::string migratedText((std::istreambuf_iterator<char>(migratedFile)), std::istreambuf_iterator<char>());
     CHECK(migratedText.find("legacy-plaintext") == std::string::npos);
+
+    SettingsPersistenceOptions unknownOptions = options;
+    unknownOptions.settingsPath = (root / L"unknown-settings.ini").wstring();
+    unknownOptions.windowStatePath = (root / L"unknown-window.bin").wstring();
+    unknownOptions.mutexName += L".publication-unknown";
+    unknownOptions.migrateLegacySettings = false;
+    SettingsPersistenceStore unknownStore(unknownOptions);
+    AppSettings unknownSettings;
+    unknownSettings.lastSequenceFps = 73;
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable failure(L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", L"1");
+        CHECK(!unknownStore.Save(unknownSettings));
+        CHECK(!unknownStore.saveCanRetry());
+        CHECK(unknownStore.inspectionPath() == unknownOptions.settingsPath);
+        CHECK(fs::is_regular_file(unknownOptions.settingsPath));
+        CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 73);
+    }
+    // Stopping an automatic replay does not prohibit a later intentional save.
+    unknownSettings.lastSequenceFps = 74;
+    CHECK(unknownStore.Save(unknownSettings));
+    CHECK(unknownStore.inspectionPath().empty());
+    CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 74);
 
     fs::remove_all(root, error);
     return 0;

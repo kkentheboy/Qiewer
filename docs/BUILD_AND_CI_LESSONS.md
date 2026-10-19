@@ -174,7 +174,18 @@
 - 已在未改字节的本地 BAT 上刷新时间戳复现：`git ls-files --eol` 显示 `i/crlf w/crlf attr/text eol=crlf`，随后 status 为 modified。仅对具体文件执行 `git add --renormalize -- <file>`，确认 `i/lf w/crlf`，并用忽略行尾差异的 diff 证明命令内容未变。
 - 提交规范化后的 blob，再验证 checkout 清洁和原 CI；不能删除 dirty 检查、忽略 BAT 的真实修改或修改 Runner 系统配置。
 
-## 已踩坑 17：Release 子构建仍使用 Debug 编译器探针
+## 已踩坑 17：全新 CMake cache 未登记条件测试
+
+- 当前顶层使用 `enable_testing()`，部分既有 Python 契约另以 `BUILD_TESTING AND Python3_Interpreter_FOUND` 登记；`enable_testing()` 不会定义 `BUILD_TESTING`。本地 cache 中该值为 ON，而全新 Runner configure 未传该值，导致同一候选本地 Full 156 项、CI 仅 149 项，且 CI 仍为成功。
+- CI 的 Release configure 显式传入 `-DBUILD_TESTING=ON`，与本地完整验证配置一致。比较实际 CTest 名称和日志确认全部既有测试登记；不能只凭 Job 绿色推定条件测试已执行。
+
+## 已踩坑 18：在服务 Runner 执行 OpenCV 图形自解包入口
+
+- PR03 首次远端 Run `39086107849` 已成功导入 pinned archive，但随后直接执行 OpenCV SFX 的步骤 20 分钟超时，未进入 configure。`-y` 不能作为该图形入口在服务会话中可完成的证据。
+- 保留现有 archive SHA256 校验，用 Runner 已有的 `7z.exe x <archive> -o<stage> -y -bd` 读取其 7z payload，不执行 SFX 图形 stub。缺少 console extractor 或原生返回非零均失败；不恢复 path-only cache 早返，也不延长超时掩盖问题。
+- 本地同一 verified archive 真实 console 解包成功（8,131 文件），并验证成功/失败退出码与非交互参数。解包后仍按原布局检查再发布 staging。
+
+## 已踩坑 19：Release 子构建仍使用 Debug 编译器探针
 
 - NMake 的 `CMAKE_BUILD_TYPE=Release` 不会自动让 `try_compile` 使用 Release。本轮隔离候选及 Restore SDK 子构建均在默认 `/Zi` 探针中复现 C1902（程序数据库管理器不匹配），而正常 Release 编译可用。
 - 对这类纯 Release 子构建显式传入 `-DCMAKE_TRY_COMPILE_CONFIGURATION=Release`，实际执行编译器 ABI/链接探针，再继续构建。不能用 `CMAKE_CXX_COMPILER_WORKS` 或跳过探针伪造工具链可用，也不因此修改系统安装。

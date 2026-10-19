@@ -213,6 +213,16 @@ function Install-LibJpegTurbo {
     Move-Item -LiteralPath $installStage -Destination $install
 }
 
+function Expand-OpenCvArchive([string]$Archive, [string]$Destination) {
+    # The release asset is a 7z SFX. Its GUI stub can wait indefinitely in a
+    # service/session-0 runner, even with -y. Read the verified payload through
+    # the installed console extractor instead of executing that stub.
+    $extractor = (Get-Command 7z.exe -ErrorAction Stop).Source
+    Write-Host '[INFO] Extracting verified OpenCV archive with 7-Zip console'
+    & $extractor x $Archive "-o$Destination" -y -bd
+    if ($LASTEXITCODE -ne 0) { throw "OpenCV 4.13.0 extraction failed (7-Zip exit $LASTEXITCODE)" }
+}
+
 function Install-OpenCV {
     $target = Join-Path $DepsRoot "opencv-4.13.0"
     $root = Join-Path $target "opencv"
@@ -220,7 +230,6 @@ function Install-OpenCV {
     $runtime = Join-Path $root "build\x64\vc16\bin\opencv_world4130.dll"
     $face = Join-Path $root "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"
     $eye = Join-Path $root "sources\data\haarcascades\haarcascade_eye.xml"
-    if ((Test-Path $header) -and (Test-Path $runtime) -and (Test-Path $face) -and (Test-Path $eye)) { return }
 
     $archive = Join-Path $DepsRoot "opencv-4.13.0-windows.exe"
     Get-PinnedLargeArchive `
@@ -229,8 +238,7 @@ function Install-OpenCV {
         "f0e98c302464d6860777a7015065e11b9b271b5394e6ba92663f0cf1fc303f2c"
     $extract = Join-Path $WorkRoot "opencv-extract"
     New-Item -ItemType Directory -Force -Path $extract | Out-Null
-    & $archive "-o$extract" -y | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "OpenCV 4.13.0 extraction failed" }
+    Expand-OpenCvArchive $archive $extract
     if (-not (Test-Path (Join-Path $extract "opencv\build\include\opencv2\core.hpp"))) {
         throw "OpenCV archive layout is invalid"
     }
@@ -300,7 +308,7 @@ try {
     Install-Zstd
     Install-OpenCV
 
-    if (-not $SkipPdfium -and -not (Test-Path (Join-Path $DepsRoot "pdfium\bin\pdfium.dll"))) {
+    if (-not $SkipPdfium) {
         if ($Offline) {
             & (Join-Path $PSScriptRoot "setup_pdfium_runtime.ps1") -Offline
         } else {

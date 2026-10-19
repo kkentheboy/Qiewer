@@ -3,6 +3,9 @@ param(
     [string]$Mode = "Auto",
     [string]$BaseRef = "origin/main",
     [string]$BuildDir = "build",
+    # Explicit candidate paths include new source files without admitting unrelated
+    # untracked artifacts. Tracked working-tree/index edits are always included.
+    [string[]]$ChangedFiles = @(),
     [switch]$ForceSoak
 )
 
@@ -140,6 +143,16 @@ function Invoke-Preflight {
 function Get-ChangedFiles {
     $files = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::Ordinal)
 
+    $explicitChangedFiles = Get-Variable -Name ChangedFiles -ValueOnly -ErrorAction SilentlyContinue
+    foreach ($candidate in @($explicitChangedFiles)) {
+        if ($null -eq $candidate) { continue }
+        $normalized = ([string]$candidate).Replace("\", "/")
+        if ([IO.Path]::IsPathRooted($normalized) -or $normalized.Split('/') -contains '..') {
+            throw "ChangedFiles must contain project-relative paths: $candidate"
+        }
+        if ($normalized.Length -gt 0) { [void]$files.Add($normalized) }
+    }
+
     function Add-ChangedFilesFromGit {
         param(
             [System.Collections.Generic.HashSet[string]]$Target,
@@ -148,13 +161,12 @@ function Get-ChangedFiles {
 
         $paths = @(Invoke-GitPathQuery -Arguments $Arguments)
         foreach ($path in $paths) {
-            if ($null -eq $path) {
-                continue
-            }
+            if ($null -eq $path) { continue }
             $normalized = ([string]$path).Replace("\", "/")
-            if ($normalized.Length -gt 0) {
-                [void]$Target.Add($normalized)
+            if ([IO.Path]::IsPathRooted($normalized) -or $normalized.Split('/') -contains '..') {
+                throw "Git returned a non-project-relative path: $path"
             }
+            if ($normalized.Length -gt 0) { [void]$Target.Add($normalized) }
         }
     }
 
@@ -215,12 +227,128 @@ function Invoke-FullFast {
         throw "Configured build directory required for Full mode: $buildPath"
     }
     Invoke-Native "Build release validation targets" {
-        & cmake.exe --build $buildPath --target QiewerReleaseValidationTargets
+        & cmake.exe --build $buildPath --target Qiewer QiewerReleaseValidationTargets
     }
     Invoke-Native "Full CTest excluding long soak" {
         & ctest.exe --test-dir $buildPath --output-on-failure -LE soak
     }
     Write-Host "[PASS] G2 Full Fast"
+}
+
+function Invoke-ToolingValidation {
+    param([string[]]$Files)
+    # Syntax checks cover every changed script; behavior commands come from the
+    # same policy as classification, rather than a second workflow whitelist.
+    foreach ($file in $Files) {
+        $path = Join-Path $Root $file
+        if (-not (Test-Path -LiteralPath $path)) { continue } # deletion
+        if ($file.EndsWith('.py')) {
+            Invoke-Native "Python syntax: $file" { & $Python -m py_compile $path }
+        } elseif ($file.EndsWith('.ps1')) {
+            $parseTokens = $null
+            $parseErrors = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($path, [ref]$parseTokens, [ref]$parseErrors)
+            if ($parseErrors.Count) { throw "PowerShell syntax errors in ${file}: $parseErrors" }
+        }
+    }
+    $commands = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($rule in $Policy.tooling_tests) {
+        if (@($Files | Where-Object { Test-AnyPattern $_ @($rule.paths) }).Count) {
+            foreach ($command in $rule.tests) { [void]$commands.Add(($command | ConvertTo-Json -Compress)) }
+        }
+    }
+    foreach ($file in $Files) {
+        $covered = @($Policy.tooling_tests | Where-Object { Test-AnyPattern $file @($_.paths) }).Count -gt 0
+        if (-not $covered) {
+            throw "NOT_RUN: no behavior test registered in validation_policy.json for $file"
+        }
+    }
+    foreach ($encoded in @($commands | Sort-Object)) {
+        $entry = $encoded | ConvertFrom-Json
+        $command = if ($entry -is [string]) { $entry } else { [string]$entry.path }
+        $commandArgs = @()
+        if ($entry -isnot [string]) {
+            $runDir = Join-Path $Root ('out/validation/tool-' + [Guid]::NewGuid().ToString('N'))
+            $commandArgs = @($entry.args | ForEach-Object { ([string]$_).Replace('{BuildDir}', $BuildDir).Replace('{RunDir}', $runDir) })
+        }
+        $path = Join-Path $Root $command
+        if ($command.EndsWith('.ps1')) {
+            Invoke-Native "Tool behavior: $command" { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $path @commandArgs }
+        } else {
+            Invoke-Native "Tool behavior: $command" { & $Python $path @commandArgs }
+        }
+    }
+}
+
+function Get-InstallerCompiler {
+    $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $compilerPath = if ($compiler) { $compiler.Source } else { $null }
+    if (-not $compilerPath) {
+        foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+            if ($base) {
+                $candidate = Join-Path $base 'Inno Setup 6/ISCC.exe'
+                if (Test-Path -LiteralPath $candidate) { $compilerPath = $candidate; break }
+            }
+        }
+    }
+    if (-not $compilerPath) { throw 'NOT_RUN: Inno Setup compiler unavailable; installer validation incomplete' }
+    return $compilerPath
+}
+
+function Invoke-InstallerValidation {
+    # The formal wrapper expands its effective source in validate_source.py.
+    # Compile that exact installer; missing compiler/package inputs are failures,
+    # never a successful G0-only substitute. No installer is executed here.
+    Invoke-Native "Installer association behavior contract" {
+        & $Python (Join-Path $Root 'tools/test_installer_selected_default_associations_contract.py')
+    }
+    $compilerPath = Get-InstallerCompiler
+    Stage-InstallerInputs
+    Invoke-Native "Compile formal installer" {
+        & $compilerPath /Q (Join-Path $Root 'installer/Qiewer.iss')
+    }
+}
+
+function Stage-InstallerInputs {
+    # Derive package inputs from the formal installer; never maintain another
+    # runtime whitelist here. Existing package/release entry points use this
+    # same private stage. Copy failures (including mapped DLLs) fail normally.
+    $source = (Get-Content (Join-Path $Root 'installer/Qiewer_core.iss') -Raw)
+    $exeName = [regex]::Match($source, '(?m)^#define MyAppExeName "([^"]+)"').Groups[1].Value
+    if (-not $exeName) { throw 'Installer executable definition is missing' }
+    $matches = [regex]::Matches($source, '(?m)^Source:\s*"(?:\{#PackageStageDir\}|_package_stage)\\([^"\r\n]+)"')
+    if (-not $matches.Count) { throw 'Installer package source declarations are missing' }
+    $buildPath = [IO.Path]::GetFullPath((Join-Path $Root $BuildDir))
+    $rootPrefix = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $buildPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Installer build directory must be inside this project'
+    }
+    $cachePath = Join-Path $buildPath 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cachePath)) { throw 'NOT_RUN: configured installer build is required' }
+    $cache = Get-Content -LiteralPath $cachePath -Raw
+    $homeMatch = [regex]::Match($cache, '(?m)^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)\r?$')
+    if (-not $homeMatch.Success -or
+        [IO.Path]::GetFullPath($homeMatch.Groups[1].Value.Trim()) -ne [IO.Path]::GetFullPath($Root)) {
+        throw 'Installer build does not belong to this source project'
+    }
+    $stagePath = Join-Path $Root 'installer/_package_stage'
+    foreach ($match in $matches) {
+        $relative = $match.Groups[1].Value.Replace('{#MyAppExeName}', $exeName)
+        if ($relative -eq 'qiewer-owned-registry-values.json') { continue } # existing generator below
+        if ([IO.Path]::IsPathRooted($relative) -or $relative.Split('\') -contains '..' -or $relative.Contains('{#')) {
+            throw "Unsupported installer package source: $relative"
+        }
+        $inputPath = Join-Path $buildPath $relative
+        if (-not (Test-Path -LiteralPath $inputPath -PathType Leaf)) {
+            throw "NOT_RUN: package input missing from selected build: $inputPath"
+        }
+        $destination = Join-Path $stagePath $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
+        Copy-Item -LiteralPath $inputPath -Destination $destination -Force
+    }
+    Invoke-Native 'Derive installer owned-registry cleanup input' {
+        & $Python (Join-Path $Root 'tools/generate_installer_registry_cleanup.py') --output (Join-Path $stagePath 'qiewer-owned-registry-values.json')
+    }
 }
 
 function Get-ContentHashNormalized {
@@ -334,6 +462,8 @@ function Invoke-Auto {
     $docsOnly = $true
     $production = $false
     $needsSoak = $false
+    $installer = $false
+    $tooling = @()
     foreach ($file in $changed) {
         if (-not (Test-AnyPattern -Path $file -Patterns @($Policy.groups.docs))) {
             $docsOnly = $false
@@ -341,6 +471,8 @@ function Invoke-Auto {
         if (Test-AnyPattern -Path $file -Patterns @($Policy.groups.production)) {
             $production = $true
         }
+        if (Test-AnyPattern $file @($Policy.groups.installer)) { $installer = $true }
+        if (Test-AnyPattern $file @($Policy.groups.validation)) { $tooling += $file }
         if (Test-AnyPattern -Path $file -Patterns @($Policy.soak.scope)) {
             $needsSoak = $true
         }
@@ -352,8 +484,11 @@ function Invoke-Auto {
     }
     if ($production) {
         Invoke-FullFast
-    } else {
-        Write-Host "[AUTO] validation/tooling-only => G0 complete; run affected runtime gate explicitly"
+    }
+    if ($tooling.Count) { Invoke-ToolingValidation -Files $tooling }
+    if ($installer) { Invoke-InstallerValidation }
+    if (-not $production -and -not $installer -and -not $tooling.Count) {
+        throw 'NOT_RUN: candidate contains unclassified changes; pass a supported scope or extend the validation policy'
     }
     if ($needsSoak) {
         Write-Host "[DEFER] 3D stability scope changed; check G5 at acceptance after implementation and fast tests are complete"

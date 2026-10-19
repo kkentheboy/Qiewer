@@ -97,6 +97,7 @@ Source: "{#PackageStageDir}\QiewerModelPreviewHost.exe"; DestDir: "{app}"; Flags
 Source: "{#PackageStageDir}\QiewerModelWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerPdfWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qiewer-shell-user-cleanup.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
+Source: "_package_stage\qiewer-owned-registry-values.json"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-associations.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "..\third_party\PS-SFTA\SFTA.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
@@ -126,109 +127,109 @@ Name: "associate_ico"; Description: "ICO";
 ; Microsoft's Icon Handler contract requires the owning ProgID DefaultIcon to be %1.
 ; This is not a global image-file icon override: Applications\Qiewer.exe keeps its
 ; Qiewer.exe icon, while the per-file IconHandler supplies the neutral system image glyph.
-Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer 图片"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer PSD 文件"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#AiProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer AI 文件"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer PDF 文档"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer 图片"
+Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\{#ImageProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer PSD 文件"
+Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\{#PsdProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#AiProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer AI 文件"
+Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\ShellEx\IconHandler"; ValueType: string; ValueName: ""; ValueData: "{#IconHandlerClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\{#AiProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer PDF 文档"
+Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#PdfProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 ; Advanced-preview formats deliberately use their own ProgIDs. Model ProgIDs get
 ; Qiewer's out-of-process actual-model Thumbnail Handler, while
 ; HDR/EXR/PIC keep their existing image thumbnail providers. None of these ProgIDs use
 ; Qiewer.Image's generic IconHandler, so file association does not turn them into the
 ; Qiewer application icon. DefaultIcon=%1 remains the icon fallback for small views.
-Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer FBX 模型"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer OBJ 模型"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#StlProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer STL 模型"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#StlProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#StlProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer GLB 模型"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer GLTF 模型"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer HDR 图像"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer EXR 图像"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PicProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer HDR PIC 图像"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PicProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\{#PicProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer FBX 模型"
+Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#FbxProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer OBJ 模型"
+Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#ObjProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#StlProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer STL 模型"
+Root: HKLM; Subkey: "Software\Classes\{#StlProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#StlProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer GLB 模型"
+Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#GlbProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer GLTF 模型"
+Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#GltfProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer HDR 图像"
+Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#HdrProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer EXR 图像"
+Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#ExrProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\{#PicProgId}"; ValueType: string; ValueName: ""; ValueData: "Qiewer HDR PIC 图像"
+Root: HKLM; Subkey: "Software\Classes\{#PicProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "%1"
+Root: HKLM; Subkey: "Software\Classes\{#PicProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 ; Give Open with a stable short display name instead of relying on cached EXE metadata.
-Root: HKLM; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Qiewer"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Qiewer"
 Root: HKLM; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
-Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "ShellProviderPath"; ValueData: "{app}\{#ShellProviderFileName}"; Flags: uninsdeletevalue
-Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "RasterThumbnailProviderPath"; ValueData: "{app}\{#CmykThumbnailFileName}"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "ShellProviderPath"; ValueData: "{app}\{#ShellProviderFileName}"
+Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "RasterThumbnailProviderPath"; ValueData: "{app}\{#CmykThumbnailFileName}"
 
 ; Explorer Quick Compress verb.
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
 
@@ -363,273 +364,273 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOp
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
 ; These entries make Qiewer available in Open with without changing defaults.
-Root: HKLM; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.dib\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.rle\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.jpeg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.jpe\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.jfif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.tif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.webp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.heic\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.heif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.avif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.jxr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.wdp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.hdp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.ico\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.svg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.dds\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.tga\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.3fr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.ari\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.arw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.bay\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.cr2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.cr3\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.crw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.dcr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.dng\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.erf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.fff\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.gpr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.iiq\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.k25\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.kdc\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.mef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.mos\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.mrw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.nef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.nrw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.orf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.pef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.raf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.raw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.rw2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.rwl\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.sr2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.srf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.srw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.x3f\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.dib\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.rle\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.jpg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.jpeg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.jpe\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.jfif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.png\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.gif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.tif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.webp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.heic\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.heif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.avif\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.jxr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.wdp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.hdp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.ico\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.svg\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.dds\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.tga\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.3fr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.ari\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.arw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.bay\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.cr2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.cr3\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.crw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.dcr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.dng\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.erf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.fff\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.gpr\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.iiq\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.k25\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.kdc\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.mef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.mos\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.mrw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.nef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.nrw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.orf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.pef\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.raf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.raw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.rw2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.rwl\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.sr2\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.srf\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.srw\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.x3f\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""
 
 ; PSD and AI are available to Open with, but never become defaults here.
-Root: HKLM; Subkey: "Software\Classes\.psd\OpenWithProgids"; ValueType: string; ValueName: "{#PsdProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.psb\OpenWithProgids"; ValueType: string; ValueName: "{#PsdProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.ai\OpenWithProgids"; ValueType: string; ValueName: "{#AiProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.fbx\OpenWithProgids"; ValueType: string; ValueName: "{#FbxProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.obj\OpenWithProgids"; ValueType: string; ValueName: "{#ObjProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.stl\OpenWithProgids"; ValueType: string; ValueName: "{#StlProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.glb\OpenWithProgids"; ValueType: string; ValueName: "{#GlbProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.gltf\OpenWithProgids"; ValueType: string; ValueName: "{#GltfProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.hdr\OpenWithProgids"; ValueType: string; ValueName: "{#HdrProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.exr\OpenWithProgids"; ValueType: string; ValueName: "{#ExrProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Classes\.pic\OpenWithProgids"; ValueType: string; ValueName: "{#PicProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKLM; Subkey: "Software\Classes\.psd\OpenWithProgids"; ValueType: string; ValueName: "{#PsdProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.psb\OpenWithProgids"; ValueType: string; ValueName: "{#PsdProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.ai\OpenWithProgids"; ValueType: string; ValueName: "{#AiProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.fbx\OpenWithProgids"; ValueType: string; ValueName: "{#FbxProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.obj\OpenWithProgids"; ValueType: string; ValueName: "{#ObjProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.stl\OpenWithProgids"; ValueType: string; ValueName: "{#StlProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.glb\OpenWithProgids"; ValueType: string; ValueName: "{#GlbProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.gltf\OpenWithProgids"; ValueType: string; ValueName: "{#GltfProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.hdr\OpenWithProgids"; ValueType: string; ValueName: "{#HdrProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.exr\OpenWithProgids"; ValueType: string; ValueName: "{#ExrProgId}"; ValueData: ""
+Root: HKLM; Subkey: "Software\Classes\.pic\OpenWithProgids"; ValueType: string; ValueName: "{#PicProgId}"; ValueData: ""
 
 ; Extension-level verbs remain visible even when another program is the default.
 ; Keep this list aligned with IsImageExtension + PreviewCore browse formats + PDF.
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen"; ValueType: string; ValueName: ""; ValueData: "用 Qiewer 打开"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 ; Register Qiewer in Default Apps without selecting any default extension.
-Root: HKLM; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Qiewer"; ValueData: "Software\Qiewer\Capabilities"; Flags: uninsdeletevalue
-Root: HKLM; Subkey: "Software\Qiewer\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Qiewer"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Qiewer\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Qiewer 图片查看器"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Qiewer"; Flags: uninsdeletekeyifempty
-Root: HKLM; Subkey: "Software\Qiewer\InstallState"; ValueType: string; ValueName: "InstalledVersion"; ValueData: "{#MyAppVersion}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Qiewer"; ValueData: "Software\Qiewer\Capabilities"
+Root: HKLM; Subkey: "Software\Qiewer\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Qiewer"
+Root: HKLM; Subkey: "Software\Qiewer\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Qiewer 图片查看器"
+Root: HKLM; Subkey: "Software\Qiewer"
+Root: HKLM; Subkey: "Software\Qiewer\InstallState"; ValueType: string; ValueName: "InstalledVersion"; ValueData: "{#MyAppVersion}"
 
 [Code]
 // Format selection advertises Qiewer and makes it the current Windows default.
@@ -960,22 +961,48 @@ begin
     Log('[ERROR] Legacy Qiewer ProgID TypeOverlay cleanup failed');
 end;
 
-procedure BackupAndBindModelThumbnailKey(const BackupKey: String; const HandlerKey: String);
+function RunModelThumbnailAction(const Mode, BackupKey, HandlerKey,
+  ExpectedClsid: String): Boolean;
 var
-  Previous: String;
-  Captured: Cardinal;
+  ResultCode: Integer;
+  Executed: Boolean;
+  ScriptPath: String;
+  Parameters: String;
 begin
-  Captured := 0;
-  if not RegQueryDWordValue(HKLM, BackupKey, 'Captured', Captured) then begin
-    if RegQueryStringValue(HKLM, HandlerKey, '', Previous) then begin
-      RegWriteDWordValue(HKLM, BackupKey, 'HadPrevious', 1);
-      RegWriteStringValue(HKLM, BackupKey, 'Previous', Previous);
-    end else begin
-      RegWriteDWordValue(HKLM, BackupKey, 'HadPrevious', 0);
-    end;
-    RegWriteDWordValue(HKLM, BackupKey, 'Captured', 1);
+  ScriptPath := ExpandConstant('{app}\association\qiewer-cmyk-thumbnail.ps1');
+  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ScriptPath + '" -Mode ' + Mode +
+    ' -BackupKey "HKLM:\' + BackupKey + '"' +
+    ' -HandlerKey "HKLM:\' + HandlerKey + '"' +
+    ' -ExpectedClsid "' + ExpectedClsid + '"';
+  ResultCode := -1;
+  Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := Executed and (ResultCode = 0);
+  if not Result then
+    Log('[ERROR] model thumbnail provider ' + Mode + ' failed; Exec=' +
+      IntToStr(Ord(Executed)) + '; ResultCode=' + IntToStr(ResultCode));
+end;
+
+procedure BackupAndBindModelThumbnailKey(const BackupKey: String; const HandlerKey: String);
+begin
+  if not RunModelThumbnailAction('ModelBind', BackupKey, HandlerKey,
+      ModelThumbnailClsidName) then begin
+    MsgBox('3D 模型缩略图绑定失败，安装已停止。', mbError, MB_OK);
+    Abort;
   end;
-  RegWriteStringValue(HKLM, HandlerKey, '', ModelThumbnailClsidName);
+end;
+
+procedure CleanupModelThumbnailBackupKey(const BackupKey: String);
+begin
+  // Keep backup state private to Qiewer, but remove only the schema fields
+  // written by this installer. Unknown values/subkeys remain available to the
+  // writer that owns them.
+  RegDeleteValue(HKLM, BackupKey, 'Captured');
+  RegDeleteValue(HKLM, BackupKey, 'HadPrevious');
+  RegDeleteValue(HKLM, BackupKey, 'Previous');
+  RegDeleteValue(HKLM, BackupKey, 'PreviousKind');
+  RegDeleteValue(HKLM, BackupKey, 'PreviousRaw');
 end;
 
 procedure RestoreLegacyModelTypeOverlay(const BackupKey: String;
@@ -999,7 +1026,6 @@ begin
       else
         RegDeleteValue(HKLM, AssociationKey, 'TypeOverlay');
     end;
-    RegDeleteKeyIncludingSubkeys(HKLM, BackupKey);
   end else if QiewerOwnedAssociation then begin
     // The model ProgID itself is Qiewer-owned, so a legacy empty value can be
     // safely removed even if an interrupted old install lost its backup marker.
@@ -1007,6 +1033,7 @@ begin
        (Current = '') then
       RegDeleteValue(HKLM, AssociationKey, 'TypeOverlay');
   end;
+  CleanupModelThumbnailBackupKey(BackupKey);
 end;
 
 procedure BackupAndBindModelThumbnail(const Ext: String; const ProgId: String);
@@ -1045,36 +1072,11 @@ begin
 end;
 
 procedure RestoreOneModelThumbnailKey(const BackupKey: String; const HandlerKey: String);
-var
-  Current: String;
-  Previous: String;
-  Captured: Cardinal;
-  HadPrevious: Cardinal;
 begin
-  Captured := 0;
-  HadPrevious := 0;
-  if RegQueryDWordValue(HKLM, BackupKey, 'Captured', Captured) and (Captured <> 0) then begin
-    RegQueryDWordValue(HKLM, BackupKey, 'HadPrevious', HadPrevious);
-    // Restore only while this route is still owned by Qiewer. If another app
-    // replaced the provider after installation, preserve that later takeover.
-    if RegQueryStringValue(HKLM, HandlerKey, '', Current) and
-       (CompareText(Current, ModelThumbnailClsidName) = 0) then begin
-      if (HadPrevious <> 0) and RegQueryStringValue(HKLM, BackupKey, 'Previous', Previous) then
-        RegWriteStringValue(HKLM, HandlerKey, '', Previous)
-      else begin
-        RegDeleteValue(HKLM, HandlerKey, '');
-        RegDeleteKeyIfEmpty(HKLM, HandlerKey);
-      end;
-    end;
-    RegDeleteKeyIncludingSubkeys(HKLM, BackupKey);
-  end else begin
-    // Never erase a provider installed after Qiewer. If there is no backup,
-    // only remove the value while it is still exactly our model provider.
-    if RegQueryStringValue(HKLM, HandlerKey, '', Previous) and
-       (CompareText(Previous, ModelThumbnailClsidName) = 0) then begin
-      RegDeleteValue(HKLM, HandlerKey, '');
-      RegDeleteKeyIfEmpty(HKLM, HandlerKey);
-    end;
+  if not RunModelThumbnailAction('ModelRestore', BackupKey, HandlerKey,
+      ModelThumbnailClsidName) then begin
+    MsgBox('3D 模型缩略图恢复失败，卸载已停止。', mbError, MB_OK);
+    Abort;
   end;
 end;
 
@@ -1095,7 +1097,6 @@ begin
     'Software\Classes\SystemFileAssociations\' + Ext, False);
   RestoreLegacyModelTypeOverlay(BackupRoot + '\TypeOverlayProgId',
     'Software\Classes\' + ProgId, True);
-  RegDeleteKeyIfEmpty(HKLM, BackupRoot);
 end;
 
 procedure RestoreModelThumbnailBindings;
@@ -1107,11 +1108,20 @@ begin
   RestoreOneModelThumbnailBinding('.gltf', GltfProgIdName);
 end;
 
+function RunFormalRegistryCleanup(const Mode: String): Boolean; forward;
+
+function RemoveQiewerCapabilityFileAssociations: Boolean;
+begin
+  // Names/targets are derived from RegisterCapability calls in this installer.
+  // Unknown names must survive even when their data happens to match Qiewer.
+  Result := RunFormalRegistryCleanup('CapabilitiesCleanup');
+end;
+
 procedure ConfigureSelectedCapabilities;
 begin
   // Register selected format capabilities and file associations.
-  RegDeleteKeyIncludingSubkeys(HKLM,
-    'Software\Qiewer\Capabilities\FileAssociations');
+  if not RemoveQiewerCapabilityFileAssociations then
+    Log('[WARNING] Existing Qiewer capability values could not all be cleaned safely.');
   RegisterModelThumbnailBindings;
 
   if CommonTaskChecks[0].Checked then begin
@@ -1319,28 +1329,11 @@ begin
     Log('[ERROR] Qiewer unified Open verb DropTarget/Clsid verification failed');
 end;
 
+function RepairMachineQiewerShellState: Boolean; forward;
+
 function RemoveLegacyCompareVerbs: Boolean;
-var
-  Associations: TArrayOfString;
-  Index: Integer;
-  LegacyVerbKey: String;
 begin
-  Result := True;
-  if not RegGetSubkeyNames(HKLM, 'Software\Classes\SystemFileAssociations', Associations) then begin
-    Log('[ERROR] Cannot enumerate static associations to remove the legacy QiewerCompare verb.');
-    Result := False;
-    exit;
-  end;
-  for Index := 0 to GetArrayLength(Associations) - 1 do begin
-    LegacyVerbKey := 'Software\Classes\SystemFileAssociations\' + Associations[Index] +
-      '\shell\QiewerCompare';
-    if RegKeyExists(HKLM, LegacyVerbKey) and
-        not RegDeleteKeyIncludingSubkeys(HKLM, LegacyVerbKey) then begin
-      Log('[ERROR] Failed to remove legacy QiewerCompare verb: ' + LegacyVerbKey);
-      Result := False;
-      exit;
-    end;
-  end;
+  Result := RepairMachineQiewerShellState;
 end;
 
 function VerifyIconHandlerBinding(const ProgId: String): Boolean;
@@ -1592,7 +1585,7 @@ begin
     Log('[WARNING] Association-overlay refresh could not be queued; Explorer will refresh on its next association/item update.');
 end;
 
-function RepairOriginalUserQiewerComShadow: Boolean;
+function RunQiewerShellCleanup(const IncludeMachineClasses, OriginalUser: Boolean): Boolean;
 var
   ResultCode: Integer;
   Executed: Boolean;
@@ -1602,18 +1595,37 @@ begin
   ScriptPath := ExpandConstant('{app}\association\qiewer-shell-user-cleanup.ps1');
   Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
     ScriptPath + '"';
-  Executed := TryShellExecAsOriginalUser('open',
-    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if not Executed then begin
+  if IncludeMachineClasses then
+    Parameters := Parameters + ' -IncludeMachineClasses';
+  if OriginalUser then begin
+    Executed := TryShellExecAsOriginalUser('open',
+      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end else begin
+    Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+  if OriginalUser and not Executed then begin
     Log('[WARNING] Original-user cleanup broker unavailable; retrying elevated.');
     Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
   Result := Executed and (ResultCode = 0);
   if not Result then
-    Log('[ERROR] Original-user Qiewer COM shadow cleanup failed; Exec=' +
+    Log('[ERROR] Qiewer Shell owned-value cleanup failed; Exec=' +
       IntToStr(Ord(Executed)) + '; ResultCode=' + IntToStr(ResultCode));
+end;
+
+function RepairOriginalUserQiewerComShadow: Boolean;
+begin
+  Result := RunQiewerShellCleanup(False, True);
+end;
+
+function RepairMachineQiewerShellState: Boolean;
+begin
+  // Legacy machine classes and Compare verbs use the same owned-value
+  // PowerShell helpers as user-shadow cleanup. Unknown values/subkeys remain.
+  Result := RunQiewerShellCleanup(True, False);
 end;
 
 function RegisterThumbnailProvider: Boolean;
@@ -1681,14 +1693,9 @@ begin
     Result := False;
   end;
   if Result then begin
-    // v15 uses new thumbnail CLSIDs so Explorer cannot keep routing cached
-    // AI/PDF/PSD or raster thumbnails through a previous COM class after an upgrade.
-    RegDeleteKeyIncludingSubkeys(HKLM,
-      'Software\Classes\CLSID\{C412FD39-2F40-4A0D-B091-924BAAA99289}');
-    RegDeleteKeyIncludingSubkeys(HKLM,
-      'Software\Classes\CLSID\{A2D3C98D-1B7C-4C0C-9F4A-5C9D4D8E2B31}');
-    RegDeleteKeyIncludingSubkeys(HKLM,
-      'Software\Classes\CLSID\{D6F91A44-DE6E-4D70-B1D4-B4B80BF42711}');
+    // Legacy Shell classes and Compare verbs were cleaned above by the shared
+    // owned-value PowerShell helper. Shared containers remain when a third
+    // party has added values or subkeys.
   end;
 end;
 
@@ -1849,6 +1856,30 @@ begin
       '; ResultCode=' + IntToStr(ResultCode));
 end;
 
+
+function RunFormalRegistryCleanup(const Mode: String): Boolean;
+var
+  Parameters: String;
+  ResultCode: Integer;
+begin
+  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+    ExpandConstant('{app}\association\qiewer-shell-user-cleanup.ps1') +
+    '" -Mode ' + Mode + ' -PlanPath "' +
+    ExpandConstant('{app}\association\qiewer-owned-registry-values.json') +
+    '" -AppDir "' + ExpandConstant('{app}') +
+    '" -ShellProviderFileName "{#ShellProviderFileName}"' +
+    ' -RasterProviderFileName "{#CmykThumbnailFileName}"';
+  ResultCode := -1;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := Result and (ResultCode = 0);
+end;
+
+function CleanupFormalRegistryValues: Boolean;
+begin
+  Result := RunFormalRegistryCleanup('FormalCleanup');
+end;
+
 procedure CurUninstallStepChanged(UninstallStep: TUninstallStep);
 begin
   if UninstallStep = usUninstall then begin
@@ -1873,6 +1904,9 @@ begin
         mbError, MB_OK);
       Abort;
     end;
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Qiewer');
+    if not CleanupFormalRegistryValues then begin
+      Log('[ERROR] Owned registry value cleanup failed; shared keys and backups retained.');
+      Abort;
+    end;
   end;
 end;

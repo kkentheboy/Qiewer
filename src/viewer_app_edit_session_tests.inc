@@ -1,6 +1,645 @@
 // Controlled production edit-session checks.  This file is included inside
 // ViewerApp so the checks call the same quick-edit/render/workspace handlers as
 // normal input, without creating a second test owner or fake edit pipeline.
+    int RunControlledJpegCropEncodingTests(bool downloaded = false) {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
+        wchar_t rootText[32768]{};
+        const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        const auto source = CurrentSourcePath();
+        if (!length || length >= std::size(rootText) ||
+            std::filesystem::path(source).parent_path().lexically_normal() !=
+                std::filesystem::path(rootText).lexically_normal()) return -1;
+        int failures = 0;
+        const auto check = [&](bool value, const wchar_t* name) {
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(L"JPEG_CROP_ENCODING_TEST",
+                std::wstring(value ? L"PASS " : L"FAIL ") + name);
+        };
+        const auto before = QueryFileIdentity(source);
+        const auto readBytes = [](const std::wstring& path) {
+            std::ifstream stream(path, std::ios::binary);
+            return std::vector<char>(std::istreambuf_iterator<char>(stream), {});
+        };
+        const auto zone = downloaded ? readBytes(source + L":Zone.Identifier") : std::vector<char>{};
+        const auto originalBytes = downloaded ? readBytes(source) : std::vector<char>{};
+        if (downloaded) check(!zone.empty(), L"downloaded user JPEG fixture retains its original provenance stream");
+        std::shared_ptr<DecodedImage> native;
+        const HRESULT nativeHr = DecodePath(wicFactory_, source, L"", native, 0u, false, false);
+        check(SUCCEEDED(nativeHr) && native && (downloaded ? native->width > 1u && native->height > 1u :
+                native->width == 4128u && native->height == 6192u),
+            L"user camera JPEG decodes at oriented full native resolution");
+        if (!native) return failures + 1;
+        fasticc::EditRecipe recipe;
+        fasticc::EditOperation operation;
+        operation.kind = fasticc::EditOperationKind::Crop;
+        operation.left = 0.1f; operation.top = 0.1f;
+        operation.right = 0.9f; operation.bottom = 0.9f;
+        recipe.Append(operation);
+        const auto cropped = fasticc::ApplyEditRecipe(*native, recipe);
+        check(cropped && cropped->width < native->width && cropped->height < native->height,
+            L"real JPEG pixels replay the production crop recipe");
+        if (cropped) {
+            for (bool metadata : {false, true}) {
+                const auto stage = (std::filesystem::path(rootText) /
+                    (metadata ? L"crop-with-metadata.tmp" : L"crop-without-metadata.tmp")).wstring();
+                FileIdentityRecord owned{};
+                const HRESULT hr = EncodeImageToFile(stage, GUID_ContainerFormatJpeg, *cropped,
+                    95, metadata ? source : std::wstring{}, wicFactory_, false, 0u, &owned);
+                fasticc::AppendDiagnosticLog(L"JPEG_CROP_ENCODING_TEST",
+                    L"encode metadata=" + std::to_wstring(metadata ? 1 : 0) + L" hr=" +
+                    std::to_wstring(static_cast<std::uint32_t>(hr)));
+                check(SUCCEEDED(hr) && owned.valid &&
+                    VerifySavedImageFile(stage, cropped->width, cropped->height, false,
+                        &GUID_ContainerFormatJpeg, wicFactory_),
+                    metadata ? L"cropped camera JPEG encodes and redecodes with source metadata" :
+                        L"cropped camera JPEG encodes and redecodes without metadata");
+            }
+        }
+        check(SameFileIdentity(before, QueryFileIdentity(source)),
+            L"encoding tests leave the project source copy unchanged");
+        if (cropped) {
+            FileIdentityRecord afterBackup{};
+            const auto backup = CreateUndoBackup(source, &afterBackup, &before);
+            check(!backup.empty() && OwnedCheckpointIdentity(backup).valid,
+                L"actual camera crop retains the protected undo checkpoint before publication");
+            if (downloaded) check(!backup.empty() && readBytes(backup + L":Zone.Identifier") == zone,
+                L"checkpoint retains exact downloaded source provenance bytes");
+            std::wstring saveError;
+            FileIdentityRecord committed{};
+            const bool saved = !backup.empty() && SaveImageOverPath(*cropped, source, false,
+                &saveError, wicFactory_, nullptr, {}, &afterBackup, {}, &committed);
+            check(saved && committed.valid && VerifySavedImageFile(source, cropped->width, cropped->height,
+                false, &GUID_ContainerFormatJpeg, wicFactory_),
+                L"camera crop publishes through actual source replacement and redecodes");
+            if (!saved) fasticc::AppendDiagnosticLog(L"JPEG_CROP_ENCODING_TEST", L"save error=" + saveError);
+            if (downloaded) check(saved && readBytes(source + L":Zone.Identifier") == zone,
+                L"actual cropped replacement retains exact downloaded source provenance bytes");
+            if (!backup.empty()) {
+                const auto restored = (std::filesystem::path(rootText) / L"restored-original.jpg").wstring();
+                const auto restoredResult = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                    backup, restored, OwnedCheckpointIdentity(backup));
+                std::shared_ptr<DecodedImage> restoredImage;
+                // The checkpoint preserves the original EXIF 8 + 6192x4128
+                // encoded raster, rather than baking its orientation like the
+                // edited save. Verify the restored visual geometry by decode.
+                const HRESULT restoreDecodeHr = restoredResult.committed
+                    ? DecodePath(wicFactory_, restored, L"", restoredImage, 0u, false, false) : E_FAIL;
+                check(restoredResult.committed && SUCCEEDED(restoreDecodeHr) && restoredImage &&
+                    restoredImage->width == native->width && restoredImage->height == native->height &&
+                    QueryFileIdentity(restored).fileSize == before.fileSize,
+                    L"retained camera checkpoint restores original native geometry and byte count without overwrite");
+                if (downloaded) check(restoredResult.committed && readBytes(restored) == originalBytes &&
+                    readBytes(restored + L":Zone.Identifier") == zone,
+                    L"restored download retains original JPEG and provenance byte for byte");
+            }
+        }
+        fasticc::AppendDiagnosticLog(L"JPEG_CROP_ENCODING_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledRecoveryNoticeTests(unsigned phase) {
+        if (!ControlledGuiValidationMode()) return -1;
+        if (phase == 100u) return folderBrowse_.FolderScanPending() ? 1 : 0;
+        if (phase > 2u || CurrentSourcePath().empty()) return -1;
+        wchar_t rootText[32768]{};
+        const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText).lexically_normal();
+        if (std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal() != root) return -1;
+        const auto journal = root / L"notice-regression.journal";
+        int failures = 0;
+        const auto check = [&](bool condition, const wchar_t* label) {
+            if (!condition) ++failures;
+            fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST",
+                std::wstring(condition ? L"PASS " : L"FAIL ") + label);
+        };
+        if (phase == 0u) {
+            check(!std::filesystem::exists(root / L"Undo"), L"optional Undo directory has never been created");
+            check(discoveredRecoveryRecords_.empty() &&
+                toastText_.find(L"发现恢复记录") == std::wstring::npos,
+                L"actual startup scan produces no recovery record or false toast");
+            ToggleViewportThumbnailBrowserAtCursor(false);
+            NavigateThumbnailBrowserToFolder(root.wstring());
+            check(folderBrowse_.FolderScanPending(),
+                L"large folder opens through the actual thumbnail directory scan");
+        } else if (phase == 1u) {
+            check(!folderBrowse_.FolderScanPending() && ViewportThumbnailBrowserActive() &&
+                discoveredRecoveryRecords_.empty() && toastText_.find(L"发现恢复记录") == std::wstring::npos,
+                L"large thumbnail folder produces no false recovery notification");
+            // An actual artifact must still reach discovery, menu and toast.
+            const std::wstring text = L"unknown recovery artifact retained for inspection\r\n";
+            std::ofstream stream(journal, std::ios::binary);
+            stream.write(reinterpret_cast<const char*>(text.data()),
+                static_cast<std::streamsize>(text.size() * sizeof(wchar_t)));
+            stream.close();
+            check(!stream.fail() && QueryFileIdentity(journal.wstring()).valid,
+                L"controlled malformed journal exists inside the test-owned folder");
+            QueueThumbnailDirectoryScan(root.wstring(), false, true);
+            check(folderBrowse_.FolderScanPending(), L"actual discovery dispatches the existing folder scan");
+        } else {
+            const auto found = std::find_if(discoveredRecoveryRecords_.begin(), discoveredRecoveryRecords_.end(),
+                [&](const auto& record) { return SamePath(record.journalPath, journal.wstring()); });
+            check(!folderBrowse_.FolderScanPending() && found != discoveredRecoveryRecords_.end(),
+                L"actual refresh retains a malformed journal for recovery review");
+            check(toastText_.find(L"发现恢复记录") != std::wstring::npos &&
+                QueryFileIdentity(journal.wstring()).valid && QueryFileIdentity(CurrentSourcePath()).valid,
+                L"real recovery warning remains enabled and both source and evidence are preserved");
+        }
+        fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST", L"PHASE " + std::to_wstring(phase) +
+            (failures ? L" FAIL" : L" PASS") + L" failures=" + std::to_wstring(failures));
+        if (phase == 2u) fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledRawPreviewExtractionTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        wchar_t rootText[32768]{};
+        const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText);
+        int failures = 0;
+        int checks = 0;
+        const auto check = [&](bool condition, const wchar_t* message) {
+            ++checks;
+            if (!condition) ++failures;
+            fasticc::AppendDiagnosticLog(L"RAW_EXTRACTION_TEST",
+                std::wstring(condition ? L"PASS " : L"FAIL ") + message);
+        };
+        std::vector<BYTE> realPreview;
+        UINT edge = 0u, orientation = 0u;
+        check(fasticc::ExtractEmbeddedRawPreview((root / L"alias.ARW").wstring(), 720u,
+            realPreview, {}, &edge, &orientation) && !realPreview.empty() && edge >= 720u,
+            L"real Sony embedded preview retains sufficient quality");
+        std::vector<BYTE> cancelledPreview{1u};
+        UINT cancelledEdge = 123u, cancelledOrientation = 123u;
+        check(!fasticc::ExtractEmbeddedRawPreview((root / L"alias.ARW").wstring(), 720u,
+            cancelledPreview, [] { return true; }, &cancelledEdge, &cancelledOrientation) &&
+            cancelledPreview.empty() && cancelledEdge == 0u && cancelledOrientation == 0u,
+            L"early cancellation clears output and metadata");
+        std::vector<BYTE> copyCancelled;
+        cancelledEdge = 123u; cancelledOrientation = 123u;
+        check(!fasticc::ExtractEmbeddedRawPreview((root / L"alias.ARW").wstring(), 720u,
+            copyCancelled, [&] { return !copyCancelled.empty(); }, &cancelledEdge, &cancelledOrientation) &&
+            copyCancelled.empty() && cancelledEdge == 0u && cancelledOrientation == 0u,
+            L"copy-stage cancellation clears the allocated real preview and metadata");
+
+        // A TIFF-owned long JPEG entropy segment reproduces the previously
+        // uninterruptible structured-candidate traversal. No real source is changed.
+        std::vector<BYTE> jpeg{0xff,0xd8,0xff,0xc0,0,17,8,1,0xe0,2,0x80,3,
+            1,0x11,0,2,0x11,0,3,0x11,0,0xff,0xda,0,12,3,1,0,2,0x11,3,0x11,0,0x3f,0};
+        jpeg.insert(jpeg.end(), 4u * 1024u * 1024u, 0xa5);
+        jpeg.push_back(0xff); jpeg.push_back(0xd9);
+        std::vector<BYTE> container(64u, 0u);
+        const auto put16 = [&](std::size_t at, unsigned value) {
+            container[at] = static_cast<BYTE>(value);
+            container[at + 1u] = static_cast<BYTE>(value >> 8u);
+        };
+        const auto put32 = [&](std::size_t at, std::uint32_t value) {
+            for (unsigned i = 0; i < 4u; ++i) container[at + i] = static_cast<BYTE>(value >> (8u * i));
+        };
+        container[0] = 'I'; container[1] = 'I'; put16(2u, 42u); put32(4u, 8u); put16(8u, 3u);
+        put16(10u, 0x0112u); put16(12u, 3u); put32(14u, 1u); put16(18u, 1u);
+        put16(22u, 0x0201u); put16(24u, 4u); put32(26u, 1u); put32(30u, 64u);
+        put16(34u, 0x0202u); put16(36u, 4u); put32(38u, 1u);
+        put32(42u, static_cast<std::uint32_t>(jpeg.size()));
+        container.insert(container.end(), jpeg.begin(), jpeg.end());
+        const auto fixture = root / L"cancel-candidate.ARW";
+        {
+            std::ofstream stream(fixture, std::ios::binary);
+            stream.write(reinterpret_cast<const char*>(container.data()),
+                static_cast<std::streamsize>(container.size()));
+            check(stream.good(), L"project-local structured cancellation fixture written");
+        }
+        unsigned cancellationChecks = 0u;
+        std::vector<BYTE> candidate;
+        check(!fasticc::ExtractEmbeddedRawPreview(fixture.wstring(), 640u, candidate,
+            [&] { return ++cancellationChecks >= 20u; }) && candidate.empty() && cancellationChecks >= 20u,
+            L"cancellation reaches structured JPEG entropy traversal before completion");
+        std::vector<BYTE> retry;
+        UINT retryEdge = 0u, retryOrientation = 0u;
+        check(fasticc::ExtractEmbeddedRawPreview((root / L"alias.ARW").wstring(), 720u,
+            retry, {}, &retryEdge, &retryOrientation) && retry == realPreview &&
+            retryEdge == edge && retryOrientation == orientation,
+            L"real preview bytes and orientation remain unchanged after cancellation");
+        IWICImagingFactory* thumbnailFactory = nullptr;
+        const auto factoryHr = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+            CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&thumbnailFactory));
+        std::shared_ptr<DecodedImage> thumbnail;
+        const auto thumbHr = SUCCEEDED(factoryHr) ? DecodeEmbeddedThumbnailForFastBrowse(
+            thumbnailFactory, (root / L"alias.jpg").wstring(), 720u, thumbnail) : factoryHr;
+        check(SUCCEEDED(thumbHr) && thumbnail &&
+            ((thumbnail->width == 160u && thumbnail->height == 106u) ||
+             (thumbnail->width == 106u && thumbnail->height == 160u)) &&
+            thumbnail->sourceWidth != 0u && thumbnail->sourceHeight != 0u &&
+            thumbnail->srgbPixels.size() == static_cast<std::size_t>(thumbnail->width) * thumbnail->height * 4u,
+            L"real Sony WIC EXIF path crops the seven-pixel bars without losing source dimensions");
+        if (thumbnail) fasticc::AppendDiagnosticLog(L"RAW_EXTRACTION_TEST",
+            L"thumbnail=" + std::to_wstring(thumbnail->width) + L"x" + std::to_wstring(thumbnail->height) +
+            L" source=" + std::to_wstring(thumbnail->sourceWidth) + L"x" + std::to_wstring(thumbnail->sourceHeight));
+
+        // Exercise the Explorer-cache repair seam with the real JPEG's WIC
+        // thumbnail, without asking Shell for a cache entry or touching the
+        // source file. CreateOrientedSourceFromSource gives this test the same
+        // already-oriented thumbnail pixels that the Shell cache path consumes.
+        const auto aliasJpeg = (root / L"alias.jpg").wstring();
+        const auto aliasIdentityBeforeCacheRepair = QueryFileIdentity(aliasJpeg);
+        IWICBitmapDecoder* cacheDecoder = nullptr;
+        IWICBitmapFrameDecode* cacheFrame = nullptr;
+        IWICBitmapSource* cacheThumbnail = nullptr;
+        IWICBitmapSource* cacheOriented = nullptr;
+        IWICBitmapSource* cacheConverter = nullptr;
+        UINT cacheWidth = 0u;
+        UINT cacheHeight = 0u;
+        std::vector<BYTE> cachePixels;
+        HRESULT cacheHr = factoryHr;
+        if (SUCCEEDED(cacheHr) && thumbnailFactory) {
+            cacheHr = thumbnailFactory->CreateDecoderFromFilename(
+                aliasJpeg.c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand, &cacheDecoder);
+        }
+        if (SUCCEEDED(cacheHr) && cacheDecoder) cacheHr = cacheDecoder->GetFrame(0u, &cacheFrame);
+        if (SUCCEEDED(cacheHr) && cacheFrame) cacheHr = cacheFrame->GetThumbnail(&cacheThumbnail);
+        if ((FAILED(cacheHr) || !cacheThumbnail) && cacheDecoder) {
+            SafeRelease(cacheThumbnail);
+            cacheHr = cacheDecoder->GetThumbnail(&cacheThumbnail);
+        }
+        if (SUCCEEDED(cacheHr) && cacheThumbnail && cacheFrame) {
+            cacheHr = CreateOrientedSourceFromSource(
+                thumbnailFactory, cacheFrame, cacheThumbnail, &cacheOriented);
+        }
+        if (SUCCEEDED(cacheHr) && cacheOriented) cacheHr = cacheOriented->GetSize(&cacheWidth, &cacheHeight);
+        if (SUCCEEDED(cacheHr) && cacheOriented) {
+            cacheHr = CreatePbgraConverter(thumbnailFactory, cacheOriented, &cacheConverter);
+        }
+        if (SUCCEEDED(cacheHr) && cacheConverter && cacheWidth > 0u && cacheHeight > 0u) {
+            cacheHr = CopyPixelsToVector(
+                cacheConverter, cacheWidth, cacheHeight, cachePixels);
+        }
+        const bool cacheSourceReady = SUCCEEDED(cacheHr) && cacheWidth > 0u && cacheHeight > 0u &&
+            cachePixels.size() == static_cast<std::size_t>(cacheWidth) * cacheHeight * 4u;
+        const auto cacheOriginalPixels = cachePixels;
+        const UINT cacheOriginalWidth = cacheWidth;
+        const UINT cacheOriginalHeight = cacheHeight;
+        const bool cacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+        const bool cacheShape = (cacheWidth == 160u && cacheHeight == 106u) ||
+            (cacheWidth == 106u && cacheHeight == 160u);
+        const bool cacheNativeShape = (cacheOriginalWidth == 160u && cacheOriginalHeight == 120u) ||
+            (cacheOriginalWidth == 120u && cacheOriginalHeight == 160u);
+        check(cacheSourceReady && cacheNativeShape && cacheCrop && cacheShape &&
+            cachePixels.size() == static_cast<std::size_t>(cacheWidth) * cacheHeight * 4u,
+            L"real WIC oriented thumbnail repairs the Explorer-cache payload to 160x106 or 106x160");
+
+        const auto repairedPixels = cachePixels;
+        const UINT repairedWidth = cacheWidth;
+        const UINT repairedHeight = cacheHeight;
+        const bool secondCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+        check(cacheSourceReady && !secondCacheCrop && cacheWidth == repairedWidth &&
+            cacheHeight == repairedHeight && cachePixels == repairedPixels,
+            L"second cache repair retains the already source-ratio-matched payload");
+
+        std::vector<BYTE> unknownSourcePixels = cacheOriginalPixels;
+        UINT unknownSourceWidth = cacheOriginalWidth;
+        UINT unknownSourceHeight = cacheOriginalHeight;
+        const bool unknownSourceCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
+            thumbnailFactory, L"", unknownSourcePixels, unknownSourceWidth, unknownSourceHeight);
+        check(cacheSourceReady && !unknownSourceCrop && unknownSourceWidth == cacheOriginalWidth &&
+            unknownSourceHeight == cacheOriginalHeight && unknownSourcePixels == cacheOriginalPixels,
+            L"unknown source metadata retains the original cache payload");
+
+        std::vector<BYTE> darkPixels(cacheOriginalPixels.size(), 0u);
+        for (std::size_t pixel = 3u; pixel < darkPixels.size(); pixel += 4u) darkPixels[pixel] = 255u;
+        const auto darkOriginalPixels = darkPixels;
+        UINT darkWidth = cacheOriginalWidth;
+        UINT darkHeight = cacheOriginalHeight;
+        const bool darkCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
+            thumbnailFactory, aliasJpeg, darkPixels, darkWidth, darkHeight);
+        check(cacheSourceReady && !darkCrop && darkWidth == cacheOriginalWidth &&
+            darkHeight == cacheOriginalHeight && darkPixels == darkOriginalPixels,
+            L"pure-dark cache payload retains its original geometry and pixels");
+
+        std::vector<BYTE> cancelledCachePixels = cacheOriginalPixels;
+        UINT cancelledCacheWidth = cacheOriginalWidth;
+        UINT cancelledCacheHeight = cacheOriginalHeight;
+        const bool cancelledCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
+            thumbnailFactory, aliasJpeg, cancelledCachePixels, cancelledCacheWidth,
+            cancelledCacheHeight, [] { return true; });
+        check(cacheSourceReady && !cancelledCacheCrop && cancelledCacheWidth == cacheOriginalWidth &&
+            cancelledCacheHeight == cacheOriginalHeight && cancelledCachePixels == cacheOriginalPixels,
+            L"cache repair cancellation preserves the original payload");
+
+        const auto aliasIdentityAfterCacheRepair = QueryFileIdentity(aliasJpeg);
+        check(aliasIdentityBeforeCacheRepair.valid && aliasIdentityAfterCacheRepair.valid &&
+            SameFileIdentity(aliasIdentityBeforeCacheRepair, aliasIdentityAfterCacheRepair),
+            L"cache repair leaves the real JPEG source identity unchanged");
+        fasticc::AppendDiagnosticLog(L"RAW_EXTRACTION_TEST",
+            L"cache=" + std::to_wstring(cacheWidth) + L"x" + std::to_wstring(cacheHeight) +
+            L" crop=" + std::to_wstring(cacheCrop ? 1 : 0));
+        SafeRelease(cacheConverter);
+        SafeRelease(cacheOriented);
+        SafeRelease(cacheThumbnail);
+        SafeRelease(cacheFrame);
+        SafeRelease(cacheDecoder);
+        SafeRelease(thumbnailFactory);
+        fasticc::AppendDiagnosticLog(L"RAW_EXTRACTION_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures) + L" checks=" + std::to_wstring(checks));
+        return failures;
+    }
+
+    int RunControlledPairedDeleteSafetyTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        wchar_t rootText[32768]{};
+        const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText);
+        const auto display = (root / L"alias.jpg").wstring();
+        const auto raw = (root / L"alias.ARW").wstring();
+        if (!QueryFileIdentity(display).valid || !QueryFileIdentity(raw).valid) return -1;
+        struct DialogCapture {
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = false; }
+        } capture;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto full = fasticc::ScanImageFolder(display, true, fasticc::BrowseSortMode::NameAscending);
+        photoAssets_ = full.assets;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> capturedMembers;
+        const auto paths = PhotoAssetPaths(display, &capturedMembers);
+        check(paths.size() == 2u && capturedMembers.size() == 2u && capturedMembers[1].second.valid,
+            L"actual full scan unique real JPG RAW pair carries captured member identities");
+        const auto fast = fasticc::ScanImageFolderNavigationList(display, true, fasticc::BrowseSortMode::NameAscending);
+        photoAssets_ = fast.assets;
+        check(PhotoAssetPaths(display).empty(), L"provisional pair cannot authorize delete without full member identity");
+        photoAssets_ = full.assets;
+        for (auto& asset : photoAssets_) if (asset.displayPath == display) asset.casePolicy = fasticc::PathCasePolicy::Unknown;
+        check(PhotoAssetPaths(display).empty(), L"unknown or changed snapshot policy refuses paired delete");
+        photoAssets_ = full.assets;
+        const auto originalDisplay = QueryFileIdentity(display);
+        const auto originalRaw = QueryFileIdentity(raw);
+        const auto deleteGenerationBefore = deletePhotoGeneration_.load(std::memory_order_acquire);
+        const auto deletedUndoCountBefore = deletedAssetUndoStack_.size();
+        const auto recipePendingBefore = recipeSave_.PendingCount();
+        struct DeleteStateSnapshot {
+            bool sessionActive = false;
+            std::vector<fasticc::DocumentSession::HistoryItem> sessionHistory;
+            std::size_t sessionHistoryIndex = 0u;
+            std::uint64_t sessionRevision = 0u;
+            std::uint64_t sessionSavedRevision = 0u;
+            std::uint64_t sessionNode = 0u;
+            std::uint64_t sessionStateVersion = 0u;
+            bool sessionDirty = false;
+            WorkspaceMode workspaceMode = WorkspaceMode::Normal;
+            bool editWorkspaceActive = false;
+            fasticc::EditTool editTool = fasticc::EditTool::None;
+            bool dirty = false;
+            bool autoSave = false;
+            bool chromaMode = false;
+            bool chromaPending = false;
+            bool chromaBusy = false;
+            bool chromaSessionChanged = false;
+            bool ocrBusy = false;
+            bool ocrVisible = false;
+            bool ocrSplitWorkspace = false;
+            std::size_t undoCount = 0u;
+            std::size_t redoCount = 0u;
+            std::size_t deletedUndoCount = 0u;
+            std::size_t backupCount = 0u;
+            unsigned int recipePendingCount = 0u;
+            std::size_t recipeFailedCount = 0u;
+            bool recipeDrainPending = false;
+            bool editSaveBusy = false;
+            bool editCommitBusy = false;
+            unsigned int activeFileCommitCount = 0u;
+            std::uint64_t deleteGeneration = 0u;
+            std::uint64_t deletedUndoGeneration = 0u;
+            bool deleteBusy = false;
+            bool deletedUndoBusy = false;
+            std::size_t currentIndex = 0u;
+            std::wstring currentSource;
+            std::wstring displayedSourcePath;
+            FileIdentityRecord displayedSourceIdentity{};
+            FileIdentityRecord displayIdentity{};
+            FileIdentityRecord rawIdentity{};
+        };
+        const auto countUndoBackups = [&]() {
+            std::size_t count = 0u;
+            for (const auto& snapshot : undoStack_) if (!snapshot.backupPath.empty()) ++count;
+            for (const auto& snapshot : redoStack_) if (!snapshot.backupPath.empty()) ++count;
+            for (const auto& record : deletedAssetUndoStack_) {
+                for (const auto& file : record.files) if (!file.second.empty()) ++count;
+            }
+            return count;
+        };
+        const auto captureDeleteState = [&]() {
+            DeleteStateSnapshot snapshot;
+            const auto& session = editWorkspaceRuntime_.Session();
+            snapshot.sessionActive = session.Active();
+            snapshot.sessionHistory = session.History();
+            snapshot.sessionHistoryIndex = session.CurrentHistoryIndex();
+            snapshot.sessionRevision = session.Revision();
+            snapshot.sessionSavedRevision = session.SavedRevision();
+            snapshot.sessionNode = session.CurrentHistoryNodeId();
+            snapshot.sessionStateVersion = session.CurrentHistoryStateVersion();
+            snapshot.sessionDirty = session.HasUnsavedChanges();
+            snapshot.workspaceMode = workspaceMode_;
+            snapshot.editWorkspaceActive = editWorkspaceRuntime_.Active();
+            snapshot.editTool = editActiveTool_;
+            snapshot.dirty = dirty_;
+            snapshot.autoSave = settings_.autoSaveEdits;
+            snapshot.chromaMode = IsChromaMode();
+            snapshot.chromaPending = HasPendingChromaAction();
+            snapshot.chromaBusy = chromaBusy_;
+            snapshot.chromaSessionChanged = chromaSessionChanged_;
+            snapshot.ocrBusy = ocrBusy_;
+            snapshot.ocrVisible = ocrOverlay_.IsVisible();
+            snapshot.ocrSplitWorkspace = ocrOverlay_.UsesSplitWorkspace();
+            snapshot.undoCount = undoStack_.size();
+            snapshot.redoCount = redoStack_.size();
+            snapshot.deletedUndoCount = deletedAssetUndoStack_.size();
+            snapshot.backupCount = countUndoBackups();
+            snapshot.recipePendingCount = recipeSave_.PendingCount();
+            snapshot.recipeFailedCount = recipeSave_.FailedSaveCount();
+            snapshot.recipeDrainPending = recipeSave_.HasDrainPostAction();
+            snapshot.editSaveBusy = editWorkspaceRuntime_.SaveBusy();
+            snapshot.editCommitBusy = editCommitCoordinator_.Active();
+            snapshot.activeFileCommitCount = activeFileCommitCount_.load(std::memory_order_acquire);
+            snapshot.deleteGeneration = deletePhotoGeneration_.load(std::memory_order_acquire);
+            snapshot.deletedUndoGeneration = deletedAssetUndoGeneration_.load(std::memory_order_acquire);
+            snapshot.deleteBusy = deletePhotoBusy_;
+            snapshot.deletedUndoBusy = deletedAssetUndoBusy_;
+            snapshot.currentIndex = currentIndex_;
+            snapshot.currentSource = CurrentSourcePath();
+            snapshot.displayedSourcePath = displayedSourceIdentityPath_;
+            snapshot.displayedSourceIdentity = displayedSourceIdentity_;
+            snapshot.displayIdentity = QueryFileIdentity(display);
+            snapshot.rawIdentity = QueryFileIdentity(raw);
+            return snapshot;
+        };
+        const auto sameHistory = [](const auto& left, const auto& right) {
+            if (left.size() != right.size()) return false;
+            for (std::size_t index = 0u; index < left.size(); ++index) {
+                if (left[index].label != right[index].label ||
+                    left[index].revision != right[index].revision ||
+                    left[index].historyNodeId != right[index].historyNodeId) return false;
+            }
+            return true;
+        };
+        const auto sameIdentity = [](const FileIdentityRecord& left,
+                                     const FileIdentityRecord& right) {
+            return (!left.valid && !right.valid) || SameFileIdentity(left, right);
+        };
+        const auto sameDeleteState = [&](const DeleteStateSnapshot& before,
+                                         const DeleteStateSnapshot& after) {
+            return before.sessionActive == after.sessionActive &&
+                sameHistory(before.sessionHistory, after.sessionHistory) &&
+                before.sessionHistoryIndex == after.sessionHistoryIndex &&
+                before.sessionRevision == after.sessionRevision &&
+                before.sessionSavedRevision == after.sessionSavedRevision &&
+                before.sessionNode == after.sessionNode &&
+                before.sessionStateVersion == after.sessionStateVersion &&
+                before.sessionDirty == after.sessionDirty &&
+                before.workspaceMode == after.workspaceMode &&
+                before.editWorkspaceActive == after.editWorkspaceActive &&
+                before.editTool == after.editTool && before.dirty == after.dirty &&
+                before.autoSave == after.autoSave && before.chromaMode == after.chromaMode &&
+                before.chromaPending == after.chromaPending && before.chromaBusy == after.chromaBusy &&
+                before.chromaSessionChanged == after.chromaSessionChanged &&
+                before.ocrBusy == after.ocrBusy && before.ocrVisible == after.ocrVisible &&
+                before.ocrSplitWorkspace == after.ocrSplitWorkspace &&
+                before.undoCount == after.undoCount && before.redoCount == after.redoCount &&
+                before.deletedUndoCount == after.deletedUndoCount &&
+                before.backupCount == after.backupCount &&
+                before.recipePendingCount == after.recipePendingCount &&
+                before.recipeFailedCount == after.recipeFailedCount &&
+                before.recipeDrainPending == after.recipeDrainPending &&
+                before.editSaveBusy == after.editSaveBusy &&
+                before.editCommitBusy == after.editCommitBusy &&
+                before.activeFileCommitCount == after.activeFileCommitCount &&
+                before.deleteGeneration == after.deleteGeneration &&
+                before.deletedUndoGeneration == after.deletedUndoGeneration &&
+                before.deleteBusy == after.deleteBusy &&
+                before.deletedUndoBusy == after.deletedUndoBusy &&
+                before.currentIndex == after.currentIndex &&
+                before.currentSource == after.currentSource &&
+                before.displayedSourcePath == after.displayedSourcePath &&
+                sameIdentity(before.displayedSourceIdentity, after.displayedSourceIdentity) &&
+                sameIdentity(before.displayIdentity, after.displayIdentity) &&
+                sameIdentity(before.rawIdentity, after.rawIdentity);
+        };
+        const auto savedAutoSave = settings_.autoSaveEdits;
+        const auto savedWorkspaceMode = workspaceMode_;
+        const auto savedChromaSample = chromaSample_;
+        const auto savedChromaPendingPreview = chromaPendingPreview_;
+        const bool savedChromaBusy = chromaBusy_;
+        const bool savedChromaSessionChanged = chromaSessionChanged_;
+        const bool savedChromaSessionUsesDocument = chromaSessionUsesDocument_;
+        const bool savedOcrBusy = ocrBusy_;
+        const bool savedDirty = dirty_;
+        const auto savedPendingThumbnailDeletePresentation = pendingThumbnailDeletePresentation_;
+        for (int entry = 0; entry < 3; ++entry) {
+            for (int dirtyState = 0; dirtyState < 2; ++dirtyState) {
+                for (int autoSaveState = 0; autoSaveState < 2; ++autoSaveState) {
+                    for (int modalState = 0; modalState < 4; ++modalState) {
+                        const bool chromaPending = (modalState & 1) != 0;
+                        const bool ocrActive = (modalState & 2) != 0;
+                        photoAssets_ = full.assets;
+                        settings_.autoSaveEdits = autoSaveState != 0;
+                        dirty_ = dirtyState != 0;
+                        workspaceMode_ = chromaPending ? WorkspaceMode::Chroma : WorkspaceMode::Normal;
+                        chromaSample_ = chromaPending ? fasticc::ChromaKeySample{32u, 64u, 96u, true} :
+                            fasticc::ChromaKeySample{};
+                        chromaPendingPreview_ = chromaPending ? currentImage_ : nullptr;
+                        chromaBusy_ = false;
+                        chromaSessionChanged_ = chromaPending;
+                        chromaSessionUsesDocument_ = false;
+                        ocrBusy_ = ocrActive;
+                        pendingThumbnailDeletePresentation_.reset();
+                        const auto before = captureDeleteState();
+                        const bool admitted = DeletePhotoAsset(display, false, entry == 2 ? 0 : -1,
+                            CompareRole::Original, entry == 1, &originalDisplay);
+                        const auto after = captureDeleteState();
+                        const bool sourceIdentitiesUnchanged =
+                            sameIdentity(originalDisplay, QueryFileIdentity(display)) &&
+                            sameIdentity(originalRaw, QueryFileIdentity(raw)) &&
+                            sameIdentity(before.displayIdentity, after.displayIdentity) &&
+                            sameIdentity(before.rawIdentity, after.rawIdentity);
+                        const bool unchanged = !admitted && sameDeleteState(before, after) &&
+                            sourceIdentitiesUnchanged && !deletePhotoBusy_ &&
+                            deletePhotoGeneration_.load(std::memory_order_acquire) == deleteGenerationBefore &&
+                            deletedAssetUndoStack_.size() == deletedUndoCountBefore &&
+                            recipeSave_.PendingCount() == recipePendingBefore;
+                        const std::wstring label =
+                            std::wstring(entry == 0 ? L"ordinary" : entry == 1 ? L"thumbnail" : L"Compare") +
+                            L" delete rejects dirty=" + std::to_wstring(dirtyState) +
+                            L" autoSave=" + std::to_wstring(autoSaveState) +
+                            L" chromaPending=" + std::to_wstring(chromaPending ? 1 : 0) +
+                            L" ocrActive=" + std::to_wstring(ocrActive ? 1 : 0) +
+                            L" before any side effect";
+                        if (!unchanged) ++failures;
+                        fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST",
+                            std::wstring(unchanged ? L"PASS " : L"FAIL ") + label);
+                        settings_.autoSaveEdits = savedAutoSave;
+                        dirty_ = savedDirty;
+                        workspaceMode_ = savedWorkspaceMode;
+                        chromaSample_ = savedChromaSample;
+                        chromaPendingPreview_ = savedChromaPendingPreview;
+                        chromaBusy_ = savedChromaBusy;
+                        chromaSessionChanged_ = savedChromaSessionChanged;
+                        chromaSessionUsesDocument_ = savedChromaSessionUsesDocument;
+                        ocrBusy_ = savedOcrBusy;
+                        pendingThumbnailDeletePresentation_ = savedPendingThumbnailDeletePresentation;
+                    }
+                }
+            }
+        }
+        settings_.autoSaveEdits = savedAutoSave;
+        dirty_ = savedDirty;
+        workspaceMode_ = savedWorkspaceMode;
+        chromaSample_ = savedChromaSample;
+        chromaPendingPreview_ = savedChromaPendingPreview;
+        chromaBusy_ = savedChromaBusy;
+        chromaSessionChanged_ = savedChromaSessionChanged;
+        chromaSessionUsesDocument_ = savedChromaSessionUsesDocument;
+        ocrBusy_ = savedOcrBusy;
+        pendingThumbnailDeletePresentation_ = savedPendingThumbnailDeletePresentation;
+        photoAssets_ = full.assets;
+        // A rename of this test-owned RAW invalidates the old scan. Neither
+        // path selection nor the already captured preparation request may adopt
+        // the new occupant at the old path.
+        const auto movedRaw = (root / L"alias-original.ARW").wstring();
+        const auto ownedRaw = QueryFileIdentity(raw);
+        check(fasticc::FileCommitTransaction::PublishNew(raw, movedRaw, &ownedRaw).committed,
+            L"self-owned RAW moved for snapshot replacement test");
+        HANDLE foreign = CreateFileW(raw.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const char bytes[] = "foreign RAW snapshot occupant";
+        DWORD written = 0u;
+        const bool created = foreign != INVALID_HANDLE_VALUE &&
+            WriteFile(foreign, bytes, sizeof(bytes), &written, nullptr) && written == sizeof(bytes);
+        if (foreign != INVALID_HANDLE_VALUE) CloseHandle(foreign);
+        photoAssets_ = full.assets;
+        check(created && PhotoAssetPaths(display).empty(), L"actual RAW replacement invalidates paired path snapshot");
+        DeletedAssetUndoRecord preparation;
+        check(!PrepareDeletedAssetUndoRecord(paths, display, false, preparation, &originalDisplay,
+                nullptr, {}, &capturedMembers) && QueryFileIdentity(raw).fileSize == sizeof(bytes) &&
+                QueryFileIdentity(movedRaw).valid,
+            L"actual queued member preparation rejects RAW swap after path selection");
+        InvalidateCachedPaths({raw});
+        check(PhotoAssetPaths(display).empty(), L"watcher invalidation cannot reuse stale paired delete identity");
+        fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledEditorDetectionTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !displayedSourceIdentity_.valid) return -1;
         int failures = 0;
@@ -152,6 +791,598 @@
         return failures;
     }
 
+    int RunControlledLongCommitShutdownTest() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText);
+        const auto original = (root / L"slow-original.png").wstring();
+        const auto stage = (root / L"slow-stage.png").wstring();
+        std::wstring error;
+        FileIdentityRecord originalIdentity{}, stagedIdentity{};
+        if (!SaveImageToChosenPath(*currentImage_, original, GUID_ContainerFormatPng, {}, &error,
+                wicFactory_, nullptr, {}, nullptr, -1, false, 0u, {}, &originalIdentity) ||
+            FAILED(EncodeImageToFile(stage, GUID_ContainerFormatPng, *currentImage_, 95, {},
+                wicFactory_, false, 0u, &stagedIdentity))) return -1;
+        auxiliaryThreads_.emplace_back([this, original, stage, originalIdentity, stagedIdentity] {
+            std::wstring failure;
+            FileIdentityRecord committed{};
+            const bool ok = ReplaceOriginalFile(original, stage, false, &failure,
+                &originalIdentity, &committed, &stagedIdentity);
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_SHUTDOWN", L"COMPLETE committed=" +
+                std::to_wstring(ok ? 1 : 0) + L" identity=" + std::to_wstring(committed.fileIndex) +
+                L" active=" + std::to_wstring(activeFileCommitCount_.load()) + L" error=" + failure);
+        });
+        fasticc::AppendDiagnosticLog(L"FILE_SAFETY_SHUTDOWN", L"START production ReplaceOriginalFile worker");
+        return 0;
+    }
+
+    int RunControlledPostActionIdentityTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            CurrentSourcePath().empty() || editWorkspaceRuntime_.Session().Active()) return -1;
+        struct DialogCapture {
+            bool previous = gControlledFileSafetyDialogCapture;
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = previous; }
+        } capture;
+        const auto source = CurrentSourcePath();
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText, static_cast<DWORD>(std::size(rootText)));
+        if (std::filesystem::path(source).parent_path().lexically_normal() !=
+            std::filesystem::path(rootText).lexically_normal()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"POST_ACTION_IDENTITY_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto companion = (std::filesystem::path(rootText) / L"post-companion.png").wstring();
+        const auto output = (std::filesystem::path(rootText) / L"post-copy.png").wstring();
+        FileIdentityRecord copyIdentity{};
+        check(SaveImageToChosenPath(*currentImage_, companion, GUID_ContainerFormatPng, {}) &&
+            SaveImageToChosenPath(*currentImage_, output, GUID_ContainerFormatPng, {},
+                nullptr, nullptr, nullptr, {}, nullptr, -1, false, 0u, {}, &copyIdentity),
+            L"real source companion and copy fixtures publish through production encoder");
+        const auto initialSource = QueryFileIdentity(source);
+        const auto initialCompanion = QueryFileIdentity(companion);
+        auto action = MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, source);
+        action.deleteSourceMembers = {{source, initialSource}, {companion, initialCompanion}};
+        fasticc::SourceRevisionToken token{source, initialSource, 17u, 19u};
+        unsigned int callbacks = 0u;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> observed;
+        const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>
+            simulate = [&](const auto& members) { ++callbacks; observed = members; };
+        const auto run = [&](const auto& requested, const auto& sourceToken,
+                             const std::wstring& committedPath, const FileIdentityRecord* identity) {
+            const auto authority = postCommitActionAuthority_.Begin();
+            pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                source, std::filesystem::path(source).parent_path().wstring(), {}, 0u, authority};
+            ExecutePostCommitActionIfCurrent(requested, authority, sourceToken,
+                sourceToken.submissionGeneration, sourceToken.sessionRevision, source, committedPath, identity, simulate);
+        };
+        run(action, token, output, &copyIdentity);
+        check(callbacks == 1u && observed.size() == 2u && SamePath(observed.front().first, source) &&
+            SameFileIdentity(observed.front().second, initialSource) &&
+            SameFileIdentity(observed.back().second, initialCompanion) && !pendingThumbnailDeletePresentation_,
+            L"production copy continuation sends captured source pair to explicit local simulation, never output");
+        FileIdentityRecord committedSource{};
+        check(SaveImageOverPath(*currentImage_, source, false, nullptr, nullptr, nullptr, {},
+                &initialSource, {}, &committedSource), L"trusted in-place transaction returns committed primary identity");
+        run(action, token, source, &committedSource);
+        check(callbacks == 2u && observed.size() == 2u &&
+            SameFileIdentity(observed.front().second, committedSource) &&
+            SameFileIdentity(observed.back().second, initialCompanion),
+            L"production in-place continuation transfers only trusted primary identity and retains companion version");
+        run(action, token, output, &copyIdentity);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_,
+            L"copy continuation refuses replaced source and retires exact presentation");
+        auto malformed = action;
+        malformed.deleteSourceMembers.clear();
+        run(malformed, token, source, &committedSource);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_, L"empty captured source set refuses simulation");
+        auto staleView = action;
+        ++staleView.sourceViewGeneration;
+        run(staleView, token, source, &committedSource);
+        check(callbacks == 2u && !postCommitActionAuthority_.Active(), L"stale view generation cannot execute continuation");
+        FileIdentityRecord changedCompanion{};
+        check(SaveImageOverPath(*currentImage_, companion, false, nullptr, nullptr, nullptr, {},
+                &initialCompanion, {}, &changedCompanion), L"owned companion replacement fixture");
+        run(action, token, source, &committedSource);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_, L"changed companion refuses entire captured set");
+        const auto oldAuthority = postCommitActionAuthority_.Begin();
+        const auto newAuthority = postCommitActionAuthority_.Begin();
+        pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{source, {}, {}, 0u, newAuthority};
+        ExecutePostCommitActionIfCurrent(action, oldAuthority, token, 19u, 17u, source, source, &committedSource, simulate);
+        check(callbacks == 2u && postCommitActionAuthority_.Matches(newAuthority) &&
+            pendingThumbnailDeletePresentation_ && pendingThumbnailDeletePresentation_->authority == newAuthority,
+            L"old completion preserves newer request and presentation authority");
+        RetirePostCommitActionAuthority(newAuthority);
+
+        fasticc::EditRecipe liveRecipe;
+        liveRecipe.revision = 2319u;
+        editWorkspaceRuntime_.ReplaceRecipe(liveRecipe);
+        dirty_ = true;
+        const auto submission = recipeSave_.BeginSubmission(source, liveRecipe.revision);
+        auto result = std::make_unique<RecipeSaveAsyncResult>();
+        result->sourcePath = source;
+        result->sourceFileIdentity = committedSource;
+        result->sourceToken = {source, committedSource, liveRecipe.revision, submission.generation};
+        result->generation = submission.generation;
+        result->recipeRevision = liveRecipe.revision;
+        result->latestGenerationToken = submission.token;
+        result->recipeSource = currentImage_;
+        result->undoPreview = currentImage_;
+        result->rendered = currentImage_;
+        result->overwriteRequested = true;
+        result->saveSettings = settings_;
+        result->notifyUser = false;
+        action = MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, source);
+        action.deleteSourceMembers = {{source, committedSource}, {companion, changedCompanion}};
+        const auto authority = postCommitActionAuthority_.Begin();
+        check(recipeSave_.AttachPostActionToLatest(source, liveRecipe.revision, action, authority),
+            L"legacy result continuation registers with existing save owner");
+        recipeSave_.EnqueueLatest(std::move(result), [](const auto& left, const auto& right) { return SamePath(left, right); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        std::wstring inPlaceOutput;
+        const bool saved = rendering && SaveRenderedRecipeResult(*rendering, inPlaceOutput, wicFactory_);
+        check(saved && SamePath(inPlaceOutput, source), L"legacy real in-place save reports logical source output");
+        if (rendering) {
+            rendering->outputPath = inPlaceOutput;
+            rendering->diskSaveAttempted = true;
+            rendering->diskSaved = saved;
+            const auto finalIdentity = rendering->committedIdentity;
+            const auto generationBeforeReload = imageLoad_.CurrentGeneration();
+            HandleRecipeSaveReadyResult(rendering.release(), true, simulate);
+            check(saved && callbacks == 3u && imageLoad_.CurrentGeneration() == generationBeforeReload + 1u &&
+                observed.size() == 2u && SameFileIdentity(observed.front().second, finalIdentity) &&
+                SameFileIdentity(observed.back().second, changedCompanion) &&
+                !postCommitActionAuthority_.Active() && recipeSave_.PendingCount() == 0u,
+                L"legacy real completion survives only its own reload and executes exact committed source pair");
+        }
+        check(!fasticc::OperationGate::NativeRecycleAvailable() && QueryFileIdentity(source).valid &&
+            QueryFileIdentity(companion).valid && QueryFileIdentity(output).valid,
+            L"all local simulations preserve files and keep production native recycle unavailable");
+        fasticc::AppendDiagnosticLog(L"POST_ACTION_IDENTITY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledFileSafetyTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            workspaceMode_ != WorkspaceMode::Normal) return -1;
+        struct DialogCapture {
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = false; }
+        } capture;
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText) / L"file-safety";
+        std::filesystem::create_directories(root);
+        int failures = 0;
+        const auto check = [&](bool value, const wchar_t* name) {
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + name);
+        };
+        const auto sentinel = [](const std::wstring& path) {
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            const char bytes[] = "third-party-sentinel";
+            DWORD written = 0u;
+            const bool ok = WriteFile(handle, bytes, sizeof(bytes), &written, nullptr) && written == sizeof(bytes);
+            CloseHandle(handle);
+            return ok;
+        };
+        const auto intact = [](const std::wstring& path) {
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            char bytes[64]{};
+            DWORD read = 0u;
+            const bool ok = ReadFile(handle, bytes, sizeof(bytes), &read, nullptr) &&
+                read == sizeof("third-party-sentinel") && std::memcmp(bytes, "third-party-sentinel", read) == 0;
+            CloseHandle(handle);
+            return ok;
+        };
+        const auto source = currentImage_;
+        const auto realJpeg = (root.parent_path() / L"fruits.jpg").wstring();
+        const auto rotationJpeg = (root / L"rotation.jpg").wstring();
+        const auto realJpegIdentity = QueryFileIdentity(realJpeg);
+        const auto rotationCopy = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+            realJpeg, rotationJpeg, realJpegIdentity);
+        check(rotationCopy.committed, L"real JPEG rotation fixture uses protected copy");
+        if (rotationCopy.committed) {
+            const auto savedFiles = files_;
+            const auto savedIndex = currentIndex_;
+            files_ = {rotationJpeg}; currentIndex_ = 0u;
+            check(RotateCurrentJpegLosslessly(true, &rotationCopy.committedIdentity) &&
+                VerifySavedImageFile(rotationJpeg, source->height, source->width, false,
+                    &GUID_ContainerFormatJpeg, wicFactory_),
+                L"actual JPEG rotation wrapper publishes creator-bound GDI stream with preserved times");
+            files_ = savedFiles; currentIndex_ = savedIndex;
+        }
+        std::wstring error;
+        const auto collision = (root / L"encode-collision.png").wstring();
+        check(sentinel(collision), L"encoding collision fixture");
+        FileIdentityRecord collisionStage{};
+        check(FAILED(EncodeImageToFile(collision, GUID_ContainerFormatPng, *source, 95, {},
+            wicFactory_, false, 0u, &collisionStage)) && !collisionStage.valid && intact(collision),
+            L"creator refuses existing staging object without truncation");
+        const auto target = (root / L"target.png").wstring();
+        check(sentinel(target), L"publish target sentinel fixture");
+        const auto targetIdentity = QueryFileIdentity(target);
+        std::wstring replacedStage;
+        controlledPreparedFileHook_ = [&](const std::wstring& path) {
+            const auto owned = QueryFileIdentity(path);
+            check(fasticc::FileCommitTransaction::DeleteOwnedFile(path, owned) && sentinel(path),
+                L"swap validated staging before actual wrapper publication");
+            replacedStage = path;
+        };
+        check(!SaveImageToChosenPath(*source, target, GUID_ContainerFormatPng, {}, &error,
+            wicFactory_, nullptr, {}, &targetIdentity) && intact(target) && intact(replacedStage),
+            L"save chosen rejects staged swap and preserves both sentinels");
+        controlledPreparedFileHook_ = {};
+        if (!replacedStage.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(replacedStage, QueryFileIdentity(replacedStage));
+        const auto nativeSource = (root / L"native-source.png").wstring();
+        const auto nativeStage = (root / L"native-stage.png").wstring();
+        check(SaveImageToChosenPath(*source, nativeSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"native PNG source created through production encoder");
+        FileIdentityRecord nativeIdentity{};
+        check(SUCCEEDED(RunIsolatedPngReencode(nativeSource, nativeStage, {}, &nativeIdentity)) &&
+            SameFileIdentity(nativeIdentity, QueryFileIdentity(nativeStage)),
+            L"isolated PNG result carries actual creator version through inherited mapping");
+        const auto nativeFinal = (root / L"native-final.png").wstring();
+        check(fasticc::FileCommitTransaction::PublishNew(nativeStage, nativeFinal, &nativeIdentity).committed,
+            L"native PNG transported creator identity publishes exact prepared object");
+        const auto compressionSourceIdentity = QueryFileIdentity(nativeSource);
+        const auto compressionStage = (root / L"compression-stage.png").wstring();
+        FileIdentityRecord compressionIdentity{};
+        check(SUCCEEDED(EncodeImageToFile(compressionStage, GUID_ContainerFormatPng, *source, 95, {},
+                wicFactory_, false, 0u, &compressionIdentity)), L"compression creator fixture");
+        check(fasticc::FileCommitTransaction::DeleteOwnedFile(compressionStage, compressionIdentity) && sentinel(compressionStage),
+            L"compression stage swap fixture");
+        compression_.sourcePath = nativeSource;
+        compression_.finalPath = nativeSource;
+        compression_.temporaryPath = compressionStage;
+        compression_.sourceIdentity = compressionSourceIdentity;
+        compression_.stagedIdentity = compressionIdentity;
+        SetWorkspaceMode(WorkspaceMode::CompressionCompare);
+        ConfirmCompression();
+        check(intact(compressionStage) && SameFileIdentity(compressionSourceIdentity, QueryFileIdentity(nativeSource)),
+            L"real ConfirmCompression refuses foreign staged object without touching source");
+        compression_.Clear();
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        const auto replacementStage = (root / L"compression-replacement-stage.jpg").wstring();
+        const auto replacementFinal = (root / L"compression-replacement-final.jpg").wstring();
+        FileIdentityRecord replacementStageIdentity{};
+        const HRESULT replacementEncodeHr = EncodeImageToFile(
+            replacementStage, GUID_ContainerFormatJpeg, *source, 92, {},
+            wicFactory_, false, 0u, &replacementStageIdentity);
+        check(SUCCEEDED(replacementEncodeHr) && replacementStageIdentity.valid,
+            L"compression replacement creates a creator-bound JPEG stage from the native PNG source");
+        const auto replacementSourceIdentity = QueryFileIdentity(nativeSource);
+        const auto savedCompressionFiles = files_;
+        const auto savedCompressionIndex = currentIndex_;
+        const auto savedCompressionMode = workspaceMode_;
+        if (SUCCEEDED(replacementEncodeHr) && replacementStageIdentity.valid &&
+            replacementSourceIdentity.valid) {
+            files_ = {nativeSource};
+            currentIndex_ = 0u;
+            compression_.sourcePath = nativeSource;
+            compression_.finalPath = replacementFinal;
+            compression_.temporaryPath = replacementStage;
+            compression_.sourceIdentity = replacementSourceIdentity;
+            compression_.stagedIdentity = replacementStageIdentity;
+            workspaceMode_ = WorkspaceMode::CompressionCompare;
+            ConfirmCompression();
+            const auto replacementFinalIdentity = QueryFileIdentity(replacementFinal);
+            const auto replacementSourceAfter = QueryFileIdentity(nativeSource);
+            const auto replacementSnapshot = std::find_if(
+                undoStack_.rbegin(), undoStack_.rend(), [&](const EditSnapshot& item) {
+                    return SamePath(item.originalPath, nativeSource) &&
+                        SamePath(item.replacementPath, replacementFinal);
+                });
+            check(replacementFinalIdentity.valid &&
+                VerifySavedImageFile(replacementFinal, source->width, source->height, false,
+                    &GUID_ContainerFormatJpeg, wicFactory_) &&
+                GetFileAttributesW(replacementStage.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                SameFileIdentity(replacementSourceIdentity, replacementSourceAfter),
+                L"different-format ConfirmCompression publishes the JPEG and preserves the PNG source identity");
+            check(replacementSnapshot != undoStack_.rend() &&
+                replacementSnapshot->backupPath.empty() &&
+                SamePath(replacementSnapshot->replacementPath, replacementFinal) &&
+                replacementSnapshot->removeReplacementOnUndo &&
+                !replacementSnapshot->originalRemovedByCommit &&
+                replacementSnapshot->committedIdentity.valid,
+                L"different-format ConfirmCompression retains replacement-only Undo without a source checkpoint");
+            HANDLE heldReplacement = CreateFileW(replacementFinal.c_str(), GENERIC_READ,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(heldReplacement != INVALID_HANDLE_VALUE, L"owned output lock fixture for replacement-only Undo");
+            UndoLastEdit();
+            check(QueryFileIdentity(replacementFinal).valid &&
+                std::any_of(undoStack_.begin(), undoStack_.end(), [&](const EditSnapshot& item) {
+                    return SamePath(item.replacementPath, replacementFinal) && item.removeReplacementOnUndo;
+                }) && SameFileIdentity(replacementSourceIdentity, QueryFileIdentity(nativeSource)),
+                L"busy generated output retains exact Undo ownership and both original files for retry");
+            if (heldReplacement != INVALID_HANDLE_VALUE) CloseHandle(heldReplacement);
+            const auto retryDeadline = GetTickCount64() + 10000u;
+            while (QueryFileIdentity(replacementFinal).valid && GetTickCount64() < retryDeadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                UndoLastEdit();
+                Sleep(5u);
+            }
+            check(!QueryFileIdentity(replacementFinal).valid &&
+                SameFileIdentity(replacementSourceIdentity, QueryFileIdentity(nativeSource)),
+                L"real replacement-only Undo removes generated JPEG and preserves retained PNG identity");
+        } else {
+            compression_.Clear();
+        }
+        files_ = savedCompressionFiles;
+        currentIndex_ = savedCompressionIndex;
+        workspaceMode_ = savedCompressionMode;
+        const auto recipeSourceJpeg = (root / L"recipe-alpha-source.jpg").wstring();
+        check(SaveImageToChosenPath(*source, recipeSourceJpeg, GUID_ContainerFormatJpeg, {}, &error,
+            wicFactory_), L"recipe conversion creates a real JPEG source fixture");
+        const auto recipeSourceIdentity = QueryFileIdentity(recipeSourceJpeg);
+        const auto alphaRendered = std::make_shared<DecodedImage>(*source);
+        alphaRendered->width = 2u;
+        alphaRendered->height = 2u;
+        alphaRendered->sourceWidth = 2u;
+        alphaRendered->sourceHeight = 2u;
+        alphaRendered->outputWidth = 0u;
+        alphaRendered->outputHeight = 0u;
+        alphaRendered->animationSrgbFrames.clear();
+        alphaRendered->animationDisplayFrames.clear();
+        alphaRendered->animationDelaysMs.clear();
+        alphaRendered->srgbPixels = {
+            255u, 0u, 0u, 128u, 0u, 255u, 0u, 255u,
+            0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u};
+        alphaRendered->displayPixels = alphaRendered->srgbPixels;
+        const std::uint64_t recipeRevision = 2301u;
+        const auto recipeAuthority = recipeSave_.BeginSubmission(recipeSourceJpeg, recipeRevision);
+        auto recipeResult = std::make_unique<RecipeSaveAsyncResult>();
+        recipeResult->sourcePath = recipeSourceJpeg;
+        recipeResult->sourceFileIdentity = recipeSourceIdentity;
+        recipeResult->sourceToken = {
+            recipeSourceJpeg, recipeSourceIdentity, recipeRevision, recipeAuthority.generation};
+        recipeResult->generation = recipeAuthority.generation;
+        recipeResult->recipeRevision = recipeRevision;
+        recipeResult->latestGenerationToken = recipeAuthority.token;
+        recipeResult->recipeSource = std::make_shared<DecodedImage>(*source);
+        recipeResult->undoPreview = recipeResult->recipeSource;
+        recipeResult->rendered = alphaRendered;
+        recipeResult->overwriteRequested = true;
+        recipeResult->saveSettings = settings_;
+        recipeResult->saveSettings.overwriteOriginal = true;
+        recipeResult->saveSettings.replaceSourceAfterFormatChange = true;
+        recipeSave_.EnqueueLatest(std::move(recipeResult),
+            [](const auto& left, const auto& right) { return SamePath(left, right); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        std::wstring recipeOutput;
+        const bool recipeSaved = rendering && SaveRenderedRecipeResult(
+            *rendering, recipeOutput, wicFactory_, &rendering->saveSettings);
+        const auto recipeOutputIdentity = recipeOutput.empty()
+            ? FileIdentityRecord{} : QueryFileIdentity(recipeOutput);
+        const auto recipeSourceAfter = QueryFileIdentity(recipeSourceJpeg);
+        const bool retainedWarning = rendering &&
+            rendering->warning.find(L"已保存") != std::wstring::npos &&
+            rendering->warning.find(L"已保留") != std::wstring::npos;
+        check(recipeSaved && !recipeOutput.empty() && recipeOutputIdentity.valid &&
+            VerifySavedImageFile(recipeOutput, alphaRendered->width, alphaRendered->height, true,
+                &GUID_ContainerFormatPng, wicFactory_) &&
+            SameFileIdentity(recipeSourceIdentity, recipeSourceAfter),
+            L"real recipe format conversion publishes verified alpha PNG output and preserves JPEG source identity");
+        check(rendering && rendering->backupPath.empty() && retainedWarning &&
+            !rendering->sourceRecycledAfterConversion,
+            L"recipe format conversion retains source when native recycle capability is unavailable");
+        const auto recipeAccounted = recipeSave_.AccountCompletion(
+            recipeSourceJpeg, recipeAuthority.generation, recipeRevision);
+        check(recipeAccounted.accounted && recipeAccounted.remaining == 0u,
+            L"real recipe conversion completion clears its exact pending request");
+        const auto original = (root / L"ordinary-undo.png").wstring();
+        check(SaveImageToChosenPath(*source, original, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"ordinary Undo source created through production save");
+        FileIdentityRecord afterBackup{};
+        const auto backup = CreateUndoBackup(original, &afterBackup);
+        check(!backup.empty() && OwnedCheckpointIdentity(backup).valid, L"ordinary checkpoint owner retains creator identity");
+        FileIdentityRecord committed{};
+        check(SaveImageToChosenPath(*source, original, GUID_ContainerFormatPng, {}, &error,
+            wicFactory_, nullptr, {}, &afterBackup, -1, false, 0u, {}, &committed), L"ordinary source commit production wrapper");
+        EditSnapshot snapshot;
+        snapshot.actionSequence = ++undoActionSequence_;
+        snapshot.image = source;
+        snapshot.imageMatchesSource = true;
+        snapshot.backupPath = backup;
+        snapshot.backupIdentity = OwnedCheckpointIdentity(backup);
+        snapshot.originalPath = original;
+        snapshot.committedIdentity = committed;
+        undoStack_.push_back(snapshot);
+        UndoLastEdit();
+        check(undoStack_.empty() && QueryFileIdentity(original).valid &&
+            GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"real ordinary Undo restores through identity-bound checkpoint and releases it after success");
+        ClearSnapshotDeque(redoStack_);
+        const auto swappedBackup = CreateUndoBackup(original, &afterBackup);
+        const auto checkpointIdentity = OwnedCheckpointIdentity(swappedBackup);
+        snapshot.backupPath = swappedBackup;
+        snapshot.backupIdentity = checkpointIdentity;
+        snapshot.committedIdentity = afterBackup;
+        check(fasticc::FileCommitTransaction::DeleteOwnedFile(swappedBackup, checkpointIdentity) && sentinel(swappedBackup),
+            L"checkpoint swap fixture");
+        undoStack_.push_back(snapshot);
+        const auto beforeRejectedUndo = QueryFileIdentity(original);
+        UndoLastEdit();
+        check(!undoStack_.empty() && intact(swappedBackup) &&
+            SameFileIdentity(beforeRejectedUndo, QueryFileIdentity(original)),
+            L"real ordinary Undo rejects replaced checkpoint without touching target");
+        ClearEditHistory();
+        check(intact(swappedBackup), L"history cleanup preserves foreign checkpoint occupant");
+        const auto deleted = (root / L"deleted-only-image.png").wstring();
+        check(SaveImageToChosenPath(*source, deleted, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"deleted Undo local source fixture");
+        DeletedAssetUndoRecord record;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> sourceIdentities;
+        check(PrepareDeletedAssetUndoRecord({deleted}, deleted, true, record, nullptr, &sourceIdentities),
+            L"production deleted record preparation");
+        const auto deletedCheckpoint = record.files.empty() ? std::wstring{} : record.files.front().second;
+        check(!sourceIdentities.empty() && fasticc::FileCommitTransaction::DeleteOwnedFile(deleted, sourceIdentities.front().second),
+            L"self-owned project fixture deletion simulation");
+        PushDeletedAssetUndoRecord(std::move(record));
+        check(UndoLastDeletedAsset(), L"real deleted Undo worker admitted");
+        const auto started = GetTickCount64();
+        while (deletedAssetUndoBusy_ && GetTickCount64() - started < 10000u) {
+            DrainUndeliveredRecipeSaves(false);
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message); DispatchMessageW(&message);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(!deletedAssetUndoBusy_ && QueryFileIdentity(deleted).valid &&
+            !folderBrowse_.PendingFolderPath().empty() && SamePath(folderBrowse_.PendingFolderPath(), deleted),
+            L"delete only image then real Undo retains refresh target after cleanup");
+        check(GetFileAttributesW(deletedCheckpoint.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"deleted Undo checkpoint released only after verified restoration");
+        const bool nativeRecycled = MovePathsToRecycleBinWithOwner({original, deleted}, nullptr);
+        const DWORD nativeRecycleError = GetLastError();
+        check(!nativeRecycled && nativeRecycleError == ERROR_NOT_SUPPORTED &&
+            QueryFileIdentity(original).valid && QueryFileIdentity(deleted).valid,
+            L"native JPG RAW recycle boundary is fail closed T05 BLOCKED");
+        // Produce a durable interrupted recycle simulation in this test root,
+        // then use the actual review menu and existing Undo executor to recover.
+        const auto recoveredSource = (root / L"explicit-recovery.png").wstring();
+        check(SaveImageToChosenPath(*source, recoveredSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"explicit recovery source fixture");
+        const auto recoverySourceIdentity = QueryFileIdentity(recoveredSource);
+        FileIdentityRecord recoveryOccupant{};
+        const auto uncertain = fasticc::FileCommitTransaction::RecycleSource(recoveredSource, &recoverySourceIdentity,
+            [&](const std::wstring&) {
+                const bool created = sentinel(recoveredSource);
+                recoveryOccupant = QueryFileIdentity(recoveredSource);
+                check(created, L"recovery target occupation simulation");
+                return false;
+            });
+        check(!uncertain.recycled && !uncertain.recoveryPath.empty() && intact(recoveredSource),
+            L"uncertain transaction retains durable journal without replacing target occupant");
+        fasticc::FileCommitTransaction::DeleteOwnedFile(recoveredSource, recoveryOccupant);
+        const auto discovered = fasticc::FileCommitTransaction::DiscoverRecovery(root.wstring());
+        const auto discoveredIt = std::find_if(discovered.begin(), discovered.end(), [&](const auto& item) {
+            return SamePath(item.originalPath, recoveredSource) &&
+                item.state == fasticc::FileCommitRecoveryState::OriginalMoved;
+        });
+        check(discoveredIt != discovered.end(), L"durable record discovery identifies actual moved object");
+        if (discoveredIt != discovered.end()) {
+            discoveredRecoveryRecords_ = {*discoveredIt};
+            gControlledFileSafetyRecoveryConsent = true;
+            ReviewRecoveryRecords();
+            gControlledFileSafetyRecoveryConsent = false;
+            const auto recoveryStarted = GetTickCount64();
+            while (deletedAssetUndoBusy_ && GetTickCount64() - recoveryStarted < 10000u) {
+                DrainUndeliveredRecipeSaves(false);
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(!deletedAssetUndoBusy_ && VerifySavedImageFile(recoveredSource, source->width, source->height,
+                    false, &GUID_ContainerFormatPng, wicFactory_) && QueryFileIdentity(uncertain.recoveryPath).valid,
+                L"actual review menu restores through existing Undo worker and retains recovery object");
+            check(GetFileAttributesW(discoveredIt->journalPath.c_str()) == INVALID_FILE_ATTRIBUTES,
+                L"explicit recovery discharges matching journal after verified publication");
+            discoveredRecoveryRecords_.clear();
+        }
+        // Run large reversible preparation through the actual ViewerApp helper.
+        // Logical zero-filled fixtures avoid a giant in-memory allocation.
+        for (const std::uint64_t bytes : {100ull * 1024ull * 1024ull, 1024ull * 1024ull * 1024ull}) {
+            const auto path = (root / (L"large-" + std::to_wstring(bytes) + L".bin")).wstring();
+            HANDLE large = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            LARGE_INTEGER end{}; end.QuadPart = static_cast<LONGLONG>(bytes);
+            const bool ready = large != INVALID_HANDLE_VALUE && SetFilePointerEx(large, end, nullptr, FILE_BEGIN) && SetEndOfFile(large);
+            if (large != INVALID_HANDLE_VALUE) CloseHandle(large);
+            check(ready, L"large project-local fixture allocation");
+            if (!ready) continue;
+            const auto before = QueryFileIdentity(path);
+            FileIdentityRecord sourceAfter{};
+            const auto largeBackup = CreateUndoBackup(path, &sourceAfter, &before);
+            const auto owned = OwnedCheckpointIdentity(largeBackup);
+            check(!largeBackup.empty() && owned.valid && owned.fileSize == bytes &&
+                owned.fileIndex != before.fileIndex && SameFileIdentity(before, sourceAfter),
+                bytes > 100ull * 1024ull * 1024ull ? L"actual 1 GiB independent checkpoint" : L"actual 100 MiB independent checkpoint");
+            DeleteUndoBackupFile(largeBackup);
+            int cancelledChecks = 0;
+            const auto cancelledBackup = CreateUndoBackup(path, nullptr, &before, [&] { return ++cancelledChecks >= 3; });
+            check(cancelledBackup.empty() && cancelledChecks >= 3 && SameFileIdentity(before, QueryFileIdentity(path)),
+                L"production checkpoint cancellation leaves source version unchanged");
+            fasticc::FileCommitTransaction::DeleteOwnedFile(path, before);
+        }
+        // A sparse project-owned file advertises more bytes than this volume
+        // can copy. Exercise the real capacity refusal without filling it.
+        const auto capacityPath = (root / L"capacity-refusal.bin").wstring();
+        ULARGE_INTEGER capacityFree{};
+        HANDLE capacityFile = CreateFileW(capacityPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD sparseBytes = 0;
+        LARGE_INTEGER capacityEnd{};
+        const bool queriedFree = GetDiskFreeSpaceExW(root.c_str(), &capacityFree, nullptr, nullptr) != FALSE;
+        capacityEnd.QuadPart = static_cast<LONGLONG>(capacityFree.QuadPart + 256ull * 1024ull * 1024ull);
+        const bool capacityReady = queriedFree && capacityFile != INVALID_HANDLE_VALUE &&
+            DeviceIoControl(capacityFile, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &sparseBytes, nullptr) &&
+            SetFilePointerEx(capacityFile, capacityEnd, nullptr, FILE_BEGIN) && SetEndOfFile(capacityFile);
+        if (capacityFile != INVALID_HANDLE_VALUE) CloseHandle(capacityFile);
+        check(capacityReady, L"sparse capacity fixture consumes no advertised payload space");
+        if (capacityReady) {
+            const auto capacityIdentity = QueryFileIdentity(capacityPath);
+            check(CreateUndoBackup(capacityPath, nullptr, &capacityIdentity).empty() &&
+                SameFileIdentity(capacityIdentity, QueryFileIdentity(capacityPath)),
+                L"production insufficient-capacity checkpoint refuses without source mutation");
+            fasticc::FileCommitTransaction::DeleteOwnedFile(capacityPath, capacityIdentity);
+        }
+        const auto uncertainRecipeSource = (root / L"uncertain-recipe.png").wstring();
+        check(SaveImageToChosenPath(*source, uncertainRecipeSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"uncertain recipe close source fixture");
+        auto uncertainRecipe = std::make_unique<RecipeSaveAsyncResult>();
+        uncertainRecipe->sourcePath = uncertainRecipeSource;
+        uncertainRecipe->sourceFileIdentity = QueryFileIdentity(uncertainRecipeSource);
+        uncertainRecipe->backupPath = CreateUndoBackup(uncertainRecipeSource, nullptr, &uncertainRecipe->sourceFileIdentity);
+        const auto uncertainRecipeCheckpoint = uncertainRecipe->backupPath;
+        check(!uncertainRecipeCheckpoint.empty() && fasticc::FileCommitTransaction::DeleteOwnedFile(
+                uncertainRecipeSource, uncertainRecipe->sourceFileIdentity) && sentinel(uncertainRecipeSource),
+            L"uncertain recipe foreign source occupant fixture");
+        RetireRecipeSaveOnClose(std::move(uncertainRecipe));
+        check(QueryFileIdentity(uncertainRecipeCheckpoint).valid && intact(uncertainRecipeSource),
+            L"actual failed recipe close retains checkpoint when source responsibility is unsettled");
+        // Exercise the actual result mailboxes and close domain, not a stand-in.
+        DeletedAssetUndoRecord retainedRecord;
+        check(PrepareDeletedAssetUndoRecord({original}, original, false, retainedRecord), L"close recovery fixture");
+        const auto retainedCheckpoint = retainedRecord.files.empty() ? std::wstring{} : retainedRecord.files.front().second;
+        auto result = std::make_unique<DeletePhotoAsyncResult>();
+        result->generation = deletePhotoGeneration_.load() - 1u;
+        result->recycleAttempted = true;
+        result->undoRecord = retainedRecord;
+        const auto failedPost = deletePhotoMailbox_.PublishRetained(std::move(result), [](std::uintptr_t) { return false; });
+        check(failedPost.id && !failedPost.posted && deletePhotoMailbox_.PendingCount() == 1u,
+            L"actual delete failed post retains recovery payload");
+        DrainUndeliveredRecipeSaves(false);
+        check(deletePhotoMailbox_.PendingCount() == 0u && QueryFileIdentity(retainedCheckpoint).valid,
+            L"stale actual delete handler retains durable recovery checkpoint");
+        auto closeResult = std::make_unique<DeletedAssetUndoAsyncResult>();
+        closeResult->record = std::move(retainedRecord);
+        const auto posted = deletedAssetUndoMailbox_.PublishRetained(std::move(closeResult), [](std::uintptr_t) { return true; });
+        check(posted.posted && deletedAssetUndoMailbox_.PendingCount() == 1u, L"posted actual Undo payload awaits dispatch");
+        CloseN09AsyncMailboxes();
+        check(deletedAssetUndoMailbox_.PendingCount() == 0u && QueryFileIdentity(retainedCheckpoint).valid,
+            L"close before dispatch preserves actual Undo recovery responsibility");
+        fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledPublicationTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
         wchar_t rootText[32768]{};
@@ -258,16 +1489,15 @@
         fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"recipe cancel checks=" +
             std::to_wstring(cancelChecks) + L" saved=" + std::to_wstring(recipeSaved) +
             L" backup=" + rendering->backupPath + L" error=" + rendering->error);
-        check(cancelChecks == 2 && !recipeSaved && rendering->backupPath.empty() &&
-            // The existing undo backup may create/remove a hard link, which
-            // changes NTFS ChangeTime while preserving this file's bytes/id.
-            SameFileIdentityIgnoringChangeTime(recipeIdentity, QueryFileIdentity(recipeTarget)),
+        check(cancelChecks >= 2 && !recipeSaved && rendering->backupPath.empty() &&
+            SameFileIdentity(recipeIdentity, QueryFileIdentity(recipeTarget)),
             L"production recipe cancellation between verified staging and commit preserves source and retires backup");
         const auto accounted = recipeSave_.AccountCompletion(recipeTarget, authority.generation, 1u);
         check(accounted.accounted && accounted.remaining == 0u &&
             !recipeSave_.HasQueuedSource(recipeTarget), L"production cancelled recipe terminal clears count and queued source");
         for (const auto& entry : std::filesystem::directory_iterator(root)) {
-            check(entry.path().filename().wstring().find(L".qiewer_") != 0u, L"no owned staging leak");
+            check(entry.is_directory() || entry.path().filename().wstring().find(L".qiewer_") != 0u,
+                L"no owned staging file leak; persistent checkpoint directory allowed");
         }
         fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
@@ -295,6 +1525,31 @@
             return -1;
         }
 
+        // Retained-source presentation is separate from mutation authority.
+        // Repeated navigation must not flash both rotate buttons, and even a
+        // direct command must refuse the stale frame before touching pixels.
+        const bool sourceMatchBeforeProjection = currentImageMatchesSource_;
+        currentImageMatchesSource_ = false;
+        check(!CurrentRasterMatchesNavigationTarget(),
+            L"retained stale frame cannot repeatedly force target-ACK presentation ticks");
+        const auto retainedSpec = BuildToolbarPresentationSpec();
+        const auto rotationEnabled = [&](UINT id) {
+            return std::any_of(retainedSpec.buttons.begin(), retainedSpec.buttons.end(),
+                [id](const auto& button) { return button.id == id && button.enabled; });
+        };
+        check(rotationEnabled(kButtonRotateLeft) && rotationEnabled(kButtonRotateRight) &&
+            rotationEnabled(kButtonAutoOptimize),
+            L"retained frame keeps stable rotation and editor presentation during navigation");
+        check(!CurrentOperationGate().CanMutateImage().allowed,
+            L"retained frame has no mutation authority for the logical target");
+        RotateCurrent(true);
+        check(currentImage_ == sourceImage && !dirty_ &&
+            !editWorkspaceRuntime_.Session().Active(),
+            L"actual rotate handler refuses a retained stale frame without editing or saving");
+        check(!EnterEditWorkspace() && !editWorkspaceRuntime_.Session().Active(),
+            L"actual editor entry refuses retained stale pixels despite stable button presentation");
+        currentImageMatchesSource_ = sourceMatchBeforeProjection;
+
         // P0 Quick presentation: entering C must reuse the edit runtime/session
         // without eagerly constructing the Full editor HWND hierarchy.  This is
         // an in-memory presentation check; it never queues a disk commit.
@@ -315,6 +1570,9 @@
             editorPresentation_ == EditorPresentation::QuickOverlay &&
             editActiveTool_ == fasticc::EditTool::CropTransform,
             L"Quick C enters the lightweight crop presentation");
+        check(QuickCropModeHintVisible(), L"Quick crop exposes its top mode hint");
+        check(!editorRecoveryButton_ || !IsWindowVisible(editorRecoveryButton_),
+            L"Quick Crop does not display the redundant Full Editor promotion button");
         check(editorToolAutoButton_ == fullToolBeforeQuick &&
             editorExitButton_ == fullExitBeforeQuick &&
             customCropConfirmButton_ == quickCropBeforeQuick,
@@ -333,6 +1591,7 @@
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
             L"Enter without a crop selection leaves Quick C untouched");
         CancelEditorCrop();
+        check(!QuickCropModeHintVisible(), L"cancelling quick crop retires the top mode hint");
         check(!editWorkspaceRuntime_.Active() &&
             editorPresentation_ == EditorPresentation::Browse &&
             !editWorkspaceRuntime_.Session().Active() &&
@@ -372,6 +1631,7 @@
             HistoryEquivalent(quickSessionState, editWorkspaceRuntime_.Session().State()) &&
             editorToolAutoButton_ && editorExitButton_,
             L"Full promotion reuses the same Session and lazily creates controls");
+        check(!QuickCropModeHintVisible(), L"Full editor does not retain the quick crop mode hint");
         // Native EDIT focus notifications travel through the production command
         // dispatcher. They must not be treated as toolbar clicks that return
         // focus to the Viewer before the user can type a crop dimension.
@@ -1915,6 +3175,48 @@
         controlledSplitExportFailAfter_.store(-1);
         controlledSplitCaptureResult_ = false;
         controlledSplitOutputs_.clear();
+        const auto preservedSource = CurrentSourcePath();
+        const auto deleteGenerationBeforeChoices = deletePhotoGeneration_.load();
+        const auto deletedUndoBeforeChoices = deletedAssetUndoStack_.size();
+        const auto completeWithChoice = [&](bool openFirst) {
+            auto completed = std::make_unique<SplitExportAsyncResult>();
+            completed->requestId = splitExportRequest_ = ++splitRequestSequence_;
+            completed->generation = splitGeneration_.load();
+            completed->loadGeneration = imageLoad_.CurrentGeneration();
+            completed->contentRevision = contentMutationRevision_;
+            completed->sourcePath = preservedSource;
+            completed->sourceIdentity = sourceIdentity;
+            completed->outputs = completeOutputs;
+            completed->result = S_OK;
+            splitExporting_ = true;
+            HandleSplitExportReady(completed.release(), openFirst);
+        };
+        completeWithChoice(false);
+        check(!IsSplitMode() && SamePath(CurrentSourcePath(), preservedSource) &&
+            SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
+            deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
+            deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
+            L"production successful completion keep-and-stay preserves original and slices without delete admission");
+        EnterSplitMode();
+        const bool choiceDetectionReady = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(choiceDetectionReady && IsSplitMode() && !splitPreparing_, L"second source-preserving choice reenters real Split owner");
+        if (choiceDetectionReady && IsSplitMode() && !completeOutputs.empty()) {
+            completeWithChoice(true);
+            const auto openDeadline = GetTickCount64() + 10000u;
+            while (!SamePath(CurrentSourcePath(), completeOutputs.front()) && GetTickCount64() < openDeadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            check(!IsSplitMode() && SamePath(CurrentSourcePath(), completeOutputs.front()) &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
+                deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
+                deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
+                L"production successful completion keep-and-open opens first slice and retains all files without delete admission");
+        }
         CancelSplitMode();
         settings_.uiAnimations = originalAnimations;
         fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
@@ -1958,4 +3260,765 @@
         fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST",
             closed ? L"closed=1" : L"closed=0");
         return closed ? 0 : 1;
+    }
+
+    int RunControlledRawJpegGroupTests(unsigned phase) {
+        if (!ControlledGuiValidationMode()) return -1;
+        if (phase == 100u) return folderBrowse_.FolderScanPending() ? 1 : 0;
+
+        const auto phaseLabel = std::to_wstring(phase);
+        const bool sequenceOffScenario = phase >= 20u && phase <= 22u;
+        const bool sequenceOnScenario = phase >= 30u && phase <= 32u;
+        const bool sequenceScenario = sequenceOffScenario || sequenceOnScenario;
+        if ((phase > 11u && phase < 20u) || (phase > 22u && phase < 30u) || phase > 32u) {
+            fasticc::AppendDiagnosticLog(L"RAW_GROUP_TEST",
+                L"PHASE " + phaseLabel + L" FAIL invalid-phase request=" + CurrentSourcePath());
+            return 1;
+        }
+
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT",
+            rootText, static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) {
+            fasticc::AppendDiagnosticLog(L"RAW_GROUP_TEST",
+                L"PHASE " + phaseLabel + L" FAIL missing-controlled-root request=" + CurrentSourcePath());
+            return 1;
+        }
+
+        const std::filesystem::path root = std::filesystem::path(rootText).lexically_normal();
+        const std::wstring rawPath = (root / L"alias.ARW").wstring();
+        const std::wstring jpgPath = (root / L"alias.jpg").wstring();
+        const std::wstring nextPath = (root / L"fruits.jpg").wstring();
+        const std::wstring lastPath = (root / L"replacement.jpg").wstring();
+        const std::wstring sequence001Path = (root / L"sequence001.jpg").wstring();
+        const std::wstring sequence002Path = (root / L"sequence002.jpg").wstring();
+        const std::wstring sequence003Path = (root / L"sequence003.jpg").wstring();
+        int failures = 0;
+        int checks = 0;
+        std::wstring failedChecks;
+        const auto check = [&](bool condition, const wchar_t* label) {
+            ++checks;
+            if (condition) return true;
+            ++failures;
+            if (!failedChecks.empty()) failedChecks += L";";
+            failedChecks += label;
+            return false;
+        };
+        const auto finish = [&]() {
+            std::wstring message = L"PHASE " + phaseLabel +
+                (failures == 0 ? L" PASS " : L" FAIL ") +
+                L"checks=" + std::to_wstring(checks) +
+                L" failures=" + std::to_wstring(failures);
+            if (!failedChecks.empty()) message += L" detail=" + failedChecks;
+            message += L" request=" + CurrentSourcePath();
+            fasticc::AppendDiagnosticLog(L"RAW_GROUP_TEST", message);
+            if (phase == 11u || phase == 22u || phase == 32u) {
+                fasticc::AppendDiagnosticLog(L"RAW_GROUP_TEST",
+                    L"COMPLETE failures=" + std::to_wstring(failures) +
+                    (failures == 0 ? L" PASS" : L" FAIL"));
+            }
+            return failures;
+        };
+        const auto fileExists = [](const std::wstring& path) {
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+        };
+        const auto currentSourceInRoot = [&]() {
+            const std::wstring current = CurrentSourcePath();
+            return !current.empty() &&
+                std::filesystem::path(current).parent_path().lexically_normal() == root;
+        };
+
+        if (!check(fileExists(rawPath) && fileExists(jpgPath) && fileExists(nextPath) && fileExists(lastPath),
+                L"controlled RAW/JPG fixture files exist") ||
+            !check(currentSourceInRoot(), L"current request stays inside controlled project folder")) {
+            return finish();
+        }
+        if (sequenceScenario) {
+            check(fileExists(sequence001Path) && fileExists(sequence002Path) && fileExists(sequence003Path),
+                L"controlled numbered sequence fixture files exist");
+        }
+        if (!sequenceScenario && phase <= 5u) {
+            check(settings_.rawJpegGroupBrowse, L"RAW/JPG group browse setting is enabled");
+            check(folderBrowse_.RawJpegGroupProjectionUsable(), L"complete folder scan group projection is usable");
+        }
+
+        const auto jpgIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(jpgPath));
+        const auto rawIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(rawPath));
+        const auto nextIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(nextPath));
+        const auto lastIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(lastPath));
+        const auto sequence001Index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(sequence001Path));
+        const auto sequence002Index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(sequence002Path));
+        const auto indexMatches = [&](const std::optional<std::size_t>& index,
+                                      const std::wstring& path) {
+            return index && *index < files_.size() && SamePath(files_[*index], path);
+        };
+        const bool pairIndexed = indexMatches(jpgIndex, jpgPath) && indexMatches(rawIndex, rawPath);
+
+        switch (phase) {
+        case 0u: {
+            check(pairIndexed, L"FindNavigationIndex resolves alias JPG and RAW");
+            if (pairIndexed) {
+                const auto jpgOther = folderBrowse_.OtherMember(*jpgIndex);
+                const auto rawOther = folderBrowse_.OtherMember(*rawIndex);
+                check(jpgOther && rawOther && *jpgOther == *rawIndex && *rawOther == *jpgIndex,
+                    L"alias JPG and RAW are mutual OtherMember entries");
+                NavigateTo(*jpgIndex);
+                check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
+                    L"phase 0 issued navigation to alias JPG");
+            }
+            break;
+        }
+        case 1u: {
+            const bool jpgPresented = pairIndexed && currentIndex_ == *jpgIndex &&
+                currentImageMatchesSource_ && SamePath(CurrentSourcePath(), jpgPath);
+            check(jpgPresented, L"phase 1 starts with the real JPG presented");
+            if (jpgPresented) {
+                const auto members = PhotoAssetPaths(jpgPath);
+                check(members.size() == 1u && SamePath(members.front(), jpgPath),
+                    L"group mode JPG operation selects only the current member with scan identity");
+                SwitchRawJpegGroupMember();
+                check(rawIndex && currentIndex_ == *rawIndex &&
+                    IsRawExtension(CurrentSourcePath()) && SamePath(CurrentSourcePath(), rawPath),
+                    L"switching the group member requests the real RAW source");
+            }
+            break;
+        }
+        case 2u: {
+            const bool rawPresented = rawIndex && currentIndex_ == *rawIndex &&
+                currentImageMatchesSource_ && SamePath(CurrentSourcePath(), rawPath);
+            check(rawPresented, L"phase 2 starts with the real RAW presented");
+            if (rawPresented) {
+                check(RawViewportJpegCompanionPath(rawPath).empty(),
+                    L"group mode has no RAW viewport JPG alias");
+                check(SamePath(ThumbnailSourcePath(rawPath), rawPath),
+                    L"group mode thumbnails use the real RAW source");
+                check(PhotoAssetPaths(rawPath).size() == 1u,
+                    L"group mode PhotoAssetPaths keeps the current RAW as one member");
+                const auto expected = RawJpegGroupLocalNeighbour(*rawIndex, 1);
+                const auto currentGroup = folderBrowse_.SameGroupIndices(*rawIndex);
+                const bool skipsCurrentGroup = expected &&
+                    std::find(currentGroup.begin(), currentGroup.end(), *expected) == currentGroup.end();
+                check(expected && *expected < files_.size() && skipsCurrentGroup,
+                    L"local group neighbour advances to a different group");
+                if (expected && *expected < files_.size()) {
+                    Navigate(1);
+                    check(currentIndex_ == *expected && SamePath(CurrentSourcePath(), files_[*expected]),
+                        L"Navigate(+1) follows RawJpegGroupLocalNeighbour");
+                }
+            }
+            break;
+        }
+        case 3u: {
+            const bool nextPresented = nextIndex && currentIndex_ == *nextIndex &&
+                currentImageMatchesSource_ && SamePath(CurrentSourcePath(), nextPath);
+            check(nextPresented, L"phase 3 starts with the next group image presented");
+            const auto expectedLast = folderBrowse_.LastGroupRepresentative();
+            check(expectedLast && lastIndex && *expectedLast == *lastIndex && *expectedLast < files_.size(),
+                L"last group representative is available from the committed projection");
+            if (nextPresented && expectedLast) {
+                NavigateToBoundaryImage(true);
+                check(currentIndex_ == *expectedLast &&
+                    SamePath(CurrentSourcePath(), files_[*expectedLast]),
+                    L"End navigation lands on LastGroupRepresentative");
+            }
+            break;
+        }
+        case 4u: {
+            const auto expectedLast = folderBrowse_.LastGroupRepresentative();
+            const auto expectedFirst = folderBrowse_.FirstGroupRepresentative();
+            const bool lastPresented = expectedLast && currentIndex_ == *expectedLast &&
+                currentImageMatchesSource_ && SamePath(CurrentSourcePath(), files_[*expectedLast]);
+            check(lastPresented, L"phase 4 starts with the last group representative presented");
+            check(expectedLast && lastIndex && *expectedLast == *lastIndex && *expectedLast < files_.size(),
+                L"last group representative remains replacement.jpg");
+            check(expectedFirst && *expectedFirst < files_.size(),
+                L"first group representative is available from the committed projection");
+            if (lastPresented && expectedFirst) {
+                NavigateToBoundaryImage(false);
+                check(currentIndex_ == *expectedFirst &&
+                    SamePath(CurrentSourcePath(), files_[*expectedFirst]),
+                    L"Home navigation lands on FirstGroupRepresentative");
+            }
+            break;
+        }
+        case 5u: {
+            check(rawIndex && currentIndex_ == *rawIndex && currentImageMatchesSource_ &&
+                SamePath(CurrentSourcePath(), rawPath), L"mode toggle starts with actual RAW presented");
+            check(settings_.preferRasterCompanion, L"legacy companion default remains enabled");
+            settings_.rawJpegGroupBrowse = false;
+            RefreshRawJpegGroupBrowseProjection();
+            check(SamePath(CurrentSourcePath(), rawPath), L"turning groups off immediately preserves actual RAW source");
+            break;
+        }
+        case 6u: {
+            check(!settings_.rawJpegGroupBrowse && settings_.preferRasterCompanion &&
+                !RawJpegGroupNavigationActive() && !folderBrowse_.FolderScanPending(),
+                L"completed mode-off scan retains legacy setting and retires group projection");
+            check(SamePath(CurrentSourcePath(), rawPath) && currentImageMatchesSource_,
+                L"completed mode-off scan preserves actual RAW presentation");
+            Navigate(1);
+            check(SamePath(CurrentSourcePath(), jpgPath), L"mode-off navigation follows legacy file ordering");
+            break;
+        }
+        case 7u: {
+            check(SamePath(CurrentSourcePath(), jpgPath) && currentImageMatchesSource_,
+                L"legacy JPG source reached matching presentation");
+            const auto members = PhotoAssetPaths(jpgPath);
+            check(members.size() == 2u, L"old-mode paired operation scope remains intact");
+            const auto jpgBefore = QueryFileIdentity(jpgPath);
+            const auto rawBefore = QueryFileIdentity(rawPath);
+            check(!MovePathsToRecycleBin(members) && GetLastError() == ERROR_NOT_SUPPORTED &&
+                SameFileIdentity(jpgBefore, QueryFileIdentity(jpgPath)) &&
+                SameFileIdentity(rawBefore, QueryFileIdentity(rawPath)),
+                L"existing T05 refusal preserves both original fixture members");
+            break;
+        }
+        case 8u: {
+            check(!settings_.rawJpegGroupBrowse && SamePath(CurrentSourcePath(), jpgPath),
+                L"group re-enable starts after navigation away from the startup source");
+            settings_.rawJpegGroupBrowse = true;
+            RefreshRawJpegGroupBrowseProjection();
+            check(settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable(),
+                L"re-enabling groups clears the old projection before the new scan commits");
+            check(folderBrowse_.FolderScanPending() &&
+                SamePath(folderBrowse_.PendingFolderPath(), CurrentSourcePath()),
+                L"re-enable scan binds PendingFolderPath to the current non-startup member");
+            break;
+        }
+        case 9u: {
+            check(settings_.rawJpegGroupBrowse && !folderBrowse_.FolderScanPending() &&
+                folderBrowse_.RawJpegGroupProjectionUsable() && SamePath(CurrentSourcePath(), jpgPath),
+                L"re-enable scan commits a usable projection for the current member");
+            check(pairIndexed && rawIndex && jpgIndex &&
+                folderBrowse_.OtherMember(*jpgIndex) && *folderBrowse_.OtherMember(*jpgIndex) == *rawIndex,
+                L"re-enable scan preserves the committed RAW/JPG pair identity");
+            if (rawIndex && *rawIndex < files_.size()) {
+                NavigateTo(*rawIndex);
+                check(currentIndex_ == *rawIndex && SamePath(CurrentSourcePath(), rawPath),
+                    L"post-toggle navigation uses the newly committed group projection");
+            }
+            break;
+        }
+        case 10u: {
+            check(rawIndex && currentIndex_ == *rawIndex && SamePath(CurrentSourcePath(), rawPath),
+                L"order replay setup starts from the real RAW member");
+            if (jpgIndex && *jpgIndex < files_.size()) {
+                NavigateTo(*jpgIndex);
+                check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
+                    L"order replay setup presents the real JPG member");
+            }
+            break;
+        }
+        case 11u: {
+            check(settings_.rawJpegGroupBrowse && folderBrowse_.RawJpegGroupProjectionUsable() &&
+                jpgIndex && currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
+                L"bounded order replay starts at the JPG member of a committed pair");
+            const auto makeOrderItem = [&](const std::wstring& path, std::size_t explorerIndex) {
+                fasticc::ExplorerOrderWindowItem item;
+                item.displayPath = path;
+                item.explorerIndex = explorerIndex;
+                item.logicalPathKey = LogicalCacheKey(path);
+                item.regularFile = true;
+                return item;
+            };
+            const auto installOrderWindow = [&](std::uintptr_t sourceWindowHandle) {
+                // This controlled fixture is an in-process bounded order only;
+                // the source handle is the test-owned Viewer HWND, never a
+                // Shell window or a live Explorer view.
+                auto& window = folderBrowse_.OrderWindow();
+                window = {};
+                window.items.push_back(makeOrderItem(rawPath, 0u));
+                window.items.push_back(makeOrderItem(jpgPath, 1u));
+                window.directory = root.wstring();
+                window.currentPath = jpgPath;
+                window.sourceWindowHandle = sourceWindowHandle;
+                window.totalItemCount = 2u;
+                window.windowStartIndex = 0u;
+                window.windowEndIndex = 2u;
+                window.currentExplorerIndex = 1u;
+                window.currentWindowOffset = 1u;
+                window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+                window.authoritative = true;
+            };
+            const auto ownedWindow = reinterpret_cast<std::uintptr_t>(hwnd_);
+            installOrderWindow(ownedWindow);
+            check(folderBrowse_.OrderWindow().usable() && IsWindow(reinterpret_cast<HWND>(ownedWindow)),
+                L"controlled order window uses the owned Viewer HWND as its valid source");
+            const auto expectedAfterTwoLocalSteps = [&]() -> std::optional<std::size_t> {
+                if (!jpgIndex) return std::nullopt;
+                std::size_t expected = *jpgIndex;
+                for (int step = 0; step < 2; ++step) {
+                    const auto next = RawJpegGroupLocalNeighbour(expected, -1);
+                    if (!next) return std::nullopt;
+                    expected = *next;
+                }
+                return expected;
+            };
+            const auto validExpected = expectedAfterTwoLocalSteps();
+            check(validExpected && *validExpected < files_.size() &&
+                SamePath(files_[*validExpected], nextPath),
+                L"two local group steps from alias JPG resolve exactly to fruits.jpg");
+            ClearPendingNavigationSteps();
+            QueuePendingNavigationStep(-1);
+            QueuePendingNavigationStep(-1);
+            ProcessPendingNavigationIntent();
+            check(validExpected && currentIndex_ == *validExpected &&
+                SamePath(CurrentSourcePath(), nextPath),
+                L"valid bounded order replay consumes two exact local group steps to fruits.jpg");
+            check(!folderBrowse_.OrderWindow().usable(),
+                L"same-group order fallback retires the bounded window before local replay");
+
+            if (jpgIndex && currentIndex_ != *jpgIndex) NavigateTo(*jpgIndex);
+            installOrderWindow(static_cast<std::uintptr_t>(1u));
+            check(folderBrowse_.OrderWindow().usable() &&
+                !IsWindow(reinterpret_cast<HWND>(folderBrowse_.OrderWindow().sourceWindowHandle)),
+                L"controlled order replay accepts an explicitly invalidated source handle");
+            const auto invalidExpected = expectedAfterTwoLocalSteps();
+            check(invalidExpected && *invalidExpected < files_.size() &&
+                SamePath(files_[*invalidExpected], nextPath),
+                L"invalid-source replay has the same exact two-step local expectation");
+            ClearPendingNavigationSteps();
+            QueuePendingNavigationStep(-1);
+            QueuePendingNavigationStep(-1);
+            ProcessPendingNavigationIntent();
+            check(invalidExpected && currentIndex_ == *invalidExpected &&
+                SamePath(CurrentSourcePath(), nextPath),
+                L"closed-source order replay consumes two exact local group steps to fruits.jpg");
+            check(!folderBrowse_.OrderWindow().usable(),
+                L"closed-source order fallback retires the stale bounded window");
+            break;
+        }
+        case 20u: {
+            const auto sequenceCatalogIntact = [&]() {
+                const auto& frames = sequenceSession_.Frames();
+                return IsSequenceWorkspace() && SequenceActive() && frames.size() == 3u &&
+                    SamePath(frames[0], sequence001Path) &&
+                    SamePath(frames[1], sequence002Path) &&
+                    SamePath(frames[2], sequence003Path);
+            };
+            check(sequence001Index && currentIndex_ == *sequence001Index &&
+                SamePath(CurrentSourcePath(), sequence001Path),
+                L"Sequence scenario starts from the numbered source");
+            if (!IsSequenceWorkspace()) SetSequencePreviewEnabled(true);
+            check(sequenceCatalogIntact(),
+                L"Sequence owner commits the expected frame catalog before settings changes");
+            check(settings_.rawJpegGroupBrowse, L"OFF scenario starts with RAW/JPEG grouping enabled");
+            settings_.rawJpegGroupBrowse = false;
+            RefreshRawJpegGroupBrowseProjection();
+            check(!settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.FolderScanPending() &&
+                folderBrowse_.RawJpegGroupProjectionRefreshPending() && sequenceCatalogIntact(),
+                L"Sequence OFF setting change defers a derived refresh request without scanning");
+            break;
+        }
+        case 21u: {
+            const auto& frames = sequenceSession_.Frames();
+            const std::wstring visibleBeforeExit = CurrentSourcePath();
+            check(IsSequenceWorkspace() && SequenceActive() && frames.size() == 3u &&
+                SamePath(frames[0], sequence001Path) && SamePath(frames[1], sequence002Path) &&
+                SamePath(frames[2], sequence003Path),
+                L"Sequence frame catalog remains intact immediately before exit");
+            check(!settings_.rawJpegGroupBrowse &&
+                folderBrowse_.RawJpegGroupProjectionRefreshPending(),
+                L"OFF setting remains pending until the Sequence owner exits");
+            SetSequencePreviewEnabled(false);
+            check(!IsSequenceWorkspace() && !settings_.rawJpegGroupBrowse &&
+                SamePath(CurrentSourcePath(), visibleBeforeExit),
+                L"Sequence exit returns to Normal without changing the current numbered source");
+            check(folderBrowse_.FolderScanPending() &&
+                SamePath(folderBrowse_.PendingFolderPath(), CurrentSourcePath()) &&
+                !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.RawJpegGroupProjectionRefreshPending(),
+                L"Normal owner queues the deferred OFF refresh and consumes only the accepted request");
+            break;
+        }
+        case 22u: {
+            const auto& frames = sequenceSession_.Frames();
+            const std::filesystem::path rawValue(rawPath);
+            const auto rawStem = LogicalCacheKey(
+                (rawValue.parent_path() / rawValue.stem()).wstring());
+            const auto restoredCompanion = folderBrowse_.FindRasterCompanionByStem(rawStem);
+            check(!IsSequenceWorkspace() && !settings_.rawJpegGroupBrowse &&
+                !folderBrowse_.FolderScanPending() && !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.RawJpegGroupProjectionRefreshPending() &&
+                SamePath(CurrentSourcePath(), folderBrowse_.PendingFolderPath()) &&
+                std::find(frames.begin(), frames.end(), CurrentSourcePath()) != frames.end(),
+                L"Normal owner commits the deferred OFF scan after Sequence exit");
+            check(settings_.preferRasterCompanion && restoredCompanion &&
+                SamePath(*restoredCompanion, jpgPath) &&
+                SamePath(ThumbnailSourcePath(rawPath), jpgPath) &&
+                SamePath(RawViewportJpegCompanionPath(rawPath), jpgPath),
+                L"OFF scan restores the existing filtered RAW companion projection");
+            check(frames.size() == 3u && SamePath(frames[0], sequence001Path) &&
+                SamePath(frames[1], sequence002Path) && SamePath(frames[2], sequence003Path),
+                L"folder projection rebuild leaves the retained Sequence frame catalog unchanged");
+            const std::wstring nextSequencePath = SamePath(CurrentSourcePath(), sequence002Path)
+                ? sequence003Path : sequence002Path;
+            const auto refreshedSequence002Index = folderBrowse_.FindNavigationIndex(
+                LogicalCacheKey(nextSequencePath));
+            check(refreshedSequence002Index && *refreshedSequence002Index < files_.size(),
+                L"post-exit destination is indexed and differs from the playing frame");
+            if (refreshedSequence002Index && *refreshedSequence002Index < files_.size()) {
+                NavigateTo(*refreshedSequence002Index);
+                check(currentIndex_ == *refreshedSequence002Index && SamePath(CurrentSourcePath(), nextSequencePath),
+                    L"post-exit navigation still uses the committed full-scan file list");
+            }
+            break;
+        }
+        case 30u: {
+            const auto sequenceCatalogIntact = [&]() {
+                const auto& frames = sequenceSession_.Frames();
+                return IsSequenceWorkspace() && SequenceActive() && frames.size() == 3u &&
+                    SamePath(frames[0], sequence001Path) &&
+                    SamePath(frames[1], sequence002Path) &&
+                    SamePath(frames[2], sequence003Path);
+            };
+            check(!settings_.rawJpegGroupBrowse,
+                L"ON scenario starts with RAW/JPEG grouping disabled");
+            check(sequence001Index && currentIndex_ == *sequence001Index &&
+                SamePath(CurrentSourcePath(), sequence001Path),
+                L"ON scenario starts from the numbered source");
+            if (!IsSequenceWorkspace()) SetSequencePreviewEnabled(true);
+            check(sequenceCatalogIntact(),
+                L"Sequence owner commits the expected frame catalog before the ON change");
+            settings_.rawJpegGroupBrowse = true;
+            RefreshRawJpegGroupBrowseProjection();
+            check(settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.FolderScanPending() &&
+                folderBrowse_.RawJpegGroupProjectionRefreshPending() && sequenceCatalogIntact(),
+                L"Sequence ON setting change defers a derived refresh request without scanning");
+            break;
+        }
+        case 31u: {
+            const auto& frames = sequenceSession_.Frames();
+            const std::wstring visibleBeforeExit = CurrentSourcePath();
+            check(IsSequenceWorkspace() && SequenceActive() && settings_.rawJpegGroupBrowse &&
+                folderBrowse_.RawJpegGroupProjectionRefreshPending() && frames.size() == 3u &&
+                SamePath(frames[0], sequence001Path) && SamePath(frames[1], sequence002Path) &&
+                SamePath(frames[2], sequence003Path),
+                L"ON setting and Sequence frame catalog remain intact immediately before exit");
+            SetSequencePreviewEnabled(false);
+            check(!IsSequenceWorkspace() && settings_.rawJpegGroupBrowse &&
+                SamePath(CurrentSourcePath(), visibleBeforeExit),
+                L"ON scenario exits Sequence without changing the current numbered source");
+            check(folderBrowse_.FolderScanPending() &&
+                SamePath(folderBrowse_.PendingFolderPath(), CurrentSourcePath()) &&
+                !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.RawJpegGroupProjectionRefreshPending(),
+                L"Normal owner queues the deferred ON refresh and consumes only the accepted request");
+            break;
+        }
+        case 32u: {
+            const auto& frames = sequenceSession_.Frames();
+            check(!IsSequenceWorkspace() && settings_.rawJpegGroupBrowse &&
+                !folderBrowse_.FolderScanPending() && folderBrowse_.RawJpegGroupProjectionUsable() &&
+                !folderBrowse_.RawJpegGroupProjectionRefreshPending() &&
+                SamePath(CurrentSourcePath(), folderBrowse_.PendingFolderPath()) &&
+                std::find(frames.begin(), frames.end(), CurrentSourcePath()) != frames.end(),
+                L"Normal owner commits the deferred ON projection after Sequence exit");
+            check(frames.size() == 3u && SamePath(frames[0], sequence001Path) &&
+                SamePath(frames[1], sequence002Path) && SamePath(frames[2], sequence003Path),
+                L"ON projection rebuild leaves the retained Sequence frame catalog unchanged");
+            const std::wstring nextSequencePath = SamePath(CurrentSourcePath(), sequence002Path)
+                ? sequence003Path : sequence002Path;
+            const auto refreshedSequence002Index = folderBrowse_.FindNavigationIndex(
+                LogicalCacheKey(nextSequencePath));
+            check(refreshedSequence002Index && *refreshedSequence002Index < files_.size(),
+                L"ON post-exit destination is indexed and differs from the playing frame");
+            if (refreshedSequence002Index && *refreshedSequence002Index < files_.size()) {
+                NavigateTo(*refreshedSequence002Index);
+                check(currentIndex_ == *refreshedSequence002Index && SamePath(CurrentSourcePath(), nextSequencePath),
+                    L"ON post-exit navigation uses the committed full-scan file list");
+            }
+            break;
+        }
+        }
+        return finish();
+    }
+
+    // Case 32 exercises the thumbnail-to-normal-view boundary with the real
+    // folder scan and real ARW pixels.  The cache entries below are deliberately
+    // injected by this controlled test: ExplorerCache/alreadyBadged=true is a
+    // simulated Shell-baked tile provenance marker, not a call into the Shell
+    // thumbnail cache.  Keeping that distinction in the evidence prevents a
+    // passing helper-only test from being mistaken for a real Explorer result.
+    int RunControlledThumbnailTransitionBadgeTests(unsigned phase) {
+        if (!ControlledGuiValidationMode()) return -1;
+        if (phase == 100u) return folderBrowse_.FolderScanPending() ? 1 : 0;
+        if (phase != 0u && phase != 1u && phase != 2u && phase != 200u) {
+            fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                L"PHASE " + std::to_wstring(phase) + L" FAIL invalid-phase");
+            return 1;
+        }
+
+        wchar_t rootText[32768]{};
+        const DWORD rootLength = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT",
+            rootText, static_cast<DWORD>(std::size(rootText)));
+        if (!rootLength || rootLength >= std::size(rootText)) {
+            fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                L"PHASE " + std::to_wstring(phase) + L" FAIL missing-controlled-root");
+            return 1;
+        }
+        const std::filesystem::path root = std::filesystem::path(rootText).lexically_normal();
+        const std::wstring rawPath = (root / L"alias.ARW").wstring();
+        const std::wstring jpgPath = (root / L"alias.jpg").wstring();
+        const std::wstring cleanSourcePath = (root / L"fruits.jpg").wstring();
+
+        if (phase == 200u) {
+            const bool targetCommitted =
+                SamePath(CurrentSourcePath(), rawPath) &&
+                currentImageMatchesSource_ && currentImage_ && bitmap_;
+            const bool gridClosed =
+                !normalThumbnailBrowserState_.visible &&
+                !normalThumbnailBrowserState_.closing &&
+                normalThumbnailBrowserState_.transitionStartedAt == 0u &&
+                normalThumbnailBrowserState_.selectedPath.empty() &&
+                normalThumbnailBrowserState_.frozenTransitionBitmap == nullptr;
+            if (targetCommitted && gridClosed) {
+                fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                    L"PHASE 200 PASS targetCommitted=1 gridClosed=1 raw=" + rawPath);
+                return 0;
+            }
+            return 1;
+        }
+
+        wchar_t modeText[32]{};
+        const DWORD modeLength = GetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_THUMBNAIL_TRANSITION_BADGE_MODE",
+            modeText, static_cast<DWORD>(std::size(modeText)));
+        const std::wstring mode = modeLength && modeLength < std::size(modeText)
+            ? std::wstring(modeText, modeLength) : std::wstring{};
+        const std::wstring modeLabel = mode.empty() ? std::wstring(L"missing") : mode;
+        const bool cleanMode = mode == L"clean";
+        const bool badgedMode = mode == L"badged";
+
+        int failures = 0;
+        int checks = 0;
+        std::wstring failedChecks;
+        const auto check = [&](bool condition, const wchar_t* label) {
+            ++checks;
+            if (condition) return true;
+            ++failures;
+            if (!failedChecks.empty()) failedChecks += L";";
+            failedChecks += label;
+            return false;
+        };
+        const auto finish = [&]() {
+            std::wstring message = L"PHASE " + std::to_wstring(phase) +
+                (failures == 0 ? L" PASS " : L" FAIL ") +
+                L"checks=" + std::to_wstring(checks) +
+                L" failures=" + std::to_wstring(failures) +
+                L" mode=" + modeLabel;
+            if (!failedChecks.empty()) message += L" detail=" + failedChecks;
+            message += L" raw=" + rawPath;
+            fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST", message);
+            if (phase == 2u) {
+                fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                    L"COMPLETE failures=" + std::to_wstring(failures) +
+                    (failures == 0 ? L" PASS" : L" FAIL") +
+                    L" mode=" + modeLabel);
+            }
+            return failures;
+        };
+        const auto fileExists = [](const std::wstring& path) {
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES &&
+                (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+        };
+        const auto currentSourceInRoot = [&]() {
+            const std::wstring current = CurrentSourcePath();
+            return !current.empty() &&
+                std::filesystem::path(current).parent_path().lexically_normal() == root;
+        };
+
+        if (phase == 2u) {
+            check(SamePath(CurrentSourcePath(), rawPath) && currentImage_ &&
+                currentImageMatchesSource_ && bitmap_,
+                L"real RAW target is committed to the main canvas");
+            check(!normalThumbnailBrowserState_.visible &&
+                !normalThumbnailBrowserState_.closing &&
+                normalThumbnailBrowserState_.transitionStartedAt == 0u &&
+                normalThumbnailBrowserState_.selectedPath.empty() &&
+                normalThumbnailBrowserState_.frozenTransitionBitmap == nullptr,
+                L"normal thumbnail grid close completed and old frozen tile was released");
+            const bool native = currentImage_ && !currentImage_->fromRawPreview;
+            fasticc::RawPreviewAuthority authority = fasticc::RawPreviewAuthority::Unknown;
+            if (currentImage_ && currentImage_->fromRawPreview) {
+                authority = imageCache_.LookupRawPreviewAuthority(
+                    LogicalCacheKey(rawPath), currentImage_.get());
+            }
+            const bool validatedPreview = currentImage_ && currentImage_->fromRawPreview &&
+                (authority == fasticc::RawPreviewAuthority::ValidatedEmbedded ||
+                 authority == fasticc::RawPreviewAuthority::ValidatedLibRaw);
+            check(native || validatedPreview,
+                L"committed RAW is native or carries validated embedded/LibRaw preview authority");
+            fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                L"phase2_target=raw native=" + std::to_wstring(native ? 1 : 0) +
+                L" fromRawPreview=" + std::to_wstring(currentImage_ && currentImage_->fromRawPreview ? 1 : 0) +
+                L" authority=" + std::wstring(fasticc::RawPreviewAuthorityName(authority)));
+            return finish();
+        }
+
+        if (phase == 0u) {
+            check(fileExists(rawPath) && fileExists(jpgPath) && fileExists(cleanSourcePath),
+                L"real alias.ARW, same-stem JPG, and clean source fixtures exist");
+            check(currentSourceInRoot(), L"current source remains inside the controlled project folder");
+            check(workspaceMode_ == WorkspaceMode::Normal,
+                L"thumbnail transition case runs in the normal viewer workspace");
+            if (!ViewportThumbnailBrowserActive()) ToggleViewportThumbnailBrowserAtCursor(false);
+            NavigateThumbnailBrowserToFolder(root.wstring());
+            check(folderBrowse_.FolderScanPending(),
+                L"actual thumbnail grid entry queues the existing folder scan owner");
+            return finish();
+        }
+
+        const bool sourceReadyBeforeTransition = currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+            currentSourceInRoot() && !SamePath(CurrentSourcePath(), rawPath);
+        check(cleanMode || badgedMode,
+            L"controlled run declares clean or simulated Shell-badged cache mode");
+        check(fileExists(rawPath) && fileExists(jpgPath) && fileExists(cleanSourcePath),
+            L"real alias.ARW, same-stem JPG, and clean source fixtures remain present");
+        check(!folderBrowse_.FolderScanPending() && ViewportThumbnailBrowserActive(),
+            L"phase 1 enters after the real thumbnail grid scan is committed");
+        check(sourceReadyBeforeTransition,
+            L"main canvas is already a committed clean source before the RAW transition");
+
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        const std::size_t displayCount = NormalThumbnailBrowserDisplayItemCount();
+        std::optional<std::size_t> rawItem;
+        for (std::size_t item = 0u; item < displayCount; ++item) {
+            const auto itemPath = NormalThumbnailBrowserImagePathForItem(item);
+            if (itemPath && SamePath(*itemPath, rawPath)) {
+                rawItem = item;
+                break;
+            }
+        }
+        check(rawItem.has_value() && std::any_of(sourceFiles.begin(), sourceFiles.end(),
+            [&](const std::wstring& candidate) { return SamePath(candidate, rawPath); }),
+            L"real grid source list and display candidates contain alias.ARW");
+        if (!rawItem || !sourceReadyBeforeTransition || (!cleanMode && !badgedMode)) return finish();
+
+        // This test owns the fixture folder scan, so its identity is the
+        // production snapshot identity used by ThumbnailBitmapForPath.  Using
+        // QueryFileIdentity here would bypass the cache-generation authority.
+        const FileIdentityRecord rawIdentity = CachedFolderIdentity(rawPath);
+        check(rawIdentity.valid, L"folder scan snapshot supplies alias.ARW identity for cache injection");
+        if (!rawIdentity.valid) return finish();
+        check(wicFactory_ != nullptr, L"WIC factory is available for real RAW pixel decode");
+        if (!wicFactory_) return finish();
+
+        std::shared_ptr<DecodedImage> rawPixels;
+        const HRESULT rawDecodeHr = DecodePath(wicFactory_, rawPath, L"", rawPixels,
+            720u, false, false);
+        const bool rawPixelsReady = SUCCEEDED(rawDecodeHr) && rawPixels &&
+            rawPixels->width > 0u && rawPixels->height > 0u &&
+            (!rawPixels->displayPixels.empty() || !rawPixels->srgbPixels.empty());
+        check(rawPixelsReady,
+            L"real alias.ARW DecodePath yields display pixels for the transition fixture");
+        if (!rawPixelsReady) return finish();
+
+        std::shared_ptr<DecodedImage> injectedPixels = rawPixels;
+        bool sentinelInjected = false;
+        if (badgedMode) {
+            injectedPixels = std::make_shared<DecodedImage>(*rawPixels);
+            const auto paintSentinel = [](std::vector<BYTE>& pixels, UINT width, UINT height) {
+                const std::size_t required = static_cast<std::size_t>(width) * height * 4u;
+                if (width == 0u || height == 0u || pixels.size() < required) return false;
+                const UINT sentinelWidth = std::min<UINT>(width, 24u);
+                const UINT sentinelHeight = std::min<UINT>(height, 24u);
+                for (UINT y = 0u; y < sentinelHeight; ++y) {
+                    for (UINT x = 0u; x < sentinelWidth; ++x) {
+                        BYTE* pixel = pixels.data() +
+                            (static_cast<std::size_t>(y) * width + x) * 4u;
+                        pixel[0] = 0u;
+                        pixel[1] = 0u;
+                        pixel[2] = 255u;
+                        pixel[3] = 255u;
+                    }
+                }
+                return true;
+            };
+            const bool displaySentinel = paintSentinel(
+                injectedPixels->displayPixels, injectedPixels->width, injectedPixels->height);
+            const bool srgbSentinel = paintSentinel(
+                injectedPixels->srgbPixels, injectedPixels->width, injectedPixels->height);
+            sentinelInjected = displaySentinel || srgbSentinel;
+            check(injectedPixels != rawPixels && sentinelInjected,
+                L"badged simulation uses an independent real-RAW pixel copy with a sentinel");
+        }
+
+        // RAW companion substitution is a separate browse policy.  Pin this
+        // controlled transition to the actual alias.ARW cache key so the test
+        // proves the badge provenance decision on the selected RAW tile itself.
+        const bool originalPreferRasterCompanion = settings_.preferRasterCompanion;
+        settings_.preferRasterCompanion = false;
+        const auto restoreBrowsePolicy = [&]() {
+            settings_.preferRasterCompanion = originalPreferRasterCompanion;
+        };
+        const auto injectThumbnailCache = [&](bool alreadyBadged) {
+            ClearThumbnailBitmaps();
+            ClearThumbnailImageCache();
+            {
+                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+                thumbnailImageCache_[LogicalCacheKey(rawPath)] = ThumbnailImageCacheEntry{
+                    injectedPixels, rawIdentity, ++thumbnailUseCounter_, alreadyBadged,
+                    alreadyBadged ? ThumbnailPixelProvenance::ExplorerCache
+                                  : ThumbnailPixelProvenance::QiewerClean};
+            }
+            fasticc::AppendDiagnosticLog(L"THUMBNAIL_TRANSITION_BADGE_TEST",
+                L"cache_injection=controlled-only simulatedShellBakedBadge=" +
+                std::to_wstring(alreadyBadged ? 1 : 0) +
+                L" actualShellCache=0 provenance=" +
+                std::wstring(alreadyBadged ? L"ExplorerCache" : L"QiewerClean") +
+                L" alreadyBadged=" + std::to_wstring(alreadyBadged ? 1 : 0) +
+                L" pixelSentinel=" + std::to_wstring(sentinelInjected ? 1 : 0) +
+                L" path=" + rawPath);
+        };
+        const auto cachedEntryMatches = [&](bool alreadyBadged,
+                                             ThumbnailPixelProvenance provenance) {
+            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+            const auto found = thumbnailImageCache_.find(LogicalCacheKey(rawPath));
+            return found != thumbnailImageCache_.end() && found->second.image == injectedPixels &&
+                found->second.alreadyBadged == alreadyBadged &&
+                found->second.provenance == provenance &&
+                SameFileIdentity(found->second.identity, rawIdentity);
+        };
+
+        injectThumbnailCache(cleanMode ? false : true);
+        check(cachedEntryMatches(cleanMode ? false : true,
+            cleanMode ? ThumbnailPixelProvenance::QiewerClean : ThumbnailPixelProvenance::ExplorerCache),
+            cleanMode
+                ? L"controlled QiewerClean/alreadyBadged=0 cache entry is installed"
+                : L"controlled ExplorerCache/alreadyBadged=1 entry simulates a Shell-baked tile");
+        const std::shared_ptr<DecodedImage> cleanCanvasImage = currentImage_;
+        ID2D1Bitmap* cleanCanvasBitmap = bitmap_;
+
+        ID2D1Bitmap* proxy = CleanThumbnailTransitionProxyForPath(rawPath);
+        if (cleanMode) {
+            check(proxy != nullptr && !ThumbnailPixelsAlreadyContainFormatBadge(rawPath),
+                L"QiewerClean/alreadyBadged=0 is accepted as a clean transition proxy");
+        } else {
+            check(proxy == nullptr && ThumbnailPixelsAlreadyContainFormatBadge(rawPath),
+                L"ExplorerCache/alreadyBadged=1 is rejected as a magnified transition proxy");
+        }
+
+        OpenNormalThumbnailBrowserItem(*rawItem);
+        check(SamePath(normalThumbnailBrowserState_.selectedPath, rawPath),
+            L"production OpenNormalThumbnailBrowserItem targets the real alias.ARW grid item");
+        if (cleanMode) {
+            check(normalThumbnailBrowserState_.frozenTransitionBitmap != nullptr &&
+                !normalThumbnailBrowserState_.transitionUsesCommittedBitmap,
+                L"production OpenNormalThumbnailBrowserItem keeps the clean frozen transition lifecycle");
+        } else {
+            check(normalThumbnailBrowserState_.frozenTransitionBitmap == nullptr &&
+                !normalThumbnailBrowserState_.transitionUsesCommittedBitmap,
+                L"production OpenNormalThumbnailBrowserItem does not freeze the simulated Shell-badged tile");
+        }
+        check(currentImage_ == cleanCanvasImage && bitmap_ == cleanCanvasBitmap &&
+            currentImageMatchesSource_ && SamePath(CurrentSourcePath(), cleanSourcePath),
+            L"real decoded main canvas remains the original clean source after tile handoff");
+        restoreBrowsePolicy();
+        return finish();
     }

@@ -2,6 +2,24 @@
 
 Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
 
+JPEG EXIF first-frame previews may conservatively remove symmetric opaque
+near-black padding when oriented thumbnail pixels and the oriented real source
+aspect agree on the resulting content rectangle. Detection runs before scaling;
+unknown dimensions, ambiguous/dark content, transparency or an unsupported crop
+retain the original preview. Cropping changes preview dimensions/stride/payload
+only; embedded-preview objects keep sourceWidth/sourceHeight as the real
+oriented source dimensions. It does not change source-file pixels, RAW authority
+or the existing caller-owned sRGB-to-monitor preparation. The same helper serves
+held feedback and the
+ordinary cheap first-frame fallback through DecodeEmbeddedThumbnailForFastBrowse.
+When a JPEG preview comes from the Explorer thumbnail cache, the cache bitmap
+is already in Shell display orientation, so the cache path reads the WIC source
+frame and EXIF direction only for geometry, swaps source axes for directions
+5–8, and applies this helper after CopyPixels and before monitor preparation.
+Unavailable or mismatched source metadata leaves the cached payload unchanged;
+the cache path never makes the 160px embedded preview a universal priority or
+bypasses an existing higher-resolution Shell cache result.
+
 ## 1. ImageSurface
 
 `ImageSurface` is immutable storage + description. It describes:

@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerAiElementEdit STATIC
-    ../../src/performance_metrics.cpp
     ../../src/file_commit_transaction.cpp
     ../../src/file_identity.cpp
     ../../src/path_utils.cpp
+    ../../src/performance_metrics.cpp
     ../../src/embedded_preview_decode.cpp
     ../../src/ipc/pdf_worker_client_win.cpp
     ../../src/pdf_document_worker_proxy.cpp
@@ -37,14 +37,15 @@ if(MSVC)
     set_property(TARGET QiewerAiElementEdit PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerAiElementEdit PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
-target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32)
+target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32 advapi32)
 
 if(WIN32)
-    add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
+    add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp
+        ../../src/file_commit_transaction.cpp ../../src/file_identity.cpp ../../src/path_utils.cpp)
     target_compile_features(QiewerPdfWorker PRIVATE cxx_std_20)
     target_include_directories(QiewerPdfWorker PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(QiewerPdfWorker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 QIEWER_PDF_WORKER_TEST_HOOKS=1)
-    target_link_libraries(QiewerPdfWorker PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
+    target_link_libraries(QiewerPdfWorker PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject advapi32)
     set_target_properties(QiewerPdfWorker PROPERTIES OUTPUT_NAME "QiewerPdfWorker" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
     if(MSVC)
         set_property(TARGET QiewerPdfWorker PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -56,11 +57,12 @@ if(WIN32)
     endif()
     add_dependencies(QiewerAiElementEdit QiewerPdfWorker)
 
-    add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
+    add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp
+        ../../src/file_commit_transaction.cpp ../../src/file_identity.cpp ../../src/path_utils.cpp)
     target_compile_features(QiewerPdfWorkerSmokeTests PRIVATE cxx_std_20)
     target_include_directories(QiewerPdfWorkerSmokeTests PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(QiewerPdfWorkerSmokeTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_link_libraries(QiewerPdfWorkerSmokeTests PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
+    target_link_libraries(QiewerPdfWorkerSmokeTests PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject advapi32)
     set_target_properties(QiewerPdfWorkerSmokeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
     if(MSVC)
         set_property(TARGET QiewerPdfWorkerSmokeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -95,11 +97,18 @@ endif()
 add_executable(QiewerAiElementEditTests tests/core_selftest.cpp)
 target_link_libraries(QiewerAiElementEditTests PRIVATE QiewerAiElementEdit)
 target_compile_features(QiewerAiElementEditTests PRIVATE cxx_std_20)
+target_compile_definitions(QiewerAiElementEditTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     set_property(TARGET QiewerAiElementEditTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerAiElementEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
 add_test(NAME QiewerAiElementEditTests COMMAND QiewerAiElementEditTests)
+if(EXISTS "${QIEWER_PR13_PDFIUM_RUNTIME}")
+    add_custom_command(TARGET QiewerAiElementEditTests POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${QIEWER_PR13_PDFIUM_RUNTIME}" "$<TARGET_FILE_DIR:QiewerAiElementEditTests>/pdfium.dll"
+        COMMENT "QiewerAiElementEditTests: staging existing PDFium runtime for production export regressions")
+endif()
 
 add_executable(QiewerAiRetainedSceneTests tests/retained_scene_selftest.cpp src/ai_retained_scene.cpp)
 target_compile_features(QiewerAiRetainedSceneTests PRIVATE cxx_std_20)

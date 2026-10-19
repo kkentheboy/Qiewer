@@ -14,6 +14,7 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
+| ordinary browse wheel-group anchor / target / animation clock | existing `ViewerApp` view transform | production wheel and transform handlers | existing zoom animation / quality request path | none; load/runtime generation is unchanged | ViewerApp navigation, mode/view changes, pan, resize and close | none | `ViewerApp` | Host |
 | Loading/status presentation leases | `ViewerApp` local `OverlayLeaseManager` | ViewerApp begin/update/exact completion | title/viewport projection | carries existing request id; local sequence owns presentation lifetime only | originating task cancellation through ViewerApp | none | ViewerApp closes admission and clears leases | Host |
 | ordinary foreground/upgrade/prefetch eligibility | `ViewerPipelineRuntime` | `ViewerPipelineRuntime` | load/decode/presentation integration | existing viewer pipeline/load authority | pipeline/load runtime | none | owning ViewerApp/runtime | Host |
 | ordinary image load lifecycle | `ImageLoadRuntime` | `ImageLoadRuntime` methods | ViewerApp/pipeline | `ImageLoadRuntime` | `ImageLoadRuntime` | no separate cache | owning ViewerApp/runtime | Host |
@@ -62,7 +63,42 @@ Temporary-group store load status controls admission to mutation, while its
 runtime remains the sole owner of the UI projection. Editor detection and its
 pending launch intent remain in the existing ViewerApp integration.
 
+Temporary-group export remains a serialized ViewerApp request, separate from
+the TemporaryGroupRuntime collection state. Its executor uses CopyFileEx with
+COPY_FILE_FAIL_IF_EXISTS and PROGRESS_CANCEL. Copy failure/close never grants
+permission to delete the destination pathname. Completed copies stay published;
+the result partitions requested items into completed, failed and cancelled.
+The existing UiPayloadMailbox and owner-completion timer retain failed-post
+results until consumption; shutdown joins the producer before closing the mailbox.
+
+AI export authorization stays with the existing AiElementEdit UI/session.
+Existing-target confirmation captures a protected object identity before asking
+the user; the worker carries that expected version to ReplaceSource. New outputs
+use PublishNew. The document rejects a source-object alias independently of UI.
+Its existing render generation cancels work before commit; a submitted transaction
+settles without compensating deletion of the published output. PDF/AI Photoshop
+terminal transport uses the existing ViewerApp mailbox/timer; retained temporary
+directories and committed outputs survive stale results, failed posts and close.
+
+AtomicFileWriter's OwnedTemporaryFile is an execution adapter: CREATE_NEW,
+creator-handle I/O, handle-bound cleanup and explicit replace/no-replace rename.
+SettingsPersistenceStore retains its process/named locks, disk merge, unknown
+keys, migration and DPAPI rules. Its profile-API adapter pins a CREATE_NEW object
+without DELETE access while profile APIs write; after capturing the final handle
+identity it closes and hands publication/cleanup to FileCommitTransaction.
+No settings commit is blindly retried after physical submission becomes uncertain.
+
 Explorer order clarification:
+
+- FolderBrowseRuntime also owns the accepted explicit ordered input source for
+  multi-file drops. InitialPathResolveRequest transports the uncommitted paths;
+  ViewerApp confirms dirty edits before installation and copies the committed
+  owner source into its existing navigation projection. Installation cancels
+  old scan tickets, deferred scans and order work. Ordinary Open clears the
+  explicit source only when its replacement commits. File-result refresh keeps
+  the collection instead of expanding it into a directory.
+- Recent notification history is a maximum of 20 window-local presentation
+  records (2048 characters each). It is never recovery or file identity evidence.
 
 - `FolderBrowseRuntime` retains the transient bounded path/key/index window,
   derived local navigation index and independent order executor. The executor
@@ -82,6 +118,14 @@ Explorer order clarification:
   cancels the folder authority and stops/joins the executor before member teardown.
   Invalid or closed sources stop extension without rolling back accepted presentation.
 
+RAW/JPEG browse-group membership, physical-index mapping and representatives are
+rebuildable FolderBrowseRuntime projections of the committed full scan. ViewerApp
+adapts that projection to existing navigation and bounded Explorer order; it does
+not own a second directory list. Pending/provisional/truncated or expanded unknown
+inputs invalidate eligibility until complete scan evidence is committed again.
+Settings persistence owns the opt-in preference; navigation/source generation,
+file-operation identity and save/recovery ownership stay with their existing rows.
+
 ## Async lifecycle execution detail
 
 This table is part of the same ownership Authority. It expands executor/request lifecycle details without creating a second ownership matrix.
@@ -89,7 +133,7 @@ This table is part of the same ownership Authority. It expands executor/request 
 | Async area | Begin / request owner | Cancel / supersede owner | Currentness / commit authority | Worker/executor | Shutdown owner |
 | --- | --- | --- | --- | --- | --- |
 | ordinary foreground/upgrade/prefetch | `ImageLoadRuntime` + `ViewerPipelineRuntime` | load/pipeline runtime | `ViewerPipelineRuntime`/current load generation | existing decode lanes | ViewerApp/runtime lifecycle |
-| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated below-normal feedback worker; shared-pool work at `Normal` | `ViewerApp` |
+| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated Win32 NORMAL feedback worker; shared-pool work at `Interactive` | `ViewerApp` |
 | Compare pane loads / sequential Native warm-up | `CompareSessionRuntime` / Compare async runtime | Compare runtime | Compare generation/ticket + pane identity; quality intent remains separate from queued/decoding state | shared decode infrastructure, one admitted Native upgrade at a time | Compare runtime/ViewerApp |
 | Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
 | PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |
@@ -178,9 +222,37 @@ Resource-pressure clarification:
 
 ## Rules
 
+OperationGate is the single read-only native-recycle capability policy, including
+its unavailable reason. It owns no mutable request or Session state. ViewerApp
+projects it into settings, Split and command presentation. EditCommitPostAction
+carries the requested source member set and originating view generation; it is
+transport within the existing save/post-action owners, not a second authority.
+Copy publication never replaces those source identities; in-place publication
+transfers only the transaction-returned primary identity. All members are checked
+again before the existing delete preparation, without rescanning companions.
+
 1. Only the Current owner/writer may mutate the state in its row.
 2. A Worker owns execution-local parser/render/cache state only; it never becomes the Session owner.
 3. `GenerationTag` is data. It does not grant permission to increment/invalidate a generation.
 4. ResourceBudget reclaim calls the registered owner. The coordinator never directly erases business objects.
 5. Adapters and shadow documents are read-only seams until a later Gate explicitly transfers authority.
 6. If a new state cannot be placed unambiguously in this table, architecture review is required before implementation.
+
+
+Physical file recovery clarification (PR67): ViewerApp's existing ordinary disk
+and deleted-asset histories retain checkpoint identities and recovery obligation.
+The owner-local checkpoint identity map transports creator identity from existing
+save workers into those records; it does not mint a Session or generation.
+FileCommitTransaction creates/copies/publishes and inspects bounded durable
+records only. Folder scan workers return read-only recovery descriptions tagged
+with the existing folder ticket. ViewerApp projects them and explicit recovery
+runs on the existing deleted-Undo worker. Delete/deleted-Undo UiPayloadMailbox
+owns undelivered result transport until exact owner consumption or close drain;
+physical recovery files survive unknown, stale, failed-post and closing results.
+
+Paired delete clarification: full-scan PhotoAsset identities derive from that
+snapshot's existing fingerprints, while provisional assets remain presentation
+only. ViewerApp passes captured members to the existing delete worker;
+checkpoint preparation validates those exact versions on its source handles.
+This transport neither becomes a second browse owner nor re-adopts a current
+RAW pathname after an old snapshot or request has been invalidated.

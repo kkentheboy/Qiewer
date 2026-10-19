@@ -1614,14 +1614,22 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
+    // A multi-RAW stem is ambiguous; never pick by enumeration order.
+    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;
+    rawCounts.reserve(all.size());
     for (const std::wstring& candidate : all) {
         if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) {
+            const auto stem = stemKey(candidate);
+            rawStems.insert(stem);
+            ++rawCounts[stem];
+        }
     }
     std::unordered_map<LogicalPathKey, std::wstring> rawByStem;
     rawByStem.reserve(rawStems.size());
     for (const std::wstring& candidate : all) {
-        if (IsRaw(candidate) && rasterStems.count(stemKey(candidate)) != 0u) {
+        if (IsRaw(candidate) && rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) {
             rawByStem.emplace(stemKey(candidate), candidate);
         }
     }
@@ -1635,7 +1643,8 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(stemKey(candidate)) != 0u) continue;
+            rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) continue;
         result.files.push_back(candidate);
     }
     if (std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
@@ -1656,6 +1665,8 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
+        asset.casePolicy = casePolicy;
+        asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);
         const auto raw = rawByStem.find(stemKey(display));
         if (raw != rawByStem.end() && IsPreferredRaster(display)) asset.rawPath = raw->second;
         else if (IsRaw(display)) asset.rawPath = display;
@@ -1800,6 +1811,9 @@ FolderScanSnapshot ScanImageFolder(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
+    // A multi-RAW stem is ambiguous; never pick by enumeration order.
+    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;
+    rawCounts.reserve(all.size());
     for (const std::wstring& candidate : all) {
         if (shouldCancel && shouldCancel()) {
             result.cancelled = true;
@@ -1807,7 +1821,11 @@ FolderScanSnapshot ScanImageFolder(
             return result;
         }
         if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) {
+            const auto stem = stemKey(candidate);
+            rawStems.insert(stem);
+            ++rawCounts[stem];
+        }
     }
     const auto rasterRank = [](const std::wstring& candidate) {
         const std::wstring extension = ToLower(std::filesystem::path(candidate).extension().wstring());
@@ -1823,14 +1841,14 @@ FolderScanSnapshot ScanImageFolder(
     result.rawRasterCompanionPaths.reserve(std::min(rasterStems.size(), rawStems.size()));
     for (const std::wstring& candidate : all) {
         const LogicalPathKey stem = stemKey(candidate);
-        if (IsPreferredRaster(candidate) && rawStems.count(stem) != 0u) {
+        if (IsPreferredRaster(candidate) && rawStems.count(stem) != 0u && rawCounts.at(stem) == 1u) {
             result.rawRasterCompanionPaths.push_back(candidate);
             const auto existing = bestRasterByStem.find(stem);
             if (existing == bestRasterByStem.end() ||
                 rasterRank(candidate) < rasterRank(existing->second)) {
                 bestRasterByStem[stem] = candidate;
             }
-        } else if (IsRaw(candidate) && rasterStems.count(stem) != 0u) {
+        } else if (IsRaw(candidate) && rasterStems.count(stem) != 0u && rawCounts.at(stem) == 1u) {
             rawByStem.emplace(stem, candidate);
         }
     }
@@ -1844,7 +1862,8 @@ FolderScanSnapshot ScanImageFolder(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(stemKey(candidate)) != 0u) {
+            rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) {
             continue;
         }
         result.files.push_back(candidate);
@@ -1914,16 +1933,29 @@ FolderScanSnapshot ScanImageFolder(
         }
     }
 
+    std::unordered_map<LogicalPathKey, const FolderFileFingerprint*> fingerprintIndex;
+    fingerprintIndex.reserve(result.fingerprints.size());
+    for (const auto& fingerprint : result.fingerprints)
+        fingerprintIndex.emplace(fingerprint.logicalPathKey, &fingerprint);
     result.assets.reserve(result.files.size());
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
+        asset.casePolicy = casePolicy;
+        asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);
         const LogicalPathKey stem = stemKey(display);
         const auto raw = rawByStem.find(stem);
         if (raw != rawByStem.end() && IsPreferredRaster(display)) {
             asset.rawPath = raw->second;
         } else if (IsRaw(display)) {
             asset.rawPath = display;
+        }
+        if (!asset.rawPath.empty() && asset.rawPath != display) {
+            const auto displayFingerprint = fingerprintIndex.find(asset.displayKey);
+            const auto rawKey = MakeLogicalPathKey(asset.rawPath, capturedCwd, casePolicy);
+            const auto rawFingerprint = fingerprintIndex.find(rawKey);
+            if (displayFingerprint != fingerprintIndex.end()) asset.displayIdentity = displayFingerprint->second->identity;
+            if (rawFingerprint != fingerprintIndex.end()) asset.rawIdentity = rawFingerprint->second->identity;
         }
         result.assets.push_back(std::move(asset));
     }

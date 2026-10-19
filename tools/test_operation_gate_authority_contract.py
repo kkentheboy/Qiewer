@@ -69,7 +69,7 @@ else:
 
 toolbar_start = 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()' if 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()' in MAIN else 'void UpdateToolbarState()'
 toolbar = block(toolbar_start, 'void UpdateSequencePositionControls(')
-assert ('canMutateImage = operationGate.CanMutateImage().allowed' in toolbar or 'canMutate = operationGate.CanMutateImage().allowed' in toolbar)
+assert 'canPresentMutation = operationGate.CanPresentEditControls().allowed' in toolbar
 assert 'operationGate.CanEnterEdit().allowed' in toolbar
 assert 'structuredEdit =' not in toolbar
 

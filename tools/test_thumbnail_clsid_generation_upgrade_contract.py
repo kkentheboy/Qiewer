@@ -23,8 +23,10 @@ assert "0x754a66fe, 0xd13e, 0x445b" in RASTER
 # Upgrade cleanup must retain the immediately previous generations so an
 # already-loaded Explorer/surrogate cannot remain the registered route.
 for old in (SHELL_PREVIOUS, RASTER_PREVIOUS):
-    assert old in ISS
     assert old in USER_CLEANUP
+assert "RemoveLegacyCompareVerbs" in ISS
+assert "-IncludeMachineClasses" in ISS
+assert "RegDeleteKeyIncludingSubkeys" not in ISS
 assert RASTER_PREVIOUS in RASTER_INSTALL
 assert SHELL_PREVIOUS in REG and RASTER_PREVIOUS in REG
 

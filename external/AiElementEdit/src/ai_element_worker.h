@@ -3,6 +3,8 @@
 #include "ai_element_document.h"
 #include "../../../src/file_identity.h"
 
+#include "../../../src/ui_payload_mailbox.h"
+
 #include <windows.h>
 #include <atomic>
 #include <condition_variable>
@@ -61,21 +63,13 @@ struct AiExportResult {
     std::uint64_t sessionGeneration = 0;
     bool photoshop = false;
     std::wstring tempDirectory;
-    std::wstring warning;
     std::wstring error;
+    std::wstring warning;
     std::vector<std::wstring> paths;
-};
-
-// The UI owns the export decision. The worker receives the exact source
-// object and, for a user-selected destination, the exact object that the UI
-// allowed to be replaced. An absent target is represented by targetExists =
-// false and must remain absent until PublishNew claims it.
-struct AiExportAuthorization {
-    std::wstring sourcePath;
-    fasticc::FileIdentityRecord sourceIdentity{};
-    std::wstring targetPath;
-    fasticc::FileIdentityRecord targetIdentity{};
-    bool targetExists = false;
+    // A failed transaction may retain an owned stage or a durable recovery
+    // object.  These paths are diagnostics only; callers must not delete them
+    // by pathname or recursively remove their containing directory.
+    std::vector<std::wstring> retainedPaths;
 };
 
 struct AiIndexResult {
@@ -85,9 +79,12 @@ struct AiIndexResult {
     std::unique_ptr<AiElementDocument> document;
 };
 
+using AiExportMailbox = fasticc::UiPayloadMailbox<AiExportResult>;
+
 class AiElementWorker final {
 public:
-    AiElementWorker(HWND target, std::uint64_t sessionGeneration);
+    AiElementWorker(HWND target, std::uint64_t sessionGeneration,
+        std::shared_ptr<AiExportMailbox> exportMailbox);
     ~AiElementWorker();
     AiElementWorker(const AiElementWorker&) = delete;
     AiElementWorker& operator=(const AiElementWorker&) = delete;
@@ -96,6 +93,9 @@ public:
     void AdoptIndexedDocument(std::unique_ptr<AiElementDocument> document);
     void Stop();
     void DetachTarget() noexcept;
+    bool ConsumeExportTerminalFallback() noexcept {
+        return exportTerminalFallback_.exchange(false, std::memory_order_acq_rel);
+    }
     void SetVisibility(std::uint32_t pageIndex, std::uint64_t id, bool visible);
     void SetAdjustment(std::uint32_t pageIndex, std::uint64_t id, const AiElementAdjustment& adjustment);
     void SetFillColor(std::uint32_t pageIndex, std::uint64_t id, const AiColorRgba8& color);
@@ -112,12 +112,11 @@ public:
         std::uint32_t pagePixelHeight, std::uint32_t viewX, std::uint32_t viewY,
         std::uint32_t viewWidth, std::uint32_t viewHeight);
     void ExportMerged(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi, AiExportAuthorization authorization);
+        std::uint32_t dpi, AiExportTarget target);
     void ExportSeparate(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi, std::wstring outputDirectory,
-        AiExportAuthorization sourceAuthorization);
+        std::uint32_t dpi, std::wstring outputDirectory);
     void PreparePhotoshop(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi, AiExportAuthorization sourceAuthorization);
+        std::uint32_t dpi);
 
 private:
     enum class JobKind : std::uint8_t { Normal, Preview };
@@ -142,6 +141,7 @@ private:
     std::atomic<HWND> target_{nullptr};
     std::uint64_t sessionGeneration_ = 0;
     std::mutex postMutex_;
+    std::atomic_bool exportTerminalFallback_{false};
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Job> jobs_;
@@ -150,6 +150,7 @@ private:
     std::thread indexThread_;
     std::atomic_bool stopIndex_{false};
     std::shared_ptr<AiElementDocument> document_;
+    std::shared_ptr<AiExportMailbox> exportMailbox_;
     std::atomic<std::uint64_t> renderGeneration_{0};
 };
 
