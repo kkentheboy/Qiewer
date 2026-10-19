@@ -233,6 +233,12 @@ values into the restored document. Restoration uses the existing unified-layer
 selection path so the list highlight and Inspector refer to the same layer.
 Normal user edits resume after rehydration.
 
+PSD history nodes use the native session's monotonic `g_revisionSequence`.
+Undo/Redo restore the selected node's revision but never rewind this allocator;
+a branch after a saved node therefore gets a different dirty/thumbnail/preview
+identity. Saving binds `g_savedRevision` to the successfully committed node;
+revision differences are not displayed as an operation count.
+
 PhotoshopAPI is not present as an adopted Final HEAD backend. A future backend must enter through `IPsdBackend`, run Shadow/Parity Gate, and switch Save Authority separately.
 
 Unsupported PSD features keep metadata/fallback evidence; they are not silently rewritten into a lossy new authority.
@@ -311,6 +317,71 @@ A Document may contain raster, group, text, smart-object-like/provenance/fallbac
 ## 8. Save authority
 
 Save Authority is capability-specific and cannot move implicitly with an importer or renderer.
+
+`FileCommitTransaction` executes source replacement without acquiring Session
+or save decisions. The caller supplies the expected stable physical version.
+The helper denies concurrent source writes/deletes, checks that held object,
+and renames it by handle to a private recovery sibling. It publishes the held
+stage by handle without replacement; a newly claimed destination is never
+overwritten. Recovery also renames without replacement, retaining the old
+object and reporting its recovery path if the original name is occupied.
+There is a bounded interval in which the original name is absent; this protocol
+does not promise a filesystem compare-and-swap or atomic visibility of the
+entire two-rename transition. Publication results carry committed identity and
+any retained recovery/staging path. Successful publication cannot be undone by
+late cancellation or pathname cleanup. Undo checkpoints are independent copies,
+so a writer retaining the old file object cannot mutate checkpoint bytes.
+
+Replacement preserves ordinary DOS attributes, the original DACL (including its
+inheritance protection), and creation time, and preserves all
+three file times when requested. It fails closed for missing/unstable source
+identity, cross-volume stages, live writable/delete handles, readonly,
+reparse-point, compressed/encrypted objects, mismatched owners/ACL bytes, and
+named data streams whose merge semantics are not implemented. The existing
+handle-based Zone.Identifier preservation remains supported; DACL inheritance
+protection is copied only after the existing owner/ACL admission succeeds. These refusals preserve the source and report
+the unsupported condition; they are not silent metadata loss or a path-based
+replacement fallback. `PublishNew` likewise holds and renames the stage object
+without overwriting a competing destination.
+
+Native PSD captures a stable source version around background document parsing
+and accepts it with the current open result. Original-save commits against that
+version, updating source identity and the saved history node only on success.
+PSD preview/copy export determines the real final path before explicit overwrite
+confirmation. The existing native caller, AI UI and PBR Host capture an existing
+target identity or a new-target declaration, while execution writes only its
+exclusive sibling stage. Source aliases are ineligible export targets. Encoder
+failure and stale/undelivered completion never delete a final output. Stage
+guards protect pathname ownership during encoding; publication compares the
+completed stage identity after transferring its handle protection.
+
+Ordinary image deletion projects the folder owner's case policy into JPG/RAW
+selection and deduplicates physical objects before checkpointing. The existing
+delete worker recycles each exact version through `RecycleSource`; the Shell
+adapter receives only a private staging path. Results notify only actually
+recycled members. A successful physical recycle with a durable-journal warning
+still reports that effect, but retains and surfaces the warning instead of
+claiming complete finalization. Partially completed or uncertain members retain
+their private Undo copies and any transaction recovery path. Delivered UI records follow
+the existing bounded Undo history, but evicting a record cannot discharge an
+independent physical checkpoint's recovery responsibility: its existing durable
+mapping and read-only discovery remain available. Only identity-verified complete
+restoration may retire the matching owned checkpoints. A stale result,
+cancellation, failed post, or shutdown also persists an exclusive `.recovery.txt`
+note alongside retained copies; the note is diagnostic, never replay or cleanup
+authority. New `qiewer_recovery_` checkpoint names are not candidates for legacy
+stale-PID cleanup. These are retained resources of the existing deletion Undo
+owner, not a second History or generation authority.
+
+Undo restores each member independently through no-overwrite publication.
+An occupied or missing destination does not block other members: successfully
+published members remain published, their backups are retired only after the
+live result is accepted, and unresolved members stay in the existing Undo
+history for retry with a partial-recovery message. A stale, cancelled or
+undelivered Undo folds already-restored members back into the retained recovery
+note without deleting their published files. The UI invalidates and refreshes
+only members actually restored; a companion-only delete result does not clear
+or navigate away from a display pane whose exact path was retained.
 
 - raster save remains the existing edit/save chain (`DocumentSession` state + workspace/recipe save lifecycle). Both a quick Session and the full workspace submit the same state snapshot; completion marks the exact submitted state saved, so a later S2 edit remains dirty after an S1 completion;
 - PSD save remains existing PsdQuickEdit until separately gated;

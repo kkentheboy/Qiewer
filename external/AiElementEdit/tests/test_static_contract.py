@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
 errors = []
@@ -145,6 +146,9 @@ check('RetainOwnedStageIfPresent' in doc and 'RetainUnknownStage' in doc and
 check('OFN_OVERWRITEPROMPT' not in ui and 'expectedIdentity' in ui and
       '覆盖当前已核验的目标对象' in ui,
       'AI overwrite authorization is still only a common-dialog pathname prompt')
+check('SourceIdentityStillCurrent' in ui and 'sourceIdentity' in ui and
+      'AI 源文件身份已变化，未导出' in ui,
+      'AI export does not revalidate the source identity at the UI boundary')
 check('FILE_SHARE_READ, nullptr, OPEN_EXISTING' in ui,
       'AI overwrite authorization must deny writes while the selected target is confirmed')
 check('SamePhysicalFileObject' in ui and 'volumeSerialNumber' in ui and 'fileIndex' in ui,
@@ -178,3 +182,6 @@ if errors:
         print(' -', e)
     sys.exit(1)
 print('AiElementEdit static P0 contract: OK')
+
+# Keep the focused export checks inside the existing CTest entrypoint.
+runpy.run_path(str(Path(__file__).with_name("test_png_export_commit_contract.py")))

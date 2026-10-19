@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai_element_document.h"
+#include "../../../src/file_identity.h"
 
 #include "../../../src/ui_payload_mailbox.h"
 

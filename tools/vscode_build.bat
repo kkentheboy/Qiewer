@@ -301,6 +301,9 @@ echo.
 echo ============================================================
 echo  Qiewer CLEAN BUILD + INSTALLER PACKAGE ^(NO TESTS^)
 echo ============================================================
+rem Do not clean a build executable that a user instance may own.
+call :check_qiewer_artifact_conflict "%CD%\%BUILD_DIR%\Qiewer.exe"
+if errorlevel 1 exit /b 1
 rem Validate/bootstrap dependencies before deleting the existing clean-build tree.
 rem This avoids destroying a usable build just because a local dependency was not initialized yet.
 call :ensure_package_deps
@@ -380,7 +383,10 @@ if not exist "!PACKAGE_STAGE!\haarcascades" mkdir "!PACKAGE_STAGE!\haarcascades"
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 
-rem A running installer is left untouched; deletion below fails and is reported.
+rem A running installer is left untouched; it is never force-closed. Stop packaging until it is closed.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "if (Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' }) { Write-Host '[ERROR] Close the running installer and retry.'; exit 23 }"
+if errorlevel 1 exit /b 23
 del /q "dist\Qiewer_Setup_*.exe" >nul 2>&1
 if exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Existing installer is still in use. Close Qiewer_Setup_*.exe and retry.

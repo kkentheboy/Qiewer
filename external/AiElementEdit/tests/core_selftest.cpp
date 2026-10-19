@@ -283,7 +283,11 @@ bool RunAiExportSafetyCase(const std::filesystem::path& sample, const wchar_t* l
     error.clear();
     if (!document->SaveSelectionPng(pageIndex, {elementId}, 72u,
         replaceTarget, &artifact, error) || !artifact.committed) {
-        std::wcerr << prefix << L": authorized replacement failed: " << error << L"\n";
+        std::cerr << "AI authorized replacement failed; code=" << artifact.errorCode
+                  << " error=" << Utf8(error) << " staged="
+                  << Utf8(artifact.retainedStagePath) << " recovery="
+                  << Utf8(artifact.recoveryPath) << " warning="
+                  << Utf8(artifact.warning) << '\n';
         if (uninitialize) CoUninitialize();
         return false;
     }

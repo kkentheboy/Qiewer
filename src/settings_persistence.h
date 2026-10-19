@@ -60,7 +60,7 @@ public:
     explicit SettingsPersistenceStore(SettingsPersistenceOptions options = {});
 
     AppSettings Load();
-    bool Save(AppSettings& settings);
+    bool Save(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
     bool SaveWindowPlacement(const AppSettings& settings);
     const SettingsPersistenceOptions& options() const noexcept { return options_; }
     DWORD lastError() const noexcept { return lastError_; }

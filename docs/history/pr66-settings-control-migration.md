@@ -221,4 +221,3 @@
 - 工具栏帮助与 Settings 使用相同尺寸、表面与描边，圆圈问号保留原生可访问名称和 Enter/Space。普通浏览与 Sequence 中帮助紧邻 Settings 左侧，实际可见主行整体居中；移除已退役强度按钮的空占位，Crop Open 纳入同一主行。生产输入专项新增实际 HWND 几何断言，并先完成前序模式的真实工具栏动画，131 项检查均 PASS。
 - 使用同一脚本、DPI 144、300×360 外窗、隔离 INI 和每类 12 个实际移动样本比较生产消息到同步原生绘制完成的时间：旧包 WM_VSCROLL P50/P95 为 42.490/83.535 ms、WM_MOUSEWHEEL 为 38.090/63.373 ms；最终候选为 8.033/10.721 ms 与 6.804/10.685 ms。原始样本分别在隔离工作树 `test_artifacts/pr66-before-measure-final/` 与 `test_artifacts/pr66-delivery-final/`。这不是显示刷新率或 FPS 证明；截图专用完整重绘在计时之外。最终帮助正文占内容区 72.4%，八个主题定位均 PASS。
 - 帮助页实际 RichEdit 正文绘制、八个主题定位、Save/Cancel、原生 dropdown、隐藏焦点和横向滚动均由既有 bounded GUI 入口执行；实际截图已复核。所有运行资料位于 ignored 输出目录，没有建立新 gate 或冻结基线。
-

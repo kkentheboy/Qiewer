@@ -387,6 +387,223 @@
         return failures;
     }
 
+    int RunControlledDeleteRecoveryTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(
+                L"DELETE_RECOVERY_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        wchar_t rootText[32768]{};
+        const DWORD rootLength = GetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        std::error_code pathError;
+        const std::filesystem::path configuredRoot(rootText);
+        const std::filesystem::path root =
+            std::filesystem::absolute(configuredRoot, pathError).lexically_normal();
+        const std::filesystem::path fixture = root /
+            (L"delete_recovery_case35_" + std::to_wstring(GetTickCount64()));
+        struct FixtureGuard {
+            std::filesystem::path path;
+            ~FixtureGuard() {
+                if (path.empty()) return;
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
+            }
+        } fixtureGuard{};
+        check(rootLength != 0u && !configuredRoot.empty() && !pathError &&
+            fixture.parent_path() == root, L"controlled fixture root is project-local");
+        if (failures != 0) return failures;
+        const bool created = std::filesystem::create_directory(fixture, pathError);
+        check(created && !pathError, L"delete recovery fixture directory is exclusively owned");
+        if (failures != 0) return failures;
+        fixtureGuard.path = fixture;
+
+        const auto writeText = [](const std::filesystem::path& path, const char* text) {
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            const DWORD bytes = static_cast<DWORD>(std::strlen(text));
+            DWORD written = 0u;
+            const bool ok = WriteFile(file, text, bytes, &written, nullptr) != FALSE &&
+                written == bytes;
+            if (ok) (void)FlushFileBuffers(file);
+            CloseHandle(file);
+            return ok;
+        };
+        const auto readText = [](const std::filesystem::path& path) {
+            std::string text;
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return text;
+            LARGE_INTEGER size{};
+            if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 1024 * 1024) {
+                CloseHandle(file);
+                return text;
+            }
+            text.resize(static_cast<std::size_t>(size.QuadPart));
+            DWORD read = 0u;
+            const bool ok = text.empty() ||
+                (ReadFile(file, text.data(), static_cast<DWORD>(text.size()), &read, nullptr) != FALSE &&
+                    read == text.size());
+            CloseHandle(file);
+            if (!ok) text.clear();
+            return text;
+        };
+        const auto exists = [](const std::filesystem::path& path) {
+            return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        };
+
+        const auto undoRoot = fixture / L"Undo";
+        const auto makeCheckpoint = [&](const std::filesystem::path& source,
+                                        const char* bytes,
+                                        fasticc::FileCommitBackupResult& checkpoint) {
+            if (!writeText(source, bytes)) return false;
+            const auto sourceIdentity = QueryFileIdentity(source.wstring());
+            checkpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+                source.wstring(), undoRoot.wstring(), &sourceIdentity);
+            return checkpoint.Succeeded() && DeleteFileW(source.c_str()) != FALSE;
+        };
+
+        DeletePhotoAsyncResult warnedRecycle{};
+        fasticc::FileCommitRecycleResult committedWithWarning{};
+        committedWithWarning.recycled = true;
+        committedWithWarning.error = L"completed recycle retained journal: " +
+            (fixture / L"retained.journal").wstring();
+        const auto warnedPath = (fixture / L"recycled-member.jpg").wstring();
+        check(!RecordSuccessfulRecycle(warnedRecycle, warnedPath, committedWithWarning) &&
+                warnedRecycle.paths == std::vector<std::wstring>{warnedPath} &&
+                warnedRecycle.undoRecord.containsUncertain &&
+                warnedRecycle.undoRecord.recoveryRequired &&
+                warnedRecycle.error == committedWithWarning.error,
+            L"completed recycle with durable-finalization warning retains effects and diagnostics");
+
+        const auto occupied = fixture / L"occupied foreign 图片.jpg";
+        fasticc::FileCommitBackupResult occupiedCheckpoint{};
+        check(makeCheckpoint(occupied, "original-occupied", occupiedCheckpoint),
+            L"occupied member checkpoint is durable before the destination is claimed");
+        check(writeText(occupied, "foreign"), L"foreign occupied destination is created");
+        const auto restorable = fixture / L"restored 可恢复图片.jpg";
+        fasticc::FileCommitBackupResult restorableCheckpoint{};
+        check(makeCheckpoint(restorable, "original-restorable", restorableCheckpoint),
+            L"restorable member checkpoint is durable");
+        DeletedAssetUndoAsyncResult mixed{};
+        mixed.record.displayPath = restorable.wstring();
+        mixed.record.recoveryRequired = true;
+        mixed.record.files.emplace_back(occupied.wstring(), occupiedCheckpoint.backupPath);
+        mixed.record.files.emplace_back(restorable.wstring(), restorableCheckpoint.backupPath);
+        mixed.record.backupIdentities.emplace_back(
+            occupiedCheckpoint.backupPath, occupiedCheckpoint.checkpointIdentity);
+        mixed.record.backupIdentities.emplace_back(
+            restorableCheckpoint.backupPath, restorableCheckpoint.checkpointIdentity);
+        RestoreDeletedAssetUndoMembers(mixed, []() { return false; });
+        check(!mixed.success && mixed.error == ERROR_ALREADY_EXISTS &&
+                mixed.record.restoredIdentities.size() == 1u,
+            L"occupied member fails while the independent member continues restoring");
+        check(exists(occupied) && readText(occupied) == "foreign",
+            L"foreign occupied destination is never overwritten");
+        check(exists(occupiedCheckpoint.backupPath) && exists(restorable) &&
+                readText(restorable) == "original-restorable",
+            L"valid member is published with its original bytes");
+
+        const auto occupiedNote = occupiedCheckpoint.backupPath + L".recovery.txt";
+        const auto restorableNote = restorableCheckpoint.backupPath + L".recovery.txt";
+        DeleteDeletedAssetUndoRecord(mixed.record);
+        check(exists(occupiedCheckpoint.backupPath) && exists(occupiedNote) &&
+                exists(restorableCheckpoint.backupPath) && exists(restorableNote),
+            L"partial member restore retains both checkpoints through recovery notes");
+
+        const auto cancelledPath = fixture / L"cancelled published 文件.jpg";
+        const auto cancelledPending = fixture / L"cancelled pending 文件.jpg";
+        fasticc::FileCommitBackupResult cancelledCheckpoint{};
+        fasticc::FileCommitBackupResult cancelledPendingCheckpoint{};
+        check(makeCheckpoint(cancelledPath, "cancelled-original", cancelledCheckpoint) &&
+                makeCheckpoint(cancelledPending, "pending-original", cancelledPendingCheckpoint),
+            L"cancel-after-publish checkpoint fixtures are created");
+        DeletedAssetUndoAsyncResult cancelled{};
+        cancelled.record.displayPath = cancelledPath.wstring();
+        cancelled.record.recoveryRequired = true;
+        cancelled.record.files.emplace_back(cancelledPath.wstring(), cancelledCheckpoint.backupPath);
+        cancelled.record.files.emplace_back(
+            cancelledPending.wstring(), cancelledPendingCheckpoint.backupPath);
+        cancelled.record.backupIdentities.emplace_back(
+            cancelledCheckpoint.backupPath, cancelledCheckpoint.checkpointIdentity);
+        cancelled.record.backupIdentities.emplace_back(
+            cancelledPendingCheckpoint.backupPath, cancelledPendingCheckpoint.checkpointIdentity);
+        const auto cancelAfterPublish = [&]() {
+            return !cancelled.record.restoredIdentities.empty();
+        };
+        RestoreDeletedAssetUndoMembers(cancelled, cancelAfterPublish);
+        check(!cancelled.success && cancelled.error == ERROR_CANCELLED &&
+                cancelled.record.restoredIdentities.size() == 1u,
+            L"cancellation stops after a published member while retaining pending members");
+        DeleteDeletedAssetUndoRecord(cancelled.record);
+        check(exists(cancelledPath) && readText(cancelledPath) == "cancelled-original",
+            L"cancel after publication leaves the final restored file in place");
+        check(exists(cancelledCheckpoint.backupPath) &&
+                exists(cancelledCheckpoint.backupPath + L".recovery.txt") &&
+                exists(cancelledPendingCheckpoint.backupPath) &&
+                exists(cancelledPendingCheckpoint.backupPath + L".recovery.txt"),
+            L"cancel after publication preserves every backup through recovery notes");
+
+        DeleteFileW(restorableNote.c_str());
+        DeletedAssetUndoRecord normalRecord{};
+        normalRecord.files.emplace_back(restorable.wstring(),
+            restorableCheckpoint.backupPath);
+        normalRecord.backupIdentities.emplace_back(
+            restorableCheckpoint.backupPath, restorableCheckpoint.checkpointIdentity);
+        normalRecord.restoredIdentities.emplace_back(
+            restorable.wstring(), QueryFileIdentity(restorable.wstring(), false));
+        DeleteDeletedAssetUndoRecord(normalRecord);
+        check(!exists(restorableCheckpoint.backupPath),
+            L"verified ordinary restore discharges its identity-bound checkpoint");
+
+        ClearDeletedAssetUndoHistory();
+        fasticc::FileCommitBackupResult historyCheckpoint{};
+        const auto historyTarget = fixture / L"normal history target.jpg";
+        check(makeCheckpoint(historyTarget, "normal-history", historyCheckpoint),
+            L"ordinary history backup fixture is created");
+        const auto historyRestore = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+            historyCheckpoint.backupPath, historyTarget.wstring(), historyCheckpoint.checkpointIdentity);
+        DeletedAssetUndoRecord historyRecord{};
+        historyRecord.files.emplace_back(historyTarget.wstring(), historyCheckpoint.backupPath);
+        historyRecord.backupIdentities.emplace_back(
+            historyCheckpoint.backupPath, historyCheckpoint.checkpointIdentity);
+        historyRecord.restoredIdentities.emplace_back(historyTarget.wstring(), historyRestore.committedIdentity);
+        PushDeletedAssetUndoRecord(std::move(historyRecord));
+        check(!deletedAssetUndoStack_.empty() && !deletedAssetUndoStack_.back().recoveryRequired,
+            L"ordinary history record clears in-flight retention on delivery");
+        if (!deletedAssetUndoStack_.empty()) {
+            DeleteDeletedAssetUndoRecord(deletedAssetUndoStack_.back());
+            check(!exists(historyCheckpoint.backupPath), L"ordinary history eviction cleans its backup");
+            deletedAssetUndoStack_.pop_back();
+        }
+
+        const auto uncertainBackup = fixture / L"uncertain history backup.bak";
+        DeletedAssetUndoRecord uncertainRecord{};
+        uncertainRecord.containsUncertain = true;
+        uncertainRecord.files.emplace_back((fixture / L"uncertain history target.jpg").wstring(),
+            uncertainBackup.wstring());
+        check(writeText(uncertainBackup, "uncertain-history"),
+            L"uncertain history backup fixture is created");
+        PushDeletedAssetUndoRecord(std::move(uncertainRecord));
+        check(!deletedAssetUndoStack_.empty() && deletedAssetUndoStack_.back().recoveryRequired,
+            L"uncertain history record retains recovery ownership");
+        if (!deletedAssetUndoStack_.empty()) {
+            DeleteDeletedAssetUndoRecord(deletedAssetUndoStack_.back());
+            check(exists(uncertainBackup) && exists(uncertainBackup.wstring() + L".recovery.txt"),
+                L"uncertain history eviction keeps backup and recovery note");
+            deletedAssetUndoStack_.pop_back();
+        }
+        ClearDeletedAssetUndoHistory();
+        fasticc::AppendDiagnosticLog(
+            L"DELETE_RECOVERY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledPrefetchHandoffTests() {
         if (!ControlledGuiValidationMode()) return -1;
 

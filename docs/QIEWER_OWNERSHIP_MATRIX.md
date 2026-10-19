@@ -49,8 +49,16 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 versus file commit, exact terminal accounting and undelivered fallback results.
 ViewerApp performs rendering/transactions and owns transport mailboxes; neither
 the mailbox nor `FileCommitTransaction` becomes a generation or save authority.
+PSD's existing native owner allocates monotonic history node identities and
+retains the accepted opened-source version. AI UI and PBR Host capture output
+authorization; their workers only encode and execute it through the shared
+physical transaction. Ordinary deletion Undo remains in ViewerApp's existing
+record/stack. Undelivered or uncertain disk effects retain private recovery
+copies and descriptive notes without creating a new Session or startup writer.
 Settings disk writes derive owned keys from the existing encoded settings
 document; persistence merge and DPAPI protection retain their existing owners.
+An undecodable OCR secret remains stored as its original ciphertext on unrelated
+saves; only an explicit secret-key edit can clear/replace it through DPAPI.
 Temporary-group store load status controls admission to mutation, while its
 runtime remains the sole owner of the UI projection. Editor detection and its
 pending launch intent remain in the existing ViewerApp integration.

@@ -21,6 +21,25 @@ struct PhotoAsset {
     FileIdentityRecord rawIdentity;
 };
 
+// The scan owner's directory policy must survive into destructive selection.
+// This value-only projection never guesses case sensitivity or probes files.
+inline std::vector<std::wstring> PhotoAssetPathsForDisplay(
+    const std::vector<PhotoAsset>& assets,
+    const std::wstring& displayPath,
+    const std::function<LogicalPathKey(const std::wstring&)>& keyForPath) {
+    if (displayPath.empty()) return {};
+    std::vector<std::wstring> paths{displayPath};
+    const auto displayKey = keyForPath(displayPath);
+    if (displayKey.empty()) return paths;
+    for (const auto& asset : assets) {
+        if (keyForPath(asset.displayPath) != displayKey) continue;
+        if (!asset.rawPath.empty() && keyForPath(asset.rawPath) != displayKey)
+            paths.push_back(asset.rawPath);
+        break;
+    }
+    return paths;
+}
+
 struct FolderFileFingerprint {
     LogicalPathKey logicalPathKey;
     FileIdentityRecord identity;

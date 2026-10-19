@@ -64,7 +64,7 @@ checks = {
         'auto full = NativeImagePreviewBase(note);' in
         ui[ui.index('void ExportImageModulePreview()'):ui.index('void StoreCurrentImageEdits() {')] and
         'auto full = NativeImagePreviewBase(note);' in
-        ui[ui.index('void RenderAsImageAndEdit()'):ui.index('std::filesystem::path TransactionTempPath(')] and
+        ui[ui.index('void RenderAsImageAndEdit()'):ui.index('void SaveDocument()')] and
         'LoadPsdEmbeddedThumbnailWic' not in
         ui[ui.index('std::optional<psdtext::RgbRaster> NativeImagePreviewBase('):
            ui.index('void ReleasePreviewD2DTarget()')],

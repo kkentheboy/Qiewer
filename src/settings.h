@@ -408,8 +408,8 @@ enum class SettingsSection : int {
 
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();
-bool SaveSettings(AppSettings& settings);
-bool SaveSettings(const AppSettings& settings);
+bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
+bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 // The most recent failed settings save may be queued again only when its
 // failure occurred before physical publication was submitted.
 bool SettingsSaveCanRetry() noexcept;

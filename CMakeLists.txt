@@ -1159,6 +1159,7 @@ add_test(NAME QiewerImageCacheRuntimeTests COMMAND QiewerImageCacheRuntimeTests)
 add_executable(QiewerDeferredPreview2DTests
     tools/tests/test_deferred_preview_2d.cpp
     src/advanced_preview_host.cpp
+    src/file_commit_transaction.cpp
     src/diagnostics.cpp
     src/file_identity.cpp
     src/path_utils.cpp
@@ -1341,6 +1342,87 @@ else()
     target_compile_options(QiewerFileCommitTransactionTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerFileCommitTransactionTests COMMAND QiewerFileCommitTransactionTests)
+
+add_executable(QiewerFileCommitRaceTests
+    tools/tests/test_file_commit_races.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
+)
+target_compile_features(QiewerFileCommitRaceTests PRIVATE cxx_std_17)
+target_include_directories(QiewerFileCommitRaceTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerFileCommitRaceTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerFileCommitRaceTests PRIVATE /W4 /WX /permissive- /utf-8 /UNDEBUG)
+else()
+    target_compile_options(QiewerFileCommitRaceTests PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+endif()
+add_test(NAME QiewerFileCommitRaceTests COMMAND QiewerFileCommitRaceTests)
+set_tests_properties(QiewerFileCommitRaceTests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(QiewerJpegExifBoundsTests
+    tools/tests/test_jpeg_exif_bounds.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
+    src/jpeg_fast_decoder.cpp
+    src/jpeg_transform.cpp
+    src/performance_metrics.cpp
+)
+target_compile_features(QiewerJpegExifBoundsTests PRIVATE cxx_std_17)
+target_compile_definitions(QiewerJpegExifBoundsTests PRIVATE FASTICC_HAVE_LIBJPEG=1 WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(QiewerJpegExifBoundsTests PRIVATE ${FASTICC_JPEG_TARGET} gdiplus)
+if(MSVC)
+    set_property(TARGET QiewerJpegExifBoundsTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerJpegExifBoundsTests PRIVATE /W4 /WX /permissive- /utf-8)
+endif()
+add_test(NAME QiewerJpegExifBoundsTests COMMAND QiewerJpegExifBoundsTests)
+set_tests_properties(QiewerJpegExifBoundsTests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(QiewerThumbnailRegistrationIsolatedTests
+    tools/tests/test_thumbnail_registration_isolated.cpp
+    src/thumbnail_handler_state.cpp
+)
+target_compile_features(QiewerThumbnailRegistrationIsolatedTests PRIVATE cxx_std_20)
+target_include_directories(QiewerThumbnailRegistrationIsolatedTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerThumbnailRegistrationIsolatedTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_link_libraries(QiewerThumbnailRegistrationIsolatedTests PRIVATE advapi32 gdi32 ole32 oleaut32 shell32 shlwapi windowscodecs uuid)
+
+add_executable(QiewerPbrOutputCommitTests
+    tools/tests/test_pbr_output_commit.cpp
+    src/diagnostics.cpp
+    src/file_commit_transaction.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
+)
+target_compile_features(QiewerPbrOutputCommitTests PRIVATE cxx_std_17)
+target_include_directories(QiewerPbrOutputCommitTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/preview/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/integration/qiewer")
+target_compile_definitions(QiewerPbrOutputCommitTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_link_libraries(QiewerPbrOutputCommitTests PRIVATE Qiewer::PreviewBridge d3d11 dxgi user32 gdi32 ole32 shlwapi advapi32)
+
+add_executable(QiewerPsdOutputStageTests external/PsdQuickEdit/tests/output_stage_selftest.cpp)
+target_compile_features(QiewerPsdOutputStageTests PRIVATE cxx_std_20)
+target_compile_definitions(QiewerPsdOutputStageTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_link_libraries(QiewerPsdOutputStageTests PRIVATE QiewerPsdQuickEdit)
+
+add_executable(QiewerAiExportCommitTests tools/tests/test_ai_export_commit.cpp)
+target_compile_features(QiewerAiExportCommitTests PRIVATE cxx_std_20)
+target_compile_definitions(QiewerAiExportCommitTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_link_libraries(QiewerAiExportCommitTests PRIVATE QiewerAiElementEdit)
+add_custom_command(TARGET QiewerAiExportCommitTests POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${QIEWER_ZSTD_RUNTIME}" "$<TARGET_FILE_DIR:QiewerAiExportCommitTests>/libzstd.dll")
+
+foreach(qiewer_repair_test IN ITEMS QiewerThumbnailRegistrationIsolatedTests QiewerPbrOutputCommitTests QiewerPsdOutputStageTests QiewerAiExportCommitTests)
+    if(MSVC)
+        set_property(TARGET ${qiewer_repair_test} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(${qiewer_repair_test} PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)
+    endif()
+    add_test(NAME ${qiewer_repair_test} COMMAND ${qiewer_repair_test})
+    set_tests_properties(${qiewer_repair_test} PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()
+set_tests_properties(QiewerAiExportCommitTests PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME QiewerShellRecoveryIsolatedTests COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}"
+    -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shell_recovery.ps1")
 
 add_executable(QiewerOperationGateTests
     tools/tests/test_operation_gate.cpp
@@ -1709,6 +1791,12 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerEditWorkspaceRuntimeTests
     QiewerEditCommitCoordinatorTests
     QiewerFileCommitTransactionTests
+    QiewerFileCommitRaceTests
+    QiewerJpegExifBoundsTests
+    QiewerThumbnailRegistrationIsolatedTests
+    QiewerPbrOutputCommitTests
+    QiewerPsdOutputStageTests
+    QiewerAiExportCommitTests
     QiewerOperationGateTests
     QiewerAsyncLifecycleTests
     QiewerBrowseNavigationStateTests

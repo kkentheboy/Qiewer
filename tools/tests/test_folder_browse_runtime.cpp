@@ -30,6 +30,24 @@ void PrimePbrDirectoryIndex(const std::vector<std::wstring>&) {}
 namespace { void Check(bool v, const char* m){ if(!v){ std::cerr << "FAIL: " << m << '\n'; std::exit(1);} } }
 
 int main(){
+    // Deletion projects the scan's exact directory policy, even when the
+    // other case-distinct JPG/RAW record appears first in scan order.
+    {
+        const std::vector<fasticc::PhotoAsset> assets{
+            {L"C:\\fixture\\img.jpg", L"C:\\fixture\\img.raw"},
+            {L"C:\\fixture\\IMG.jpg", L"C:\\fixture\\IMG.raw"}};
+        const auto sensitive = [](const std::wstring& path) {
+            return fasticc::MakeLogicalPathKey(path, L"C:\\", fasticc::PathCasePolicy::Sensitive);
+        };
+        const auto paths = fasticc::PhotoAssetPathsForDisplay(assets, L"C:\\fixture\\IMG.jpg", sensitive);
+        Check(paths.size() == 2u && paths[1] == L"C:\\fixture\\IMG.raw", "sensitive deletion pairs the exact RAW");
+        const auto insensitive = [](const std::wstring& path) {
+            return fasticc::MakeLogicalPathKey(path, L"C:\\", fasticc::PathCasePolicy::Insensitive);
+        };
+        const auto folded = fasticc::PhotoAssetPathsForDisplay(assets, L"C:\\fixture\\IMG.jpg", insensitive);
+        Check(folded.size() == 2u && folded[1] == L"C:\\fixture\\img.raw", "ordinary directory retains folded pairing");
+        Check(fasticc::PhotoAssetPathsForDisplay(assets, L"", sensitive).empty(), "empty selection has no deletion paths");
+    }
     const auto environment = [](const wchar_t* name) {
         wchar_t value[32768]{};
         const auto count = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));

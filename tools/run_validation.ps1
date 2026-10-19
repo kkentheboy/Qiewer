@@ -86,6 +86,14 @@ function Invoke-Preflight {
         & $Python (Join-Path $Root "tools/validate_source.py")
     }
 
+    $instancePreflight = Join-Path $Root "tools/test_instance_preflight.py"
+    if (-not (Test-Path -LiteralPath $instancePreflight)) {
+        throw "Instance ownership preflight missing: $instancePreflight"
+    }
+    Invoke-Native "Instance ownership preflight" {
+        & $Python $instancePreflight
+    }
+
     $refs = Get-ReferencedToolFiles
     $pythonRefs = New-Object "System.Collections.Generic.List[string]"
     foreach ($relative in $refs) {
@@ -116,6 +124,16 @@ function Invoke-Preflight {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "tools/tests/test_validation_policy.ps1")
     }
 
+    Invoke-Native "Real changed-file Git regression" {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (
+            Join-Path $Root "tools/tests/test_validation_changed_files.ps1")
+    }
+
+    Invoke-Native "Real CTest soak regression" {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (
+            Join-Path $Root "tools/tests/test_validation_ctest.ps1")
+    }
+
     Invoke-Native "Git diff check" {
         & $Git -C $Root diff --check
     }
@@ -123,22 +141,83 @@ function Invoke-Preflight {
 }
 
 function Get-ChangedFiles {
-    $files = @($ChangedFiles)
-    & $Git -C $Root rev-parse --verify $BaseRef *> $null
-    if ($LASTEXITCODE -eq 0) {
-        $files += @(& $Git -C $Root diff --name-only "$BaseRef...HEAD")
-    } else {
-        $files += @(& $Git -C $Root diff --name-only "HEAD^..HEAD")
+    $files = New-Object "System.Collections.Generic.HashSet[string]" ([System.StringComparer]::Ordinal)
+
+    $explicitChangedFiles = Get-Variable -Name ChangedFiles -ValueOnly -ErrorAction SilentlyContinue
+    foreach ($candidate in @($explicitChangedFiles)) {
+        if ($null -eq $candidate) { continue }
+        $normalized = ([string]$candidate).Replace("\", "/")
+        if ([IO.Path]::IsPathRooted($normalized) -or $normalized.Split('/') -contains '..') {
+            throw "ChangedFiles must contain project-relative paths: $candidate"
+        }
+        if ($normalized.Length -gt 0) { [void]$files.Add($normalized) }
     }
-    if ($LASTEXITCODE -ne 0) { throw "Cannot determine committed candidate changes" }
-    $files += @(& $Git -C $Root diff --name-only HEAD)
-    if ($LASTEXITCODE -ne 0) { throw "Cannot determine tracked local candidate changes" }
-    foreach ($file in $files) {
-        if ([IO.Path]::IsPathRooted($file) -or $file.Replace('\', '/').Split('/') -contains '..') {
-            throw "ChangedFiles must contain project-relative paths: $file"
+
+    function Add-ChangedFilesFromGit {
+        param(
+            [System.Collections.Generic.HashSet[string]]$Target,
+            [string[]]$Arguments
+        )
+
+        $paths = @(Invoke-GitPathQuery -Arguments $Arguments)
+        foreach ($path in $paths) {
+            if ($null -eq $path) { continue }
+            $normalized = ([string]$path).Replace("\", "/")
+            if ([IO.Path]::IsPathRooted($normalized) -or $normalized.Split('/') -contains '..') {
+                throw "Git returned a non-project-relative path: $path"
+            }
+            if ($normalized.Length -gt 0) { [void]$Target.Add($normalized) }
         }
     }
-    return @($files | Where-Object { $_ } | ForEach-Object { $_.Replace("\", "/") } | Sort-Object -Unique)
+
+    # --no-renames deliberately exposes both endpoints of a rename as a
+    # deletion/addition pair so Auto classifies the old and new owners.
+    if (Test-GitReference -Reference $BaseRef) {
+        Add-ChangedFilesFromGit -Target $files -Arguments @(
+            "diff", "--name-only", "--no-renames", "$BaseRef...HEAD", "--"
+        )
+    } elseif (Test-GitReference -Reference "HEAD^") {
+        Add-ChangedFilesFromGit -Target $files -Arguments @(
+            "diff", "--name-only", "--no-renames", "HEAD^..HEAD", "--"
+        )
+    } elseif (Test-GitReference -Reference "HEAD") {
+        # A repository with only an initial commit has no HEAD^; include its
+        # root commit so an invalid/missing BaseRef cannot hide its changes.
+        Add-ChangedFilesFromGit -Target $files -Arguments @(
+            "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "HEAD", "--"
+        )
+    }
+
+    # Include every worktree state.  The name-only form keeps spaces and
+    # Unicode intact (core.quotePath=false is set by Invoke-GitPathQuery).
+    Add-ChangedFilesFromGit -Target $files -Arguments @(
+        "diff", "--cached", "--name-only", "--no-renames", "--"
+    )
+    Add-ChangedFilesFromGit -Target $files -Arguments @(
+        "diff", "--name-only", "--no-renames", "--"
+    )
+    Add-ChangedFilesFromGit -Target $files -Arguments @(
+        "ls-files", "--others", "--exclude-standard", "--"
+    )
+
+    return @($files | Sort-Object)
+}
+
+function Invoke-GitPathQuery {
+    param([string[]]$Arguments)
+
+    $paths = @(& $Git -C $Root -c "core.quotePath=false" @Arguments 2>$null)
+    if ($LASTEXITCODE -ne 0) {
+        throw "git path query failed: $($Arguments -join ' ') (exit $LASTEXITCODE)"
+    }
+    return @($paths | ForEach-Object { [string]$_ })
+}
+
+function Test-GitReference {
+    param([string]$Reference)
+
+    & $Git -C $Root rev-parse --quiet --verify $Reference *> $null
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Invoke-FullFast {
@@ -329,7 +408,13 @@ function Invoke-Soak {
     if (-not $ForceSoak -and (Test-Path -LiteralPath $evidencePath)) {
         try {
             $evidence = Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json
-            if ($evidence.status -eq "PASS" -and $evidence.fingerprint -eq $fingerprint) {
+            $testsExecutedProperty = $evidence.PSObject.Properties["tests_executed"]
+            $hasExecutedTests = $null -ne $testsExecutedProperty -and
+                $testsExecutedProperty.Value -is [bool] -and
+                $testsExecutedProperty.Value
+            if ($evidence.status -eq "PASS" -and
+                $evidence.fingerprint -eq $fingerprint -and
+                $hasExecutedTests) {
                 Write-Host "[SKIP] G5 soak already PASS for unchanged scope"
                 Write-Host "SOAK_FINGERPRINT=$fingerprint"
                 Write-Host "SOAK_EVIDENCE=$evidencePath"
@@ -345,7 +430,7 @@ function Invoke-Soak {
         throw "Configured CTest build required for Soak mode: $buildPath"
     }
     Invoke-Native "G5 long stability soak" {
-        & ctest.exe --test-dir $buildPath --output-on-failure -L ([string]$Policy.soak.label)
+        & ctest.exe --test-dir $buildPath --output-on-failure --no-tests=error -L ([string]$Policy.soak.label)
     }
 
     $evidenceDir = Split-Path -Parent $evidencePath
@@ -357,6 +442,7 @@ function Invoke-Soak {
         fingerprint = $fingerprint
         head = $head
         label = [string]$Policy.soak.label
+        tests_executed = $true
         recorded_at_utc = [DateTime]::UtcNow.ToString("o")
     } | ConvertTo-Json | Set-Content -LiteralPath $evidencePath -Encoding UTF8
     Write-Host "[PASS] G5 soak"

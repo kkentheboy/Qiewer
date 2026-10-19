@@ -62,7 +62,10 @@ bool IsRegularFileHandle(
 
 std::wstring UniqueBackupLeaf() {
     static std::atomic<std::uint64_t> sequence{0u};
-    return std::wstring(L"qiewer_undo_") +
+    // Recovery copies are independent objects and must not be mistaken for
+    // legacy PID-owned Undo files by stale cleanup.  The containing
+    // `.qiewer_undo` directory remains the discovery authority.
+    return std::wstring(L"qiewer_recovery_") +
         std::to_wstring(GetCurrentProcessId()) + L"_" +
         std::to_wstring(GetTickCount64()) + L"_" +
         std::to_wstring(sequence.fetch_add(1u, std::memory_order_relaxed)) + L".bak";
@@ -242,6 +245,16 @@ bool MatchesStableIdentity(
     const FileIdentityRecord& actual) noexcept {
     return HasStableIdentity(expected) && HasStableIdentity(actual) &&
         SameStableFileObject(expected, actual) && SameFileIdentity(expected, actual);
+}
+
+void RetainStagePathNoThrow(
+    FileCommitPublishResult& result,
+    const std::wstring& stagedPath) noexcept {
+    try {
+        result.stagedPath = stagedPath;
+    } catch (...) {
+        result.stagedPath.clear();
+    }
 }
 
 // A rename can legitimately advance NTFS ChangeTime while the object is
@@ -580,6 +593,81 @@ bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
         !ReadZoneIdentifier(staged, stagedZone, stagedBytes, error)) return false;
     if (originalZone != stagedZone || originalBytes != stagedBytes) {
         error = ERROR_INVALID_DATA;
+        return false;
+    }
+    return true;
+}
+
+// The transaction already checked that the source/stage owner and ACL bytes
+// match. Preserve ordinary metadata on that held, authorized stage; never
+// relax the owner/ACL admission check or reopen a mutable pathname.
+bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
+    bool preserveTimes, DWORD& error) {
+    BY_HANDLE_FILE_INFORMATION sourceInfo{}, stageInfo{};
+    if (!GetFileInformationByHandle(original, &sourceInfo) ||
+        !GetFileInformationByHandle(staged, &stageInfo)) {
+        error = GetLastError();
+        return false;
+    }
+    constexpr DWORD unsupported = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+        FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_READONLY;
+    constexpr DWORD ordinary = FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE |
+        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED |
+        FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
+    if ((sourceInfo.dwFileAttributes & unsupported) != 0u ||
+        (stageInfo.dwFileAttributes & unsupported) != 0u ||
+        sourceInfo.dwVolumeSerialNumber != stageInfo.dwVolumeSerialNumber ||
+        (sourceInfo.dwFileAttributes & ~ordinary) !=
+            (stageInfo.dwFileAttributes & ~ordinary)) {
+        error = ERROR_NOT_SUPPORTED;
+        return false;
+    }
+    DWORD securityBytes = 0u;
+    GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION, nullptr, 0u, &securityBytes);
+    std::vector<BYTE> security(securityBytes);
+    SECURITY_DESCRIPTOR_CONTROL sourceControl{};
+    DWORD revision = 0u;
+    if (security.empty() || !GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION,
+            security.data(), securityBytes, &securityBytes) ||
+        !GetSecurityDescriptorControl(security.data(), &sourceControl, &revision)) {
+        error = GetLastError();
+        return false;
+    }
+    DWORD initialBytes = 0u;
+    GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &initialBytes);
+    std::vector<BYTE> initialSecurity(initialBytes);
+    SECURITY_DESCRIPTOR_CONTROL initialControl{};
+    if (initialSecurity.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
+            initialSecurity.data(), initialBytes, &initialBytes) ||
+        !GetSecurityDescriptorControl(initialSecurity.data(), &initialControl, &revision)) {
+        error = GetLastError();
+        return false;
+    }
+    const bool protectionChanged = (initialControl & SE_DACL_PROTECTED) !=
+        (sourceControl & SE_DACL_PROTECTED);
+    FILE_BASIC_INFO attributes{};
+    attributes.FileAttributes = sourceInfo.dwFileAttributes & ordinary;
+    if (!attributes.FileAttributes) attributes.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(staged, FileBasicInfo, &attributes, sizeof(attributes)) ||
+        (protectionChanged && !SetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION |
+            ((sourceControl & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION :
+                UNPROTECTED_DACL_SECURITY_INFORMATION), security.data())) ||
+        !SetFileTime(staged, &sourceInfo.ftCreationTime,
+            preserveTimes ? &sourceInfo.ftLastAccessTime : nullptr,
+            preserveTimes ? &sourceInfo.ftLastWriteTime : nullptr)) {
+        error = GetLastError();
+        return false;
+    }
+    DWORD verifiedBytes = 0u;
+    GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &verifiedBytes);
+    std::vector<BYTE> verified(verifiedBytes);
+    SECURITY_DESCRIPTOR_CONTROL stageControl{};
+    if (verified.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
+            verified.data(), verifiedBytes, &verifiedBytes) ||
+        !GetSecurityDescriptorControl(verified.data(), &stageControl, &revision) ||
+        (stageControl & SE_DACL_PROTECTED) != (sourceControl & SE_DACL_PROTECTED) ||
+        !SameOwnerAndDacl(original, staged, error)) {
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
         return false;
     }
     return true;
@@ -2086,6 +2174,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     bool preserveTimes,
     const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
+    if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
     if (source.empty() || stagedPath.empty() || !expectedIdentity ||
         !expectedIdentity->valid || !expectedIdentity->hasStableFileId) {
         result.errorCode = ERROR_INVALID_PARAMETER;
@@ -2111,7 +2200,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
 
     ScopedFileHandle stage(CreateFileW(
         stagedPath.c_str(),
-        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL,
+        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
         FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (stage.value == INVALID_HANDLE_VALUE) {
@@ -2133,6 +2222,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     ScopedFileHandle originalZone, stagedZone;
     const bool metadataReady = PinZoneIdentifier(original.value, originalZone, GENERIC_READ, metadataError) &&
         ValidateReplaceMetadataBase(original.value, stage.value, metadataError) &&
+        PreserveReplacementMetadata(original.value, stage.value, preserveTimes, metadataError) &&
         PreserveZoneIdentifier(original.value, stage.value, metadataError) &&
         PinZoneIdentifier(stage.value, stagedZone, GENERIC_READ | GENERIC_WRITE, metadataError) &&
         (stagedZone.value == INVALID_HANDLE_VALUE || FlushFileBuffers(stagedZone.value)) &&
@@ -2153,36 +2243,6 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         return result;
     }
     prepared = preparedAfterMetadata;
-
-    FILETIME creation{}, access{}, write{};
-    if (preserveTimes) {
-        if (!GetFileTime(original.value, &creation, &access, &write)) {
-            result.errorCode = GetLastError();
-            result.error = L"原文件时间信息无法读取，拒绝覆盖。";
-            return result;
-        }
-        if (!SetFileTime(stage.value, &creation, &access, &write)) {
-            result.errorCode = GetLastError();
-            result.error = L"暂存文件时间信息无法安全保留，拒绝覆盖。";
-            return result;
-        }
-        // SetFileTime can change the staged object's version fields while the
-        // handle remains owned by this transaction.  Refresh the identity
-        // from that same handle before writing any journal frame, while
-        // requiring that the object and payload still be the exact ones that
-        // passed the expectedStaged check above.
-        const FileIdentityRecord preparedAfterTimes =
-            QueryFileHandleIdentity(stage.value);
-        if (!preparedAfterTimes.valid || !preparedAfterTimes.hasStableFileId ||
-            !SameStableFileObject(prepared, preparedAfterTimes) ||
-            preparedAfterTimes.fileSize != prepared.fileSize) {
-            result.errorCode = ERROR_INVALID_DATA;
-            result.error = L"暂存对象在保留文件时间后身份或大小发生变化，拒绝覆盖。";
-            return result;
-        }
-        prepared = preparedAfterTimes;
-        result.retainedStagedIdentity = prepared;
-    }
 
     if (!MatchesStableIdentity(before, QueryFileHandleIdentity(original.value))) {
         result.errorCode = ERROR_INVALID_DATA;
@@ -2289,6 +2349,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     result.committed = true;
     result.committedPath = source;
     result.committedIdentity = committed;
+    result.stagedPath.clear();
     if (!AppendFlushedJournalFrame(
             journal.value, journalText(L"published", &committed), journalError)) {
         journalUpdateFailed = true;
@@ -2315,6 +2376,7 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     const std::wstring& destination,
     const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
+    if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
     if (stagedPath.empty() || destination.empty()) {
         result.errorCode = ERROR_INVALID_PARAMETER;
         result.error = L"提交路径无效。";
@@ -2338,7 +2400,8 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     if (!RenameFileHandleWithoutReplacement(stage.value, destination, error)) {
         FILE_DISPOSITION_INFO cleanup{};
         cleanup.DeleteFile = TRUE;
-        SetFileInformationByHandle(stage.value, FileDispositionInfo, &cleanup, sizeof(cleanup));
+        if (SetFileInformationByHandle(stage.value, FileDispositionInfo, &cleanup, sizeof(cleanup)))
+            result.stagedPath.clear();
         result.errorCode = error;
         result.error = Win32ErrorText(L"目标无法无覆盖发布：", error);
         return result;
@@ -2364,6 +2427,7 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     result.committed = true;
     result.committedPath = destination;
     result.committedIdentity = committed;
+    result.stagedPath.clear();
     return result;
 }
 

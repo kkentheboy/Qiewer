@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -87,6 +88,10 @@ ROOT_GENERATED_FILE_PATTERNS = (
     "*_candidate.patch",
     "FINAL_REPORT.txt",
     "RUN_STATE.json",
+)
+
+PACKAGE_STAGE_FILE_PATTERNS = (
+    ".*.stage-*.zip",
 )
 
 EXCLUDE_FILENAMES_ANYWHERE = {
@@ -326,6 +331,8 @@ def collect_files(root: Path, output: Path, with_deps: bool, tracked: set[str]):
             reason = None
             if name.casefold() in EXCLUDE_FILENAMES_ANYWHERE:
                 reason = "transient-file"
+            elif matches(name, PACKAGE_STAGE_FILE_PATTERNS):
+                reason = "package-stage"
             elif is_root and matches(name, ROOT_GENERATED_FILE_PATTERNS):
                 reason = "workflow-output"
             elif full.resolve() == output.resolve():
@@ -355,6 +362,19 @@ def source_fingerprint(files) -> str:
     return h.hexdigest()
 
 
+def _publish_archive(stage: Path, output: Path) -> None:
+    """Publish a fully verified stage without exposing a partial ZIP."""
+    os.replace(stage, output)
+
+
+def _verify_archive_entries(archive: Path, expected: set[str]) -> None:
+    """Verify the staged ZIP before it can replace the destination."""
+    with zipfile.ZipFile(archive, "r") as zf:
+        actual = {i.filename for i in zf.infolist() if not i.is_dir()}
+        if actual != expected:
+            raise RuntimeError("ZIP entry set mismatch after write.")
+
+
 def create_archive(
     root: Path,
     output: Path,
@@ -366,6 +386,7 @@ def create_archive(
     start = time.perf_counter()
     root = root.resolve()
     output = output.resolve()
+    stage_path: Path | None = None
 
     try:
         version, version_changed = sync_versions(root, set_version)
@@ -409,10 +430,21 @@ def create_archive(
 
         prefix = f"{root_folder.strip('/')}/" if root_folder.strip("/") else ""
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.unlink(missing_ok=True)
+
+        # Keep the stage beside the destination so publication is an atomic
+        # same-volume replacement.  mkstemp gives this invocation exclusive
+        # ownership of the stage path; the existing destination is untouched
+        # until the ZIP has been closed and verified below.
+        stage_fd, stage_name = tempfile.mkstemp(
+            prefix=f".{output.name}.stage-",
+            suffix=".zip",
+            dir=output.parent,
+        )
+        stage_path = Path(stage_name)
+        os.close(stage_fd)
 
         with zipfile.ZipFile(
-            output, "w", compression=zipfile.ZIP_DEFLATED,
+            stage_path, "w", compression=zipfile.ZIP_DEFLATED,
             compresslevel=6, allowZip64=True
         ) as zf:
             for full, rel, _, _ in files:
@@ -428,16 +460,17 @@ def create_archive(
         # Lightweight post-write check only.
         expected = {prefix + rel.as_posix() for _, rel, _, _ in files}
         expected.add(prefix + "_PACKAGE_METADATA/SOURCE_MANIFEST.json")
-        with zipfile.ZipFile(output, "r") as zf:
-            actual = {i.filename for i in zf.infolist() if not i.is_dir()}
-            if actual != expected:
-                raise RuntimeError("ZIP entry set mismatch after write.")
+        _verify_archive_entries(stage_path, expected)
+
+        _publish_archive(stage_path, output)
+        stage_path = None
 
     except Exception as exc:
-        try:
-            output.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if stage_path is not None:
+            try:
+                stage_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         print(f"[ERROR] {exc}")
         return 1
 

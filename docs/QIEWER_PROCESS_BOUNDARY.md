@@ -259,3 +259,10 @@ result before publication; it does not authorize output by querying a pathname.
 An interrupted worker without confirmed output identity leaves unknown artifacts
 for diagnosis instead of path-based cleanup. This transport neither moves
 compression/session ownership nor creates a worker generation authority.
+
+The 3D client validates a transferred local handle before adoption. Windows
+`STATUS_INVALID_HANDLE` raised by that probe is translated into the existing
+protocol-failure/reset path; other exceptions are not swallowed. A malformed
+envelope or invalid numeric payload never grants permission to close that
+number as a client-owned resource. This does not establish ownership of a
+handle whose transfer message was never fully delivered.

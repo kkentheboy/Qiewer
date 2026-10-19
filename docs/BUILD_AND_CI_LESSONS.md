@@ -184,3 +184,13 @@
 - PR03 首次远端 Run `39086107849` 已成功导入 pinned archive，但随后直接执行 OpenCV SFX 的步骤 20 分钟超时，未进入 configure。`-y` 不能作为该图形入口在服务会话中可完成的证据。
 - 保留现有 archive SHA256 校验，用 Runner 已有的 `7z.exe x <archive> -o<stage> -y -bd` 读取其 7z payload，不执行 SFX 图形 stub。缺少 console extractor 或原生返回非零均失败；不恢复 path-only cache 早返，也不延长超时掩盖问题。
 - 本地同一 verified archive 真实 console 解包成功（8,131 文件），并验证成功/失败退出码与非交互参数。解包后仍按原布局检查再发布 staging。
+
+## 已踩坑 19：Release 子构建仍使用 Debug 编译器探针
+
+- NMake 的 `CMAKE_BUILD_TYPE=Release` 不会自动让 `try_compile` 使用 Release。本轮隔离候选及 Restore SDK 子构建均在默认 `/Zi` 探针中复现 C1902（程序数据库管理器不匹配），而正常 Release 编译可用。
+- 对这类纯 Release 子构建显式传入 `-DCMAKE_TRY_COMPILE_CONFIGURATION=Release`，实际执行编译器 ABI/链接探针，再继续构建。不能用 `CMAKE_CXX_COMPILER_WORKS` 或跳过探针伪造工具链可用，也不因此修改系统安装。
+
+## 已踩坑 20：必跑测试误用 ignored 目录中的临时样本
+
+- PR76 的干净 Windows Runner 在 JPEG EXIF 回归中复现 `!fixture.empty()`；旧查找遍历本机 `_deps` 与 `build/repair-temp`，本机实际命中临时生成的 JPEG，不能证明干净检出具备真实样本。
+- 必跑回归的默认真实 JPEG 随仓库放入 `tools/test_assets/jpeg_exif/`，同时保留上游来源、许可证和版权说明；默认路径不再扫描临时构建目录或依赖可省略的缓存内容。显式 fixture 覆盖仍受文件存在性和 JPEG 魔数检查约束；不能以跳过测试或合成样本掩盖必需真实样本缺口。

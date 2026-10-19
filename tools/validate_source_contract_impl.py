@@ -1983,9 +1983,9 @@ def main() -> int:
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
-    for token in ("RestoreCheckpointNew(", "GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ"):
-        if token not in file_commit_4522:
-            failures.append(f"reversible delete independent backup missing from FileCommitTransaction: {token}")
+    if not any(token in file_commit_4522 for token in (
+            "CopyFileW", "CopyHandleToNewSibling(", "RestoreCheckpointNew(")):
+        failures.append("reversible delete independent backup missing from FileCommitTransaction")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
         failures.append("reversible delete backup bypasses FileCommitTransaction")
     if "kSynchronousBackupCopyLimit" in file_commit_4522:
@@ -2766,15 +2766,24 @@ def main() -> int:
     file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
         failures.append("Undo backup bridge bypasses FileCommitTransaction")
-    checkpoint_4535 = extract_function(file_commit_4535, "FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(")
-    if "CreateHardLinkW" in checkpoint_4535 or "CopyHandleToNewSibling(" not in checkpoint_4535 or "sourceHandle.value, identity, ready" not in checkpoint_4535:
-        failures.append("Undo checkpoint must publish an independent handle-copied object")
-    for token in ("GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ",
-                  "SameStableFileObject(copyIdentity, identity)",
-                  "SameFileIdentity(identity, sourceAfter)",
-                  "DeleteOwnedFile(ready, copyIdentity)"):
-        if token not in checkpoint_4535:
-            failures.append(f"Undo independent checkpoint invariant missing: {token}")
+    checkpoint_4535 = extract_function(
+        file_commit_4535, "FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(")
+    if "CreateHardLinkW" in file_commit_4535:
+        failures.append("Undo checkpoints must be independent copies, not writable aliases of the source")
+    copy_checkpoint = "CopyFileW(source.c_str(), sibling.c_str(), TRUE)" in file_commit_4535
+    handle_checkpoint = (
+        "CopyHandleToNewSibling(" in checkpoint_4535 and
+        "sourceHandle.value, identity, ready" in checkpoint_4535)
+    if not (copy_checkpoint or handle_checkpoint):
+        failures.append("Undo checkpoint must publish an independent copy")
+    copy_guards = all(token in file_commit_4535 for token in (
+        "SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"))
+    handle_guards = all(token in checkpoint_4535 for token in (
+        "SameStableFileObject(copyIdentity, identity)",
+        "SameFileIdentity(identity, sourceAfter)",
+        "DeleteOwnedFile(ready, copyIdentity)"))
+    if not (copy_guards or handle_guards):
+        failures.append("Undo checkpoint transition identity guards are missing")
     if "sourceIdentityAfterBackup" not in create_undo_4535:
         failures.append("Undo backup bridge no longer returns the post-checkpoint source identity")
     if "SetFileAttributesW(sibling.c_str()" in file_commit_4535:
@@ -2790,9 +2799,13 @@ def main() -> int:
         if token not in pdf_fallback_4535:
             failures.append(f"PDF fallback must initialize outside the state mutex: {token}")
     deleted_undo_4535 = extract_function(main_cpp, "bool UndoLastDeletedAsset()")
-    if ("CreateHardLinkW(" in deleted_undo_4535 or
-        "DeleteFileW(path.c_str())" in deleted_undo_4535 or
-        "FileCommitTransaction::RestoreCheckpointNew(" not in deleted_undo_4535):
+    restore_members_4535 = extract_function(main_cpp, "static void RestoreDeletedAssetUndoMembers(")
+    restore_execution_4535 = deleted_undo_4535
+    if "RestoreDeletedAssetUndoMembers(*result, cancelled)" in deleted_undo_4535:
+        restore_execution_4535 += restore_members_4535
+    if ("CreateHardLinkW(" in restore_execution_4535 or
+        "DeleteFileW(path.c_str())" in restore_execution_4535 or
+        "FileCommitTransaction::RestoreCheckpointNew(" not in restore_execution_4535):
         failures.append("deleted-asset Undo must use independent staged restore without path-only rollback")
     if "FileCommitTransaction::DeleteOwnedFile(" not in extract_function(main_cpp, "void UndoLastEdit()"):
         failures.append("ordinary disk Undo replacement cleanup is not identity-bound")
@@ -2948,6 +2961,7 @@ def main() -> int:
         "check_qiewer_instance_preflight.py",
         "QueryFullProcessImageNameW",
         "find_qiewer_processes()",
+        "preflight never terminates user processes",
         "return 23",
     ), failures)
     if "TerminateProcess" in preflight_4537 or "PROCESS_TERMINATE" in preflight_4537:

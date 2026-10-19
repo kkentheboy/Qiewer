@@ -10,11 +10,11 @@
    - **尺寸规范**：小标基准尺寸放大 15%（256px 对应基准字号为 23px）。
    - **比例锁死**：基准必须以长边 `max(width, height)`（或缩略图请求框尺寸）计算，**绝对禁止**按短边 `min(width, height)` 计算，确保全景长条图（如 2:1 或 8:1 HDR）与高瘦竖图视觉尺寸恒定，严禁变小或消失。
 3. **系统程序角标 (TypeOverlay / Program Overlay)**：Windows Explorer 在缩略图右下角叠加的默认启动程序图标。
-   - 🚨 **最高红线：任何情况下都绝对禁止使用 Qiewer 自身的 Logo 图标作为缩略图角标！**
+   - 🚨 **禁止由缩略图接管逻辑主动写入 Qiewer 自身的 Logo 图标作为程序角标。** Windows 当前真实默认程序的原生角标仍服从根 `AGENTS.md`，不能因为真实默认程序恰好是 Qiewer 就额外清空 `TypeOverlay`。
 4. **默认启动与角标归还契约**：
    - 实际默认程序必须按根目录 `AGENTS.md` 判定：优先 `UserChoice\\ProgId`，否则使用扩展名真实默认 ProgID；`OpenWithProgids` 只能表示可选程序，绝不能当作真实默认程序。
    - Qiewer 只能按根 `AGENTS.md` 的既定条件处理自己拥有的 `TypeOverlay` suppression；**非空第三方 `TypeOverlay` 永远优先，绝不得覆盖、清空或据此宣称 Qiewer 已接管默认程序**。
-   - **任何情况下都不使用 Qiewer Logo 作为缩略图角标**。关闭接管、真实默认程序变化或卸载时，只恢复 Qiewer 自己曾写入且仍由 Qiewer 持有的值，不覆盖用户或第三方后续选择。
+   - **Qiewer 不通过缩略图接管强加自己的程序 Logo**。真实默认程序存在时恢复本产品仍持有的空值 suppression；关闭接管、真实默认程序变化或卸载时，只恢复 Qiewer 自己曾写入且仍由 Qiewer 持有的值，不覆盖用户或第三方后续选择。下文“无 Qiewer Logo”均指本产品不主动添加 Logo，不授权改写 Windows 依据用户真实默认选择呈现的程序角标。
 
 ---
 

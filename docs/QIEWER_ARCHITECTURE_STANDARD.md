@@ -104,6 +104,13 @@ See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
 `QiewerDocument` stores persistent content only: canvas, object/layer tree, resource references, metadata and content revision. It does not store selection, tool state, Undo/Redo cursor, dirty state, busy state or worker lifetime.
 
+Native PSD still owns its history and opened source version; new branches use
+nonreusable node revisions. Save/export callers authorize a specific existing
+target or a new target. `FileCommitTransaction` binds physical objects during
+publication/recovery, while ordinary deletion retains partial/undelivered Undo
+responsibility in its existing owner. These execution and recovery rules are
+specified in `QIEWER_DOCUMENT_MODEL.md`; no helper becomes a save/session owner.
+
 `DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
 
 Unsaved quick raster edits use that same session without requiring a visible

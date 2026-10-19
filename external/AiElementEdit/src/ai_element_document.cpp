@@ -1239,7 +1239,7 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const AiExportTarget& ta
             stagePath.c_str(),
             GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ, nullptr, CREATE_NEW,
-            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (creator.value != INVALID_HANDLE_VALUE) break;
         createError = GetLastError();
         if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS) break;
@@ -1303,6 +1303,7 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const AiExportTarget& ta
         const_cast<BYTE*>(bitmap.bgra.data()));
     if (SUCCEEDED(hr)) hr = frame->Commit();
     if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (SUCCEEDED(hr)) hr = stream->Commit(STGC_DEFAULT);
     if (props) props->Release();
     if (frame) frame->Release();
     if (encoder) encoder->Release();

@@ -69,7 +69,11 @@ assert 'return false;' in recycle_adapter
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
 delete_undo = block('bool UndoLastDeletedAsset() {', 'void DeleteSnapshotBackup(')
-assert 'FileCommitTransaction::RestoreCheckpointNew(' in delete_undo
+assert 'RestoreDeletedAssetUndoMembers(*result, cancelled)' in delete_undo
+restore_members = block('static void RestoreDeletedAssetUndoMembers(', 'static void PreserveDeleteRecoveryOnPartialRecycle(')
+assert 'FileCommitTransaction::RestoreCheckpointNew(' in restore_members
+assert 'FileCommitTransaction::RestoreRecoveredCheckpoint(' in restore_members
+assert 'CreateHardLinkW(' not in restore_members and 'DeleteFileW(' not in restore_members
 assert 'CreateHardLinkW(' not in delete_undo
 assert 'DeleteFileW(path.c_str())' not in delete_undo
 assert 'for (const auto& path : restored) DeleteFileW' not in delete_undo
@@ -138,12 +142,11 @@ assert 'src/file_commit_transaction.cpp' in CMAKE
 assert 'QiewerFileCommitTransactionTests' in CMAKE
 assert 'test_file_commit_authority_contract.py' in CMAKE
 
-print('PASS: File commit authority contract')
 
 # Shutdown may diagnose a blocked worker but must not kill the user's app.
 assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN
 assert 'std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_)' in MAIN
-assert 'if (!commitActivity.Allowed() || cancelled()) result->error = ERROR_CANCELLED;' in MAIN
+assert re.search(r'if\s*\(!commitActivity.Allowed\(\)\s*\|\|\s*cancelled\(\)\)\s*\{\s*result->error = ERROR_CANCELLED;', delete_undo)
 assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source))' in MAIN
 
 # PDF fallback opens its local backend outside the session mutex and prevents
@@ -152,3 +155,5 @@ pdf_proxy = (ROOT / 'src/pdf_document_worker_proxy.cpp').read_text(encoding='utf
 assert 'fallbackCv.wait_for(lock, std::chrono::milliseconds(10))' in pdf_proxy
 assert 'fallbackOpeningThread == std::this_thread::get_id()' in pdf_proxy
 assert 'lock.unlock();\n\n        std::shared_ptr<PdfDocumentSessionInProcess> candidate;' in pdf_proxy
+
+print('PASS: File commit authority contract')

@@ -1,9 +1,11 @@
 #include "ai_element_worker.h"
+#include "../../../src/file_commit_transaction.h"
 #include "../../../src/performance_metrics.h"
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <objbase.h>
+#include <optional>
 #include <system_error>
 
 namespace qiewer::aiedit::detail {

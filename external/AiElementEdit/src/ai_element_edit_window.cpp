@@ -11,6 +11,7 @@
 #include <objbase.h>
 
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/file_identity.h"
 #include "../../../src/performance_metrics.h"
 
 #include <algorithm>
@@ -243,6 +244,7 @@ struct WorkspaceState {
     HWND parent = nullptr;
     HINSTANCE instance = nullptr;
     std::wstring path;
+    fasticc::FileIdentityRecord sourceIdentity{};
     std::uint64_t generation = 0;
     bool forceClose = false;
     bool closeAnimate = true;
@@ -2669,6 +2671,21 @@ std::optional<detail::AiExportTarget> SavePngPath(
     return target;
 }
 
+bool SourceIdentityStillCurrent(const WorkspaceState& s, std::wstring& error) {
+    if (!s.sourceIdentity.valid || !s.sourceIdentity.hasStableFileId) {
+        error = L"无法确认 AI 源文件身份，未导出";
+        return false;
+    }
+    const auto current = fasticc::QueryFileIdentity(
+        s.path, fasticc::FileIdentityQuerySite::Ui, false);
+    if (!current.valid || !current.hasStableFileId ||
+        !fasticc::SameFileIdentity(s.sourceIdentity, current)) {
+        error = L"AI 源文件身份已变化，未导出";
+        return false;
+    }
+    return true;
+}
+
 std::optional<std::wstring> ChooseFolder(HWND owner) {
     BROWSEINFOW bi{}; bi.hwndOwner = owner; bi.lpszTitle = L"选择 AI 元素导出目录";
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
@@ -2691,6 +2708,10 @@ void BeginExportIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
         if (choice == IDCANCEL) return;
         if (choice == IDNO) {
             auto folder = ChooseFolder(s.hwnd); if (!folder) return;
+            std::wstring sourceError;
+            if (!SourceIdentityStillCurrent(s, sourceError)) {
+                SetStatus(s, sourceError); return;
+            }
             if (!ArmExportCompletionTimer(s)) {
                 SetStatus(s, L"无法建立导出结果回收定时器，已取消导出");
                 return;
@@ -2698,6 +2719,10 @@ void BeginExportIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
             s.busy = true; SetStatus(s, L"正在分别导出元素…"); UpdateButtons(s);
             s.worker->ExportSeparate(s.pageIndex, std::move(ids), dpi, *folder); return;
         }
+    }
+    std::wstring sourceError;
+    if (!SourceIdentityStillCurrent(s, sourceError)) {
+        SetStatus(s, sourceError); return;
     }
     auto target = SavePngPath(s.hwnd, s.path); if (!target) return;
     if (!ArmExportCompletionTimer(s)) {
@@ -2724,6 +2749,10 @@ void BeginExportGroupChildren(WorkspaceState& s) {
     }
     auto folder = ChooseFolder(s.hwnd);
     if (!folder) return;
+    std::wstring sourceError;
+    if (!SourceIdentityStillCurrent(s, sourceError)) {
+        SetStatus(s, sourceError); return;
+    }
     if (!ArmExportCompletionTimer(s)) {
         SetStatus(s, L"无法建立导出结果回收定时器，已取消导出");
         return;
@@ -2737,6 +2766,10 @@ void BeginExportGroupChildren(WorkspaceState& s) {
 void BeginPhotoshop(WorkspaceState& s) {
     FlushPendingColorEdit(s);
     if (!s.worker || s.selection.empty() || s.busy) return;
+    std::wstring sourceError;
+    if (!SourceIdentityStillCurrent(s, sourceError)) {
+        SetStatus(s, sourceError); return;
+    }
     if (!ArmExportCompletionTimer(s)) {
         SetStatus(s, L"无法建立导出结果回收定时器，已取消发送");
         return;
@@ -4123,7 +4156,9 @@ HWND Open(const OpenOptions& options) {
     HINSTANCE instance = options.instance ? options.instance : reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(options.parent, GWLP_HINSTANCE));
     if (!EnsureClass(instance)) return nullptr;
     auto state = std::make_unique<WorkspaceState>(); state->parent = options.parent; state->instance = instance;
-    state->path = options.path; state->generation = options.generation;
+    state->path = options.path; state->sourceIdentity = fasticc::QueryFileIdentity(
+        options.path, fasticc::FileIdentityQuerySite::Ui, false);
+    state->generation = options.generation;
     state->animateEntry=options.animateEntry;
     state->hostImageRect = options.hostImageRect;
     state->hostImageRectValid = options.hostImageRectValid &&

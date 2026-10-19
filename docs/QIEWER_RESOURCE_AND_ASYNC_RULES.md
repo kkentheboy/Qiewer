@@ -106,6 +106,13 @@ cancellation, retry, and oriented WIC EXIF cropping. Its project-local adversari
 fixture complements the real source sample; the test does not assert monitor
 visibility or reference colour acceptance.
 
+Background thumbnail trimming reads current/retained-presentation protection
+from `ImageCacheRuntime::IsPresentationProtectedLocked` while holding the
+existing cache mutex. UI setters publish those keys through the same mutex;
+trim never reads ViewerApp's mutable displayed-source string or reacquires the
+nonrecursive cache mutex. Navigation, clearing and shutdown keep their existing
+UI and cache ownership and generation rules.
+
 Structured PSD/AI phase diagnostics extend the existing `PerformanceMetrics`
 and `ScopedPerformanceStage`. Their optional event sink is installed by the
 application entry and uses the existing verbose diagnostic log; standalone

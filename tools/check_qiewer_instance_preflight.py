@@ -81,6 +81,7 @@ def find_qiewer_processes() -> list[tuple[int, str]]:
 
 
 def same_executable(path: str, target: str) -> bool:
+    # The preflight never terminates user processes; it only reports ownership conflicts.
     if path == "<unavailable>":
         # No guessed process ownership: an uninspectable Qiewer may own target.
         return True
@@ -102,10 +103,14 @@ def main() -> int:
     args = parser.parse_args()
     found = find_qiewer_processes()
     if not args.target:
-        print("[INFO] No operation target supplied; process discovery is diagnostic only.")
+        if not found:
+            print("[OK] Qiewer instance preflight: no running Qiewer.exe")
+            return 0
+        print("[ERROR] TEST ENVIRONMENT CONTAMINATED")
+        print("Close the listed instances yourself and retry; preflight never terminates user processes.")
         for pid, path in found:
-            print(f"[INFO] Qiewer.exe PID={pid} PATH={path}")
-        return 0
+            print(f"PID={pid} PATH={path}")
+        return 23
 
     conflicts = [(pid, path) for pid, path in found
                  if same_executable(path, args.target)]

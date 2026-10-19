@@ -428,6 +428,25 @@ private:
         return ResponseOutcome::Success;
     }
 
+    static bool IsValidTransferredHandle(HANDLE transferred) noexcept {
+        DWORD flags = 0u;
+#ifdef _MSC_VER
+        // Invalid local handles can raise STATUS_INVALID_HANDLE under Windows
+        // diagnostics/debugging instead of returning ERROR_INVALID_HANDLE.
+        // Convert only that status into the existing protocol rejection; never
+        // adopt/close an unvalidated numeric payload or hide other exceptions.
+        __try {
+            return GetHandleInformation(transferred, &flags) != FALSE;
+        } __except (GetExceptionCode() == 0xC0000008u
+                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return false;
+        }
+#else
+        return GetHandleInformation(transferred, &flags) != FALSE;
+#endif
+    }
+
     ResponseOutcome ReadSurfaceLocked(
         std::uint64_t generation,
         RequestId requestId,
@@ -488,8 +507,7 @@ private:
             error = L"3D worker: invalid transferred surface handle.";
             return ResponseOutcome::ProtocolFailure;
         }
-        DWORD handleFlags = 0u;
-        if (!GetHandleInformation(transferred, &handleFlags)) {
+        if (!IsValidTransferredHandle(transferred)) {
             error = L"3D worker: transferred surface handle is not valid in this client process.";
             return ResponseOutcome::ProtocolFailure;
         }

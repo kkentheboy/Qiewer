@@ -91,6 +91,10 @@ struct FileCommitPublishResult {
     std::wstring recoveryPath;
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
+    // Nonempty when the supplied stage could not be consumed or safely cleaned.
+    // Callers must compare their own expected stage identity before cleanup;
+    // this field is never permission to delete the path by name.
+    std::wstring stagedPath;
     FileIdentityRecord committedIdentity{};
     // Same protected staged object after transaction-owned metadata changes.
     // Failure cleanup may use this version only when recoveryPath is empty

@@ -1,5 +1,6 @@
 #include "advanced_preview_host.h"
 #include "diagnostics.h"
+#include "file_commit_transaction.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,6 @@
 #include <exception>
 #include <new>
 #include <filesystem>
-#include <fstream>
 #include <utility>
 
 namespace fasticc {
@@ -45,12 +45,243 @@ bool IsExrStageHandoffPath(const std::wstring& path) {
 constexpr std::uint32_t kRadianceBrowseFirstFrameEdge = 720u;
 constexpr std::uint32_t kExrBrowseFirstFrameEdge = 96u;
 
-bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
-    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
-    if (!out) { error = "无法创建输出文件。"; return false; }
-    if (!bytes.empty()) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!out) { error = "写入输出文件失败。"; return false; }
+struct PbrExportAuthorization {
+    std::wstring targetPath;
+    FileIdentityRecord targetIdentity{};
+    bool targetExists = false;
+};
+
+struct PbrExportStage final {
+    std::wstring path;
+    FileIdentityRecord identity{};
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+    ~PbrExportStage() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+};
+
+bool SameStablePbrObject(const FileIdentityRecord& left,
+                         const FileIdentityRecord& right) noexcept {
+    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
+        left.volumeSerialNumber == right.volumeSerialNumber && left.fileIndex == right.fileIndex;
+}
+
+bool IsMissingPbrPathError(DWORD error) noexcept {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
+
+bool CapturePbrExportAuthorization(const std::wstring& outputPath,
+                                   const std::wstring& sourcePath,
+                                   PbrExportAuthorization& authorization,
+                                   std::wstring& error) {
+    authorization = {};
+    error.clear();
+    if (outputPath.empty() || sourcePath.empty()) {
+        error = L"PBR 导出路径或当前源文件为空。";
+        return false;
+    }
+
+    std::error_code pathError;
+    const auto absoluteTarget = std::filesystem::absolute(
+        std::filesystem::path(outputPath), pathError).lexically_normal();
+    if (pathError || absoluteTarget.filename().empty()) {
+        error = L"无法确定 PBR 导出目标。";
+        return false;
+    }
+    authorization.targetPath = absoluteTarget.wstring();
+
+    // The UI is the export decision owner. Capture the source and destination
+    // at the moment the save dialog has returned; the worker must never replace
+    // this authorization with a later path query.
+    const FileIdentityRecord sourceIdentity = QueryFileIdentity(
+        sourcePath, FileIdentityQuerySite::Ui, false);
+    if (!sourceIdentity.valid || !sourceIdentity.hasStableFileId) {
+        error = L"无法确认当前 PBR 源文件身份，未导出。";
+        return false;
+    }
+
+    const DWORD attributes = GetFileAttributesW(authorization.targetPath.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+            error = L"PBR 导出目标不能是目录。";
+            return false;
+        }
+        authorization.targetIdentity = QueryFileIdentity(
+            authorization.targetPath, FileIdentityQuerySite::Ui, false);
+        if (!authorization.targetIdentity.valid || !authorization.targetIdentity.hasStableFileId) {
+            error = L"无法确认 PBR 覆盖目标身份，未导出。";
+            return false;
+        }
+        if (SameStablePbrObject(sourceIdentity, authorization.targetIdentity)) {
+            error = L"不能将 PBR 贴图导出到当前源文件或其物理别名。";
+            return false;
+        }
+        authorization.targetExists = true;
+        return true;
+    }
+
+    const DWORD attributesError = GetLastError();
+    if (!IsMissingPbrPathError(attributesError)) {
+        error = L"无法确认 PBR 导出目标状态。";
+        return false;
+    }
+    // An absent target is an explicit new-file authorization. PublishNew must
+    // still refuse a target claimed by another process before it publishes.
+    authorization.targetExists = false;
     return true;
+}
+
+std::wstring PbrStageToken() {
+    static std::atomic<std::uint64_t> sequence{0u};
+    return std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64()) + L"_" +
+        std::to_wstring(sequence.fetch_add(1u, std::memory_order_relaxed));
+}
+
+std::unique_ptr<PbrExportStage> CreatePbrExportStage(const std::wstring& destination,
+                                                     std::wstring& error) {
+    error.clear();
+    std::error_code pathError;
+    const auto absoluteDestination = std::filesystem::absolute(
+        std::filesystem::path(destination), pathError).lexically_normal();
+    if (pathError || absoluteDestination.filename().empty()) {
+        error = L"无法确定 PBR 导出暂存目录。";
+        return nullptr;
+    }
+    const auto parent = absoluteDestination.parent_path();
+    const std::wstring prefix = L"." + absoluteDestination.filename().wstring() +
+        L".qiewer-pbr-stage-" + PbrStageToken();
+    for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
+        const auto candidate = parent / (prefix + L"-" + std::to_wstring(attempt) + L".tmp");
+        // Allocate and name the owner before opening the object so an
+        // allocation failure cannot strand a just-created stage handle.
+        auto stage = std::make_unique<PbrExportStage>();
+        stage->path = candidate.wstring();
+        HANDLE file = CreateFileW(
+            candidate.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            if (code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS) continue;
+            error = L"无法创建独占的 PBR 暂存文件。";
+            return nullptr;
+        }
+
+        const FileIdentityRecord identity = QueryFileHandleIdentity(file);
+        if (!identity.valid || !identity.hasStableFileId) {
+            FILE_DISPOSITION_INFO disposition{TRUE};
+            SetFileInformationByHandle(file, FileDispositionInfo,
+                &disposition, sizeof(disposition));
+            CloseHandle(file);
+            error = L"无法确认 PBR 暂存文件身份。";
+            return nullptr;
+        }
+        stage->identity = identity;
+        stage->handle = file;
+        return stage;
+    }
+    error = L"无法创建唯一的 PBR 暂存文件。";
+    return nullptr;
+}
+
+bool WriteEncodedPbrStage(PbrExportStage& stage,
+                          const std::vector<std::uint8_t>& bytes,
+                          std::string& error) {
+    error.clear();
+    if (stage.handle == INVALID_HANDLE_VALUE) {
+        error = "PBR 暂存文件句柄无效。";
+        return false;
+    }
+    std::size_t offset = 0u;
+    while (offset < bytes.size()) {
+        const DWORD request = static_cast<DWORD>(std::min<std::size_t>(
+            bytes.size() - offset, static_cast<std::size_t>(MAXDWORD)));
+        DWORD written = 0u;
+        if (!WriteFile(stage.handle, bytes.data() + offset, request, &written, nullptr) ||
+            written != request) {
+            error = "写入 PBR 暂存文件失败。";
+            CloseHandle(stage.handle);
+            stage.handle = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        offset += written;
+    }
+    if (!FlushFileBuffers(stage.handle)) {
+        error = "刷新 PBR 暂存文件失败。";
+        CloseHandle(stage.handle);
+        stage.handle = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    // Keep the CREATE_NEW guard open through the write boundary. Capture the
+    // post-write object identity from that handle before releasing it; a path
+    // query after close would reopen a potentially substituted sibling.
+    const FileIdentityRecord after = QueryFileHandleIdentity(stage.handle);
+    if (!SameStablePbrObject(stage.identity, after)) {
+        error = "PBR 暂存文件身份在关闭前发生变化。";
+        CloseHandle(stage.handle);
+        stage.handle = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    stage.identity = after;
+    if (!CloseHandle(stage.handle)) {
+        error = "关闭 PBR 暂存文件失败。";
+        stage.handle = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    stage.handle = INVALID_HANDLE_VALUE;
+    return true;
+}
+
+bool CleanupOwnedPbrStage(PbrExportStage& stage) noexcept {
+    if (stage.handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(stage.handle);
+        stage.handle = INVALID_HANDLE_VALUE;
+    }
+    if (stage.path.empty()) return true;
+    HANDLE file = CreateFileW(
+        stage.path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        return IsMissingPbrPathError(code);
+    }
+    const FileIdentityRecord identity = QueryFileHandleIdentity(file);
+    const bool owned = SameStablePbrObject(stage.identity, identity);
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    const bool removed = owned && SetFileInformationByHandle(
+        file, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+    CloseHandle(file);
+    return removed;
+}
+
+void AppendPbrPath(std::wstring& error, const wchar_t* label, const std::wstring& path) {
+    if (path.empty()) return;
+    if (!error.empty()) error += L" ";
+    error += label;
+    error += path;
+}
+
+bool CommitPbrStage(const PbrExportAuthorization& authorization,
+                    const std::wstring& stagePath,
+                    const FileIdentityRecord& stageIdentity,
+                    std::wstring& error) {
+    const FileCommitPublishResult commit = authorization.targetExists
+        ? FileCommitTransaction::ReplaceSource(
+            authorization.targetPath, stagePath, &authorization.targetIdentity, true,
+            &stageIdentity)
+        : FileCommitTransaction::PublishNew(
+            stagePath, authorization.targetPath, &stageIdentity);
+    if (commit.committed) {
+        error = commit.error;
+        return true;
+    }
+    error = commit.error.empty() ? L"PBR 导出发布失败，未修改目标。" : commit.error;
+    AppendPbrPath(error, L"暂存文件保留于：", commit.stagedPath);
+    AppendPbrPath(error, L"恢复文件保留于：", commit.recoveryPath);
+    return false;
 }
 
 std::wstring Utf8ErrorToWide(const std::string& text) {
@@ -60,6 +291,58 @@ std::wstring Utf8ErrorToWide(const std::string& text) {
     std::wstring out(static_cast<std::size_t>(count), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), count);
     return out;
+}
+
+bool EncodeAndCommitPbrStage(
+    const PbrExportAuthorization& authorization,
+    const std::function<bool(std::vector<std::uint8_t>&, std::string&)>& encoder,
+    std::wstring& error) {
+    error.clear();
+    auto stage = CreatePbrExportStage(authorization.targetPath, error);
+    if (!stage) return false;
+
+    std::vector<std::uint8_t> bytes;
+    std::string encodeError;
+    try {
+        if (!encoder(bytes, encodeError)) {
+            error = encodeError.empty() ? L"PBR 编码失败。" : Utf8ErrorToWide(encodeError);
+            if (!CleanupOwnedPbrStage(*stage)) {
+                AppendPbrPath(error, L"暂存文件保留于：", stage->path);
+            }
+            return false;
+        }
+        if (!WriteEncodedPbrStage(*stage, bytes, encodeError)) {
+            error = encodeError.empty() ? L"写入 PBR 暂存文件失败。" : Utf8ErrorToWide(encodeError);
+            if (!CleanupOwnedPbrStage(*stage)) {
+                AppendPbrPath(error, L"暂存文件保留于：", stage->path);
+            }
+            return false;
+        }
+        // Once the stage has been closed and handed to the transaction, the
+        // transaction owns all final-path/recovery decisions. A stale or
+        // cancelled completion must never clean a successfully published path.
+        const bool committed = CommitPbrStage(
+            authorization, stage->path, stage->identity, error);
+        if (committed) return true;
+        // A transaction failure may occur before it can reopen the stage (for
+        // example, when the authorized target disappeared). Retry cleanup only
+        // against this stage's captured object identity; never delete a path
+        // that has since been replaced by another object.
+        if (!CleanupOwnedPbrStage(*stage)) {
+            AppendPbrPath(error, L"暂存文件保留于：", stage->path);
+        }
+        return false;
+    } catch (const std::bad_alloc&) {
+        error = L"PBR 导出内存不足。";
+    } catch (const std::exception& ex) {
+        error = L"PBR 导出异常：" + Utf8ErrorToWide(ex.what());
+    } catch (...) {
+        error = L"PBR 导出发生未知异常。";
+    }
+    if (!CleanupOwnedPbrStage(*stage)) {
+        AppendPbrPath(error, L"暂存文件保留于：", stage->path);
+    }
+    return false;
 }
 
 bool RetainedBrowsePayloadCoversViewport(
@@ -1429,9 +1712,19 @@ bool AdvancedPreviewHost::RequestPbrExportZip(const std::wstring& outputPath,
     const UINT message = completionMessage_;
     const std::wstring sourcePath = currentPath_;
     const std::uint64_t generation = currentGeneration_;
+    PbrExportAuthorization authorization;
+    std::wstring authorizationError;
+    if (!CapturePbrExportAuthorization(outputPath, sourcePath, authorization, authorizationError)) {
+        if (!authorizationError.empty()) {
+            AppendDiagnosticLog(L"PBR_EXPORT_REJECTED", authorizationError);
+        }
+        return false;
+    }
     exportBusy_.store(true, std::memory_order_release);
     try {
-        exportThread_ = std::thread([this, mapSet, outputPath, options = std::move(options), owner, message, sourcePath, generation]() mutable {
+        exportThread_ = std::thread([this, mapSet, authorization = std::move(authorization),
+                                     options = std::move(options), owner, message,
+                                     sourcePath, generation]() mutable {
             const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             std::unique_ptr<Completion> completion;
             try { completion = std::make_unique<Completion>(); }
@@ -1444,13 +1737,18 @@ bool AdvancedPreviewHost::RequestPbrExportZip(const std::wstring& outputPath,
             completion->path = sourcePath;
             completion->generation = generation;
             try {
-                std::vector<qiewer::preview::pbr::EncodedFile> files;
-                std::vector<std::uint8_t> zip;
-                std::string error;
-                completion->success = qiewer::preview::pbr::EncodeMapSet(*mapSet, options, files, &error) &&
-                                      qiewer::preview::pbr::BuildZipBundle(files, options.projectName, zip, &error) &&
-                                      WriteBytes(outputPath, zip, error);
-                if (!completion->success) completion->error = Utf8ErrorToWide(error);
+                std::wstring error;
+                completion->success = EncodeAndCommitPbrStage(
+                    authorization,
+                    [mapSet, options = std::move(options)](
+                        std::vector<std::uint8_t>& bytes, std::string& encodeError) mutable {
+                        std::vector<qiewer::preview::pbr::EncodedFile> files;
+                        return qiewer::preview::pbr::EncodeMapSet(*mapSet, options, files, &encodeError) &&
+                            qiewer::preview::pbr::BuildZipBundle(
+                                files, options.projectName, bytes, &encodeError);
+                    },
+                    error);
+                completion->error = std::move(error);
             } catch (const std::bad_alloc&) {
                 completion->success = false;
                 completion->error = L"PBR 导出内存不足。";
@@ -1486,9 +1784,18 @@ bool AdvancedPreviewHost::RequestPbrExportSingle(const std::wstring& outputPath,
     const UINT message = completionMessage_;
     const std::wstring sourcePath = currentPath_;
     const std::uint64_t generation = currentGeneration_;
+    PbrExportAuthorization authorization;
+    std::wstring authorizationError;
+    if (!CapturePbrExportAuthorization(outputPath, sourcePath, authorization, authorizationError)) {
+        if (!authorizationError.empty()) {
+            AppendDiagnosticLog(L"PBR_EXPORT_REJECTED", authorizationError);
+        }
+        return false;
+    }
     exportBusy_.store(true, std::memory_order_release);
     try {
-        exportThread_ = std::thread([this, mapSet, outputPath, map, format, jpegQuality, owner, message, sourcePath, generation]() {
+        exportThread_ = std::thread([this, mapSet, authorization = std::move(authorization), map,
+                                     format, jpegQuality, owner, message, sourcePath, generation]() {
             const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             std::unique_ptr<Completion> completion;
             try { completion = std::make_unique<Completion>(); }
@@ -1501,11 +1808,21 @@ bool AdvancedPreviewHost::RequestPbrExportSingle(const std::wstring& outputPath,
             completion->path = sourcePath;
             completion->generation = generation;
             try {
-                qiewer::preview::pbr::EncodedFile encoded;
-                std::string error;
-                completion->success = qiewer::preview::pbr::EncodeSingle(map, *mapSet, format, jpegQuality, encoded, &error) &&
-                                      WriteBytes(outputPath, encoded.bytes, error);
-                if (!completion->success) completion->error = Utf8ErrorToWide(error);
+                std::wstring error;
+                completion->success = EncodeAndCommitPbrStage(
+                    authorization,
+                    [mapSet, map, format, jpegQuality](
+                        std::vector<std::uint8_t>& bytes, std::string& encodeError) {
+                        qiewer::preview::pbr::EncodedFile encoded;
+                        if (!qiewer::preview::pbr::EncodeSingle(
+                                map, *mapSet, format, jpegQuality, encoded, &encodeError)) {
+                            return false;
+                        }
+                        bytes = std::move(encoded.bytes);
+                        return true;
+                    },
+                    error);
+                completion->error = std::move(error);
             } catch (const std::bad_alloc&) {
                 completion->success = false;
                 completion->error = L"PBR 导出内存不足。";

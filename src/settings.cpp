@@ -381,6 +381,8 @@ struct SettingsWindowState {
     bool editorDetectionBusy = false;
     bool editorDetectionShowResult = false;
     bool thumbnailCheckBusy = false;
+    bool suppressOcrSecretEditTracking = false;
+    bool ocrSecretExplicitlyEdited = false;
     std::shared_ptr<SettingsAsyncState> async = std::make_shared<SettingsAsyncState>();
     int scrollY = 0;
     int scrollX = 0; // right-content horizontal fallback for narrow work areas
@@ -2197,8 +2199,10 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     SetControlText(state.quickPngQuality, std::to_wstring(state.edited.quickPngQuality));
     if (state.ocrEngine) SendMessageW(state.ocrEngine, CB_SETCURSEL,
         static_cast<WPARAM>(std::clamp(state.edited.ocrEngine, 0, 1)), 0);
+    state.suppressOcrSecretEditTracking = true;
     SetControlText(state.ocrSecretId, state.edited.ocrSecretId);
     SetControlText(state.ocrSecretKey, state.edited.ocrSecretKey);
+    state.suppressOcrSecretEditTracking = false;
     EnableWindow(state.ocrSecretId, state.edited.ocrEngine == 1 ? TRUE : FALSE);
     EnableWindow(state.ocrSecretKey, state.edited.ocrEngine == 1 ? TRUE : FALSE);
     RefreshEditorDisplayControls(state);
@@ -2939,6 +2943,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
         case WM_COMMAND: {
             const UINT id = LOWORD(wParam);
             HWND sourceControl = reinterpret_cast<HWND>(lParam);
+            if (HIWORD(wParam) == EN_CHANGE &&
+                id == kIdOcrSecretKey &&
+                !state->suppressOcrSecretEditTracking) {
+                state->ocrSecretExplicitlyEdited = true;
+            }
             if (HIWORD(wParam) == BN_CLICKED && IsSettingsSwitch(*state, sourceControl)) {
                 const bool checked = SettingsSwitchChecked(sourceControl, false);
                 SetSettingsSwitchChecked(sourceControl, !checked);
@@ -3355,13 +3364,13 @@ AppSettings LoadSettings() {
     return settings;
 }
 
-bool SaveSettings(AppSettings& settings) {
-    return ApplicationSettingsStore().Save(settings);
+bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited) {
+    return ApplicationSettingsStore().Save(settings, ocrSecretExplicitlyEdited);
 }
 
-bool SaveSettings(const AppSettings& settings) {
+bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited) {
     AppSettings mutableSettings = settings;
-    return SaveSettings(mutableSettings);
+    return SaveSettings(mutableSettings, ocrSecretExplicitlyEdited);
 }
 
 bool SettingsSaveCanRetry() noexcept {
@@ -3477,7 +3486,7 @@ SettingsDialogResult ShowSettingsDialog(
     }
 
     if (state.result.accepted) {
-        if (SaveSettings(state.edited)) {
+        if (SaveSettings(state.edited, state.ocrSecretExplicitlyEdited)) {
             settings = state.edited;
         } else {
             state.result.accepted = false;

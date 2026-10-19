@@ -73,7 +73,7 @@ $buildRoot = Join-Path $Root "out\tmp\qiewer-restore-vendor-build"
 Remove-Item -LiteralPath $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
 
 $cmake = (Get-Command cmake -ErrorAction Stop).Source
-& $cmake -S $restoreSource -B $buildRoot -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release `
+& $cmake -S $restoreSource -B $buildRoot -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release `
     "-DOpenCV_DIR=$env:OpenCV_DIR" `
     "-DRESTORE_XTL_LOCAL_ROOT=$xtlSource" `
     "-DRESTORE_XTENSOR_LOCAL_ROOT=$xtensorSource" `

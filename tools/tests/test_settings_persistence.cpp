@@ -370,6 +370,50 @@ int main() {
     CHECK(!afterUnrelatedSave.showModeHelpButton);
     CHECK(afterUnrelatedSave.preferRasterCompanion && afterUnrelatedSave.rawJpegGroupBrowse);
 
+    // An undecodable DPAPI value is retained across an unrelated save. An
+    // explicit clear or replacement is still written through DPAPI rather
+    // than silently preserving the stale ciphertext or falling back to plain
+    // text.
+    const fs::path undecodableSecretPath = root / L"undecodable_secret.ini";
+    const fs::path undecodableSecretWindowPath = root / L"undecodable_secret_window.bin";
+    SettingsPersistenceOptions undecodableSecretOptions = options;
+    undecodableSecretOptions.settingsPath = undecodableSecretPath.wstring();
+    undecodableSecretOptions.windowStatePath = undecodableSecretWindowPath.wstring();
+    undecodableSecretOptions.mutexName += L".undecodable-secret";
+    undecodableSecretOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"OCR", L"SecretKey", L"DPAPI:00",
+        undecodableSecretOptions.settingsPath.c_str()) != FALSE);
+    SettingsPersistenceStore undecodableSecretStore(undecodableSecretOptions);
+    AppSettings undecodableLoaded = undecodableSecretStore.Load();
+    CHECK(undecodableLoaded.ocrSecretKey.empty());
+    undecodableLoaded.lastSequenceFps = 123;
+    CHECK(undecodableSecretStore.Save(undecodableLoaded));
+    wchar_t retainedUndecodableSecret[64]{};
+    CHECK(GetPrivateProfileStringW(L"OCR", L"SecretKey", L"",
+        retainedUndecodableSecret, static_cast<DWORD>(std::size(retainedUndecodableSecret)),
+        undecodableSecretOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(retainedUndecodableSecret) == L"DPAPI:00");
+    CHECK(undecodableSecretStore.Load().lastSequenceFps == 123);
+
+    AppSettings explicitlyCleared = undecodableSecretStore.Load();
+    CHECK(undecodableSecretStore.Save(explicitlyCleared, true));
+    wchar_t clearedSecret[64]{};
+    const DWORD clearedSecretLength = GetPrivateProfileStringW(L"OCR", L"SecretKey", L"",
+        clearedSecret, static_cast<DWORD>(std::size(clearedSecret)),
+        undecodableSecretOptions.settingsPath.c_str());
+    CHECK(clearedSecretLength == 0u || std::wstring(clearedSecret).empty());
+
+    AppSettings explicitlyReplaced = undecodableSecretStore.Load();
+    explicitlyReplaced.ocrSecretKey = L"synthetic replacement";
+    CHECK(undecodableSecretStore.Save(explicitlyReplaced, true));
+    wchar_t replacedSecret[512]{};
+    CHECK(GetPrivateProfileStringW(L"OCR", L"SecretKey", L"", replacedSecret,
+        static_cast<DWORD>(std::size(replacedSecret)),
+        undecodableSecretOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(replacedSecret) != L"synthetic replacement");
+    CHECK(std::wstring(replacedSecret).rfind(L"DPAPI:", 0u) == 0u);
+    CHECK(undecodableSecretStore.Load().ocrSecretKey == L"synthetic replacement");
+
     AppSettings validShortcutEdit = afterUnrelatedSave;
     validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
     validShortcutEdit.shortcutSave = MakeShortcutBinding('F');

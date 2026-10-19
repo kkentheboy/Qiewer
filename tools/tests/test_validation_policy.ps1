@@ -1,4 +1,4 @@
-# Exercise the real validation functions with isolated files and mocked build/CTest.
+﻿# Exercise the real validation functions with isolated files and mocked build/CTest.
 # No compiler, GUI, long test, or repository evidence is invoked or modified.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -85,10 +85,12 @@ $script:changedFiles = @("external/QiewerAdvancedPreview/tools/model_worker.cpp"
 $messages = @(Invoke-Auto 6>&1 | ForEach-Object { "$_" }) -join "`n"
 Assert-True ($messages.Contains("-Mode Soak -ForceSoak")) "Auto force did not explain the explicit entry"
 Set-Item Function:Invoke-Soak $realSoak
+Set-Item Function:Get-ChangedFiles $realGetChangedFiles
 
 # Fingerprints use real file contents; keep scratch files inside the project.
 $Root = Join-Path $repo ("test_artifacts/validation-policy-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $Root -Force | Out-Null
+$scratchRoot = $Root
 try {
     $script:trackedFiles = @(
         "CMakeLists.txt",
@@ -107,8 +109,8 @@ try {
         return "test-head"
     }
 
-    # Get-ChangedFiles must merge the committed candidate, tracked local edits,
-    # and an explicit new-file list while ignoring unrelated untracked output.
+    # Get-ChangedFiles must merge the committed candidate, staged and unstaged
+    # tracked edits, untracked project files, and an explicit new-file list.
     Set-Item Function:Get-ChangedFiles $realGetChangedFiles
     $BaseRef = "origin/main"
     $ChangedFiles = @("new/source.cpp")
@@ -120,26 +122,34 @@ try {
             return
         }
         if ($args -contains "diff") {
-            $range = @($args)[-1]
-            if ($range -eq "origin/main...HEAD") {
+            if ($args -contains "origin/main...HEAD") {
                 $global:LASTEXITCODE = 0
                 return "committed/tool.py"
             }
-            if ($range -eq "HEAD") {
+            if ($args -contains "--cached") {
+                $global:LASTEXITCODE = 0
+                return "staged/working.cpp"
+            }
+            if ($args -contains "--no-renames") {
                 $global:LASTEXITCODE = 0
                 return "tracked/working.cpp"
             }
+        }
+        if ($args -contains "ls-files") {
+            $global:LASTEXITCODE = 0
+            return "untracked/artifact.obj"
         }
         $global:LASTEXITCODE = 1
     }
     $Git = "Test-Git-ChangedFiles"
     $changed = @(Get-ChangedFiles)
     Assert-True ($changed -contains "committed/tool.py") "Committed candidate diff was omitted"
+    Assert-True ($changed -contains "staged/working.cpp") "Staged working-tree diff was omitted"
     Assert-True ($changed -contains "tracked/working.cpp") "Tracked working-tree diff was omitted"
     Assert-True ($changed -contains "new/source.cpp") "Explicit candidate file was omitted"
-    Assert-True (-not ($changed -contains "untracked/artifact.obj")) "Untracked output was admitted implicitly"
-    Assert-True (-not (@($script:changedGitCalls | Where-Object { $_ -contains "--others" }).Count)) `
-        "Get-ChangedFiles unexpectedly scanned all untracked files"
+    Assert-True ($changed -contains "untracked/artifact.obj") "Untracked project file was omitted"
+    Assert-True (@($script:changedGitCalls | Where-Object { $_ -contains "--others" }).Count -eq 1) `
+        "Get-ChangedFiles did not include untracked project files"
 
     function Test-Git-ChangedFilesFailure {
         if ($args -contains "rev-parse") {
@@ -273,23 +283,49 @@ try {
     function ctest.exe {
         Assert-True ($args -contains "-L") "Soak lost its test label selection"
         Assert-True ($args -contains $Policy.soak.label) "Soak selected the wrong label"
+        Assert-True ($args -contains "--no-tests=error") "Soak did not reject zero matching tests"
         $script:ctestCalls++
-        $global:LASTEXITCODE = $script:ctestExitCode
+        if ($script:ctestNoTests) {
+            $global:LASTEXITCODE = 1
+        } else {
+            $global:LASTEXITCODE = $script:ctestExitCode
+        }
     }
+    $script:ctestNoTests = $false
     $script:ctestExitCode = 0
     $ForceSoak = $false
     Invoke-Soak 6>$null # Missing evidence executes.
     Assert-True ($script:ctestCalls -eq 1) "Missing evidence did not execute soak"
-    Invoke-Soak 6>$null # Matching PASS skips.
-    Assert-True ($script:ctestCalls -eq 1) "Matching PASS was not reused"
+    $evidencePath = Join-Path $Root $Policy.soak.evidence_path
+    $newEvidence = Get-Content $evidencePath -Raw | ConvertFrom-Json
+    Assert-True ($newEvidence.tests_executed -eq $true) "New soak evidence omitted actual execution marker"
+
+    # Legacy PASS evidence did not record whether CTest ran any test.  It is
+    # deliberately rechecked once instead of being reused as a success.
+    [ordered]@{
+        schema = 1
+        status = "PASS"
+        fingerprint = (Get-SoakFingerprint)
+        head = "legacy-head"
+        label = [string]$Policy.soak.label
+    } | ConvertTo-Json | Set-Content -LiteralPath $evidencePath -Encoding UTF8
+    Invoke-Soak 6>$null
+    Assert-True ($script:ctestCalls -eq 2) "Legacy PASS without execution evidence was reused"
+    Invoke-Soak 6>$null # Matching PASS with execution marker skips.
+    Assert-True ($script:ctestCalls -eq 2) "Matching PASS was not reused"
     Set-Content (Join-Path $Root $script:trackedFiles[1]) "next worker edit" -Encoding UTF8
     Invoke-Soak 6>$null
-    Assert-True ($script:ctestCalls -eq 2) "Stale evidence was reused"
+    Assert-True ($script:ctestCalls -eq 3) "Stale evidence was reused"
     $ForceSoak = $true
     Invoke-Soak 6>$null
-    Assert-True ($script:ctestCalls -eq 3) "Explicit force did not execute"
-    $evidencePath = Join-Path $Root $Policy.soak.evidence_path
+    Assert-True ($script:ctestCalls -eq 4) "Explicit force did not execute"
     $previousEvidence = Get-Content $evidencePath -Raw
+    $script:ctestNoTests = $true
+    $zeroTestsFailed = $false
+    try { Invoke-Soak 6>$null } catch { $zeroTestsFailed = $true }
+    Assert-True $zeroTestsFailed "Zero matching tests were accepted"
+    Assert-True ((Get-Content $evidencePath -Raw) -eq $previousEvidence) "Zero-test run overwrote PASS evidence"
+    $script:ctestNoTests = $false
     $script:ctestExitCode = 1
     $failed = $false
     try { Invoke-Soak 6>$null } catch { $failed = $true }
@@ -299,11 +335,90 @@ try {
     Set-Content $evidencePath "unreadable evidence" -Encoding UTF8
     $script:ctestExitCode = 0
     Invoke-Soak 6>$null
-    Assert-True ($script:ctestCalls -eq 5) "Unreadable evidence was reused"
+    Assert-True ($script:ctestCalls -eq 7) "Unreadable evidence was reused"
+
+    # Changed-file collection must merge commit, staged, unstaged and
+    # untracked paths, preserving both rename endpoints and Unicode/spaces.
+    $Root = Join-Path $repo "test_artifacts/validation-policy-git-shape"
+    $BaseRef = "origin/main"
+    $Git = "Test-GitChangedFiles"
+    $script:baseRefExists = $true
+    $script:parentRefExists = $false
+    $script:headRefExists = $true
+    $script:branchChanged = @("external\旧文件.cpp", "docs/中文 文档.md")
+    $script:stagedChanged = @("src/暂存 file.cpp")
+    $script:unstagedChanged = @("src/未暂存.cpp")
+    $script:untrackedChanged = @("src/新增 中文.cpp")
+    function Test-GitChangedFiles {
+        $arguments = @($args | ForEach-Object { [string]$_ })
+        $global:LASTEXITCODE = 0
+        if ($arguments -contains "rev-parse") {
+            $reference = [string]$arguments[$arguments.Count - 1]
+            if ($reference -eq $BaseRef) {
+                $global:LASTEXITCODE = if ($script:baseRefExists) { 0 } else { 1 }
+            } elseif ($reference -eq "HEAD^") {
+                $global:LASTEXITCODE = if ($script:parentRefExists) { 0 } else { 1 }
+            } elseif ($reference -eq "HEAD") {
+                $global:LASTEXITCODE = if ($script:headRefExists) { 0 } else { 1 }
+            } else {
+                $global:LASTEXITCODE = 1
+            }
+            return
+        }
+        if ($arguments -contains "ls-files") {
+            return $script:untrackedChanged
+        }
+        if ($arguments -contains "diff-tree") {
+            Assert-True ($arguments -contains "--no-renames") "Initial commit diff exposed rename as one endpoint"
+            return $script:branchChanged
+        }
+        if ($arguments -contains "diff") {
+            Assert-True ($arguments -contains "--no-renames") "Worktree diff omitted rename expansion"
+            if ($arguments -contains "--cached") {
+                return $script:stagedChanged
+            }
+            if ($arguments -contains "$BaseRef...HEAD") {
+                return $script:branchChanged
+            }
+            if ($arguments -contains "HEAD^..HEAD") {
+                return $script:branchChanged
+            }
+            return $script:unstagedChanged
+        }
+        throw "Unexpected git query: $($arguments -join ' | ')"
+    }
+
+    $changed = @(Get-ChangedFiles)
+    foreach ($expected in @(
+        "external/旧文件.cpp", "docs/中文 文档.md", "src/暂存 file.cpp",
+        "src/未暂存.cpp", "src/新增 中文.cpp"
+    )) {
+        Assert-True ($changed -contains $expected) "Changed-file collection omitted $expected"
+    }
+    Assert-True ($changed.Count -eq 5) "Changed-file collection did not deduplicate paths"
+
+    # An unavailable BaseRef still uses the latest commit parent when one
+    # exists, while preserving the same worktree union.
+    $script:baseRefExists = $false
+    $script:parentRefExists = $true
+    $changed = @(Get-ChangedFiles)
+    Assert-True ($changed -contains "external/旧文件.cpp") "Invalid BaseRef did not use HEAD^ fallback"
+
+    # A single-commit repository has no HEAD^; exercise the root diff path.
+    $script:parentRefExists = $false
+    $script:branchChanged = @("src/初始提交.cpp")
+    $changed = @(Get-ChangedFiles)
+    Assert-True ($changed -contains "src/初始提交.cpp") "Initial commit changes were omitted"
+
+    # The changed-file fake does not need a filesystem root; restore the real
+    # scratch directory so the bounded cleanup below remains valid.
+    $Root = $scratchRoot
     Write-Host "VALIDATION POLICY BEHAVIOR: PASS"
 } finally {
     # Only this test's generated project-local directory is removed.
-    $resolvedScratch = (Resolve-Path -LiteralPath $Root).Path
+    # The changed-file fake intentionally points $Root at a non-existent
+    # shape-only path; cleanup must always resolve the directory we created.
+    $resolvedScratch = (Resolve-Path -LiteralPath $scratchRoot).Path
     $artifactRoot = [IO.Path]::GetFullPath((Join-Path $repo "test_artifacts")) + [IO.Path]::DirectorySeparatorChar
     if (-not $resolvedScratch.StartsWith($artifactRoot, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing cleanup outside project test_artifacts: $resolvedScratch"
