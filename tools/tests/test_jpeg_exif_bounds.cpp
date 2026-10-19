@@ -128,39 +128,13 @@ std::filesystem::path SourceRoot() {
 std::filesystem::path FindJpegFixture() {
     wchar_t configured[32768]{};
     const DWORD configuredLength = GetEnvironmentVariableW(L"QIEWER_JPEG_FIXTURE", configured, 32768u);
-    if (configuredLength > 0u && configuredLength < 32768u) {
+    if (configuredLength > 0u) {
+        if (configuredLength >= 32768u) return {};
         const std::filesystem::path path(configured);
-        if (std::filesystem::is_regular_file(path)) return path;
+        return std::filesystem::is_regular_file(path) ? path : std::filesystem::path{};
     }
-
-    const std::filesystem::path root = SourceRoot();
-    const std::vector<std::filesystem::path> directCandidates = {
-        root / "_deps" / "jpeg-source" / "libjpeg-turbo-3.2.0" /
-            "testimages" / "testorig.jpg",
-        root / "build" / "repair-temp" / "fasticc_fast_jpeg_test.jpg",
-    };
-    for (const auto& candidate : directCandidates) {
-        if (std::filesystem::is_regular_file(candidate)) return candidate;
-    }
-
-    const std::filesystem::path deps = root / "_deps";
-    std::error_code error;
-    if (std::filesystem::is_directory(deps, error)) {
-        std::filesystem::recursive_directory_iterator it(
-            deps, std::filesystem::directory_options::skip_permission_denied, error);
-        const std::filesystem::recursive_directory_iterator end;
-        for (; it != end; it.increment(error)) {
-            if (error) {
-                error.clear();
-                continue;
-            }
-            if (it->is_regular_file(error) &&
-                _wcsicmp(it->path().filename().c_str(), L"testorig.jpg") == 0) {
-                return it->path();
-            }
-        }
-    }
-    return {};
+    const auto fixture = SourceRoot() / "tools" / "test_assets" / "jpeg_exif" / "left01.jpg";
+    return std::filesystem::is_regular_file(fixture) ? fixture : std::filesystem::path{};
 }
 
 std::vector<BYTE> ReadBytes(const std::filesystem::path& path) {
