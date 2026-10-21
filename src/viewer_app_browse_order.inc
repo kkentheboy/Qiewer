@@ -13,8 +13,8 @@
     }
 
     bool IsRawJpegGroupRepresentative(std::size_t index) const {
-        const auto members = folderBrowse_.SameGroupIndices(index);
-        return members.empty() || members.front() == index;
+        const auto preferred = folderBrowse_.PreferredRawJpegMember(index);
+        return !preferred || *preferred == index;
     }
 
     std::optional<std::size_t> RawJpegGroupLocalNeighbour(
@@ -450,6 +450,9 @@
             }
         }
 
+        if (groupNavigationActive) {
+            if (const auto preferred = folderBrowse_.PreferredRawJpegMember(target)) target = *preferred;
+        }
         if (target == currentIndex_) {
             QueueAdjacentPrefetch();
             return;

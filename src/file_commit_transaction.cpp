@@ -1358,6 +1358,11 @@ void FinalizeJournalRecord(
         AppendDiagnostic(record, L"journal 缺少 source 或 recovery 路径");
         return;
     }
+    const DWORD originalAttributes = GetFileAttributesW(record.originalPath.c_str());
+    const DWORD originalError = originalAttributes == INVALID_FILE_ATTRIBUTES
+        ? GetLastError() : ERROR_SUCCESS;
+    record.originalPathMissing = originalAttributes == INVALID_FILE_ATTRIBUTES &&
+        (originalError == ERROR_FILE_NOT_FOUND || originalError == ERROR_PATH_NOT_FOUND);
     record.sourceIdentity = expectedOriginal;
     if (record.legacy) {
         record.state = FileCommitRecoveryState::Legacy;
@@ -1604,6 +1609,7 @@ void MergeRecoveryRecord(
         if (existing.preparedPath.empty()) existing.preparedPath = incoming.preparedPath;
         existing.hasJournal = existing.hasJournal || incoming.hasJournal;
         existing.hasMapping = existing.hasMapping || incoming.hasMapping;
+        if (incoming.hasJournal) existing.originalPathMissing = incoming.originalPathMissing;
         if (HasStableIdentity(incoming.journalIdentity)) existing.journalIdentity = incoming.journalIdentity;
         if (HasStableIdentity(incoming.originalIdentity)) existing.originalIdentity = incoming.originalIdentity;
         if (HasStableIdentity(incoming.preparedIdentity)) existing.preparedIdentity = incoming.preparedIdentity;
@@ -1942,6 +1948,12 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             }
         }
         if (tryIndependentCopy(siblingRoot)) return result;
+        if (createdSiblingRoot) {
+            // Failed/cancelled preparation may leave only the directory we
+            // created. Remove it only if empty; retained evidence wins.
+            std::error_code emptyError;
+            std::filesystem::remove(siblingRoot, emptyError);
+        }
         if (cancellationRequested) return result;
     }
 
@@ -1958,9 +1970,10 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     return result;
 }
 
-bool FileCommitTransaction::DeleteUndoCheckpoint(
+static bool DeleteUndoCheckpointImpl(
     const std::wstring& backup,
-    const FileIdentityRecord& expectedCheckpoint) noexcept {
+    const FileIdentityRecord& expectedCheckpoint,
+    bool requireMapping) noexcept {
     try {
         if (backup.empty() || !HasStableIdentity(expectedCheckpoint)) return false;
         // Protect and validate the private mapping before consuming the
@@ -1987,13 +2000,16 @@ bool FileCommitTransaction::DeleteUndoCheckpoint(
                 !MatchesStableIdentity(mapped.checkpointIdentity, expectedCheckpoint)) {
                 return false;
             }
-            if (!DeleteOwnedFile(backup, expectedCheckpoint)) return false;
-            return DeleteHandleObject(mapping.value, mappingIdentity);
+            if (!FileCommitTransaction::DeleteOwnedFile(backup, expectedCheckpoint)) return false;
+            if (!DeleteHandleObject(mapping.value, mappingIdentity)) return false;
+            mapping.reset(); // Complete delete-pending before removing the empty directory.
+        } else {
+            if (requireMapping) return false;
+            const DWORD mappingError = GetLastError();
+            if (mappingError != ERROR_FILE_NOT_FOUND && mappingError != ERROR_PATH_NOT_FOUND)
+                return false;
+            if (!FileCommitTransaction::DeleteOwnedFile(backup, expectedCheckpoint)) return false;
         }
-        const DWORD mappingError = GetLastError();
-        if (mappingError != ERROR_FILE_NOT_FOUND && mappingError != ERROR_PATH_NOT_FOUND)
-            return false;
-        if (!DeleteOwnedFile(backup, expectedCheckpoint)) return false;
         const std::filesystem::path parent = std::filesystem::path(backup).parent_path();
         if (_wcsicmp(parent.filename().c_str(), L".qiewer_undo") == 0) {
             std::error_code error;
@@ -2003,6 +2019,26 @@ bool FileCommitTransaction::DeleteUndoCheckpoint(
     } catch (...) {
         return false;
     }
+}
+
+bool FileCommitTransaction::DeleteUndoCheckpoint(
+    const std::wstring& backup,
+    const FileIdentityRecord& expectedCheckpoint) noexcept {
+    return DeleteUndoCheckpointImpl(backup, expectedCheckpoint, false);
+}
+
+bool FileCommitTransaction::RetireCommittedUndoCheckpoint(
+    const std::wstring& backup,
+    const FileIdentityRecord& expectedCheckpoint,
+    const std::wstring& committedPath,
+    const FileIdentityRecord& expectedCommitted) noexcept {
+    if (committedPath.empty() || !HasStableIdentity(expectedCommitted)) return false;
+    ScopedFileHandle committed(CreateFileW(
+        committedPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (committed.value == INVALID_HANDLE_VALUE || !IsRegularFileHandle(committed.value) ||
+        !SameFileIdentity(expectedCommitted, QueryFileHandleIdentity(committed.value))) return false;
+    return DeleteUndoCheckpointImpl(backup, expectedCheckpoint, true);
 }
 
 bool FileCommitTransaction::DeleteOwnedFile(

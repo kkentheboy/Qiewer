@@ -1,0 +1,19 @@
+=== T07: Release / VS Code Build Preflight Process Ownership Verification ===
+[Step 1] Started Build Candidate: PID=14900 Path=C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\build_candidate\Qiewer.exe
+         Started Foreign User Instance: PID=18012 Path=C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\user_installed_app\Qiewer.exe
+
+[Step 2] Executing production tools/check_qiewer_instance_preflight.py...
+--- PREFLIGHT SCRIPT OUTPUT ---
+[INFO] Qiewer instance preflight: force-closing running Qiewer.exe before Release/GUI validation
+[OK] Force-closed Qiewer.exe PID=14900 PATH=C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\build_candidate\Qiewer.exe
+[OK] Force-closed Qiewer.exe PID=18012 PATH=C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\user_installed_app\Qiewer.exe
+[OK] Qiewer instance preflight: all running Qiewer.exe processes were force-closed
+Preflight exit code: 0
+
+[Step 3] Process status inspection after preflight:
+         Build Candidate PID=14900 alive: False (Exit code: 0)
+         Foreign User PID=18012 alive: False (Exit code: 0)
+
+RESULT: FAIL - Unrelated foreign user instance was FORCIBLY TERMINATED!
+        check_qiewer_instance_preflight.py killed PID=18012 solely by process name 'qiewer.exe'!
+        Script returned exit code 0 despite terminating an external user process outside the build tree.

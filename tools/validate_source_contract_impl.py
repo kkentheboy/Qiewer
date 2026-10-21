@@ -1096,8 +1096,9 @@ def main() -> int:
             "currentImage_->IsAnimated()" not in refresh_sequence or
             "animationSrgbFrames.size() > 1u" not in refresh_sequence):
         failures.append("sequence availability does not require a decoded current source or expose decoded animation frames")
-    if ("DefaultsRevision" not in settings_cpp or 'DefaultsRevision", L"530"' not in settings_cpp):
-        failures.append("settings defaults revision 530 is missing")
+    defaults_revision = re.search(r'DefaultsRevision", L"(\d+)"', settings_cpp)
+    if not defaults_revision or int(defaults_revision.group(1)) < 530:
+        failures.append("settings defaults revision predates required default migrations")
     for retired_key in ("AutoOptimizeStrength", "AutoOptimizeLuminanceStrength", "AutoOptimizeColorStrength"):
         if retired_key in settings_cpp:
             failures.append(f"retired normal-browser Auto Optimize settings key remains: {retired_key}")
@@ -1214,7 +1215,7 @@ def main() -> int:
 
     for signature in (
         "void ReloadCurrentFromDisk()", "void OpenResolvedPath(",
-        "void Navigate(int direction)", "void NavigateTo(size_t index)"):
+        "void Navigate(int direction)", "void NavigateTo(size_t index,"):
         body = extract_function(main_cpp, signature)
         confirm = body.find("ConfirmSaveOrDiscardEdits()")
         reset = body.find("ResetEditSession()")
@@ -2388,6 +2389,7 @@ def main() -> int:
         'add(kOperationSplit, L"切割拼图")',
         'add(kOperationCompress, L"快速压缩")',
         'add(kOperationCustomCompress, L"自定义压缩")',
+        'ContextPopupItem{kOperationBatchConvert, L"批量格式转换", true, false}',
         'add(kOperationOcr, L"文字识别")')
     positions = [operation_menu_4533.find(token) for token in expected_operation_order]
     if any(position < 0 for position in positions) or positions != sorted(positions):
@@ -2397,6 +2399,7 @@ def main() -> int:
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationCompress, L"快速压缩");
         add(kOperationCustomCompress, L"自定义压缩");
+        items.push_back(ContextPopupItem{kOperationBatchConvert, L"批量格式转换", true, false});
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationOcr, L"文字识别");'''
     if expected_menu_sequence not in operation_menu_4533:
@@ -2700,7 +2703,7 @@ def main() -> int:
     save_chosen_4535 = extract_function(main_cpp, "bool SaveImageToChosenPath(")
     if "DeleteFileW(path.c_str())" in save_chosen_4535 or "MOVEFILE_REPLACE_EXISTING" in save_chosen_4535:
         failures.append("4.5.36 save-as-copy can still overwrite/delete a concurrently created destination")
-    if "FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_)" not in save_chosen_4535 or \
+    if "FileCommitActivity commitActivity(activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_)" not in save_chosen_4535 or \
             "if (!commitActivity.Allowed())" not in save_chosen_4535:
         failures.append("4.5.36 new-file publish is not visible to shutdown commit protection")
     if ".detach()" in settings_cpp:
@@ -2860,7 +2863,7 @@ def main() -> int:
                   "FormatFileSizeWithUnknown(fileBytes, fileSizeKnown)"):
         if token not in draw_info_4534:
             failures.append(f"normal file info lost its compact/expanded field: {token}")
-    for token in ("DisplayFormatName(path)", "FormatAspectRatio(width, height)", 'L" — "'):
+    for token in ("DisplayRasterCompanionFormatName(path)", "FormatAspectRatio(width, height)", 'L" — "'):
         if token not in draw_info_4534:
             failures.append(f"normal metadata lane lost requested resolution-ratio-format-size field: {token}")
     if 'L" · "' in draw_info_4534 or "正在加载" in draw_info_4534:

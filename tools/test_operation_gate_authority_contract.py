@@ -31,7 +31,7 @@ assert '.CanReplaceSource()' in block('bool CanReplaceCurrentSource(', 'bool Pre
 assert '.CanCommit()' in block('bool QueueEditCommit(', 'bool QueueRecipeSave(')
 assert '.CanCommit()' in block('bool SaveCurrentEdits(', 'void ReapCompareUpgradeThreads(')
 assert '.CanNavigate()' in block('void Navigate(int direction)', 'void NavigateToBoundaryImage(')
-assert '.CanNavigate()' in block('void NavigateTo(size_t index)', 'void NavigateSingleComparePane(')
+assert '.CanNavigate()' in block('void NavigateTo(size_t index,', 'void NavigateSingleComparePane(')
 assert '.CanDelete()' in block('bool DeletePhotoAsset(', 'void HandleDeletePhotoReady(')
 assert '.CanEnterEdit()' in block('bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepareTerminal(')
 assert '.CanStartExternalEdit()' in block('void EditCurrentImage(bool)', 'void HandleExternalEditReturn(')

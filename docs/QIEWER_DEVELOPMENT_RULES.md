@@ -29,6 +29,12 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 24. **Historical docs are not current standards.** `PHASE0_10_*` is evidence only when marked Historical/Superseded.
 25. **Shell/Thumbnail safety remains independent.** Root `AGENTS.md` Shell/Thumbnail rules cannot be overridden by architecture cleanup.
 
+Standalone batch conversion is located with the existing compression UI. Its
+dialog session may own its independent task list and executor but must not
+acquire viewer/edit/history/cache authority. Execution callbacks reuse the
+existing codec and physical transaction layer, retain disk sources and publish
+new copies without overwrite. Shell selection transport is not task ownership.
+
 26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.
 27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.
 28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.

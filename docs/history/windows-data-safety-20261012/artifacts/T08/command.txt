@@ -1,0 +1,12 @@
+Command:
+Not executed on live host machine (Blocked by AGENTS.md safety boundaries and acceptance specification).
+
+Prerequisites required:
+- Windows Sandbox or snapshot-capable VM with rollback capabilities.
+- Neither WindowsSandbox.exe nor Hyper-V VM service is enabled/installed on this host.
+- AGENTS.md explicitly prohibits modifying HKLM/HKCR, running regsvr32/installers, or executing batch registry deletions on the real host machine.
+
+Source references:
+installer/qiewer-cmyk-thumbnail.ps1:33 ($Extensions includes retired .pxr, .iff, .eps)
+installer/qiewer-cmyk-thumbnail.ps1:245 (Remove-Item -LiteralPath $HandlerPath -Recurse -Force nukes all third-party subkeys/values)
+src/thumbnail_registration.cpp:67-91 (L".pxr", L".iff", L".eps" still listed as registered extensions)

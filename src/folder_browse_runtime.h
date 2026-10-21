@@ -4,6 +4,7 @@
 #include "file_scan.h"
 #include "image_format_policy.h"
 #include "image_types.h"
+#include "raw_jpeg_browse_preference.h"
 #include "ui_async_gate.h"
 
 #include <shlwapi.h>
@@ -106,6 +107,8 @@ struct InitialPathResolveRequest {
     UiAsyncTicket ticket;
     std::wstring requestedPath;
     bool preferRasterCompanion = true;
+    bool rawJpegGroupBrowse = false;
+    bool rawJpegPreferRaw = false;
     std::wstring monitorProfilePath;
     UINT maximumEdge = 0u;
     // A non-empty value represents one already-ordered external input source.
@@ -131,6 +134,7 @@ struct ExplorerOrderWork {
 // cancellation authority, request queues and folder indexes.
 class FolderBrowseRuntime {
 public:
+    enum class ScanKind { Ordinary, ThumbnailDirectory, ThumbnailRecursive };
     ~FolderBrowseRuntime() {
         RequestOrderWorkerStop(); JoinOrderWorker();
         RequestSimilarityWorkersStop(); JoinSimilarityWorkers();
@@ -149,6 +153,8 @@ public:
     bool FolderRefreshInProgress() const noexcept { return folderRefreshInProgress_; }
     void SetFolderRefreshInProgress(bool value) noexcept { folderRefreshInProgress_ = value; }
     bool FolderScanPending() const noexcept { return folderScanPending_; }
+    // UI-thread projection of the current request, including after worker take.
+    ScanKind PendingScanKind() const noexcept { return pendingScanKind_; }
     void SetFolderScanPending(bool value) noexcept { folderScanPending_ = value; }
     // A settings change made while Sequence owns playback cannot dispatch a
     // folder scan.  Keep only this derived request bit in the folder owner so
@@ -520,6 +526,8 @@ public:
         return stopScanWorker_;
     }
     void QueueLatestScan(FolderScanRequest request) {
+        pendingScanKind_ = request.thumbnailRecursiveSearch ? ScanKind::ThumbnailRecursive
+            : (request.thumbnailOnly ? ScanKind::ThumbnailDirectory : ScanKind::Ordinary);
         {
             std::lock_guard<std::mutex> lock(scanMutex_);
             scanQueue_.clear();
@@ -608,7 +616,38 @@ public:
         rawJpegGroupMembers_.clear();
         rawJpegGroupRepresentatives_.clear();
         rawJpegGroupForFile_.clear();
+        rawJpegGroupRawMembers_.clear();
+        rawJpegGroupJpegMembers_.clear();
         rawJpegGroupProjectionUsable_ = false;
+    }
+
+    // The preference is process-shared when the application explicitly
+    // initializes the adapter.  Runtime instances used by unit tests retain
+    // the adapter's local fallback until that initialization occurs.
+    bool InitializeRawJpegBrowsePreference(const wchar_t* testMappingName = nullptr) {
+        return rawJpegBrowsePreference_.Initialize(testMappingName);
+    }
+    void SetRawJpegPreferRaw(bool value) noexcept {
+        rawJpegBrowsePreference_.SetPreferRaw(value);
+    }
+    bool RawJpegPreferRaw() const noexcept {
+        return rawJpegBrowsePreference_.PreferRaw();
+    }
+    std::optional<std::size_t> PreferredRawJpegMember(std::size_t currentIndex) const noexcept {
+        if (!rawJpegGroupProjectionUsable_ || currentIndex >= rawJpegGroupForFile_.size()) {
+            return std::nullopt;
+        }
+        const std::size_t groupIndex = rawJpegGroupForFile_[currentIndex];
+        if (groupIndex == (std::numeric_limits<std::size_t>::max)() ||
+            groupIndex >= rawJpegGroupRawMembers_.size() ||
+            groupIndex >= rawJpegGroupJpegMembers_.size()) {
+            return std::nullopt;
+        }
+        const std::size_t rawIndex = rawJpegGroupRawMembers_[groupIndex];
+        const std::size_t jpegIndex = rawJpegGroupJpegMembers_[groupIndex];
+        constexpr std::size_t invalidIndex = (std::numeric_limits<std::size_t>::max)();
+        if (rawIndex == invalidIndex || jpegIndex == invalidIndex) return std::nullopt;
+        return rawJpegBrowsePreference_.PreferRaw() ? rawIndex : jpegIndex;
     }
     void RebuildRawJpegGroupProjection(
         const std::vector<std::wstring>& orderedPaths,
@@ -647,7 +686,12 @@ public:
         }
 
         std::vector<bool> paired(orderedPaths.size(), false);
-        std::vector<std::vector<std::size_t>> groups;
+        struct GroupRecord {
+            std::vector<std::size_t> members;
+            std::size_t rawMember;
+            std::size_t jpegMember;
+        };
+        std::vector<GroupRecord> groups;
         groups.reserve(orderedPaths.size());
         // Only an exact one-to-one bucket is a pair.  Every ambiguous member
         // remains a normal singleton in the projection.
@@ -662,23 +706,94 @@ public:
             std::sort(members.begin(), members.end());
             paired[rawIndex] = true;
             paired[jpegIndex] = true;
-            groups.push_back(std::move(members));
+            groups.push_back(GroupRecord{std::move(members), rawIndex, jpegIndex});
         }
         for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
-            if (!paired[index]) groups.push_back({index});
+            if (!paired[index]) groups.push_back(GroupRecord{{index}, invalidIndex, invalidIndex});
         }
         std::sort(groups.begin(), groups.end(), [](const auto& left, const auto& right) {
-            return left.front() < right.front();
+            return left.members.front() < right.members.front();
         });
 
-        rawJpegGroupMembers_ = std::move(groups);
-        rawJpegGroupRepresentatives_.reserve(rawJpegGroupMembers_.size());
-        for (std::size_t groupIndex = 0u; groupIndex < rawJpegGroupMembers_.size(); ++groupIndex) {
-            const auto& members = rawJpegGroupMembers_[groupIndex];
+        rawJpegGroupMembers_.reserve(groups.size());
+        rawJpegGroupRawMembers_.reserve(groups.size());
+        rawJpegGroupJpegMembers_.reserve(groups.size());
+        rawJpegGroupRepresentatives_.reserve(groups.size());
+        for (auto& group : groups) {
+            rawJpegGroupMembers_.push_back(std::move(group.members));
+            rawJpegGroupRawMembers_.push_back(group.rawMember);
+            rawJpegGroupJpegMembers_.push_back(group.jpegMember);
+            const auto& members = rawJpegGroupMembers_.back();
             rawJpegGroupRepresentatives_.push_back(members.front());
+            const std::size_t groupIndex = rawJpegGroupMembers_.size() - 1u;
             for (const std::size_t fileIndex : members) rawJpegGroupForFile_[fileIndex] = groupIndex;
         }
         rawJpegGroupProjectionUsable_ = true;
+    }
+
+    // Resolve the initial file to the selected member of a unique RAW/JPEG
+    // pair. This is a bounded read-only directory pass. The temporary
+    // projection uses only the local preference fallback, so startup workers
+    // never attach the process-shared preference mapping.
+    static std::wstring ResolvePreferredRawJpegPath(
+        const std::wstring& path,
+        bool preferRaw,
+        const std::function<bool()>& cancelled = {}) {
+        if (path.empty() || (!IsRawExtension(path) && !HasExtension(path, {L".jpg", L".jpeg"}))) {
+            return path;
+        }
+        const auto isCancelled = [&]() { return cancelled && cancelled(); };
+
+        try {
+            if (isCancelled()) return path;
+            const std::filesystem::path requested(path);
+            const std::filesystem::path directory = requested.parent_path().empty()
+                ? std::filesystem::path(L".") : requested.parent_path();
+            const PathCasePolicy casePolicy = QueryFolderPathCasePolicy(directory.wstring());
+            if (casePolicy == PathCasePolicy::Unknown) return path;
+
+            const std::wstring capturedCwd = FullPath(L".");
+            const LogicalPathKey requestedStem = MakeLogicalPathKey(
+                (directory / requested.stem()).wstring(), capturedCwd, casePolicy);
+            if (requestedStem.empty()) return path;
+
+            std::vector<std::wstring> candidates;
+            std::error_code enumerationError;
+            std::filesystem::directory_iterator iterator(directory, enumerationError);
+            if (enumerationError) return path;
+            const std::filesystem::directory_iterator end;
+            for (; iterator != end; iterator.increment(enumerationError)) {
+                if (isCancelled()) return path;
+                if (enumerationError) return path;
+                const auto& entry = *iterator;
+                std::error_code statusError;
+                if (!entry.is_regular_file(statusError)) {
+                    if (statusError) return path;
+                    continue;
+                }
+                const std::wstring candidate = entry.path().wstring();
+                if (!IsRawExtension(candidate) && !HasExtension(candidate, {L".jpg", L".jpeg"})) continue;
+                const auto candidatePath = std::filesystem::path(candidate);
+                const LogicalPathKey candidateStem = MakeLogicalPathKey(
+                    (candidatePath.parent_path() / candidatePath.stem()).wstring(), capturedCwd, casePolicy);
+                if (candidateStem == requestedStem) candidates.push_back(candidate);
+            }
+            if (enumerationError || isCancelled() || candidates.empty()) return path;
+
+            FolderBrowseRuntime projection;
+            projection.SetRawJpegPreferRaw(preferRaw);
+            projection.RebuildRawJpegGroupProjection(candidates, casePolicy, true, false, false);
+            const LogicalPathKey requestedKey = MakeLogicalPathKey(path, capturedCwd, casePolicy);
+            for (std::size_t index = 0u; index < candidates.size(); ++index) {
+                if (MakeLogicalPathKey(candidates[index], capturedCwd, casePolicy) != requestedKey) continue;
+                const auto preferred = projection.PreferredRawJpegMember(index);
+                if (preferred && *preferred < candidates.size()) return candidates[*preferred];
+                return path;
+            }
+        } catch (...) {
+            return path;
+        }
+        return path;
     }
     bool RawJpegGroupProjectionUsable() const noexcept {
         return rawJpegGroupProjectionUsable_;
@@ -688,10 +803,10 @@ public:
             rawJpegGroupRepresentatives_.empty()) return std::nullopt;
         const std::size_t currentGroup = rawJpegGroupForFile_[currentIndex];
         if (currentGroup == (std::numeric_limits<std::size_t>::max)()) return std::nullopt;
-        if (direction == 0) return currentIndex;
         const std::size_t count = rawJpegGroupRepresentatives_.size();
-        const std::size_t step = direction > 0 ? 1u : count - 1u;
-        return rawJpegGroupRepresentatives_[(currentGroup + step) % count];
+        const std::size_t step = direction > 0 ? 1u : (direction < 0 ? count - 1u : 0u);
+        const std::size_t representative = rawJpegGroupRepresentatives_[(currentGroup + step) % count];
+        return PreferredRawJpegMember(representative).value_or(representative);
     }
     // Resolve navigation inside a bounded Explorer order window.  The window
     // contains physical file indices supplied by the verified order source;
@@ -771,10 +886,14 @@ public:
                 targetGroup = currentGroup - 1u;
             }
         }
-        // direction == 0 resolves the current group without moving.  This is
-        // still the group representative when currentIndex is its second
-        // member in the bounded order.
-        return groups[targetGroup].representative;
+        // direction == 0 resolves the current group without moving. A complete
+        // pair uses the live preferred member, while a partial pair remains a
+        // singleton at the first member known in this bounded order.
+        const auto& target = groups[targetGroup];
+        if (target.members.size() == 2u) {
+            if (const auto preferred = PreferredRawJpegMember(target.members.front())) return preferred;
+        }
+        return target.representative;
     }
     std::vector<std::size_t> SameGroupIndices(std::size_t currentIndex) const {
         if (!rawJpegGroupProjectionUsable_ || currentIndex >= rawJpegGroupForFile_.size()) return {};
@@ -796,11 +915,13 @@ public:
     }
     std::optional<std::size_t> FirstGroupRepresentative() const noexcept {
         if (!rawJpegGroupProjectionUsable_ || rawJpegGroupRepresentatives_.empty()) return std::nullopt;
-        return rawJpegGroupRepresentatives_.front();
+        const std::size_t representative = rawJpegGroupRepresentatives_.front();
+        return PreferredRawJpegMember(representative).value_or(representative);
     }
     std::optional<std::size_t> LastGroupRepresentative() const noexcept {
         if (!rawJpegGroupProjectionUsable_ || rawJpegGroupRepresentatives_.empty()) return std::nullopt;
-        return rawJpegGroupRepresentatives_.back();
+        const std::size_t representative = rawJpegGroupRepresentatives_.back();
+        return PreferredRawJpegMember(representative).value_or(representative);
     }
 
     // ---- Folder file fingerprints ----
@@ -999,14 +1120,18 @@ private:
     bool deferredFolderScanMessageQueued_ = false;
     bool folderRefreshInProgress_ = false;
     bool folderScanPending_ = false;
+    ScanKind pendingScanKind_ = ScanKind::Ordinary;
 
     std::unordered_set<LogicalPathKey> rawRasterCompanionPaths_;
     std::unordered_map<LogicalPathKey, std::wstring> rasterCompanionByStem_;
     std::vector<std::vector<std::size_t>> rawJpegGroupMembers_;
     std::vector<std::size_t> rawJpegGroupRepresentatives_;
     std::vector<std::size_t> rawJpegGroupForFile_;
+    std::vector<std::size_t> rawJpegGroupRawMembers_;
+    std::vector<std::size_t> rawJpegGroupJpegMembers_;
     bool rawJpegGroupProjectionUsable_ = false;
     bool rawJpegGroupProjectionRefreshPending_ = false;
+    RawJpegBrowsePreference rawJpegBrowsePreference_;
     const std::wstring capturedWorkingDirectory_ = FullPath(L".");
     std::unordered_map<LogicalPathKey, PathCasePolicy> folderPathPolicies_;
     std::unordered_map<LogicalPathKey, FolderFileFingerprint> folderFileFingerprints_;

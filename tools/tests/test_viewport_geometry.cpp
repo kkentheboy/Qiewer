@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 
@@ -108,6 +109,32 @@ void TestDpiAndMissingBitmap() {
     CHECK(Nearly(missing.pan.y, 0.0f));
 }
 
+void TestPdfSearchPanelFitSpace() {
+    for (const float dpi : {1.0f, 1.5f, 2.0f}) {
+        auto input = BaseInput();
+        input.uiScale = dpi;
+        input.image = {800.0f, 1200.0f};
+        const auto closed = fasticc::BuildViewportGeometry(input);
+        input.fitTopPanelBottom = 66.0f * dpi;
+        const auto search = fasticc::BuildViewportGeometry(input);
+        CHECK(search.destination.top + 0.001f >= input.fitTopPanelBottom);
+        CHECK(search.destination.bottom <= search.fitViewport.bottom + 0.001f);
+        CHECK(search.fitScale < closed.fitScale);
+        const auto origin = fasticc::MapScreenToImage(search, input.image,
+            {search.destination.left, search.destination.top});
+        CHECK(Nearly(origin.x, 0.0f) && Nearly(origin.y, 0.0f));
+        input.fitMode = false;
+        input.actualZoom = 1.25f;
+        const auto zoomed = fasticc::BuildViewportGeometry(input);
+        input.fitTopPanelBottom = 0.0f;
+        const auto zoomedClosed = fasticc::BuildViewportGeometry(input);
+        CHECK(Nearly(zoomed.destination.top, zoomedClosed.destination.top));
+        CHECK(Nearly(zoomed.destination.bottom, zoomedClosed.destination.bottom));
+        input.fitMode = true;
+        CHECK(Nearly(fasticc::BuildViewportGeometry(input).fitScale, closed.fitScale));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -115,6 +142,7 @@ int main() {
     TestZoomAndClamp();
     TestOverlayStabilityAndMap();
     TestDpiAndMissingBitmap();
+    TestPdfSearchPanelFitSpace();
     if (failures != 0) {
         std::fprintf(stderr, "%d viewport geometry checks failed\n", failures);
         return 1;

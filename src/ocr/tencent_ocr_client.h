@@ -41,6 +41,11 @@ struct OcrResult {
     std::wstring requestId;
 };
 
+// Win32 multiline EDIT controls consume CRLF as the line boundary. Keep the
+// OCR result contract normalized at the result boundary so local, cloud,
+// cached and composed document results share the same text semantics.
+std::wstring NormalizeOcrLineBreaks(const std::wstring& text);
+
 // Kept small and side-effect free so native tests can validate server-response
 // handling without making network requests.
 OcrResult ParseTencentOcrResponseForTesting(

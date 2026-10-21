@@ -72,6 +72,12 @@ OcrResult CancelAwareLocalResult(
 int main(int argc, char** argv) {
     bool ok = true;
     using namespace fasticc::ocr;
+    ok &= Check(NormalizeOcrLineBreaks(L"Alpha\nBeta\r\nGamma\rDelta") ==
+            L"Alpha\r\nBeta\r\nGamma\r\nDelta",
+        "mixed OCR line breaks preserve four Win32 EDIT lines");
+    ok &= Check(NormalizeOcrLineBreaks(NormalizeOcrLineBreaks(L"Alpha\n\nBeta\n")) ==
+            L"Alpha\r\n\r\nBeta\r\n",
+        "cached and composed OCR text retains blank/trailing lines without doubling CR");
 
     fasticc::AppSettings emptySettings;
     const OcrConfiguration defaultConfiguration = LoadOcrConfiguration(emptySettings);

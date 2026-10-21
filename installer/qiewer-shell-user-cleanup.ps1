@@ -20,7 +20,8 @@ $clsids = @(
     [pscustomobject]@{ Id = '{A2D3C98D-1B7C-4C0C-9F4A-5C9D4D8E2B31}'; Legacy = $true },
     [pscustomobject]@{ Id = '{9D35BC11-E109-43B2-A212-DBB33846FE16}'; Legacy = $false },
     [pscustomobject]@{ Id = '{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}'; Legacy = $false },
-    [pscustomobject]@{ Id = '{442C9D47-882F-4106-8CC1-8B0CA58D22F8}'; Legacy = $false }
+    [pscustomobject]@{ Id = '{442C9D47-882F-4106-8CC1-8B0CA58D22F8}'; Legacy = $false },
+    [pscustomobject]@{ Id = '{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'; Legacy = $false }
 )
 
 # Raster thumbnail providers were also registered per-user by older maintenance
@@ -146,6 +147,7 @@ function Remove-QiewerShellClassValues([string]$ClassPath) {
         'Qiewer Image Icon Handler',
         'Qiewer 3D Model Thumbnail Provider',
         'Qiewer Compare Drop Target',
+        'Qiewer Format Conversion Drop Target',
         'Qiewer Extended Raster Thumbnail Provider',
         'Qiewer Color Managed Raster Thumbnail Provider')) {
         Remove-RegistryStringValueIfOwned $ClassPath '' $description | Out-Null
@@ -154,7 +156,8 @@ function Remove-QiewerShellClassValues([string]$ClassPath) {
     Remove-RegistryStringValueIfOwned $inprocPath 'ThreadingModel' 'Apartment' | Out-Null
     foreach ($versionName in @(
         'QiewerThumbnailVersion', 'QiewerIconHandlerVersion',
-        'QiewerModelThumbnailVersion', 'QiewerCompareDropVersion', 'Version')) {
+        'QiewerModelThumbnailVersion', 'QiewerCompareDropVersion',
+        'QiewerFormatConversionDropVersion', 'Version')) {
         Remove-KnownStringValue $inprocPath $versionName | Out-Null
         Remove-KnownStringValue $ClassPath $versionName | Out-Null
     }

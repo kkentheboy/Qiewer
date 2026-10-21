@@ -22,6 +22,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "shlwapi.lib")
@@ -525,6 +526,11 @@ std::wstring TakeoverBackupKeyPath(const std::wstring& extension) {
     return std::wstring(L"Software\\Qiewer\\ThumbnailTakeoverBackup\\") + extension;
 }
 
+constexpr wchar_t kPsbPhotoshopOverlayCaptured[] = L"PsbPhotoshopOverlayCaptured";
+constexpr wchar_t kPsbPhotoshopOverlayHadPrevious[] = L"PsbPhotoshopOverlayHadPrevious";
+constexpr wchar_t kPsbPhotoshopOverlayPreviousRaw[] = L"PsbPhotoshopOverlayPreviousRaw";
+constexpr wchar_t kPsbPhotoshopOverlayDerivedValue[] = L"PsbPhotoshopOverlayDerivedValue";
+
 ThumbnailRegistryReadResult ReadRawValueFromOpenKey(HKEY key, const wchar_t* valueName,
     ThumbnailRegistryValue& value) {
     value = {};
@@ -828,6 +834,416 @@ std::wstring ActualDefaultProgIdForExtension(const std::wstring& extension) {
     return {};
 }
 
+enum class PhotoshopCommandProbeResult {
+    Missing,
+    Invalid,
+    OtherExecutable,
+    ValidPhotoshop,
+};
+
+bool IsAbsoluteWindowsPath(const std::wstring& path) {
+    if (path.size() >= 3u &&
+        ((path[0] >= L'A' && path[0] <= L'Z') ||
+            (path[0] >= L'a' && path[0] <= L'z')) &&
+        path[1] == L':' && (path[2] == L'\\' || path[2] == L'/')) {
+        return true;
+    }
+    return path.size() >= 2u && path[0] == L'\\' && path[1] == L'\\';
+}
+
+bool ExpandWindowsEnvironmentString(const std::wstring& value, std::wstring& expanded) {
+    expanded.clear();
+    std::vector<wchar_t> buffer(256u, L'\0');
+    for (;;) {
+        const DWORD required = ExpandEnvironmentStringsW(
+            value.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (required == 0u) return false;
+        if (required > buffer.size()) {
+            buffer.resize(required);
+            continue;
+        }
+        expanded.assign(buffer.data(), required > 0u ? required - 1u : 0u);
+        return true;
+    }
+}
+
+bool NormalizeExistingAbsoluteExecutable(const std::wstring& candidate,
+    std::wstring& normalized) {
+    normalized.clear();
+    if (!IsAbsoluteWindowsPath(candidate)) return false;
+
+    std::vector<wchar_t> buffer(32768u, L'\0');
+    for (;;) {
+        const DWORD length = GetFullPathNameW(candidate.c_str(),
+            static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+        if (length == 0u) return false;
+        if (length >= buffer.size()) {
+            buffer.resize(static_cast<std::size_t>(length) + 1u);
+            continue;
+        }
+        normalized.assign(buffer.data(), length);
+        break;
+    }
+    if (!IsAbsoluteWindowsPath(normalized)) return false;
+    const DWORD attributes = GetFileAttributesW(normalized.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+PhotoshopCommandProbeResult ProbePhotoshopCommand(const std::wstring& progId,
+    std::wstring& executable) {
+    executable.clear();
+    if (progId.empty()) return PhotoshopCommandProbeResult::Invalid;
+
+    const std::wstring commandPath = progId + L"\\shell\\open\\command";
+    std::wstring command;
+    const ThumbnailRegistryReadResult commandRead = ReadRegistryDefaultValue(
+        HKEY_CLASSES_ROOT, commandPath, command);
+    if (commandRead == ThumbnailRegistryReadResult::Missing) {
+        return PhotoshopCommandProbeResult::Missing;
+    }
+    if (commandRead != ThumbnailRegistryReadResult::Present) {
+        return PhotoshopCommandProbeResult::Invalid;
+    }
+
+    std::wstring expandedCommand;
+    if (!ExpandWindowsEnvironmentString(command, expandedCommand) ||
+        expandedCommand.empty()) {
+        return PhotoshopCommandProbeResult::Invalid;
+    }
+    int argumentCount = 0;
+    LPWSTR* arguments = CommandLineToArgvW(expandedCommand.c_str(), &argumentCount);
+    if (!arguments || argumentCount <= 0 || !arguments[0] || !*arguments[0]) {
+        if (arguments) LocalFree(arguments);
+        return PhotoshopCommandProbeResult::Invalid;
+    }
+    const std::wstring candidate(arguments[0]);
+    LocalFree(arguments);
+
+    std::wstring normalized;
+    if (!NormalizeExistingAbsoluteExecutable(candidate, normalized)) {
+        return PhotoshopCommandProbeResult::Invalid;
+    }
+    const std::size_t slash = normalized.find_last_of(L"\\/");
+    const std::wstring filename = slash == std::wstring::npos
+        ? normalized : normalized.substr(slash + 1u);
+    if (_wcsicmp(filename.c_str(), L"Photoshop.exe") != 0) {
+        return PhotoshopCommandProbeResult::OtherExecutable;
+    }
+    executable = std::move(normalized);
+    return PhotoshopCommandProbeResult::ValidPhotoshop;
+}
+
+bool ResolvePsbPhotoshopExecutable(const std::wstring& psbProgId,
+    std::wstring& executable) {
+    executable.clear();
+    const PhotoshopCommandProbeResult psbResult = ProbePhotoshopCommand(
+        psbProgId, executable);
+    if (psbResult == PhotoshopCommandProbeResult::ValidPhotoshop) return true;
+
+    // Adobe installations can publish Photoshop.PSBFile as a shell-only class
+    // without an open command. Permit the PSD command fallback only for that
+    // exact class and only when the PSB command is genuinely missing. An error,
+    // malformed command or another executable must never be bridged to PSB.
+    if (_wcsicmp(psbProgId.c_str(), L"Photoshop.PSBFile") != 0 ||
+        psbResult != PhotoshopCommandProbeResult::Missing) {
+        executable.clear();
+        return false;
+    }
+
+    const std::wstring psdProgId = ActualDefaultProgIdForExtension(L".psd");
+    if (psdProgId.empty()) return false;
+    std::wstring psdExecutable;
+    if (ProbePhotoshopCommand(psdProgId, psdExecutable) !=
+            PhotoshopCommandProbeResult::ValidPhotoshop) {
+        return false;
+    }
+    executable = std::move(psdExecutable);
+    return true;
+}
+
+bool ReadPsbOverlayValue(HKEY root, const std::wstring& keyPath,
+    ThumbnailRegistryValue& value, std::wstring& text) {
+    text.clear();
+    const ThumbnailRegistryReadResult result = ReadRegistryRawValue(
+        root, keyPath, L"TypeOverlay", value);
+    if (result == ThumbnailRegistryReadResult::Missing) {
+        value = {};
+        return true;
+    }
+    if (result != ThumbnailRegistryReadResult::Present) return false;
+    return RegistryValueAsString(value, text);
+}
+
+bool HasExternalNonEmptyPsbOverlay(HKEY root, const std::wstring& keyPath,
+    const std::wstring& allowedOwnedValue, bool& external) {
+    external = false;
+    ThumbnailRegistryValue value;
+    std::wstring text;
+    if (!ReadPsbOverlayValue(root, keyPath, value, text)) return false;
+    if (value.present && !text.empty() &&
+        (allowedOwnedValue.empty() || value.type != REG_SZ ||
+            text != allowedOwnedValue)) {
+        external = true;
+    }
+    return true;
+}
+
+bool ReadPsbOverlayDword(const std::wstring& backup, const wchar_t* valueName,
+    bool& present, DWORD& value) {
+    present = false;
+    value = 0u;
+    ThumbnailRegistryValue raw;
+    const ThumbnailRegistryReadResult result = ReadRegistryRawValue(
+        HKEY_CURRENT_USER, backup, valueName, raw);
+    if (result == ThumbnailRegistryReadResult::Missing) return true;
+    if (result != ThumbnailRegistryReadResult::Present ||
+        raw.type != REG_DWORD || raw.data.size() != sizeof(DWORD)) {
+        return false;
+    }
+    std::memcpy(&value, raw.data.data(), sizeof(value));
+    present = true;
+    return true;
+}
+
+bool DeletePsbPhotoshopOverlayBackup() {
+    static constexpr const wchar_t* kBackupValues[] = {
+        kPsbPhotoshopOverlayCaptured,
+        kPsbPhotoshopOverlayHadPrevious,
+        kPsbPhotoshopOverlayPreviousRaw,
+        kPsbPhotoshopOverlayDerivedValue};
+    return DeleteRegistryValues(HKEY_CURRENT_USER,
+        TakeoverBackupKeyPath(L".psb"), kBackupValues, std::size(kBackupValues));
+}
+
+bool PreparePsbPhotoshopOverlayBackup(const std::wstring& userPath,
+    const std::wstring& derivedValue) {
+    const std::wstring backup = TakeoverBackupKeyPath(L".psb");
+    bool capturedPresent = false;
+    DWORD captured = 0u;
+    if (!ReadPsbOverlayDword(backup, kPsbPhotoshopOverlayCaptured,
+            capturedPresent, captured)) {
+        return false;
+    }
+    if (capturedPresent && captured != 0u) return false;
+    if (!DeletePsbPhotoshopOverlayBackup()) return false;
+
+    ThumbnailRegistryValue previous;
+    std::wstring previousText;
+    const ThumbnailRegistryReadResult currentRead = ReadRegistryRawValue(
+        HKEY_CURRENT_USER, userPath, L"TypeOverlay", previous);
+    if (currentRead == ThumbnailRegistryReadResult::Error) return false;
+    if (currentRead == ThumbnailRegistryReadResult::Present &&
+        !RegistryValueAsString(previous, previousText)) {
+        // TypeOverlay is expected to be a string. Refuse to overwrite a value
+        // whose type cannot be restored byte-for-byte by this owner.
+        return false;
+    }
+    if (currentRead == ThumbnailRegistryReadResult::Present && !previousText.empty()) {
+        // A concurrent writer may have published a foreign non-empty value
+        // after the caller's ownership checks. Never capture or replace it.
+        return false;
+    }
+    if (currentRead == ThumbnailRegistryReadResult::Present) {
+        if (!WriteRegistryRawValue(HKEY_CURRENT_USER, backup,
+                kPsbPhotoshopOverlayPreviousRaw, previous)) return false;
+    } else if (!DeleteRegistryValue(HKEY_CURRENT_USER, backup,
+            kPsbPhotoshopOverlayPreviousRaw)) {
+        return false;
+    }
+    if (!WriteRegistryDword(HKEY_CURRENT_USER, backup,
+            kPsbPhotoshopOverlayHadPrevious,
+            currentRead == ThumbnailRegistryReadResult::Present ? 1u : 0u)) {
+        return false;
+    }
+    if (!WriteRegistryStringValue(HKEY_CURRENT_USER, backup,
+            kPsbPhotoshopOverlayDerivedValue, derivedValue)) {
+        return false;
+    }
+    // Mark the backup complete before changing the target. If the target write
+    // fails or the process stops, the next owner pass still has full evidence.
+    return WriteRegistryDword(HKEY_CURRENT_USER, backup,
+        kPsbPhotoshopOverlayCaptured, 1u);
+}
+
+bool RestorePsbPhotoshopOverlay(bool* changed = nullptr) {
+    const std::wstring backup = TakeoverBackupKeyPath(L".psb");
+    bool capturedPresent = false;
+    DWORD captured = 0u;
+    if (!ReadPsbOverlayDword(backup, kPsbPhotoshopOverlayCaptured,
+            capturedPresent, captured)) {
+        return false;
+    }
+    if (!capturedPresent || captured == 0u) {
+        return capturedPresent ? DeletePsbPhotoshopOverlayBackup() : true;
+    }
+
+    std::wstring derivedValue;
+    if (ReadRegistryNamedStringValue(HKEY_CURRENT_USER, backup,
+            kPsbPhotoshopOverlayDerivedValue, derivedValue) !=
+        ThumbnailRegistryReadResult::Present) {
+        return false;
+    }
+
+    ThumbnailRegistryValue current;
+    std::wstring currentText;
+    const ThumbnailRegistryReadResult currentRead = ReadRegistryRawValue(
+        HKEY_CURRENT_USER,
+        L"Software\\Classes\\SystemFileAssociations\\.psb",
+        L"TypeOverlay", current);
+    if (currentRead == ThumbnailRegistryReadResult::Error) return false;
+    bool stillOwned = false;
+    if (currentRead == ThumbnailRegistryReadResult::Present) {
+        if (!RegistryValueAsString(current, currentText)) return false;
+        stillOwned = current.type == REG_SZ && currentText == derivedValue;
+    }
+
+    bool restoreOk = true;
+    if (stillOwned) {
+        bool hadPreviousPresent = false;
+        DWORD hadPrevious = 0u;
+        if (!ReadPsbOverlayDword(backup, kPsbPhotoshopOverlayHadPrevious,
+                hadPreviousPresent, hadPrevious) || !hadPreviousPresent) {
+            return false;
+        }
+        if (hadPrevious == 0u) {
+            restoreOk = DeleteRegistryValue(HKEY_CURRENT_USER,
+                L"Software\\Classes\\SystemFileAssociations\\.psb",
+                L"TypeOverlay");
+        } else {
+            ThumbnailRegistryValue previous;
+            if (ReadRegistryRawValue(HKEY_CURRENT_USER, backup,
+                    kPsbPhotoshopOverlayPreviousRaw, previous) !=
+                ThumbnailRegistryReadResult::Present) {
+                return false;
+            }
+            std::wstring previousText;
+            if (!RegistryValueAsString(previous, previousText)) return false;
+            restoreOk = WriteRegistryRawValue(HKEY_CURRENT_USER,
+                L"Software\\Classes\\SystemFileAssociations\\.psb",
+                L"TypeOverlay", previous);
+        }
+        if (restoreOk && changed) *changed = true;
+    }
+    // A non-owned current value is external state. Leave it untouched but
+    // release our marker; a failed target restore retains all evidence.
+    if (!restoreOk) return false;
+    return DeletePsbPhotoshopOverlayBackup();
+}
+
+bool SynchronizePsbPhotoshopOverlay(const std::wstring& actualDefault,
+    bool* changed = nullptr) {
+    const std::wstring userPath =
+        L"Software\\Classes\\SystemFileAssociations\\.psb";
+    const std::wstring directUserPath = L"Software\\Classes\\.psb";
+    const std::wstring directMachinePath = L"Software\\Classes\\.psb";
+    const std::wstring effectiveDirectPath = L".psb";
+    const std::wstring systemMachinePath =
+        L"Software\\Classes\\SystemFileAssociations\\.psb";
+    const std::wstring effectiveSystemPath = L"SystemFileAssociations\\.psb";
+
+    bool capturedPresent = false;
+    DWORD captured = 0u;
+    const std::wstring backup = TakeoverBackupKeyPath(L".psb");
+    if (!ReadPsbOverlayDword(backup, kPsbPhotoshopOverlayCaptured,
+            capturedPresent, captured)) {
+        return false;
+    }
+
+    std::wstring ownedDerived;
+    bool ownsCurrent = false;
+    if (capturedPresent && captured != 0u) {
+        if (ReadRegistryNamedStringValue(HKEY_CURRENT_USER, backup,
+                kPsbPhotoshopOverlayDerivedValue, ownedDerived) !=
+            ThumbnailRegistryReadResult::Present) {
+            return false;
+        }
+        ThumbnailRegistryValue current;
+        std::wstring currentText;
+        const ThumbnailRegistryReadResult currentRead = ReadRegistryRawValue(
+            HKEY_CURRENT_USER, userPath, L"TypeOverlay", current);
+        if (currentRead == ThumbnailRegistryReadResult::Error) return false;
+        if (currentRead == ThumbnailRegistryReadResult::Present) {
+            if (!RegistryValueAsString(current, currentText)) return false;
+            ownsCurrent = current.type == REG_SZ && currentText == ownedDerived;
+        }
+        if (!ownsCurrent) {
+            // The value disappeared or changed owners. Keep the external
+            // value and discard only our stale evidence before retrying.
+            if (!RestorePsbPhotoshopOverlay()) return false;
+        }
+    }
+
+    std::wstring executable;
+    const bool photoshopDefault = !actualDefault.empty() &&
+        ResolvePsbPhotoshopExecutable(actualDefault, executable);
+    if (!photoshopDefault) {
+        return RestorePsbPhotoshopOverlay(changed);
+    }
+    const std::wstring derivedValue = executable + L",1";
+
+    bool external = false;
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_CURRENT_USER, directUserPath,
+            {}, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_CLASSES_ROOT, effectiveDirectPath,
+            {}, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_LOCAL_MACHINE, directMachinePath,
+            {}, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    const std::wstring ownedValueForGuard = ownsCurrent ? ownedDerived : L"";
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_CURRENT_USER, userPath,
+            ownedValueForGuard, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_CLASSES_ROOT, effectiveSystemPath,
+            ownedValueForGuard, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_LOCAL_MACHINE, systemMachinePath,
+            ownedValueForGuard, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_CLASSES_ROOT, actualDefault,
+            {}, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+    if (!HasExternalNonEmptyPsbOverlay(HKEY_LOCAL_MACHINE,
+            L"Software\\Classes\\" + actualDefault, {}, external) || external) {
+        return external ? RestorePsbPhotoshopOverlay(changed) : false;
+    }
+
+    if (ownsCurrent && _wcsicmp(ownedDerived.c_str(), derivedValue.c_str()) == 0) {
+        return true;
+    }
+    if (ownsCurrent && !RestorePsbPhotoshopOverlay(changed)) return false;
+
+    ThumbnailRegistryValue current;
+    std::wstring currentText;
+    const ThumbnailRegistryReadResult currentRead = ReadRegistryRawValue(
+        HKEY_CURRENT_USER, userPath, L"TypeOverlay", current);
+    if (currentRead == ThumbnailRegistryReadResult::Error) return false;
+    if (currentRead == ThumbnailRegistryReadResult::Present &&
+        !RegistryValueAsString(current, currentText)) {
+        return false;
+    }
+    if (currentRead == ThumbnailRegistryReadResult::Present && !currentText.empty()) {
+        // A concurrent writer published a non-empty value after the guard.
+        return true;
+    }
+    if (!PreparePsbPhotoshopOverlayBackup(userPath, derivedValue)) return false;
+    if (!WriteRegistryStringValue(HKEY_CURRENT_USER, userPath,
+            L"TypeOverlay", derivedValue)) {
+        return false;
+    }
+    if (changed) *changed = true;
+    return true;
+}
+
 bool BackupTypeOverlayOnce(const std::wstring& extension, const wchar_t* prefix,
     const std::wstring& userPath) {
     const std::wstring backup = TakeoverBackupKeyPath(extension);
@@ -912,6 +1328,7 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
         std::wstring(L"Software\\Classes\\SystemFileAssociations\\") + extension;
     bool directChanged = false;
     bool systemChanged = false;
+    bool psbChanged = false;
 
     const std::wstring actualDefault = ActualDefaultProgIdForExtension(extension);
 
@@ -922,8 +1339,10 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = RestoreManagedTypeOverlay(
             extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-        if (changed && (directChanged || systemChanged)) *changed = true;
-        return direct && system;
+        const bool psb = _wcsicmp(extension.c_str(), L".psb") != 0 ||
+            SynchronizePsbPhotoshopOverlay(actualDefault, &psbChanged);
+        if (changed && (directChanged || systemChanged || psbChanged)) *changed = true;
+        return direct && system && psb;
     }
 
     // Rule 3: When no default application exists.
@@ -942,7 +1361,10 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
             extension, L"ActualDefaultSystem", systemPath, &systemChanged);
         ok = direct && system;
     }
-    if (changed && (directChanged || systemChanged)) *changed = true;
+    if (_wcsicmp(extension.c_str(), L".psb") == 0) {
+        ok = SynchronizePsbPhotoshopOverlay(actualDefault, &psbChanged) && ok;
+    }
+    if (changed && (directChanged || systemChanged || psbChanged)) *changed = true;
     return ok;
 }
 
@@ -953,12 +1375,15 @@ bool RestoreActualDefaultOverlayState(const std::wstring& extension,
         std::wstring(L"Software\\Classes\\SystemFileAssociations\\") + extension;
     bool directChanged = false;
     bool systemChanged = false;
+    bool psbChanged = false;
     const bool direct = RestoreManagedTypeOverlay(
         extension, L"ActualDefaultDirect", directPath, &directChanged);
     const bool system = RestoreManagedTypeOverlay(
         extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-    if (changed && (directChanged || systemChanged)) *changed = true;
-    return direct && system;
+    const bool psb = _wcsicmp(extension.c_str(), L".psb") != 0 ||
+        RestorePsbPhotoshopOverlay(&psbChanged);
+    if (changed && (directChanged || systemChanged || psbChanged)) *changed = true;
+    return direct && system && psb;
 }
 
 bool IsAnyQiewerThumbnailClsid(const std::wstring& value) {
@@ -1493,7 +1918,9 @@ bool RestoreTakeoverExtension(const std::wstring& extension, const std::wstring&
             L"DirectTypeOverlayCaptured", L"DirectTypeOverlayHadPrevious",
             L"DirectTypeOverlayPreviousValue", L"SystemTypeOverlayCaptured",
             L"SystemTypeOverlayHadPrevious", L"SystemTypeOverlayPreviousValue",
-            L"DirectPreviousHandler", L"SystemPreviousHandler"};
+            L"DirectPreviousHandler", L"SystemPreviousHandler",
+            kPsbPhotoshopOverlayCaptured, kPsbPhotoshopOverlayHadPrevious,
+            kPsbPhotoshopOverlayPreviousRaw, kPsbPhotoshopOverlayDerivedValue};
         DeleteRegistryValues(HKEY_CURRENT_USER, TakeoverBackupKeyPath(extension),
             kTakeoverBackupValues, std::size(kTakeoverBackupValues));
     }
@@ -1643,6 +2070,26 @@ bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell) {
         bool extensionChanged = false;
         ok = SynchronizeShellTypeOverlayWithActualDefault(extension, &extensionChanged) && ok;
         changed = changed || extensionChanged;
+    }
+    if (changed && refreshShell) RefreshExplorerAssociationOverlays();
+    return ok;
+}
+
+bool RepairPsbPhotoshopProgramOverlay(bool restoreOnly, bool refreshShell) {
+    bool changed = false;
+    bool ok = true;
+    if (restoreOnly) {
+        ok = RestorePsbPhotoshopOverlay(&changed);
+    } else {
+        std::wstring observed;
+        const ThumbnailTakeoverState state = QueryTakeoverState(
+            L".psb", ExpectedHandlerForExtension(L".psb"), observed);
+        if (state == ThumbnailTakeoverState::Owned) {
+            ok = SynchronizeShellTypeOverlayWithActualDefault(
+                L".psb", &changed);
+        } else {
+            ok = RestorePsbPhotoshopOverlay(&changed);
+        }
     }
     if (changed && refreshShell) RefreshExplorerAssociationOverlays();
     return ok;

@@ -76,11 +76,11 @@ OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::at
         for (const auto& line : recognized.Lines()) {
             const std::wstring text = line.Text().c_str();
             if (text.empty()) continue;
-            if (!result.lines.empty()) joined << L'\n';
+            if (!result.lines.empty()) joined << L"\r\n";
             result.lines.push_back(text);
             joined << text;
         }
-        result.text = joined.str();
+        result.text = NormalizeOcrLineBreaks(joined.str());
         result.success = true;
         result.errorKind = OcrErrorKind::None;
         winrt::uninit_apartment();

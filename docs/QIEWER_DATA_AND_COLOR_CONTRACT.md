@@ -56,6 +56,10 @@ Empty profile identity is allowed for legacy adapters that cannot reconstruct an
 - optional Working and DisplayPrepared surfaces.
 
 A rendition is result data. It does not own the generation or request lifecycle.
+Thumbnail dimension filters consume real sourceWidth/sourceHeight (or a proven
+non-proxy native decode), never the reduced payload axes. OCR presentation
+normalizes CR, LF and CRLF to Win32 CRLF without changing line content; search
+offsets are computed over that same displayed text, including cached results.
 
 Extension-only browse classification is derived from
 `external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h`
@@ -158,6 +162,16 @@ does not replace or duplicate the Chroma result alpha.
 This is the no-double-transform rule.
 
 ## 7. Existing ordinary raster path
+
+Batch conversion reuses DecodeImageFile with no monitor profile to obtain the
+existing normalized sRGB pixel representation, and ResizeForCustomCompression
+for optional aspect-preserving reduction. Export uses EncodeImageToFile, so
+orientation normalization, metadata handling and JPEG alpha flattening onto
+white stay in the established encoder. The dialog's thumbnail is a projection,
+never the authority for exported pixels. Source dimensions describe the real
+source; requested output dimensions are a plan, and byte size is reported only
+from the actual completed output. Target formats are defined once by
+`kBatchConversionFormats`; encoder GUID selection is an execution mapping.
 
 Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
 

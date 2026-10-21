@@ -92,7 +92,7 @@ thumb_candidates = main[thumb_start:thumb_start + 6000]
 check('BrowseContentKindForPath(sourceFiles[i]) != BrowseContentKind::Image2D' in thumb_candidates and
       'thumbnailContentTypeChangeAuthorized_' not in main,
       'normal F-thumbnail browser still exposes PDF/3D standalone content')
-navigate_to_start = main.index('void NavigateTo(size_t index)')
+navigate_to_start = main.index('void NavigateTo(size_t index,')
 navigate_to = main[navigate_to_start:navigate_to_start + 7000]
 check('CurrentFileUsesStandaloneViewer()' in navigate_to and
       'BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D' in navigate_to,

@@ -226,8 +226,8 @@ require('availableWidth' in ocr and 'availableHeight' in ocr,
 
 # Navigation and shared toolbar commands have direct mode guards, not just hidden buttons.
 for function_name, end_marker in ((
-        'void Navigate(int direction)', 'void NavigateTo(size_t index)'),
-        ('void NavigateTo(size_t index)', 'void LoadCurrent')):
+        'void Navigate(int direction)', 'void NavigateTo(size_t index,'),
+        ('void NavigateTo(size_t index,', 'void LoadCurrent')):
     segment = block(main, function_name, end_marker)
     require('workspaceMode_ != WorkspaceMode::Normal && workspaceMode_ != WorkspaceMode::Sequence' in segment,
             f'navigation direct-call mode guard is missing: {function_name}')

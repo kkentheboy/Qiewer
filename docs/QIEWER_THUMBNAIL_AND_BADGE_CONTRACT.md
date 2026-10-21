@@ -14,6 +14,8 @@
 4. **默认启动与角标归还契约**：
    - 实际默认程序必须按根目录 `AGENTS.md` 判定：优先 `UserChoice\\ProgId`，否则使用扩展名真实默认 ProgID；`OpenWithProgids` 只能表示可选程序，绝不能当作真实默认程序。
    - Qiewer 只能按根 `AGENTS.md` 的既定条件处理自己拥有的 `TypeOverlay` suppression；**非空第三方 `TypeOverlay` 永远优先，绝不得覆盖、清空或据此宣称 Qiewer 已接管默认程序**。
+   - **PSB Photoshop compatibility exception**：当真实 PSB 默认 ProgID 的 `shell\\open\\command` 解析出实际存在的绝对 `Photoshop.exe` 时，Qiewer 可仅为缺失或空的 HKCU `SystemFileAssociations\\.psb\\TypeOverlay` 写入该可执行文件的 `,1` overlay。若真实 ProgID 确切为 `Photoshop.PSBFile` 且其命令确实缺失，才可使用 PSD 真实默认 ProgID 的同样命令作为证据；错误、无效、未正确引用而有歧义或其他程序命令均不得 fallback。direct/SFA/ProgID 任意非空外部值优先，绝不修改 UserChoice、扩展名默认 ProgID 或 open command。
+   - 该 PSB 值必须沿用 `thumbnail_registration` 的 HKCU ownership/backup：保存原始注册表类型及数据和实际派生字符串；默认变化、关闭接管或卸载只在当前值仍等于派生字符串时恢复。
    - **Qiewer 不通过缩略图接管强加自己的程序 Logo**。真实默认程序存在时恢复本产品仍持有的空值 suppression；关闭接管、真实默认程序变化或卸载时，只恢复 Qiewer 自己曾写入且仍由 Qiewer 持有的值，不覆盖用户或第三方后续选择。下文“无 Qiewer Logo”均指本产品不主动添加 Logo，不授权改写 Windows 依据用户真实默认选择呈现的程序角标。
 
 ---
@@ -23,7 +25,7 @@
 1. **专业设计 (PSD / PSB / AI)**：
    - 画面小标：**无**。画面保持纯净渲染。
    - 默认启动：**否**（安装时不默认勾选）。
-   - 右下角角标：**放行 Photoshop / Illustrator 原生角标**，绝不抹去。
+   - 右下角角标：**放行 Photoshop / Illustrator 原生角标**，绝不抹去；PSB 缺失或空 Adobe overlay 时仅按上面的真实命令证明规则补齐 Photoshop 原生值。
 2. **高动态特种 (HDR / EXR)**：
    - **HDR**：
      - 画面小标：**有（青蓝 HDR 标）**。
@@ -53,7 +55,7 @@
 
 | 序号 | 格式分类 | 格式扩展名 | 是否有小标 (画面内置) | 是否默认启动 (全新安装默认) | TypeOverlay policy (右下角角标) |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| 1 | **专业设计** | `.psd` / `.psb` | **无** (纯净画面) | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 1 | **专业设计** | `.psd` / `.psb` | **无** (纯净画面) | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；PSB 缺失/为空且已证明 Photoshop 默认时补齐 Photoshop 原生值；无 Qiewer Logo** |
 | 2 | 专业设计 | `.ai` | **无** (纯净画面) | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
 | 3 | **高动态图像** | `.exr` | **有 (青蓝 EXR 标)** | **否** (归入 PSD 类，不默认接管) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
 | 4 | 高动态图像 | `.hdr` | **有 (青蓝 HDR 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
@@ -110,6 +112,12 @@ Windows 内置的 Shell Thumbnail 提供者（基于 GDI / WIC 基础实现）�
 
 
 ## 6. Handler 恢复对象保护
+
+格式转换右键使用同一 DLL 内独立的 `QiewerFormatConversionDropTarget`，
+与既有 Open/Compare DropTarget 分别注册；它只传递文件选择到 Qiewer，
+不参与缩略图像素、badge 或缓存修订决策。显示名称为“使用 Qiewer 格式转换”，
+单选保留直接处理，多选交由独立批量面板。新增 COM class 和 verb 的安装、
+验证与逐值 owned 清理必须随同更新；开发期只允许独立宿主测试。
 
 缩略图 handler 备份保存值是否存在、原注册表类型及原始数据；历史字符串
 备份保持可读。恢复仍遵守原有 ownership 判定，只改变 Qiewer 仍持有的值。

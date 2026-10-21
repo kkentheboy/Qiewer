@@ -599,6 +599,70 @@
             deletedAssetUndoStack_.pop_back();
         }
         ClearDeletedAssetUndoHistory();
+
+        // Exercise the same creator -> transaction -> accepted history -> close
+        // path used by ordinary in-place saves, including evicted UI history.
+        const auto closeRoot = fixture / L"accepted-close";
+        std::filesystem::create_directory(closeRoot, pathError);
+        const auto closeSource = closeRoot / L"source.bin";
+        const auto closeStage = closeRoot / L"stage.bin";
+        check(writeText(closeSource, "before-close"), L"close source fixture created");
+        std::vector<std::wstring> closeBackups;
+        std::wstring recoveryOnlyBackup;
+        FileIdentityRecord finalIdentity{};
+        for (unsigned step = 0u; step < 2u; ++step) {
+            const auto before = QueryFileIdentity(closeSource.wstring());
+            const auto backup = CreateUndoBackup(closeSource.wstring(), nullptr, &before);
+            if (step == 0u)
+                recoveryOnlyBackup = CreateUndoBackup(closeSource.wstring(), nullptr, &before);
+            closeBackups.push_back(backup);
+            check(!backup.empty() && writeText(closeStage, step == 0u ? "first-close" : "final-close"),
+                L"ordinary close checkpoint and stage created");
+            const auto stageIdentity = QueryFileIdentity(closeStage.wstring());
+            const bool published = ReplaceOriginalFile(closeSource.wstring(), closeStage.wstring(),
+                false, nullptr, &before, &finalIdentity, &stageIdentity);
+            check(published, L"ordinary close uses the production in-place transaction");
+            if (published) InstallDiskCommitUndoBoundary(currentImage_, backup,
+                closeSource.wstring(), {}, false, false, &finalIdentity);
+        }
+        ClearEditHistory();
+        check(!closeBackups.empty() && exists(closeBackups.front()),
+            L"history eviction keeps checkpoint until normal close");
+        RetireAcceptedUndoCheckpointsOnClose();
+        check(std::all_of(closeBackups.begin(), closeBackups.end(), [&](const auto& backup) {
+                return !backup.empty() && !exists(backup) && !exists(backup + L".map");
+            }) && readText(closeSource) == "final-close",
+            L"normal close retires the accepted commit chain and preserves final output");
+        check(!recoveryOnlyBackup.empty() && exists(recoveryOnlyBackup) &&
+                exists(recoveryOnlyBackup + L".map"),
+            L"matching source version cannot adopt an independent recovery checkpoint");
+        // Explicit fixture teardown, not normal-close recovery policy.
+        DeleteUndoBackupFile(recoveryOnlyBackup);
+        check(!exists(closeRoot / L".qiewer_undo"),
+            L"last owned checkpoint cleanup removes the empty undo directory");
+
+        const auto retainedBefore = QueryFileIdentity(closeSource.wstring());
+        const auto retainedBackup = CreateUndoBackup(closeSource.wstring(), nullptr, &retainedBefore);
+        check(!retainedBackup.empty() && writeText(closeStage, "undelivered-close"),
+            L"undelivered close fixture created");
+        const auto retainedStage = QueryFileIdentity(closeStage.wstring());
+        FileIdentityRecord undeliveredIdentity{};
+        check(ReplaceOriginalFile(closeSource.wstring(), closeStage.wstring(), false,
+                nullptr, &retainedBefore, &undeliveredIdentity, &retainedStage),
+            L"undelivered close result has a physical publication");
+        RetireAcceptedUndoCheckpointsOnClose();
+        check(exists(retainedBackup) && exists(retainedBackup + L".map"),
+            L"physical publication alone cannot authorize close cleanup");
+        InstallDiskCommitUndoBoundary(currentImage_, retainedBackup,
+            closeSource.wstring(), {}, false, false, &undeliveredIdentity, false);
+        RetireAcceptedUndoCheckpointsOnClose();
+        check(exists(retainedBackup), L"preserved stale history does not become accepted for close");
+        AcceptUndoPublicationForClose(retainedBackup, closeSource.wstring(), undeliveredIdentity);
+        check(writeText(closeSource, "external-close-change"), L"external close change created");
+        RetireAcceptedUndoCheckpointsOnClose();
+        check(exists(retainedBackup) && readText(closeSource) == "external-close-change",
+            L"normal close retains recovery when final output changed externally");
+        ClearEditHistory();
         fasticc::AppendDiagnosticLog(
             L"DELETE_RECOVERY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

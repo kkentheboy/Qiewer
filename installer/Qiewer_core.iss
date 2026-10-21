@@ -25,6 +25,8 @@
 #define ModelThumbnailClsid "{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}"
 #define CompareDropClsid "{442C9D47-882F-4106-8CC1-8B0CA58D22F8}"
 #define CompareDropClsidInno "{{442C9D47-882F-4106-8CC1-8B0CA58D22F8}"
+#define FormatConversionDropClsid "{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}"
+#define FormatConversionDropClsidInno "{{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
 #define CmykThumbnailProviderVersion "1.25.0"
@@ -180,56 +182,90 @@ Root: HKLM; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\co
 Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "ShellProviderPath"; ValueData: "{app}\{#ShellProviderFileName}"
 Root: HKLM; Subkey: "Software\Qiewer"; ValueType: string; ValueName: "RasterThumbnailProviderPath"; ValueData: "{app}\{#CmykThumbnailFileName}"
 
-; Explorer Quick Compress verb.
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+; Explorer format conversion verb. Keep the historical QiewerQuickCompress key so upgrades and owned-value cleanup retain the same path.
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 快速压缩"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 格式转换"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
 
@@ -1299,6 +1335,21 @@ begin
   end;
 end;
 
+function VerifyFormatConversionDropTargetClass: Boolean;
+var
+  Actual: String;
+  Expected: String;
+begin
+  Expected := ExpandConstant('{app}\{#ShellProviderFileName}');
+  Result := RegQueryStringValue(HKLM,
+    'Software\Classes\CLSID\{#FormatConversionDropClsid}\InprocServer32', '', Actual) and
+    (CompareText(Actual, Expected) = 0);
+  if not Result then begin
+    Log('[ERROR] Qiewer Format Conversion DropTarget class mismatch; expected=' +
+      Expected + '; actual=' + Actual);
+  end;
+end;
+
 function VerifyOpenVerbBinding(const Ext: String): Boolean;
 var
   Actual: String;
@@ -1327,6 +1378,50 @@ begin
     VerifyOpenVerbBinding('.raw');
   if not Result then
     Log('[ERROR] Qiewer unified Open verb DropTarget/Clsid verification failed');
+end;
+
+function VerifyFormatConversionVerbBinding(const Ext: String): Boolean;
+var
+  Actual: String;
+begin
+  Actual := '';
+  Result :=
+    RegQueryStringValue(HKLM,
+      'Software\Classes\SystemFileAssociations\' + Ext +
+      '\shell\QiewerQuickCompress', 'MultiSelectModel', Actual) and
+    (CompareText(Actual, 'Player') = 0) and
+    RegQueryStringValue(HKLM,
+      'Software\Classes\SystemFileAssociations\' + Ext +
+      '\shell\QiewerQuickCompress\DropTarget', 'Clsid', Actual) and
+    (CompareText(Actual, '{#FormatConversionDropClsid}') = 0);
+  if not Result then begin
+    Log('[ERROR] Qiewer format conversion verb binding mismatch for ' + Ext +
+      '; expected Player/Clsid={#FormatConversionDropClsid}; actual=' + Actual);
+  end;
+end;
+
+function VerifyFormatConversionVerbBindings: Boolean;
+begin
+  Result :=
+    VerifyFormatConversionVerbBinding('.jpg') and
+    VerifyFormatConversionVerbBinding('.jpeg') and
+    VerifyFormatConversionVerbBinding('.jpe') and
+    VerifyFormatConversionVerbBinding('.jfif') and
+    VerifyFormatConversionVerbBinding('.png') and
+    VerifyFormatConversionVerbBinding('.webp') and
+    VerifyFormatConversionVerbBinding('.bmp') and
+    VerifyFormatConversionVerbBinding('.dib') and
+    VerifyFormatConversionVerbBinding('.rle') and
+    VerifyFormatConversionVerbBinding('.tif') and
+    VerifyFormatConversionVerbBinding('.tiff') and
+    VerifyFormatConversionVerbBinding('.heic') and
+    VerifyFormatConversionVerbBinding('.heif') and
+    VerifyFormatConversionVerbBinding('.avif') and
+    VerifyFormatConversionVerbBinding('.jxr') and
+    VerifyFormatConversionVerbBinding('.wdp') and
+    VerifyFormatConversionVerbBinding('.hdp');
+  if not Result then
+    Log('[ERROR] Qiewer format conversion verb DropTarget/Clsid verification failed');
 end;
 
 function RepairMachineQiewerShellState: Boolean; forward;
@@ -1681,6 +1776,12 @@ begin
     Result := False;
     exit;
   end;
+  if not VerifyFormatConversionDropTargetClass then begin
+    MsgBox('“使用 Qiewer 格式转换”右键组件注册失败。' + #13#10 +
+      '安装已停止。', mbError, MB_OK);
+    Result := False;
+    exit;
+  end;
   if not RemoveLegacyCompareVerbs then begin
     MsgBox('旧版 Qiewer 对比右键项清理失败。' + #13#10 +
       '安装已停止，避免同时保留两个 Qiewer 菜单项。', mbError, MB_OK);
@@ -1689,6 +1790,12 @@ begin
   end;
   if not VerifyOpenVerbBindings then begin
     MsgBox('“用 Qiewer 打开”右键关联写入失败。' + #13#10 +
+      'DropTarget/Clsid 验证未通过，安装已停止。', mbError, MB_OK);
+    Result := False;
+    exit;
+  end;
+  if not VerifyFormatConversionVerbBindings then begin
+    MsgBox('“使用 Qiewer 格式转换”右键关联写入失败。' + #13#10 +
       'DropTarget/Clsid 验证未通过，安装已停止。', mbError, MB_OK);
     Result := False;
   end;

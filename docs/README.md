@@ -19,6 +19,17 @@ Only the files explicitly listed in this section are Current Authority. A file i
 - `BUILD_AND_CI_LESSONS.md` — confirmed reusable build/CI failure patterns; not product-state Authority.
 - `DEV_RUN.md` — fixed development runtime deployment, rollback and per-user Open With registration.
 
+## Execution plans (non-Authority)
+
+The following documents are planned work and design discussion material, not current implementation Authority or execution authorization. Implement in order, starting each later branch from the merged dependency; completed plans move to history or are explicitly marked Historical.
+
+- [2026-10-18 audit repairs and sub-agent work plan](plans/QIEWER_AUDIT_REPAIR_PLAN_20261018.md) — F1–F19 repair packages, dependencies, worker assignments and verification; pending execution.
+
 ## Historical evidence
 
 Completed plans, migration ledgers, execution logs, responsibility snapshots and superseded baselines live under `docs/history/`. They are retained for traceability only and must not override Current Authority.
+
+- [PR 1 local candidate execution](history/PR01_LOCAL_CANDIDATE_EXECUTION_20261016.md)
+- [PR 2 delete and behavior execution plan](history/PR02_DELETE_AND_BEHAVIOR_EXECUTION_PLAN_20261016.md)
+- [PR 3 user experience and engineering execution plan](history/PR03_UX_AND_ENGINEERING_EXECUTION_PLAN_20261016.md)
+- [2026-10-12 Windows data-safety acceptance and supporting artifacts](history/windows-data-safety-20261012/Qiewer_Windows_Data_Safety_Acceptance.md) — historical HEAD and test results, not acceptance evidence for the current candidate.

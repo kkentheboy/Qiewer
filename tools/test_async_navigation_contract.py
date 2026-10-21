@@ -487,7 +487,7 @@ else:
          'CancelSynchronousIo(fastBrowseFeedbackThread_.native_handle())' in queue_feedback,
          'a newer target does not preempt only the active bounded fast decode')
 
-navigate_to_start = main.find('void NavigateTo(size_t index)')
+navigate_to_start = main.find('void NavigateTo(size_t index,')
 navigate_to_end = main.find('void NavigateSingleComparePane', navigate_to_start)
 if navigate_to_start < 0 or navigate_to_end < 0:
     failures.append('NavigateTo missing')
@@ -682,7 +682,7 @@ else:
          'LoadCurrent lost ownership of Native/detail cancellation')
     navigate_start = main.find('void Navigate(int direction)')
     navigate_end = main.find('void NavigateToBoundaryImage(bool last)', navigate_start)
-    navigate_to_start = main.find('void NavigateTo(size_t index)')
+    navigate_to_start = main.find('void NavigateTo(size_t index,')
     navigate_to_end = main.find('void NavigateSingleComparePane(int direction)', navigate_to_start)
     need(navigate_start >= 0 and navigate_end > navigate_start and
          'CancelPendingFullUpgrade();' not in main[navigate_start:navigate_end],

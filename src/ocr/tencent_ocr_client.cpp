@@ -532,6 +532,23 @@ OcrResult ParseResponse(
 
 }  // namespace
 
+std::wstring NormalizeOcrLineBreaks(const std::wstring& text) {
+    std::wstring normalized;
+    normalized.reserve(text.size() + text.size() / 16u);
+    for (std::size_t index = 0u; index < text.size(); ++index) {
+        const wchar_t character = text[index];
+        if (character == L'\r') {
+            normalized += L"\r\n";
+            if (index + 1u < text.size() && text[index + 1u] == L'\n') ++index;
+        } else if (character == L'\n') {
+            normalized += L"\r\n";
+        } else {
+            normalized.push_back(character);
+        }
+    }
+    return normalized;
+}
+
 OcrResult ParseTencentOcrResponseForTesting(
     std::uint32_t httpStatus,
     std::string_view body) {

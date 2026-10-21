@@ -50,7 +50,7 @@ require('SyncThumbnailSidebarToDirectory(directory' in navigate,
 # 3. Explorer-style top address/search; sidebar no longer owns the current-path line.
 require('D2D1_RECT_F addressBar{};' in MAIN and 'D2D1_RECT_F searchField{};' in MAIN,
         'top chrome needs address and search fields')
-require('DrawThumbnailText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar' in MAIN,
+require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar' in MAIN,
         'current folder path must render in top address bar')
 require('EM_SETCUEBANNER' in MAIN and '搜索当前文件夹' in MAIN,
         'top search needs a current-folder cue')

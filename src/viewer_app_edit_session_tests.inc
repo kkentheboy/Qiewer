@@ -102,7 +102,7 @@
     int RunControlledRecoveryNoticeTests(unsigned phase) {
         if (!ControlledGuiValidationMode()) return -1;
         if (phase == 100u) return folderBrowse_.FolderScanPending() ? 1 : 0;
-        if (phase > 2u || CurrentSourcePath().empty()) return -1;
+        if (phase > 7u || CurrentSourcePath().empty()) return -1;
         wchar_t rootText[32768]{};
         const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
             static_cast<DWORD>(std::size(rootText)));
@@ -110,6 +110,10 @@
         const auto root = std::filesystem::path(rootText).lexically_normal();
         if (std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal() != root) return -1;
         const auto journal = root / L"notice-regression.journal";
+        const auto interruptedSource = root / L"interrupted-original.bin";
+        const auto interruptedRecovery = root / L"interrupted.recovery";
+        const auto interruptedPrepared = root / L"interrupted.prepared";
+        const auto interruptedJournal = root / L"interrupted.journal";
         int failures = 0;
         const auto check = [&](bool condition, const wchar_t* label) {
             if (!condition) ++failures;
@@ -119,7 +123,7 @@
         if (phase == 0u) {
             check(!std::filesystem::exists(root / L"Undo"), L"optional Undo directory has never been created");
             check(discoveredRecoveryRecords_.empty() &&
-                toastText_.find(L"发现恢复记录") == std::wstring::npos,
+                toastText_.find(L"发现恢复") == std::wstring::npos,
                 L"actual startup scan produces no recovery record or false toast");
             ToggleViewportThumbnailBrowserAtCursor(false);
             NavigateThumbnailBrowserToFolder(root.wstring());
@@ -127,9 +131,14 @@
                 L"large folder opens through the actual thumbnail directory scan");
         } else if (phase == 1u) {
             check(!folderBrowse_.FolderScanPending() && ViewportThumbnailBrowserActive() &&
-                discoveredRecoveryRecords_.empty() && toastText_.find(L"发现恢复记录") == std::wstring::npos,
+                discoveredRecoveryRecords_.empty() && toastText_.find(L"发现恢复") == std::wstring::npos,
                 L"large thumbnail folder produces no false recovery notification");
-            // An actual artifact must still reach discovery, menu and toast.
+            // Old checkpoints and malformed records remain inspectable without
+            // turning an ordinary folder open into a recovery warning.
+            const auto sourceIdentity = QueryFileIdentity(CurrentSourcePath());
+            const auto checkpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+                CurrentSourcePath(), (root / L"Undo").wstring(), &sourceIdentity);
+            check(checkpoint.Succeeded(), L"ordinary old checkpoint is retained for on-demand review");
             const std::wstring text = L"unknown recovery artifact retained for inspection\r\n";
             std::ofstream stream(journal, std::ios::binary);
             stream.write(reinterpret_cast<const char*>(text.data()),
@@ -144,13 +153,134 @@
                 [&](const auto& record) { return SamePath(record.journalPath, journal.wstring()); });
             check(!folderBrowse_.FolderScanPending() && found != discoveredRecoveryRecords_.end(),
                 L"actual refresh retains a malformed journal for recovery review");
-            check(toastText_.find(L"发现恢复记录") != std::wstring::npos &&
-                QueryFileIdentity(journal.wstring()).valid && QueryFileIdentity(CurrentSourcePath()).valid,
-                L"real recovery warning remains enabled and both source and evidence are preserved");
+            check(QueryFileIdentity(journal.wstring()).valid && QueryFileIdentity(CurrentSourcePath()).valid,
+                L"source and recovery evidence remain preserved");
+            check(std::any_of(discoveredRecoveryRecords_.begin(), discoveredRecoveryRecords_.end(),
+                    [](const auto& record) { return record.hasMapping; }),
+                L"ordinary checkpoint stays in the recovery-menu projection");
+            const auto mapped = std::find_if(discoveredRecoveryRecords_.begin(), discoveredRecoveryRecords_.end(),
+                [](const auto& record) { return record.hasMapping; });
+            if (mapped != discoveredRecoveryRecords_.end()) {
+                check(HasVerifiedExplicitRecovery(*mapped) && !IsActionableInterruptedRecovery(*mapped),
+                    L"a verified ordinary checkpoint keeps explicit recovery without a proactive notice");
+                auto incomplete = *mapped;
+                incomplete.mappingIdentity.hasStableFileId = false;
+                check(!HasVerifiedExplicitRecovery(incomplete), L"unverified mapping never offers a recovery confirmation");
+            }
+            if (phase == 5u) {
+                const auto interrupted = std::find_if(discoveredRecoveryRecords_.begin(),
+                    discoveredRecoveryRecords_.end(), [&](const auto& record) {
+                        return SamePath(record.journalPath, interruptedJournal.wstring());
+                    });
+                check(interrupted != discoveredRecoveryRecords_.end() &&
+                    IsActionableInterruptedRecovery(*interrupted) &&
+                    toastText_.find(interruptedSource.filename().wstring()) != std::wstring::npos &&
+                    toastText_.find(L"原位置缺失") != std::wstring::npos,
+                    L"verified interrupted transaction names the missing file and recovery action");
+                if (interrupted != discoveredRecoveryRecords_.end()) {
+                    auto newer = *interrupted;
+                    newer.originalPath = (root / L"newly-interrupted.bin").wstring();
+                    const std::vector<fasticc::FileCommitRecoveryRecord> previous{*interrupted};
+                    const std::vector<fasticc::FileCommitRecoveryRecord> mixed{*interrupted, newer};
+                    const auto* selected = FindNewRecoveryNoticeRecord(previous, mixed);
+                    check(selected && selected->originalPath == newer.originalPath,
+                        L"a new record is named even when an old actionable record comes first");
+                    newer.recoveryIdentity.hasStableFileId = false;
+                    check(!IsActionableInterruptedRecovery(newer), L"incomplete identity never offers recovery");
+                    newer = *interrupted;
+                    newer.state = fasticc::FileCommitRecoveryState::Prepared;
+                    check(!IsActionableInterruptedRecovery(newer), L"unconfirmed prepared state never offers recovery");
+                }
+            } else {
+                check(toastText_.find(L"发现恢复") == std::wstring::npos &&
+                    toastText_.find(L"未完成文件操作") == std::wstring::npos,
+                    L"old, diagnostic, unchanged or occupied records never raise a generic open warning");
+            }
+            if (phase == 3u) {
+                std::ofstream stream(journal, std::ios::binary | std::ios::app);
+                stream.put('x'); stream.close();
+                check(!stream.fail(), L"test-owned recovery evidence changes for the next scan");
+            }
+            if (phase == 4u) {
+                const auto writeBytes = [](const auto& path, const char* bytes) {
+                    std::ofstream stream(path, std::ios::binary);
+                    stream << bytes;
+                    stream.close();
+                    return !stream.fail();
+                };
+                check(writeBytes(interruptedSource, "original bytes") &&
+                    writeBytes(interruptedPrepared, "prepared bytes"),
+                    L"interrupted transaction owns independent source and prepared fixtures");
+                const auto originalIdentity = QueryFileIdentity(interruptedSource.wstring());
+                const auto preparedIdentity = QueryFileIdentity(interruptedPrepared.wstring());
+                check(MoveFileExW(interruptedSource.c_str(), interruptedRecovery.c_str(),
+                    MOVEFILE_WRITE_THROUGH) != FALSE, L"interrupted fixture displaces only its owned source");
+                std::wstring text = L"QIEWER_REPLACE_V2\r\nversion=2\r\nstage=original_moved\r\nsource=" +
+                    interruptedSource.wstring() + L"\r\nrecovery=" + interruptedRecovery.wstring() +
+                    L"\r\nprepared=" + interruptedPrepared.wstring() + L"\r\n";
+                const auto appendIdentity = [&](const wchar_t* name, const auto& identity) {
+                    const std::wstring prefix(name);
+                    text += prefix + L"_valid=1\r\n" + prefix + L"_stable=1\r\n" +
+                        prefix + L"_volume=" + std::to_wstring(identity.volumeSerialNumber) + L"\r\n" +
+                        prefix + L"_fileid=" + std::to_wstring(identity.fileIndex) + L"\r\n" +
+                        prefix + L"_size=" + std::to_wstring(identity.fileSize) + L"\r\n" +
+                        prefix + L"_lastwrite_high=" + std::to_wstring(identity.lastWrite.dwHighDateTime) + L"\r\n" +
+                        prefix + L"_lastwrite_low=" + std::to_wstring(identity.lastWrite.dwLowDateTime) + L"\r\n";
+                };
+                appendIdentity(L"original", originalIdentity);
+                appendIdentity(L"prepared", preparedIdentity);
+                std::ofstream stream(interruptedJournal, std::ios::binary);
+                stream.write(reinterpret_cast<const char*>(text.data()),
+                    static_cast<std::streamsize>(text.size() * sizeof(wchar_t)));
+                stream.close();
+                check(!stream.fail(), L"recognized interrupted journal reaches real background discovery");
+                const auto beforeCommit = fileCommitActivityRevision_.load(std::memory_order_acquire);
+                std::uint64_t duringCommit = beforeCommit;
+                {
+                    FileCommitActivity activity(activeFileCommitCount_, fileCommitActivityRevision_,
+                        shuttingDown_, fileCommitAdmissionMutex_);
+                    duringCommit = fileCommitActivityRevision_.load(std::memory_order_acquire);
+                    check(activity.Allowed() && !CanApplyRecoveryScan(true, beforeCommit),
+                        L"active publication rejects a recovery snapshot");
+                    toastText_.clear();
+                    QueueThumbnailDirectoryScan(root.wstring(), false, true);
+                    const auto deadline = GetTickCount64() + 5000u;
+                    while (folderBrowse_.FolderScanPending() && GetTickCount64() < deadline) {
+                        MSG message{};
+                        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                            TranslateMessage(&message); DispatchMessageW(&message);
+                        }
+                        Sleep(5u);
+                    }
+                    check(!folderBrowse_.FolderScanPending() &&
+                        toastText_.find(L"未完成文件操作") == std::wstring::npos &&
+                        std::none_of(discoveredRecoveryRecords_.begin(), discoveredRecoveryRecords_.end(),
+                            IsActionableInterruptedRecovery),
+                        L"actual scan overlapping a live publication does not report or consume its journal");
+                }
+                check(duringCommit != beforeCommit && !CanApplyRecoveryScan(true, beforeCommit),
+                    L"a completed publication also rejects an older queued recovery snapshot");
+            } else if (phase == 6u) {
+                std::ofstream stream(interruptedSource, std::ios::binary);
+                stream << "new external occupant";
+                stream.close();
+                check(!stream.fail(), L"occupied original fixture is preserved for the next scan");
+            } else if (phase == 7u) {
+                check(QueryFileIdentity(interruptedSource.wstring()).valid &&
+                    QueryFileIdentity(interruptedRecovery.wstring()).valid &&
+                    std::none_of(discoveredRecoveryRecords_.begin(), discoveredRecoveryRecords_.end(),
+                        IsActionableInterruptedRecovery),
+                    L"occupied target keeps recovery evidence without offering an automatic recovery warning");
+            }
+            if (phase < 7u) {
+                toastText_.clear();
+                QueueThumbnailDirectoryScan(root.wstring(), false, true);
+                check(folderBrowse_.FolderScanPending(), L"repeat discovery uses the actual folder scan");
+            }
         }
         fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST", L"PHASE " + std::to_wstring(phase) +
             (failures ? L" FAIL" : L" PASS") + L" failures=" + std::to_wstring(failures));
-        if (phase == 2u) fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST",
+        if (phase == 7u) fasticc::AppendDiagnosticLog(L"RECOVERY_NOTICE_TEST",
             L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
@@ -3265,6 +3395,22 @@
     int RunControlledRawJpegGroupTests(unsigned phase) {
         if (!ControlledGuiValidationMode()) return -1;
         if (phase == 100u) return folderBrowse_.FolderScanPending() ? 1 : 0;
+        if (phase == 101u) {
+            if (folderBrowse_.FolderScanPending() || !currentImageMatchesSource_ || !currentImage_) return 0;
+            return (IsRawExtension(CurrentSourcePath()) ? 2 : 1) |
+                (folderBrowse_.RawJpegPreferRaw() ? 4 : 0) |
+                (lastMetadataHudFormat_.find(L'\n') == std::wstring::npos ? 8 : 0) |
+                (CanSwitchRawJpegGroupMember() ? 16 : 0);
+        }
+        if (phase == 102u) {
+            if (currentImageFormatBadgeRect_.right <= currentImageFormatBadgeRect_.left ||
+                currentImageFormatBadgeRect_.bottom <= currentImageFormatBadgeRect_.top) return 0;
+            const int x = static_cast<int>(
+                (currentImageFormatBadgeRect_.left + currentImageFormatBadgeRect_.right) * 0.5f);
+            const int y = static_cast<int>(
+                (currentImageFormatBadgeRect_.top + currentImageFormatBadgeRect_.bottom) * 0.5f);
+            return static_cast<int>(MAKELONG(static_cast<WORD>(x), static_cast<WORD>(y)));
+        }
 
         const auto phaseLabel = std::to_wstring(phase);
         const bool sequenceOffScenario = phase >= 20u && phase <= 22u;
@@ -3360,11 +3506,13 @@
         case 0u: {
             check(pairIndexed, L"FindNavigationIndex resolves alias JPG and RAW");
             if (pairIndexed) {
+                check(!folderBrowse_.RawJpegPreferRaw(),
+                    L"fresh controlled RAW/JPG session defaults to the JPG representative");
                 const auto jpgOther = folderBrowse_.OtherMember(*jpgIndex);
                 const auto rawOther = folderBrowse_.OtherMember(*rawIndex);
                 check(jpgOther && rawOther && *jpgOther == *rawIndex && *rawOther == *jpgIndex,
                     L"alias JPG and RAW are mutual OtherMember entries");
-                NavigateTo(*jpgIndex);
+                NavigateTo(*jpgIndex, true);
                 check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
                     L"phase 0 issued navigation to alias JPG");
             }
@@ -3378,10 +3526,34 @@
                 const auto members = PhotoAssetPaths(jpgPath);
                 check(members.size() == 1u && SamePath(members.front(), jpgPath),
                     L"group mode JPG operation selects only the current member with scan identity");
+                const auto savedRotationState = toolbarRotationAutoSave_;
+                toolbarRotationAutoSave_.active = true;
+                check(!CanSwitchRawJpegGroupMember(), L"format switching is unavailable during rotation publication");
                 SwitchRawJpegGroupMember();
-                check(rawIndex && currentIndex_ == *rawIndex &&
-                    IsRawExtension(CurrentSourcePath()) && SamePath(CurrentSourcePath(), rawPath),
-                    L"switching the group member requests the real RAW source");
+                check(currentIndex_ == *jpgIndex && !folderBrowse_.RawJpegPreferRaw() &&
+                    !toolbarRotationAutoSave_.deferredTarget,
+                    L"busy format click keeps the member/preference and queues no deferred switch");
+                toolbarRotationAutoSave_ = savedRotationState;
+                const bool jpgFormatLabel = lastMetadataHudFormat_ == DisplayRasterCompanionFormatName(jpgPath) &&
+                    lastMetadataHudFormat_.find_first_of(L"\r\n") == std::wstring::npos;
+                check(jpgFormatLabel,
+                    L"phase 1 drawn badge keeps the current JPG format as a single-line real-format label");
+                const bool badgeDrawn = currentImageFormatBadgeRect_.right > currentImageFormatBadgeRect_.left &&
+                    currentImageFormatBadgeRect_.bottom > currentImageFormatBadgeRect_.top;
+                check(badgeDrawn, L"phase 1 has a drawn RAW/JPG format badge hit target");
+                if (badgeDrawn) {
+                    const int badgeCenterX = static_cast<int>(
+                        (currentImageFormatBadgeRect_.left + currentImageFormatBadgeRect_.right) * 0.5f);
+                    const int badgeCenterY = static_cast<int>(
+                        (currentImageFormatBadgeRect_.top + currentImageFormatBadgeRect_.bottom) * 0.5f);
+                    check(HandleCurrentImageInfoClick(badgeCenterX, badgeCenterY),
+                        L"format badge center click is handled by the current-image info entry");
+                }
+                const bool switchedToRaw = rawIndex && currentIndex_ == *rawIndex &&
+                    IsRawExtension(CurrentSourcePath()) && SamePath(CurrentSourcePath(), rawPath);
+                check(switchedToRaw, L"format badge click requests the real RAW source");
+                check(switchedToRaw && folderBrowse_.RawJpegPreferRaw(),
+                    L"successful format badge click publishes the RAW browse preference");
             }
             break;
         }
@@ -3390,6 +3562,11 @@
                 currentImageMatchesSource_ && SamePath(CurrentSourcePath(), rawPath);
             check(rawPresented, L"phase 2 starts with the real RAW presented");
             if (rawPresented) {
+                check(folderBrowse_.RawJpegPreferRaw(),
+                    L"RAW browse preference remains active after the switched member is presented");
+                check(lastMetadataHudFormat_ == DisplayFormatName(rawPath) &&
+                    lastMetadataHudFormat_.find_first_of(L"\r\n") == std::wstring::npos,
+                    L"phase 2 current RAW format label is real and single-line");
                 check(RawViewportJpegCompanionPath(rawPath).empty(),
                     L"group mode has no RAW viewport JPG alias");
                 check(SamePath(ThumbnailSourcePath(rawPath), rawPath),
@@ -3489,15 +3666,18 @@
         }
         case 9u: {
             check(settings_.rawJpegGroupBrowse && !folderBrowse_.FolderScanPending() &&
-                folderBrowse_.RawJpegGroupProjectionUsable() && SamePath(CurrentSourcePath(), jpgPath),
-                L"re-enable scan commits a usable projection for the current member");
+                folderBrowse_.RawJpegGroupProjectionUsable() && rawIndex &&
+                folderBrowse_.RawJpegPreferRaw() &&
+                currentIndex_ == *rawIndex && currentImageMatchesSource_ &&
+                SamePath(CurrentSourcePath(), rawPath),
+                L"re-enable scan commits a usable projection and presents the preferred RAW member");
             check(pairIndexed && rawIndex && jpgIndex &&
                 folderBrowse_.OtherMember(*jpgIndex) && *folderBrowse_.OtherMember(*jpgIndex) == *rawIndex,
                 L"re-enable scan preserves the committed RAW/JPG pair identity");
-            if (rawIndex && *rawIndex < files_.size()) {
-                NavigateTo(*rawIndex);
+            if (jpgIndex && rawIndex && *jpgIndex < files_.size() && *rawIndex < files_.size()) {
+                NavigateTo(*jpgIndex);
                 check(currentIndex_ == *rawIndex && SamePath(CurrentSourcePath(), rawPath),
-                    L"post-toggle navigation uses the newly committed group projection");
+                    L"post-toggle default navigation honors the published RAW preference");
             }
             break;
         }
@@ -3505,7 +3685,7 @@
             check(rawIndex && currentIndex_ == *rawIndex && SamePath(CurrentSourcePath(), rawPath),
                 L"order replay setup starts from the real RAW member");
             if (jpgIndex && *jpgIndex < files_.size()) {
-                NavigateTo(*jpgIndex);
+                NavigateTo(*jpgIndex, true);
                 check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
                     L"order replay setup presents the real JPG member");
             }
@@ -3570,7 +3750,7 @@
             check(!folderBrowse_.OrderWindow().usable(),
                 L"same-group order fallback retires the bounded window before local replay");
 
-            if (jpgIndex && currentIndex_ != *jpgIndex) NavigateTo(*jpgIndex);
+            if (jpgIndex && currentIndex_ != *jpgIndex) NavigateTo(*jpgIndex, true);
             installOrderWindow(static_cast<std::uintptr_t>(1u));
             check(folderBrowse_.OrderWindow().usable() &&
                 !IsWindow(reinterpret_cast<HWND>(folderBrowse_.OrderWindow().sourceWindowHandle)),

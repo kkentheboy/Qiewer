@@ -453,8 +453,10 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.quickPngQuality = ClampInt(document, L"Compression", L"QuickPngQuality", 90, 1, 100);
     settings.sequenceAutoLoop = document.GetInt(L"Playback", L"AutoLoop", 1) != 0;
     settings.preferRasterCompanion = document.GetInt(L"General", L"PreferRasterCompanion", 1) != 0;
-    settings.rawJpegGroupBrowse = document.GetInt(L"General", L"RawJpegGroupBrowse", 0) != 0;
     const int defaultsRevision = document.GetInt(L"General", L"DefaultsRevision", 0);
+    // Migrate the old opt-in default once. Later explicit opt-outs are retained.
+    settings.rawJpegGroupBrowse = defaultsRevision < 540 ||
+        document.GetInt(L"General", L"RawJpegGroupBrowse", 1) != 0;
     settings.overwriteOriginal = document.GetInt(L"Editing", L"OverwriteOriginal", 0) != 0;
     settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
     settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
@@ -586,7 +588,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
     document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
     document.Set(L"General", L"RawJpegGroupBrowse", settings.rawJpegGroupBrowse ? L"1" : L"0");
-    document.Set(L"General", L"DefaultsRevision", L"530");
+    document.Set(L"General", L"DefaultsRevision", L"540");
     document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & AllAssociationExtensionMask()));
 #undef QIEWER_STORE
     return document;

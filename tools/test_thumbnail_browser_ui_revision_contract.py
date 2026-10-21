@@ -32,7 +32,7 @@ require('(layout.canvas.bottom - contentTop - toggleHeight) * 0.5f', 'compare si
 
 # Hierarchy and pinned original-information card.
 require('D2D1_RECT_F addressBar{};', 'thumbnail chrome must expose an Explorer-style address bar')
-require('DrawThumbnailText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar', 'current path must move to the top address bar')
+require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar', 'current path must move to the top address bar')
 require('BuildThumbnailSidebarTreeRows', 'sidebar must build Explorer-like hierarchy rows')
 require('thumbnailTreeLevels', 'thumbnail worker must provide sibling levels for the active path')
 if 'L"最近文件夹"' in MAIN:
@@ -148,3 +148,14 @@ require('kThumbnailSortVisualChoices', 'sort panel needs compact criterion/direc
 require('ThumbnailSortVisualState()', 'sort panel needs one visual state mapper')
 if 'std::array<const wchar_t*,16> labels' in MAIN:
     raise AssertionError('legacy 16-choice sort wall must be retired')
+
+# Long directory paths must remain a single, bounded address line. The shared
+# address renderer keeps the final path component through DWrite trimming.
+address_start = MAIN.index('void DrawThumbnailAddressText(')
+address_end = MAIN.index('void DrawThumbnailInfoFilename(', address_start)
+address = MAIN[address_start:address_end]
+require('DWRITE_WORD_WRAPPING_NO_WRAP', 'long addresses must not wrap into clipped rows', address)
+require('SetTrimming(', 'long addresses must retain a visible ellipsis', address)
+require('D2D1_DRAW_TEXT_OPTIONS_CLIP', 'address painting must stay inside its field', address)
+require('ThumbnailBrowserContentBottom(layout.canvas)', 'browser content must reserve the stable toolbar footprint')
+require('暂无可比较图片', 'empty Compare picker must explain the next action')

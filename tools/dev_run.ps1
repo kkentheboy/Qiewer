@@ -17,7 +17,9 @@ $nextGood = Join-Path $run '.last_good.next'
 $incoming = Join-Path $run '.incoming'
 $switchScript = Join-Path $root 'installer\qiewer-dev-switch.ps1'
 
+$shellTransportName = 'QiewerShellDropHost.exe'
 $runtimeNames = @(
+    $shellTransportName,
     'Qiewer.exe', 'QiewerAiPreviewHost.exe', 'QiewerModelPreviewHost.exe',
     'QiewerModelWorker.exe', 'QiewerPdfWorker.exe', 'pdfium.dll', 'libraw.dll',
     'libzstd.dll', 'opencv_world4130.dll', 'restore_sdk.dll',
@@ -36,6 +38,12 @@ function Assert-LocalPath([string]$Path, [string]$Base) {
 }
 
 function Assert-NotRunning {
+    $transport = Join-Path $run $shellTransportName
+    foreach ($process in @(Get-Process -Name QiewerShellDropHost -ErrorAction SilentlyContinue)) {
+        if ($process.Path -and $process.Path.Equals($transport, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "DEV Shell transport is active (PID $($process.Id)). Retry after its request finishes; no process was stopped."
+        }
+    }
     $target = Join-Path $run 'Qiewer.exe'
     foreach ($process in @(Get-Process -Name Qiewer -ErrorAction SilentlyContinue)) {
         try { $path = $process.Path } catch { $path = $null }
@@ -62,10 +70,14 @@ function Assert-NotRunning {
     }
 }
 
-function Copy-Bundle([string]$From, [string]$To) {
+function Copy-Bundle([string]$From, [string]$To, [switch]$AllowLegacyTransport) {
     foreach ($name in $runtimeNames) {
         $source = Join-Path $From $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            # Bundles created before the independent DEV transport retain their
+            # exact old files. Missing transport is allowed only when backing up
+            # or restoring such an old bundle, never for a new deployment.
+            if ($AllowLegacyTransport -and $name -eq $shellTransportName) { continue }
             throw "Missing runtime file: $source"
         }
         $destination = Join-Path $To $name
@@ -82,10 +94,11 @@ function Copy-ActiveBundle([string]$To) {
     foreach ($name in $runtimeNames) {
         $source = Join-Path $run $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+            if ($name -eq $shellTransportName) { continue }
             throw "Current bundle is incomplete: $source"
         }
     }
-    Copy-Bundle $run $To
+    Copy-Bundle $run $To -AllowLegacyTransport
 }
 
 function Remove-ControlledDirectory([string]$Path) {
@@ -139,7 +152,7 @@ if ($Mode -eq 'Rollback') {
     if (-not (Test-Path -LiteralPath (Join-Path $good 'Qiewer.exe'))) {
         throw 'No last_good bundle is available.'
     }
-    Copy-Bundle $good $run
+    Copy-Bundle $good $run -AllowLegacyTransport
     Write-Output "Rolled back to $run\Qiewer.exe"
     exit 0
 }
@@ -215,6 +228,13 @@ if ($Mode -eq 'Verify') {
     $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
     $fixedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $fixedExe).Hash
     if ($sourceHash -ne $fixedHash) { throw "Fixed runtime differs from this build: source=$sourceHash fixed=$fixedHash" }
+    $sourceTransport = Join-Path $runtimeBuild $shellTransportName
+    $fixedTransport = Join-Path $run $shellTransportName
+    if (-not (Test-Path -LiteralPath $fixedTransport -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $sourceTransport -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $fixedTransport -Algorithm SHA256).Hash) {
+        throw 'Fixed DEV Shell transport differs from this build.'
+    }
     Write-Output "Verified=$fixedExe"
     Write-Output "Source=$exe"
     Write-Output "SHA256=$sourceHash"
@@ -248,7 +268,7 @@ try {
     Write-Output "Files=$($runtimeNames -join ', ')"
 } catch {
     if (Test-Path -LiteralPath (Join-Path $good 'Qiewer.exe')) {
-        try { Copy-Bundle $good $run } catch { Write-Warning "Automatic restore failed: $_" }
+        try { Copy-Bundle $good $run -AllowLegacyTransport } catch { Write-Warning "Automatic restore failed: $_" }
     }
     throw
 } finally {
