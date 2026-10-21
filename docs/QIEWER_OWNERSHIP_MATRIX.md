@@ -269,6 +269,8 @@ This introduces no persistent acknowledgement store or new recovery writer.
 FileCommitActivity alone advances the Viewer publication revision; folder-scan
 transport carries a read-only snapshot. Active or revision-stale recovery scans
 cannot mutate the UI recovery projection or consume notification deduplication.
+The final UI check, projection and toast publication share commit admission's
+mutex; directory discovery and diagnostic I/O remain outside that short section.
 
 Paired delete clarification: full-scan PhotoAsset identities derive from that
 snapshot's existing fingerprints, while provisional assets remain presentation

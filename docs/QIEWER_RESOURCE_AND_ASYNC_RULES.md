@@ -1052,8 +1052,11 @@ zero active commits before/after its read; UI consumption rejects a changed
 revision or an active commit. An overlapping snapshot does not replace the
 projection or mark a record as notified, so a later quiet scan can reconsider it.
 This excludes live save transactions, including ones completed before UI delivery,
-without holding the commit-admission mutex across directory I/O. Explicit review
-also permits verified checkpoint-map recovery, preserving on-demand access to
+without holding the commit-admission mutex across directory I/O.
+The UI's final currentness check, projection replacement and toast publication
+share that admission mutex, so another commit cannot start between validation and
+notification consumption. Diagnostic logging stays outside this short section.
+Explicit review also permits verified checkpoint-map recovery, preserving on-demand access to
 ordinary backups without proactively announcing them. Missing stable mapping,
 source or checkpoint identities cannot offer a recovery confirmation. The executor
 still revalidates all identities and the unoccupied target before any copy.

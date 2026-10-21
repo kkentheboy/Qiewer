@@ -34899,19 +34899,27 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (!result->thumbnailRecursiveSearch && CanApplyRecoveryScan(
-                result->recoveryScanQuiescent, result->recoveryScanCommitRevision)) {
-            const auto* notice = FindNewRecoveryNoticeRecord(discoveredRecoveryRecords_, result->recoveryRecords);
-            const std::wstring missingName = notice
-                ? std::filesystem::path(notice->originalPath).filename().wstring() : std::wstring{};
-            discoveredRecoveryRecords_ = std::move(result->recoveryRecords);
+        bool recoveryProjectionApplied = false;
+        if (!result->thumbnailRecursiveSearch) {
+            // Admission and UI consumption share this short synchronization
+            // boundary. Neither directory discovery nor diagnostic I/O holds it.
+            std::lock_guard<std::mutex> admission(fileCommitAdmissionMutex_);
+            if (CanApplyRecoveryScan(result->recoveryScanQuiescent, result->recoveryScanCommitRevision)) {
+                const auto* notice = FindNewRecoveryNoticeRecord(discoveredRecoveryRecords_, result->recoveryRecords);
+                const std::wstring missingName = notice
+                    ? std::filesystem::path(notice->originalPath).filename().wstring() : std::wstring{};
+                discoveredRecoveryRecords_ = std::move(result->recoveryRecords);
+                if (!missingName.empty()) {
+                    ShowToast(L"检测到「" + missingName +
+                        L"」的未完成文件操作，原位置缺失；可在工具中“检查恢复记录”尝试恢复。", 8000u);
+                }
+                recoveryProjectionApplied = true;
+            }
+        }
+        if (recoveryProjectionApplied) {
             for (const auto& record : discoveredRecoveryRecords_)
                 fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", record.originalPath + L" -> " +
                     record.recoveryPath + L"; " + record.diagnostic);
-            if (!missingName.empty()) {
-                ShowToast(L"检测到「" + missingName +
-                    L"」的未完成文件操作，原位置缺失；可在工具中“检查恢复记录”尝试恢复。", 8000u);
-            }
         }
         // Ingest only the current scan result; paint/cache lookup never probes files.
         for (const auto& item : result->normalizedFingerprints)
