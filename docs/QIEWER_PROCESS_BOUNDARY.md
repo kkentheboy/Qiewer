@@ -22,6 +22,14 @@ probes are manual-only; CTest does not open them.
 The probes use an independent host; building it never authorizes registration or
 loading a development DLL into the real Explorer.
 
+The PSD/PSB `QiewerExportImage` verb reuses that same installed/DEV DropTarget.
+The shared transport derives PSD participation from the format catalogue; a
+selection containing PSD uses `--export-psd` and retains every selected path.
+Non-PSD members fail explicitly in the export executor. Export starts one batch
+dialog automatically with fixed native-size/automatic-format options. Formal
+verb registration and DEV participation derive from `installer/Qiewer_core.iss`;
+neither building nor testing this route authorizes real Shell registration.
+
 The DEV preview uses `QiewerShellDropHost.exe`, a single-use out-of-process
 IDropTarget server with a separate LocalServer32 CLSID. Both adapters delegate
 CF_HDROP parsing and process launch to `src/shell_integration/qiewer_shell_selection.cpp`;

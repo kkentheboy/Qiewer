@@ -19,6 +19,13 @@ Need (@($plan | Where-Object { $_ -like 'HKCU\*' }).Count -gt 2) 'Plan must list
 & $script -Mode Enable -RegistryStore $store -TestStatePath $state
 Need (Test-Path -LiteralPath $state) 'Backup must exist before Enable succeeds.'
 Need ($store[$key][''].Data -eq '使用 Qiewer 格式转换') 'Conversion label was not enabled.'
+$exportKey = 'Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage'
+$psbExportKey = 'Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage'
+foreach ($exportVerb in @($exportKey, $psbExportKey)) {
+    Need ($store[$exportVerb][''].Data -eq '导出图片') 'PSD/PSB export verb label is missing.'
+    Need ($store["$exportVerb\command"][''].Data -like '* --export-psd "%1"') 'Export command is missing.'
+    Need ($store["$exportVerb\DropTarget"]['Clsid'].Data -eq $store["$key\DropTarget"]['Clsid'].Data) 'Export must reuse the independent DEV transport.'
+}
 Need ($store[$key]['ThirdParty'].Data -eq 91) 'Enable touched an unrelated value.'
 # Preserve a third-party change made after Enable, including its data kind.
 $store[$key]['Icon'] = [pscustomobject]@{Kind='String'; Data='external-new-icon'}
@@ -39,6 +46,21 @@ $empty = @{}; $emptyState = Join-Path $run 'empty.clixml'
 & $script -Mode Enable -RegistryStore $empty -TestStatePath $emptyState
 & $script -Mode Disable -RegistryStore $empty -TestStatePath $emptyState
 Need ($empty.Count -eq 0) 'Empty-key cleanup left an owned key behind.'
+
+# An exact conversion-only backup from an older deployment remains restorable.
+$legacy = @{}; $legacyPath = Join-Path $run 'legacy.clixml'
+& $script -Mode Enable -RegistryStore $legacy -TestStatePath $legacyPath
+$legacyBackup = Import-Clixml -LiteralPath $legacyPath
+$legacyBackup.Entries = @($legacyBackup.Entries | Where-Object { $_.Key -notlike '*\QiewerExportImage*' })
+$legacyBackup.MissingNodes = @($legacyBackup.MissingNodes | Where-Object { $_ -notlike '*\QiewerExportImage*' -and
+    $_ -notmatch 'SystemFileAssociations\\\.ps[db](\\shell)?$' })
+$legacyBackup | Export-Clixml -LiteralPath $legacyPath -Depth 8
+foreach ($entryKey in @($legacy.Keys)) {
+    if ($entryKey -like '*\QiewerExportImage*' -or
+        $entryKey -match 'SystemFileAssociations\\\.ps[db](\\shell)?$') { $legacy.Remove($entryKey) }
+}
+& $script -Mode Disable -RegistryStore $legacy -TestStatePath $legacyPath
+Need ($legacy.Count -eq 0) 'The exact legacy backup did not restore cleanly.'
 # A malformed backup cannot expand the write scope.
 $bad = @{}; $badState = Join-Path $run 'tampered.clixml'
 & $script -Mode Enable -RegistryStore $bad -TestStatePath $badState

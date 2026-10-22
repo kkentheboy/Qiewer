@@ -34,6 +34,7 @@ inline constexpr std::array<BatchConversionFormatInfo, 4> kBatchConversionFormat
 }};
 
 struct BatchConversionOptions {
+    bool psdAutoExport = false; // Full composite: meaningful alpha -> PNG, otherwise JPEG.
     BatchConversionFormat format = BatchConversionFormat::Jpeg;
     int quality = 95; // Used by JPEG; kept in the shared options for callbacks.
     std::uint32_t maxLongEdge = 0u; // Zero preserves the source dimensions.
@@ -82,6 +83,7 @@ bool ShowBatchConversionDialog(
     HWND owner,
     HINSTANCE instance,
     const std::vector<std::wstring>& initialPaths,
-    BatchConversionCallbacks callbacks);
+    BatchConversionCallbacks callbacks,
+    bool psdAutoExport = false);
 
 } // namespace fasticc

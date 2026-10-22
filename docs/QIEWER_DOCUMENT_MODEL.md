@@ -11,6 +11,13 @@ Status: **Current**.
 Standalone batch format conversion exports retained-source copies. It does not
 create or change a DocumentSession, dirty state or Undo history, and does not
 silently export unsaved viewer edits. The selected disk source is the input.
+
+The Explorer PSD/PSB Export Image route extends this same dialog/executor with
+fixed automatic PNG/JPEG options and starts after ingesting the selection. It
+exports the on-disk native composite, keeps the original and publishes to its
+directory through the existing identity-bound stage/verification/PublishNew
+transaction. Existing names are retained and numbered alternatives are tried;
+cancellation, uncertain publication and close use the same batch ownership rules.
 The Viewer Tools entry seeds the current ordinary disk image into the existing
 batch dialog. Empty command-line launches and explicit multi-file inputs keep
 their existing meanings; seeding does not start conversion or save viewer edits.

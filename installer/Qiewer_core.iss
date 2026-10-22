@@ -269,6 +269,19 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
 
+; PSD/PSB image export verb. Reuse the format-conversion DropTarget transport and
+; keep the command available for multi-selection through the Player model.
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-psd ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-psd ""%1"""
+
 ; Unified Open verb: a single selection browses normally; a multi-selection uses the existing Compare session.
 ; Keep the selection transport on the same static QiewerOpen verb so Explorer presents only one Qiewer action.
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
@@ -1380,7 +1393,7 @@ begin
     Log('[ERROR] Qiewer unified Open verb DropTarget/Clsid verification failed');
 end;
 
-function VerifyFormatConversionVerbBinding(const Ext: String): Boolean;
+function VerifyImageConversionVerbBinding(const Ext, Verb: String): Boolean;
 var
   Actual: String;
 begin
@@ -1388,11 +1401,11 @@ begin
   Result :=
     RegQueryStringValue(HKLM,
       'Software\Classes\SystemFileAssociations\' + Ext +
-      '\shell\QiewerQuickCompress', 'MultiSelectModel', Actual) and
+      '\shell\' + Verb, 'MultiSelectModel', Actual) and
     (CompareText(Actual, 'Player') = 0) and
     RegQueryStringValue(HKLM,
       'Software\Classes\SystemFileAssociations\' + Ext +
-      '\shell\QiewerQuickCompress\DropTarget', 'Clsid', Actual) and
+      '\shell\' + Verb + '\DropTarget', 'Clsid', Actual) and
     (CompareText(Actual, '{#FormatConversionDropClsid}') = 0);
   if not Result then begin
     Log('[ERROR] Qiewer format conversion verb binding mismatch for ' + Ext +
@@ -1400,9 +1413,16 @@ begin
   end;
 end;
 
+function VerifyFormatConversionVerbBinding(const Ext: String): Boolean;
+begin
+  Result := VerifyImageConversionVerbBinding(Ext, 'QiewerQuickCompress');
+end;
+
 function VerifyFormatConversionVerbBindings: Boolean;
 begin
   Result :=
+    VerifyImageConversionVerbBinding('.psd', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.psb', 'QiewerExportImage') and
     VerifyFormatConversionVerbBinding('.jpg') and
     VerifyFormatConversionVerbBinding('.jpeg') and
     VerifyFormatConversionVerbBinding('.jpe') and

@@ -315,6 +315,10 @@
                 result.error = L"输入路径为空。";
                 return result;
             }
+            if (options.psdAutoExport && !IsPsdExtension(sourcePath)) {
+                result.error = L"导出图片仅支持 PSD / PSB 文件。";
+                return result;
+            }
             if (cancelled()) {
                 result.cancelled = true;
                 result.error = L"已取消。";
@@ -328,7 +332,6 @@
                 result.error = L"目标格式不受支持。";
                 return result;
             }
-            const wchar_t* extension = selectedFormat->extension;
 
             BatchComContext com;
             if (!com.Ready()) {
@@ -346,8 +349,9 @@
             }
 
             std::shared_ptr<DecodedImage> source;
-            HRESULT hr = DecodeImageFile(
-                com.factory, sourcePath, L"", source, 0u, false, false, shouldCancel);
+            HRESULT hr = options.psdAutoExport
+                ? DecodePsdComposite(com.factory, sourcePath, L"", source, 0u, false, shouldCancel)
+                : DecodeImageFile(com.factory, sourcePath, L"", source, 0u, false, false, shouldCancel);
             if (cancelled() || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
                 result.cancelled = true;
                 result.error = L"已取消。";
@@ -365,6 +369,22 @@
                 return result;
             }
 
+            // Use the full viewer composite in normalized sRGB, before monitor
+            // preparation. Never choose the format from a thumbnail/channel count.
+            if (options.psdAutoExport) {
+                if (source->firstFrameOnly ||
+                    (source->sourceWidth && source->width != source->sourceWidth) ||
+                    (source->sourceHeight && source->height != source->sourceHeight)) {
+                    result.error = L"无法解码完整 PSD / PSB 合成图，未导出缩略图。";
+                    return result;
+                }
+                const auto automaticFormat = HasMeaningfulAlpha(*source)
+                    ? fasticc::BatchConversionFormat::Png : fasticc::BatchConversionFormat::Jpeg;
+                selectedFormat = formatInfo(automaticFormat);
+                resolveFormat(automaticFormat, container);
+            }
+            const wchar_t* extension = selectedFormat->extension;
+
             const FileIdentityRecord decodedIdentity = QueryFileIdentity(
                 sourcePath, fasticc::FileIdentityQuerySite::DecodeAfter);
             if (!SameFileIdentity(sourceIdentity, decodedIdentity)) {
@@ -375,7 +395,7 @@
             UINT targetWidth = source->width;
             UINT targetHeight = source->height;
             fasticc::ComputeScaledDimensions(
-                source->width, source->height, options.maxLongEdge,
+                source->width, source->height, options.psdAutoExport ? 0u : options.maxLongEdge,
                 targetWidth, targetHeight);
             std::shared_ptr<DecodedImage> working = source;
             if (targetWidth != source->width || targetHeight != source->height) {

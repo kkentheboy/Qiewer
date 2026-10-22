@@ -15,10 +15,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 user = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 Callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 user.EnumWindows.argtypes = [Callback, wintypes.LPARAM]
 user.EnumChildWindows.argtypes = [wintypes.HWND, Callback, wintypes.LPARAM]
 user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user.GetWindowThreadProcessId.restype = wintypes.DWORD
 user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user.GetDlgItem.restype = wintypes.HWND
@@ -35,9 +37,29 @@ user.GetDpiForWindow.argtypes = [wintypes.HWND]
 user.GetDpiForWindow.restype = wintypes.UINT
 user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user.IsWindow.argtypes = [wintypes.HWND]
+user.IsWindow.restype = wintypes.BOOL
+user.GetForegroundWindow.restype = wintypes.HWND
+user.SetForegroundWindow.argtypes = [wintypes.HWND]
+user.SetForegroundWindow.restype = wintypes.BOOL
+user.BringWindowToTop.argtypes = [wintypes.HWND]
+user.BringWindowToTop.restype = wintypes.BOOL
+user.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user.AttachThreadInput.restype = wintypes.BOOL
+user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user.OpenInputDesktop.restype = wintypes.HANDLE
+user.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+user.SetThreadDesktop.restype = wintypes.BOOL
+user.CloseDesktop.argtypes = [wintypes.HANDLE]
+user.CloseDesktop.restype = wintypes.BOOL
 user.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 user.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.HRGN, wintypes.UINT]
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+DESKTOP_READOBJECTS = 0x0001
+DESKTOP_WRITEOBJECTS = 0x0080
+_capture_desktop = None
 
 
 def send(hwnd, message, wparam=0, lparam=0):
@@ -58,6 +80,47 @@ def set_text(hwnd, value):
     # WM_SETTEXT is a system message, so Windows marshals this buffer safely.
     buffer = ctypes.create_unicode_buffer(value)
     assert send(hwnd, 0x000C, 0, ctypes.addressof(buffer))
+
+
+def bind_input_desktop():
+    """Bind this test thread to the interactive desktop used by its target HWND."""
+    global _capture_desktop
+    desktop = user.OpenInputDesktop(0, False, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS)
+    if not desktop:
+        raise OSError(ctypes.get_last_error(), "OpenInputDesktop failed")
+    if not user.SetThreadDesktop(desktop):
+        error = ctypes.get_last_error()
+        user.CloseDesktop(desktop)
+        raise OSError(error, "SetThreadDesktop failed")
+    # Keep the handle alive until this short-lived test process exits; closing
+    # a desktop handle while the thread is using it is unsafe.
+    _capture_desktop = desktop
+
+
+def focus_capture_target(hwnd):
+    """Require the test-owned dialog to be the foreground capture target."""
+    assert hwnd and user.IsWindow(hwnd), "capture target HWND is no longer valid"
+    current_thread = kernel32.GetCurrentThreadId()
+    target_thread = user.GetWindowThreadProcessId(hwnd, None)
+    foreground = user.GetForegroundWindow()
+    foreground_thread = user.GetWindowThreadProcessId(foreground, None) if foreground else 0
+    attached = []
+    try:
+        for thread in (foreground_thread, target_thread):
+            if thread and thread != current_thread and thread not in attached:
+                if user.AttachThreadInput(current_thread, thread, True):
+                    attached.append(thread)
+        user.BringWindowToTop(hwnd)
+        user.SetForegroundWindow(hwnd)
+    finally:
+        for thread in reversed(attached):
+            user.AttachThreadInput(current_thread, thread, False)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if user.GetForegroundWindow() == hwnd:
+            return
+        time.sleep(0.01)
+    raise AssertionError("test dialog did not become the foreground capture target")
 
 
 def wait(process, condition, explanation, timeout=45):
@@ -89,6 +152,8 @@ def windows(pid, class_name="QiewerBatchConversionDialog"):
 
 @contextmanager
 def dialog(exe, arguments, run):
+    if _capture_desktop is None:
+        bind_input_desktop()
     env = os.environ.copy()
     env.update(QIEWER_CONTROLLED_GUI_TEST="1", QIEWER_VERBOSE_DIAGNOSTICS="1",
         QIEWER_CONTROLLED_GUI_TEST_ROOT=str(run),
@@ -97,6 +162,7 @@ def dialog(exe, arguments, run):
     hwnd = 0
     try:
         hwnd = wait(process, lambda: next(iter(windows(process.pid)), 0), "batch window")
+        focus_capture_target(hwnd)
         yield process, hwnd
     finally:
         if process.poll() is None:
@@ -157,15 +223,35 @@ def set_format(hwnd, index):
 
 def finished(process, hwnd, expected):
     wait(process, lambda: expected in text(control(hwnd, 6211)) and
-        "正在后台处理" not in text(control(hwnd, 6211)), expected)
+        user.IsWindowEnabled(control(hwnd, 1)) and
+        "正在后台处理" not in text(control(hwnd, 6211)) and
+        "正在取消剩余" not in text(control(hwnd, 6211)), expected)
 
 
 def capture(hwnd, path):
     if os.environ.get("QIEWER_BATCH_SCREENSHOTS") == "1":
         from PIL import ImageGrab
+        focus_capture_target(hwnd)
         user.RedrawWindow(hwnd, None, None, 0x181)
         time.sleep(0.1)
         ImageGrab.grab(window=hwnd).save(path)
+
+
+def grab_window_region(hwnd, screen_bbox):
+    """Capture a region from the test-owned HWND, never from the desktop."""
+    from PIL import ImageGrab
+    focus_capture_target(hwnd)
+    window_rect = bounds(hwnd)
+    left, top, right, bottom = screen_bbox
+    local_bbox = (left - window_rect.left, top - window_rect.top,
+                  right - window_rect.left, bottom - window_rect.top)
+    image = ImageGrab.grab(window=hwnd)
+    if (local_bbox[0] < 0 or local_bbox[1] < 0 or
+            local_bbox[2] > image.width or local_bbox[3] > image.height or
+            local_bbox[2] <= local_bbox[0] or local_bbox[3] <= local_bbox[1]):
+        raise AssertionError(
+            f"capture region escaped test HWND: bbox={screen_bbox}, window={window_rect}, image={image.size}")
+    return image.crop(local_bbox)
 
 
 def check_row_repaint(hwnd, count, run):
@@ -174,7 +260,6 @@ def check_row_repaint(hwnd, count, run):
     Do not call RedrawWindow or PrintWindow before sampling: a full repaint
     hides the partial-paint regression that previously erased task rows.
     """
-    from PIL import ImageGrab
     table = control(hwnd, 6209)
     header = send(table, 0x101F)
     # ShowWindow/WM_DPICHANGED can finish layout after the initiating call
@@ -206,8 +291,8 @@ def check_row_repaint(hwnd, count, run):
         time.sleep(0.12)
         table_rect, header_rect = bounds(table), bounds(header)
         top = header_rect.bottom
-        image = ImageGrab.grab(bbox=(table_rect.left, top, table_rect.right,
-                                    top + count * row_height), all_screens=True)
+        image = grab_window_region(hwnd, (table_rect.left, top, table_rect.right,
+                                          top + count * row_height))
         for row in range(count):
             # Check both filename and metadata; a row count/accessibility check
             # alone still passes when the actual visible content has vanished.
@@ -257,23 +342,23 @@ def client_origin(hwnd):
 
 def check_expanded_card(hwnd, run):
     """The old rounded right edge must disappear when the card expands."""
-    from PIL import ImageGrab
     dpi = user.GetDpiForWindow(hwnd) or 96
     origin = client_origin(hwnd)
     x = origin.x + 300 * dpi // 96  # Exclude the section heading and accent.
     y = origin.y + 26 * dpi // 96
     right = bounds(control(hwnd, 6209)).right - 4 * dpi // 96
-    area = ImageGrab.grab(bbox=(x, y, right, y + 3), all_screens=True)
+    area = grab_window_region(hwnd, (x, y, right, y + 3))
     if any(min(pixel) < 250 for pixel in area.convert("RGB").getdata()):
         rect = bounds(hwnd)
-        ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom),
-                       all_screens=True).save(run / "stale-card-edge.png")
+        grab_window_region(hwnd, (rect.left, rect.top, rect.right, rect.bottom)).save(
+            run / "stale-card-edge.png")
         raise AssertionError("maximized card retains its old rounded edge/background")
 
 
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: test_batch_conversion_gui.py <exe> <project output directory>")
+    bind_input_desktop()
     if not user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4)):
         raise OSError("cannot align test coordinates with the viewer's physical pixels")
     exe, root = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -393,11 +478,23 @@ def main():
         set_text(control(hwnd, 6204), str(cancelled_output))
         command(hwnd, 1)
         command(hwnd, 6213)
-        wait(process, lambda: "正在后台处理" not in text(control(hwnd, 6211)), "cancel settles")
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)) and
+            "正在后台处理" not in text(control(hwnd, 6211)) and
+            "正在取消剩余" not in text(control(hwnd, 6211)), "cancel settles")
         summary = text(control(hwnd, 6211))
         assert "已取消 0；" not in summary, summary
-        assert len(list(cancelled_output.glob("*.png"))) < len(cancellation_sources)
+        output_snapshot = sorted((path.name, path.stat().st_size, path.stat().st_mtime_ns)
+            for path in cancelled_output.glob("*.png"))
+        assert len(output_snapshot) < len(cancellation_sources)
         assert not list(cancelled_output.glob(".qiewer_*"))
+        # The timer runs every 50 ms.  A cancelled inspection/convert run must
+        # stay settled instead of automatically restarting uninspected rows.
+        time.sleep(0.25)
+        assert user.IsWindowEnabled(control(hwnd, 1))
+        assert "正在后台处理" not in text(control(hwnd, 6211))
+        assert "正在取消剩余" not in text(control(hwnd, 6211))
+        assert output_snapshot == sorted((path.name, path.stat().st_size, path.stat().st_mtime_ns)
+            for path in cancelled_output.glob("*.png"))
     assert all(path.read_bytes() == originals[jpg] for path in cancellation_sources)
 
     # The toolbar Tools command enters the same panel and returns to its owner.
@@ -434,5 +531,106 @@ def main():
     return 0
 
 
+def psd_export_main():
+    """Explicit manual production test: <exe> <project-output> [real PSD/PSB...]."""
+    from PIL import Image, ImageChops, ImageStat
+    exe, output = (Path(arg).resolve() for arg in sys.argv[2:4])
+    if not output.is_relative_to(ROOT):
+        raise ValueError("test outputs must stay in project")
+    root = output / f"psd-export-{time.monotonic_ns()}"
+    root.mkdir(parents=True)
+    sources = []
+    # Deterministic alpha/channel tests complement the explicitly supplied real corpus.
+    for version in (1, 2):
+        for alpha in (None, bytes((255, 128, 0, 255)), bytes((255,) * 4)):
+            tag = "rgb" if alpha is None else ("alpha" if 0 in alpha else "opaque-alpha")
+            path = root / f"中文 {tag}.{ 'psd' if version == 1 else 'psb'}"
+            header = b"8BPS" + struct.pack(">H6sHIIHH", version, b"\0" * 6,
+                3 if alpha is None else 4, 2, 2, 8, 3)
+            sections = b"\0" * (12 if version == 1 else 16)
+            path.write_bytes(header + sections + b"\0\0" + bytes((180,) * 4) +
+                bytes((90,) * 4) + bytes((30,) * 4) + (alpha or b""))
+            sources.append((path, ".png" if tag == "alpha" else ".jpg", (2, 2)))
+    for index, arg in enumerate(sys.argv[4:]):
+        original = Path(arg).resolve()
+        if not original.is_relative_to(ROOT):
+            raise ValueError("real fixture must be inside project")
+        with original.open("rb") as stream:
+            header = stream.read(26)
+        assert header[:4] == b"8BPS", original
+        _, _, _, height, width, _, _ = struct.unpack(">H6sHIIHH", header[4:])
+        path = root / f"real-{index}{original.suffix}"
+        shutil.copyfile(original, path)
+        sources.append((path, None, (width, height)))
+    before = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p, _, _ in sources}
+    broken = root / "broken.psd"
+    broken.write_bytes(b"8BPS broken")
+    # A rejected row must not prevent the remaining selection from exporting.
+    for repetition in range(2):
+        with dialog(exe, ["--export-psd", broken, *(p for p, _, _ in sources)], root) as (process, hwnd):
+            assert text(hwnd) == "PSD / PSB 导出图片"
+            assert not user.IsWindowEnabled(control(hwnd, 6201))
+            expected = f"已完成 {len(sources)}；失败 1"
+            wait(process, lambda: expected in text(control(hwnd, 6211)) and
+                "正在后台处理" not in text(control(hwnd, 6211)), expected, timeout=180)
+            assert "原尺寸" in text(control(hwnd, 6216))
+        for source, suffix, dimensions in sources:
+            stem = source.stem + ("_2" if repetition else "")
+            candidates = [root / (stem + ext) for ext in (".png", ".jpg")]
+            targets = [p for p in candidates if p.exists()]
+            assert len(targets) == 1, candidates
+            target = targets[0]
+            if suffix:
+                assert target.suffix == suffix, target
+            with Image.open(target) as image:
+                assert image.size == dimensions, (target, image.size, dimensions)
+                assert image.mode in ("RGB", "RGBA"), (target, image.mode)
+                if suffix == ".png":
+                    assert list(image.getchannel("A").getdata()) == [255, 128, 0, 255]
+            assert (source.stat().st_size, source.stat().st_mtime_ns) == before[source]
+    # Compare real exports with the established viewer decoder's lossless RGB
+    # conversion. This exercises CMYK normalization without using monitor pixels.
+    reference = root / "reference"
+    reference.mkdir()
+    real_sources = [p for p, suffix, _ in sources if suffix is None]
+    if real_sources:
+        with dialog(exe, ["--batch-convert", *real_sources], root) as (process, hwnd):
+            wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "inspection", timeout=180)
+            set_format(hwnd, 1)
+            set_text(control(hwnd, 6204), str(reference))
+            command(hwnd, 1)
+            expected = f"已完成 {len(real_sources)}；失败 0"
+            wait(process, lambda: expected in text(control(hwnd, 6211)) and
+                "正在后台处理" not in text(control(hwnd, 6211)), expected, timeout=180)
+        # JPEG is lossy and has no content-independent MAE < 5 guarantee.
+        # Encode the independent lossless Viewer reference with the same batch
+        # JPEG defaults, then compare decoded pixels rather than relaxing a
+        # numerical tolerance. PNG outputs retain exact RGBA comparison.
+        jpeg_sources = [p for p in real_sources if p.with_suffix(".jpg").exists()]
+        jpeg_reference = root / "reference-jpeg"
+        if jpeg_sources:
+            jpeg_reference.mkdir()
+            with dialog(exe, ["--batch-convert", *(
+                    reference / (p.stem + ".png") for p in jpeg_sources)], root) as (process, hwnd):
+                wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "JPEG reference inspection", timeout=180)
+                set_format(hwnd, 0)
+                set_text(control(hwnd, 6204), str(jpeg_reference))
+                command(hwnd, 1)
+                finished(process, hwnd, f"已完成 {len(jpeg_sources)}；失败 0")
+        for source in real_sources:
+            exported = next(p for p in (source.with_suffix(".jpg"), source.with_suffix(".png")) if p.exists())
+            expected_path = ((jpeg_reference / (source.stem + ".jpg"))
+                if exported.suffix == ".jpg" else (reference / (source.stem + ".png")))
+            mode = "RGB" if exported.suffix == ".jpg" else "RGBA"
+            with Image.open(exported) as actual, Image.open(expected_path) as expected:
+                difference = ImageChops.difference(actual.convert(mode), expected.convert(mode))
+                mean = ImageStat.Stat(difference).mean
+                assert all(channel == 0 for channel in mean), (source, mean)
+                print(f"Decoder + matching encoder reference: {source.name}: mean absolute error {mean}")
+    print(f"PASS: PSD/PSB automatic export, full dimensions, alpha, RGB output, failure continuation, "
+          f"source retention and numbered collisions. Artifacts: {root}")
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(psd_export_main() if len(sys.argv) >= 4 and sys.argv[1] == "--psd-export" else main())

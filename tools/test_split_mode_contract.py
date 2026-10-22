@@ -54,15 +54,20 @@ build_rects = section(split_session, "std::vector<SplitRect> BuildSplitRects(", 
 need("splitSession_.PreviewRects()" in confirm_export and "splitSession_.ExportRects(1)" in confirm_export and
      "ResolveLongExportBoundaries(" not in confirm_export,
      "ConfirmSplitExport must export the already-confirmed session geometry without hidden reinterpretation")
-need("OperationGate::NativeRecycleAvailable()" in split_completion and
-     "kSplitKeepSourceAndJump" in split_completion and
-     'L"保留原图并打开第一张切片"' in split_completion and
-     'L"保留原图并停留"' in split_completion,
-     "Split completion must expose only actions that preserve the source when native recycle is unavailable")
-need("NativeRecycleUnavailableReason()" in split_completion and
-     "RecycleSplitSource(sourcePath, sourceIdentity, {})" in split_completion and
+need("TaskDialogIndirect" not in split_completion and
+     "if (result->outputs.empty())" in split_completion and
+     "切片导出未生成输出文件，原图已保留。" in split_completion and
+     "ShowToast(message, 6000u)" in split_completion and
+     "原图已保留）" in split_completion and
+     "lastSplitOutputPath_ = firstOutput;" in split_completion and
+     "右键菜单可打开首张切片" in split_completion and
+     "const bool openFirstOutput = controlledKeepSourceAndOpen.value_or(false);" in split_completion and
+     "HandleCommand(kContextOpenLastSplitOutput, 0u, hwnd_);" in split_completion,
+     "Split success must retain the source, expose the first output through the non-modal toast/menu path, and preserve the controlled test seam")
+need("NativeRecycleAvailable" not in split_completion and
+     "RecycleSplitSource(sourcePath, sourceIdentity, {})" not in split_completion and
      "if (!adapter)" in ui,
-     "Split must explain the unavailable capability while retaining the adapter-backed simulation seam")
+     "Split completion must retain the adapter-backed recycle simulation without enabling native recycle")
 need("NativeRecycleAvailable" in operation_gate and
      "NativeRecycleUnavailableReason" in operation_gate,
      "OperationGate does not declare the shared native recycle capability")

@@ -621,6 +621,7 @@ constexpr UINT kContextFitToWindow = 1107;
 constexpr UINT kContextLastSessionImage = 1108;
 constexpr UINT kContextRefreshFolder = 1109;
 constexpr UINT kContextRecoveryRecords = 1140;
+constexpr UINT kContextOpenLastSplitOutput = 1824;
 constexpr UINT kContextFlipHorizontal = 1110;
 constexpr UINT kContextFlipVertical = 1111;
 constexpr UINT kContextCopyImage = 1112;
@@ -800,7 +801,7 @@ bool ConfirmPngToJpegPrompt(HWND owner, const std::wstring& reason, int jpegQual
     const std::wstring content = reason +
         L"\n\n当前图片没有透明像素。是否改用 JPEG Q" +
         std::to_wstring(std::clamp(jpegQuality, 1, 100)) +
-        L"（有损）压缩？生成对比结果后，只有点击“确认压缩”才会替换原文件。";
+        L"（有损）压缩？生成对比结果后，点击“确认压缩”将保存 JPEG 新文件，原文件保留。";
     TASKDIALOGCONFIG config{};
     config.cbSize = sizeof(config);
     config.hwndParent = owner;
@@ -7215,9 +7216,11 @@ std::wstring BuildUniqueEditedPath(
 class ViewerApp {
 public:
     static int RunQuickCompressionCommandLine(const std::wstring& sourcePath);
-    static int RunBatchConversionCommandLine(HINSTANCE instance, const std::vector<std::wstring>& paths) {
+    static int RunBatchConversionCommandLine(HINSTANCE instance, const std::vector<std::wstring>& paths,
+        bool psdAutoExport = false) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        return fasticc::ShowBatchConversionDialog(nullptr, instance, paths, MakeBatchConversionCallbacks()) ? 0 : 1;
+        return fasticc::ShowBatchConversionDialog(nullptr, instance, paths,
+            MakeBatchConversionCallbacks(), psdAutoExport) ? 0 : 1;
     }
     static int RunPngCompressionWorker(
         const std::wstring& sourcePath,
@@ -20613,6 +20616,9 @@ void RefreshUiFeedbackTicker() {
             case kContextLastSessionImage:
                 OpenLastSessionImage();
                 return true;
+            case kContextOpenLastSplitOutput:
+                if (!lastSplitOutputPath_.empty()) OpenPath(lastSplitOutputPath_);
+                return true;
             case kContextRecoveryRecords:
                 ReviewRecoveryRecords();
                 return true;
@@ -24173,10 +24179,15 @@ void RefreshUiFeedbackTicker() {
             summary += L"\n输出 " + std::to_wstring(compression_.outputWidth) + L" × " +
                 std::to_wstring(compression_.outputHeight);
         }
+        summary += SamePath(compression_.sourcePath, compression_.finalPath)
+            ? L"\n确认后覆盖当前文件，可撤销"
+            : (fasticc::OperationGate::NativeRecycleAvailable()
+                ? L"\n确认后保存新文件并回收原文件"
+                : L"\n确认后保存新文件，原文件保留");
         const RECT viewport = ImageViewportRect();
         const float width = std::min(UiF(360.0f),
             std::max(UiF(100.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f)));
-        const float height = UiF(compression_.outputWidth && compression_.outputHeight ? 48.0f : 32.0f);
+        const float height = UiF(compression_.outputWidth && compression_.outputHeight ? 70.0f : 54.0f);
         // Role badges occupy the first row. A centered summary in that same row
         // painted over the right-hand "压缩结果" badge after it was drawn.
         const float top = static_cast<float>(viewport.top) + UiF(44.0f);
@@ -51972,9 +51983,11 @@ void RefreshUiFeedbackTicker() {
             ? L"默认覆盖，下次不再出现提醒" : nullptr;
         int pressed = kSavePromptCancel;
         BOOL rememberOverwrite = FALSE;
-        const HRESULT hr = TaskDialogIndirect(
-            &config, &pressed, nullptr, &rememberOverwrite);
-        if (FAILED(hr) || pressed == kSavePromptCancel) return SaveWriteChoice::Cancel;
+        const HRESULT hr = ControlledGuiValidationMode() && controlledSaveWritePrompt_
+            ? controlledSaveWritePrompt_(pressed, rememberOverwrite)
+            : TaskDialogIndirect(&config, &pressed, nullptr, &rememberOverwrite);
+        if (FAILED(hr) || (pressed != kSavePromptCopy &&
+            (pressed != kSavePromptOverwrite || !overwriteAllowed))) return SaveWriteChoice::Cancel;
         // The checkbox is only a preference for a confirmed, safe overwrite.
         // Selecting “保存为副本” or “取消” must never silently change the
         // next-save default.
@@ -56285,7 +56298,7 @@ void StartCustomCompression() {
             const bool png = HasMeaningfulAlpha(*currentImage_);
             const std::wstring target = png ? L"PNG" : L"JPEG";
             const std::wstring prompt = L"当前格式为 " + DisplayFormatName(sourcePath) +
-                L"。\n\n自定义压缩将输出为 " + target + L"，最终仍需确认后才会替换原文件。";
+                L"。\n\n自定义压缩将输出为 " + target + L" 新文件。点击“确认压缩”后保存，原文件保留。";
             if (!ConfirmCompressionPrompt(hwnd_, prompt)) {
                 ExitCompressionCompareTransition();
                 return;
@@ -57034,7 +57047,7 @@ void StartCustomCompression() {
                 : (L"JPEG Q" + std::to_wstring(quickJpegQuality) + L"（有损）");
             const std::wstring prompt = L"当前文件格式为 " + DisplayFormatName(sourcePath) +
                 L"。\n\n“快速压缩”需要先转换为 " + targetDescription +
-                L"。生成对比结果后，只有点击“确认压缩”才会替换原文件。";
+                L" 新文件。生成对比结果后，点击“确认压缩”将保存新文件，原文件保留。";
             if (!ConfirmCompressionPrompt(hwnd_, prompt)) {
                 ExitCompressionCompareTransition();
                 return;
@@ -57523,9 +57536,6 @@ void StartCustomCompression() {
         const std::wstring temporary = compression_.temporaryPath;
         const std::wstring finalPath = compression_.finalPath;
         const FileIdentityRecord stagedIdentity = compression_.stagedIdentity;
-        if (!SamePath(source, finalPath) && !fasticc::OperationGate::NativeRecycleAvailable()) {
-            ShowToast(L"将保存压缩文件并保留原文件：当前版本暂不支持回收原文件");
-        }
         if (!SameFileIdentity(compression_.sourceIdentity, QueryFileIdentity(source))) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             compression_.Clear();
@@ -57584,8 +57594,8 @@ void StartCustomCompression() {
                 // one logical commit, but never recycle a source whose identity no
                 // longer matches the checkpoint created for this transaction.
                 if (!fasticc::OperationGate::NativeRecycleAvailable()) {
-                    error = L"新文件已保存，原文件已保留：" + finalPath + L"\n" +
-                        fasticc::OperationGate::NativeRecycleUnavailableReason();
+                    // Source retention is the announced successful outcome.
+                    // The final summary reports both files without a failure dialog.
                 } else if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source))) {
                     error = L"压缩文件已生成，但原文件随后发生变化；两份文件均已保留。";
                 } else if (!MovePathToRecycleBin(source)) {
@@ -59550,8 +59560,13 @@ void StartCustomCompression() {
         const std::wstring externalEditText = IsAiExtension(path)
             ? (editTarget == L"未设置" ? L"用 Illustrator 打开 · 未设置" : (L"用 " + editTarget + L" 打开"))
             : (hasRealFile ? (editTarget == L"未设置" ? L"编辑 · 未设置" : (L"编辑 · " + editTarget)) : L"编辑 · 无文件路径");
+        if (!lastSplitOutputPath_.empty()) {
+            items.push_back({kContextOpenLastSplitOutput, L"打开最近导出的首张切片",
+                contextOperationGate.CanNavigate().allowed, false});
+        }
         items.push_back({kContextEdit, externalEditText,
             hasRealFile && contextOperationGate.CanStartExternalEdit().allowed, false});
+        items.push_back({0u, L"", false, true});
         std::wstring ocrReason;
         const bool ocrAvailable = OperationAvailable(kOperationOcr, &ocrReason);
         items.push_back({kContextOcr, ocrBusy_ ? L"正在识别…" : L"文字识别",
@@ -64677,6 +64692,7 @@ private:
     fasticc::OverlayLeaseManager overlayLeaseManager_;
     fasticc::OverlayLease aggregateRecipeSaveLease_{};
     fasticc::OverlayLease closeDrainOverlayLease_{};
+    std::wstring lastSplitOutputPath_;
     std::wstring toastText_;
     ULONGLONG toastStartedAt_ = 0u;
     UINT toastDurationMs_ = 0u;
@@ -64823,6 +64839,7 @@ private:
     std::atomic_bool controlledRestoreExecutionFailure_{false};
     std::atomic_bool controlledPrefetchAliasPause_{false};
     std::atomic_bool controlledPrefetchAliasPaused_{false};
+    std::function<HRESULT(int&, BOOL&)> controlledSaveWritePrompt_;
     bool controlledRestoreCaptureSave_ = false;
     std::unique_ptr<RecipeSaveAsyncResult> controlledRestoreSaveResult_;
     std::uint64_t restorePreviewMisses_ = 0u;
@@ -65817,6 +65834,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         const double dpi = static_cast<double>(wcstoul(argv[8], nullptr, 10)) / 1000.0;
         const int result = ViewerApp::RunCustomPngBatchWorker(
             argv[2], argv[3], width, height, minimumColors, maximumBytes, dpi);
+        LocalFree(argv);
+        return result;
+    }
+    if (argv && argc >= 3 && _wcsicmp(argv[1], L"--export-psd") == 0) {
+        std::vector<std::wstring> paths;
+        for (int index = 2; index < argc; ++index) paths.emplace_back(argv[index]);
+        const int result = ViewerApp::RunBatchConversionCommandLine(instance, paths, true);
         LocalFree(argv);
         return result;
     }

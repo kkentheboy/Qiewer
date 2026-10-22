@@ -922,11 +922,19 @@ conversion events; the UI consumes a mutex-protected queue on its timer and
 rejects events from other runs. Options and task membership are frozen during
 execution. Cancellation retires remaining jobs; close defers destruction until
 the executor finishes, and published outputs survive cancellation and close.
+After cancellation, the same dialog owner suppresses timer-driven inspection
+until an explicit new start or new input; cancelled rows cannot restart work.
+The dialog explains that cancellation stops remaining tasks and retains outputs
+already published, including a current transaction that finished committing.
 The callbacks capture no ViewerApp or HWND and own no viewer generation/cache.
 Per-row thumbnails belong to the dialog; full conversion pixels are transient.
 File execution checks cancellation before publication, while a submitted
 transaction settles and returns its success/uncertainty independently of later
 cancel requests. Failed rows do not stop unrelated rows, and retry skips success.
+Explorer PSD/PSB export uses this same owner/executor with fixed automatic
+format/native-dimension options. It starts after the complete selection is
+ingested; the full composite determines the output format independently of row
+thumbnails. There is no additional export Session, generation or scheduler.
 
 Before merge, document:
 

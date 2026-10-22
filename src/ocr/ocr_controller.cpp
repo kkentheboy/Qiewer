@@ -9,6 +9,7 @@
 #include <mutex>
 #include <new>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -24,6 +25,20 @@ bool IsBlank(const std::wstring& value) noexcept {
     return value.empty() || std::all_of(value.begin(), value.end(), [](wchar_t character) {
         return std::iswspace(character) != 0;
     });
+}
+
+bool IsHan(wchar_t character) noexcept {
+    return (character >= L'\u3400' && character <= L'\u4DBF') ||
+        (character >= L'\u4E00' && character <= L'\u9FFF') ||
+        (character >= L'\uF900' && character <= L'\uFAFF');
+}
+
+bool IsChineseOpeningPunctuation(wchar_t character) noexcept {
+    return std::wstring_view(L"（《〈【〔〖「『“‘").find(character) != std::wstring_view::npos;
+}
+
+bool IsChineseClosingPunctuation(wchar_t character) noexcept {
+    return std::wstring_view(L"，。！？；：、）》〉】〕〗」』”’").find(character) != std::wstring_view::npos;
 }
 
 
@@ -74,7 +89,7 @@ OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::at
         const auto recognized = recognition.GetResults();
         std::wstringstream joined;
         for (const auto& line : recognized.Lines()) {
-            const std::wstring text = line.Text().c_str();
+            const std::wstring text = NormalizeWindowsOcrSpacing(line.Text().c_str());
             if (text.empty()) continue;
             if (!result.lines.empty()) joined << L"\r\n";
             result.lines.push_back(text);
@@ -100,6 +115,29 @@ OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::at
 }
 
 }  // namespace
+
+std::wstring NormalizeWindowsOcrSpacing(const std::wstring& text) {
+    std::wstring normalized;
+    normalized.reserve(text.size());
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == L' ' && index > 0 && index + 1 < text.size()) {
+            const wchar_t before = text[index - 1];
+            const wchar_t after = text[index + 1];
+            // Windows inserts word separators even between Han characters.
+            // Only compact a single separator with Chinese context; tabs,
+            // repeated spaces and full-width spaces may encode table columns.
+            if ((IsHan(before) && (IsHan(after) || IsChineseClosingPunctuation(after) ||
+                    IsChineseOpeningPunctuation(after))) ||
+                (IsHan(after) && (IsChineseOpeningPunctuation(before) ||
+                    IsChineseClosingPunctuation(before))) ||
+                (IsChineseClosingPunctuation(before) && IsChineseOpeningPunctuation(after))) {
+                continue;
+            }
+        }
+        normalized.push_back(text[index]);
+    }
+    return normalized;
+}
 
 OcrConfiguration LoadOcrConfiguration(const AppSettings& settings) {
     OcrConfiguration configuration;

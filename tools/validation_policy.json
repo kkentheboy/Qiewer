@@ -3,7 +3,7 @@
   "authority": "tools/run_validation.ps1",
   "modes": {
     "Preflight": "G0 cheap source/reference/syntax checks",
-    "Auto": "Classify changed files, run required fast gates, and report soak due at acceptance without executing it",
+    "Auto": "G0 + dependency-selected build/tests; explain Full fallback for broad or unknown dependencies; report soak due without executing it",
     "Full": "G0 + build validation targets + CTest excluding soak",
     "Soak": "Acceptance/release or explicit diagnostic long stability tests; reuse matching PASS unless forced",
     "Fingerprint": "Print current long-gate scope fingerprint"
@@ -17,12 +17,95 @@
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
     "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
     "installer": ["installer/**", "version.iss"],
-    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "tools/*.cpp", "tools/*.h", "CMakeLists.txt"]
+    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "tools/test_assets/**", "tools/*.cpp", "tools/*.h", "tools/tests/*.cpp", "tools/tests/*.h", "CMakeLists.txt"]
+  },
+  "production_validation": {
+    "application_targets": ["Qiewer"],
+    "full_paths": ["CMakeLists.txt", "**/CMakeLists.txt", "**/*.cmake", "resources/**"],
+    "source_check_inputs": {
+      "tools/contract_effective_sources.py": ["installer/Qiewer.iss", "installer/Qiewer_core.iss", "build_release.bat", "build_release_core.bat"],
+      "tools/test_source_provenance_contract.py": ["pack_source.py", "tools/**"],
+      "tools/test_pack_source_content_contract.py": ["pack_source.py", "tools/**"],
+      "tools/test_release_validation_target_coverage.py": ["CMakeLists.txt", "**/CMakeLists.txt", "build_release*.bat", "tools/**"],
+      "tools/test_pbr_fixture_contract.py": ["tools/test_assets/**"],
+      "tools/tests/test_shell_recovery.ps1": ["installer/**", "tools/tests/test_shell_recovery.ps1"],
+      "tools/tests/test_dev_conversion_preview.ps1": ["installer/**", "tools/tests/test_dev_conversion_preview.ps1"]
+    }
   },
   "tooling_tests": [
     {
+      "paths": ["tools/tests/test_p0_static_contract.py"],
+      "tests": ["tools/tests/test_p0_static_contract.py"]
+    },
+    {
+      "paths": ["tools/tests/test_shell_restore_behavior.ps1"],
+      "tests": ["tools/tests/test_shell_restore_behavior.ps1"]
+    },
+    {
+      "paths": ["tools/audit_test_reachability.py"],
+      "tests": ["tools/audit_test_reachability.py"]
+    },
+    {
+      "paths": ["tools/dev_run.ps1"],
+      "tests": [{"path": "tools/dev_run.ps1", "args": ["-Mode", "Verify", "-BuildDir", "{BuildDir}"]}]
+    },
+    {
+      "paths": ["tools/test_raw_jpeg_session_gui.py"],
+      "reason": "Manual real RAW/JPEG multi-window regression requires an explicit corpus and interactive desktop; Auto checks syntax only.",
+      "tests": []
+    },
+    {
+      "paths": ["tools/test_async_navigation_contract.py"],
+      "tests": ["tools/test_async_navigation_contract.py"]
+    },
+    {
+      "paths": ["tools/test_compare_version_strip_contract.py"],
+      "tests": ["tools/test_compare_version_strip_contract.py"]
+    },
+    {
+      "paths": ["tools/test_compression_compare_inspection_contract.py"],
+      "tests": ["tools/test_compression_compare_inspection_contract.py"]
+    },
+    {
+      "paths": ["tools/test_human_revision_008_contract.py"],
+      "tests": ["tools/test_human_revision_008_contract.py"]
+    },
+    {
+      "paths": ["tools/test_opencv_restore_v13_contract.py"],
+      "tests": ["tools/test_opencv_restore_v13_contract.py"]
+    },
+    {
+      "paths": ["tools/test_operation_gate_authority_contract.py"],
+      "tests": ["tools/test_operation_gate_authority_contract.py"]
+    },
+    {
+      "paths": ["tools/test_r11_nav_chrome_feedback_contract.py"],
+      "tests": ["tools/test_r11_nav_chrome_feedback_contract.py"]
+    },
+    {
+      "paths": ["tools/test_thumbnail_browser_ui_revision_contract.py"],
+      "tests": ["tools/test_thumbnail_browser_ui_revision_contract.py"]
+    },
+    {
+      "paths": ["tools/test_batch_conversion_gui.py"],
+      "reason": "Manual GUI regression: run only when explicitly requested; Auto checks syntax without opening conversion windows.",
+      "tests": []
+    },
+    {
+      "paths": ["tools/test_compare_shell_registration_contract.py"],
+      "tests": ["tools/test_compare_shell_registration_contract.py"]
+    },
+    {
+      "paths": ["installer/qiewer-dev-conversion.ps1", "tools/tests/test_dev_conversion_preview.ps1"],
+      "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
+    },
+    {
       "paths": ["tools/test_ui_interaction_contract.py"],
       "tests": ["tools/test_ui_interaction_contract.py"]
+    },
+    {
+      "paths": ["tools/test_split_mode_contract.py"],
+      "tests": ["tools/test_split_mode_contract.py"]
     },
     {
       "paths": ["tools/setup_pdfium_runtime.ps1", "tools/bootstrap_core_archives.ps1", "tools/bootstrap_deps.ps1", "tools/tests/test_dependency_inputs.ps1", ".github/workflows/qiewer-windows-gate.yml", ".github/workflows/restore-sdk-auto-optimize.yml"],
@@ -37,7 +120,7 @@
       "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}]
     },
     {
-      "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/tests/test_validation_policy.ps1"],
+      "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/validation_scope.py", "tools/tests/test_validation_scope.py", "tools/tests/test_validation_policy.ps1"],
       "tests": ["tools/tests/test_validation_policy.ps1"]
     },
     {

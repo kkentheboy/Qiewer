@@ -75,8 +75,8 @@ int wmain(int argc, wchar_t** argv) {
     const std::filesystem::path root = std::filesystem::absolute(argv[3]) /
         (L"host-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     std::filesystem::create_directories(root);
-    const auto first = root / L"first photo.jpg";
-    const auto second = root / L"second photo.jpg";
+    const auto first = root / (L"first photo" + source.extension().wstring());
+    const auto second = root / (L"second photo" + source.extension().wstring());
     std::filesystem::copy_file(source, first);
     std::filesystem::copy_file(source, second);
     SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
@@ -146,6 +146,22 @@ int wmain(int argc, wchar_t** argv) {
         DWORD_PTR count = 0;
         passed = SendMessageTimeoutW(GetDlgItem(search.window, 6209), LVM_GETITEMCOUNT,
             0, 0, SMTO_ABORTIFHUNG, 5000, &count) && count == 2;
+        if (source.extension() == L".psd" || source.extension() == L".psb") {
+            wchar_t title[80]{};
+            GetWindowTextW(search.window, title, 80);
+            passed = passed && wcscmp(title, L"PSD / PSB 导出图片") == 0;
+            const ULONGLONG exportDeadline = GetTickCount64() + 30000;
+            bool exported = false;
+            while (passed && GetTickCount64() < exportDeadline) {
+                exported = (std::filesystem::exists(root / L"first photo.png") ||
+                    std::filesystem::exists(root / L"first photo.jpg")) &&
+                    (std::filesystem::exists(root / L"second photo.png") ||
+                    std::filesystem::exists(root / L"second photo.jpg"));
+                if (exported) break;
+                Sleep(20);
+            }
+            passed = passed && exported;
+        }
     }
     // The process is our direct child launched by this Drop call. Request normal
     // cancellation/close and wait for its executor; never terminate a user viewer.

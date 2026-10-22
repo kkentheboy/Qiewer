@@ -65,6 +65,27 @@ ProgID switch are independent. Disable this preview when returning to formal
 installation acceptance, because the HKCU override otherwise continues to win
 over a later installation's HKLM conversion verb.
 
+The same preview plan includes the installer's PSD/PSB `导出图片` verbs, routed
+to `--export-psd` through the independent host. An older conversion-only backup
+is still validated against its exact original plan before Disable; Disable then
+Enable (with the required system-integration confirmation) installs the expanded
+plan. Existing backups are never replaced by a repeated Enable.
+
+Explicit production export regression (project-local real PSD/PSB inputs are
+copied into the output directory before any export):
+
+```powershell
+python tools/test_batch_conversion_gui.py --psd-export build/Qiewer.exe out/psd-export-check <real.psd> <real.psb>
+```
+
+This bounded manual test exercises both PSD versions, actual alpha routing,
+full-size RGB export, numbered collisions, retained sources and comparison with
+the viewer decoder's lossless RGB output. Its tiny generated alpha fixtures
+complement the supplied real files. The independent Shell host test also accepts
+a PSD/PSB source to exercise CF_HDROP through either the built DLL or the DEV
+LocalServer host without registration. These tests do not establish installed
+Explorer visual acceptance.
+
 Real preview operations run the same registration script in a local
 Windows-created, unelevated 64-bit process. The desktop transport owns no
 registration policy or backup: `qiewer-dev-conversion.ps1` remains the sole

@@ -46,6 +46,8 @@ WM_HSCROLL = 0x0114
 WM_MOUSEWHEEL = 0x020A
 WM_NEXTDLGCTL = 0x0028
 WM_SETREDRAW = 0x000B
+HKM_SETHOTKEY = 0x0401
+HKM_GETHOTKEY = 0x0402
 BN_CLICKED = 0
 EN_CHANGE = 0x0300
 LBN_SELCHANGE = 1
@@ -1105,6 +1107,99 @@ def get_thread_focus(parent: int) -> int:
             user32.AttachThreadInput(current_thread, target_thread, False)
 
 
+def check_shortcut_paint(settings: int, ids: dict[str, int], case: Path,
+                         process, deadline: float) -> None:
+    """Exercise native Hotkey painting without forcing/validating update regions."""
+    tab = direct_child_for_id(settings, ids["shortcuts_tab"])
+    field = direct_child_for_id(settings, ids["shortcut_base"])
+    fixed = [direct_child_for_id(settings, ids[name]) for name in
+             ("general_tab", "shortcuts_tab", "save", "cancel")]
+    dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
+    reports = []
+
+    def observe(label: str) -> None:
+        # Drain the page transition once, then observe natural repainting. A
+        # caret can blink in the focused field; unrelated fixed chrome must
+        # not be continuously invalidated by the native Hotkey paint path.
+        time.sleep(0.2)
+        pending = 0
+        for _ in range(32):
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError("Shortcut paint observation lost its bounded Viewer")
+            pending += any(user32.GetUpdateRect(control, None, False) for control in fixed)
+            time.sleep(0.025)
+        report = {"state": label, "samples": 32, "pending_fixed_chrome": pending}
+        reports.append(report)
+        (case / "settings-shortcut-paint.json").write_text(
+            json.dumps(reports, indent=2) + "\n", encoding="utf-8")
+        if pending > 2:
+            raise AssertionError(f"Shortcut page continuously repaints fixed chrome: {report}")
+
+    post_settings_button(settings, ids["shortcuts_tab"], tab, process, deadline)
+    resize_settings(settings, round(1000 * dpi / 96), round(700 * dpi / 96), process, deadline)
+    focus_control(settings, tab, deadline)
+    observe("wide idle")
+    frame, error = capture_owned_settings(settings, process.pid)
+    if frame is None:
+        raise AssertionError(f"Shortcut pixels were not observed: {error}")
+    frame.save(case / "settings-shortcut-wide.png")
+    hotkeys = [control for control in enumerate_direct_children(settings)
+               if class_name(control).lower() == "msctls_hotkey32" and
+               user32.IsWindowVisible(control)]
+    if not hotkeys:
+        raise AssertionError("Shortcut page has no visible native Hotkey controls")
+    for control in hotkeys:
+        # Hotkey text starts at its client left edge (a single I is only a
+        # few pixels wide). Inspect the actual client, excluding only the
+        # native non-client frame rather than cropping away short bindings.
+        origin = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(control, ctypes.byref(origin)) or not user32.ScreenToClient(
+                settings, ctypes.byref(origin)):
+            raise AssertionError("could not locate the native Hotkey client")
+        _, _, width, height = client_rect(control)
+        if _natural_frame_ink_ratio(frame, (origin.x, origin.y,
+                                          origin.x + width, origin.y + height)) < 0.001:
+            raise AssertionError(f"Shortcut field did not paint its native text: {hwnd_string(control)}")
+    original = send_message_timeout(field, HKM_GETHOTKEY, 0, 0, 1200)
+    focus_control(settings, field, deadline)
+    try:
+        # Hotkey reads GetKeyState, so posted WM_KEYDOWN alone does not model
+        # modifiers. Use the existing real-input transport only while this
+        # owned field has focus, and release every test-held key on failure.
+        keys = (0x11, ord("K"))  # Ctrl+K
+        if any(input_protocol.async_key_down(key) for key in keys):
+            raise AssertionError("Shortcut input observation requires released test keys")
+        pressed = []
+        try:
+            for key in keys:
+                if not is_owned_foreground(settings, process.pid) or get_thread_focus(settings) != field:
+                    raise AssertionError("Shortcut field lost owned input focus")
+                event = input_protocol.send_input_key(key, release=False)
+                if not event["posted"]:
+                    raise AssertionError(f"Shortcut key injection failed: {event}")
+                pressed.append(key)
+                time.sleep(0.03)
+        finally:
+            for key in reversed(pressed):
+                input_protocol.send_input_key(key, release=True)
+        wait_until(lambda: send_message_timeout(field, HKM_GETHOTKEY, 0, 0, 1200) == 0x024B,
+                   "native Ctrl+K capture", timeout=3.0, process=process, deadline=deadline)
+        observe("focused after Ctrl+K")
+        capture_settings(settings, case / "settings-shortcut-focused.png", process.pid)
+    finally:
+        send_message_timeout(field, HKM_SETHOTKEY, original, 0, 1200)
+        focus_control(settings, tab, deadline)
+    resize_settings(settings, round(520 * dpi / 96), round(420 * dpi / 96), process, deadline)
+    observe("narrow idle")
+    general = direct_child_for_id(settings, ids["general_tab"])
+    post_settings_button(settings, ids["general_tab"], general, process, deadline)
+    post_settings_button(settings, ids["shortcuts_tab"], tab, process, deadline)
+    observe("narrow after page switch")
+    capture_settings(settings, case / "settings-shortcut-narrow.png", process.pid)
+    post_settings_button(settings, ids["general_tab"], general, process, deadline)
+    print("[PASS] native Shortcut capture and idle painting at wide/narrow sizes and after page switch")
+
+
 def focus_control(parent: int, target: int, deadline: float) -> None:
     target_thread = user32.GetWindowThreadProcessId(parent, None)
     current_thread = kernel32.GetCurrentThreadId()
@@ -1874,7 +1969,7 @@ def prepare_fixture(root: Path) -> tuple[Path, Path]:
 
 def run(exe: Path, artifact_root: Path,
         scroll_sample_count: int = DEFAULT_SCROLL_SAMPLES,
-        measurement_only: bool = False) -> int:
+        measurement_only: bool = False, shortcuts_only: bool = False) -> int:
     exe = exe.resolve()
     artifact_root = artifact_root.resolve()
     if not artifact_root.is_relative_to(PROJECT_DIR):
@@ -2035,6 +2130,11 @@ def run(exe: Path, artifact_root: Path,
                 direct_child_for_id(settings, ids[key])
             check_footer(settings, ids, "initial")
             check_navigation(settings, ids, process, deadline)
+            if not measurement_only:
+                check_shortcut_paint(settings, ids, case, process, deadline)
+                if shortcuts_only:
+                    print("PASS: bounded Settings Shortcut paint regression")
+                    return 0
             if measurement_only:
                 # Keep the before/after measurement path independent from
                 # layout assertions.  The same production size/message/paint
@@ -2295,15 +2395,20 @@ def main() -> int:
     if len(sys.argv) < 3:
         print(
             "usage: test_pr66_settings_gui.py <Qiewer.exe> <project-artifact-directory> "
-            "[--scroll-cycles N] [--measurement-only]"
+            "[--scroll-cycles N] [--measurement-only] [--shortcuts-only]"
         )
         return 2
     try:
         sample_count = DEFAULT_SCROLL_SAMPLES
         measurement_only = False
+        shortcuts_only = False
         index = 3
         while index < len(sys.argv):
             option = sys.argv[index]
+            if option == "--shortcuts-only":
+                shortcuts_only = True
+                index += 1
+                continue
             if option == "--measurement-only":
                 measurement_only = True
                 index += 1
@@ -2322,7 +2427,7 @@ def main() -> int:
         with input_protocol._input_desktop(input_protocol.USER32):
             return run(
                 Path(sys.argv[1]), Path(sys.argv[2]), sample_count,
-                measurement_only=measurement_only,
+                measurement_only=measurement_only, shortcuts_only=shortcuts_only,
             )
     except (AssertionError, OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

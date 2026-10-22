@@ -1,4 +1,5 @@
 #include "qiewer_shell_selection.h"
+#include "../../external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h"
 
 #include <shellapi.h>
 
@@ -125,7 +126,15 @@ HRESULT LaunchQiewerForShellSelection(const std::wstring& executable,
         }
         std::wstring command = QuoteShellArgument(executable);
         if (mode == ShellSelectionLaunchMode::QuickCompression) {
-            command += L" --quick-compress";
+            // Both installed and DEV DropTargets share this transport. A PSD
+            // export keeps the complete selection and never opens compression.
+            const bool psdSelection = std::any_of(paths.begin(), paths.end(),
+                [](const std::wstring& path) {
+                    return qiewer::preview::HasFormatFeature(
+                        qiewer::preview::DescribeFormat(path).features,
+                        qiewer::preview::FormatFeature::Psd);
+                });
+            command += psdSelection ? L" --export-psd" : L" --quick-compress";
         } else if (paths.size() > 1u) {
             command += L" --compare-files";
         }

@@ -49,6 +49,21 @@ foreach ($ext in $extensions) {
         [pscustomobject]@{Key="$verb\command"; Name=''; Data=('"' + $viewer + '" --quick-compress "%1"')},
         [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; Data=$clsid})
 }
+$legacyPlanCount = $plan.Count
+# Export participation and command come from the formal installer as well.
+# Append to keep the exact legacy conversion backup plan restorable.
+$exportExtensions = @([regex]::Matches($installer,
+    'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\r\n]*--export-psd') |
+    ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
+foreach ($ext in $exportExtensions) {
+    $verb = "Software\Classes\SystemFileAssociations\$ext\shell\QiewerExportImage"
+    $plan += @(
+        [pscustomobject]@{Key=$verb; Name=''; Data='导出图片'},
+        [pscustomobject]@{Key=$verb; Name='Icon'; Data=('"' + $viewer + '",0')},
+        [pscustomobject]@{Key=$verb; Name='MultiSelectModel'; Data='Player'},
+        [pscustomobject]@{Key="$verb\command"; Name=''; Data=('"' + $viewer + '" --export-psd "%1"')},
+        [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; Data=$clsid})
+}
 function Read-Key([string]$Path) {
     if ($simulated) {
         if (-not $RegistryStore.ContainsKey($Path)) { return $null }
@@ -100,17 +115,21 @@ function Remove-EmptyKey([string]$Path) {
 function Restore-State($State) {
     # Validate the complete backup before any write. A modified backup cannot
     # expand restoration outside these exact named HKCU values and ancestors.
-    if ($State.Version -ne 1 -or @($State.Entries).Count -ne $plan.Count) { throw 'Invalid DEV backup.' }
+    $entryCount = @($State.Entries).Count
+    if ($State.Version -ne 1 -or ($entryCount -ne $plan.Count -and $entryCount -ne $legacyPlanCount)) {
+        throw 'Invalid DEV backup.'
+    }
+    $restorePlan = @($plan | Select-Object -First $entryCount)
     $allowedNodes = @{}
-    foreach ($item in $plan) {
+    foreach ($item in $restorePlan) {
         $cursor = $item.Key
         while ($cursor -ne 'Software\Classes') {
             $allowedNodes[$cursor] = $true
             $cursor = $cursor.Substring(0, $cursor.LastIndexOf('\'))
         }
     }
-    for ($i=0; $i -lt $plan.Count; ++$i) {
-        $entry = $State.Entries[$i]; $item = $plan[$i]
+    for ($i=0; $i -lt $restorePlan.Count; ++$i) {
+        $entry = $State.Entries[$i]; $item = $restorePlan[$i]
         if ($entry.Key -cne $item.Key -or $entry.Name -cne $item.Name -or $entry.OwnedData -cne $item.Data) {
             throw 'DEV backup does not match this registration plan.'
         }

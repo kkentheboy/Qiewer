@@ -1549,6 +1549,17 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
             (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
+    // Native Hotkey painting continuously reinvalidates a WS_EX_COMPOSITED
+    // ancestor on Windows. Let this page use normal native painting; retain
+    // the buffered parent/child frame for every other page. Apply this after
+    // visibility changes, including the initial page and search navigation.
+    const LONG_PTR exStyle = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
+    const LONG_PTR nextExStyle = state.activeTab == kSettingsShortcutTab
+        ? exStyle & ~static_cast<LONG_PTR>(WS_EX_COMPOSITED)
+        : exStyle | static_cast<LONG_PTR>(WS_EX_COMPOSITED);
+    if (nextExStyle != exStyle) {
+        SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, nextExStyle);
+    }
     state.scrollY = 0;
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);

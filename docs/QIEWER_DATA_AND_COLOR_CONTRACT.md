@@ -187,6 +187,14 @@ The existing legacy bitmap adapter is a compatibility boundary from Working data
 
 ## 9. PSD
 
+Explorer's PSD/PSB Export Image command uses `DecodePsdComposite` at native
+dimensions with no monitor profile. It exports the same normalized sRGB
+composite used by the viewer, including its existing embedded/default CMYK ICC
+and fallback transforms. Monitor-prepared pixels and embedded-thumbnail fallback
+cannot authorize export. The full composite's actual alpha pixels select PNG
+when any pixel is nonopaque, otherwise JPEG (quality 95). An unused extra channel
+alone does not select PNG. The source PSD/PSB is retained.
+
 `CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
 
 PSD 8/16/32-bit capability must never be inferred from this structural adapter alone; actual pixel backing must carry its real `ImageSurface` format/color descriptor when introduced.

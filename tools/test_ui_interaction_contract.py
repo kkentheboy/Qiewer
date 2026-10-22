@@ -602,6 +602,46 @@ require('config.pszVerificationText = overwriteAllowed' in save_prompt and
 require('settings_.overwriteOriginal && CurrentSaveCanOverwrite(source)' in main,
         'save tooltip does not share the same overwrite-safety authority')
 
+# U4: a task-dialog close/cancel/failure must never become the default Copy
+# action.  Keep this on the production prompt seam and its SaveCurrentEdits
+# caller so a positive-ID allowlist cannot regress into a copied predicate.
+require('controlledSaveWritePrompt_' in save_prompt and
+        'ControlledGuiValidationMode()' in save_prompt,
+        'save prompt lacks the controlled production callback seam')
+require('const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);' in save_current and
+        'if (writeChoice == SaveWriteChoice::Cancel) return false;' in save_current,
+        'SaveCurrentEdits does not stop at the explicit save-choice cancellation result')
+require(re.search(
+            r'if\s*\(FAILED\(hr\)\s*\|\|\s*\(pressed\s*!=\s*kSavePromptCopy\s*&&\s*'
+            r'\(pressed\s*!=\s*kSavePromptOverwrite\s*\|\|\s*!overwriteAllowed\)\)\)\s*'
+            r'return SaveWriteChoice::Cancel;', save_prompt, re.S) is not None,
+        'save prompt does not fail closed for IDCANCEL, Esc/close, unknown IDs, or unsafe overwrite')
+require('if (pressed == kSavePromptOverwrite && overwriteAllowed && rememberOverwrite)' in save_prompt and
+        'if (pressed == kSavePromptOverwrite && overwriteAllowed) return SaveWriteChoice::Overwrite;' in save_prompt,
+        'save prompt does not bind the preference update and overwrite result to the positive overwrite ID')
+
+# U5: cross-format compression treats ordinary source retention as a successful
+# outcome.  A real source-change/recycle failure still owns the warning path,
+# while the unavailable-capability branch must reach the single completion toast.
+compression_compare_summary = block(main, '    void DrawCompressionSummary()',
+                                    '    struct CompareEmptyPickerLayout')
+confirm_compression = block(main, '    void ConfirmCompression()',
+                            '    std::shared_ptr<DecodedImage> BuildInvertedImage(')
+retention_branch = block(confirm_compression,
+                         'if (!fasticc::OperationGate::NativeRecycleAvailable())',
+                         '} else if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source)))')
+require('NativeRecycleAvailable()' in compression_compare_summary and
+        '确认后保存新文件，原文件保留' in compression_compare_summary and
+        '确认后保存新文件并回收原文件' in compression_compare_summary,
+        'compression compare summary does not project the native-recycle disposition')
+require('Source retention is the announced successful outcome.' in retention_branch and
+        'error =' not in retention_branch and
+        'ShowCenteredMessageBox' not in retention_branch,
+        'normal cross-format source retention still enters the error/warning path')
+require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);' in confirm_compression and
+        'ShowToast(compressionSummary, 6000u);' in confirm_compression,
+        'compression completion does not separate real warnings from the single success feedback')
+
 # File info must stay below the toolbar panel in the D2D paint order.
 # Toolbar buttons are native child HWNDs, so painting file info after the panel makes
 # the info visually sit between the panel and the buttons in narrow windows.

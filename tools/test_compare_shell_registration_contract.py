@@ -88,6 +88,45 @@ for ext in conversion_exts:
     if not any(r'\command"' in ln and '--quick-compress' in ln and '"%1"' in ln for ln in ext_lines):
         print(f'FAIL: {ext} lost the single-file --quick-compress command fallback')
         sys.exit(1)
+
+# PSD/PSB export rows are intentionally derived from the installer rather than
+# maintaining a second format whitelist in this test.
+export_exts = set(re.findall(
+    r'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\n]*--export-psd',
+    text, re.I))
+export_verbs = set(re.findall(
+    r'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage"',
+    text, re.I))
+if export_exts != export_verbs or export_exts != {'.psd', '.psb'}:
+    print('FAIL: PSD/PSB export verbs and command rows must cover exactly .psd/.psb: ' +
+          ', '.join(sorted(export_verbs)))
+    sys.exit(1)
+for ext in export_exts:
+    prefix = f'SystemFileAssociations\\{ext}\\shell\\QiewerExportImage'
+    ext_lines = [ln for ln in text.splitlines() if prefix in ln and 'Root: HKLM;' in ln]
+    if not any('ValueName: ""; ValueData: "导出图片"' in ln for ln in ext_lines):
+        print(f'FAIL: {ext} does not use the PSD/PSB export label')
+        sys.exit(1)
+    if not any('ValueName: "MultiSelectModel"; ValueData: "Player"' in ln for ln in ext_lines):
+        print(f'FAIL: {ext} is missing MultiSelectModel=Player')
+        sys.exit(1)
+    if not any(r'\DropTarget"' in ln and 'ValueName: "Clsid"' in ln and
+               'FormatConversionDropClsidInno' in ln for ln in ext_lines):
+        print(f'FAIL: {ext} is missing the shared format-conversion DropTarget')
+        sys.exit(1)
+    if not any('ValueName: "Icon"; ValueData: "{app}\\{#MyAppExeName},0"' in ln
+               for ln in ext_lines):
+        print(f'FAIL: {ext} is missing the Qiewer executable icon')
+        sys.exit(1)
+    if not any(r'\command"' in ln and '--export-psd' in ln and '"%1"' in ln
+               for ln in ext_lines):
+        print(f'FAIL: {ext} lost the single-file --export-psd command')
+        sys.exit(1)
+verified_exports = set(re.findall(
+    r"VerifyImageConversionVerbBinding\('(\.[a-z0-9]+)', 'QiewerExportImage'\)", text))
+if verified_exports != export_exts:
+    print('FAIL: installer runtime verification is out of sync with export verb participation')
+    sys.exit(1)
 if '使用 Qiewer 快速压缩' in text:
     print('FAIL: old Quick Compress menu label is still present')
     sys.exit(1)
@@ -97,7 +136,6 @@ for needle in (
     'QiewerFormatConversionDropTarget',
     'LaunchQiewerForQuickCompressionSelection',
     'ExtractShellSelection(dataObject, paths, 0u, false)',
-    'command += L" --quick-compress"',
     'command.size() >= kMaxCreateProcessCommand',
     '所选文件过多，无法一次性启动格式转换',
     'QiewerComClass::FormatConversionDropTarget',
@@ -107,6 +145,12 @@ for needle in (
     if needle not in implementation:
         print(f'FAIL: conversion DropTarget implementation is missing {needle!r}')
         sys.exit(1)
+if 'L" --quick-compress"' not in implementation:
+    print('FAIL: conversion DropTarget implementation is missing the quick-compress transport command')
+    sys.exit(1)
+if 'L" --export-psd"' not in implementation:
+    print('FAIL: PSD export selection transport command is missing the export branch')
+    sys.exit(1)
 for needle in (
     'CreateFormatConversionDropTarget(IDropTarget** target)',
     'IID_IDropTarget',
@@ -133,4 +177,5 @@ for needle in (
         print(f'FAIL: user shadow cleanup does not cover conversion class field {needle!r}')
         sys.exit(1)
 print(f'UNIFIED SHELL OPEN + FORMAT CONVERSION CONTRACT PASS '
-      f'({len(lines)} open DropTarget entries, {len(conversion_drop_lines)} conversion entries)')
+      f'({len(lines)} open DropTarget entries, {len(conversion_drop_lines)} conversion entries, '
+      f'{len(export_exts)} PSD/PSB export entries)')

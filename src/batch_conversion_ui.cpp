@@ -175,6 +175,9 @@ struct DialogState {
     BatchConversionOptions options{};
     bool suppressOptionChange = false;
     bool hasRun = false;
+    // A cancelled run must not be replaced by the timer's automatic inspection
+    // pass. An explicit new start or adding a new path can resume inspection.
+    bool suppressAutomaticInspection = false;
 
     std::thread worker;
     std::mutex eventMutex;
@@ -317,6 +320,10 @@ bool ParseUnsigned(const std::wstring& text, std::uint32_t& value, bool allowZer
 }
 
 bool ReadOptions(const DialogState& state, BatchConversionOptions& options, std::wstring* error) {
+    if (state.options.psdAutoExport) {
+        options = state.options;
+        return true;
+    }
     options.format = SelectedFormat(state);
     const std::wstring qualityText = WindowText(state.qualityEdit);
     if (options.format == BatchConversionFormat::Jpeg) {
@@ -759,7 +766,9 @@ void UpdateListItem(DialogState& state, std::size_t index) {
         ExtensionText(row.path),
         SourceDimensionText(row),
         FormatBytes(row.preview.bytes),
-        format->label,
+        state.options.psdAutoExport
+            ? (row.result.success ? ExtensionText(row.result.outputPath) : L"PNG / JPG（自动）")
+            : format->label,
         TargetDimensionText(state, row),
         row.stage == RowStage::Completed ? FormatBytes(row.result.bytes)
                                          : (row.stage == RowStage::Failed ||
@@ -812,7 +821,11 @@ void UpdateSummary(DialogState& state) {
         std::to_wstring(completed) + L"；失败 " + std::to_wstring(failed) +
         L"；已取消 " + std::to_wstring(cancelled) + L"；待处理 " +
         std::to_wstring(pending);
-    if (state.workerBusy) summary += L"（正在后台处理）";
+    if (state.workerBusy && state.cancelRequested.load(std::memory_order_acquire)) {
+        summary += L"（正在取消剩余任务；已完成文件保留）";
+    } else if (state.workerBusy) {
+        summary += L"（正在后台处理）";
+    }
     SetWindowTextSafe(state.summary, summary);
     if (state.progress) {
         const int totalProgress = static_cast<int>(std::min<std::size_t>(
@@ -834,6 +847,14 @@ void SetBusyControls(DialogState& state) {
                          state.addButton, state.removeButton, state.clearButton}) {
         if (control) EnableWindow(control, enabled);
     }
+    if (state.options.psdAutoExport) {
+        for (HWND control : {state.formatCombo, state.maxLongEdgeEdit,
+                state.outputDirectoryEdit, state.browseOutputButton, state.addButton,
+                state.removeButton, state.clearButton}) {
+            if (control) EnableWindow(control, FALSE);
+        }
+        DragAcceptFiles(state.hwnd, FALSE);
+    }
     if (state.startButton) {
         const bool canStart = !state.rows.empty() && !state.workerBusy && !state.closePending;
         EnableWindow(state.startButton, canStart ? TRUE : FALSE);
@@ -844,22 +865,24 @@ void SetBusyControls(DialogState& state) {
     if (state.cancelButton) {
         EnableWindow(state.cancelButton, state.workerBusy && !state.closePending &&
             !state.cancelRequested.load(std::memory_order_acquire) ? TRUE : FALSE);
-        if (!state.workerBusy) SetWindowTextSafe(state.cancelButton, L"取消任务");
+        if (!state.workerBusy) SetWindowTextSafe(state.cancelButton, L"取消剩余任务");
     }
     if (state.closeButton) EnableWindow(state.closeButton, TRUE);
     if (state.qualityLabel) {
-        const BOOL qualityEnabled = !state.workerBusy &&
+        const BOOL qualityEnabled = !state.options.psdAutoExport && !state.workerBusy &&
             SelectedFormat(state) == BatchConversionFormat::Jpeg ? TRUE : FALSE;
         EnableWindow(state.qualityLabel, qualityEnabled);
         if (state.qualityEdit) EnableWindow(state.qualityEdit, qualityEnabled);
     }
     if (state.qualitySuffix) {
         EnableWindow(state.qualitySuffix,
-            !state.workerBusy && SelectedFormat(state) == BatchConversionFormat::Jpeg);
+            !state.options.psdAutoExport && !state.workerBusy && SelectedFormat(state) == BatchConversionFormat::Jpeg);
     }
     if (state.alphaNotice) {
         const bool jpeg = SelectedFormat(state) == BatchConversionFormat::Jpeg;
-        SetWindowTextSafe(state.alphaNotice, jpeg
+        SetWindowTextSafe(state.alphaNotice, state.options.psdAutoExport
+            ? L"透明图导出 PNG，否则 JPG；原尺寸；保存到源文件夹；重名自动编号"
+            : jpeg
             ? L"JPG 透明区域将以白底处理；保留原图"
             : L"无损编码；保留原图；重名自动编号");
         ShowWindow(state.alphaNotice, SW_SHOW);
@@ -1073,6 +1096,9 @@ void RunWorker(DialogState* state, std::uint64_t runId, WorkerMode mode,
         return state->cancelRequested.load(std::memory_order_acquire);
     };
     for (const WorkerTask& task : tasks) {
+        // Cancellation retires work that has not started. A callback already
+        // submitted may still settle and publish its result; the next task is
+        // never started after this check.
         if (shouldCancel()) break;
         if (task.inspect) {
             UiEvent started;
@@ -1255,6 +1281,7 @@ void ReapWorkerIfReady(DialogState& state) {
         return;
     }
     state.activeTaskIds.clear();
+    if (wasCancelled) state.suppressAutomaticInspection = true;
     // A synthetic edit/drop or a shell dialog can still deliver an option
     // notification while controls are disabled.  Reconcile those values only
     // after the worker has stopped so old target data cannot remain visible.
@@ -1266,7 +1293,9 @@ void ReapWorkerIfReady(DialogState& state) {
         // UI path keeps controls disabled while a batch is running, but this
         // also makes the helper safe for programmatic additions.
         bool pendingInspection = false;
-        for (const auto& row : state.rows) pendingInspection |= !row.inspectionFinished;
+        for (const auto& row : state.rows) {
+            pendingInspection |= !row.inspectionFinished && row.stage != RowStage::Cancelled;
+        }
         if (pendingInspection && state.hwnd) {
             // StartPendingInspection is called from the timer after this
             // function returns, avoiding recursive worker creation here.
@@ -1300,16 +1329,18 @@ void StartWorker(DialogState& state, WorkerMode mode, std::vector<WorkerTask> ta
                                 tasks = std::move(tasks)]() mutable {
         RunWorker(&state, runId, mode, options, std::move(callbacks), std::move(tasks));
     });
-    SetWindowTextSafe(state.cancelButton, L"取消任务");
+    SetWindowTextSafe(state.cancelButton, L"取消剩余任务");
     SetBusyControls(state);
     UpdateSummary(state);
 }
 
 void StartPendingInspection(DialogState& state) {
-    if (state.workerBusy || state.closePending) return;
+    if (state.workerBusy || state.closePending || state.suppressAutomaticInspection) return;
     std::vector<WorkerTask> tasks;
     for (const auto& row : state.rows) {
-        if (!row.inspectionFinished) tasks.push_back({row.id, row.path, true, false});
+        if (!row.inspectionFinished && row.stage != RowStage::Cancelled) {
+            tasks.push_back({row.id, row.path, true, false});
+        }
     }
     StartWorker(state, WorkerMode::Inspect, std::move(tasks));
 }
@@ -1360,6 +1391,7 @@ void StartConversion(DialogState& state) {
         return;
     }
     state.hasRun = true;
+    state.suppressAutomaticInspection = false;
     StartWorker(state, WorkerMode::Convert, std::move(tasks));
 }
 
@@ -1368,15 +1400,16 @@ void CancelWorker(DialogState& state) {
     state.cancelRequested.store(true, std::memory_order_release);
     if (state.cancelButton) {
         EnableWindow(state.cancelButton, FALSE);
-        SetWindowTextSafe(state.cancelButton, L"正在取消…");
+        SetWindowTextSafe(state.cancelButton, L"正在取消剩余…");
     }
+    UpdateSummary(state);
 }
 
 void RequestClose(DialogState& state) {
     if (state.workerBusy) {
         state.closePending = true;
         CancelWorker(state);
-        SetWindowTextSafe(state.closeButton, L"等待完成…");
+        SetWindowTextSafe(state.closeButton, L"等待取消…");
         SetBusyControls(state);
         return;
     }
@@ -1401,10 +1434,11 @@ bool AddPaths(DialogState& state, const std::vector<std::wstring>& paths) {
         added = true;
     }
     if (added) {
+        state.suppressAutomaticInspection = false;
         RebuildImageList(state);
         RebuildList(state);
         UpdateSummary(state);
-        StartPendingInspection(state);
+        if (!state.options.psdAutoExport) StartPendingInspection(state);
         SetBusyControls(state);
     }
     return added;
@@ -1561,6 +1595,12 @@ void CreateControls(DialogState& state) {
             static_cast<LPARAM>(info.format));
     }
     SendMessageW(state.formatCombo, CB_SETCURSEL, 0, 0);
+    if (state.options.psdAutoExport) {
+        SendMessageW(state.formatCombo, CB_RESETCONTENT, 0, 0);
+        SendMessageW(state.formatCombo, CB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(L"PNG / JPG（自动）"));
+        SendMessageW(state.formatCombo, CB_SETCURSEL, 0, 0);
+    }
     SendMessageW(state.formatCombo, CB_SETMINVISIBLE, kBatchConversionFormats.size(), 0);
     state.qualityLabel = CreateLabel(state, L"质量");
     state.qualityEdit = CreateWindowExW(0, L"EDIT", L"95",
@@ -1611,7 +1651,7 @@ void CreateControls(DialogState& state) {
     state.summary = CreateLabel(state, L"共 0 项", SS_LEFT);
     SetWindowLongPtrW(state.summary, GWLP_ID, kSummary);
     state.startButton = CreateButton(state, L"开始转换", kStartButton, BS_DEFPUSHBUTTON);
-    state.cancelButton = CreateButton(state, L"取消任务", kCancelButton);
+    state.cancelButton = CreateButton(state, L"取消剩余任务", kCancelButton);
     state.closeButton = CreateButton(state, L"关闭", kCloseButton);
     RecreateFont(state);
     RebuildImageList(state);
@@ -1895,7 +1935,8 @@ bool ShowBatchConversionDialog(
     HWND owner,
     HINSTANCE instance,
     const std::vector<std::wstring>& initialPaths,
-    BatchConversionCallbacks callbacks) {
+    BatchConversionCallbacks callbacks,
+    bool psdAutoExport) {
     if (!callbacks.inspect || !callbacks.convert) return false;
     if (!instance) instance = GetModuleHandleW(nullptr);
     INITCOMMONCONTROLSEX commonControls{};
@@ -1908,6 +1949,7 @@ bool ShowBatchConversionDialog(
     state.owner = owner;
     state.instance = instance;
     state.callbacks = std::move(callbacks);
+    state.options.psdAutoExport = psdAutoExport;
     const UINT dpi = owner
         ? std::max<UINT>(96u, GetDpiForWindow(owner))
         : std::max<UINT>(96u, GetDpiForSystem());
@@ -1930,7 +1972,8 @@ bool ShowBatchConversionDialog(
     const int y = static_cast<int>(workArea.top) + std::max(0,
         (static_cast<int>(workArea.bottom - workArea.top) - height) / 2);
     static const wchar_t kClassName[] = L"QiewerBatchConversionDialog";
-    HWND window = CreateWindowExW(exStyle, kClassName, L"批量格式转换", style,
+    HWND window = CreateWindowExW(exStyle, kClassName,
+        psdAutoExport ? L"PSD / PSB 导出图片" : L"批量格式转换", style,
         x, y, width, height, owner, nullptr, instance, &state);
     if (!window) return false;
     const bool restoreOwner = owner && IsWindow(owner) && IsWindowEnabled(owner) != FALSE;
@@ -1939,6 +1982,9 @@ bool ShowBatchConversionDialog(
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
     SetForegroundWindow(window);
+    // After AddPaths the existing UI owner freezes this run's options,
+    // performs decode/encode on its serial executor, and owns cancel/close.
+    if (psdAutoExport) StartConversion(state);
 
     MSG message{};
     bool repostQuit = false;

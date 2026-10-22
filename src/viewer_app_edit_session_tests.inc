@@ -1273,6 +1273,129 @@
             255u, 0u, 0u, 128u, 0u, 255u, 0u, 255u,
             0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u};
         alphaRendered->displayPixels = alphaRendered->srgbPixels;
+
+        // U4: drive the real save entry through the controlled prompt seam.
+        // The JPEG fixture contains alpha in the edited result, so an injected
+        // overwrite ID is deliberately unsafe and must still cancel before any
+        // worker or output is created.
+        const std::wstring promptOriginalPath = CurrentSourcePath();
+        const auto promptOriginalImage = currentImage_;
+        const bool promptOriginalDirty = dirty_;
+        const bool promptOriginalSession = editWorkspaceRuntime_.Session().Active();
+        const bool promptOriginalOverwrite = settings_.overwriteOriginal;
+        const bool promptOriginalInputCapture = controlledInputCapture_;
+        const auto promptOriginalCallback = controlledSaveWritePrompt_;
+        check(!promptOriginalDirty && !promptOriginalSession && !promptOriginalPath.empty(),
+            L"U4 cancellation regression starts with a clean source");
+        if (!promptOriginalDirty && !promptOriginalSession && !promptOriginalPath.empty()) {
+            auto promptOriginalUndo = std::move(undoStack_);
+            auto promptOriginalRedo = std::move(redoStack_);
+            OpenResolvedPath(recipeSourceJpeg, std::wstring{}, alphaRendered);
+            const bool promptFixtureReady = SamePath(CurrentSourcePath(), recipeSourceJpeg) &&
+                currentImage_ == alphaRendered && !dirty_ &&
+                !editWorkspaceRuntime_.Session().Active();
+            check(promptFixtureReady, L"U4 prompt fixture enters a clean JPEG browse source");
+            if (promptFixtureReady) {
+                InvertCurrentImage();
+                const bool promptDirtyReady = dirty_ && editWorkspaceRuntime_.Session().Active();
+                check(promptDirtyReady, L"U4 prompt fixture creates a real dirty DocumentSession");
+                if (promptDirtyReady) {
+                    const auto promptFiles = [&]() {
+                        std::unordered_set<std::wstring> files;
+                        std::error_code scanError;
+                        for (std::filesystem::directory_iterator it(root, scanError), end;
+                             !scanError && it != end; it.increment(scanError)) {
+                            std::error_code fileError;
+                            if (it->is_regular_file(fileError) && !fileError)
+                                files.insert(it->path().lexically_normal().wstring());
+                        }
+                        return files;
+                    };
+                    const auto runPromptCase = [&](int returnedId, HRESULT promptHr,
+                        const wchar_t* label) {
+                        controlledSaveWritePrompt_ = [returnedId, promptHr](int& pressed, BOOL& remember) {
+                            pressed = returnedId;
+                            remember = TRUE;
+                            return promptHr;
+                        };
+                        const auto beforeState = editWorkspaceRuntime_.Session().State();
+                        const auto beforeRevision = editWorkspaceRuntime_.Session().Revision();
+                        const std::size_t beforeHistory =
+                            editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                        const auto beforeIdentity = QueryFileIdentity(recipeSourceJpeg);
+                        std::vector<BYTE> beforeBytes;
+                        const bool readBefore = ReadImageFileBytes(recipeSourceJpeg, beforeBytes);
+                        const auto filesBefore = promptFiles();
+                        const std::size_t pendingBefore = recipeSave_.PendingCount();
+                        const std::size_t undoBefore = undoStack_.size();
+                        const bool overwriteBefore = settings_.overwriteOriginal;
+                        fasticc::ViewerSaveRequest saveRequest{};
+                        saveRequest.notifyUser = true;
+                        const bool saved = SaveCurrentEdits(saveRequest);
+                        std::vector<BYTE> afterBytes;
+                        const bool readAfter = ReadImageFileBytes(recipeSourceJpeg, afterBytes);
+                        check(!saved && dirty_ && editWorkspaceRuntime_.Session().Active() &&
+                            PersistentEquivalent(beforeState, editWorkspaceRuntime_.Session().State()) &&
+                            editWorkspaceRuntime_.Session().Revision() == beforeRevision &&
+                            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory &&
+                            overwriteBefore == settings_.overwriteOriginal &&
+                            SameFileIdentity(beforeIdentity, QueryFileIdentity(recipeSourceJpeg)) &&
+                            readBefore && readAfter && beforeBytes == afterBytes &&
+                            filesBefore == promptFiles() &&
+                            pendingBefore == recipeSave_.PendingCount() &&
+                            undoBefore == undoStack_.size(), label);
+                    };
+                    controlledInputCapture_ = false;
+                    settings_.overwriteOriginal = false;
+                    runPromptCase(kSavePromptCancel, S_OK,
+                        L"U4 explicit cancel stops SaveCurrentEdits");
+                    runPromptCase(IDCANCEL, S_OK,
+                        L"U4 task-dialog IDCANCEL stops SaveCurrentEdits");
+                    runPromptCase(0, S_OK,
+                        L"U4 task-dialog close/Esc value stops SaveCurrentEdits");
+                    runPromptCase(0x7FFF, S_OK,
+                        L"U4 unknown task-dialog ID stops SaveCurrentEdits");
+                    runPromptCase(kSavePromptCopy, E_FAIL,
+                        L"U4 failed task-dialog call stops SaveCurrentEdits");
+                    runPromptCase(kSavePromptOverwrite, S_OK,
+                        L"U4 unsafe overwrite ID stops SaveCurrentEdits");
+
+                    controlledSaveWritePrompt_ = [](int& pressed, BOOL& remember) {
+                        pressed = kSavePromptCopy;
+                        remember = TRUE;
+                        return S_OK;
+                    };
+                    check(ChooseSaveWriteMode(true, nativeSource) == SaveWriteChoice::Copy &&
+                        !settings_.overwriteOriginal,
+                        L"U4 explicit save-copy choice does not alter overwrite preference");
+                    controlledSaveWritePrompt_ = [](int& pressed, BOOL& remember) {
+                        pressed = kSavePromptOverwrite;
+                        remember = FALSE;
+                        return S_OK;
+                    };
+                    check(ChooseSaveWriteMode(true, nativeSource) == SaveWriteChoice::Overwrite &&
+                        !settings_.overwriteOriginal,
+                        L"U4 explicit safe-overwrite choice is accepted without saving");
+                }
+            }
+            controlledSaveWritePrompt_ = promptOriginalCallback;
+            controlledInputCapture_ = promptOriginalInputCapture;
+            settings_.overwriteOriginal = promptOriginalOverwrite;
+            if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+            else if (editWorkspaceRuntime_.Session().Active()) {
+                UndoEditSessionState();
+                check(!editWorkspaceRuntime_.Session().HasUnsavedChanges() &&
+                    RetireCleanQuickRasterSessionForLegacyHistory(),
+                    L"U4 test retires its cancelled quick-edit session through existing owner");
+            }
+            // InvertCurrentImage also records the quick edit in ordinary browse
+            // history. Retire this owned fixture before the following disk-Undo
+            // sequence, which intentionally starts with an empty history.
+            ClearEditHistory();
+            undoStack_ = std::move(promptOriginalUndo);
+            redoStack_ = std::move(promptOriginalRedo);
+            OpenResolvedPath(promptOriginalPath, std::wstring{}, promptOriginalImage);
+        }
         const std::uint64_t recipeRevision = 2301u;
         const auto recipeAuthority = recipeSave_.BeginSubmission(recipeSourceJpeg, recipeRevision);
         auto recipeResult = std::make_unique<RecipeSaveAsyncResult>();
