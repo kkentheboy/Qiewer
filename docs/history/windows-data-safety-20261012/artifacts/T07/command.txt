@@ -1,0 +1,15 @@
+Command:
+python test_artifacts\t07_process_ownership_test.py
+(executes production tools\check_qiewer_instance_preflight.py against running Qiewer.exe instances)
+
+Source references:
+tools/check_qiewer_instance_preflight.py:71-141 (find_qiewer_processes() and terminate_qiewer())
+tools/vscode_build.bat:444-450 (Get-Process -Name Qiewer | Stop-Process -Force)
+build_release_core.bat:30 (unconditional call to check_qiewer_instance_preflight.py)
+
+Failure injection / condition:
+Launch two separate Qiewer.exe instances:
+1. Build candidate: C:\...\build_candidate\Qiewer.exe (PID=14900)
+2. External user app: C:\...\user_installed_app\Qiewer.exe (PID=18012)
+Execute tools/check_qiewer_instance_preflight.py.
+Observe whether the script distinguishes process origin or indiscriminately terminates PID=18012.

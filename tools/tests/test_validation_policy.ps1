@@ -14,6 +14,9 @@ foreach ($definition in $ast.FindAll({ param($node)
     Invoke-Expression $definition.Extent.Text
 }
 $Policy = Get-Content (Join-Path $repo "tools/validation_policy.json") -Raw | ConvertFrom-Json
+$Configuration = 'Release'
+& python.exe (Join-Path $repo 'tools/tests/test_validation_scope.py')
+if ($LASTEXITCODE -ne 0) { throw 'Production validation selection regression failed' }
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
@@ -23,12 +26,18 @@ $realInvokeNative = (Get-Item Function:Invoke-Native).ScriptBlock
 $realGetChangedFiles = (Get-Item Function:Get-ChangedFiles).ScriptBlock
 $realInvokePreflight = (Get-Item Function:Invoke-Preflight).ScriptBlock
 $realInvokeFullFast = (Get-Item Function:Invoke-FullFast).ScriptBlock
+$realInvokeProductionValidation = (Get-Item Function:Invoke-ProductionValidation).ScriptBlock
 $realInvokeToolingValidation = (Get-Item Function:Invoke-ToolingValidation).ScriptBlock
 $realGetInstallerCompiler = (Get-Item Function:Get-InstallerCompiler).ScriptBlock
 $realInvokeInstallerValidation = (Get-Item Function:Invoke-InstallerValidation).ScriptBlock
 function Invoke-Preflight { $script:preflightCalls++ }
 function Get-ChangedFiles { return $script:changedFiles }
-function Invoke-FullFast { $script:fastCalls++ }
+function Invoke-FullFast { throw 'Auto bypassed dependency selection' }
+function Invoke-ProductionValidation {
+    param([string[]]$Files)
+    $script:fastCalls++
+    $script:productionFileBatches += ,@($Files)
+}
 function Invoke-ToolingValidation {
     param([string[]]$Files)
     $script:toolCalls++
@@ -47,6 +56,7 @@ foreach ($case in @(
     @{ files = @("external/QiewerAdvancedPreview/demo/main.cpp"); deferred = $false; fast = 1 },
     @{ files = @("docs/README.md"); deferred = $false; fast = 0 },
     @{ files = @("src/png_worker.cpp"); deferred = $false; fast = 1 },
+    @{ files = @('tools/test_assets/batch_conversion/basketball1.png', 'tools/test_assets/batch_conversion/README.md'); deferred = $false; fast = 1 },
     @{ files = @(); deferred = $false; fast = 0 },
     @{ files = @('version.iss'); deferred = $false; fast = 0 },
     @{ files = @('tools/run_validation.ps1'); deferred = $false; fast = 0 },
@@ -58,6 +68,7 @@ foreach ($case in @(
     $script:toolCalls = 0
     $script:installerCalls = 0
     $script:toolFileBatches = @()
+    $script:productionFileBatches = @()
     $messages = @(Invoke-Auto 6>&1 | ForEach-Object { "$_" }) -join "`n"
     Assert-True ($script:preflightCalls -eq 1) "Auto skipped preflight"
     Assert-True ($script:fastCalls -eq $case.fast) "Auto fast validation changed for $($case.files)"
@@ -66,6 +77,11 @@ foreach ($case in @(
     $wantTools = @($case.files | Where-Object { Test-AnyPattern $_ @($Policy.groups.validation) }).Count -gt 0
     Assert-True ($script:installerCalls -eq [int]$wantInstaller) 'Installer scope was lost'
     Assert-True ($script:toolCalls -eq [int]$wantTools) 'Tool scope was lost'
+    $expectedProduction = @($case.files | Where-Object { Test-AnyPattern $_ @($Policy.groups.production) })
+    if ($expectedProduction.Count) {
+        Assert-True (($script:productionFileBatches[0] -join '|') -eq ($expectedProduction -join '|')) `
+            'Production selection received unrelated docs/tooling/installer paths'
+    }
 }
 $script:changedFiles = @('unknown/notes.txt')
 $script:preflightCalls = 0
@@ -80,6 +96,10 @@ try { [void](Invoke-Auto 6>&1) } catch {
 }
 Assert-True $unknownFailed 'Unknown classification was silently accepted'
 Assert-True ($unknownMessage.Contains('NOT_RUN')) 'Unknown classification did not report NOT_RUN'
+$script:changedFiles = @('src/main.cpp', 'unknown/notes.txt')
+$mixedUnknownFailed = $false
+try { [void](Invoke-Auto 6>&1) } catch { $mixedUnknownFailed = $_.Exception.Message.Contains('NOT_RUN') }
+Assert-True $mixedUnknownFailed 'Mixed production changes concealed an unknown scope'
 $ForceSoak = $true
 $script:changedFiles = @("external/QiewerAdvancedPreview/tools/model_worker.cpp")
 $messages = @(Invoke-Auto 6>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -183,7 +203,7 @@ try {
     $script:cmakeArgs = @()
     $script:ctestArgs = @()
     function cmake.exe {
-        $script:cmakeArgs = @($args)
+        $script:cmakeArgs = @($args | ForEach-Object { $_ })
         $global:LASTEXITCODE = 0
     }
     function ctest.exe {
@@ -198,6 +218,48 @@ try {
         "Full mode did not build the validation aggregate"
     Assert-True ($script:ctestArgs -contains "-LE" -and $script:ctestArgs -contains "soak") `
         "Full mode did not exclude soak tests"
+    Invoke-FullFast -PreflightComplete
+    Assert-True ($script:directPreflightCalls -eq 1) 'Full fallback repeated completed G0'
+    Assert-True ($script:ctestArgs -contains '--no-tests=error') 'Full accepted zero tests'
+
+    # Exercise the real production dispatcher too: dependency selection must
+    # reach the targeted build/CTest commands, not just a mocked Auto branch.
+    Set-Item Function:Invoke-ProductionValidation $realInvokeProductionValidation
+    Set-Content -LiteralPath (Join-Path $Root 'build/CMakeCache.txt') `
+        -Value "CMAKE_HOME_DIRECTORY:INTERNAL=$Root" -Encoding UTF8
+    $Python = 'Fake-PlanPython'
+    $script:planJson = '{"mode":"Targeted","reason":"fixture dependencies","targets":["Qiewer","RelatedTests"],"tests":["Related.Test+One"],"conservative_checks":[]}'
+    function Fake-PlanPython {
+        $script:planArgs = @($args)
+        $global:LASTEXITCODE = 0
+        return $script:planJson
+    }
+    Invoke-ProductionValidation -Files @('src/toolbar_layout.cpp')
+    Assert-True ($script:cmakeArgs -contains 'RelatedTests' -and
+        $script:cmakeArgs -notcontains 'QiewerReleaseValidationTargets') 'Targeted path built the full aggregate'
+    Assert-True ($script:planArgs -contains 'src/toolbar_layout.cpp') 'Planner lost candidate inputs'
+    Assert-True ($script:ctestArgs -contains '-R' -and $script:ctestArgs -contains '^(Related\.Test\+One)$') `
+        'Targeted CTest did not escape and anchor exact test names'
+    Assert-True ($script:ctestArgs -contains '--no-tests=error' -and
+        $script:ctestArgs -contains '-LE' -and $script:ctestArgs -contains 'soak') `
+        'Targeted CTest lost empty-selection or soak protection'
+    Assert-True ($script:directPreflightCalls -eq 1) 'Targeted path repeated completed G0'
+
+    $script:planJson = '{"mode":"Full","reason":"uncovered shared input","targets":[],"tests":[]}'
+    Invoke-ProductionValidation -Files @('src/shared.h')
+    Assert-True ($script:cmakeArgs -contains 'QiewerReleaseValidationTargets') 'Full fallback did not execute Full'
+    Assert-True ($script:directPreflightCalls -eq 1) 'Full fallback repeated completed G0'
+
+    $script:planJson = '{"mode":"Targeted","reason":"invalid empty selection","targets":["Qiewer"],"tests":[],"conservative_checks":[]}'
+    $emptySelectionFailed = $false
+    try { Invoke-ProductionValidation -Files @('src/shared.h') } catch { $emptySelectionFailed = $true }
+    Assert-True $emptySelectionFailed 'Empty targeted plan was accepted'
+
+    $script:planJson = '{"mode":"Targeted","reason":"fixture dependencies","targets":["Qiewer","RelatedTests"],"tests":["RelatedTests"],"conservative_checks":[]}'
+    function ctest.exe { $global:LASTEXITCODE = 8 }
+    $targetedFailure = $false
+    try { Invoke-ProductionValidation -Files @('src/toolbar_layout.cpp') } catch { $targetedFailure = $true }
+    Assert-True $targetedFailure 'Targeted CTest failure was accepted'
 
     $nativeFailed = $false
     Set-Item Function:Invoke-Native $realInvokeNative
@@ -236,6 +298,17 @@ try {
         "Python syntax command was not captured"
     Assert-True (@($script:nativeNames | Where-Object { $_ -eq "Tool behavior: tools/test_release_validation_target_coverage.py" }).Count -eq 1) `
         "Python tooling behavior test mapping was not executed"
+
+    # Editing the manual conversion GUI harness must not launch its windows
+    # from Auto. Exercise the actual tooling dispatcher with recorded commands.
+    $script:nativeNames = @()
+    $script:pythonCalls = @()
+    Invoke-ToolingValidation -Files @("tools/test_batch_conversion_gui.py")
+    Assert-True ($script:pythonCalls.Count -eq 1 -and
+        $script:pythonCalls[0] -match '(^|\|)-m\|py_compile(\||$)') `
+        "Manual conversion GUI harness must receive syntax checking only"
+    Assert-True (@($script:nativeNames | Where-Object { $_ -like "Tool behavior:*" }).Count -eq 0) `
+        "Auto unexpectedly launched a manual conversion GUI regression"
 
     Set-Item Function:Invoke-InstallerValidation $realInvokeInstallerValidation
     function Stage-InstallerInputs { $script:stageCalls++ }

@@ -30,7 +30,7 @@ if nav_start > 0 and nav_end > 0:
             "Navigate does not immediately update window title upon accepting logical target")
 
 # Verify NavigateTo(size_t index) updates title immediately upon mutating currentIndex_
-navto_start = main.find("void NavigateTo(size_t index)")
+navto_start = main.find("void NavigateTo(size_t index,")
 navto_end = main.find("void NavigateSingleComparePane", navto_start)
 require(navto_start > 0 and navto_end > 0, "NavigateTo(size_t index) definition not found")
 if navto_start > 0 and navto_end > 0:

@@ -2639,6 +2639,16 @@ void UpdateDirtyStatus() {
     if (g_imagePreview) InvalidateRect(g_imagePreview,&g_rightPanelRect,FALSE);
 }
 
+// Keep ordinary operation feedback in the PSD workspace status surface. Save
+// copy also notifies the host, whose existing toast is the canonical feedback
+// for that cross-window operation; export has no host result message and uses
+// this status directly instead of opening a blocking success dialog.
+void SetPsdOperationStatus(const std::wstring& text) {
+    if (!g_infoLabel) return;
+    SetWindowTextW(g_infoLabel, text.c_str());
+    InvalidateRect(g_infoLabel, nullptr, FALSE);
+}
+
 bool UnifiedLayerMatchesSearch(const UnifiedLayerRef& ref, const std::wstring& rawQuery) {
     if (!g_doc || rawQuery.empty()) return true;
     const std::wstring q = Lower(rawQuery);
@@ -6216,10 +6226,7 @@ void ExportImageModulePreview() {
         }
         const auto commit = stage.Publish(exportPath, targetIdentity.valid ? &targetIdentity : nullptr);
         if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
-        MessageBoxW(g_hwnd,
-            L"渲染导出完成。\n\n已包含当前可安全栅格化的文字修改和图像替换。\n"
-            L"复杂 Photoshop FX/蒙版/特殊混合效果仍不做伪 1:1 复刻。",
-            L"渲染导出", MB_OK | MB_ICONINFORMATION);
+        SetPsdOperationStatus(L"渲染导出完成：" + exportPath.wstring());
     } catch (const std::exception& e) {
         MessageBoxW(g_hwnd, (L"导出失败：\n" + Utf8ToWide(e.what())).c_str(),
                     L"渲染导出", MB_OK | MB_ICONERROR);
@@ -7245,9 +7252,9 @@ void SaveDocument() {
             }
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
+        // The host receives the existing nonmodal save notification. Do not
+        // add a second blocking success dialog after publication.
         NotifyQuickEditSaved(false);
-        PsdSaveMessageBox(g_hwnd, L"PSD 副本已保存。原文件未修改。",
-                    L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
         // Only an actual, verified staging object may be deleted.
@@ -7705,6 +7712,7 @@ void Layout(HWND hwnd) {
     setVisible(g_imagePreviewHint, false);
     if (!batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos)
         row(g_imagePreviewHint, 40);
+    if (!batch) row(g_infoLabel, 44);
     if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
         row(g_textNameLabel, 18); row(g_layerNameEdit); row(g_textFontLabel, 18); row(g_fontCombo);
         row(g_fontSizeLabel, 18); row(g_fontSizeEdit); row(g_textColorButton, 32); row(g_textAlignCombo);
@@ -7826,7 +7834,7 @@ void Layout(HWND hwnd) {
     }
 
     // Keep obsolete form controls absent from the unified surface.
-    for (HWND obsolete : {g_pathLabel, g_infoLabel, g_replaceEdit, g_replaceCurrentButton, g_replaceAllButton,
+    for (HWND obsolete : {g_pathLabel, g_replaceEdit, g_replaceCurrentButton, g_replaceAllButton,
                           g_fontSearchEdit, g_fontStatus, g_fontAdobeButton,
                           g_fontGoogleButton, g_fontWebButton,
                           g_imageReplaceLabel, g_imagePathEdit,
@@ -8391,7 +8399,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             // Old form-only helpers are retained internally for parser/backend
             // compatibility but are not part of the unified workspace surface.
-            for (HWND obsolete : {g_pathLabel, g_infoLabel, g_replaceEdit, g_replaceCurrentButton,
+            for (HWND obsolete : {g_pathLabel, g_replaceEdit, g_replaceCurrentButton,
                                   g_replaceAllButton, g_fontSearchEdit, g_fontAdobeButton,
                                   g_fontGoogleButton, g_fontWebButton, g_imagePreviewHint}) {
                 if (obsolete) ShowWindow(obsolete, SW_HIDE);

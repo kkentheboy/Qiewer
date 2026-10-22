@@ -130,6 +130,18 @@ core = read(ROOT / 'src' / 'psd_text_core.cpp')
 check('bounded direct sampling' in core and 'bounded RLE row sampling' in core,
       'bounded PSD initial preview still hydrates complete RGB planes before downsampling')
 
+# Ordinary PSD export/save success is status/toast feedback. Safety prompts and
+# failure dialogs remain separate, so a future UI cleanup cannot reintroduce a
+# blocking success acknowledgement after publication.
+check('SetPsdOperationStatus(L"渲染导出完成：" + exportPath.wstring());' in ui and
+      'L"渲染导出完成。\\n\\n已包含当前可安全栅格化的文字修改和图像替换。' not in ui,
+      'PSD export success still opens the old blocking information dialog')
+check('NotifyQuickEditSaved(false);' in ui and
+      'PsdSaveMessageBox(g_hwnd, L"PSD 副本已保存。原文件未修改。"' not in ui,
+      'PSD save-copy success still opens a second blocking information dialog')
+check('if (!batch) row(g_infoLabel, 44);' in ui,
+      'PSD operation status is not placed on the existing workspace status surface')
+
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:

@@ -26,6 +26,7 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | raster edit workspace lifecycle | `EditWorkspaceRuntime` | `EditWorkspaceRuntime` | ViewerApp/edit UI | workspace/runtime generation as defined by existing path | `EditWorkspaceRuntime` | preview resources owned by workspace/runtime | `EditWorkspaceRuntime` | Host |
 | document selection/history/Undo/Redo/dirty/revision | `DocumentSession` | `DocumentSession` | edit UI/render/save | session revision/generation semantics | workspace/session owner | history owned by `DocumentSession` | `EditWorkspaceRuntime` | Host |
 | Restore SDK execution context | `RestoreExecutionService` owned by `ViewerApp` | `RestoreExecutionService` | Auto Optimize adapter | request generation remains with the caller | owning ViewerApp/workspace path | `RestoreArtifactCache` owned by ViewerApp; SDK context has no business cache | `ViewerApp` after caller workers join | Host |
+| standalone batch conversion jobs | compression UI `DialogState` | UI thread applies task/option/result transitions | batch dialog controls | local run id and stable row id; no viewer generation | dialog cancel flag, frozen options while running | dialog-owned small thumbnails and one transient conversion image | dialog cancels, drains results and joins its serial executor before destruction | Host |
 | persistent document canvas/object tree/resources/metadata | `QiewerDocument` | document import/adaptation/content mutation only | DocumentSession/render adapters | `contentRevision`; not async generation | none | referenced resources stay with their resource owner | containing document/workspace | Host |
 | recipe save queue/pending/failure snapshots | `RecipeSaveRuntime` | `RecipeSaveRuntime` | edit UI/lifecycle | `RecipeSaveRuntime` | `RecipeSaveRuntime` | save queue only | `RecipeSaveRuntime` | Host |
 | folder scan/fingerprint state | `FolderBrowseRuntime` | `FolderBrowseRuntime` | ViewerApp | owner-local generation/ticket | owner | owner-local scan state | `FolderBrowseRuntime` | Host |
@@ -97,8 +98,6 @@ Explorer order clarification:
   old scan tickets, deferred scans and order work. Ordinary Open clears the
   explicit source only when its replacement commits. File-result refresh keeps
   the collection instead of expanding it into a directory.
-- Recent notification history is a maximum of 20 window-local presentation
-  records (2048 characters each). It is never recovery or file identity evidence.
 
 - `FolderBrowseRuntime` retains the transient bounded path/key/index window,
   derived local navigation index and independent order executor. The executor
@@ -123,8 +122,16 @@ rebuildable FolderBrowseRuntime projections of the committed full scan. ViewerAp
 adapts that projection to existing navigation and bounded Explorer order; it does
 not own a second directory list. Pending/provisional/truncated or expanded unknown
 inputs invalidate eligibility until complete scan evidence is committed again.
-Settings persistence owns the opt-in preference; navigation/source generation,
-file-operation identity and save/recovery ownership stay with their existing rows.
+Settings persistence owns grouping enablement (default on, migrated through the
+existing defaults revision). FolderBrowseRuntime owns paired-member choice:
+JPG by default, or RAW after an accepted format-button switch. Its
+RawJpegBrowsePreference adapter transports that preference through a per-user,
+Windows-session named memory mapping held only by viewer hosts. Representatives
+read it live; the last host exit releases it, so the next host starts with JPG.
+No format preference is written to disk. Initial-path work carries a captured
+choice and reuses the same one-to-one projection; complete scan acceptance
+reconciles the choice without replacing dirty edits. Navigation/source
+generation, file-operation identity and save/recovery ownership stay unchanged.
 
 ## Async lifecycle execution detail
 
@@ -243,12 +250,27 @@ Physical file recovery clarification (PR67): ViewerApp's existing ordinary disk
 and deleted-asset histories retain checkpoint identities and recovery obligation.
 The owner-local checkpoint identity map transports creator identity from existing
 save workers into those records; it does not mint a Session or generation.
+The same map records clean in-place publication facts and explicit owner
+acceptance for normal-close Undo cleanup. A subsequent publication advances
+only matching path/version chains and clears acceptance until its own result
+is accepted. After producers join, close retires accepted copies under a
+protected final-output handle; unresolved and externally changed entries stay.
 FileCommitTransaction creates/copies/publishes and inspects bounded durable
 records only. Folder scan workers return read-only recovery descriptions tagged
 with the existing folder ticket. ViewerApp projects them and explicit recovery
 runs on the existing deleted-Undo worker. Delete/deleted-Undo UiPayloadMailbox
 owns undelivered result transport until exact owner consumption or close drain;
 physical recovery files survive unknown, stale, failed-post and closing results.
+Recovery discovery keeps ordinary backups and diagnostics in the existing
+on-demand projection without an open-time toast. Only a recognized interrupted
+journal with verified identities and a background-confirmed missing original
+can notify; unchanged actionable records remain deduplicated within that projection.
+This introduces no persistent acknowledgement store or new recovery writer.
+FileCommitActivity alone advances the Viewer publication revision; folder-scan
+transport carries a read-only snapshot. Active or revision-stale recovery scans
+cannot mutate the UI recovery projection or consume notification deduplication.
+The final UI check, projection and toast publication share commit admission's
+mutex; directory discovery and diagnostic I/O remain outside that short section.
 
 Paired delete clarification: full-scan PhotoAsset identities derive from that
 snapshot's existing fingerprints, while provisional assets remain presentation

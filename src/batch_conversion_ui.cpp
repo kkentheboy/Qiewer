@@ -1,0 +1,2022 @@
+#include "batch_conversion_ui.h"
+
+#include "editor_shell_theme.h"
+#include "ui_theme.h"
+#include "wic_image_decode.h"
+
+#include <commctrl.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <uxtheme.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <climits>
+#include <condition_variable>
+#include <cwctype>
+#include <cwchar>
+#include <deque>
+#include <filesystem>
+#include <iomanip>
+#include <iterator>
+#include <limits>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "uxtheme.lib")
+
+namespace fasticc {
+namespace {
+
+enum ControlId : UINT {
+    kFormatCombo = 6201,
+    kQualityEdit = 6202,
+    kMaxLongEdgeEdit = 6203,
+    kOutputDirectoryEdit = 6204,
+    kBrowseOutputButton = 6205,
+    kAddButton = 6206,
+    kRemoveButton = 6207,
+    kClearButton = 6208,
+    kFileList = 6209,
+    kProgress = 6210,
+    kSummary = 6211,
+    kStartButton = IDOK,
+    kCancelButton = 6213,
+    kCloseButton = IDCANCEL,
+    kEmptyLabel = 6215,
+    kAlphaNotice = 6216,
+};
+
+constexpr UINT kUiTimer = 1u;
+constexpr UINT kUiTimerPeriodMs = 50u;
+constexpr UINT kInitialWidth = 1060u;
+constexpr UINT kInitialHeight = 680u;
+constexpr UINT kMinimumWidth = 800u;
+constexpr UINT kMinimumHeight = 520u;
+constexpr int kThumbnailLogicalSize = 64;
+constexpr int kControlRadiusLogical = 7;
+constexpr int kListRadiusLogical = 10;
+constexpr COLORREF kCanvasColor = qiewer::editorshell::kPanelColor;
+constexpr COLORREF kCardColor = RGB(255, 255, 255);
+constexpr COLORREF kCardBorderColor = qiewer::editorshell::kPanelBorderColor;
+constexpr COLORREF kTextColor = qiewer::editorshell::kTextColor;
+constexpr COLORREF kMutedTextColor = RGB(112, 112, 112);
+constexpr COLORREF kDisabledTextColor = RGB(166, 166, 166);
+constexpr COLORREF kAccentColor = qiewer::editorshell::kTextColor;
+constexpr COLORREF kAccentHoverColor = RGB(68, 68, 68);
+constexpr COLORREF kAccentPressedColor = RGB(20, 20, 20);
+
+enum class RowStage : std::uint8_t {
+    WaitingInspection,
+    Inspecting,
+    Ready,
+    Converting,
+    Completed,
+    Failed,
+    Cancelled,
+};
+
+enum class WorkerMode : std::uint8_t {
+    Inspect,
+    Convert,
+};
+
+struct BatchRow {
+    std::uint64_t id = 0u;
+    std::wstring path;
+    BatchConversionPreview preview{};
+    BatchConversionResult result{};
+    RowStage stage = RowStage::WaitingInspection;
+    bool inspectionFinished = false;
+    bool conversionAttempted = false;
+    int imageIndex = -1;
+};
+
+struct WorkerTask {
+    std::uint64_t rowId = 0u;
+    std::wstring path;
+    bool inspect = false;
+    bool convert = false;
+};
+
+enum class UiEventKind : std::uint8_t {
+    InspectStarted,
+    InspectCompleted,
+    ConvertStarted,
+    ConvertCompleted,
+    WorkerFinished,
+};
+
+struct UiEvent {
+    UiEventKind kind = UiEventKind::WorkerFinished;
+    std::uint64_t runId = 0u;
+    std::uint64_t rowId = 0u;
+    BatchConversionPreview preview{};
+    BatchConversionResult result{};
+};
+
+struct DialogState {
+    HWND hwnd = nullptr;
+    HWND owner = nullptr;
+    HINSTANCE instance = nullptr;
+    BatchConversionCallbacks callbacks{};
+
+    HWND formatLabel = nullptr;
+    HWND formatCombo = nullptr;
+    HWND qualityLabel = nullptr;
+    HWND qualityEdit = nullptr;
+    HWND qualitySuffix = nullptr;
+    HWND maxLongEdgeLabel = nullptr;
+    HWND maxLongEdgeEdit = nullptr;
+    HWND maxLongEdgeSuffix = nullptr;
+    HWND outputLabel = nullptr;
+    HWND outputDirectoryEdit = nullptr;
+    HWND browseOutputButton = nullptr;
+    HWND addButton = nullptr;
+    HWND removeButton = nullptr;
+    HWND clearButton = nullptr;
+    HWND alphaNotice = nullptr;
+    HWND fileList = nullptr;
+    HWND emptyLabel = nullptr;
+    HWND progress = nullptr;
+    HWND summary = nullptr;
+    HWND startButton = nullptr;
+    HWND cancelButton = nullptr;
+    HWND closeButton = nullptr;
+
+    HFONT font = nullptr;
+    HFONT emphasisFont = nullptr;
+    HFONT titleFont = nullptr;
+    HBRUSH background = nullptr;
+    HBRUSH cardBackground = nullptr;
+    HIMAGELIST imageList = nullptr;
+    UINT dpi = 96u;
+
+    RECT settingsCard{};
+    RECT taskCard{};
+    RECT footerCard{};
+    RECT listRect{};
+    HWND hoveredControl = nullptr;
+
+    std::vector<BatchRow> rows;
+    std::uint64_t nextRowId = 1u;
+    std::unordered_set<std::wstring> pathKeys;
+    BatchConversionOptions options{};
+    bool suppressOptionChange = false;
+    bool hasRun = false;
+    // A cancelled run must not be replaced by the timer's automatic inspection
+    // pass. An explicit new start or adding a new path can resume inspection.
+    bool suppressAutomaticInspection = false;
+
+    std::thread worker;
+    std::mutex eventMutex;
+    std::deque<UiEvent> events;
+    std::atomic_bool cancelRequested{false};
+    std::atomic_bool workerDone{false};
+    bool workerFinishSeen = false;
+    bool closePending = false;
+    bool windowClosed = false;
+    bool workerBusy = false;
+    WorkerMode workerMode = WorkerMode::Inspect;
+    std::uint64_t activeRunId = 0u;
+    std::vector<std::uint64_t> activeTaskIds;
+    std::size_t progressTotal = 0u;
+    std::size_t progressCompleted = 0u;
+};
+
+std::wstring WindowText(HWND control) {
+    if (!control) return {};
+    const int length = std::max(0, GetWindowTextLengthW(control));
+    std::wstring text(static_cast<std::size_t>(length) + 1u, L'\0');
+    if (length > 0) GetWindowTextW(control, text.data(), length + 1);
+    text.resize(static_cast<std::size_t>(length));
+    return text;
+}
+
+void SetWindowTextSafe(HWND control, const std::wstring& text) {
+    if (control) SetWindowTextW(control, text.c_str());
+}
+
+int Scale(const DialogState& state, int value) {
+    return MulDiv(value, static_cast<int>(std::max<UINT>(96u, state.dpi)), 96);
+}
+
+std::wstring Lowercase(std::wstring text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](wchar_t value) {
+        return static_cast<wchar_t>(std::towlower(value));
+    });
+    return text;
+}
+
+std::wstring CanonicalPathKey(const std::wstring& path) {
+    if (path.empty()) return {};
+    std::vector<wchar_t> buffer(MAX_PATH);
+    DWORD length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(buffer.size()),
+        buffer.data(), nullptr);
+    if (length >= buffer.size()) {
+        buffer.resize(static_cast<std::size_t>(length) + 1u);
+        length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(buffer.size()),
+            buffer.data(), nullptr);
+    }
+    std::wstring result = length > 0u && length < buffer.size()
+        ? std::wstring(buffer.data(), length) : path;
+    return Lowercase(result);
+}
+
+std::wstring DisplayFileName(const std::wstring& path) {
+    try {
+        const std::wstring name = std::filesystem::path(path).filename().wstring();
+        return name.empty() ? path : name;
+    } catch (...) {
+        return path;
+    }
+}
+
+std::wstring ExtensionText(const std::wstring& path) {
+    try {
+        const std::wstring extension = std::filesystem::path(path).extension().wstring();
+        if (extension.empty()) return L"—";
+        std::wstring result = extension;
+        std::transform(result.begin(), result.end(), result.begin(), [](wchar_t value) {
+            return static_cast<wchar_t>(std::towupper(value));
+        });
+        if (!result.empty() && result.front() == L'.') result.erase(result.begin());
+        return result;
+    } catch (...) {
+        return L"—";
+    }
+}
+
+std::wstring FormatBytes(std::uint64_t bytes) {
+    if (bytes == 0u) return L"—";
+    constexpr double k = 1024.0;
+    double value = static_cast<double>(bytes);
+    const wchar_t* suffix = L"B";
+    if (value >= k) {
+        value /= k;
+        suffix = L"KB";
+    }
+    if (value >= k) {
+        value /= k;
+        suffix = L"MB";
+    }
+    if (value >= k) {
+        value /= k;
+        suffix = L"GB";
+    }
+    std::wostringstream stream;
+    if (value < 10.0 && suffix[0] != L'B') {
+        stream << std::fixed << std::setprecision(1);
+    } else {
+        stream << std::fixed << std::setprecision(0);
+    }
+    stream << value << L' ' << suffix;
+    return stream.str();
+}
+
+const BatchConversionFormatInfo* FormatInfo(BatchConversionFormat format) {
+    for (const auto& info : kBatchConversionFormats) {
+        if (info.format == format) return &info;
+    }
+    return &kBatchConversionFormats.front();
+}
+
+BatchConversionFormat SelectedFormat(const DialogState& state) {
+    const LRESULT index = state.formatCombo
+        ? SendMessageW(state.formatCombo, CB_GETCURSEL, 0, 0) : 0;
+    if (index >= 0 && static_cast<std::size_t>(index) < kBatchConversionFormats.size()) {
+        return kBatchConversionFormats[static_cast<std::size_t>(index)].format;
+    }
+    return BatchConversionFormat::Jpeg;
+}
+
+bool ParseUnsigned(const std::wstring& text, std::uint32_t& value, bool allowZero) {
+    if (text.empty()) {
+        if (allowZero) {
+            value = 0u;
+            return true;
+        }
+        return false;
+    }
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(text.c_str(), &end, 10);
+    while (end && *end && std::iswspace(*end)) ++end;
+    if (!end || end == text.c_str() || *end != L'\0' ||
+        parsed > std::numeric_limits<std::uint32_t>::max()) return false;
+    if (!allowZero && parsed == 0u) return false;
+    value = static_cast<std::uint32_t>(parsed);
+    return true;
+}
+
+bool ReadOptions(const DialogState& state, BatchConversionOptions& options, std::wstring* error) {
+    if (state.options.psdAutoExport) {
+        options = state.options;
+        return true;
+    }
+    options.format = SelectedFormat(state);
+    const std::wstring qualityText = WindowText(state.qualityEdit);
+    if (options.format == BatchConversionFormat::Jpeg) {
+        std::uint32_t quality = 0u;
+        if (!ParseUnsigned(qualityText, quality, false) || quality < 1u || quality > 100u) {
+            if (error) *error = L"JPG 质量必须是 1 到 100 之间的整数。";
+            return false;
+        }
+        options.quality = static_cast<int>(quality);
+    } else {
+        // PNG/BMP/TIFF use their lossless/default encoder settings.  Keep a
+        // sane value in the transport struct while ignoring an irrelevant,
+        // possibly stale edit value.
+        options.quality = std::clamp(state.options.quality, 1, 100);
+    }
+    std::uint32_t maxLongEdge = 0u;
+    if (!ParseUnsigned(WindowText(state.maxLongEdgeEdit), maxLongEdge, true)) {
+        if (error) *error = L"最长边必须是非负整数，0 表示保留原尺寸。";
+        return false;
+    }
+    if (maxLongEdge > 1000000u) {
+        if (error) *error = L"最长边不能超过 1000000 像素。";
+        return false;
+    }
+    options.maxLongEdge = maxLongEdge;
+    options.outputDirectory = WindowText(state.outputDirectoryEdit);
+    while (!options.outputDirectory.empty() &&
+           (options.outputDirectory.back() == L' ' || options.outputDirectory.back() == L'\t')) {
+        options.outputDirectory.pop_back();
+    }
+    return true;
+}
+
+std::wstring StageText(const BatchRow& row) {
+    switch (row.stage) {
+        case RowStage::WaitingInspection: return L"待检查";
+        case RowStage::Inspecting: return L"读取中…";
+        case RowStage::Ready: return row.preview.error.empty() ? L"待转换" : L"检查失败";
+        case RowStage::Converting: return L"转换中…";
+        case RowStage::Completed: return L"已完成";
+        case RowStage::Failed: return L"失败";
+        case RowStage::Cancelled: return L"已取消";
+    }
+    return L"待处理";
+}
+
+std::wstring SourceDimensionText(const BatchRow& row) {
+    if (row.preview.width == 0u || row.preview.height == 0u) return L"—";
+    return std::to_wstring(row.preview.width) + L" × " + std::to_wstring(row.preview.height);
+}
+
+std::wstring TargetDimensionText(const DialogState& state, const BatchRow& row) {
+    if (row.stage == RowStage::Completed && row.result.width > 0u && row.result.height > 0u) {
+        return std::to_wstring(row.result.width) + L" × " + std::to_wstring(row.result.height);
+    }
+    if (row.stage == RowStage::Failed || row.stage == RowStage::Cancelled) return L"—";
+    if (row.inspectionFinished && row.preview.width > 0u && row.preview.height > 0u) {
+        UINT targetWidth = row.preview.width;
+        UINT targetHeight = row.preview.height;
+        ComputeScaledDimensions(
+            row.preview.width, row.preview.height, state.options.maxLongEdge,
+            targetWidth, targetHeight);
+        return std::to_wstring(targetWidth) + L" × " + std::to_wstring(targetHeight);
+    }
+    return L"待转换";
+}
+
+HBITMAP CreatePlaceholderBitmap(int side) {
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = side;
+    info.bmiHeader.biHeight = -side;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        if (bitmap) DeleteObject(bitmap);
+        return nullptr;
+    }
+    auto* pixels = static_cast<std::uint32_t*>(bits);
+    const std::uint32_t light = 0xffeeeeeeu;
+    const std::uint32_t dark = 0xffd8d8d8u;
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const bool border = x < 2 || y < 2 || x >= side - 2 || y >= side - 2;
+            pixels[static_cast<std::size_t>(y) * side + x] = border ? dark : light;
+        }
+    }
+    return bitmap;
+}
+
+void DestroyPreview(BatchConversionPreview& preview) {
+    if (preview.thumbnail) {
+        DeleteObject(preview.thumbnail);
+        preview.thumbnail = nullptr;
+    }
+}
+
+void DestroyRow(BatchRow& row) {
+    DestroyPreview(row.preview);
+    row.result = {};
+}
+
+BatchRow* FindRow(DialogState& state, std::uint64_t rowId) {
+    for (auto& row : state.rows) {
+        if (row.id == rowId) return &row;
+    }
+    return nullptr;
+}
+
+const BatchRow* FindRow(const DialogState& state, std::uint64_t rowId) {
+    for (const auto& row : state.rows) {
+        if (row.id == rowId) return &row;
+    }
+    return nullptr;
+}
+
+COLORREF ThemeGrayColor(float value, float alpha = 1.0f) noexcept {
+    const int source = std::clamp(static_cast<int>(value * 255.0f + 0.5f), 0, 255);
+    const int channel = std::clamp(static_cast<int>(255.0f -
+        (255.0f - static_cast<float>(source)) * std::clamp(alpha, 0.0f, 1.0f) + 0.5f),
+        0, 255);
+    return RGB(channel, channel, channel);
+}
+
+void PaintRoundedPanel(HDC dc, const RECT& rect, COLORREF fill, COLORREF border,
+                      int radius, bool drawBorder = true) {
+    if (!dc || rect.right <= rect.left || rect.bottom <= rect.top) return;
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, drawBorder ? 1 : 0, border);
+    const HGDIOBJ oldBrush = SelectObject(dc, brush);
+    const HGDIOBJ oldPen = SelectObject(dc, drawBorder ? pen : GetStockObject(NULL_PEN));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+void DrawCardHeading(HDC dc, const RECT& card, const wchar_t* title,
+                     const wchar_t* subtitle, HFONT titleFont, HFONT bodyFont,
+                     int scale) {
+    if (!dc || !title) return;
+    const int left = card.left + MulDiv(16, scale, 96);
+    const int top = card.top + MulDiv(12, scale, 96);
+    const int accentWidth = std::max(2, MulDiv(3, scale, 96));
+    RECT accent{left, top + MulDiv(5, scale, 96), left + accentWidth,
+        top + MulDiv(21, scale, 96)};
+    HBRUSH accentBrush = CreateSolidBrush(kAccentColor);
+    FillRect(dc, &accent, accentBrush);
+    DeleteObject(accentBrush);
+
+    RECT titleRect{left + MulDiv(12, scale, 96), top,
+        card.right - MulDiv(16, scale, 96), top + MulDiv(25, scale, 96)};
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, kTextColor);
+    const HGDIOBJ oldTitleFont = SelectObject(dc,
+        titleFont ? titleFont : (bodyFont ? bodyFont : GetStockObject(DEFAULT_GUI_FONT)));
+    DrawTextW(dc, title, -1, &titleRect,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, oldTitleFont);
+
+    if (subtitle && *subtitle) {
+        RECT subtitleRect{left + MulDiv(12, scale, 96),
+            top + MulDiv(24, scale, 96), card.right - MulDiv(16, scale, 96),
+            top + MulDiv(40, scale, 96)};
+        SetTextColor(dc, kMutedTextColor);
+        const HGDIOBJ oldBodyFont = SelectObject(dc,
+            bodyFont ? bodyFont : GetStockObject(DEFAULT_GUI_FONT));
+        DrawTextW(dc, subtitle, -1, &subtitleRect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, oldBodyFont);
+    }
+}
+
+void PaintDialogChrome(DialogState& state, HDC dc) {
+    if (!dc) return;
+    const UiPanelChromeStyle chrome = PanelChromeStyle(UiPanelChromeVariant::Workspace);
+    const int scale = static_cast<int>(std::max<UINT>(96u, state.dpi));
+    const int radius = std::max(8, MulDiv(static_cast<int>(chrome.radiusDip * 2.0f + 0.5f), scale, 96));
+    const COLORREF panelBorder = ThemeGrayColor(chrome.borderGray, chrome.borderAlpha);
+
+    PaintRoundedPanel(dc, state.settingsCard, kCardColor, panelBorder, radius, chrome.drawBorder);
+    PaintRoundedPanel(dc, state.taskCard, kCardColor, panelBorder, radius, chrome.drawBorder);
+    PaintRoundedPanel(dc, state.footerCard, kCardColor, panelBorder, radius, chrome.drawBorder);
+    DrawCardHeading(dc, state.settingsCard, L"转换设置",
+        nullptr, state.titleFont, state.font, scale);
+    DrawCardHeading(dc, state.taskCard, L"转换任务",
+        nullptr, state.titleFont, state.font, scale);
+    for (HWND input : {state.formatCombo}) {
+        RECT bounds{};
+        if (input && GetWindowRect(input, &bounds)) {
+            MapWindowPoints(nullptr, state.hwnd, reinterpret_cast<POINT*>(&bounds), 2);
+            InflateRect(&bounds, 1, 1);
+            PaintRoundedPanel(dc, bounds, kCardColor, kCardBorderColor,
+                MulDiv(kControlRadiusLogical * 2, scale, 96));
+        }
+    }
+}
+
+void SetRoundedWindowRegion(HWND control, int width, int height, int radius) {
+    if (!control || width <= 0 || height <= 0) return;
+    const int boundedRadius = std::max(2, std::min(radius, std::min(width, height) / 2));
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+        boundedRadius * 2, boundedRadius * 2);
+    if (!region) return;
+    if (SetWindowRgn(control, region, TRUE) == 0) DeleteObject(region);
+}
+
+void DrawFocusRing(HDC dc, RECT rect, int radius, COLORREF color) {
+    InflateRect(&rect, -1, -1);
+    HPEN pen = CreatePen(PS_DOT, 1, color);
+    const HGDIOBJ oldPen = SelectObject(dc, pen);
+    const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+LRESULT CALLBACK BatchButtonSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+                                          LPARAM lParam, UINT_PTR subclassId,
+                                          DWORD_PTR refData) {
+    auto* state = reinterpret_cast<DialogState*>(refData);
+    switch (message) {
+    case WM_MOUSEMOVE:
+        if (state && state->hoveredControl != hwnd) {
+            const HWND previous = state->hoveredControl;
+            state->hoveredControl = hwnd;
+            if (IsWindow(previous)) InvalidateRect(previous, nullptr, FALSE);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        {
+            TRACKMOUSEEVENT tracking{};
+            tracking.cbSize = sizeof(tracking);
+            tracking.dwFlags = TME_LEAVE;
+            tracking.hwndTrack = hwnd;
+            TrackMouseEvent(&tracking);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (state && state->hoveredControl == hwnd) {
+            state->hoveredControl = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        break;
+    case WM_NCDESTROY:
+        if (state && state->hoveredControl == hwnd) state->hoveredControl = nullptr;
+        RemoveWindowSubclass(hwnd, BatchButtonSubclassProc, subclassId);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+bool IsBatchButton(const DialogState& state, HWND hwnd) noexcept {
+    return hwnd && (hwnd == state.browseOutputButton || hwnd == state.addButton ||
+        hwnd == state.removeButton || hwnd == state.clearButton ||
+        hwnd == state.startButton || hwnd == state.cancelButton || hwnd == state.closeButton);
+}
+
+LRESULT CALLBACK BatchEditSubclassProc(HWND hwnd, UINT message, WPARAM wParam,
+    LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* state = reinterpret_cast<DialogState*>(refData);
+    if (state && message == WM_NCCALCSIZE) {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        RECT& client = wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
+            : *reinterpret_cast<RECT*>(lParam);
+        HDC dc = GetDC(hwnd);
+        const HGDIOBJ old = SelectObject(dc, state->font);
+        TEXTMETRICW metrics{}; GetTextMetricsW(dc, &metrics);
+        SelectObject(dc, old); ReleaseDC(hwnd, dc);
+        const LONG inset = std::max<LONG>(1, (client.bottom - client.top - metrics.tmHeight) / 2);
+        InflateRect(&client, -Scale(*state, 8), -inset);
+        return result;
+    }
+    if (state && message == WM_NCPAINT) {
+        HDC dc = GetWindowDC(hwnd);
+        if (dc) {
+            RECT bounds{}; GetWindowRect(hwnd, &bounds);
+            RECT client{}; GetClientRect(hwnd, &client);
+            POINT origin{}; ClientToScreen(hwnd, &origin);
+            OffsetRect(&client, origin.x - bounds.left, origin.y - bounds.top);
+            OffsetRect(&bounds, -bounds.left, -bounds.top);
+            ExcludeClipRect(dc, client.left, client.top, client.right, client.bottom);
+            FillRect(dc, &bounds, state->cardBackground);
+            PaintRoundedPanel(dc, bounds, kCardColor,
+                GetFocus() == hwnd ? kMutedTextColor : kCardBorderColor,
+                Scale(*state, kControlRadiusLogical * 2));
+            ReleaseDC(hwnd, dc);
+        }
+        return 0;
+    }
+    if (message == WM_SETFOCUS || message == WM_KILLFOCUS)
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, BatchEditSubclassProc, subclassId);
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+LRESULT HandleBatchCustomDraw(DialogState& state, NMHDR* notification) {
+    if (!notification || notification->code != NM_CUSTOMDRAW) return CDRF_DODEFAULT;
+    const HWND header = state.fileList ? ListView_GetHeader(state.fileList) : nullptr;
+    if (notification->hwndFrom == header) {
+        auto* draw = reinterpret_cast<NMCUSTOMDRAW*>(notification);
+        if (draw->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (draw->dwDrawStage == CDDS_ITEMPREPAINT) {
+            RECT item = draw->rc;
+            HBRUSH fill = CreateSolidBrush(kCardColor);
+            FillRect(draw->hdc, &item, fill);
+            DeleteObject(fill);
+            HPEN divider = CreatePen(PS_SOLID, 1, kCardBorderColor);
+            const HGDIOBJ oldPen = SelectObject(draw->hdc, divider);
+            MoveToEx(draw->hdc, item.left, item.bottom - 1, nullptr);
+            LineTo(draw->hdc, item.right, item.bottom - 1);
+            SelectObject(draw->hdc, oldPen);
+            DeleteObject(divider);
+
+            wchar_t text[96]{};
+            HDITEMW headerItem{};
+            headerItem.mask = HDI_TEXT;
+            headerItem.pszText = text;
+            headerItem.cchTextMax = static_cast<int>(std::size(text));
+            Header_GetItem(header, static_cast<int>(draw->dwItemSpec), &headerItem);
+            RECT textRect = item;
+            textRect.left += Scale(state, 12);
+            textRect.right -= Scale(state, 8);
+            SetBkMode(draw->hdc, TRANSPARENT);
+            SetTextColor(draw->hdc, kMutedTextColor);
+            const HGDIOBJ oldFont = SelectObject(draw->hdc,
+                state.emphasisFont ? state.emphasisFont : state.font);
+            DrawTextW(draw->hdc, text, -1, &textRect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(draw->hdc, oldFont);
+            return CDRF_SKIPDEFAULT;
+        }
+        return CDRF_DODEFAULT;
+    }
+    if (notification->hwndFrom != state.fileList) return CDRF_DODEFAULT;
+
+    auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(notification);
+    if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+        const int index = static_cast<int>(draw->nmcd.dwItemSpec);
+        const bool selected = ListView_GetItemState(state.fileList, index, LVIS_SELECTED) != 0;
+        const COLORREF background = selected ? RGB(236, 236, 236)
+            : ((index & 1) ? RGB(252, 252, 252) : kCardColor);
+        draw->clrText = selected ? RGB(42, 42, 42) : kTextColor;
+        draw->clrTextBk = background;
+        // Native hot tracking can repaint only part of an item. Painting a
+        // whole-row background here erases text/icons outside that repaint,
+        // which the control is then entitled to leave untouched. Supply colors
+        // only; ListView owns both its background and content invalidation.
+        return CDRF_NOTIFYSUBITEMDRAW;
+    }
+    if ((draw->nmcd.dwDrawStage & (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) ==
+        (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+        const int index = static_cast<int>(draw->nmcd.dwItemSpec);
+        const bool selected = ListView_GetItemState(state.fileList, index, LVIS_SELECTED) != 0;
+        draw->clrText = selected ? RGB(42, 42, 42) : kTextColor;
+        draw->clrTextBk = selected ? RGB(236, 236, 236)
+            : ((index & 1) ? RGB(252, 252, 252) : kCardColor);
+        return CDRF_DODEFAULT;
+    }
+    return CDRF_DODEFAULT;
+}
+
+void AddListColumns(DialogState& state) {
+    if (!state.fileList) return;
+    constexpr std::array<const wchar_t*, 8> headings = {
+        L"文件", L"源格式", L"源尺寸", L"源大小", L"目标格式", L"目标尺寸",
+        L"目标大小", L"任务状态"};
+    for (int i = 0; i < static_cast<int>(headings.size()); ++i) {
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        column.pszText = const_cast<LPWSTR>(headings[static_cast<std::size_t>(i)]);
+        column.cx = 120;
+        column.iSubItem = i;
+        ListView_InsertColumn(state.fileList, i, &column);
+    }
+}
+
+void LayoutColumns(DialogState& state, int width) {
+    if (!state.fileList) return;
+    const int fixed[] = {
+        Scale(state, 74), Scale(state, 82), Scale(state, 78),
+        Scale(state, 84), Scale(state, 82), Scale(state, 82), Scale(state, 88)};
+    int fileWidth = width;
+    for (int value : fixed) fileWidth -= value;
+    fileWidth = std::max(Scale(state, 180), fileWidth);
+    ListView_SetColumnWidth(state.fileList, 0, fileWidth);
+    for (int i = 0; i < static_cast<int>(std::size(fixed)); ++i) {
+        ListView_SetColumnWidth(state.fileList, i + 1, fixed[i]);
+    }
+}
+
+void SetListThumbnail(DialogState& state, BatchRow& row);
+
+void RebuildImageList(DialogState& state) {
+    if (!state.fileList) return;
+    if (state.imageList) {
+        ListView_SetImageList(state.fileList, nullptr, LVSIL_SMALL);
+        ImageList_Destroy(state.imageList);
+        state.imageList = nullptr;
+    }
+    const int side = std::max(32, Scale(state, kThumbnailLogicalSize));
+    state.imageList = ImageList_Create(side, side, ILC_COLOR32 | ILC_MASK,
+        std::max(8, static_cast<int>(state.rows.size()) + 1), 8);
+    HBITMAP placeholder = CreatePlaceholderBitmap(side);
+    if (state.imageList && placeholder) {
+        ImageList_Add(state.imageList, placeholder, nullptr);
+    }
+    if (placeholder) DeleteObject(placeholder);
+    for (auto& row : state.rows) row.imageIndex = -1;
+    if (state.imageList) {
+        for (auto& row : state.rows) {
+            HBITMAP image = row.preview.thumbnail;
+            HBITMAP fallback = nullptr;
+            if (!image) {
+                fallback = CreatePlaceholderBitmap(side);
+                image = fallback;
+            }
+            row.imageIndex = ImageList_Add(state.imageList, image, nullptr);
+            if (row.imageIndex < 0) row.imageIndex = 0;
+            if (fallback) DeleteObject(fallback);
+        }
+    }
+    ListView_SetImageList(state.fileList, state.imageList, LVSIL_SMALL);
+    for (auto& row : state.rows) SetListThumbnail(state, row);
+}
+
+void UpdateListItem(DialogState& state, std::size_t index) {
+    if (!state.fileList || index >= state.rows.size()) return;
+    BatchRow& row = state.rows[index];
+    const auto* format = FormatInfo(state.options.format);
+    std::array<std::wstring, 8> text = {
+        DisplayFileName(row.path),
+        ExtensionText(row.path),
+        SourceDimensionText(row),
+        FormatBytes(row.preview.bytes),
+        state.options.psdAutoExport
+            ? (row.result.success ? ExtensionText(row.result.outputPath) : L"PNG / JPG（自动）")
+            : format->label,
+        TargetDimensionText(state, row),
+        row.stage == RowStage::Completed ? FormatBytes(row.result.bytes)
+                                         : (row.stage == RowStage::Failed ||
+                                            row.stage == RowStage::Cancelled ? L"—" : L"待转换"),
+        StageText(row),
+    };
+    LVITEMW item{};
+    item.mask = LVIF_TEXT | LVIF_IMAGE;
+    item.iItem = static_cast<int>(index);
+    item.iSubItem = 0;
+    item.pszText = const_cast<LPWSTR>(text[0].c_str());
+    item.iImage = row.imageIndex >= 0 ? row.imageIndex : 0;
+    if (ListView_GetItemCount(state.fileList) <= item.iItem) {
+        ListView_InsertItem(state.fileList, &item);
+    } else {
+        ListView_SetItem(state.fileList, &item);
+    }
+    for (int column = 1; column < static_cast<int>(text.size()); ++column) {
+        ListView_SetItemText(state.fileList, static_cast<int>(index), column,
+            const_cast<LPWSTR>(text[static_cast<std::size_t>(column)].c_str()));
+    }
+}
+
+void UpdateEmptyState(DialogState& state) {
+    if (!state.emptyLabel) return;
+    ShowWindow(state.emptyLabel, state.rows.empty() ? SW_SHOW : SW_HIDE);
+    if (state.fileList) ShowWindow(state.fileList, SW_SHOW);
+}
+
+void RebuildList(DialogState& state) {
+    if (!state.fileList) return;
+    ListView_DeleteAllItems(state.fileList);
+    for (std::size_t i = 0; i < state.rows.size(); ++i) UpdateListItem(state, i);
+    UpdateEmptyState(state);
+}
+
+void UpdateSummary(DialogState& state) {
+    std::size_t completed = 0u;
+    std::size_t failed = 0u;
+    std::size_t cancelled = 0u;
+    for (const auto& row : state.rows) {
+        if (row.stage == RowStage::Completed) ++completed;
+        else if (row.stage == RowStage::Failed) ++failed;
+        else if (row.stage == RowStage::Cancelled) ++cancelled;
+    }
+    const std::size_t total = state.rows.size();
+    const std::size_t pending = total >= completed + failed + cancelled
+        ? total - completed - failed - cancelled : 0u;
+    std::wstring summary = L"共 " + std::to_wstring(total) + L" 项；已完成 " +
+        std::to_wstring(completed) + L"；失败 " + std::to_wstring(failed) +
+        L"；已取消 " + std::to_wstring(cancelled) + L"；待处理 " +
+        std::to_wstring(pending);
+    if (state.workerBusy && state.cancelRequested.load(std::memory_order_acquire)) {
+        summary += L"（正在取消剩余任务；已完成文件保留）";
+    } else if (state.workerBusy) {
+        summary += L"（正在后台处理）";
+    }
+    SetWindowTextSafe(state.summary, summary);
+    if (state.progress) {
+        const int totalProgress = static_cast<int>(std::min<std::size_t>(
+            state.progressTotal, static_cast<std::size_t>(INT_MAX)));
+        const int completedProgress = static_cast<int>(std::min<std::size_t>(
+            state.progressCompleted, static_cast<std::size_t>(INT_MAX)));
+        SendMessageW(state.progress, PBM_SETRANGE32, 0, std::max(1, totalProgress));
+        SendMessageW(state.progress, PBM_SETPOS,
+            std::min(completedProgress, std::max(1, totalProgress)), 0);
+    }
+}
+
+void SetBusyControls(DialogState& state) {
+    const BOOL enabled = state.workerBusy || state.closePending ? FALSE : TRUE;
+    const bool acceptsDrops = (GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0;
+    if (acceptsDrops != (enabled != FALSE)) DragAcceptFiles(state.hwnd, enabled);
+    for (HWND control : {state.formatCombo, state.qualityEdit, state.maxLongEdgeEdit,
+                         state.outputDirectoryEdit, state.browseOutputButton,
+                         state.addButton, state.removeButton, state.clearButton}) {
+        if (control) EnableWindow(control, enabled);
+    }
+    if (state.options.psdAutoExport) {
+        for (HWND control : {state.formatCombo, state.maxLongEdgeEdit,
+                state.outputDirectoryEdit, state.browseOutputButton, state.addButton,
+                state.removeButton, state.clearButton}) {
+            if (control) EnableWindow(control, FALSE);
+        }
+        DragAcceptFiles(state.hwnd, FALSE);
+    }
+    if (state.startButton) {
+        const bool canStart = !state.rows.empty() && !state.workerBusy && !state.closePending;
+        EnableWindow(state.startButton, canStart ? TRUE : FALSE);
+        bool attempted = false;
+        for (const auto& row : state.rows) attempted = attempted || row.conversionAttempted;
+        SetWindowTextSafe(state.startButton, attempted ? L"重试未成功项目" : L"开始转换");
+    }
+    if (state.cancelButton) {
+        EnableWindow(state.cancelButton, state.workerBusy && !state.closePending &&
+            !state.cancelRequested.load(std::memory_order_acquire) ? TRUE : FALSE);
+        if (!state.workerBusy) SetWindowTextSafe(state.cancelButton, L"取消剩余任务");
+    }
+    if (state.closeButton) EnableWindow(state.closeButton, TRUE);
+    if (state.qualityLabel) {
+        const BOOL qualityEnabled = !state.options.psdAutoExport && !state.workerBusy &&
+            SelectedFormat(state) == BatchConversionFormat::Jpeg ? TRUE : FALSE;
+        EnableWindow(state.qualityLabel, qualityEnabled);
+        if (state.qualityEdit) EnableWindow(state.qualityEdit, qualityEnabled);
+    }
+    if (state.qualitySuffix) {
+        EnableWindow(state.qualitySuffix,
+            !state.options.psdAutoExport && !state.workerBusy && SelectedFormat(state) == BatchConversionFormat::Jpeg);
+    }
+    if (state.alphaNotice) {
+        const bool jpeg = SelectedFormat(state) == BatchConversionFormat::Jpeg;
+        SetWindowTextSafe(state.alphaNotice, state.options.psdAutoExport
+            ? L"透明图导出 PNG，否则 JPG；原尺寸；保存到源文件夹；重名自动编号"
+            : jpeg
+            ? L"JPG 透明区域将以白底处理；保留原图"
+            : L"无损编码；保留原图；重名自动编号");
+        ShowWindow(state.alphaNotice, SW_SHOW);
+    }
+    if (state.hoveredControl && !IsWindowEnabled(state.hoveredControl)) {
+        const HWND previous = state.hoveredControl;
+        state.hoveredControl = nullptr;
+        InvalidateRect(previous, nullptr, FALSE);
+    }
+}
+
+void SetFontForControl(DialogState& state, HWND control) {
+    if (control && state.font) SendMessageW(control, WM_SETFONT,
+        reinterpret_cast<WPARAM>(state.font), TRUE);
+}
+
+void RecreateFont(DialogState& state) {
+    if (state.font) DeleteObject(state.font);
+    if (state.emphasisFont) DeleteObject(state.emphasisFont);
+    if (state.titleFont) DeleteObject(state.titleFont);
+    state.font = CreateFontW(
+        -MulDiv(qiewer::editorshell::kBodyFontLogicalPx, static_cast<int>(state.dpi), 96),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    state.emphasisFont = CreateFontW(
+        -MulDiv(qiewer::editorshell::kBodyFontLogicalPx, static_cast<int>(state.dpi), 96),
+        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    state.titleFont = CreateFontW(
+        -MulDiv(14, static_cast<int>(std::max<UINT>(96u, state.dpi)), 72),
+        0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable Display");
+    for (HWND control : {
+             state.formatLabel, state.formatCombo, state.qualityLabel, state.qualityEdit,
+             state.qualitySuffix, state.maxLongEdgeLabel, state.maxLongEdgeEdit,
+             state.maxLongEdgeSuffix, state.outputLabel, state.outputDirectoryEdit,
+             state.browseOutputButton, state.addButton, state.removeButton, state.clearButton,
+             state.alphaNotice, state.fileList, state.emptyLabel, state.progress, state.summary,
+             state.startButton, state.cancelButton, state.closeButton}) {
+        SetFontForControl(state, control);
+    }
+    if (state.emphasisFont && state.fileList) {
+        const HWND header = ListView_GetHeader(state.fileList);
+        if (header) SendMessageW(header, WM_SETFONT,
+            reinterpret_cast<WPARAM>(state.emphasisFont), TRUE);
+    }
+}
+
+void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
+    if (!state.hwnd) return;
+    const int margin = Scale(state, 16);
+    const int gap = Scale(state, 12);
+    const int controlHeight = Scale(state, 30);
+    const int buttonHeight = Scale(state, 32);
+    const int width = std::max(0, clientWidth - margin * 2);
+    const int cardRight = margin + width;
+    const int settingsHeight = Scale(state, 170);
+    const int footerHeight = Scale(state, 86);
+    const int settingsTop = margin;
+    const int settingsBottom = settingsTop + settingsHeight;
+    const int taskTop = settingsBottom + gap;
+    const int footerTop = std::max(taskTop + Scale(state, 140),
+        clientHeight - margin - footerHeight);
+    const int taskBottom = std::max(taskTop + Scale(state, 120), footerTop - gap);
+
+    state.settingsCard = {margin, settingsTop, cardRight, settingsBottom};
+    state.taskCard = {margin, taskTop, cardRight, taskBottom};
+    state.footerCard = {margin, footerTop, cardRight,
+        std::max(footerTop + Scale(state, 60), clientHeight - margin)};
+
+    const int contentLeft = margin + Scale(state, 16);
+    const int contentRight = cardRight - Scale(state, 16);
+    const int row1 = settingsTop + Scale(state, 48);
+    const int row2 = row1 + controlHeight + Scale(state, 8);
+    const int row3 = row2 + controlHeight + Scale(state, 8);
+
+    const int formatLabelWidth = Scale(state, 42);
+    SetWindowPos(state.formatLabel, nullptr, contentLeft, row1, formatLabelWidth, controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.formatCombo, nullptr, contentLeft + formatLabelWidth, row1,
+        Scale(state, 120), Scale(state, 200), SWP_NOZORDER | SWP_NOACTIVATE);
+    int x = contentLeft + formatLabelWidth + Scale(state, 136);
+    SetWindowPos(state.qualityLabel, nullptr, x, row1, Scale(state, 42), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 42);
+    SetWindowPos(state.qualityEdit, nullptr, x, row1, Scale(state, 56), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 62);
+    SetWindowPos(state.qualitySuffix, nullptr, x, row1, Scale(state, 20), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 38);
+    SetWindowPos(state.maxLongEdgeLabel, nullptr, x, row1, Scale(state, 60), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 60);
+    SetWindowPos(state.maxLongEdgeEdit, nullptr, x, row1, Scale(state, 82), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 88);
+    SetWindowPos(state.maxLongEdgeSuffix, nullptr, x, row1,
+        std::max(Scale(state, 80), contentRight - x), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const int outputLabelWidth = Scale(state, 64);
+    const int browseWidth = Scale(state, 72);
+    SetWindowPos(state.outputLabel, nullptr, contentLeft, row2, outputLabelWidth, controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    const int outputX = contentLeft + outputLabelWidth;
+    const int outputWidth = std::max(Scale(state, 140),
+        contentRight - outputX - browseWidth - gap);
+    SetWindowPos(state.outputDirectoryEdit, nullptr, outputX, row2, outputWidth, controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.browseOutputButton, nullptr, outputX + outputWidth + gap, row2,
+        browseWidth, controlHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const int addWidth = Scale(state, 108);
+    const int removeWidth = Scale(state, 108);
+    const int clearWidth = Scale(state, 72);
+    SetWindowPos(state.addButton, nullptr, contentLeft, row3, addWidth, buttonHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.removeButton, nullptr, contentLeft + addWidth + Scale(state, 10), row3,
+        removeWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.clearButton, nullptr,
+        contentLeft + addWidth + removeWidth + Scale(state, 20), row3,
+        clearWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    const int noticeX = contentLeft + addWidth + removeWidth + clearWidth + Scale(state, 32);
+    SetWindowPos(state.alphaNotice, nullptr, noticeX, row3,
+        std::max(0, contentRight - noticeX), buttonHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const int listLeft = margin + Scale(state, 12);
+    const int listTop = taskTop + Scale(state, 46);
+    const int listRight = cardRight - Scale(state, 12);
+    const int listBottom = std::max(listTop + Scale(state, 80), taskBottom - Scale(state, 12));
+    state.listRect = {listLeft, listTop, listRight, listBottom};
+    SetWindowPos(state.fileList, nullptr, listLeft, listTop,
+        std::max(0, listRight - listLeft), std::max(0, listBottom - listTop),
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    const int headerHeight = Scale(state, 32);
+    SetWindowPos(state.emptyLabel, nullptr, listLeft + Scale(state, 12),
+        listTop + headerHeight, std::max(0, listRight - listLeft - Scale(state, 24)),
+        std::max(0, listBottom - listTop - headerHeight - Scale(state, 8)),
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    LayoutColumns(state, std::max(0, listRight - listLeft));
+    SetRoundedWindowRegion(state.fileList, listRight - listLeft, listBottom - listTop,
+        Scale(state, kListRadiusLogical));
+    for (HWND control : {state.formatCombo, state.qualityEdit, state.maxLongEdgeEdit,
+                         state.outputDirectoryEdit}) {
+        RECT bounds{};
+        if (control && GetWindowRect(control, &bounds)) {
+            const int controlWidth = bounds.right - bounds.left;
+            const int controlHeightPixels = bounds.bottom - bounds.top;
+            SetRoundedWindowRegion(control, controlWidth, controlHeightPixels,
+                Scale(state, kControlRadiusLogical));
+            if (control != state.formatCombo) SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    const int footerY = footerTop + Scale(state, 16);
+    const int closeWidth = Scale(state, 76);
+    const int cancelWidth = Scale(state, 100);
+    const int startWidth = Scale(state, 132);
+    const int buttonsX = std::max(contentLeft + Scale(state, 330),
+        cardRight - Scale(state, 16) - closeWidth - gap - cancelWidth - gap - startWidth);
+    SetWindowPos(state.summary, nullptr, contentLeft, footerY,
+        std::max(Scale(state, 220), buttonsX - contentLeft - gap), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.startButton, nullptr, buttonsX, footerY, startWidth, buttonHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.cancelButton, nullptr, buttonsX + startWidth + gap, footerY,
+        cancelWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(state.closeButton, nullptr,
+        buttonsX + startWidth + gap + cancelWidth + gap, footerY,
+        closeWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+    const int progressX = contentLeft;
+    const int progressWidth = std::max(Scale(state, 180), buttonsX - contentLeft - gap);
+    SetWindowPos(state.progress, nullptr, progressX, footerTop + Scale(state, 56),
+        progressWidth, Scale(state, 10), SWP_NOZORDER | SWP_NOACTIVATE);
+    SendMessageW(state.progress, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(kAccentColor));
+    SendMessageW(state.progress, PBM_SETBKCOLOR, 0, static_cast<LPARAM>(RGB(235, 235, 235)));
+    // Resizing changes every rounded card's bounds. The window class does not
+    // request CS_HREDRAW/CS_VREDRAW, so invalidate the parent chrome explicitly;
+    // repainting only newly exposed pixels leaves the previous card edges behind.
+    InvalidateRect(state.hwnd, nullptr, FALSE);
+}
+
+void PushEvent(DialogState& state, UiEvent event) {
+    std::lock_guard<std::mutex> lock(state.eventMutex);
+    state.events.emplace_back(std::move(event));
+}
+
+BatchConversionPreview MakeInspectFailure(const std::wstring& message) {
+    BatchConversionPreview result;
+    result.error = message;
+    return result;
+}
+
+BatchConversionResult MakeConvertFailure(const std::wstring& message, bool cancelled = false) {
+    BatchConversionResult result;
+    result.error = message;
+    result.cancelled = cancelled;
+    return result;
+}
+
+void RunWorker(DialogState* state, std::uint64_t runId, WorkerMode mode,
+               BatchConversionOptions options, BatchConversionCallbacks callbacks,
+               std::vector<WorkerTask> tasks) {
+    const BatchConversionCancellationProbe shouldCancel = [state]() {
+        return state->cancelRequested.load(std::memory_order_acquire);
+    };
+    for (const WorkerTask& task : tasks) {
+        // Cancellation retires work that has not started. A callback already
+        // submitted may still settle and publish its result; the next task is
+        // never started after this check.
+        if (shouldCancel()) break;
+        if (task.inspect) {
+            UiEvent started;
+            started.kind = UiEventKind::InspectStarted;
+            started.runId = runId;
+            started.rowId = task.rowId;
+            PushEvent(*state, std::move(started));
+            BatchConversionPreview preview;
+            try {
+                preview = callbacks.inspect
+                    ? callbacks.inspect(task.path, shouldCancel)
+                    : MakeInspectFailure(L"未提供图片检查回调。");
+            } catch (...) {
+                preview = MakeInspectFailure(L"检查图片时发生异常。");
+            }
+            UiEvent completed;
+            completed.kind = UiEventKind::InspectCompleted;
+            completed.runId = runId;
+            completed.rowId = task.rowId;
+            completed.preview = std::move(preview);
+            PushEvent(*state, std::move(completed));
+            if (shouldCancel()) break;
+        }
+        if (task.convert) {
+            if (shouldCancel()) break;
+            UiEvent started;
+            started.kind = UiEventKind::ConvertStarted;
+            started.runId = runId;
+            started.rowId = task.rowId;
+            PushEvent(*state, std::move(started));
+            BatchConversionResult result;
+            try {
+                result = callbacks.convert
+                    ? callbacks.convert(task.path, options, shouldCancel)
+                    : MakeConvertFailure(L"未提供图片转换回调。");
+            } catch (...) {
+                result = MakeConvertFailure(L"转换图片时发生异常。");
+            }
+            UiEvent completed;
+            completed.kind = UiEventKind::ConvertCompleted;
+            completed.runId = runId;
+            completed.rowId = task.rowId;
+            completed.result = std::move(result);
+            PushEvent(*state, std::move(completed));
+        }
+    }
+    UiEvent finished;
+    finished.kind = UiEventKind::WorkerFinished;
+    finished.runId = runId;
+    finished.rowId = static_cast<std::uint64_t>(mode);
+    PushEvent(*state, std::move(finished));
+    state->workerDone.store(true, std::memory_order_release);
+}
+
+void SetListThumbnail(DialogState& state, BatchRow& row) {
+    if (!state.imageList || row.imageIndex < 0) return;
+    HBITMAP bitmap = row.preview.thumbnail;
+    HBITMAP placeholder = nullptr;
+    if (!bitmap) {
+        placeholder = CreatePlaceholderBitmap(std::max(32, Scale(state, kThumbnailLogicalSize)));
+        bitmap = placeholder;
+    }
+    // The callback returns a small source bitmap. Fit it into the DPI-sized
+    // square instead of leaving a 64px image in the corner at 150/200% DPI.
+    const int side = std::max(32, Scale(state, kThumbnailLogicalSize));
+    HBITMAP fitted = CreatePlaceholderBitmap(side);
+    BITMAP source{};
+    if (bitmap && fitted && GetObjectW(bitmap, sizeof(source), &source) &&
+        source.bmWidth > 0 && source.bmHeight > 0) {
+        HDC destinationDc = CreateCompatibleDC(nullptr);
+        HDC sourceDc = CreateCompatibleDC(nullptr);
+        if (destinationDc && sourceDc) {
+            const HGDIOBJ oldDestination = SelectObject(destinationDc, fitted);
+            const HGDIOBJ oldSource = SelectObject(sourceDc, bitmap);
+            const double factor = static_cast<double>(side - 4) /
+                static_cast<double>(std::max(source.bmWidth, source.bmHeight));
+            const int width = std::max(1, static_cast<int>(source.bmWidth * factor));
+            const int height = std::max(1, static_cast<int>(source.bmHeight * factor));
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            AlphaBlend(destinationDc, (side - width) / 2, (side - height) / 2,
+                width, height, sourceDc, 0, 0, source.bmWidth, source.bmHeight, blend);
+            SelectObject(sourceDc, oldSource);
+            SelectObject(destinationDc, oldDestination);
+        }
+        if (sourceDc) DeleteDC(sourceDc);
+        if (destinationDc) DeleteDC(destinationDc);
+    }
+    if (fitted) {
+        ImageList_Replace(state.imageList, row.imageIndex, fitted, nullptr);
+        DeleteObject(fitted);
+    } else if (bitmap) ImageList_Replace(state.imageList, row.imageIndex, bitmap, nullptr);
+    if (placeholder) DeleteObject(placeholder);
+}
+
+void ApplyPreview(DialogState& state, BatchRow& row, BatchConversionPreview preview) {
+    DestroyPreview(row.preview);
+    row.preview = std::move(preview);
+    row.inspectionFinished = true;
+    row.stage = RowStage::Ready;
+    SetListThumbnail(state, row);
+}
+
+void MarkPendingCancelled(DialogState& state) {
+    for (const std::uint64_t id : state.activeTaskIds) {
+        BatchRow* row = FindRow(state, id);
+        if (!row || row->stage == RowStage::Completed || row->stage == RowStage::Failed ||
+            row->stage == RowStage::Cancelled) continue;
+        row->stage = RowStage::Cancelled;
+        ++state.progressCompleted;
+        const auto index = static_cast<std::size_t>(row - state.rows.data());
+        UpdateListItem(state, index);
+    }
+}
+
+void DrainEvents(DialogState& state) {
+    std::deque<UiEvent> events;
+    {
+        std::lock_guard<std::mutex> lock(state.eventMutex);
+        events.swap(state.events);
+    }
+    for (auto& event : events) {
+        if (event.runId != state.activeRunId) {
+            DestroyPreview(event.preview);
+            continue;
+        }
+        if (event.kind == UiEventKind::WorkerFinished) {
+            state.workerFinishSeen = true;
+            continue;
+        }
+        BatchRow* row = FindRow(state, event.rowId);
+        if (!row) {
+            DestroyPreview(event.preview);
+            continue;
+        }
+        const auto index = static_cast<std::size_t>(row - state.rows.data());
+        switch (event.kind) {
+            case UiEventKind::InspectStarted:
+                row->stage = RowStage::Inspecting;
+                UpdateListItem(state, index);
+                break;
+            case UiEventKind::InspectCompleted:
+                ApplyPreview(state, *row, std::move(event.preview));
+                UpdateListItem(state, index);
+                break;
+            case UiEventKind::ConvertStarted:
+                row->stage = RowStage::Converting;
+                row->conversionAttempted = true;
+                UpdateListItem(state, index);
+                break;
+            case UiEventKind::ConvertCompleted:
+                row->result = std::move(event.result);
+                if (row->result.success) row->stage = RowStage::Completed;
+                else if (row->result.cancelled) row->stage = RowStage::Cancelled;
+                else row->stage = RowStage::Failed;
+                ++state.progressCompleted;
+                UpdateListItem(state, index);
+                break;
+            case UiEventKind::WorkerFinished:
+                break;
+        }
+    }
+    UpdateSummary(state);
+}
+
+void HandleOptionChange(DialogState& state);
+
+void ReapWorkerIfReady(DialogState& state) {
+    if (!state.worker.joinable() || !state.workerDone.load(std::memory_order_acquire) ||
+        !state.workerFinishSeen) return;
+    const bool wasCancelled = state.cancelRequested.load(std::memory_order_acquire);
+    state.worker.join();
+    state.workerBusy = false;
+    state.workerFinishSeen = false;
+    if (wasCancelled) MarkPendingCancelled(state);
+    state.cancelRequested.store(false, std::memory_order_release);
+    if (state.closePending) {
+        state.activeTaskIds.clear();
+        UpdateSummary(state);
+        if (state.hwnd && IsWindow(state.hwnd)) DestroyWindow(state.hwnd);
+        return;
+    }
+    state.activeTaskIds.clear();
+    if (wasCancelled) state.suppressAutomaticInspection = true;
+    // A synthetic edit/drop or a shell dialog can still deliver an option
+    // notification while controls are disabled.  Reconcile those values only
+    // after the worker has stopped so old target data cannot remain visible.
+    HandleOptionChange(state);
+    UpdateSummary(state);
+    SetBusyControls(state);
+    if (state.workerMode == WorkerMode::Inspect) {
+        // An item may have been added between inspection batches.  The normal
+        // UI path keeps controls disabled while a batch is running, but this
+        // also makes the helper safe for programmatic additions.
+        bool pendingInspection = false;
+        for (const auto& row : state.rows) {
+            pendingInspection |= !row.inspectionFinished && row.stage != RowStage::Cancelled;
+        }
+        if (pendingInspection && state.hwnd) {
+            // StartPendingInspection is called from the timer after this
+            // function returns, avoiding recursive worker creation here.
+            SetTimer(state.hwnd, kUiTimer, kUiTimerPeriodMs, nullptr);
+        }
+    }
+}
+
+void StartWorker(DialogState& state, WorkerMode mode, std::vector<WorkerTask> tasks) {
+    if (tasks.empty() || state.workerBusy || state.closePending) return;
+    if (state.worker.joinable()) {
+        if (!state.workerDone.load(std::memory_order_acquire)) return;
+        state.worker.join();
+        state.workerDone.store(false, std::memory_order_release);
+    }
+    state.workerMode = mode;
+    state.workerBusy = true;
+    state.workerFinishSeen = false;
+    state.cancelRequested.store(false, std::memory_order_release);
+    state.activeRunId += 1u;
+    if (state.activeRunId == 0u) state.activeRunId = 1u;
+    state.activeTaskIds.clear();
+    for (const auto& task : tasks) state.activeTaskIds.push_back(task.rowId);
+    state.progressTotal = mode == WorkerMode::Convert ? tasks.size() : 0u;
+    state.progressCompleted = 0u;
+    const std::uint64_t runId = state.activeRunId;
+    const BatchConversionOptions options = state.options;
+    const BatchConversionCallbacks callbacks = state.callbacks;
+    state.workerDone.store(false, std::memory_order_release);
+    state.worker = std::thread([&state, runId, mode, options, callbacks = std::move(callbacks),
+                                tasks = std::move(tasks)]() mutable {
+        RunWorker(&state, runId, mode, options, std::move(callbacks), std::move(tasks));
+    });
+    SetWindowTextSafe(state.cancelButton, L"取消剩余任务");
+    SetBusyControls(state);
+    UpdateSummary(state);
+}
+
+void StartPendingInspection(DialogState& state) {
+    if (state.workerBusy || state.closePending || state.suppressAutomaticInspection) return;
+    std::vector<WorkerTask> tasks;
+    for (const auto& row : state.rows) {
+        if (!row.inspectionFinished && row.stage != RowStage::Cancelled) {
+            tasks.push_back({row.id, row.path, true, false});
+        }
+    }
+    StartWorker(state, WorkerMode::Inspect, std::move(tasks));
+}
+
+void InvalidateTargetResults(DialogState& state) {
+    for (std::size_t i = 0; i < state.rows.size(); ++i) {
+        BatchRow& row = state.rows[i];
+        row.result = {};
+        row.conversionAttempted = false;
+        if (row.inspectionFinished) row.stage = RowStage::Ready;
+        else row.stage = RowStage::WaitingInspection;
+        UpdateListItem(state, i);
+    }
+    state.hasRun = false;
+    UpdateSummary(state);
+    SetBusyControls(state);
+}
+
+void HandleOptionChange(DialogState& state) {
+    if (state.suppressOptionChange || state.workerBusy) return;
+    BatchConversionOptions next;
+    if (!ReadOptions(state, next, nullptr)) return;
+    const bool changed = next.format != state.options.format || next.quality != state.options.quality ||
+        next.maxLongEdge != state.options.maxLongEdge ||
+        next.outputDirectory != state.options.outputDirectory;
+    state.options = std::move(next);
+    if (changed) InvalidateTargetResults(state);
+    SetBusyControls(state);
+}
+
+void StartConversion(DialogState& state) {
+    if (state.workerBusy || state.rows.empty()) return;
+    BatchConversionOptions options;
+    std::wstring error;
+    if (!ReadOptions(state, options, &error)) {
+        MessageBoxW(state.hwnd, error.c_str(), L"批量格式转换", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    state.options = std::move(options);
+    std::vector<WorkerTask> tasks;
+    for (const auto& row : state.rows) {
+        if (row.stage == RowStage::Completed) continue;
+        tasks.push_back({row.id, row.path, !row.inspectionFinished, true});
+    }
+    if (tasks.empty()) {
+        MessageBoxW(state.hwnd, L"所有项目都已成功转换。", L"批量格式转换",
+            MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    state.hasRun = true;
+    state.suppressAutomaticInspection = false;
+    StartWorker(state, WorkerMode::Convert, std::move(tasks));
+}
+
+void CancelWorker(DialogState& state) {
+    if (!state.workerBusy) return;
+    state.cancelRequested.store(true, std::memory_order_release);
+    if (state.cancelButton) {
+        EnableWindow(state.cancelButton, FALSE);
+        SetWindowTextSafe(state.cancelButton, L"正在取消剩余…");
+    }
+    UpdateSummary(state);
+}
+
+void RequestClose(DialogState& state) {
+    if (state.workerBusy) {
+        state.closePending = true;
+        CancelWorker(state);
+        SetWindowTextSafe(state.closeButton, L"等待取消…");
+        SetBusyControls(state);
+        return;
+    }
+    if (state.hwnd && IsWindow(state.hwnd)) DestroyWindow(state.hwnd);
+}
+
+bool AddPaths(DialogState& state, const std::vector<std::wstring>& paths) {
+    if (state.workerBusy || state.closePending) return false;
+    bool added = false;
+    for (const auto& path : paths) {
+        if (path.empty()) continue;
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        const std::wstring key = CanonicalPathKey(path);
+        if (key.empty() || !state.pathKeys.insert(key).second) continue;
+        BatchRow row;
+        row.id = state.nextRowId++;
+        if (row.id == 0u) row.id = state.nextRowId++;
+        row.path = path;
+        row.stage = RowStage::WaitingInspection;
+        state.rows.emplace_back(std::move(row));
+        added = true;
+    }
+    if (added) {
+        state.suppressAutomaticInspection = false;
+        RebuildImageList(state);
+        RebuildList(state);
+        UpdateSummary(state);
+        if (!state.options.psdAutoExport) StartPendingInspection(state);
+        SetBusyControls(state);
+    }
+    return added;
+}
+
+void RemoveSelected(DialogState& state) {
+    if (state.workerBusy || !state.fileList) return;
+    std::vector<std::size_t> selected;
+    for (int index = -1;;) {
+        index = ListView_GetNextItem(state.fileList, index, LVNI_SELECTED);
+        if (index < 0) break;
+        if (static_cast<std::size_t>(index) < state.rows.size()) selected.push_back(static_cast<std::size_t>(index));
+    }
+    if (selected.empty()) return;
+    std::sort(selected.rbegin(), selected.rend());
+    for (const std::size_t index : selected) {
+        if (index >= state.rows.size()) continue;
+        state.pathKeys.erase(CanonicalPathKey(state.rows[index].path));
+        DestroyRow(state.rows[index]);
+        state.rows.erase(state.rows.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+    RebuildImageList(state);
+    RebuildList(state);
+    UpdateSummary(state);
+    SetBusyControls(state);
+}
+
+void ClearRows(DialogState& state) {
+    if (state.workerBusy) return;
+    for (auto& row : state.rows) DestroyRow(row);
+    state.rows.clear();
+    state.pathKeys.clear();
+    RebuildImageList(state);
+    RebuildList(state);
+    UpdateSummary(state);
+    SetBusyControls(state);
+}
+
+void BrowseOutputDirectory(DialogState& state) {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize = apartment == S_OK || apartment == S_FALSE;
+    BROWSEINFOW browse{};
+    browse.hwndOwner = state.hwnd;
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    browse.lpszTitle = L"选择输出目录（留空则使用源文件目录）";
+    PIDLIST_ABSOLUTE item = SHBrowseForFolderW(&browse);
+    if (!item) {
+        if (uninitialize) CoUninitialize();
+        return;
+    }
+    wchar_t path[MAX_PATH]{};
+    if (SHGetPathFromIDListW(item, path)) {
+        SetWindowTextSafe(state.outputDirectoryEdit, path);
+        HandleOptionChange(state);
+    }
+    CoTaskMemFree(item);
+    if (uninitialize) CoUninitialize();
+}
+
+void PickInputFiles(DialogState& state) {
+    std::vector<wchar_t> buffer(32768, L'\0');
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = state.hwnd;
+    // Admission belongs to the existing decoder; a second extension whitelist
+    // here would hide formats that decoder updates already support.
+    dialog.lpstrFilter = L"所有文件（可添加图片）\0*.*\0\0";
+    dialog.lpstrFile = buffer.data();
+    dialog.nMaxFile = static_cast<DWORD>(buffer.size());
+    dialog.Flags = OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST |
+        OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    dialog.lpstrTitle = L"添加图片";
+    if (!GetOpenFileNameW(&dialog)) return;
+    std::vector<std::wstring> paths;
+    const wchar_t* cursor = buffer.data();
+    std::wstring first(cursor);
+    cursor += first.size() + 1u;
+    if (*cursor == L'\0') {
+        paths.push_back(std::move(first));
+    } else {
+        while (*cursor) {
+            std::wstring full = first;
+            if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+            full += cursor;
+            paths.push_back(std::move(full));
+            cursor += wcslen(cursor) + 1u;
+        }
+    }
+    AddPaths(state, paths);
+}
+
+void HandleDropFiles(DialogState& state, HDROP drop) {
+    const UINT count = DragQueryFileW(drop, 0xffffffffu, nullptr, 0);
+    std::vector<std::wstring> paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        std::wstring path(static_cast<std::size_t>(length) + 1u, L'\0');
+        DragQueryFileW(drop, i, path.data(), length + 1u);
+        path.resize(length);
+        paths.emplace_back(std::move(path));
+    }
+    DragFinish(drop);
+    AddPaths(state, paths);
+}
+
+void HandleDpiChanged(DialogState& state, WPARAM wParam, LPARAM lParam) {
+    state.dpi = std::max<UINT>(96u, HIWORD(wParam));
+    const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+    if (suggested) SetWindowPos(state.hwnd, nullptr, suggested->left, suggested->top,
+        suggested->right - suggested->left, suggested->bottom - suggested->top,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    RecreateFont(state);
+    RebuildImageList(state);
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    LayoutControls(state, client.right - client.left, client.bottom - client.top);
+    RebuildList(state);
+}
+
+HWND CreateLabel(DialogState& state, const wchar_t* text, DWORD style = SS_LEFT) {
+    HWND label = CreateWindowExW(0, L"STATIC", text,
+        WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | style,
+        0, 0, 0, 0, state.hwnd, nullptr, state.instance, nullptr);
+    SetFontForControl(state, label);
+    return label;
+}
+
+HWND CreateButton(DialogState& state, const wchar_t* text, UINT id, DWORD style = 0) {
+    const DWORD buttonStyle = (style & ~BS_TYPEMASK) | BS_OWNERDRAW;
+    HWND button = CreateWindowExW(0, L"BUTTON", text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | buttonStyle,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), state.instance, nullptr);
+    SetFontForControl(state, button);
+    if (button) SetWindowSubclass(button, BatchButtonSubclassProc, 1u,
+        reinterpret_cast<DWORD_PTR>(&state));
+    return button;
+}
+
+void CreateControls(DialogState& state) {
+    state.background = CreateSolidBrush(kCanvasColor);
+    state.cardBackground = CreateSolidBrush(kCardColor);
+    RecreateFont(state);
+    state.formatLabel = CreateLabel(state, L"格式");
+    state.formatCombo = CreateWindowExW(0, WC_COMBOBOXW, nullptr,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kFormatCombo)), state.instance, nullptr);
+    for (const auto& info : kBatchConversionFormats) {
+        const LRESULT index = SendMessageW(state.formatCombo, CB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(info.label));
+        SendMessageW(state.formatCombo, CB_SETITEMDATA, static_cast<WPARAM>(index),
+            static_cast<LPARAM>(info.format));
+    }
+    SendMessageW(state.formatCombo, CB_SETCURSEL, 0, 0);
+    if (state.options.psdAutoExport) {
+        SendMessageW(state.formatCombo, CB_RESETCONTENT, 0, 0);
+        SendMessageW(state.formatCombo, CB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(L"PNG / JPG（自动）"));
+        SendMessageW(state.formatCombo, CB_SETCURSEL, 0, 0);
+    }
+    SendMessageW(state.formatCombo, CB_SETMINVISIBLE, kBatchConversionFormats.size(), 0);
+    state.qualityLabel = CreateLabel(state, L"质量");
+    state.qualityEdit = CreateWindowExW(0, L"EDIT", L"95",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kQualityEdit)), state.instance, nullptr);
+    state.qualitySuffix = CreateLabel(state, L"%");
+    state.maxLongEdgeLabel = CreateLabel(state, L"最长边");
+    state.maxLongEdgeEdit = CreateWindowExW(0, L"EDIT", L"0",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxLongEdgeEdit)), state.instance, nullptr);
+    state.maxLongEdgeSuffix = CreateLabel(state, L"px（0 = 原尺寸）");
+    state.outputLabel = CreateLabel(state, L"输出目录");
+    state.outputDirectoryEdit = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kOutputDirectoryEdit)), state.instance, nullptr);
+    for (HWND input : {state.qualityEdit, state.maxLongEdgeEdit, state.outputDirectoryEdit})
+        if (input) SetWindowSubclass(input, BatchEditSubclassProc, 1u, reinterpret_cast<DWORD_PTR>(&state));
+    SendMessageW(state.outputDirectoryEdit, EM_SETCUEBANNER, TRUE,
+        reinterpret_cast<LPARAM>(L"留空：保存到原文件夹，保留原图"));
+    state.browseOutputButton = CreateButton(state, L"浏览…", kBrowseOutputButton);
+    state.addButton = CreateButton(state, L"添加图片…", kAddButton);
+    state.removeButton = CreateButton(state, L"移除选中", kRemoveButton);
+    state.clearButton = CreateButton(state, L"清空", kClearButton);
+    state.alphaNotice = CreateLabel(state, L"JPG 透明区域将以白底处理", SS_LEFT);
+    SetWindowLongPtrW(state.alphaNotice, GWLP_ID, kAlphaNotice);
+    state.fileList = CreateWindowExW(0, WC_LISTVIEWW, nullptr,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kFileList)), state.instance, nullptr);
+    if (state.fileList) {
+        ListView_SetExtendedListViewStyle(state.fileList,
+            LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER |
+            LVS_EX_LABELTIP | LVS_EX_INFOTIP);
+        ListView_SetBkColor(state.fileList, kCardColor);
+        ListView_SetTextBkColor(state.fileList, kCardColor);
+        ListView_SetTextColor(state.fileList, kTextColor);
+        AddListColumns(state);
+    }
+    state.emptyLabel = CreateLabel(state,
+        L"还没有图片。点击“添加图片…”或把图片拖到此窗口。", SS_CENTER);
+    state.progress = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+        WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kProgress)), state.instance, nullptr);
+    SetWindowTheme(state.progress, L"", L"");
+    state.summary = CreateLabel(state, L"共 0 项", SS_LEFT);
+    SetWindowLongPtrW(state.summary, GWLP_ID, kSummary);
+    state.startButton = CreateButton(state, L"开始转换", kStartButton, BS_DEFPUSHBUTTON);
+    state.cancelButton = CreateButton(state, L"取消剩余任务", kCancelButton);
+    state.closeButton = CreateButton(state, L"关闭", kCloseButton);
+    RecreateFont(state);
+    RebuildImageList(state);
+    SetWindowTextSafe(state.qualityEdit, L"95");
+    SetWindowTextSafe(state.maxLongEdgeEdit, L"0");
+    UpdateEmptyState(state);
+    SetBusyControls(state);
+}
+
+bool DrawBatchButton(DialogState& state, const DRAWITEMSTRUCT& draw) {
+    if (!draw.hwndItem || !IsBatchButton(state, draw.hwndItem) || !draw.hDC) return false;
+    RECT button = draw.rcItem;
+    InflateRect(&button, -Scale(state, 1), -Scale(state, 1));
+    const bool primary = draw.CtlID == kStartButton;
+    const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
+    const bool hovered = state.hoveredControl == draw.hwndItem;
+    COLORREF fillColor = primary ? kAccentColor : kCardColor;
+    if (primary) {
+        fillColor = disabled ? RGB(206, 206, 206)
+            : pressed ? kAccentPressedColor
+            : hovered ? kAccentHoverColor : kAccentColor;
+    } else {
+        fillColor = disabled ? RGB(248, 248, 248)
+            : pressed ? RGB(230, 230, 230)
+            : hovered ? RGB(242, 242, 242) : kCardColor;
+    }
+    const COLORREF borderColor = primary ? fillColor
+        : (disabled ? RGB(230, 230, 230)
+            : ((draw.itemState & ODS_FOCUS) ? RGB(128, 128, 128)
+                : hovered ? RGB(166, 166, 166) : RGB(205, 205, 205)));
+    HBRUSH fill = CreateSolidBrush(fillColor);
+    HPEN border = CreatePen(PS_SOLID, 1, borderColor);
+    const HGDIOBJ oldBrush = SelectObject(draw.hDC, fill);
+    const HGDIOBJ oldPen = SelectObject(draw.hDC, border);
+    const int radius = Scale(state, qiewer::editorshell::kButtonRadius * 2);
+    RoundRect(draw.hDC, button.left, button.top, button.right, button.bottom, radius, radius);
+    SelectObject(draw.hDC, oldPen);
+    SelectObject(draw.hDC, oldBrush);
+    DeleteObject(border);
+    DeleteObject(fill);
+
+    wchar_t label[128]{};
+    GetWindowTextW(draw.hwndItem, label, static_cast<int>(std::size(label)));
+    SetBkMode(draw.hDC, TRANSPARENT);
+    SetTextColor(draw.hDC, disabled ? kDisabledTextColor
+        : primary ? RGB(255, 255, 255) : kTextColor);
+    const HGDIOBJ oldFont = SelectObject(draw.hDC,
+        state.emphasisFont ? state.emphasisFont : state.font);
+    DrawTextW(draw.hDC, label, -1, &button,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(draw.hDC, oldFont);
+    if ((draw.itemState & ODS_FOCUS) != 0 && !disabled) {
+        DrawFocusRing(draw.hDC, button, Scale(state, 8),
+            primary ? RGB(220, 220, 220) : kAccentColor);
+    }
+    return true;
+}
+
+LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    DialogState* state = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        state = reinterpret_cast<DialogState*>(create->lpCreateParams);
+        if (state) {
+            state->hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        }
+    }
+    if (!state) return DefWindowProcW(hwnd, message, wParam, lParam);
+    switch (message) {
+        case WM_CREATE: {
+            CreateControls(*state);
+            DragAcceptFiles(hwnd, TRUE);
+            SetTimer(hwnd, kUiTimer, kUiTimerPeriodMs, nullptr);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            LayoutControls(*state, client.right - client.left, client.bottom - client.top);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            info->ptMinTrackSize.x = Scale(*state, static_cast<int>(kMinimumWidth));
+            info->ptMinTrackSize.y = Scale(*state, static_cast<int>(kMinimumHeight));
+            return 0;
+        }
+        case WM_SIZE:
+            LayoutControls(*state, LOWORD(lParam), HIWORD(lParam));
+            return 0;
+        case WM_DPICHANGED:
+            HandleDpiChanged(*state, wParam, lParam);
+            return 0;
+        case WM_TIMER:
+            if (wParam == kUiTimer) {
+                DrainEvents(*state);
+                ReapWorkerIfReady(*state);
+                if (!state->workerBusy && !state->closePending) StartPendingInspection(*state);
+                SetBusyControls(*state);
+            }
+            return 0;
+        case WM_DROPFILES:
+            HandleDropFiles(*state, reinterpret_cast<HDROP>(wParam));
+            return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            if (state->background) FillRect(dc, &client, state->background);
+            PaintDialogChrome(*state, dc);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+        case WM_ERASEBKGND: {
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            if (state->background) FillRect(reinterpret_cast<HDC>(wParam), &client, state->background);
+            return 1;
+        }
+        case WM_DRAWITEM: {
+            const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (draw && DrawBatchButton(*state, *draw)) return TRUE;
+            break;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, OPAQUE);
+            SetBkColor(dc, kCardColor);
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            SetTextColor(dc, control && !IsWindowEnabled(control) ? kDisabledTextColor : kTextColor);
+            return reinterpret_cast<LRESULT>(state->cardBackground
+                ? state->cardBackground : state->background);
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, TRANSPARENT);
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            SetTextColor(dc, control && !IsWindowEnabled(control) ? kDisabledTextColor : kTextColor);
+            return reinterpret_cast<LRESULT>(state->cardBackground
+                ? state->cardBackground : state->background);
+        }
+        case WM_CTLCOLORBTN: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, kTextColor);
+            return reinterpret_cast<LRESULT>(state->cardBackground
+                ? state->cardBackground : state->background);
+        }
+        case WM_COMMAND: {
+            const UINT id = LOWORD(wParam);
+            const UINT notification = HIWORD(wParam);
+            if ((id == kFormatCombo && notification == CBN_SELCHANGE) ||
+                ((id == kQualityEdit || id == kMaxLongEdgeEdit || id == kOutputDirectoryEdit) &&
+                 notification == EN_CHANGE)) {
+                HandleOptionChange(*state);
+                return 0;
+            }
+            if (notification == BN_CLICKED || id == kStartButton || id == kCloseButton) {
+                switch (id) {
+                    case kBrowseOutputButton: BrowseOutputDirectory(*state); break;
+                    case kAddButton: PickInputFiles(*state); break;
+                    case kRemoveButton: RemoveSelected(*state); break;
+                    case kClearButton: ClearRows(*state); break;
+                    case kStartButton: StartConversion(*state); break;
+                    case kCancelButton: CancelWorker(*state); break;
+                    case kCloseButton: RequestClose(*state); break;
+                    default: break;
+                }
+                return 0;
+            }
+            break;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                RequestClose(*state);
+                return 0;
+            }
+            break;
+        case WM_NOTIFY: {
+            const auto* notification = reinterpret_cast<const NMHDR*>(lParam);
+            if (notification && notification->code == NM_CUSTOMDRAW) {
+                return HandleBatchCustomDraw(*state,
+                    const_cast<NMHDR*>(notification));
+            }
+            if (notification && notification->hwndFrom == state->fileList &&
+                notification->code == LVN_GETINFOTIPW) {
+                auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(lParam);
+                if (tip->iItem >= 0 && static_cast<std::size_t>(tip->iItem) < state->rows.size()) {
+                    const BatchRow& row = state->rows[static_cast<std::size_t>(tip->iItem)];
+                    std::wstring text = row.path;
+                    const std::wstring& error = !row.result.error.empty()
+                        ? row.result.error : row.preview.error;
+                    if (!error.empty()) text += L"\n" + error;
+                    if (row.result.success && !row.result.outputPath.empty()) {
+                        text += L"\n输出：" + row.result.outputPath;
+                    }
+                    if (tip->pszText && tip->cchTextMax > 0u) {
+                        wcsncpy_s(tip->pszText, tip->cchTextMax, text.c_str(), _TRUNCATE);
+                    }
+                }
+            } else if (notification && notification->hwndFrom == state->fileList &&
+                       notification->code == NM_DBLCLK) {
+                const int selected = ListView_GetNextItem(state->fileList, -1, LVNI_SELECTED);
+                if (selected >= 0 && static_cast<std::size_t>(selected) < state->rows.size()) {
+                    const BatchRow& row = state->rows[static_cast<std::size_t>(selected)];
+                    const std::wstring& error = !row.result.error.empty()
+                        ? row.result.error : row.preview.error;
+                    std::wstring detail = error;
+                    if (row.result.success && !row.result.outputPath.empty()) {
+                        if (!detail.empty()) detail += L"\n";
+                        detail += L"输出：" + row.result.outputPath;
+                    }
+                    if (!detail.empty()) MessageBoxW(hwnd, detail.c_str(), L"批量格式转换",
+                        MB_OK | (row.result.success ? MB_ICONINFORMATION : MB_ICONWARNING));
+                }
+            }
+            break;
+        }
+        case WM_CLOSE:
+            RequestClose(*state);
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, kUiTimer);
+            DragAcceptFiles(hwnd, FALSE);
+            state->windowClosed = true;
+            if (state->imageList) {
+                ListView_SetImageList(state->fileList, nullptr, LVSIL_SMALL);
+                ImageList_Destroy(state->imageList);
+                state->imageList = nullptr;
+            }
+            for (auto& row : state->rows) DestroyRow(row);
+            if (state->font) {
+                DeleteObject(state->font);
+                state->font = nullptr;
+            }
+            if (state->emphasisFont) {
+                DeleteObject(state->emphasisFont);
+                state->emphasisFont = nullptr;
+            }
+            if (state->titleFont) {
+                DeleteObject(state->titleFont);
+                state->titleFont = nullptr;
+            }
+            if (state->background) {
+                DeleteObject(state->background);
+                state->background = nullptr;
+            }
+            if (state->cardBackground) {
+                DeleteObject(state->cardBackground);
+                state->cardBackground = nullptr;
+            }
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            break;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool RegisterDialogClass(HINSTANCE instance) {
+    static const wchar_t kClassName[] = L"QiewerBatchConversionDialog";
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = DialogProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+    windowClass.hIconSm = windowClass.hIcon;
+    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    windowClass.lpszClassName = kClassName;
+    if (RegisterClassExW(&windowClass) != 0) return true;
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+} // namespace
+
+bool ShowBatchConversionDialog(
+    HWND owner,
+    HINSTANCE instance,
+    const std::vector<std::wstring>& initialPaths,
+    BatchConversionCallbacks callbacks,
+    bool psdAutoExport) {
+    if (!callbacks.inspect || !callbacks.convert) return false;
+    if (!instance) instance = GetModuleHandleW(nullptr);
+    INITCOMMONCONTROLSEX commonControls{};
+    commonControls.dwSize = sizeof(commonControls);
+    commonControls.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS;
+    InitCommonControlsEx(&commonControls);
+    if (!RegisterDialogClass(instance)) return false;
+
+    DialogState state;
+    state.owner = owner;
+    state.instance = instance;
+    state.callbacks = std::move(callbacks);
+    state.options.psdAutoExport = psdAutoExport;
+    const UINT dpi = owner
+        ? std::max<UINT>(96u, GetDpiForWindow(owner))
+        : std::max<UINT>(96u, GetDpiForSystem());
+    state.dpi = dpi;
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+    DWORD exStyle = WS_EX_APPWINDOW;
+    RECT desired{0, 0, MulDiv(static_cast<int>(kInitialWidth), static_cast<int>(dpi), 96),
+        MulDiv(static_cast<int>(kInitialHeight), static_cast<int>(dpi), 96)};
+    if (!AdjustWindowRectExForDpi(&desired, style, FALSE, exStyle, dpi)) {
+        AdjustWindowRectEx(&desired, style, FALSE, exStyle);
+    }
+    RECT workArea{};
+    if (!owner || !GetWindowRect(owner, &workArea)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
+    const int width = desired.right - desired.left;
+    const int height = desired.bottom - desired.top;
+    const int x = static_cast<int>(workArea.left) + std::max(0,
+        (static_cast<int>(workArea.right - workArea.left) - width) / 2);
+    const int y = static_cast<int>(workArea.top) + std::max(0,
+        (static_cast<int>(workArea.bottom - workArea.top) - height) / 2);
+    static const wchar_t kClassName[] = L"QiewerBatchConversionDialog";
+    HWND window = CreateWindowExW(exStyle, kClassName,
+        psdAutoExport ? L"PSD / PSB 导出图片" : L"批量格式转换", style,
+        x, y, width, height, owner, nullptr, instance, &state);
+    if (!window) return false;
+    const bool restoreOwner = owner && IsWindow(owner) && IsWindowEnabled(owner) != FALSE;
+    if (restoreOwner) EnableWindow(owner, FALSE);
+    AddPaths(state, initialPaths);
+    ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
+    SetForegroundWindow(window);
+    // After AddPaths the existing UI owner freezes this run's options,
+    // performs decode/encode on its serial executor, and owns cancel/close.
+    if (psdAutoExport) StartConversion(state);
+
+    MSG message{};
+    bool repostQuit = false;
+    WPARAM quitCode = 0;
+    while (IsWindow(window)) {
+        const BOOL result = GetMessageW(&message, nullptr, 0, 0);
+        if (result == 0) {
+            repostQuit = true;
+            quitCode = message.wParam;
+            break;
+        }
+        if (result < 0) break;
+        if (!IsDialogMessageW(window, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    state.closePending = true;
+    state.cancelRequested.store(true, std::memory_order_release);
+    if (state.worker.joinable()) state.worker.join();
+    {
+        std::lock_guard<std::mutex> lock(state.eventMutex);
+        for (auto& event : state.events) DestroyPreview(event.preview);
+        state.events.clear();
+    }
+    if (!state.windowClosed && IsWindow(window)) DestroyWindow(window);
+    if (restoreOwner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (repostQuit) PostQuitMessage(static_cast<int>(quitCode));
+    return true;
+}
+
+} // namespace fasticc

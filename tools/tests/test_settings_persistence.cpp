@@ -57,9 +57,11 @@ int main() {
     CHECK(!disabledHelpValue.showModeHelpButton);
 
     const AppSettings defaultShortcuts;
-    CHECK(!defaultShortcuts.rawJpegGroupBrowse);
+    CHECK(defaultShortcuts.rawJpegGroupBrowse);
     CHECK(defaultShortcuts.preferRasterCompanion);
-    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"General", L"RawJpegGroupBrowse") == L"0");
+    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"General", L"RawJpegGroupBrowse") == L"1");
+    CHECK(DecodeSettingsIni(ParseSettingsIni(L"[General]\nRawJpegGroupBrowse=0\nDefaultsRevision=530\n")).rawJpegGroupBrowse);
+    CHECK(!DecodeSettingsIni(ParseSettingsIni(L"[General]\nRawJpegGroupBrowse=0\nDefaultsRevision=540\n")).rawJpegGroupBrowse);
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_ESCAPE)) == ShortcutBindingStatus::Reserved);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_RETURN)) == ShortcutBindingStatus::Reserved);
@@ -549,7 +551,7 @@ int main() {
         missingHelpOptions.settingsPath.c_str()) != FALSE);
     const AppSettings missingHelpLoaded = SettingsPersistenceStore(missingHelpOptions).Load();
     CHECK(missingHelpLoaded.showModeHelpButton);
-    CHECK(!missingHelpLoaded.rawJpegGroupBrowse && missingHelpLoaded.preferRasterCompanion);
+    CHECK(missingHelpLoaded.rawJpegGroupBrowse && missingHelpLoaded.preferRasterCompanion);
 
     SettingsPersistenceOptions invalidHelpOptions = options;
     invalidHelpOptions.settingsPath = (root / L"invalid_show_help.ini").wstring();

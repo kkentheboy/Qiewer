@@ -8,6 +8,25 @@ a measured power-loss guarantee for the filesystem or storage hardware.
 
 Status: **Current**.
 
+Standalone batch format conversion exports retained-source copies. It does not
+create or change a DocumentSession, dirty state or Undo history, and does not
+silently export unsaved viewer edits. The selected disk source is the input.
+
+The Explorer PSD/PSB Export Image route extends this same dialog/executor with
+fixed automatic PNG/JPEG options and starts after ingesting the selection. It
+exports the on-disk native composite, keeps the original and publishes to its
+directory through the existing identity-bound stage/verification/PublishNew
+transaction. Existing names are retained and numbered alternatives are tried;
+cancellation, uncertain publication and close use the same batch ownership rules.
+The Viewer Tools entry seeds the current ordinary disk image into the existing
+batch dialog. Empty command-line launches and explicit multi-file inputs keep
+their existing meanings; seeding does not start conversion or save viewer edits.
+Its callbacks retain source identity, encode into a creator-owned sibling stage,
+verify the encoded result and use FileCommitTransaction::PublishNew. Existing
+destinations are never replaced; collisions receive a numbered destination.
+Cancellation may clean only the owned uncommitted stage. Published or uncertain
+outputs remain visible in the task result and are never compensated by deletion.
+
 ## 1. QiewerDocument = persistent content
 
 `QiewerDocument` contains persistent/structural content only:
@@ -466,6 +485,11 @@ Ordinary disk EditSnapshot and deleted-asset Undo records carry the captured
 checkpoint identity/version. The low-level copy protects that expected object;
 a replaced or rewritten checkpoint cannot be restored or cleaned by its name.
 Discarding UI history does not silently delete a surviving unique recovery object.
+On normal application close, accepted clean ordinary in-place commits may retire
+their session Undo copies. The existing checkpoint owner retains publication and
+acceptance facts after UI-history eviction; physical cleanup protects and verifies
+the final committed output and the owned checkpoint/map. Unaccepted, uncertain,
+externally changed and deleted-file recovery remains available across close.
 The current application recovery menu projects read-only discovered mappings onto
 the existing Undo executor after explicit user intent. It is not a second Session,
 history or persistent-document owner.

@@ -72,7 +72,8 @@ assert "result can never become cache/artifact eligible" in adapter
 assert "result.degraded = true" in adapter
 assert "RestoreSdkRunStatus::Cancelled" in adapter
 assert "autoOptimizeStrength" not in settings_h
-assert 'DefaultsRevision", L"530"' in settings
+defaults_revision = re.search(r'DefaultsRevision", L"(\d+)"', settings)
+assert defaults_revision and int(defaults_revision.group(1)) >= 530, "required default migrations must be retained"
 assert "autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f};" in main
 assert "autoState.strength = 0.80f;" in main
 assert "autoState.luminanceStrength = 1.0f;" in main

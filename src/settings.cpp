@@ -43,6 +43,7 @@ namespace fasticc {
 namespace {
 
 constexpr wchar_t kSettingsClassName[] = L"QiewerSettingsWindow";
+constexpr UINT_PTR kSettingsFieldEditSubclassId = 0x53464945; // 'SFIE'
 constexpr UINT kIdJpegQuality = 2003;
 constexpr UINT kIdQuickJpegQuality = 2004;
 constexpr UINT kIdQuickPngQuality = 2005;
@@ -187,7 +188,7 @@ constexpr wchar_t kHelpText[] =
     L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
 
     L"压缩\r\n"
-    L"• 快速压缩——直接减少体积；结果只显示“原体积 → 新体积”。\r\n"
+    L"• 快速压缩——直接减少体积；结果显示“原体积 → 新体积”及输出尺寸。\r\n"
     L"• 自定义压缩——输入宽 / 高或体积上限；同步按钮按原图比例自动补另一边。体积上限必须小于原文件。\r\n"
     L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n"
 
@@ -351,6 +352,14 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     UINT_PTR subclassId,
     DWORD_PTR refData);
 
+LRESULT CALLBACK SettingsFieldEditSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR subclassId,
+    DWORD_PTR refData);
+
 struct SettingsAsyncState {
     std::atomic_bool editorDetectionCancel{false};
     std::atomic<std::uint64_t> editorDetectionGeneration{0u};
@@ -376,6 +385,7 @@ struct SettingsWindowState {
     HFONT tabFont = nullptr;
     HBRUSH background = nullptr;
     HBRUSH cardBackground = nullptr;
+    HBRUSH fieldBackground = nullptr;
     UINT dpi = 96;
     std::uint64_t windowToken = 0u;
     bool editorDetectionBusy = false;
@@ -447,9 +457,11 @@ struct SettingsWindowState {
     HWND autoFit = nullptr;
     HWND toolbarShowOnStartup = nullptr;
     HWND toolbarAutoHideEnabled = nullptr;
+    HWND toolbarAutoHideSecondsLabel = nullptr;
     HWND startMaximized = nullptr;
     HWND openLastSessionOnStartup = nullptr;
     HWND toolbarAutoHideSeconds = nullptr;
+    HWND toolbarAutoHideSecondsUnit = nullptr;
     HWND showModeHelpButton = nullptr;
     HWND rightMouseGestures = nullptr;
     HWND showGestureResultHint = nullptr;
@@ -822,6 +834,86 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
+bool IsSettingsFieldEdit(const SettingsWindowState& state, HWND control) {
+    return control && (control == state.jpegQuality ||
+        control == state.quickJpegQuality || control == state.quickPngQuality ||
+        control == state.toolbarAutoHideSeconds);
+}
+
+void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT windowRect{};
+    if (!GetWindowRect(hwnd, &windowRect)) return;
+    const int width = std::max<LONG>(1, windowRect.right - windowRect.left);
+    const int height = std::max<LONG>(1, windowRect.bottom - windowRect.top);
+    HDC dc = GetWindowDC(hwnd);
+    if (!dc) return;
+
+    const bool enabled = IsWindowEnabled(hwnd) != FALSE;
+    const bool focused = GetFocus() == hwnd;
+    const COLORREF borderColor = !enabled
+        ? RGB(228, 223, 218)
+        : (focused ? RGB(190, 125, 61) : RGB(211, 204, 196));
+    const int borderWidth = std::max(1, ScaleForSettings(state, focused ? 2 : 1));
+    HPEN border = CreatePen(PS_SOLID, borderWidth, borderColor);
+    if (border) {
+        HGDIOBJ oldPen = SelectObject(dc, border);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        const int inset = std::max(0, borderWidth / 2);
+        const int radius = std::max(2, ScaleForSettings(state, 5));
+        RoundRect(dc, inset, inset, std::max(inset + 1, width - inset),
+            std::max(inset + 1, height - inset), radius, radius);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(border);
+    }
+    ReleaseDC(hwnd, dc);
+}
+
+LRESULT CALLBACK SettingsFieldEditSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR subclassId,
+    DWORD_PTR refData) {
+    auto* state = reinterpret_cast<SettingsWindowState*>(refData);
+    switch (message) {
+    case WM_PAINT: {
+        // A borderless EDIT has no stable native non-client frame.  Keep the
+        // normal EDIT paint (and the centered-edit subclass underneath) first,
+        // then redraw the field frame against the final pixels as well as from
+        // WM_NCPAINT.  This prevents a later background/client paint from
+        // erasing the visual affordance.
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (state && IsSettingsFieldEdit(*state, hwnd)) PaintSettingsFieldFrame(*state, hwnd);
+        return result;
+    }
+    case WM_NCPAINT: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (state && IsSettingsFieldEdit(*state, hwnd)) PaintSettingsFieldFrame(*state, hwnd);
+        return result;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+        return result;
+    }
+    case WM_ENABLE: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+        return result;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, SettingsFieldEditSubclassProc, subclassId);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
 void SetSettingsChildClip(HWND control, int x, int y, int width, int height,
     const RECT& viewport, bool visible, bool redraw) {
     if (!control) return;
@@ -1024,6 +1116,74 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                         continue;
                     }
                 }
+
+                const bool delayLabel = original.hwnd == state.toolbarAutoHideSecondsLabel;
+                const bool delayField = original.hwnd == state.toolbarAutoHideSeconds;
+                const bool delayUnit = original.hwnd == state.toolbarAutoHideSecondsUnit;
+                if (delayLabel) {
+                    // Keep the delay caption, editable value, and unit as one
+                    // semantic row when the page reflows.  The previous generic
+                    // one-control-per-row pass left "0.25" and "秒" detached
+                    // from the setting that owns them.
+                    constexpr int kDelayLabelWidth = 88;
+                    constexpr int kDelayFieldWidth = 54;
+                    constexpr int kDelayUnitWidth = 30;
+                    constexpr int kDelayLabelGap = 8;
+                    constexpr int kDelayUnitGap = 6;
+                    constexpr int kDelayRowHeight = 28;
+                    constexpr int kDelayRowGap = 8;
+                    const int contentLeft = left + 12;
+                    const int availableWidth = std::max(1, cardWidth - 24);
+                    const int naturalGroupWidth = kDelayLabelWidth + kDelayLabelGap +
+                        kDelayFieldWidth + kDelayUnitGap + kDelayUnitWidth;
+                    const bool horizontalGroup = availableWidth >= naturalGroupWidth;
+                    const int labelWidth = horizontalGroup
+                        ? kDelayLabelWidth : availableWidth;
+                    const int unitGap = horizontalGroup
+                        ? kDelayUnitGap : std::min(kDelayUnitGap,
+                            std::max(0, availableWidth / 12));
+                    const int unitWidth = horizontalGroup
+                        ? kDelayUnitWidth : std::min(kDelayUnitWidth,
+                            std::max(0, availableWidth - unitGap - 1));
+                    const int fieldWidth = horizontalGroup
+                        ? kDelayFieldWidth
+                        : std::max(0, availableWidth - unitGap - unitWidth);
+                    const int controlsWidth = fieldWidth + unitGap + unitWidth;
+                    const int groupLeft = horizontalGroup
+                        ? contentLeft + (availableWidth - naturalGroupWidth) / 2
+                        : contentLeft + std::max(0, (availableWidth - controlsWidth) / 2);
+                    const int controlsTop = horizontalGroup
+                        ? cursor : cursor + kDelayRowHeight + kDelayRowGap;
+                    item.x = horizontalGroup ? groupLeft : contentLeft;
+                    item.y = cursor;
+                    item.width = labelWidth;
+                    item.height = kDelayRowHeight;
+
+                    const auto setMeasured = [&](HWND control, int x, int y, int width, int height) {
+                        for (ControlPlacement& measured : state.measuredControls) {
+                            if (measured.hwnd != control) continue;
+                            measured.x = x;
+                            measured.y = y;
+                            measured.width = width;
+                            measured.height = height;
+                            break;
+                        }
+                    };
+                    setMeasured(state.toolbarAutoHideSeconds,
+                        groupLeft + (horizontalGroup
+                            ? kDelayLabelWidth + kDelayLabelGap : 0),
+                        controlsTop, fieldWidth, kDelayRowHeight);
+                    setMeasured(state.toolbarAutoHideSecondsUnit,
+                        groupLeft + (horizontalGroup
+                            ? kDelayLabelWidth + kDelayLabelGap + kDelayFieldWidth + kDelayUnitGap
+                            : fieldWidth + unitGap),
+                        controlsTop, unitWidth, kDelayRowHeight);
+                    cursor += horizontalGroup
+                        ? kDelayRowHeight + kDelayRowGap
+                        : (kDelayRowHeight * 2) + kDelayRowGap + kDelayRowGap;
+                    continue;
+                }
+                if (delayField || delayUnit) continue;
 
                 item.x = left + 12;
                 item.y = cursor;
@@ -1389,6 +1549,17 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
             (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
+    // Native Hotkey painting continuously reinvalidates a WS_EX_COMPOSITED
+    // ancestor on Windows. Let this page use normal native painting; retain
+    // the buffered parent/child frame for every other page. Apply this after
+    // visibility changes, including the initial page and search navigation.
+    const LONG_PTR exStyle = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
+    const LONG_PTR nextExStyle = state.activeTab == kSettingsShortcutTab
+        ? exStyle & ~static_cast<LONG_PTR>(WS_EX_COMPOSITED)
+        : exStyle | static_cast<LONG_PTR>(WS_EX_COMPOSITED);
+    if (nextExStyle != exStyle) {
+        SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, nextExStyle);
+    }
     state.scrollY = 0;
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);
@@ -1541,6 +1712,15 @@ HWND AddControl(
         }
         if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
             fasticc::MakeEditControlVerticallyCentered(control);
+            if (id == kIdJpegQuality || id == kIdQuickJpegQuality ||
+                id == kIdQuickPngQuality || id == kIdToolbarAutoHideSeconds) {
+                SetWindowSubclass(control, SettingsFieldEditSubclassProc,
+                    kSettingsFieldEditSubclassId, reinterpret_cast<DWORD_PTR>(&state));
+                SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                    SWP_FRAMECHANGED);
+                RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+            }
         }
         if (className && wcscmp(className, L"BUTTON") == 0 &&
             (resolvedStyle & BS_TYPEMASK) == BS_OWNERDRAW) {
@@ -2234,7 +2414,11 @@ void PopulateSettingsControls(SettingsWindowState& state) {
             static_cast<WPARAM>(std::clamp(state.edited.wheelBehavior, 0, 2)), 0);
     }
     EnableWindow(state.toolbarShowOnStartup, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
+    EnableWindow(state.toolbarAutoHideSecondsLabel,
+        state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
     EnableWindow(state.toolbarAutoHideSeconds, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
+    EnableWindow(state.toolbarAutoHideSecondsUnit,
+        state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
     EnableWindow(state.showGestureResultHint, state.edited.rightMouseGestures ? TRUE : FALSE);
     if (state.toolbarShowOnStartup) InvalidateRect(state.toolbarShowOnStartup, nullptr, TRUE);
     if (state.showGestureResultHint) InvalidateRect(state.showGestureResultHint, nullptr, TRUE);
@@ -2344,6 +2528,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             RecreateSettingsFont(*state);
             state->background = CreateSolidBrush(RGB(246, 244, 241));
             state->cardBackground = CreateSolidBrush(RGB(255, 255, 255));
+            state->fieldBackground = CreateSolidBrush(RGB(250, 248, 245));
 
             state->creationTab = -2;
             const wchar_t* tabLabels[] = {
@@ -2399,10 +2584,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"启动时显示工具栏", 200, 118, 300, kIdToolbarShowOnStartup);
             state->toolbarAutoHideEnabled = AddSwitchControl(
                 *state, L"自动收回工具栏", 536, 118, 198, kIdToolbarAutoHideEnabled);
+            state->toolbarAutoHideSecondsLabel = AddControl(
+                *state, L"STATIC", L"收回延时", SS_LEFT | SS_CENTERIMAGE, 0,
+                536, 152, 88, 28, 0);
             state->toolbarAutoHideSeconds = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
-                740, 122, 54, 22, kIdToolbarAutoHideSeconds);
-            AddControl(*state, L"STATIC", L"秒", SS_LEFT | SS_CENTERIMAGE, 0, 802, 118, 28, 30, 0);
+                WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, 0,
+                630, 152, 54, 28, kIdToolbarAutoHideSeconds);
+            state->toolbarAutoHideSecondsUnit = AddControl(
+                *state, L"STATIC", L"秒", SS_CENTER | SS_CENTERIMAGE, 0,
+                690, 152, 30, 28, 0);
             state->showModeHelpButton = AddSwitchControl(
                 *state, L"显示操作帮助按钮", 200, 152, 300, kIdShowModeHelpButton);
 
@@ -2438,18 +2628,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
                 0, 200, 40, 100, 28, 0);
             state->jpegQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
-                300, 43, 54, 22, kIdJpegQuality);
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                310, 40, 60, 28, kIdJpegQuality);
             AddControl(*state, L"STATIC", L"JPG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 394, 40, 104, 28, 0);
             state->quickJpegQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
-                500, 43, 54, 22, kIdQuickJpegQuality);
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                506, 40, 60, 28, kIdQuickJpegQuality);
             AddControl(*state, L"STATIC", L"PNG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 594, 40, 104, 28, 0);
             state->quickPngQuality = AddControl(*state, L"EDIT", L"",
-                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
-                700, 43, 54, 22, kIdQuickPngQuality);
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
+                706, 40, 60, 28, kIdQuickPngQuality);
 
             AddSectionCard(*state, L"外部编辑", 184, 102, 696, 218, kSettingsEditingOcrTab);
             state->autoRefreshExternalChanges = AddSwitchControl(
@@ -3071,7 +3261,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (id == kIdToolbarAutoHideEnabled && HIWORD(wParam) == BN_CLICKED) {
                 const bool enabled = SettingsSwitchChecked(state->toolbarAutoHideEnabled, true);
                 EnableWindow(state->toolbarShowOnStartup, enabled ? TRUE : FALSE);
+                EnableWindow(state->toolbarAutoHideSecondsLabel, enabled ? TRUE : FALSE);
                 EnableWindow(state->toolbarAutoHideSeconds, enabled ? TRUE : FALSE);
+                EnableWindow(state->toolbarAutoHideSecondsUnit, enabled ? TRUE : FALSE);
                 if (state->toolbarShowOnStartup) InvalidateRect(state->toolbarShowOnStartup, nullptr, TRUE);
                 return 0;
             }
@@ -3233,9 +3425,16 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            const bool field = IsSettingsFieldEdit(*state, control);
+            const bool enabled = !control || IsWindowEnabled(control) != FALSE;
+            const COLORREF background = field ? RGB(250, 248, 245) : RGB(255, 255, 255);
             SetBkMode(dc, OPAQUE);
-            SetBkColor(dc, RGB(255, 255, 255));
-            SetTextColor(dc, RGB(62, 58, 54));
+            SetBkColor(dc, background);
+            SetTextColor(dc, enabled ? RGB(62, 58, 54) : RGB(170, 165, 159));
+            if (field && state->fieldBackground) {
+                return reinterpret_cast<LRESULT>(state->fieldBackground);
+            }
             return reinterpret_cast<LRESULT>(
                 state->cardBackground ? state->cardBackground : state->background);
         }
@@ -3249,6 +3448,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (control == state->headerBackdrop || control == state->contentHeaderBackdrop ||
                 control == state->footerBackdrop) {
                 return reinterpret_cast<LRESULT>(state->background);
+            }
+            if (control && !IsWindowEnabled(control)) {
+                SetTextColor(dc, RGB(170, 165, 159));
             }
             return reinterpret_cast<LRESULT>(
                 state->cardBackground ? state->cardBackground : state->background);
@@ -3326,6 +3528,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (state->cardBackground) {
                 DeleteObject(state->cardBackground);
                 state->cardBackground = nullptr;
+            }
+            if (state->fieldBackground) {
+                DeleteObject(state->fieldBackground);
+                state->fieldBackground = nullptr;
             }
             if (state->owner && IsWindow(state->owner)) {
                 EnableWindow(state->owner, TRUE);

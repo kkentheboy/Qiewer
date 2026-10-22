@@ -21,7 +21,7 @@ Principal production owners are:
 - selection/history/Undo/Redo/dirty/revision semantics: `DocumentSession` (the evolved `EditSession`; the old name is only a type alias);
 - persistent document content: `QiewerDocument`;
 - recipe-save queue/lifecycle: `RecipeSaveRuntime`;
-- folder browse/fingerprint state: `FolderBrowseRuntime`;
+- folder browse/fingerprint state and session-only paired RAW/JPEG member choice: `FolderBrowseRuntime`;
 - temporary group state: `TemporaryGroupRuntime`;
 - 3D/AdvancedPreview host state and final commit eligibility: `AdvancedPreviewHost`;
 - PSD production UI/edit/save state: the existing PsdQuickEdit model; `IPsdBackend`/`QiewerDocument` adapters are read-only normalization seams;
@@ -72,6 +72,24 @@ Forbidden architecture shapes include:
 
 Physical file size is not the architecture metric. Ownership and dependency direction are.
 
+Two-dimensional browser chrome reserves the existing floating toolbar's base
+footprint in both shown and hidden states, so thumbnail grids and source cards
+do not move during toolbar auto-hide. Short Compare panes use a compact source
+card; address ellipsis, empty-picker guidance and compression dimensions are
+presentation projections only. First Compare picker initialization reuses
+FolderBrowseRuntime's navigation and bounded scan. A same-directory ordinary
+scan is retained for source indexing and prefix discovery; after it commits,
+the picker requests its directory/tree snapshot. Only a matching directory
+snapshot request is reused for that snapshot. A pending different directory
+is retired through the existing scan ticket, even if the committed directory
+already matches. Request kind is read from FolderBrowseRuntime's existing
+queue authority; no second folder, request or generation owner is introduced.
+Compression role badges and the output summary occupy separate rows; source
+identity, cancellation and publication authority remain unchanged.
+PDF text search reserves its visible top panel and gutter in the existing Fit
+viewport. Closing search restores that geometry; custom zoom/pan keep the full
+client canvas. Page, search match and zoom state remain PdfSessionRuntime state.
+
 ## 4. Shared data contracts
 
 The public raster contract is:
@@ -110,6 +128,18 @@ target or a new target. `FileCommitTransaction` binds physical objects during
 publication/recovery, while ordinary deletion retains partial/undelivered Undo
 responsibility in its existing owner. These execution and recovery rules are
 specified in `QIEWER_DOCUMENT_MODEL.md`; no helper becomes a save/session owner.
+
+Normal close retires ordinary in-place Undo copies only after the existing
+owner accepted a clean physical publication. Its existing checkpoint identity
+map carries that acceptance across UI-history eviction. FileCommitTransaction
+protects and verifies the committed output while retiring the owned copy/map;
+failed, stale, undelivered, changed or otherwise unresolved recovery survives.
+Ordinary retained backups and diagnostics are available on demand without an
+open-time notification. Proactive recovery notices require a recognized
+interrupted transaction, verified recovery identities and a confirmed missing
+original, and name the affected file with its explicit recovery entry point.
+Recovery snapshots overlapping a live publication are rejected using the existing
+FileCommitActivity count and its per-Viewer admission revision, also at UI delivery.
 
 `DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
 
@@ -192,13 +222,16 @@ pathological progressive-CMYK JPEG deferral remain separate policies.
 
 See `docs/QIEWER_PROCESS_BOUNDARY.md`.
 
-RAW/JPEG group browsing is an opt-in projection owned by FolderBrowseRuntime.
+RAW/JPEG group browsing defaults on and is a projection owned by FolderBrowseRuntime.
 It changes target selection in the existing ordinary navigation path, not file,
 generation, cache, edit or transaction ownership. The old companion preference
-and its default remain independent. Complete scan evidence establishes group
+and its default remain independent when grouping is explicitly disabled. Complete scan evidence establishes group
 eligibility; a bounded Explorer view can group only members whose order is known
 within that view. Member selection opens the real source through the existing
-load path. Current-member operations retain source identity and transaction/
+load path. The single-line format HUD is a switch button only for a proven pair;
+JPG is the initial representative and an accepted switch shares the RAW/JPG
+choice across live viewer hosts until their last handle closes. Current-member
+operations retain source identity and transaction/
 recovery checks, including the native-recycle T05 refusal.
 
 ## 8. Color authority and fast-path protection
@@ -231,6 +264,15 @@ A stage that receives Working or DisplayPrepared pixels must not repeat an earli
 Ordinary JPEG/PNG and other established fast paths remain direct unless a measured feature requires otherwise. Shared abstractions must be zero/near-zero overhead adapters on those paths.
 
 ## 9. Format-specific current state
+
+Batch format conversion is an independent job session in the existing compression
+UI area (`batch_conversion_ui.*`). Its dialog owns only its task rows, options,
+cancel flag and serial executor; it cannot mutate the viewer's browse, edit,
+history or generation authority. `viewer_app_batch_conversion.inc` is a
+ViewerApp implementation fragment containing self-contained execution callbacks
+over the established decoder, resize, encoder and FileCommitTransaction APIs.
+The Shell adapter transports selection; a single quick-compress input keeps the
+existing direct path, while multiple inputs and the Tools menu open this dialog.
 
 - LargeRaster capability flags are truthful: legacy full-frame sources report no region/native-pyramid support until a backend actually performs partial source decode.
 - PSD `CurrentBackend` exposes normalized read-only structure; PhotoshopAPI was not adopted into Final HEAD and is not a hard dependency.

@@ -109,8 +109,6 @@
             L"newest input request retires the older resolver result");
         OpenResolvedPath(source);
         check(!folderBrowse_.HasExplicitInputSource(), L"accepted ordinary Open retires explicit input source");
-        for (unsigned i = 0; i < 30u; ++i) ShowToast(L"bounded notification " + std::to_wstring(i));
-        check(recentNotifications_.size() == 20u, L"display-only notification history remains bounded");
         fasticc::AppendDiagnosticLog(L"DROP_COLLECTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
@@ -648,16 +646,70 @@
         RemovePropW(thumbnailSearchEdit_, L"QiewerTestNativeEditProc");
         check(std::wstring(pasted) == L"text" && controlledInputActions_.empty(), L"Edit paste reaches native text owner");
         CancelThumbnailSearchDebounce();
+        {
+            normalThumbnailBrowserState_.Reset(true);
+            check(ocrOverlay_.BeginWorkspace(hwnd_, instance_, OcrWorkspacePanelRect()) &&
+                ocrOverlay_.ShowResult(L"Alpha\nBeta\r\nGamma\rDelta"), L"OCR result workspace opens");
+            HWND popup = FindWindowW(L"QiewerOcrOverlay", nullptr);
+            if (popup && GetWindow(popup, GW_OWNER) != hwnd_) popup = nullptr;
+            const HWND resultEdit = popup ? FindWindowExW(popup, nullptr, L"EDIT", nullptr) : nullptr;
+            const HWND secondEdit = resultEdit ? FindWindowExW(popup, resultEdit, L"EDIT", nullptr) : nullptr;
+            const HWND searchEdit = secondEdit ? FindWindowExW(popup, secondEdit, L"EDIT", nullptr) : nullptr;
+            wchar_t resultText[128]{};
+            if (resultEdit) GetWindowTextW(resultEdit, resultText, 128);
+            check(std::wstring(resultText) == L"Alpha\r\nBeta\r\nGamma\r\nDelta" &&
+                SendMessageW(resultEdit, EM_GETLINECOUNT, 0, 0) >= 4, L"OCR real multiline EDIT preserves all four source lines");
+            if (searchEdit) {
+                SetWindowTextW(searchEdit, L"Beta"); SetFocus(searchEdit);
+                SendMessageW(searchEdit, WM_KEYDOWN, VK_RETURN, 0);
+                DWORD begin=0, end=0;
+                SendMessageW(resultEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&begin), reinterpret_cast<LPARAM>(&end));
+                check(begin == 7u && end == 11u, L"OCR search selects the real multiline offset");
+                SetWindowTextW(searchEdit, L"ZZZZ");
+                SendMessageW(searchEdit, WM_KEYDOWN, VK_RETURN, 0);
+                SendMessageW(resultEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&begin), reinterpret_cast<LPARAM>(&end));
+                check(begin == end && GetFocus() == searchEdit, L"OCR failed search clears old hit and keeps search focus");
+            } else check(false, L"OCR native search Edit exists");
+            ocrOverlay_.Close();
+        }
+        {
+            normal();
+            folderBrowse_.ThumbnailFilter().minimumWidth = 3840u;
+            folderBrowse_.UpsertThumbnailMetadata(a, {});
+            check(ThumbnailMetadataPassesFilter(a), L"unknown source dimensions remain provisional");
+            auto proxy = std::make_shared<DecodedImage>();
+            proxy->width = 160u; proxy->height = 120u; proxy->displayProxy = true;
+            check(!RefreshThumbnailMetadataFromDecodedImage(a, proxy) && ThumbnailMetadataPassesFilter(a),
+                L"Shell proxy dimensions cannot become source metadata");
+            proxy->sourceWidth = 640u; proxy->sourceHeight = 480u;
+            check(RefreshThumbnailMetadataFromDecodedImage(a, proxy) && !ThumbnailMetadataPassesFilter(a),
+                L"real small source dimensions reject a provisional candidate");
+            proxy->sourceWidth = 6000u; proxy->sourceHeight = 4000u;
+            check(RefreshThumbnailMetadataFromDecodedImage(a, proxy) && ThumbnailMetadataPassesFilter(a),
+                L"large source remains eligible even with a tiny proxy");
+            // Exercise the production completion entry with the real loaded source.
+            folderBrowse_.UpsertThumbnailMetadata(CurrentSourcePath(), {});
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            HandlePrefetchReady();
+            const auto meta = folderBrowse_.FindThumbnailMetadata(CurrentSourcePath());
+            check(meta && meta->dimensionsKnown && !ThumbnailMetadataPassesFilter(CurrentSourcePath()),
+                L"prefetch completion publishes real source metadata with similarity disabled");
+        }
         for (int focusKind = 0; focusKind < 4; ++focusKind) {
             normal(); normalThumbnailBrowserState_.Reset(true);
             pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
+            const auto closedFit = CurrentViewportGeometry().fitViewport;
             const auto work = pdfRuntime_.BeginSearch(L"text");
             pdfRuntime_.SetSearchPanelActive(true); LayoutToolbarButtons();
+            check(CurrentViewportGeometry().fitViewport.top >= PdfSearchPanelRect().bottom + UiF(8.0f),
+                L"PDF production Fit reserves visible search panel and gutter");
             const HWND focus = focusKind == 0 ? pdfSearchEdit_ : focusKind == 1 ? pdfPageEdit_ : focusKind == 2 ? pdfSearchGoButton_ : hwnd_;
             check(focus && IsWindow(focus), L"PDF focus control exists");
             key(focus, VK_ESCAPE);
             check(work.cancel->load() && !pdfRuntime_.SearchBusy() && !pdfRuntime_.SearchPanelActive() && pdfRuntime_.DocumentActive(), L"PDF Esc cancels search and keeps document");
             check(!pdfRuntime_.CompleteSearch(work.searchGeneration, {}, L"", false), L"old PDF search cannot revive");
+            check(std::abs(CurrentViewportGeometry().fitViewport.top - closedFit.top) < 0.001f,
+                L"PDF closing search restores Fit viewport");
         }
         normal(); normalThumbnailBrowserState_.Reset(true);
         settings_.shortcutFullscreen = fasticc::MakeShortcutBinding('H');

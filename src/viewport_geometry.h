@@ -35,6 +35,9 @@ struct ViewportGeometryInput {
     SizeF image;
     float actualZoom = 1.0f;
     PointF pan;
+    // Client-pixel lower edge of a visible top panel, including its gutter.
+    // Only Fit reserves this space; zoom/pan retain the full canvas.
+    float fitTopPanelBottom = 0.0f;
 };
 
 struct ViewportGeometry {

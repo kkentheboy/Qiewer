@@ -615,11 +615,19 @@ def main() -> int:
             "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n" +
             ("BrowseSortMode=1\n" if case == 28 else "") +
             "[Session]\nOpenLastOnStartup=0\n" +
-            ("[General]\nRawJpegGroupBrowse=" + ("1" if index != 2 else "0") + "\n"
+            ("[General]\nDefaultsRevision=540\nRawJpegGroupBrowse=" + ("1" if index != 2 else "0") + "\n"
              if case == 28 else ("[General]\nPreferRasterCompanion=0\n" if case == 32 else "")), encoding="utf-8")
+        if case in (13, 26, 27, 32):
+            # These cases exercise the retained companion/physical-file paths.
+            # Pin their explicit opt-out after the new default migration.
+            with (run / "settings.ini").open("a", encoding="utf-8") as settings_file:
+                settings_file.write("[General]\nDefaultsRevision=540\nRawJpegGroupBrowse=0\n")
         os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
         os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
         os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(run)
+        if case == 28:
+            os.environ["QIEWER_TEST_RAW_JPEG_SESSION"] = (
+                f"case28-{os.getpid()}-{time.monotonic_ns()}")
         if case == 32:
             os.environ["QIEWER_CONTROLLED_THUMBNAIL_TRANSITION_BADGE_MODE"] = (
                 "clean" if index == 0 else "badged")
@@ -645,14 +653,14 @@ def main() -> int:
             time.sleep(2)
             if case == 29:
                 _wait_raw_group_scan_idle(process, hwnd, case=29)
-                for phase in (0, 1, 2):
+                for phase in (0, 1, 2, 3, 4, 5, 6, 7):
                     result = gui.ULONG_PTR()
                     if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 29, phase,
                             gui.SMTO_ABORTIFHUNG, 10000, ctypes.byref(result)) or result.value:
                         raise AssertionError(f"recovery notice phase {phase} failed: " + _read_log(log)[-5000:])
                     wait_for(process, log, f"PHASE {phase} PASS", timeout=5)
                     _wait_raw_group_scan_idle(process, hwnd, case=29)
-                print("PASS case=29 large ordinary/thumbnail folder has no false startup warning; actual malformed journal still warns and remains preserved")
+                print("PASS case=29 old backups and diagnostics stay quiet; only verified interrupted transactions with missing originals notify; repeat/occupied records stay quiet and all recovery evidence remains preserved")
                 continue
             if case == 32:
                 wait_for(process, log, "[VIEWPORT_READY]", timeout=15)
@@ -725,7 +733,7 @@ def main() -> int:
                 if index == 0:
                     phases = range(12)
                     scan_phases = {5, 8}
-                    no_draw_phases = {5, 7, 8}
+                    no_draw_phases = {5, 7, 8, 9}
                 elif index == 1:
                     phases = range(20, 23)
                     scan_phases = {21}
@@ -734,10 +742,28 @@ def main() -> int:
                     phases = range(30, 33)
                     scan_phases = {31}
                     no_draw_phases = {30, 31}
+                def raw_group_state() -> int:
+                    state_result = gui.ULONG_PTR()
+                    if not gui.user32.SendMessageTimeoutW(
+                            hwnd, CONTROLLED_TEST_MESSAGE, 28, 101,
+                            gui.SMTO_ABORTIFHUNG, 2000, ctypes.byref(state_result)):
+                        raise AssertionError("RAW/JPEG phase101 state probe timed out")
+                    return state_result.value
                 # Phase 11's bounded order is installed by the controlled
                 # Viewer entry using its own HWND; it never enumerates Shell or
                 # borrows a real Explorer window.
                 for phase in phases:
+                    if index == 0 and phase == 9:
+                        deadline = time.monotonic() + 15.0
+                        while time.monotonic() < deadline and process.poll() is None:
+                            state = raw_group_state()
+                            if (state & 7) == 6:
+                                break
+                            time.sleep(0.05)
+                        else:
+                            raise AssertionError(
+                                "phase 9 did not observe the presented preferred RAW target: "
+                                f"state={raw_group_state()}")
                     before = len(_read_log(log))
                     result = gui.ULONG_PTR()
                     if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 28, phase,

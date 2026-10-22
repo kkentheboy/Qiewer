@@ -1,0 +1,14 @@
+Command:
+cl /std:c++17 /EHsc /utf-8 /DNOMINMAX /I src test_artifacts\t01_hardlink_safety.cpp src\file_commit_transaction.cpp src\file_identity.cpp src\path_utils.cpp /Fe:test_artifacts\t01_hardlink_safety.exe /link advapi32.lib
+.\test_artifacts\t01_hardlink_safety.exe
+
+Source references:
+src/file_commit_transaction.cpp:184-208 (CreateUndoCheckpoint hardlink creation)
+src/file_commit_transaction.cpp:244-320 (ReplaceSource via ReplaceFileW)
+
+Failure injection / condition:
+Open source file with GENERIC_READ | GENERIC_WRITE and FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE before CreateUndoCheckpoint.
+Retain handle open while CreateUndoCheckpoint creates hardlink backup.
+Call ReplaceSource to publish new version to source path.
+Write corrupting bytes through retained handle into old file object.
+Verify whether backup file retains immutable original content H0 or was mutated in-place.

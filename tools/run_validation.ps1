@@ -3,8 +3,9 @@ param(
     [string]$Mode = "Auto",
     [string]$BaseRef = "origin/main",
     [string]$BuildDir = "build",
-    # Explicit candidate paths include new source files without admitting unrelated
-    # untracked artifacts. Tracked working-tree/index edits are always included.
+    [string]$Configuration = "Release",
+    # Explicit candidate paths supplement committed/index/worktree changes and
+    # non-ignored untracked files collected from Git.
     [string[]]$ChangedFiles = @(),
     [switch]$ForceSoak
 )
@@ -221,18 +222,76 @@ function Test-GitReference {
 }
 
 function Invoke-FullFast {
-    Invoke-Preflight
+    param([switch]$PreflightComplete)
+    if (-not $PreflightComplete) { Invoke-Preflight }
     $buildPath = Join-Path $Root $BuildDir
     if (-not (Test-Path -LiteralPath (Join-Path $buildPath "CMakeCache.txt"))) {
         throw "Configured build directory required for Full mode: $buildPath"
     }
     Invoke-Native "Build release validation targets" {
-        & cmake.exe --build $buildPath --target Qiewer QiewerReleaseValidationTargets
+        & cmake.exe --build $buildPath --config $Configuration --target Qiewer QiewerReleaseValidationTargets
     }
     Invoke-Native "Full CTest excluding long soak" {
-        & ctest.exe --test-dir $buildPath --output-on-failure -LE soak
+        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error -LE soak
     }
     Write-Host "[PASS] G2 Full Fast"
+}
+
+function Invoke-ProductionValidation {
+    param([string[]]$Files)
+    $buildPath = [IO.Path]::GetFullPath((Join-Path $Root $BuildDir))
+    $rootPrefix = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $buildPath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Auto build directory must be inside this project'
+    }
+    $cachePath = Join-Path $buildPath 'CMakeCache.txt'
+    if (-not (Test-Path -LiteralPath $cachePath)) {
+        throw "Configured build directory required for Auto production validation: $buildPath"
+    }
+    $cache = Get-Content -LiteralPath $cachePath -Raw
+    $sourceRoot = [regex]::Match($cache, '(?m)^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)\r?$')
+    if (-not $sourceRoot.Success -or
+        [IO.Path]::GetFullPath($sourceRoot.Groups[1].Value.Trim()) -ne [IO.Path]::GetFullPath($Root)) {
+        throw 'Auto build directory belongs to another source project'
+    }
+    # Refresh the native dependency graph from CMake itself. A stale object or
+    # depfile cannot hide a newly added include, target, or link dependency.
+    $query = Join-Path $buildPath '.cmake/api/v1/query/codemodel-v2'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $query) | Out-Null
+    if (-not (Test-Path -LiteralPath $query)) {
+        [IO.File]::WriteAllText($query, '')
+    }
+    Invoke-Native 'Refresh CMake validation dependencies' {
+        & cmake.exe -S $Root -B $buildPath
+    }
+    $planArgs = @('--root', $Root, '--build-dir', $buildPath, '--configuration', $Configuration)
+    foreach ($file in $Files) { $planArgs += @('--changed-file', $file) }
+    $planJson = @(& $Python (Join-Path $Root 'tools/validation_scope.py') @planArgs)
+    if ($LASTEXITCODE -ne 0) { throw 'Validation dependency selection failed' }
+    $plan = ($planJson -join "`n") | ConvertFrom-Json
+    if ($plan.mode -eq 'Full') {
+        Write-Host "[AUTO] Full validation required: $($plan.reason)"
+        Invoke-FullFast -PreflightComplete
+        return
+    }
+    if ($plan.mode -ne 'Targeted' -or -not @($plan.tests).Count -or -not @($plan.targets).Count) {
+        throw 'Invalid targeted validation plan'
+    }
+    Write-Host "[AUTO] Targeted validation: $($plan.reason)"
+    Write-Host "[AUTO] Build targets: $($plan.targets -join ', ')"
+    Write-Host "[AUTO] Tests ($(@($plan.tests).Count)): $($plan.tests -join ', ')"
+    if (@($plan.conservative_checks).Count) {
+        Write-Host "[AUTO] Computed source-check inputs cannot be narrowed; retained: $($plan.conservative_checks -join ', ')"
+    }
+    Invoke-Native 'Build affected validation targets' {
+        & cmake.exe --build $buildPath --config $Configuration --target @($plan.targets)
+    }
+    # Exact escaped names prevent partial matches and unexpected test expansion.
+    $selection = '^(' + ((@($plan.tests) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
+    Invoke-Native 'Related CTest excluding soak' {
+        & ctest.exe --test-dir $buildPath -C $Configuration --output-on-failure --no-tests=error -LE soak -R $selection
+    }
+    Write-Host '[PASS] Auto targeted validation (not a Full-suite PASS)'
 }
 
 function Invoke-ToolingValidation {
@@ -464,17 +523,26 @@ function Invoke-Auto {
     $needsSoak = $false
     $installer = $false
     $tooling = @()
+    $productionFiles = @()
+    $unclassified = @()
     foreach ($file in $changed) {
         if (-not (Test-AnyPattern -Path $file -Patterns @($Policy.groups.docs))) {
             $docsOnly = $false
         }
         if (Test-AnyPattern -Path $file -Patterns @($Policy.groups.production)) {
             $production = $true
+            $productionFiles += $file
         }
         if (Test-AnyPattern $file @($Policy.groups.installer)) { $installer = $true }
         if (Test-AnyPattern $file @($Policy.groups.validation)) { $tooling += $file }
         if (Test-AnyPattern -Path $file -Patterns @($Policy.soak.scope)) {
             $needsSoak = $true
+        }
+        if (-not (Test-AnyPattern $file @($Policy.groups.docs)) -and
+            -not (Test-AnyPattern $file @($Policy.groups.production)) -and
+            -not (Test-AnyPattern $file @($Policy.groups.installer)) -and
+            -not (Test-AnyPattern $file @($Policy.groups.validation))) {
+            $unclassified += $file
         }
     }
 
@@ -482,8 +550,11 @@ function Invoke-Auto {
         Write-Host "[AUTO] docs-only => G0 complete"
         return
     }
+    if ($unclassified.Count) {
+        throw "NOT_RUN: unclassified changes: $($unclassified -join ', '); extend the validation policy"
+    }
     if ($production) {
-        Invoke-FullFast
+        Invoke-ProductionValidation -Files $productionFiles
     }
     if ($tooling.Count) { Invoke-ToolingValidation -Files $tooling }
     if ($installer) { Invoke-InstallerValidation }

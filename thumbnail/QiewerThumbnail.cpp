@@ -1,3 +1,4 @@
+#include "../src/shell_integration/qiewer_shell_selection.h"
 #include <windows.h>
 #include "../src/thumbnail_provider_versions.h"
 #include "../src/thumbnail_badge.h"
@@ -64,6 +65,9 @@ constexpr wchar_t kModelThumbnailClsidString[] = L"{6A6A0C84-D721-4A43-B3DA-412F
 constexpr CLSID kCompareDropClsid = {
     0x442C9D47, 0x882F, 0x4106, {0x8C, 0xC1, 0x8B, 0x0C, 0xA5, 0x8D, 0x22, 0xF8}};
 constexpr wchar_t kCompareDropClsidString[] = L"{442C9D47-882F-4106-8CC1-8B0CA58D22F8}";
+constexpr CLSID kFormatConversionDropClsid = {
+    0x4B109C7B, 0xE95F, 0x4C82, {0x94, 0x05, 0x65, 0xEB, 0x6D, 0xBD, 0x64, 0xC1}};
+constexpr wchar_t kFormatConversionDropClsidString[] = L"{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}";
 constexpr const wchar_t* kVersion = fasticc::thumbnail_versions::kShellProvider;
 constexpr wchar_t kClassKey[] =
     L"Software\\Classes\\CLSID\\{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}";
@@ -73,6 +77,8 @@ constexpr wchar_t kModelThumbnailClassKey[] =
     L"Software\\Classes\\CLSID\\{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}";
 constexpr wchar_t kCompareDropClassKey[] =
     L"Software\\Classes\\CLSID\\{442C9D47-882F-4106-8CC1-8B0CA58D22F8}";
+constexpr wchar_t kFormatConversionDropClassKey[] =
+    L"Software\\Classes\\CLSID\\{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}";
 constexpr std::uint64_t kMaxStreamBytes = 8ull * 1024ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaxResourceSection = 256ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaxEmbeddedJpeg = 32ull * 1024ull * 1024ull;
@@ -2440,8 +2446,11 @@ HRESULT RegisterClass() noexcept {
     result = RegisterComClass(kModelThumbnailClassKey, L"Qiewer 3D Model Thumbnail Provider",
         L"QiewerModelThumbnailVersion");
     if (FAILED(result)) return result;
-    return RegisterComClass(kCompareDropClassKey, L"Qiewer Compare Drop Target",
+    result = RegisterComClass(kCompareDropClassKey, L"Qiewer Compare Drop Target",
         L"QiewerCompareDropVersion");
+    if (FAILED(result)) return result;
+    return RegisterComClass(kFormatConversionDropClassKey,
+        L"Qiewer Format Conversion Drop Target", L"QiewerFormatConversionDropVersion");
 }
 
 HRESULT DeleteComClass(const wchar_t* classKey, const wchar_t* description,
@@ -2463,10 +2472,13 @@ HRESULT UnregisterClass() noexcept {
         L"Qiewer 3D Model Thumbnail Provider", L"QiewerModelThumbnailVersion");
     const HRESULT compare = DeleteComClass(kCompareDropClassKey,
         L"Qiewer Compare Drop Target", L"QiewerCompareDropVersion");
+    const HRESULT formatConversion = DeleteComClass(kFormatConversionDropClassKey,
+        L"Qiewer Format Conversion Drop Target", L"QiewerFormatConversionDropVersion");
     if (FAILED(thumbnail)) return thumbnail;
     if (FAILED(icon)) return icon;
     if (FAILED(modelThumbnail)) return modelThumbnail;
-    return compare;
+    if (FAILED(compare)) return compare;
+    return formatConversion;
 }
 
 std::atomic<ULONG> gServerLocks{0};
@@ -2897,75 +2909,25 @@ private:
     std::wstring filePath_;
 };
 
-bool IsUnifiedOpenShellPathSupported(const std::wstring& path) noexcept {
-    try {
-        std::wstring extension = std::filesystem::path(path).extension().wstring();
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t value) {
-            return static_cast<wchar_t>(towlower(value));
-        });
-        static constexpr std::array<std::wstring_view, 64> kExtensions = {
-            L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".rle",
-            L".tif", L".tiff", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".hdp", L".ico",
-            L".psd", L".psb",
-            L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
-            L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
-            L".mos", L".mrw", L".nef", L".nrw", L".orf", L".pef", L".raf", L".raw",
-            L".rw2", L".rwl", L".sr2", L".srf", L".srw", L".x3f",
-            L".ai", L".dds", L".exr", L".fbx", L".gif", L".glb", L".gltf",
-            L".hdr", L".obj", L".pdf", L".pic", L".stl", L".svg", L".tga"};
-        return std::find(kExtensions.begin(), kExtensions.end(), std::wstring_view(extension)) != kExtensions.end();
-    } catch (...) {
-        return false;
-    }
-}
+using qiewer::shell_integration::ExtractShellSelection;
+using qiewer::shell_integration::ShellSelectionLaunchMode;
 
-std::wstring SiblingQiewerExecutable() {
-    wchar_t modulePath[32768]{};
-    const DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(&__ImageBase), modulePath,
-        static_cast<DWORD>(std::size(modulePath)));
-    if (length == 0u || length >= std::size(modulePath)) return {};
-    try {
-        return (std::filesystem::path(modulePath).parent_path() / L"Qiewer.exe").wstring();
-    } catch (...) {
-        return {};
-    }
-}
-
-std::wstring QuoteShellArgument(const std::wstring& value) {
-    return L"\"" + value + L"\"";
+bool LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths,
+    ShellSelectionLaunchMode mode) noexcept {
+    return SUCCEEDED(qiewer::shell_integration::LaunchQiewerForShellSelection(
+        qiewer::shell_integration::SiblingQiewerExecutable(reinterpret_cast<HMODULE>(&__ImageBase)),
+        paths, mode));
 }
 
 // The static "Open with Qiewer" verb sends its whole Explorer selection here.
 // A single selected path retains ordinary browsing semantics; only an actual
 // multi-selection opts into the existing Compare startup contract.
 bool LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths) noexcept {
-    if (paths.empty()) return false;
-    try {
-        const std::wstring executable = SiblingQiewerExecutable();
-        if (executable.empty() || GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-        std::wstring command = QuoteShellArgument(executable);
-        if (paths.size() == 1u) {
-            command += L" ";
-            command += QuoteShellArgument(paths.front());
-        } else {
-            command += L" --compare-files";
-            for (const std::wstring& path : paths) {
-                command += L" ";
-                command += QuoteShellArgument(path);
-            }
-        }
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        const BOOL created = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-            0, nullptr, nullptr, &startup, &process);
-        if (!created) return false;
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return LaunchQiewerForShellSelection(paths, ShellSelectionLaunchMode::Open);
+}
+
+bool LaunchQiewerForQuickCompressionSelection(const std::vector<std::wstring>& paths) noexcept {
+    return LaunchQiewerForShellSelection(paths, ShellSelectionLaunchMode::QuickCompression);
 }
 
 class QiewerOpenDropTarget final : public IDropTarget {
@@ -2996,37 +2958,9 @@ public:
     HRESULT STDMETHODCALLTYPE DragLeave() noexcept override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) noexcept override {
         if (effect) *effect = DROPEFFECT_NONE;
-        if (!dataObject) return E_INVALIDARG;
-        FORMATETC format{};
-        format.cfFormat = CF_HDROP;
-        format.dwAspect = DVASPECT_CONTENT;
-        format.lindex = -1;
-        format.tymed = TYMED_HGLOBAL;
-        STGMEDIUM medium{};
-        const HRESULT dataHr = dataObject->GetData(&format, &medium);
-        if (FAILED(dataHr)) return dataHr;
         std::vector<std::wstring> paths;
-        try {
-            HDROP drop = reinterpret_cast<HDROP>(medium.hGlobal);
-            const UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0u);
-            for (UINT index = 0u; index < count && paths.size() < 4u; ++index) {
-                const UINT length = DragQueryFileW(drop, index, nullptr, 0u);
-                if (length == 0u || length >= 32767u) continue;
-                std::wstring path(static_cast<std::size_t>(length) + 1u, L'\0');
-                if (DragQueryFileW(drop, index, path.data(), length + 1u) == 0u) continue;
-                path.resize(length);
-                if (!IsUnifiedOpenShellPathSupported(path)) continue;
-                const bool duplicate = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& existing) {
-                    return _wcsicmp(existing.c_str(), path.c_str()) == 0;
-                });
-                if (!duplicate) paths.push_back(std::move(path));
-            }
-        } catch (...) {
-            ReleaseStgMedium(&medium);
-            return E_OUTOFMEMORY;
-        }
-        ReleaseStgMedium(&medium);
-        if (paths.empty()) return S_FALSE;
+        const HRESULT selectionHr = ExtractShellSelection(dataObject, paths, 4u, true);
+        if (FAILED(selectionHr) || selectionHr == S_FALSE) return selectionHr;
         if (!LaunchQiewerForShellSelection(paths)) return E_FAIL;
         if (effect) *effect = DROPEFFECT_COPY;
         return S_OK;
@@ -3036,11 +2970,54 @@ private:
     std::atomic<ULONG> references_{1u};
 };
 
+class QiewerFormatConversionDropTarget final : public IDropTarget {
+public:
+    QiewerFormatConversionDropTarget() noexcept { ++gObjectCount; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) noexcept override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IDropTarget) *object = static_cast<IDropTarget*>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const ULONG references = --references_;
+        if (references == 0u) delete this;
+        return references;
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*, DWORD, POINTL, DWORD* effect) noexcept override {
+        if (effect) *effect = DROPEFFECT_COPY;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* effect) noexcept override {
+        if (effect) *effect = DROPEFFECT_COPY;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() noexcept override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) noexcept override {
+        if (effect) *effect = DROPEFFECT_NONE;
+        std::vector<std::wstring> paths;
+        // A zero maximum means all paths in the CF_HDROP payload. This keeps
+        // the batch panel's input identical to Explorer's complete selection.
+        const HRESULT selectionHr = ExtractShellSelection(dataObject, paths, 0u, false);
+        if (FAILED(selectionHr) || selectionHr == S_FALSE) return selectionHr;
+        if (!LaunchQiewerForQuickCompressionSelection(paths)) return E_FAIL;
+        if (effect) *effect = DROPEFFECT_COPY;
+        return S_OK;
+    }
+private:
+    ~QiewerFormatConversionDropTarget() { --gObjectCount; }
+    std::atomic<ULONG> references_{1u};
+};
+
 enum class QiewerComClass {
     ThumbnailProvider,
     ModelThumbnailProvider,
     ImageIconHandler,
     CompareDropTarget,
+    FormatConversionDropTarget,
 };
 
 class QiewerThumbnailClassFactory final : public IClassFactory {
@@ -3090,6 +3067,12 @@ public:
                 target->Release();
                 return result;
             }
+            if (comClass_ == QiewerComClass::FormatConversionDropTarget) {
+                auto* target = new QiewerFormatConversionDropTarget();
+                const HRESULT result = target->QueryInterface(iid, object);
+                target->Release();
+                return result;
+            }
             auto* provider = new QiewerThumbnailProvider();
             const HRESULT result = provider->QueryInterface(iid, object);
             provider->Release();
@@ -3133,6 +3116,8 @@ extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid, REFIID iid, 
             comClass = QiewerComClass::ImageIconHandler;
         } else if (clsid == kCompareDropClsid) {
             comClass = QiewerComClass::CompareDropTarget;
+        } else if (clsid == kFormatConversionDropClsid) {
+            comClass = QiewerComClass::FormatConversionDropTarget;
         } else {
             return CLASS_E_CLASSNOTAVAILABLE;
         }

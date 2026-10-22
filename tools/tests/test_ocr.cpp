@@ -72,6 +72,32 @@ OcrResult CancelAwareLocalResult(
 int main(int argc, char** argv) {
     bool ok = true;
     using namespace fasticc::ocr;
+    ok &= Check(NormalizeWindowsOcrSpacing(L"文 字 识 别") == L"文字识别",
+        "Windows OCR compacts single separators between Han characters");
+    ok &= Check(NormalizeWindowsOcrSpacing(L"中 文 ， 标 点 。 （ 测 试 ）") ==
+            L"中文，标点。（测试）",
+        "Windows OCR compacts Chinese punctuation boundaries");
+    ok &= Check(NormalizeWindowsOcrSpacing(L"Windows OCR 识 别 BaseColor 文 本 100%") ==
+            L"Windows OCR 识别 BaseColor 文本 100%",
+        "Windows OCR preserves English words, numbers and mixed-script boundaries");
+    ok &= Check(NormalizeWindowsOcrSpacing(L"Hello, world! 123 456 3.14 x = y “ quoted text ”") ==
+            L"Hello, world! 123 456 3.14 x = y “ quoted text ”",
+        "Windows OCR preserves Latin punctuation, numeric spacing and expressions");
+    const std::wstring layoutText = L"  中  文\t表\u3000格\u00A0列\r\n另 一 行\n\n";
+    const auto normalizedLayout = NormalizeWindowsOcrSpacing(layoutText);
+    ok &= Check(normalizedLayout == L"  中  文\t表\u3000格\u00A0列\r\n另一行\n\n",
+        "Windows OCR preserves columns, indentation, tabs and line breaks");
+    ok &= Check(NormalizeWindowsOcrSpacing(normalizedLayout) == normalizedLayout &&
+            NormalizeWindowsOcrSpacing(L"").empty() &&
+            NormalizeWindowsOcrSpacing(L" ") == L" " &&
+            NormalizeWindowsOcrSpacing(L"中 文 ") == L"中文 ",
+        "Windows OCR spacing is idempotent and safe at string boundaries");
+    ok &= Check(NormalizeOcrLineBreaks(L"Alpha\nBeta\r\nGamma\rDelta") ==
+            L"Alpha\r\nBeta\r\nGamma\r\nDelta",
+        "mixed OCR line breaks preserve four Win32 EDIT lines");
+    ok &= Check(NormalizeOcrLineBreaks(NormalizeOcrLineBreaks(L"Alpha\n\nBeta\n")) ==
+            L"Alpha\r\n\r\nBeta\r\n",
+        "cached and composed OCR text retains blank/trailing lines without doubling CR");
 
     fasticc::AppSettings emptySettings;
     const OcrConfiguration defaultConfiguration = LoadOcrConfiguration(emptySettings);

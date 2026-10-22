@@ -75,6 +75,9 @@ struct FileCommitRecoveryRecord {
     bool hasJournal = false;
     bool hasMapping = false;
     bool legacy = false;
+    // Background journal inspection proved FILE/PATH_NOT_FOUND at the source.
+    // Invalid/inaccessible identity alone is not proof of a missing original.
+    bool originalPathMissing = false;
 };
 
 struct FileCommitPublishResult {
@@ -126,6 +129,15 @@ public:
     static bool DeleteUndoCheckpoint(
         const std::wstring& backup,
         const FileIdentityRecord& expectedCheckpoint) noexcept;
+
+    // Normal session close may retire an accepted in-place commit's Undo copy.
+    // Keep its committed output protected against writes/deletes during cleanup;
+    // a missing, changed or busy output preserves the recovery checkpoint.
+    static bool RetireCommittedUndoCheckpoint(
+        const std::wstring& backup,
+        const FileIdentityRecord& expectedCheckpoint,
+        const std::wstring& committedPath,
+        const FileIdentityRecord& expectedCommitted) noexcept;
 
     static FileCommitPublishResult ReplaceSource(
         const std::wstring& source,

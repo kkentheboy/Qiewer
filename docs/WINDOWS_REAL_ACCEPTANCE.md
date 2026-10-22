@@ -18,6 +18,7 @@ This document is the current real-machine acceptance contract for host-state, in
 ## A. Core viewer
 
 - Open JPEG/PNG/WebP/TIFF and other ordinary supported raster images.
+- Opening/reopening a folder containing old Undo copies, unknown diagnostics or an occupied original must stay quiet while retaining the recovery-menu entries. A verified interrupted journal with a missing original may name that file and offer the explicit recovery entry point; unchanged records must not repeat during refresh.
 - Previous/next navigation at normal speed and rapid repeated switching.
 - Fit, 100%, wheel zoom, pan, rotate/flip and save paths.
 - Verify no old image flashes over a newer navigation result.
@@ -128,6 +129,9 @@ Only after installation through the intended package/integration path:
 - Verify format badge scale/aspect behavior at multiple Explorer icon sizes.
 - Verify program overlay behavior follows the actual Windows default application and does not treat `OpenWithProgids` as the default.
 - Verify Qiewer does not overwrite a non-empty third-party `TypeOverlay`.
+- With Photoshop installed, verify a PSB whose real default is `Photoshop.PSBFile` receives an HKCU `SystemFileAssociations\\.psb\\TypeOverlay` when the value is missing/empty, the PSB command is missing, and the PSD real-default command resolves, after environment expansion and Windows command-line parsing, to an existing absolute non-directory `Photoshop.exe`; the value must equal that path plus `,1`.
+- Verify malformed, ambiguous, missing, directory, or other-application commands do not derive a Photoshop PSB overlay; verify non-empty direct, SystemFileAssociations, and ProgID overlays remain unchanged.
+- Change the PSB real default, disable thumbnail takeover, upgrade, and uninstall. Verify the derived value is restored only while it still equals Qiewer's saved `DerivedValue`, with the original value and registry type restored otherwise; a later external replacement remains untouched.
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
 

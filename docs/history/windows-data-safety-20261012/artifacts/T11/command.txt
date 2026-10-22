@@ -1,0 +1,2 @@
+python tools\validate_source_contract_impl.py
+python tools\test_cmyk_thumbnail_fix_contract.py

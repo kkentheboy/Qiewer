@@ -53,6 +53,8 @@ ViewportGeometry BuildViewportGeometry(const ViewportGeometryInput& input) noexc
         output.imageViewport.bottom - RoundedUi(input.toolbarBase.reservedHeight, uiScale));
 
     output.fitViewport = InsetFitViewport(output.canvas, RoundedUi(18.0f, uiScale));
+    output.fitViewport.top = std::clamp(input.fitTopPanelBottom,
+        output.fitViewport.top, std::max(output.fitViewport.top, output.fitViewport.bottom - 1.0f));
     output.overlaySafeViewport = output.imageViewport;
     output.overlaySafeViewport.bottom = std::min(
         output.overlaySafeViewport.bottom,

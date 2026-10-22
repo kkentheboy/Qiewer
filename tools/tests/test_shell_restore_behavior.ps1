@@ -177,7 +177,8 @@ Import-ProductionFunctions $shellCleanup @(
 $global:clsids = @(
     [pscustomobject]@{ Id = '{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}'; Legacy = $false },
     [pscustomobject]@{ Id = '{C412FD39-2F40-4A0D-B091-924BAAA99289}'; Legacy = $true },
-    [pscustomobject]@{ Id = '{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}'; Legacy = $false }
+    [pscustomobject]@{ Id = '{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}'; Legacy = $false },
+    [pscustomobject]@{ Id = '{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'; Legacy = $false }
 )
 $global:rasterClsids = @(
     [pscustomobject]@{ Id = '{754A66FE-D13E-445B-BA7E-579086FF282B}'; Legacy = $false },
@@ -568,12 +569,64 @@ Assert-FakeValue $shellClassKey 'ThirdPartyNamedValue' ([Microsoft.Win32.Registr
 Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $shellClassKey 'ThirdPartySubkey')) `
     'Shell class subkey was removed after a third-party DLL takeover'
 
+# The format-conversion DropTarget class follows the same per-value cleanup
+# contract as the existing shell classes. A Qiewer-owned DLL permits removal
+# of its description/version fields, while a third-party takeover preserves
+# every value and subkey, including the new class-specific fields.
+$conversionClassKey = 'HKLM:\Fake\Classes\CLSID\{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'
+$conversionInprocKey = Join-Path $conversionClassKey 'InprocServer32'
+Reset-FakeRegistry
+Ensure-FakeKey $conversionClassKey
+Ensure-FakeKey $conversionInprocKey
+Ensure-FakeKey (Join-Path $conversionClassKey 'ThirdPartySubkey')
+Set-FakeValue $conversionClassKey '' 'Qiewer Format Conversion Drop Target'
+Set-FakeValue $conversionClassKey 'QiewerFormatConversionDropVersion' '1.25.0'
+Set-FakeValue $conversionClassKey 'ThirdPartyNamedValue' 'keep-me'
+Set-FakeValue $conversionInprocKey '' 'C:\Qiewer\QiewerThumbnail_1.25.0.dll'
+Set-FakeValue $conversionInprocKey 'ThreadingModel' 'Apartment'
+Set-FakeValue $conversionInprocKey 'QiewerFormatConversionDropVersion' '1.25.0'
+Set-FakeValue $conversionInprocKey 'ThirdPartyInprocValue' 'keep-me'
+Remove-QiewerShellClassValues $conversionClassKey
+Assert-FakeValueMissing $conversionClassKey ''
+Assert-FakeValueMissing $conversionClassKey 'QiewerFormatConversionDropVersion'
+Assert-FakeValueMissing $conversionInprocKey ''
+Assert-FakeValueMissing $conversionInprocKey 'ThreadingModel'
+Assert-FakeValueMissing $conversionInprocKey 'QiewerFormatConversionDropVersion'
+Assert-FakeValue $conversionClassKey 'ThirdPartyNamedValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
+Assert-FakeValue $conversionInprocKey 'ThirdPartyInprocValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
+Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $conversionClassKey 'ThirdPartySubkey')) `
+    'format-conversion class subkey was removed'
+
+Reset-FakeRegistry
+Ensure-FakeKey $conversionClassKey
+Ensure-FakeKey $conversionInprocKey
+Ensure-FakeKey (Join-Path $conversionClassKey 'ThirdPartySubkey')
+Set-FakeValue $conversionClassKey '' 'Qiewer Format Conversion Drop Target'
+Set-FakeValue $conversionClassKey 'QiewerFormatConversionDropVersion' '1.25.0'
+Set-FakeValue $conversionClassKey 'ThirdPartyNamedValue' 'keep-me'
+Set-FakeValue $conversionInprocKey '' 'C:\ThirdParty\ThirdPartyThumbnail.dll'
+Set-FakeValue $conversionInprocKey 'ThreadingModel' 'Apartment'
+Set-FakeValue $conversionInprocKey 'QiewerFormatConversionDropVersion' '1.25.0'
+Set-FakeValue $conversionInprocKey 'ThirdPartyInprocValue' 'keep-me'
+Remove-QiewerShellClassValues $conversionClassKey
+Assert-FakeValue $conversionClassKey '' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer Format Conversion Drop Target'
+Assert-FakeValue $conversionClassKey 'QiewerFormatConversionDropVersion' ([Microsoft.Win32.RegistryValueKind]::String) '1.25.0'
+Assert-FakeValue $conversionInprocKey '' ([Microsoft.Win32.RegistryValueKind]::String) 'C:\ThirdParty\ThirdPartyThumbnail.dll'
+Assert-FakeValue $conversionInprocKey 'ThreadingModel' ([Microsoft.Win32.RegistryValueKind]::String) 'Apartment'
+Assert-FakeValue $conversionInprocKey 'QiewerFormatConversionDropVersion' ([Microsoft.Win32.RegistryValueKind]::String) '1.25.0'
+Assert-FakeValue $conversionClassKey 'ThirdPartyNamedValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
+Assert-FakeValue $conversionInprocKey 'ThirdPartyInprocValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
+Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $conversionClassKey 'ThirdPartySubkey')) `
+    'format-conversion class subkey was removed after a third-party DLL takeover'
+
 # Machine cleanup runs after the current COM classes and handler routes are
 # registered. It must process only legacy class identities while preserving
 # the newly registered current classes/routes and unknown data on old classes.
 $machineRoot = 'HKLM:\Fake\MachineClasses'
 $currentShellClass = Join-Path $machineRoot 'CLSID\{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}'
 $currentShellInproc = Join-Path $currentShellClass 'InprocServer32'
+$currentConversionClass = Join-Path $machineRoot 'CLSID\{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'
+$currentConversionInproc = Join-Path $currentConversionClass 'InprocServer32'
 $currentRasterClass = Join-Path $machineRoot 'CLSID\{754A66FE-D13E-445B-BA7E-579086FF282B}'
 $currentRasterInproc = Join-Path $currentRasterClass 'InprocServer32'
 $currentHandler = Join-Path $machineRoot '.jpg\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}'
@@ -588,6 +641,11 @@ Set-FakeValue $currentShellClass '' 'Qiewer Thumbnail Provider'
 Set-FakeValue $currentShellClass 'Version' '1.25.0'
 Set-FakeValue $currentShellInproc '' 'C:\Qiewer\QiewerThumbnail_current.dll'
 Set-FakeValue $currentShellInproc 'ThreadingModel' 'Apartment'
+Ensure-FakeKey $currentConversionClass
+Ensure-FakeKey $currentConversionInproc
+Set-FakeValue $currentConversionClass '' 'Qiewer Format Conversion Drop Target'
+Set-FakeValue $currentConversionInproc '' 'C:\Qiewer\QiewerThumbnail_current.dll'
+Set-FakeValue $currentConversionInproc 'ThreadingModel' 'Apartment'
 Ensure-FakeKey $currentRasterClass
 Ensure-FakeKey $currentRasterInproc
 Set-FakeValue $currentRasterClass '' 'Qiewer Color Managed Raster Thumbnail Provider'
@@ -621,6 +679,9 @@ Invoke-QiewerShellCleanup $machineRoot $true
 Assert-FakeValue $currentShellClass '' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer Thumbnail Provider'
 Assert-FakeValue $currentShellInproc '' ([Microsoft.Win32.RegistryValueKind]::String) 'C:\Qiewer\QiewerThumbnail_current.dll'
 Assert-FakeValue $currentShellInproc 'ThreadingModel' ([Microsoft.Win32.RegistryValueKind]::String) 'Apartment'
+Assert-FakeValue $currentConversionClass '' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer Format Conversion Drop Target'
+Assert-FakeValue $currentConversionInproc '' ([Microsoft.Win32.RegistryValueKind]::String) 'C:\Qiewer\QiewerThumbnail_current.dll'
+Assert-FakeValue $currentConversionInproc 'ThreadingModel' ([Microsoft.Win32.RegistryValueKind]::String) 'Apartment'
 Assert-FakeValue $currentRasterClass '' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer Color Managed Raster Thumbnail Provider'
 Assert-FakeValue $currentRasterInproc '' ([Microsoft.Win32.RegistryValueKind]::String) 'C:\Qiewer\QiewerImageThumbnail_1.25.0.dll'
 Assert-FakeValue $currentHandler '' ([Microsoft.Win32.RegistryValueKind]::String) '{754A66FE-D13E-445B-BA7E-579086FF282B}'

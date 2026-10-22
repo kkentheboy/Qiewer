@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 
 MANUAL_GATES = {
+    "test_raw_jpeg_session_gui.py": "Bounded production pointer/navigation/multi-host regression; requires an interactive Windows desktop, Pillow and explicit real RAW/JPEG samples. Outputs and settings stay in the project.",
     "test_all_format_loading.py": "Bounded production Viewer case 15 format decode/cache/pixel/timing checks; --animation-view-only uses case 16 to observe original-pixel defaults through open, playback, cache return and held-key WndProc navigation. Requires an interactive Windows desktop, OpenCV and Pillow, with project-local samples.",
     "test_other_path_production.py": "Bounded production publication/editor/async terminal checks; requires a Windows desktop and the existing OpenCV photographic fixtures, with project-local artifacts.",
     "test_stage3_production.py": "Bounded real Viewer handler, quick Session/save and dual PDF caller/shutdown regressions; needs an interactive Windows desktop and Pillow.",

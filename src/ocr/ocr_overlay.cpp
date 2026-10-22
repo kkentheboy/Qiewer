@@ -1,4 +1,5 @@
 #include "ocr_overlay.h"
+#include "tencent_ocr_client.h"
 #include <windowsx.h>
 
 #include <algorithm>
@@ -220,6 +221,7 @@ bool OcrOverlay::BeginWorkspace(HWND owner, HINSTANCE instance, const RECT& owne
 bool OcrOverlay::ShowResult(const std::wstring& text) {
     if (!owner_ || !IsWindow(owner_) || !instance_) return false;
     pending_ = false;
+    searchNoMatch_ = false;
     if (popup_ && IsWindow(popup_)) DestroyWindow(popup_);
     popup_ = nullptr;
     edit_ = nullptr;
@@ -233,7 +235,7 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
     if (boldFont_) { DeleteObject(boldFont_); boldFont_ = nullptr; }
     if (tagFont_) { DeleteObject(tagFont_); tagFont_ = nullptr; }
     if (backgroundBrush_) { DeleteObject(backgroundBrush_); backgroundBrush_ = nullptr; }
-    text_ = text;
+    text_ = NormalizeOcrLineBreaks(text);
     popup_ = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         kPopupClassName,
@@ -937,9 +939,14 @@ bool OcrOverlay::FindAndHighlightText() {
         std::min<std::size_t>(selectionEnd, haystack.size()));
     if (found == std::wstring::npos) found = haystack.find(needle);
     if (found == std::wstring::npos) {
-        MessageBeep(MB_ICONINFORMATION);
+        SendMessageW(edit_, EM_SETSEL, 0, 0);
+        searchNoMatch_ = true;
+        SetFocus(searchEdit_);
+        InvalidateRect(popup_, nullptr, FALSE);
         return false;
     }
+    searchNoMatch_ = false;
+    InvalidateRect(popup_, nullptr, FALSE);
     SendMessageW(edit_, EM_SETSEL, static_cast<WPARAM>(found),
         static_cast<LPARAM>(found + query.size()));
     SendMessageW(edit_, EM_SCROLLCARET, 0, 0);
@@ -949,6 +956,8 @@ bool OcrOverlay::FindAndHighlightText() {
 }
 
 void OcrOverlay::ClearSearch() {
+    searchNoMatch_ = false;
+    if (popup_) InvalidateRect(popup_, nullptr, FALSE);
     if (searchEdit_) {
         SetWindowTextW(searchEdit_, L"");
         SetFocus(searchEdit_);
@@ -1148,7 +1157,7 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             titleRect.right -= scale(24);
             titleRect.top += scale(14);
             titleRect.bottom = titleRect.top + scale(24);
-            DrawTextW(dc, overlay->resultTitle_.c_str(), -1, &titleRect,
+            DrawTextW(dc, overlay->searchNoMatch_ ? L"未找到匹配文字" : overlay->resultTitle_.c_str(), -1, &titleRect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (oldHeaderFont) SelectObject(dc, oldHeaderFont);
 
@@ -1468,6 +1477,9 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
         }
         case WM_COMMAND:
             if (reinterpret_cast<HWND>(lParam) == overlay->searchEdit_ && HIWORD(wParam) == EN_CHANGE) {
+                overlay->searchNoMatch_ = false;
+                if (!overlay->documentMode_ && overlay->edit_) SendMessageW(overlay->edit_, EM_SETSEL, 0, 0);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 InvalidateRect(hwnd, &overlay->searchInputRect_, FALSE);
                 KillTimer(hwnd, kSearchDebounceTimerId);
                 SetTimer(hwnd, kSearchDebounceTimerId, 500u, nullptr);

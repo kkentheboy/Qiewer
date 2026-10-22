@@ -34,6 +34,10 @@ enum class OcrConfigState : std::uint8_t {
 OcrConfiguration LoadOcrConfiguration(const AppSettings& settings);
 OcrConfigState CheckOcrConfiguration(const OcrConfiguration& configuration) noexcept;
 
+// Remove single ASCII separators inside Chinese text returned by Windows OCR.
+// Keep Latin/numeric spacing, mixed-script boundaries and layout whitespace.
+std::wstring NormalizeWindowsOcrSpacing(const std::wstring& text);
+
 enum class OcrState : std::uint8_t {
     Idle,
     CheckingConfiguration,

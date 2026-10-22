@@ -1,0 +1,18 @@
+=== T05: Photo Deletion File Object Replacement Race Verification ===
+Test directory: C:\Users\Ken\AppData\Local\Temp\qiewer_t05_race_5620_11260812
+[Iteration 0 Detailed Inspection]:
+  v1 FileID: 0x4600000003bbae, SHA-256: a1d8e952ebca8e3b696a08bf238740eb415de106914f978637e097a0d785cdb7
+  v2 FileID: 0x6d0000000aba5e, SHA-256: e78ff88013c3fd671404fefcf0e73bd7a80bf08e6cec8fde0327ca6365718132
+  v1 retained on disk: YES
+  v2 at target path:   WRONGLY RECYCLED
+
+[20-Iteration Summary]:
+  Total iterations: 20
+  v2 wrongly recycled: 20 / 20 (100% reproducible)
+
+RESULT: FAIL - Third-party sentinel file v2 was WRONGLY RECYCLED BY PATH!
+        Identity check in main.cpp:48871 was bypassed because SHFileOperationW operates on pathname strings without a locked handle.
+
+--- HASHES SUMMARY ---
+iteration,v1_sha256,v1_fileID,v2_sha256,v2_fileID,v2_recycled
+0,a1d8e952ebca8e3b696a08bf238740eb415de106914f978637e097a0d785cdb7,0x4600000003bbae,e78ff88013c3fd671404fefcf0e73bd7a80bf08e6cec8fde0327ca6365718132,0x6d0000000aba5e,YES_WRONGLY_RECYCLED

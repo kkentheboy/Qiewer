@@ -1,5 +1,25 @@
 # Qiewer Resource and Async Rules
 
+Compare picker initialization reads the current scan kind from FolderBrowseRuntime.
+A same-directory ordinary scan keeps its ticket for source indexing and prefix
+discovery, then requests the picker directory snapshot on completion. A stale
+directory request is superseded through the existing scan generation/ticket;
+late results cannot overwrite the current picker. No additional executor or
+cancellation authority is introduced.
+
+Paired RAW/JPEG startup resolution carries the existing initial-path ticket,
+cancellation and captured session preference. It reuses FolderBrowseRuntime's
+complete one-to-one projection and leaves ambiguous/failed/cancelled probes on
+the requested source. Accepted full scans reconcile the preferred member only
+outside dirty edits, using the existing load authority. The format button uses
+normal operation admission and dirty-edit confirmation; a cancelled navigation
+cannot publish a new preference. A successful switch affects later navigation
+and opens in all attached hosts. Format switching is unavailable during toolbar
+rotation auto-save publication, so it cannot enqueue an exact-member target
+which would later be replayed with a different preference. This does not force
+other windows off their current image. The shared mapping is non-inheritable
+and released with its owner.
+
 Explicit drop collections travel through the existing initial-path ticket and
 generation. The resolver checks ordered paths and deduplicates logical keys;
 explicit sources do not substitute RAW companions. Dirty cancellation or an
@@ -129,24 +149,26 @@ Undo/Redo handlers on a project-local sample copy and checks restoration of the
 original text. It neither saves the source nor asserts screen-visible frames.
 Missing real assets remain unexecuted acceptance items.
 
-RAW/JPEG group browsing defaults off independently of the retained companion
+RAW/JPEG group browsing defaults on independently of the retained companion
 preference. The complete physical scan remains in the existing folder owner;
 group mode requests that scan without hiding the RAW member. Only one RAW and
 one JPEG with the same directory/stem under the captured PathCasePolicy form a
 group; ambiguous or unknown-policy items remain independent. The projection
-stores indices only and never retains decoded pixels. Group order/representative
-follows first occurrence in the committed sequence. Explorer grouping needs both
+stores indices only and never retains decoded pixels. Group order follows first
+occurrence in the committed sequence; the representative follows the live
+session preference (initially JPG). Explorer grouping needs both
 members in its verified bounded window; an unknown window position is not a
 global ordering claim. Prev/Next, replay and boundaries select physical targets
 through the normal save/currentness/load path. Member switching cannot use the
 companion alias/viewport-JPEG shortcut to masquerade as a RAW source. Mode changes
-rescan through the existing authority and preserve the actual current member.
+rescan through the existing authority and reconcile the preferred member without
+discarding dirty edits.
 Changing this setting in Sequence records only a derived folder-projection
 refresh request; after returning to Normal, the existing folder owner rebuilds
 that projection using the current setting (including the legacy companion
 projection when the flag is OFF). It does not replace or change the
 SequenceSession frame catalog/content.
-In this opt-in view, current-member operations use its full-scan identity only;
+In this grouped view, current-member operations use its full-scan identity only;
 the existing old-mode paired confirmation and native-recycle refusal remain.
 
 Opt-in `QIEWER_PROFILE_UI_RESOURCES` plus verbose UI timings observe brush acquisition, metadata HUD, Toast and the
@@ -427,6 +449,20 @@ Local OCR registers its owning worker record before launching a thread. Any
 registration/launch failure cancels and joins a launched worker, retires the
 request, and releases its temporary input. Completion exceptions also leave a
 terminal, reapable worker; an old completion cannot clear a newer OCR request.
+Whole-document PDF OCR snapshots the configured engine and executes each page
+through OcrController. The existing OCR ticket, request/image generations and
+shutdown probe own cancellation; the page controller cancels and joins its
+executor before leaving the document task. A shared completion owns the page
+promise and temporary-input cleanup even after cancellation. Per-page cache
+entries remain per-page; the composed document result is presentation only.
+
+Normal thumbnail completion and prefetch admission project validated cached
+source dimensions into FolderBrowseRuntime metadata, invalidate derived
+filter/sort candidates when they change, and admit the next visible candidates.
+Similarity samples proxy pixels but uses the same source metadata. Unknown
+Shell-only proxy dimensions stay provisional; payload width/height cannot
+establish source dimensions. Cache identity/epoch and original request ownership
+remain unchanged, with no extra decoder or metadata scheduler.
 
 Temporary-group persistence distinguishes loaded (including valid empty),
 missing, busy, read-error, corrupt and unsupported stores. Only loaded or
@@ -880,6 +916,26 @@ Viewers. Automated log assertions do not constitute human visual acceptance.
 
 ## 11. New async path checklist
 
+Standalone batch conversion keeps one serial executor inside its compression
+dialog session. A monotonic run id and stable row id identify inspection and
+conversion events; the UI consumes a mutex-protected queue on its timer and
+rejects events from other runs. Options and task membership are frozen during
+execution. Cancellation retires remaining jobs; close defers destruction until
+the executor finishes, and published outputs survive cancellation and close.
+After cancellation, the same dialog owner suppresses timer-driven inspection
+until an explicit new start or new input; cancelled rows cannot restart work.
+The dialog explains that cancellation stops remaining tasks and retains outputs
+already published, including a current transaction that finished committing.
+The callbacks capture no ViewerApp or HWND and own no viewer generation/cache.
+Per-row thumbnails belong to the dialog; full conversion pixels are transient.
+File execution checks cancellation before publication, while a submitted
+transaction settles and returns its success/uncertainty independently of later
+cancel requests. Failed rows do not stop unrelated rows, and retry skips success.
+Explorer PSD/PSB export uses this same owner/executor with fixed automatic
+format/native-dimension options. It starts after the complete selection is
+ingested; the full composite determines the output format independently of row
+thumbnails. There is no additional export Session, generation or scheduler.
+
 Before merge, document:
 
 - state owner;
@@ -926,6 +982,17 @@ EditSnapshot and DeletedAssetUndoRecord retain the checkpoint's creator identity
 Both Undo paths validate that version through the protected restore handle.
 History eviction, navigation and close retain unfulfilled recovery objects rather
 than deleting the last copy by pathname, age, process id or memory budget.
+Normal-close disposal of successful ordinary in-place Undo is distinct: the
+existing checkpoint map records a clean transaction-returned committed identity,
+and the current delivered owner result explicitly accepts that publication.
+Successive commits advance only matching path/version chains and revoke prior
+acceptance until the new result is accepted. UI-history eviction does not erase
+these facts. After all producers join, close releases only accepted copies whose
+final output is still the captured version, held against writes/deletes while
+the checkpoint and protected mapping are consumed. Missing/foreign maps, busy or
+changed outputs, failed/stale/undelivered results and deletion recovery stay.
+The last owned copy/map removal also attempts nonrecursive empty-directory
+removal of its `.qiewer_undo` parent; unrelated contents are never swept.
 Failed Recipe completion may release a checkpoint only when the source still
 matches its captured version. Deleted-asset record retirement releases its
 checkpoints only after every restored target matches its committed identity;
@@ -977,6 +1044,30 @@ directory, its direct .qiewer_undo child and the existing fallback Undo location
 it follows no reparse directory and does not replay mutations. The current folder
 scan ticket/generation controls presentation of these descriptions. ViewerApp's
 existing operation menu exposes original location, recovery path and diagnostics.
+Ordinary checkpoint maps, diagnostic-only/legacy/malformed records and occupied
+targets remain silent on folder open, including after restart. Discovery still
+populates the on-demand recovery menu and logs without deleting evidence.
+Only a recognized non-legacy transaction journal in `OriginalMoved` state, with
+stable journal/original/recovery identities and a background-confirmed missing
+original path, may trigger a proactive notice. The notice names the affected file
+and points to the existing explicit recovery action. Invalid identity or access
+failure alone is not proof of absence. ViewerApp compares that actionable subset
+against its existing projection before replacement, so unchanged active records
+do not repeat. No persistent dismissal or second recovery owner is introduced.
+The existing FileCommitActivity owner advances a per-Viewer publication revision
+when admitting a commit. Recovery discovery snapshots that revision and requires
+zero active commits before/after its read; UI consumption rejects a changed
+revision or an active commit. An overlapping snapshot does not replace the
+projection or mark a record as notified, so a later quiet scan can reconsider it.
+This excludes live save transactions, including ones completed before UI delivery,
+without holding the commit-admission mutex across directory I/O.
+The UI's final currentness check, projection replacement and toast publication
+share that admission mutex, so another commit cannot start between validation and
+notification consumption. Diagnostic logging stays outside this short section.
+Explicit review also permits verified checkpoint-map recovery, preserving on-demand access to
+ordinary backups without proactively announcing them. Missing stable mapping,
+source or checkpoint identities cannot offer a recovery confirmation. The executor
+still revalidates all identities and the unoccupied target before any copy.
 Explicit recovery uses the existing deleted-Undo executor and close domain;
 RestoreRecoveredCheckpoint revalidates the exact protected record and object
 version before copying to an absent destination without overwrite. Legacy,

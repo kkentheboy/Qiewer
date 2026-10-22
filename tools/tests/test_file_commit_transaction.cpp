@@ -294,6 +294,66 @@ int RunTransactionParentTest() {
     assert(std::filesystem::exists(overflowFolder / L"1099.journal"));
 
     const std::filesystem::path source = root / L"source.bin";
+    {
+        const auto closeRoot = root / L"normal-close";
+        std::filesystem::create_directory(closeRoot);
+        const auto closeSource = closeRoot / L"source.bin";
+        const auto closeStage = closeRoot / L"stage.bin";
+        WriteBytes(closeSource, "original-close-bytes");
+        const auto before = fasticc::QueryFileIdentity(closeSource.wstring());
+        const auto checkpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            closeSource.wstring(), L"", &before);
+        assert(checkpoint.Succeeded());
+        WriteBytes(closeStage, "accepted-close-output");
+        const auto stageIdentity = fasticc::QueryFileIdentity(closeStage.wstring());
+        const auto published = fasticc::FileCommitTransaction::ReplaceSource(
+            closeSource.wstring(), closeStage.wstring(), &before, false, &stageIdentity);
+        assert(published.committed && published.error.empty());
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity, closeSource.wstring(), before));
+        assert(ReadBytes(checkpoint.backupPath) == "original-close-bytes");
+        HANDLE writer = CreateFileW(closeSource.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(writer != INVALID_HANDLE_VALUE);
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity,
+            closeSource.wstring(), published.committedIdentity));
+        CloseHandle(writer);
+        const auto heldMap = checkpoint.mappingPath + L".held";
+        assert(MoveFileW(checkpoint.mappingPath.c_str(), heldMap.c_str()));
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity,
+            closeSource.wstring(), published.committedIdentity));
+        assert(std::filesystem::exists(checkpoint.backupPath));
+        assert(MoveFileW(heldMap.c_str(), checkpoint.mappingPath.c_str()));
+        const auto undoDirectory = std::filesystem::path(checkpoint.backupPath).parent_path();
+        const auto foreign = undoDirectory / L"unrelated.txt";
+        WriteBytes(foreign, "keep unrelated data");
+        assert(fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity,
+            closeSource.wstring(), published.committedIdentity));
+        assert(!std::filesystem::exists(checkpoint.backupPath));
+        assert(!std::filesystem::exists(checkpoint.mappingPath));
+        assert(ReadBytes(foreign) == "keep unrelated data");
+        assert(ReadBytes(closeSource) == "accepted-close-output");
+        assert(DeleteFileW(foreign.c_str()));
+        const auto lastCheckpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            closeSource.wstring(), L"", &published.committedIdentity);
+        assert(lastCheckpoint.Succeeded());
+        assert(fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            lastCheckpoint.backupPath, lastCheckpoint.checkpointIdentity,
+            closeSource.wstring(), published.committedIdentity));
+        assert(!std::filesystem::exists(undoDirectory));
+        const auto externalCheckpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            closeSource.wstring(), L"", &published.committedIdentity);
+        assert(externalCheckpoint.Succeeded());
+        WriteBytes(closeSource, "external change must retain recovery");
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            externalCheckpoint.backupPath, externalCheckpoint.checkpointIdentity,
+            closeSource.wstring(), published.committedIdentity));
+        assert(std::filesystem::exists(externalCheckpoint.backupPath));
+        assert(std::filesystem::exists(externalCheckpoint.mappingPath));
+    }
     const std::filesystem::path fallbackUndo = root / L"undo";
     WriteBytes(source, "before");
     const fasticc::FileIdentityRecord initial = fasticc::QueryFileIdentity(source.wstring());
@@ -436,6 +496,7 @@ int RunTransactionParentTest() {
     assert(replaceJournalIt != replaceJournalRecords.end());
     assert(replaceJournalIt->version == 2u && !replaceJournalIt->legacy);
     assert(replaceJournalIt->state == fasticc::FileCommitRecoveryState::OriginalMoved);
+    assert(replaceJournalIt->originalPathMissing);
     const auto replaceJournalRestore =
         fasticc::FileCommitTransaction::RestoreRecoveredCheckpoint(
             *replaceJournalIt, replaceJournalIt->recoveryIdentity);
@@ -621,6 +682,7 @@ int RunTransactionParentTest() {
     assert(childReplaceIt->version == 2u && !childReplaceIt->legacy);
     assert(childReplaceIt->stage == L"original_moved");
     assert(childReplaceIt->state == fasticc::FileCommitRecoveryState::OriginalMoved);
+    assert(childReplaceIt->originalPathMissing);
     assert(!childReplaceIt->recoveryPath.empty());
     const std::wstring childReplaceRecoveryPath = childReplaceIt->recoveryPath;
     const fasticc::FileIdentityRecord childReplaceRecoveryIdentity =

@@ -76,7 +76,7 @@
 
 ## 验证分级 Authority
 - `tools/validation_policy.json` 声明验证分类、模式与 soak scope；`tools/run_validation.ps1` 是统一执行入口，负责参数、执行及证据处理。读取二者确认实际选择，不在 workflow / BAT / AGENTS 中另建分类表或固定执行顺序，也不把示例文件名当成 scope 判定。
-- 所有改动先跑 G0 Preflight；普通完整 CTest 必须排除 `soak` 标签。开发/PR 迭代的 Auto 只跑快速验证，命中 soak scope 时提示交付前检查，不直接执行长稳态测试。
+- 所有改动先跑 G0 Preflight；同一次验证不重复执行已完成的 G0。开发和本地提交使用 Auto 按实际源码、include、目标依赖及测试输入选择增量构建和相关测试，不因生产代码变化或提交动作本身强制完整 CTest；影响广泛或无法可靠缩小范围时说明原因并回退 Full。定向 PASS 不代表全量 PASS，已有 PR CI、显式 Full 和正式发布的完整验证要求继续保留；普通完整 CTest 必须排除 `soak` 标签。命中 soak scope 时提示交付前检查，不直接执行长稳态测试。
 - 相关实现收敛、构建与快速验证通过后，在交付验收/正式发布阶段通过统一入口执行 Soak；匹配的 PASS 可复用，scope fingerprint 变化或缺少有效 PASS 时执行。显式稳态诊断使用 `-Mode Soak`，强制重跑使用 `-Mode Soak -ForceSoak`。
 - PASS 复用必须满足既有验证工具的有效性条件；以实际依赖和 scope 为准，不能仅凭文件名判断无关。相关 scope 未变化时，不因文档或无关模块改动机械重跑 15 分钟 3D soak。
 - Release 脚本引用的 `tools/*.py|ps1|bat` 必须在任何编译前完成存在性和 Python syntax 校验，禁止运行十几分钟后才发现失效入口。

@@ -43,6 +43,9 @@ constexpr CLSID kProbeIconClsid = {
 constexpr CLSID kProbeModelThumbnailClsid = {
     0x6A6A0C84, 0xD721, 0x4A43,
     {0xB3, 0xDA, 0x41, 0x2F, 0x7A, 0x54, 0x9D, 0xB2}};
+constexpr CLSID kProbeFormatConversionDropClsid = {
+    0x4B109C7B, 0xE95F, 0x4C82,
+    {0x94, 0x05, 0x65, 0xEB, 0x6D, 0xBD, 0x64, 0xC1}};
 constexpr CLSID kProbeRasterThumbnailClsid = {
     0x754a66fe, 0xd13e, 0x445b, {0xba, 0x7e, 0x57, 0x90, 0x86, 0xff, 0x28, 0x2b}};
 
@@ -117,6 +120,20 @@ public:
         if (FAILED(factoryResult) || !factory) return FAILED(factoryResult) ? factoryResult : E_FAIL;
         const HRESULT result = factory->CreateInstance(nullptr, IID_IExtractIconW,
             reinterpret_cast<void**>(handler));
+        factory->Release();
+        return result;
+    }
+
+    HRESULT CreateFormatConversionDropTarget(IDropTarget** target) const {
+        if (!target) return E_POINTER;
+        *target = nullptr;
+        if (!getClassObject_) return E_UNEXPECTED;
+        IClassFactory* factory = nullptr;
+        const HRESULT factoryResult = getClassObject_(kProbeFormatConversionDropClsid,
+            IID_IClassFactory, reinterpret_cast<void**>(&factory));
+        if (FAILED(factoryResult) || !factory) return FAILED(factoryResult) ? factoryResult : E_FAIL;
+        const HRESULT result = factory->CreateInstance(nullptr, IID_IDropTarget,
+            reinterpret_cast<void**>(target));
         factory->Release();
         return result;
     }
@@ -947,6 +964,35 @@ bool RunIconHandlerSmoke(const DirectProviderHost& host) {
     return ok;
 }
 
+bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
+    IDropTarget* target = nullptr;
+    const HRESULT createHr = host.CreateFormatConversionDropTarget(&target);
+    POINTL point{};
+    DWORD enterEffect = DROPEFFECT_NONE;
+    DWORD overEffect = DROPEFFECT_NONE;
+    DWORD dropEffect = DROPEFFECT_COPY;
+    const HRESULT enterHr = target
+        ? target->DragEnter(nullptr, 0u, point, &enterEffect) : E_FAIL;
+    const HRESULT overHr = target
+        ? target->DragOver(0u, point, &overEffect) : E_FAIL;
+    const HRESULT leaveHr = target ? target->DragLeave() : E_FAIL;
+    // A null data object deliberately stops before CreateProcessW. This still
+    // exercises the factory-created IDropTarget vtable and its invalid-input
+    // failure path in the isolated host, with no registration or GUI launch.
+    const HRESULT dropHr = target
+        ? target->Drop(nullptr, 0u, point, &dropEffect) : E_FAIL;
+    const bool ok = SUCCEEDED(createHr) && target && SUCCEEDED(enterHr) &&
+        enterEffect == DROPEFFECT_COPY && SUCCEEDED(overHr) &&
+        overEffect == DROPEFFECT_COPY && SUCCEEDED(leaveHr) &&
+        dropHr == E_INVALIDARG && dropEffect == DROPEFFECT_NONE;
+    std::wcout << L"Format conversion DropTarget factory/invalid Drop: " <<
+        (ok ? L"passed" : L"failed") << L" (create=0x" << std::hex <<
+        static_cast<unsigned long>(createHr) << L", drop=0x" <<
+        static_cast<unsigned long>(dropHr) << std::dec << L")\n";
+    if (target) target->Release();
+    return ok;
+}
+
 bool RunIsolatedFileStress(const std::filesystem::path& path, std::size_t calls) {
     // The production COM class is registered as Apartment. Exercise the real
     // file on an STA so Windows.Data.Pdf completion behavior matches Explorer.
@@ -1462,6 +1508,9 @@ int wmain(int argc, wchar_t** argv) {
     ok = ok && providerSelfCheck;
     const bool iconHandler = isolated ? RunIconHandlerSmoke(directHost) : true;
     ok = ok && iconHandler;
+    const bool formatConversionDropTarget = isolated
+        ? RunFormatConversionDropTargetSmoke(directHost) : true;
+    ok = ok && formatConversionDropTarget;
     for (const auto& [name, expected] : cases) {
         const bool result = ThumbnailForFile(root / name, expected);
         std::wcout << L"Fixture " << name << L": " << (result ? L"passed" : L"failed") << L"\n";

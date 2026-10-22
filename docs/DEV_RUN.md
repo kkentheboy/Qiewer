@@ -32,6 +32,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Veri
 
 - `Deploy` checks that the fixed `Qiewer.exe` is not running or locked, preserves the prior bundle in `last_good/`, and copies all validated runtime files (`Qiewer.exe`, helpers, DLLs, and cascades).
 - `Verify` ensures that the deployed `Qiewer.exe` SHA256 exactly matches the validated build output.
+- New deployments include and verify the independent `QiewerShellDropHost.exe`.
+  Backing up/restoring an older bundle may omit this newly introduced transport;
+  this exception never permits a new deployment with a missing transport. Existing
+  files keep their normal copy/hash/locking checks. A transport already present
+  remains available when restoring a legacy bundle's Viewer and dependencies.
 - A declared `CMAKE_RUNTIME_OUTPUT_DIRECTORY` child of the validated build directory is supported by both `Deploy` and `Verify`. Complete the helper/DLL bundle in that output directory before deployment; the original Release NMake cache and source ownership checks still apply.
 - `Rollback` restores the complete prior bundle from `last_good/`.
 - If the development runtime is already enabled, double-clicking any file in Explorer immediately executes the newly deployed build. You do not need to redo file associations on each PR.
@@ -42,6 +47,57 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Roll
 ```
 
 ## Enable / Disable Development Runtime
+
+The format-conversion DEV context menu is a separate opt-in preview. First deploy
+and verify the complete fixed runtime, then inspect `installer/qiewer-dev-conversion.ps1 -Mode Plan`. It lists the exact HKCU named values and backup path without writing.
+After the required system-integration authorization and final confirmation,
+`-Mode Enable` temporarily routes the existing conversion verbs to the independent
+LocalServer32 host next to the fixed Viewer.
+The DEV class's AppID mapping and matching per-user AppID description are part
+of the same typed backup/ownership plan; they introduce no RunAs identity or
+custom permission ACL. `-Mode Disable` restores only values still matching the
+preview, retaining later third-party edits and pruning only
+new, empty nodes. Typed backups remain in the fixed DEV directory after rollback.
+Disable can restore an intact backup even when the Viewer or Drop Host executable
+is missing; only Enable requires the complete runtime.
+No DEV DLL is loaded into Explorer; default associations and the ordinary DEV
+ProgID switch are independent. Disable this preview when returning to formal
+installation acceptance, because the HKCU override otherwise continues to win
+over a later installation's HKLM conversion verb.
+
+The same preview plan includes the installer's PSD/PSB `导出图片` verbs, routed
+to `--export-psd` through the independent host. An older conversion-only backup
+is still validated against its exact original plan before Disable; Disable then
+Enable (with the required system-integration confirmation) installs the expanded
+plan. Existing backups are never replaced by a repeated Enable.
+
+Explicit production export regression (project-local real PSD/PSB inputs are
+copied into the output directory before any export):
+
+```powershell
+python tools/test_batch_conversion_gui.py --psd-export build/Qiewer.exe out/psd-export-check <real.psd> <real.psb>
+```
+
+This bounded manual test exercises both PSD versions, actual alpha routing,
+full-size RGB export, numbered collisions, retained sources and comparison with
+the viewer decoder's lossless RGB output. Its tiny generated alpha fixtures
+complement the supplied real files. The independent Shell host test also accepts
+a PSD/PSB source to exercise CF_HDROP through either the built DLL or the DEV
+LocalServer host without registration. These tests do not establish installed
+Explorer visual acceptance.
+
+Real preview operations run the same registration script in a local
+Windows-created, unelevated 64-bit process. The desktop transport owns no
+registration policy or backup: `qiewer-dev-conversion.ps1` remains the sole
+writer and restores original registry types and unexpanded data. This matters
+when a command host supplies an isolated registry view: its own HKCU read-back
+can succeed even though Explorer and the COM activation service cannot see the
+values. Enable additionally reads every planned string through the independent
+Windows registry provider before reporting success; failure uses the existing
+owned-value rollback. The transport checks the requested user's SID, never
+requests elevation or changes a job/security policy, and stores its bounded
+execution result only under the project's `out/` directory. Plan and in-memory
+tests do not launch the desktop transport.
 
 Enabling and disabling the development runtime are explicit, symmetric actions:
 

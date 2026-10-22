@@ -1,0 +1,11 @@
+Test project C:/Users/Ken/Desktop/Qiewer/build
+100% tests passed, 0 tests failed out of 156
+
+Label Time Summary:
+isolated              =  12.17 sec*proc (3 tests)
+model                 =   0.16 sec*proc (2 tests)
+stream                =   0.06 sec*proc (1 test)
+thumbnail-provider    =  12.17 sec*proc (3 tests)
+
+Total Test time (real) =  59.71 sec
+Process exit code: 0

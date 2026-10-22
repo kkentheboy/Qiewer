@@ -1258,88 +1258,41 @@
             InvalidateImageViewport();
             return;
         }
-        if (result->outputs.empty() && result->skippedBlank != 0u) {
-            ShowToast(L"全部切片均为纯白或纯黑，已自动跳过；原图已保留。", 6000u);
+        if (result->outputs.empty()) {
+            lastSplitOutputPath_.clear();
+            ShowToast(result->skippedBlank != 0u
+                    ? L"全部切片均为纯白或纯黑，已自动跳过；原图已保留。"
+                    : L"切片导出未生成输出文件，原图已保留。",
+                6000u);
             UpdateToolbarState();
             InvalidateImageViewport();
             return;
         }
         const std::size_t count = result->outputs.size();
         const std::wstring sourcePath = result->sourcePath;
-        const FileIdentityRecord sourceIdentity = result->sourceIdentity;
         const std::wstring outputFolder = std::filesystem::path(sourcePath).parent_path().wstring();
         const std::wstring firstOutput = result->outputs.empty() ? std::wstring{} : result->outputs.front();
-        const bool nativeRecycleAvailable = fasticc::OperationGate::NativeRecycleAvailable();
-        constexpr int kSplitDeleteAndJump = 2281;
-        constexpr int kSplitKeepSource = 2282;
-        constexpr int kSplitKeepSourceAndJump = 2283;
-        int action = kSplitKeepSource;
-        if (!firstOutput.empty()) {
-            const TASKDIALOG_BUTTON recycleButtons[] = {
-                {kSplitDeleteAndJump, L"删除并跳转"},
-                {kSplitKeepSource, L"保留"}
-            };
-            const TASKDIALOG_BUTTON preserveButtons[] = {
-                {kSplitKeepSourceAndJump, L"保留原图并打开第一张切片"},
-                {kSplitKeepSource, L"保留原图并停留"}
-            };
-            const wchar_t* unavailableReason =
-                fasticc::OperationGate::NativeRecycleUnavailableReason();
-            std::wstring content = L"已生成 " + std::to_wstring(count) +
-                L" 张切片，自动跳过 " + std::to_wstring(result->skippedBlank) +
-                L" 张纯白/纯黑切片。";
-            if (nativeRecycleAvailable) {
-                content += L"删除原图后将打开第一张切片；选择“保留”则停留在当前图片。";
-            } else {
-                content += L"当前版本无法回收原图，原图将保留。";
-                if (unavailableReason && *unavailableReason) {
-                    content += L"\n";
-                    content += unavailableReason;
-                }
-                content += L"选择“保留原图并打开第一张切片”跳转，或选择“保留原图并停留”。";
-            }
-            TASKDIALOGCONFIG config{};
-            config.cbSize = sizeof(config);
-            config.hwndParent = hwnd_;
-            config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-            config.pszWindowTitle = L"切割拼图";
-            config.pszMainInstruction = L"切图完成";
-            config.pszContent = content.c_str();
-            config.cButtons = static_cast<UINT>(nativeRecycleAvailable
-                ? std::size(recycleButtons) : std::size(preserveButtons));
-            config.pButtons = nativeRecycleAvailable ? recycleButtons : preserveButtons;
-            config.nDefaultButton = kSplitKeepSource;
-            // Explicit local test seam selects only source-preserving choices.
-            // Production still receives its decision from the native dialog.
-            if (ControlledGuiValidationMode() && controlledKeepSourceAndOpen.has_value()) {
-                action = *controlledKeepSourceAndOpen ? kSplitKeepSourceAndJump : kSplitKeepSource;
-            } else if (FAILED(TaskDialogIndirect(&config, &action, nullptr, nullptr))) {
-                action = kSplitKeepSource;
-            }
-        }
         if (shuttingDown_.load() || !IsSplitMode() || result->generation != splitGeneration_.load() ||
             result->loadGeneration != imageLoad_.CurrentGeneration() || result->contentRevision != contentMutationRevision_ ||
             !SamePath(sourcePath, CurrentSourcePath())) return;
+        lastSplitOutputPath_ = firstOutput;
         CancelSplitMode();
-        if (action == kSplitDeleteAndJump && nativeRecycleAvailable && !firstOutput.empty()) {
-            const auto recycle = RecycleSplitSource(sourcePath, sourceIdentity, {});
-            if (!recycle.recycled) {
-                const std::wstring message = L"切割结果已保存，原图回收未完成，不自动跳转。\n" + recycle.error +
-                    (recycle.recoveryPath.empty() ? std::wstring{} : L"\n原图恢复路径：" + recycle.recoveryPath);
-                ShowCenteredMessageBox(hwnd_, message.c_str(),
-                    L"切割拼图", MB_OK | MB_ICONWARNING);
-                ShowToast(L"切割结果已保存到原文件夹：" + outputFolder +
-                    L"（共 " + std::to_wstring(count) + L" 张）", 6000u);
-                return;
-            }
-            InvalidateCachedPath(sourcePath);
-            OpenPath(firstOutput);
-            return;
+
+        // A successful split is already committed to disk. Keep the normal
+        // workspace in place and report it once through the existing non-modal
+        // toast. The controlled seam invokes the same production context-menu
+        // command used to open the remembered first output; production has no
+        // hidden navigation or source cleanup side effect.
+        std::wstring message = L"切片已保存到原文件夹：" + outputFolder +
+            L"（共 " + std::to_wstring(count) + L" 张，跳过 " +
+            std::to_wstring(result->skippedBlank) + L" 张；原图已保留）";
+        if (!firstOutput.empty()) {
+            message += L"\n首张切片：" + std::filesystem::path(firstOutput).filename().wstring() +
+                L"；右键菜单可打开首张切片";
         }
-        if (action == kSplitKeepSourceAndJump && !firstOutput.empty()) {
-            OpenPath(firstOutput);
-            return;
+        ShowToast(message, 6000u);
+        const bool openFirstOutput = controlledKeepSourceAndOpen.value_or(false);
+        if (openFirstOutput && !firstOutput.empty()) {
+            HandleCommand(kContextOpenLastSplitOutput, 0u, hwnd_);
         }
-        ShowToast(L"切割结果已保存到原文件夹：" + outputFolder +
-            L"（共 " + std::to_wstring(count) + L" 张）", 6000u);
     }

@@ -121,6 +121,7 @@ private:
     bool contentOverflow_ = false;
     int columnCount_ = 1;
     bool pending_ = false;
+    bool searchNoMatch_ = false;
     std::size_t currentSynchronizedPage_ = static_cast<std::size_t>(-1);
     bool internalScrollUpdating_ = false;
 };

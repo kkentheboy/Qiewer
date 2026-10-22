@@ -1,0 +1,3 @@
+process_role,pid,executable_path,status_after_preflight,preflight_exit_code
+build_candidate,14900,C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\build_candidate\Qiewer.exe,KILLED,0
+unrelated_foreign_user_app,18012,C:\Users\Ken\AppData\Local\Temp\qiewer_t07_test_25236_1791774921\user_installed_app\Qiewer.exe,KILLED_INDISCRIMINATELY,0

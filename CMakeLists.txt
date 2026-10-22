@@ -152,6 +152,7 @@ if(WIN32)
     add_library(QiewerThumbnail SHARED
         thumbnail/QiewerThumbnail.cpp
         thumbnail/QiewerThumbnail.def
+        src/shell_integration/qiewer_shell_selection.cpp
     )
     target_compile_features(QiewerThumbnail PRIVATE cxx_std_17)
     target_compile_definitions(QiewerThumbnail PRIVATE
@@ -185,6 +186,19 @@ if(WIN32)
             $<$<CONFIG:Release>:/LTCG>
             $<$<CONFIG:Release>:/OPT:REF>
             $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+
+    add_executable(QiewerShellDropHost WIN32
+        src/shell_integration/qiewer_shell_drop_host.cpp
+        src/shell_integration/qiewer_shell_selection.cpp)
+    target_compile_features(QiewerShellDropHost PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerShellDropHost PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerShellDropHost PRIVATE ole32 shell32 user32 uuid)
+    if(MSVC)
+        set_property(TARGET QiewerShellDropHost PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerShellDropHost PRIVATE /W4 /WX /permissive- /utf-8)
     endif()
 
     if(FASTICC_JPEG_TARGET)
@@ -294,6 +308,7 @@ if(WIN32)
         src/viewer_app_edit.inc
         src/viewer_app_pdf.inc
         src/viewer_app_sequence.inc
+        src/viewer_app_batch_conversion.inc
         PROPERTIES HEADER_FILE_ONLY TRUE)
 
     add_executable(Qiewer WIN32
@@ -303,6 +318,7 @@ if(WIN32)
         src/viewer_app_edit.inc
         src/viewer_app_pdf.inc
         src/viewer_app_sequence.inc
+        src/viewer_app_batch_conversion.inc
         src/path_utils.cpp
         src/image_format_policy.cpp
         src/win32_dialogs.cpp
@@ -371,6 +387,7 @@ if(WIN32)
         src/custom_compression.cpp
         src/compression_runtime.cpp
         src/custom_compression_ui.cpp
+        src/batch_conversion_ui.cpp
         src/tooltip_catalog.cpp
         src/png_structure.cpp
         src/png_quantizer.cpp
@@ -631,6 +648,18 @@ if(WIN32)
     # never expose it through CTest: automated tests must not touch the real
     # registry or notify Explorer.
 
+    add_executable(QiewerFormatConversionShellHostTests tools/tests/test_format_conversion_shell_host.cpp)
+    target_compile_features(QiewerFormatConversionShellHostTests PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerFormatConversionShellHostTests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerFormatConversionShellHostTests PRIVATE ole32 shell32 uuid)
+    add_dependencies(QiewerFormatConversionShellHostTests Qiewer QiewerThumbnail QiewerShellDropHost)
+    if(MSVC)
+        target_compile_options(QiewerFormatConversionShellHostTests PRIVATE /utf-8)
+    endif()
+    # Both transport probes open the visible batch-conversion dialog. Keep the
+    # independent host buildable for explicit manual validation, outside CTest.
+
     add_executable(QiewerThumbnailProviderProbe
         tools/thumbnail_provider_probe.cpp
         src/thumbnail_registration.cpp
@@ -722,6 +751,9 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_badge_aspect_ratio_contract.py")
     add_test(NAME QiewerCompareShellRegistrationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_shell_registration_contract.py")
+    # The visible batch-conversion GUI regression is manual-only:
+    # python tools/test_batch_conversion_gui.py <Qiewer.exe> <project-output-dir>
+    # Do not register it with CTest or the automatic validation aggregate.
     add_test(NAME QiewerSplitModeContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_split_mode_contract.py")
     add_test(NAME QiewerAsyncNavigationContract
@@ -1228,6 +1260,26 @@ else()
 endif()
 add_test(NAME QiewerFolderBrowseRuntimeTests COMMAND QiewerFolderBrowseRuntimeTests)
 
+if(WIN32)
+    add_executable(QiewerRawJpegBrowsePreferenceTests
+        tools/tests/test_raw_jpeg_browse_preference.cpp
+    )
+    target_compile_features(QiewerRawJpegBrowsePreferenceTests PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerRawJpegBrowsePreferenceTests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_include_directories(QiewerRawJpegBrowsePreferenceTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(QiewerRawJpegBrowsePreferenceTests PRIVATE advapi32)
+    if(MSVC)
+        set_property(TARGET QiewerRawJpegBrowsePreferenceTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerRawJpegBrowsePreferenceTests PRIVATE /W4 /WX /permissive- /utf-8)
+    else()
+        target_compile_options(QiewerRawJpegBrowsePreferenceTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME QiewerRawJpegBrowsePreferenceTests COMMAND QiewerRawJpegBrowsePreferenceTests)
+endif()
+
 add_executable(QiewerTemporaryGroupRuntimeTests
     tools/tests/test_temporary_group_runtime.cpp
     src/ui_async_gate.cpp
@@ -1423,6 +1475,8 @@ endforeach()
 set_tests_properties(QiewerAiExportCommitTests PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME QiewerShellRecoveryIsolatedTests COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}"
     -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shell_recovery.ps1")
+add_test(NAME QiewerDevConversionPreviewTests COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}"
+    -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_dev_conversion_preview.ps1")
 
 add_executable(QiewerOperationGateTests
     tools/tests/test_operation_gate.cpp
@@ -1784,6 +1838,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerDeferredPreview2DTests
     QiewerTiledPresentationLayoutTests
     QiewerFolderBrowseRuntimeTests
+    QiewerRawJpegBrowsePreferenceTests
     QiewerTemporaryGroupRuntimeTests
     QiewerCompareAsyncRuntimeTests
     QiewerPdfAsyncRuntimeTests
@@ -1835,12 +1890,14 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerRawCudaDriverTests
     QiewerThumbnailBadgeTests
     QiewerThumbnail
+    QiewerShellDropHost
     QiewerCmykThumbnail
     QiewerAiPreviewHost
     QiewerModelPreviewHost
     QiewerModelWorker
     QiewerThumbnailRegistrationProbe
     QiewerThumbnailProviderProbe
+    QiewerFormatConversionShellHostTests
     QiewerPdfWorker
     QiewerRecipeSaveRuntimeTests
     QiewerOcrTests

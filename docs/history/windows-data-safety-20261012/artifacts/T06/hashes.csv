@@ -1,0 +1,2 @@
+file,expected_size,actual_size,actual_sha256,exit_code,force_killed
+slow_commit.bin,10485760,8499200,0ee33bcf75ef66614fcc5cffe23f9d1efaa4e77504635395c5a2a790b01194f9,1460,YES_FORCE_KILLED

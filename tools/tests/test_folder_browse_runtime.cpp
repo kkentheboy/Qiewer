@@ -310,8 +310,12 @@ int main(){
     inputRequest.requestedPath = explicitPaths.front();
     inputRequest.orderedInputPaths = explicitPaths;
     inputRequest.inputCount = 5u;
+    inputRequest.rawJpegGroupBrowse = true;
+    inputRequest.rawJpegPreferRaw = true;
     Check(inputRequest.orderedInputPaths == explicitPaths && inputRequest.inputCount == 5u,
         "initial path request carries ordered input paths and raw input count");
+    Check(inputRequest.rawJpegGroupBrowse && inputRequest.rawJpegPreferRaw,
+        "initial path request carries RAW/JPEG selection policy");
 
     // The RAW/JPEG browse projection is derived from one committed physical
     // order.  Keep this pure fixture independent from filesystem enumeration
@@ -358,25 +362,32 @@ int main(){
         groupRuntime.ResolveGroupStep(1u, -1) == std::optional<std::size_t>(0u) &&
         groupRuntime.ResolveGroupStep(0u, -1) == std::optional<std::size_t>(11u) &&
         groupRuntime.ResolveGroupStep(11u, 1) == std::optional<std::size_t>(0u) &&
-        groupRuntime.ResolveGroupStep(4u, 0) == std::optional<std::size_t>(4u),
-        "group step resolves representatives with direction wrap");
+        groupRuntime.ResolveGroupStep(4u, 0) == std::optional<std::size_t>(0u),
+        "group step keeps physical group order while preferring the JPG member");
+    Check(groupRuntime.PreferredRawJpegMember(0u) == std::optional<std::size_t>(0u) &&
+        groupRuntime.PreferredRawJpegMember(4u) == std::optional<std::size_t>(0u) &&
+        !groupRuntime.RawJpegPreferRaw() &&
+        !groupRuntime.PreferredRawJpegMember(1u),
+        "default RAW/JPEG preference selects JPG and leaves singletons unchanged");
     const std::vector<std::size_t> explorerFullOrder{4u, 1u, 0u, 2u, 5u, 6u, 7u, 8u, 3u, 10u, 9u, 11u};
     Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerFullOrder) ==
             std::optional<std::size_t>(1u) &&
         groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerFullOrder) ==
             std::optional<std::size_t>(1u) &&
         groupRuntime.ResolveGroupStepInOrder(0u, 0, explorerFullOrder) ==
-            std::optional<std::size_t>(4u),
-        "complete Explorer window groups both non-adjacent members by window order");
+            std::optional<std::size_t>(0u),
+        "complete Explorer window groups both non-adjacent members and prefers JPG");
     Check(!groupRuntime.ResolveGroupStepInOrder(4u, -1, explorerFullOrder) &&
         !groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder) &&
         groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder, true) ==
-            std::optional<std::size_t>(4u) &&
+            std::optional<std::size_t>(0u) &&
         !groupRuntime.ResolveGroupStepInOrder(99u, 1, explorerFullOrder),
         "Explorer window edges and an absent current item do not guess without wrap");
     const std::vector<std::size_t> explorerPartialOrder{4u, 1u, 2u, 5u, 6u, 7u, 8u, 3u, 9u, 11u};
     Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerPartialOrder) ==
             std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(4u, 0, explorerPartialOrder) ==
+            std::optional<std::size_t>(4u) &&
         groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerPartialOrder) ==
             std::optional<std::size_t>(3u) &&
         !groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerPartialOrder) &&
@@ -385,12 +396,31 @@ int main(){
     auto explorerReversedOrder = explorerFullOrder;
     std::reverse(explorerReversedOrder.begin(), explorerReversedOrder.end());
     Check(groupRuntime.ResolveGroupStepInOrder(8u, 0, explorerReversedOrder) ==
-            std::optional<std::size_t>(10u) &&
+            std::optional<std::size_t>(8u) &&
         groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerReversedOrder) ==
             std::optional<std::size_t>(3u) &&
         groupRuntime.ResolveGroupStepInOrder(4u, 0, explorerReversedOrder) ==
             std::optional<std::size_t>(0u),
-        "reversed Explorer order chooses the first member in that order as representative");
+        "reversed Explorer order preserves group order while selecting the preferred JPG");
+    groupRuntime.SetRawJpegPreferRaw(true);
+    Check(groupRuntime.PreferredRawJpegMember(0u) == std::optional<std::size_t>(4u) &&
+        groupRuntime.PreferredRawJpegMember(4u) == std::optional<std::size_t>(4u) &&
+        groupRuntime.RawJpegPreferRaw() &&
+        groupRuntime.ResolveGroupStep(4u, 0) == std::optional<std::size_t>(4u) &&
+        groupRuntime.ResolveGroupStepInOrder(0u, 0, explorerFullOrder) ==
+            std::optional<std::size_t>(4u) &&
+        groupRuntime.ResolveGroupStepInOrder(8u, 0, explorerReversedOrder) ==
+            std::optional<std::size_t>(10u),
+        "RAW preference selects RAW for complete pairs in every order");
+    groupRuntime.ClearRawJpegGroupProjection();
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() &&
+        !groupRuntime.PreferredRawJpegMember(0u),
+        "clearing a group projection removes member mappings");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, false, false);
+    Check(groupRuntime.PreferredRawJpegMember(0u) == std::optional<std::size_t>(4u),
+        "clearing and rebuilding preserves the live RAW preference");
+    groupRuntime.SetRawJpegPreferRaw(false);
     std::cout << "RAW_JPEG_GROUP_EXPLORER_WINDOW=PASS\n";
     const std::vector<std::wstring> casePaths{
         L"C:\\qiewer-case\\Frame.JPG",
@@ -548,6 +578,21 @@ int main(){
     { std::ofstream f(multiRawCr2); f << "raw"; }
     { std::ofstream f(uniqueRaster); f << "jpg"; }
     { std::ofstream f(uniqueRaw); f << "raw"; }
+    const auto uniquePolicy = fasticc::QueryFolderPathCasePolicy(multiRawFolder.wstring());
+    const std::wstring expectedUniqueRaster = uniquePolicy == fasticc::PathCasePolicy::Unknown
+        ? uniqueRaw.wstring() : uniqueRaster.wstring();
+    const std::wstring expectedUniqueRaw = uniquePolicy == fasticc::PathCasePolicy::Unknown
+        ? uniqueRaster.wstring() : uniqueRaw.wstring();
+    Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+        uniqueRaw.wstring(), false) == expectedUniqueRaster &&
+        fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+            uniqueRaster.wstring(), true) == expectedUniqueRaw,
+        "initial RAW/JPEG resolution selects the unique preferred member in both directions");
+    Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+        multiRawArw.wstring(), false) == multiRawArw.wstring() &&
+        fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+            uniqueRaw.wstring(), false, [] { return true; }) == uniqueRaw.wstring(),
+        "initial RAW/JPEG resolution preserves ambiguous and cancelled requests");
     const auto ambiguousFull = fasticc::ScanImageFolder(
         multiRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
     Check(ambiguousFull.scanSucceeded, "multi RAW folder scan succeeds");

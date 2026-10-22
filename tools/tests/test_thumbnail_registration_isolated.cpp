@@ -1,19 +1,27 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 // This test deliberately includes the production translation unit, but every
 // registry entry point is redirected to the in-memory implementation below.
 // Nothing in this test can open or mutate the host registry.
 namespace qiewer_thumbnail_registration_test {
+
+[[noreturn]] void Fail(int line) {
+    std::fprintf(stderr, "thumbnail registration assertion failed at line %d\n", line);
+    std::abort();
+}
 
 enum class Hive {
     CurrentUser,
@@ -42,12 +50,16 @@ struct Registry final {
     std::vector<RegistryNode> nodes;
     std::vector<std::unique_ptr<OpenKey>> handles;
     std::wstring failSetPath;
+    std::wstring missingFilePath;
+    std::wstring directoryFilePath;
     unsigned int failedWrites = 0u;
 
     void Reset() {
         nodes.clear();
         handles.clear();
         failSetPath.clear();
+        missingFilePath.clear();
+        directoryFilePath.clear();
         failedWrites = 0u;
     }
 };
@@ -162,6 +174,20 @@ void StoreString(Hive hive, const std::wstring& path, LPCWSTR valueName,
     StoreValue(hive, path, valueName, REG_SZ, encoded.data(), bytes);
 }
 
+void StoreTypedString(Hive hive, const std::wstring& path, LPCWSTR valueName,
+    DWORD type, const std::wstring& value) {
+    const DWORD bytes = static_cast<DWORD>((value.size() + 1u) * sizeof(wchar_t));
+    std::vector<BYTE> encoded(bytes, 0u);
+    std::memcpy(encoded.data(), value.c_str(), bytes);
+    StoreValue(hive, path, valueName, type, encoded.data(), bytes);
+}
+
+void StoreDwordValue(Hive hive, const std::wstring& path, LPCWSTR valueName,
+    DWORD value) {
+    StoreValue(hive, path, valueName, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value), sizeof(value));
+}
+
 bool ReadString(Hive hive, const std::wstring& path, LPCWSTR valueName,
     std::wstring& value) {
     value.clear();
@@ -184,6 +210,12 @@ bool HasNode(Hive hive, const std::wstring& path) {
 bool HasValue(Hive hive, const std::wstring& path, LPCWSTR valueName) {
     const RegistryNode* node = FindNode(hive, path);
     return node && FindValue(*node, valueName);
+}
+
+DWORD ValueType(Hive hive, const std::wstring& path, LPCWSTR valueName) {
+    const RegistryNode* node = FindNode(hive, path);
+    const RegistryValue* value = node ? FindValue(*node, valueName) : nullptr;
+    return value ? value->type : 0u;
 }
 
 HKEY NewHandle(Hive hive, const std::wstring& path) {
@@ -346,7 +378,16 @@ DWORD WINAPI MockGetModuleFileNameW(HMODULE, LPWSTR buffer, DWORD size) {
 }
 
 DWORD WINAPI MockGetFileAttributesW(LPCWSTR path) {
-    return path && *path ? FILE_ATTRIBUTE_NORMAL : INVALID_FILE_ATTRIBUTES;
+    if (!path || !*path) return INVALID_FILE_ATTRIBUTES;
+    if (!State().missingFilePath.empty() &&
+        SamePath(path, State().missingFilePath)) {
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    if (!State().directoryFilePath.empty() &&
+        SamePath(path, State().directoryFilePath)) {
+        return FILE_ATTRIBUTE_DIRECTORY;
+    }
+    return FILE_ATTRIBUTE_NORMAL;
 }
 
 DWORD WINAPI MockGetFullPathNameW(LPCWSTR path, DWORD size, LPWSTR buffer,
@@ -402,7 +443,10 @@ using qiewer_thumbnail_registration_test::HasNode;
 using qiewer_thumbnail_registration_test::HasValue;
 using qiewer_thumbnail_registration_test::ReadString;
 using qiewer_thumbnail_registration_test::State;
+using qiewer_thumbnail_registration_test::StoreDwordValue;
 using qiewer_thumbnail_registration_test::StoreString;
+using qiewer_thumbnail_registration_test::StoreTypedString;
+using qiewer_thumbnail_registration_test::ValueType;
 
 constexpr wchar_t kDirectHandlerId[] = L"{E357FCCD-A995-4576-B01F-234630154E96}";
 constexpr wchar_t kProviderClsid[] = L"{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}";
@@ -425,6 +469,24 @@ std::wstring TakeoverBackupPath(const std::wstring& extension) {
     return L"Software\\Qiewer\\ThumbnailTakeoverBackup\\" + extension;
 }
 
+std::wstring ProgIdCommandPath(const std::wstring& progId) {
+    return progId + L"\\shell\\open\\command";
+}
+
+std::wstring PsbSfaPath() {
+    return SystemOverlayPath(L".psb");
+}
+
+constexpr wchar_t kPhotoshopProgId[] = L"Photoshop.PSBFile";
+constexpr wchar_t kPhotoshopExecutable[] =
+    L"C:\\Program Files\\Adobe\\Adobe Photoshop CC 2019\\Photoshop.exe";
+constexpr wchar_t kDerivedPhotoshopOverlay[] =
+    L"C:\\Program Files\\Adobe\\Adobe Photoshop CC 2019\\Photoshop.exe,1";
+constexpr wchar_t kPsbCaptured[] = L"PsbPhotoshopOverlayCaptured";
+constexpr wchar_t kPsbHadPrevious[] = L"PsbPhotoshopOverlayHadPrevious";
+constexpr wchar_t kPsbPreviousRaw[] = L"PsbPhotoshopOverlayPreviousRaw";
+constexpr wchar_t kPsbDerivedValue[] = L"PsbPhotoshopOverlayDerivedValue";
+
 void SeedClassRegistration() {
     StoreString(Hive::ClassesRoot,
         L"CLSID\\" + std::wstring(kProviderClsid) + L"\\InprocServer32",
@@ -445,13 +507,312 @@ void ResetRegistry() {
 void AssertOverlay(Hive hive, const std::wstring& path, const std::wstring& expected) {
     std::wstring actual;
     if (!ReadString(hive, path, L"TypeOverlay", actual) || actual != expected) {
-        std::abort();
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
     }
 }
 
-void AssertMissingOverlay(Hive hive, const std::wstring& path) {
+void AssertStringValue(Hive hive, const std::wstring& path, LPCWSTR valueName,
+    const std::wstring& expected) {
     std::wstring actual;
-    if (ReadString(hive, path, L"TypeOverlay", actual)) std::abort();
+    if (!ReadString(hive, path, valueName, actual) || actual != expected) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+}
+
+void AssertMissingOverlayAt(Hive hive, const std::wstring& path, int line) {
+    std::wstring actual;
+    if (ReadString(hive, path, L"TypeOverlay", actual)) qiewer_thumbnail_registration_test::Fail(line);
+}
+
+#define AssertMissingOverlay(hive, path) AssertMissingOverlayAt(hive, path, __LINE__)
+
+void AssertValueType(Hive hive, const std::wstring& path, LPCWSTR valueName,
+    DWORD expected) {
+    if (ValueType(hive, path, valueName) != expected) qiewer_thumbnail_registration_test::Fail(__LINE__);
+}
+
+std::wstring PhotoshopCommand(const std::wstring& executable) {
+    return std::wstring(L"\"") + executable + L"\" \"%1\"";
+}
+
+void SeedPsbClassDefault() {
+    StoreString(Hive::ClassesRoot, L".psb", nullptr, kPhotoshopProgId);
+}
+
+void SeedDirectPsbPhotoshopCommand() {
+    SeedPsbClassDefault();
+    StoreString(Hive::ClassesRoot, ProgIdCommandPath(kPhotoshopProgId), nullptr,
+        PhotoshopCommand(kPhotoshopExecutable));
+}
+
+void SeedPsdPhotoshopCommand() {
+    StoreString(Hive::CurrentUser, UserChoicePath(L".psd"), L"ProgId",
+        L"Applications\\Photoshop.exe");
+    StoreString(Hive::ClassesRoot,
+        ProgIdCommandPath(L"Applications\\Photoshop.exe"), nullptr,
+        PhotoshopCommand(kPhotoshopExecutable));
+}
+
+void SeedPsbOwnedHandlers() {
+    StoreString(Hive::ClassesRoot,
+        std::wstring(L".psb\\ShellEx\\") + kDirectHandlerId,
+        nullptr, kProviderClsid);
+    StoreString(Hive::ClassesRoot,
+        std::wstring(L"SystemFileAssociations\\.psb\\ShellEx\\") + kDirectHandlerId,
+        nullptr, kProviderClsid);
+}
+
+void AssertPsbBackupCleared() {
+    const std::wstring backup = TakeoverBackupPath(L".psb");
+    if (HasValue(Hive::CurrentUser, backup, kPsbCaptured) ||
+        HasValue(Hive::CurrentUser, backup, kPsbHadPrevious) ||
+        HasValue(Hive::CurrentUser, backup, kPsbPreviousRaw) ||
+        HasValue(Hive::CurrentUser, backup, kPsbDerivedValue)) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+}
+
+void TestPsbPhotoshopOverlayOwnership() {
+    // A real PSB open command is preferred and yields only the verified
+    // absolute Photoshop executable plus the native icon resource index.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    bool changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    AssertMissingOverlay(Hive::CurrentUser, DirectOverlayPath(L".psb"));
+    std::wstring psbClassDefault;
+    if (!ReadString(Hive::ClassesRoot, std::wstring(L".psb"), nullptr, psbClassDefault) ||
+        psbClassDefault != kPhotoshopProgId ||
+        HasValue(Hive::CurrentUser, UserChoicePath(L".psb"), L"ProgId")) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+    const std::wstring backup = TakeoverBackupPath(L".psb");
+    if (!HasValue(Hive::CurrentUser, backup, kPsbCaptured) ||
+        !HasValue(Hive::CurrentUser, backup, kPsbDerivedValue)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertStringValue(Hive::CurrentUser, backup, kPsbDerivedValue,
+        kDerivedPhotoshopOverlay);
+
+    // The same derived value remains owned only when both its registry type
+    // and its text match exactly; a normal derived pass is idempotent.
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    AssertValueType(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", REG_SZ);
+
+    // Photoshop.PSBFile is allowed to fall back only when its command is
+    // genuinely missing and the PSD real-default command proves Photoshop.
+    ResetRegistry();
+    SeedPsbClassDefault();
+    SeedPsdPhotoshopCommand();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+
+    // Invalid, ambiguous and other-executable PSB commands must not fall
+    // through to the PSD command.
+    for (const std::wstring command : {
+            L"Photoshop.exe \"%1\"",
+            L"C:\\Program Files\\Adobe\\Adobe Photoshop CC 2019\\Photoshop.exe \"%1\"",
+            L"C:\\Program Files\\Adobe\\Adobe Photoshop CC 2019\\Notepad.exe \"%1\""}) {
+        ResetRegistry();
+        SeedPsbClassDefault();
+        StoreString(Hive::ClassesRoot, ProgIdCommandPath(kPhotoshopProgId), nullptr, command);
+        SeedPsdPhotoshopCommand();
+        changed = false;
+        if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+            changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+        AssertPsbBackupCleared();
+    }
+
+    // A missing or directory path is not a valid Photoshop executable.
+    for (const bool directory : {false, true}) {
+        ResetRegistry();
+        SeedDirectPsbPhotoshopCommand();
+        if (directory) {
+            State().directoryFilePath = kPhotoshopExecutable;
+        } else {
+            State().missingFilePath = kPhotoshopExecutable;
+        }
+        changed = false;
+        if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+            changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+        AssertPsbBackupCleared();
+    }
+
+    // An unsupported pre-existing TypeOverlay type is unsafe to replace; the
+    // value remains unchanged and no ownership record is created.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    StoreDwordValue(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", 1u);
+    changed = false;
+    if (fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed || ValueType(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay") != REG_DWORD ||
+        !HasValue(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay")) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertPsbBackupCleared();
+
+    // A user's other real default and any non-empty direct/SFA/ProgID overlay
+    // retain ownership and prevent a Photoshop-derived write.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    StoreString(Hive::CurrentUser, UserChoicePath(L".psb"), L"ProgId",
+        L"Other.PSBFile");
+    StoreString(Hive::ClassesRoot, ProgIdCommandPath(L"Other.PSBFile"), nullptr,
+        PhotoshopCommand(L"C:\\Other\\Other.exe"));
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+
+    const std::array<std::pair<Hive, std::wstring>, 3> externalOverlays = {{
+        {Hive::CurrentUser, DirectOverlayPath(L".psb")},
+        {Hive::CurrentUser, PsbSfaPath()},
+        {Hive::ClassesRoot, std::wstring(kPhotoshopProgId)}}};
+    for (const auto& entry : externalOverlays) {
+        ResetRegistry();
+        SeedDirectPsbPhotoshopCommand();
+        StoreString(entry.first, entry.second, L"TypeOverlay", L"ThirdPartyOverlay");
+        changed = false;
+        if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+            changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        AssertOverlay(entry.first, entry.second, L"ThirdPartyOverlay");
+        if (entry.first != Hive::CurrentUser || entry.second != PsbSfaPath())
+            AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+        AssertPsbBackupCleared();
+    }
+
+    // The previous value is restored with its registry type, and derived
+    // ownership is released when the real default changes.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    StoreTypedString(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay",
+        REG_EXPAND_SZ, L"");
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    AssertValueType(Hive::CurrentUser, backup, kPsbPreviousRaw, REG_EXPAND_SZ);
+    StoreString(Hive::CurrentUser, UserChoicePath(L".psb"), L"ProgId",
+        L"Other.PSBFile");
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), L"");
+    AssertValueType(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", REG_EXPAND_SZ);
+    AssertPsbBackupCleared();
+
+    // A foreign REG_EXPAND_SZ with the same text is not owned by Qiewer and
+    // survives synchronization/disable unchanged.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    StoreTypedString(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay",
+        REG_EXPAND_SZ, kDerivedPhotoshopOverlay);
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    AssertValueType(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", REG_EXPAND_SZ);
+    AssertPsbBackupCleared();
+
+    // Case-different REG_SZ text is also foreign and must survive the
+    // disable/restore path without being normalized over.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    std::wstring caseDifferent = kDerivedPhotoshopOverlay;
+    std::transform(caseDifferent.begin(), caseDifferent.end(), caseDifferent.begin(),
+        [](wchar_t character) { return std::towupper(character); });
+    StoreString(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", caseDifferent);
+    changed = false;
+    if (!fasticc::RestoreActualDefaultOverlayState(L".psb", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertStringValue(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", caseDifferent);
+    AssertValueType(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", REG_SZ);
+    AssertPsbBackupCleared();
+
+    // Disabling takeover/uninstall uses the same owner restore path even while
+    // Photoshop remains the current real default.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    changed = false;
+    if (!fasticc::RestoreActualDefaultOverlayState(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+    AssertPsbBackupCleared();
+
+    // A later external replacement is never restored over; the old marker is
+    // discarded so a future run can treat the value as foreign state.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    StoreString(Hive::CurrentUser, PsbSfaPath(), L"TypeOverlay", L"ThirdPartyOverlay");
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), L"ThirdPartyOverlay");
+    AssertPsbBackupCleared();
+
+    // A failed target write leaves complete evidence and the next owner pass
+    // can retry after the failure is removed.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    State().failSetPath = PsbSfaPath();
+    changed = false;
+    if (fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        changed || !HasValue(Hive::CurrentUser, backup, kPsbCaptured) ||
+        !HasValue(Hive::CurrentUser, backup, kPsbDerivedValue)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    State().failSetPath.clear();
+    changed = false;
+    if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(L".psb", &changed) ||
+        !changed) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+
+    // The public repair entry point only repairs an already-owned PSB
+    // thumbnail handler and leaves both effective handler values untouched.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    SeedPsbOwnedHandlers();
+    if (!fasticc::RepairPsbPhotoshopProgramOverlay(false, false)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    std::wstring directHandler;
+    std::wstring systemHandler;
+    if (!ReadString(Hive::ClassesRoot,
+            L".psb\\ShellEx\\" + std::wstring(kDirectHandlerId),
+            nullptr, directHandler) || directHandler != kProviderClsid ||
+        !ReadString(Hive::ClassesRoot,
+            L"SystemFileAssociations\\.psb\\ShellEx\\" +
+                std::wstring(kDirectHandlerId), nullptr, systemHandler) ||
+        systemHandler != kProviderClsid) {
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+    if (!fasticc::RepairPsbPhotoshopProgramOverlay(false, false)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    if (!fasticc::RepairPsbPhotoshopProgramOverlay(true, false)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+    AssertPsbBackupCleared();
+
+    // Without existing Qiewer ownership the repair entry point only attempts
+    // restore and never creates a PSB overlay from the command association.
+    ResetRegistry();
+    SeedDirectPsbPhotoshopCommand();
+    if (!fasticc::RepairPsbPhotoshopProgramOverlay(false, false)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+    AssertPsbBackupCleared();
 }
 
 void TestHdrAndPicOverlayOwnership() {
@@ -469,11 +830,11 @@ void TestHdrAndPicOverlayOwnership() {
         StoreString(Hive::CurrentUser, system, L"TypeOverlay", L"ThirdPartyOverlay");
         bool changed = false;
         if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(extension, &changed) || changed) {
-            std::abort();
+            qiewer_thumbnail_registration_test::Fail(__LINE__);
         }
         AssertOverlay(Hive::CurrentUser, direct, L"ThirdPartyOverlay");
         AssertOverlay(Hive::CurrentUser, system, L"ThirdPartyOverlay");
-        if (HasNode(Hive::CurrentUser, backup)) std::abort();
+        if (HasNode(Hive::CurrentUser, backup)) qiewer_thumbnail_registration_test::Fail(__LINE__);
 
         // Without a default application, an already non-empty overlay is still
         // external state and must not be replaced or claimed by Qiewer.
@@ -482,11 +843,11 @@ void TestHdrAndPicOverlayOwnership() {
         StoreString(Hive::CurrentUser, system, L"TypeOverlay", L"ThirdPartyOverlay");
         changed = false;
         if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(extension, &changed) || changed) {
-            std::abort();
+            qiewer_thumbnail_registration_test::Fail(__LINE__);
         }
         AssertOverlay(Hive::CurrentUser, direct, L"ThirdPartyOverlay");
         AssertOverlay(Hive::CurrentUser, system, L"ThirdPartyOverlay");
-        if (HasNode(Hive::CurrentUser, backup)) std::abort();
+        if (HasNode(Hive::CurrentUser, backup)) qiewer_thumbnail_registration_test::Fail(__LINE__);
 
         // An existing empty value was not written by this invocation. It must
         // not create ownership evidence that a later restore could misapply.
@@ -495,28 +856,28 @@ void TestHdrAndPicOverlayOwnership() {
         StoreString(Hive::CurrentUser, system, L"TypeOverlay", L"");
         changed = false;
         if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(extension, &changed) || changed) {
-            std::abort();
+            qiewer_thumbnail_registration_test::Fail(__LINE__);
         }
         AssertOverlay(Hive::CurrentUser, direct, L"");
         AssertOverlay(Hive::CurrentUser, system, L"");
-        if (HasNode(Hive::CurrentUser, backup)) std::abort();
+        if (HasNode(Hive::CurrentUser, backup)) qiewer_thumbnail_registration_test::Fail(__LINE__);
 
         // A missing value is suppressed with an explicit ownership record, then
         // restored and released when a real default application appears.
         ResetRegistry();
         changed = false;
         if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(extension, &changed) || !changed) {
-            std::abort();
+            qiewer_thumbnail_registration_test::Fail(__LINE__);
         }
         AssertOverlay(Hive::CurrentUser, direct, L"");
         AssertOverlay(Hive::CurrentUser, system, L"");
         if (!HasValue(Hive::CurrentUser, backup, L"ActualDefaultDirectCaptured") ||
-            !HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemCaptured")) std::abort();
+            !HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemCaptured")) qiewer_thumbnail_registration_test::Fail(__LINE__);
 
         StoreString(Hive::CurrentUser, userChoice, L"ProgId", L"ThirdParty.Image");
         changed = false;
         if (!fasticc::SynchronizeShellTypeOverlayWithActualDefault(extension, &changed) || !changed) {
-            std::abort();
+            qiewer_thumbnail_registration_test::Fail(__LINE__);
         }
         AssertMissingOverlay(Hive::CurrentUser, direct);
         AssertMissingOverlay(Hive::CurrentUser, system);
@@ -525,8 +886,30 @@ void TestHdrAndPicOverlayOwnership() {
             HasValue(Hive::CurrentUser, backup, L"ActualDefaultDirectPreviousValue") ||
             HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemCaptured") ||
             HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemHadPrevious") ||
-            HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemPreviousValue")) std::abort();
+            HasValue(Hive::CurrentUser, backup, L"ActualDefaultSystemPreviousValue")) qiewer_thumbnail_registration_test::Fail(__LINE__);
     }
+}
+
+void TestPsbInstallerLifecycle() {
+    ResetRegistry();
+    SeedPsbClassDefault();
+    SeedPsdPhotoshopCommand();
+    // The installer invokes this production entry point, not a second
+    // installer-specific TypeOverlay rule. All registry calls remain mocked.
+    if (!fasticc::RetakeAllThumbnailFormats(nullptr, false))
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    AssertStringValue(Hive::ClassesRoot, L".psb", nullptr, kPhotoshopProgId);
+    if (HasValue(Hive::CurrentUser, UserChoicePath(L".psb"), L"ProgId"))
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    if (!fasticc::RetakeAllThumbnailFormats(nullptr, false))
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertOverlay(Hive::CurrentUser, PsbSfaPath(), kDerivedPhotoshopOverlay);
+    if (!fasticc::RestoreAllThumbnailFormats(false))
+        qiewer_thumbnail_registration_test::Fail(__LINE__);
+    AssertMissingOverlay(Hive::CurrentUser, PsbSfaPath());
+    AssertPsbBackupCleared();
+    AssertStringValue(Hive::ClassesRoot, L".psb", nullptr, kPhotoshopProgId);
 }
 
 void TestProgIdWriteFailuresDoNotForceTakeover() {
@@ -539,8 +922,8 @@ void TestProgIdWriteFailuresDoNotForceTakeover() {
                 ? L"Software\\Classes\\Qiewer.AI\\ShellEx\\" + std::wstring(kDirectHandlerId)
                 : L"Software\\Classes\\Qiewer.PDF\\ShellEx\\" + std::wstring(kDirectHandlerId);
         State().failSetPath = progId;
-        if (fasticc::SetThumbnailFormatEnabled(extension, true, false)) std::abort();
-        if (State().failedWrites != 1u) std::abort();
+        if (fasticc::SetThumbnailFormatEnabled(extension, true, false)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        if (State().failedWrites != 1u) qiewer_thumbnail_registration_test::Fail(__LINE__);
 
         // The failed ProgID write is allowed to leave its own empty key, but no
         // extension takeover or backup key may have been created afterward.
@@ -549,13 +932,15 @@ void TestProgIdWriteFailuresDoNotForceTakeover() {
             HasNode(Hive::CurrentUser,
                 L"Software\\Classes\\SystemFileAssociations\\" + extension +
                     L"\\ShellEx\\" + kDirectHandlerId) ||
-            HasNode(Hive::CurrentUser, TakeoverBackupPath(extension))) std::abort();
+            HasNode(Hive::CurrentUser, TakeoverBackupPath(extension))) qiewer_thumbnail_registration_test::Fail(__LINE__);
     }
 }
 
 }  // namespace
 
 int main() {
+    TestPsbPhotoshopOverlayOwnership();
+    TestPsbInstallerLifecycle();
     TestHdrAndPicOverlayOwnership();
     TestProgIdWriteFailuresDoNotForceTakeover();
     return 0;

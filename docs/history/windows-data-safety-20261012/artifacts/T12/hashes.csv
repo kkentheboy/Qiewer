@@ -1,0 +1,5 @@
+suite,total_tests,passed,failed,duration_seconds
+ctest_non_soak,156,156,0,59.71
+build/Qiewer.exe,binary,4923392,candidate_binary
+build/QiewerPdfWorkerFacadeTests.exe,binary,587264,facade_test_binary
+build/QiewerAiElementEditTests.exe,binary,342528,element_edit_binary

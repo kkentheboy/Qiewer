@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
@@ -24,6 +25,36 @@ assert 'waitForOriginalEnter' in draw and 'CompressionResultVisualSide(finalSide
 assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRightChrome &&' in draw and 'DrawComparePaneInfo(pane, side);' in draw, \
     'reserved compression result pane must remain fully blank before result commit'
 
+summary = section('void DrawCompressionSummary()', 'struct CompareEmptyPickerLayout')
+assert 'compression_.outputWidth' in summary and 'compression_.outputHeight' in summary and \
+       'L"\\n输出 "' in summary, \
+    'compression summary must include the committed output dimensions when available'
+
+# Derive the separation check from the geometry expressions that the renderer
+# actually uses. Do not duplicate the UI offsets as independent test constants.
+def ui_offset(region: str, pattern: str, label: str) -> float:
+    match = re.search(pattern, region, re.DOTALL)
+    assert match, f'{label} geometry expression is missing'
+    return float(match.group(1))
+
+
+role_top_offset = ui_offset(
+    draw,
+    r'const float roleTop\s*=\s*side\.top\s*\+\s*UiF\(([-+]?\d+(?:\.\d+)?)f\)',
+    'compare role badge top')
+role_height = ui_offset(
+    draw,
+    r'const D2D1_RECT_F roleBox.*?roleTop\s*\+\s*UiF\(([-+]?\d+(?:\.\d+)?)f\)',
+    'compare role badge height')
+summary_top_offset = ui_offset(
+    summary,
+    r'const float top\s*=\s*static_cast<float>\(viewport\.top\)\s*\+\s*UiF\(([-+]?\d+(?:\.\d+)?)f\)',
+    'compression summary top')
+assert summary_top_offset >= role_top_offset + role_height, \
+    'compression summary must start below the role badge footprint'
+assert draw.rfind('DrawCompressionSummary();') > draw.rfind('DrawComparePaneInfo(pane, side);'), \
+    'compression summary must be painted after pane chrome so its reserved row is explicit'
+
 compare_side = section('D2D1_RECT_F CurrentCompareVisualSide', 'float CompareEnterVisualOpacity')
 result_side = section('D2D1_RECT_F CompressionResultVisualSide', 'float CompressionResultVisualOpacity')
 assert 'return finalSide;' in compare_side and 'LerpRect(' not in compare_side.split('CompareEnterOriginalDestination', 1)[0], \
@@ -38,14 +69,23 @@ assert 'BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes
 assert quick_start.index('BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, true);') < \
        quick_start.index('ConfirmCompressionPrompt(hwnd_, prompt)'), \
     'quick compression transition must already be visible while conversion is confirmed'
+assert 'result->outputWidth = sourceDimensions.first;' in quick_start and \
+       'result->outputHeight = sourceDimensions.second;' in quick_start, \
+    'quick compression must publish the source output dimensions for the summary'
 assert 'BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, false);' in custom_start, \
     'custom compression must start the left-pane transition after confirmation'
+assert 'result->outputWidth = targetWidth;' in custom_start and \
+       'result->outputHeight = targetHeight;' in custom_start, \
+    'custom compression must publish the encoded output dimensions for the summary'
 
 ready = section('void HandleCompressionReady(', 'void CancelCompression()')
 assert 'if (!compareEnterVisualActive_) StartCompressionResultRevealAnimation();' in ready, \
     'a completed result must enter only after the original transition is complete'
 assert 'ExitCompressionCompareTransition();' in ready, \
     'no-savings and error paths must leave the staged compression comparison cleanly'
+assert 'compression_.outputWidth = result->outputWidth;' in ready and \
+       'compression_.outputHeight = result->outputHeight;' in ready, \
+    'committed compression output dimensions must reach the summary state'
 
 cancel = section('void CancelCompression()', 'void ConfirmCompression()')
 assert 'ExitCompressionCompareTransition();' in cancel, \

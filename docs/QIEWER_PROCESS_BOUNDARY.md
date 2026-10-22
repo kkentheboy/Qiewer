@@ -10,6 +10,58 @@ location and synchronization owner.
 
 Status: **Current**. Process isolation changes execution location, never business authority by itself.
 
+The format-conversion Shell DropTarget reads the complete CF_HDROP selection
+and launches one sibling Qiewer process with `--quick-compress` plus its paths.
+One input retains the legacy direct compression behavior; multiple inputs open
+the independent batch dialog. `--batch-convert` explicitly opens that dialog,
+including an empty list from Tools. The adapter owns no task/session state and
+does not read another Explorer window's selection. Oversized command lines are
+explicitly rejected rather than silently truncated. Arguments use the Windows
+quoting rules, including trailing backslashes. The visible conversion-window
+probes are manual-only; CTest does not open them.
+The probes use an independent host; building it never authorizes registration or
+loading a development DLL into the real Explorer.
+
+The PSD/PSB `QiewerExportImage` verb reuses that same installed/DEV DropTarget.
+The shared transport derives PSD participation from the format catalogue; a
+selection containing PSD uses `--export-psd` and retains every selected path.
+Non-PSD members fail explicitly in the export executor. Export starts one batch
+dialog automatically with fixed native-size/automatic-format options. Formal
+verb registration and DEV participation derive from `installer/Qiewer_core.iss`;
+neither building nor testing this route authorizes real Shell registration.
+
+The DEV preview uses `QiewerShellDropHost.exe`, a single-use out-of-process
+IDropTarget server with a separate LocalServer32 CLSID. Both adapters delegate
+CF_HDROP parsing and process launch to `src/shell_integration/qiewer_shell_selection.cpp`;
+the installed Open verb retains its four-supported-file bound. The DEV server
+owns only COM transport lifetime, releases activation after one request, and
+exits after clients release it (or after 30 seconds without a client). It never
+owns conversion jobs, persistence, UI or registration. The installer-side DEV
+script derives participation from installer command rows, defaults to a read-only
+plan, and changes only its explicitly approved HKCU values with typed backups
+and ownership-checked rollback. Independent RPC tests use a fresh unregistered
+CLSID and real CF_HDROP data; they do not register the DEV class in the registry.
+
+The opt-in DEV registration transport in
+`installer/qiewer-dev-conversion-desktop.ps1` asks the local Windows process
+provider to execute that same registration authority as the same unelevated user
+in a normal desktop registry context. It transports a validated mode and a
+bounded, project-local result; it never chooses keys, owns backups, or changes
+permissions. The worker validates user identity and bitness, reports failures
+without falling back to an isolated HKCU view, and exits after the operation.
+Enable also verifies its exact planned values through the independent Windows
+registry provider before reporting success. This keeps a command host's isolated
+view from being mistaken for the Explorer/SCM view without moving registration
+ownership or changing the application runtime's process/session model.
+
+RAW/JPEG browse preference is FolderBrowseRuntime state transported by a per-user,
+Windows-session named memory mapping, with one interlocked JPG/RAW value. Only
+viewer hosts attach during initialization; helper/worker invocations do not hold
+or inherit its handles. New mappings start at JPG without an initialization
+write racing another host. Last-handle closure, including abnormal host exit,
+ends the preference lifetime. Mapping failure retains a window-local JPG/RAW
+fallback without changing disk settings, navigation or decode ownership.
+
 ## 1. Common wire contract
 
 `src/ipc/process_contract.h` defines the shared envelope:

@@ -29,6 +29,12 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 24. **Historical docs are not current standards.** `PHASE0_10_*` is evidence only when marked Historical/Superseded.
 25. **Shell/Thumbnail safety remains independent.** Root `AGENTS.md` Shell/Thumbnail rules cannot be overridden by architecture cleanup.
 
+Standalone batch conversion is located with the existing compression UI. Its
+dialog session may own its independent task list and executor but must not
+acquire viewer/edit/history/cache authority. Execution callbacks reuse the
+existing codec and physical transaction layer, retain disk sources and publish
+new copies without overwrite. Shell selection transport is not task ownership.
+
 26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.
 27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.
 28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.
@@ -176,9 +182,10 @@ retire gesture state. Other workspaces keep their own existing input policies.
 
 ## Validation timing
 
-Auto includes committed changes and tracked index/working-tree changes. New
-candidate files are supplied explicitly with ChangedFiles; unrelated untracked
-outputs are not discovered automatically. Mixed scopes execute their union.
+Auto includes committed changes, index/working-tree changes and non-ignored
+untracked files; ChangedFiles can additionally identify explicit candidate paths.
+Both endpoints of a rename and deleted paths remain inputs. Mixed scopes execute
+their union, and an unknown path cannot hide beside a recognized production edit.
 Tool behavior commands are selected by validation_policy.json; an unmapped tool
 or unknown scope reports NOT_RUN as failure. Full builds both Qiewer and the
 existing validation aggregate before non-soak CTest. Installer scope invokes
@@ -192,9 +199,29 @@ source retention and successful output publication are reported independently.
 
 `tools/validation_policy.json` remains the machine authority for validation
 classification and soak scope; `tools/run_validation.ps1` is the execution entry.
-During development and PR iteration, `Auto` runs fast validation and reports
-affected soak scope for later acceptance; it never starts the long test, including
-when `-ForceSoak` is supplied. `Full` continues to exclude the `soak` label.
+During development and local commits, `Auto` runs G0 once and selects production
+build/test consumers from a refreshed CMake File API codemodel and the configured
+CTest inventory. `tools/validation_scope.py` is a read-only selection helper for
+the existing entry point, not another validation authority. Current literal
+includes (including generated headers) and reverse link/dependency edges cover
+shared consumers without relying on stale object depfiles. The main application
+is still incrementally built, together with the selected test targets.
+
+Literal Python source readers follow their read/import dependencies. Audited
+computed readers can declare their inputs in the policy's source_check_inputs;
+other computed source checks are retained conservatively and named in the output.
+Broad build/resource inputs, unresolved active macro includes, uncovered candidate
+files or production without an identifiable native test consumer explain a Full
+fallback. Do not infer independence from filenames or report a targeted PASS as
+a complete-suite PASS. Test selection uses exact names, excludes soak and rejects
+zero tests. Submitting a local commit alone does not require Full; explicit Full,
+the existing complete PR CI and formal release requirements remain in force.
+Review and reuse already confirmed results only while their source, dependency,
+configuration and test inputs remain unchanged; this adds no persistent PASS
+cache, hash, baseline or gate.
+
+Auto reports affected soak scope for later acceptance; it never starts the long
+test, including when `-ForceSoak` is supplied. `Full` continues to exclude `soak`.
 
 Once the relevant implementation is complete and its build/fast tests pass,
 acceptance or formal release invokes `-Mode Soak -BuildDir <candidate-build>`.
@@ -248,3 +275,18 @@ Not current hard production architecture unless a later independent Gate changes
 ## Before modifying Runtime / Cache / Surface / Document / Color / Worker
 
 Read the corresponding current document first, identify the row in `QIEWER_OWNERSHIP_MATRIX.md`, and state in the PR which existing owner remains authoritative. If you cannot do that without inventing another owner, stop the design and resolve the architecture first.
+
+Save mode selection accepts only the explicit Copy or eligible Overwrite action.
+System cancellation, unknown results and dialog failure cancel before save work
+and never persist the default-overwrite checkbox. Compression comparison shows
+whether confirmation overwrites the current path or publishes a new file with
+the source retained. Normal source retention is a successful outcome; actual
+publication, identity and recovery failures retain their existing warnings.
+
+Split success uses one nonmodal result notice with count, skipped blanks and
+output directory; the existing Viewer context menu opens the last first slice
+only on explicit selection through normal navigation protection. Notification
+close/expiry never writes files, navigates or disposes of the source. Native PSD
+export success uses its existing workspace status control; save-copy success
+uses the existing host notification. Pre-execution effect/overwrite warnings
+and failure/recovery messages remain with the native PSD owner.

@@ -1,0 +1,5 @@
+[Command 1: python tools\validate_source_contract_impl.py]
+(no stdout)
+
+[Command 2: python tools\test_cmyk_thumbnail_fix_contract.py]
+Extended raster thumbnail installer contract: OK

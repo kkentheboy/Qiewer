@@ -73,6 +73,7 @@ bool RefreshOpenExplorerManagedThumbnails();
 bool RefreshOpenExplorerBadgeThumbnails();
 bool RefreshExplorerAssociationOverlays();
 bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell = true);
+bool RepairPsbPhotoshopProgramOverlay(bool restoreOnly, bool refreshShell = true);
 std::wstring ThumbnailProviderStatusText(const ThumbnailProviderStatus& status);
 std::wstring ThumbnailProviderDetailText(const ThumbnailProviderStatus& status);
 
