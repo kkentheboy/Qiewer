@@ -19,7 +19,7 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
-STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd"}
+STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd", 37: "psd"}
 STRUCTURED_EXTENSIONS = {
     "psd": {".psd", ".psb"},
     "ai": {".ai"},
@@ -488,16 +488,17 @@ def main() -> int:
         33: "POST_ACTION_IDENTITY_TEST",
         34: "DROP_COLLECTION_TEST",
         35: "DELETE_RECOVERY_TEST",
+        38: "SPLIT_CLOSE_TEST",
     }
-    structured_case = case in (18, 19, 20, 21, 25)
+    structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-38")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
-    if case in (13, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32) and sample_path is None:
+    if case in (13, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37) and sample_path is None:
         print(f"NOT RUN case={case} reason=an explicit real sample is required")
         return 3
     if sample_path is not None and not sample_path.is_file():
@@ -565,6 +566,8 @@ def main() -> int:
 
     if case in (30, 31):
         fixture_sources = {"fruits.jpg": str(sample_path)}
+    if case == 38:
+        fixtures = ("fruits.jpg",) * 4
 
     structured_status = 0
     for index, name in enumerate(fixtures):
@@ -613,7 +616,6 @@ def main() -> int:
         (run / "provenance.txt").write_text("\n".join(provenance_lines) + "\n", encoding="utf-8")
         (run / "settings.ini").write_text(
             "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n" +
-            ("BrowseSortMode=1\n" if case == 28 else "") +
             "[Session]\nOpenLastOnStartup=0\n" +
             ("[General]\nDefaultsRevision=540\nRawJpegGroupBrowse=" + ("1" if index != 2 else "0") + "\n"
              if case == 28 else ("[General]\nPreferRasterCompanion=0\n" if case == 32 else "")), encoding="utf-8")
@@ -625,6 +627,8 @@ def main() -> int:
         os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
         os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
         os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(run)
+        if case == 38:
+            os.environ["QIEWER_TEST_SPLIT_CLOSE_MODE"] = str(index)
         if case == 28:
             os.environ["QIEWER_TEST_RAW_JPEG_SESSION"] = (
                 f"case28-{os.getpid()}-{time.monotonic_ns()}")
@@ -831,6 +835,20 @@ def main() -> int:
                     entry_observation = _observe_structured(
                         process, log, structured_kind, STRUCTURED_OBSERVE_SECONDS,
                         metrics_state, entry_start_index)
+                    if case == 37:
+                        result = gui.ULONG_PTR()
+                        if not entry_request["sent"] or entry_request["return_code"] != 0:
+                            raise AssertionError("PSD production entry failed before export feedback check")
+                        ok = gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 37, 0,
+                            gui.SMTO_ABORTIFHUNG, 120000, ctypes.byref(result))
+                        evidence = [line for line in _read_log(log).splitlines()
+                                    if "controlled_export_feedback_complete" in line]
+                        required = ("failures=0", "transform_dirty_preserved=1", "render_reopened=1", "copy_reopened=1",
+                                    "source_identity_preserved=1", "source_path_preserved=1")
+                        if not ok or result.value or not any(all(token in line for token in required) for line in evidence):
+                            raise AssertionError(f"PSD native export/copy failed result={result.value}: " + "\n".join(evidence))
+                        print(f"PASS case=37 native render export, save-copy, reopen, source retention; sample={source}")
+                        continue
                     if case == 25:
                         result = gui.ULONG_PTR()
                         if not entry_request["sent"] or entry_request["return_code"] != 0:
@@ -944,7 +962,37 @@ def main() -> int:
                                assertion in line for line in text.splitlines()):
                         raise AssertionError(f"real Native fixture did not exercise: {assertion}")
             tested_sample = "alias.ARW+alias.jpg" if case in (13, 26, 27, 28) else name
+            if case == 38:
+                undo_dir = run / ".qiewer_undo"
+                checkpoints = list(undo_dir.glob("*.bak"))
+                if len(checkpoints) != 1 or source.exists():
+                    raise AssertionError("expected one live split-removal checkpoint and absent source")
+                checkpoint = checkpoints[0]
+                published_slices = sorted(run.glob("fruits_*.jpg"))
+                if len(published_slices) != 4 or checkpoint.read_bytes() != (samples / "fruits.jpg").read_bytes():
+                    raise AssertionError("split outputs/checkpoint unavailable before normal close")
+                if index == 2:
+                    published_slices[-1].write_bytes(b"external replacement must preserve the original checkpoint")
+                elif index == 3:
+                    (undo_dir / "unrelated.txt").write_bytes(b"keep unrelated user data")
             print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
+        if case == 22:
+            if source.read_bytes() != (samples / fixture_sources[name]).read_bytes():
+                raise AssertionError("split removal Undo did not restore the original bytes")
+            print("PASS split removal Undo restored byte-identical source after Viewer exit")
+        if case == 38:
+            if source.exists() or not all(path.is_file() for path in published_slices):
+                raise AssertionError("normal-close cleanup altered the chosen source/output disposition")
+            if index in (0, 1):
+                if undo_dir.exists():
+                    raise AssertionError("normal close retained successful session-only split Undo artifacts")
+            elif index == 2:
+                if not Path(str(checkpoint) + ".map").is_file() or checkpoint.read_bytes() != (samples / "fruits.jpg").read_bytes():
+                    raise AssertionError("changed output lost its original recovery checkpoint")
+            elif index == 3:
+                if sorted(path.name for path in undo_dir.iterdir()) != ["unrelated.txt"] or (undo_dir / "unrelated.txt").read_bytes() != b"keep unrelated user data":
+                    raise AssertionError("cleanup deleted unrelated data or recreated false recovery artifacts")
+            print(f"PASS split normal-close variant={index}: cleanup/eviction/changed-output/foreign-data obligations")
         print(f"PASS test-created Viewer exited; artifacts={run}")
     return structured_status
 

@@ -79,4 +79,9 @@ LRESULT RunControlledTextEditSequence(HWND workspace);
 // PSD/PSB copies rooted at QIEWER_CONTROLLED_GUI_TEST_ROOT.
 LRESULT RunControlledSaveSequence(HWND workspace);
 
+// Controlled positive render-export + Save Copy validation seam. It exercises
+// the user-facing native commands after a production image-scale edit, so it
+// also covers documents that have no editable text layer.
+LRESULT RunControlledExportFeedback(HWND workspace);
+
 } // namespace qiewer::psdedit

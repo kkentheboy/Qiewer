@@ -57,6 +57,17 @@ int main() {
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
 
+    // A context reset retires the current-path protection together with the
+    // CPU/prefetch bookkeeping. Leaving it behind would protect a path from
+    // the next document's trim policy.
+    {
+        fasticc::ImageCacheRuntime contextCache;
+        contextCache.SetCurrentCachePath(K(L"stale-current"));
+        assert(contextCache.CurrentCachePathSnapshot() == K(L"stale-current"));
+        contextCache.ClearCpuAndPrefetchBookkeepingForContextChange();
+        assert(contextCache.CurrentCachePathSnapshot().empty());
+    }
+
     // Animation cache completeness is independent from proxy geometry: a
     // smaller playable animation must beat a larger FirstFrameOnly payload,
     // and a late partial payload must never downgrade it.
@@ -583,6 +594,28 @@ int main() {
     assert(sequenceCleared.removedEntries == 1u);
     assert(sequenceCleared.removedReadySequenceFrames == 1u);
     assert(released == 5);
+
+    // A large oldest Proxy can be ineligible while a later smaller Proxy is
+    // deletable under the reserved floor. Selection must continue scanning
+    // instead of abandoning the trim at the first oversized candidate.
+    {
+        fasticc::ImageCacheRuntime floorCache;
+        int floorReleased = 0;
+        const auto releaseFloorBitmap = [&](ID2D1Bitmap*) { ++floorReleased; };
+        floorCache.StoreGpuFrame(K(L"large-proxy"), makeGpu(6u, 80u), releaseFloorBitmap);
+        floorCache.StoreGpuFrame(K(L"small-proxy"), makeGpu(7u, 30u), releaseFloorBitmap);
+        const fasticc::GpuEvictionResult floorTrimmed = floorCache.TrimGpuFrames(
+            100u, 3u, false, K(L"gpu-current"),
+            [](const fasticc::LogicalPathKey&) { return false; },
+            releaseFloorBitmap);
+        assert(floorTrimmed.removedEntries == 1u);
+        assert(floorCache.HasGpuFrame(K(L"large-proxy")));
+        assert(!floorCache.HasGpuFrame(K(L"small-proxy")));
+        assert(floorCache.GpuProxyBytesSnapshot() == 80u);
+        assert(floorCache.GpuCacheBytesSnapshot() == 80u);
+        floorCache.ClearGpuFrames(releaseFloorBitmap);
+        assert(floorReleased == 2);
+    }
     // B2: Payload binding & rendition metadata validation
     {
         auto img1 = std::make_shared<fasticc::DecodedImage>();
@@ -693,6 +726,19 @@ int main() {
         unprepared->displayPixels.clear();
         assert(!fasticc::CanReuseRawPreview(
             fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, unprepared.get()));
+        unprepared->displayColor = {fasticc::ColorState::DisplayPrepared,
+            fasticc::ColorEncoding::SRGB, {fasticc::ColorProfileKind::StandardSRGB, "sRGB"}};
+        assert(fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, unprepared.get()));
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::Unknown, idA, idA, 0u, unprepared.get()));
+        unprepared->displayPixels.push_back(0u);
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, unprepared.get()));
+        unprepared->displayPixels.clear();
+        unprepared->displayColor = {};
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, unprepared.get()));
 
         // 2. Authority follows the retained preview payload across a native
         // slot and trim; a new Unknown preview replaces the old trust.
@@ -704,6 +750,20 @@ int main() {
         assert(rawCache.CanReuseRawPreview(rawKey, idA, 0u));
         assert(!rawCache.CanReuseRawPreview(rawKey, idA, 17u));
         assert(!rawCache.CanReuseRawPreview(rawKey, idB, 0u));
+
+        // A smaller same-source RAW proxy must not replace the retained
+        // ViewportReady payload or make its authority point at the wrong slot.
+        auto smallerRaw = MakeRawPreview(8u, 4u);
+        smallerRaw->sourceWidth = rawImg->sourceWidth;
+        smallerRaw->sourceHeight = rawImg->sourceHeight;
+        assert(rawCache.StoreCpuImage(
+            rawKey, smallerRaw, idA, false, fasticc::RawPreviewAuthority::ValidatedEmbedded));
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, smallerRaw.get()) ==
+            fasticc::RawPreviewAuthority::Unknown);
+        assert(rawCache.LookupInteractiveDisplayProxy(rawKey, idA).image == rawImg);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
+            fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 16u));
 
         auto rawNative = MakeRawPreview(32u, 16u);
         rawNative->fromRawPreview = false;

@@ -9,11 +9,14 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,9 +27,24 @@ namespace fasticc::ipc::model3d {
 // the sole path/generation/queue/presentation authority.  Only Model3D work is
 // redirected to QiewerModelWorker; all other preview modes delegate unchanged.
 class ModelWorkerPreviewBridge final {
+    struct ResizeRequest final {
+        unsigned width = 0u;
+        unsigned height = 0u;
+        std::uint64_t generation = 0u;
+        std::uint64_t serial = 0u;
+    };
+
+    struct ResizeResult final {
+        SurfaceReply reply{};
+        std::uint64_t generation = 0u;
+        std::uint64_t serial = 0u;
+    };
+
 public:
     ModelWorkerPreviewBridge() = default;
     ~ModelWorkerPreviewBridge() {
+        SetResizeWorkCallback({});
+        SetRequestRenderCallback({});
         client_.Shutdown();
         BindResourceBudget(nullptr);
     }
@@ -34,9 +52,34 @@ public:
     ModelWorkerPreviewBridge(const ModelWorkerPreviewBridge&) = delete;
     ModelWorkerPreviewBridge& operator=(const ModelWorkerPreviewBridge&) = delete;
 
+    // The host wires this to its existing coalesced UI render request. The
+    // callback must only enqueue/post that request; it must not touch D3D or
+    // call Render synchronously from the worker callback.
+    void SetRequestRenderCallback(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(renderRequestMutex_);
+        requestRenderCallback_ = std::move(callback);
+    }
+
+    // AdvancedPreviewHost wires this to its existing coalesced worker queue.
+    // The callback only enqueues a resize work item; it must not touch D3D or
+    // call RunPendingResizeOnWorker synchronously from the UI thread.
+    void SetResizeWorkCallback(std::function<void()> callback) {
+        std::function<void()> schedule;
+        {
+            std::lock_guard<std::mutex> lock(resizeMutex_);
+            resizeWorkCallback_ = std::move(callback);
+            if (resizeWorkCallback_ && resizeRequest_ && !resizeDispatchPending_) {
+                resizeDispatchPending_ = true;
+                schedule = resizeWorkCallback_;
+            }
+        }
+        if (schedule) schedule();
+    }
+
     bool AttachSurface(qiewer::preview::NativeSurfaceHandle surface, std::wstring& error) {
         if (!legacy_.AttachSurface(surface, error)) return false;
         HWND hwnd = reinterpret_cast<HWND>(surface);
+        hostWindow_ = hwnd;
         RECT rect{};
         if (hwnd && GetClientRect(hwnd, &rect)) {
             width_.store(static_cast<unsigned>(std::max<LONG>(1, rect.right - rect.left)), std::memory_order_release);
@@ -45,10 +88,97 @@ public:
         return true;
     }
 
-    void Resize(unsigned width, unsigned height) {
-        width_.store(std::max(1u, width), std::memory_order_release);
-        height_.store(std::max(1u, height), std::memory_order_release);
-        legacy_.Resize(width, height);
+    void Resize(unsigned width, unsigned height, std::uint64_t hostGeneration = 0u) {
+        const unsigned boundedWidth = std::clamp(width, 1u, kMaxSurfaceEdge);
+        const unsigned boundedHeight = std::clamp(height, 1u, kMaxSurfaceEdge);
+        width_.store(boundedWidth, std::memory_order_release);
+        height_.store(boundedHeight, std::memory_order_release);
+        // Keep the host swap chain responsive for both the worker and legacy
+        // paths. The external worker resize itself is queued below and never
+        // waits on a pipe or GPU operation on this caller's thread.
+        legacy_.Resize(boundedWidth, boundedHeight);
+        if (!externalActive_.load(std::memory_order_acquire)) return;
+        std::function<void()> schedule;
+        const std::uint64_t requestGeneration = hostGeneration != 0u
+            ? hostGeneration
+            : currentGeneration_.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lock(resizeMutex_);
+            ++resizeSerial_;
+            if (resizeSerial_ == 0u) ++resizeSerial_;
+            resizeRequest_ = ResizeRequest{
+                boundedWidth, boundedHeight,
+                requestGeneration, resizeSerial_};
+            // A newer target supersedes an uncommitted reply. Closing this
+            // duplicate handle leaves the current display lease untouched.
+            resizeResult_.reset();
+            if (resizeWorkCallback_ && !resizeDispatchPending_) {
+                resizeDispatchPending_ = true;
+                schedule = resizeWorkCallback_;
+            }
+        }
+        if (schedule) schedule();
+    }
+
+    // Called by the existing AdvancedPreviewHost worker after the resize work
+    // callback has coalesced a request. It consumes only the latest target,
+    // leaves a newer target queued, and never touches host D3D state. The UI
+    // later adopts the reply from Render() after the callback requests a paint.
+    bool RunPendingResizeOnWorker() {
+        ResizeRequest request{};
+        {
+            std::lock_guard<std::mutex> lock(resizeMutex_);
+            if (!resizeRequest_ || resizeInFlight_.load(std::memory_order_acquire)) {
+                if (!resizeRequest_) resizeDispatchPending_ = false;
+                return false;
+            }
+            request = *resizeRequest_;
+            resizeRequest_.reset();
+            resizeInFlight_.store(true, std::memory_order_release);
+        }
+
+        SurfaceReply reply;
+        std::wstring error;
+        const bool currentBeforeRequest =
+            request.generation != 0u &&
+            request.generation == currentGeneration_.load(std::memory_order_acquire) &&
+            externalActive_.load(std::memory_order_acquire);
+        bool resized = false;
+        if (currentBeforeRequest) {
+            try {
+                resized = client_.ResizeModel(
+                    request.generation, request.width, request.height, reply, error);
+            } catch (...) {
+                client_.ResetForNavigation();
+                resized = false;
+            }
+        }
+
+        std::function<void()> schedule;
+        bool requestRender = false;
+        {
+            std::lock_guard<std::mutex> lock(resizeMutex_);
+            resizeInFlight_.store(false, std::memory_order_release);
+            const bool stillCurrent =
+                request.generation == currentGeneration_.load(std::memory_order_acquire) &&
+                externalActive_.load(std::memory_order_acquire);
+            if (resized && stillCurrent && request.serial == resizeSerial_) {
+                resizeResult_ = ResizeResult{std::move(reply), request.generation, request.serial};
+                requestRender = true;
+            }
+            if (resizeRequest_ && resizeWorkCallback_) {
+                // A WM_SIZE received while the previous target was rendering
+                // must enqueue exactly one more host-worker item for the
+                // latest target.
+                resizeDispatchPending_ = true;
+                schedule = resizeWorkCallback_;
+            } else {
+                resizeDispatchPending_ = false;
+            }
+        }
+        if (schedule) schedule();
+        if (requestRender) RequestRenderFromWorker();
+        return resized;
     }
 
     void BindResourceBudget(fasticc::ResourceBudgetCoordinator* coordinator) {
@@ -72,6 +202,7 @@ public:
         // AdvancedPreviewHost invalidates/cancels its worker before calling here.
         // Killing this job is the hard isolation boundary: an old worker can
         // finish internally but cannot mutate the next file's shared surface.
+        ClearResizeRequests();
         client_.ResetForNavigation();
         ResetExternalState();
         currentGeneration_.store(generation, std::memory_order_release);
@@ -267,6 +398,10 @@ public:
         std::uint64_t currentGeneration,
         const std::wstring& currentPath) {
         if (prepared.externalModelFrame) {
+            const unsigned surfaceWidth = prepared.image.width > 0
+                ? static_cast<unsigned>(prepared.image.width) : 0u;
+            const unsigned surfaceHeight = prepared.image.height > 0
+                ? static_cast<unsigned>(prepared.image.height) : 0u;
             const bool committed = legacy_.CommitExternalModelFrame(
                 std::move(prepared), currentGeneration, currentPath);
             if (!committed) return false;
@@ -276,6 +411,9 @@ public:
             pendingResourceId_ = 0u;
             externalSurfaceBytes_.store(pendingSurfaceBytes_, std::memory_order_release);
             pendingSurfaceBytes_ = 0u;
+            currentSurfaceWidth_.store(surfaceWidth, std::memory_order_release);
+            currentSurfaceHeight_.store(surfaceHeight, std::memory_order_release);
+            currentSurfaceGeneration_.store(currentGeneration, std::memory_order_release);
             externalActive_.store(true, std::memory_order_release);
             return true;
         }
@@ -331,6 +469,7 @@ public:
 
     void LeaveAdvanced() {
         if (externalActive_.load(std::memory_order_acquire)) {
+            ClearResizeRequests();
             client_.ResetForNavigation();
             ResetExternalState();
         }
@@ -338,6 +477,7 @@ public:
     }
 
     void ClearForNavigation() {
+        ClearResizeRequests();
         client_.ResetForNavigation();
         ResetExternalState();
         legacy_.ClearForNavigation();
@@ -379,9 +519,36 @@ public:
     bool ToggleBrowse2DFitAndActual(int x, int y) { return legacy_.ToggleBrowse2DFitAndActual(x, y); }
     bool PromoteBrowse2DToHdr360() { return legacy_.PromoteBrowse2DToHdr360(); }
     bool FocusAtScreen(int x, int y) {
-        return externalActive_.load(std::memory_order_acquire)
-            ? client_.TryControl(ControlCommand::Focus, CurrentGeneration(), static_cast<float>(x), static_cast<float>(y))
-            : legacy_.FocusAtScreen(x, y);
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            return legacy_.FocusAtScreen(x, y);
+        }
+        // While a resize is in flight the worker may already be rendering the
+        // new dimensions, while the host still displays the old lease. Reject
+        // the pick until the matching lease is adopted instead of mapping it
+        // against the wrong depth buffer.
+        if (ResizePending()) return false;
+        const unsigned displayWidth = DisplayWidth();
+        const unsigned displayHeight = DisplayHeight();
+        const unsigned remoteWidth = currentSurfaceWidth_.load(std::memory_order_acquire);
+        const unsigned remoteHeight = currentSurfaceHeight_.load(std::memory_order_acquire);
+        const std::uint64_t generation = currentGeneration_.load(std::memory_order_acquire);
+        if (displayWidth == 0u || displayHeight == 0u || remoteWidth == 0u || remoteHeight == 0u ||
+            currentSurfaceGeneration_.load(std::memory_order_acquire) != generation ||
+            x < 0 || y < 0 || static_cast<unsigned>(x) >= displayWidth ||
+            static_cast<unsigned>(y) >= displayHeight) {
+            return false;
+        }
+        const auto mapCoordinate = [](int coordinate, unsigned display, unsigned remote) {
+            const std::uint64_t numerator =
+                (static_cast<std::uint64_t>(static_cast<unsigned>(coordinate)) * 2u + 1u) * remote;
+            const unsigned mapped = static_cast<unsigned>(numerator / (2u * display));
+            return std::min(remote - 1u, mapped);
+        };
+        const unsigned remoteX = mapCoordinate(x, displayWidth, remoteWidth);
+        const unsigned remoteY = mapCoordinate(y, displayHeight, remoteHeight);
+        return client_.TryControl(
+            ControlCommand::Focus, generation,
+            static_cast<float>(remoteX), static_cast<float>(remoteY));
     }
 
     void Render() {
@@ -389,6 +556,7 @@ public:
             legacy_.Render();
             return;
         }
+        AdoptReadyResize();
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed;
         {
             std::lock_guard<std::mutex> lock(externalMutex_);
@@ -436,15 +604,111 @@ private:
     }
 
     void ResetExternalState() const {
+        ClearResizeRequests();
         externalActive_.store(false, std::memory_order_release);
         hasWorkerEnvironment_.store(false, std::memory_order_release);
         externalSurfaceBytes_.store(0u, std::memory_order_release);
+        currentSurfaceWidth_.store(0u, std::memory_order_release);
+        currentSurfaceHeight_.store(0u, std::memory_order_release);
+        currentSurfaceGeneration_.store(0u, std::memory_order_release);
         std::lock_guard<std::mutex> lock(externalMutex_);
         currentKeyedMutex_.Reset();
         pendingKeyedMutex_.Reset();
         currentResourceId_ = 0u;
         pendingResourceId_ = 0u;
         pendingSurfaceBytes_ = 0u;
+    }
+
+    void ClearResizeRequests() const {
+        std::lock_guard<std::mutex> lock(resizeMutex_);
+        ++resizeSerial_;
+        if (resizeSerial_ == 0u) ++resizeSerial_;
+        resizeRequest_.reset();
+        resizeResult_.reset();
+        resizeDispatchPending_ = false;
+    }
+
+    void RequestRenderFromWorker() const {
+        try {
+            std::function<void()> callback;
+            {
+                std::lock_guard<std::mutex> lock(renderRequestMutex_);
+                callback = requestRenderCallback_;
+            }
+            if (callback) callback();
+        } catch (...) {
+            // A failed UI post must leave the current lease untouched. The
+            // host's next ordinary paint/resize can still adopt the reply.
+        }
+    }
+
+    bool ResizePending() const {
+        if (resizeInFlight_.load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> lock(resizeMutex_);
+        return resizeRequest_.has_value() || resizeResult_.has_value();
+    }
+
+    unsigned DisplayWidth() const noexcept {
+        RECT rect{};
+        if (hostWindow_ && GetClientRect(hostWindow_, &rect)) {
+            const LONG width = rect.right - rect.left;
+            return width > 0 ? static_cast<unsigned>(width) : 0u;
+        }
+        return width_.load(std::memory_order_acquire);
+    }
+
+    unsigned DisplayHeight() const noexcept {
+        RECT rect{};
+        if (hostWindow_ && GetClientRect(hostWindow_, &rect)) {
+            const LONG height = rect.bottom - rect.top;
+            return height > 0 ? static_cast<unsigned>(height) : 0u;
+        }
+        return height_.load(std::memory_order_acquire);
+    }
+
+    void AdoptReadyResize() {
+        std::optional<ResizeResult> result;
+        std::uint64_t currentSerial = 0u;
+        {
+            std::lock_guard<std::mutex> lock(resizeMutex_);
+            if (!resizeResult_) return;
+            result = std::move(resizeResult_);
+            resizeResult_.reset();
+            currentSerial = resizeSerial_;
+        }
+        if (!result || !externalActive_.load(std::memory_order_acquire) ||
+            result->serial != currentSerial ||
+            result->generation != currentGeneration_.load(std::memory_order_acquire) ||
+            ValidateSurfaceDescriptor(result->reply.surface) != ErrorCode::None ||
+            ValidateLease(result->reply.lease) != ErrorCode::None ||
+            !result->reply.transferredHandle) {
+            return;
+        }
+
+        const std::wstring path = legacy_.CurrentPath();
+        const std::uint64_t generation = result->generation;
+        if (path.empty()) return;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed;
+        qiewer::preview::PreparedPreview prepared;
+        std::wstring error;
+        if (!legacy_.PrepareExternalModelFrame(
+                result->reply.transferredHandle.Get(), result->reply.surface.width,
+                result->reply.surface.height, path, generation, prepared, keyed, error) ||
+            !legacy_.CommitExternalModelFrame(std::move(prepared), generation, path)) {
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(externalMutex_);
+            currentKeyedMutex_ = std::move(keyed);
+            currentResourceId_ = result->reply.lease.resourceId;
+            externalSurfaceBytes_.store(
+                static_cast<std::size_t>(result->reply.surface.byteSize),
+                std::memory_order_release);
+        }
+        currentSurfaceWidth_.store(result->reply.surface.width, std::memory_order_release);
+        currentSurfaceHeight_.store(result->reply.surface.height, std::memory_order_release);
+        currentSurfaceGeneration_.store(generation, std::memory_order_release);
     }
 
     static bool SamePath(const std::wstring& left, const std::wstring& right) noexcept {
@@ -465,9 +729,24 @@ private:
     mutable std::atomic<bool> externalActive_{false};
     mutable std::atomic<bool> hasWorkerEnvironment_{false};
     mutable std::atomic<std::size_t> externalSurfaceBytes_{0u};
+    mutable std::atomic<unsigned> currentSurfaceWidth_{0u};
+    mutable std::atomic<unsigned> currentSurfaceHeight_{0u};
+    mutable std::atomic<std::uint64_t> currentSurfaceGeneration_{0u};
     std::atomic<unsigned> width_{1u};
     std::atomic<unsigned> height_{1u};
     std::atomic<std::uint64_t> currentGeneration_{0u};
+
+    mutable std::mutex resizeMutex_;
+    mutable std::optional<ResizeRequest> resizeRequest_;
+    mutable std::optional<ResizeResult> resizeResult_;
+    mutable std::uint64_t resizeSerial_ = 0u;
+    mutable bool resizeDispatchPending_ = false;
+    mutable std::atomic<bool> resizeInFlight_{false};
+    std::function<void()> resizeWorkCallback_;
+    HWND hostWindow_ = nullptr;
+
+    mutable std::mutex renderRequestMutex_;
+    std::function<void()> requestRenderCallback_;
 
     std::mutex budgetMutex_;
     fasticc::ResourceBudgetCoordinator* budgetCoordinator_ = nullptr;

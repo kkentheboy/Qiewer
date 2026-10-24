@@ -6,6 +6,8 @@
 #include "ipc/shared_surface_win.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -395,6 +397,10 @@ public:
                 if (!HandleLoad(header)) return 20;
                 continue;
             }
+            if (type == MessageType::Resize) {
+                if (!HandleResize(header)) return 25;
+                continue;
+            }
             if (type == MessageType::ActivateStagedModel) {
                 if (!HandleActivate(header)) return 21;
                 continue;
@@ -482,6 +488,47 @@ private:
         return SendSurface(header);
     }
 
+    bool HandleResize(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(ResizePayload)) {
+            if (!DiscardExact(header.payloadSize)) return false;
+            return SendError(header, Status::InvalidPayload, L"3D worker: invalid resize payload.");
+        }
+        ResizePayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidateResizePayload(payload, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"3D worker: invalid resize dimensions.");
+        }
+
+        const std::uint64_t generation = header.generation.Value();
+        if (currentPath_.empty() || generation != currentGeneration_) {
+            // The host owns generation invalidation. A stale resize must not
+            // mutate the worker scene or replace the currently usable lease.
+            return SendError(header, Status::Cancelled, L"3D worker: resize request is stale.");
+        }
+
+        if (sharedTexture_ &&
+            (sharedDescriptor_.width != payload.width || sharedDescriptor_.height != payload.height)) {
+            // The host keeps its imported old surface alive while it waits for
+            // this reply. Releasing our producer references here therefore does
+            // not blank the old frame; the new lease is adopted only after the
+            // host validates the complete SurfaceReady response.
+            ReleaseCommittedSurfaceOnly();
+        }
+        session_.Resize(payload.width, payload.height);
+
+        std::wstring error;
+        if (!RenderAndPublish(error)) {
+            return SendError(header, Status::RenderFailed,
+                error.empty() ? L"3D worker: resize render failed." : error);
+        }
+        if (!sharedTexture_ || sharedDescriptor_.width != payload.width ||
+            sharedDescriptor_.height != payload.height) {
+            return SendError(header, Status::SharedSurfaceFailed,
+                L"3D worker: resized shared surface dimensions do not match request.");
+        }
+        return SendSurface(header);
+    }
+
     bool HandleEnvironment(const MessageHeader& header) {
         if (header.payloadSize < sizeof(EnvironmentPayload)) {
             return SendError(header, Status::InvalidPayload, L"3D worker: truncated environment request.");
@@ -542,6 +589,16 @@ private:
             session_.Zoom(payload.x);
             break;
         case ControlCommand::Focus:
+            // Focus coordinates are remote-surface pixels. The host maps its
+            // actual display area to the current lease before sending them;
+            // reject an out-of-date/invalid mapping instead of converting an
+            // arbitrary value to an unchecked renderer index.
+            if (!std::isfinite(payload.x) || !std::isfinite(payload.y) ||
+                payload.x < 0.0f || payload.y < 0.0f ||
+                payload.x >= static_cast<float>(sharedDescriptor_.width) ||
+                payload.y >= static_cast<float>(sharedDescriptor_.height)) {
+                return true;
+            }
             session_.FocusAtScreen(static_cast<int>(payload.x), static_cast<int>(payload.y));
             break;
         default:
@@ -555,6 +612,16 @@ private:
         if (chars == 0u || chars > kMaxPathChars) return false;
         path.assign(chars, L'\0');
         return ReadExact(commandRead_, path.data(), chars * static_cast<DWORD>(sizeof(wchar_t)));
+    }
+
+    bool DiscardExact(std::uint32_t bytes) noexcept {
+        std::array<std::byte, 4096u> scratch{};
+        while (bytes != 0u) {
+            const DWORD chunk = std::min<DWORD>(bytes, static_cast<DWORD>(scratch.size()));
+            if (!ReadExact(commandRead_, scratch.data(), chunk)) return false;
+            bytes -= chunk;
+        }
+        return true;
     }
 
     bool EnsureSharedOutput(std::wstring& error) {

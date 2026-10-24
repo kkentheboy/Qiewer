@@ -1958,10 +1958,11 @@ ThumbnailTakeoverState QueryTakeoverState(const std::wstring& extension,
     return ThumbnailTakeoverState::Missing;
 }
 
-bool DeleteClass(HKEY root) {
-    const std::wstring expectedDll = ProviderDllPath();
+bool DeleteOwnedProviderClass(HKEY root, const wchar_t* classKey,
+    const std::wstring& expectedDll, const wchar_t* description,
+    const wchar_t* versionKey, const wchar_t* versionName, const wchar_t* version) {
     if (expectedDll.empty()) return true;
-    const std::wstring inproc = std::wstring(kThumbnailClsidKey) + L"\\InprocServer32";
+    const std::wstring inproc = std::wstring(classKey) + L"\\InprocServer32";
     std::wstring currentDll;
     const ThumbnailRegistryReadResult currentResult = ReadRegistryDefaultValue(
         root, inproc, currentDll);
@@ -1973,15 +1974,26 @@ bool DeleteClass(HKEY root) {
         return true;
     }
     bool ok = DeleteRegistryStringValueIfOwned(
-        root, kThumbnailClsidKey, nullptr, L"Qiewer Thumbnail Provider");
+        root, classKey, nullptr, description);
     ok = DeleteRegistryStringValueIfOwned(
         root, inproc, L"ThreadingModel", L"Apartment") && ok;
     ok = DeleteRegistryStringValueIfOwned(
-        root, inproc, L"QiewerThumbnailVersion", kThumbnailVersion) && ok;
+        root, versionKey, versionName, version) && ok;
     // Keep the module default as the final owned field. The preflight above
     // prevents cleanup of a class whose module has already changed owner.
     ok = DeleteRegistryStringValueIfOwned(root, inproc, nullptr, expectedDll) && ok;
     return ok;
+}
+
+bool DeleteClass(HKEY root) {
+    const auto versionKey = std::wstring(kThumbnailClsidKey) + L"\\InprocServer32";
+    return DeleteOwnedProviderClass(root, kThumbnailClsidKey, ProviderDllPath(),
+        L"Qiewer Thumbnail Provider", versionKey.c_str(), L"QiewerThumbnailVersion", kThumbnailVersion);
+}
+
+bool DeleteRasterClass(HKEY root) {
+    return DeleteOwnedProviderClass(root, kRasterThumbnailClsidKey, RasterProviderDllPath(),
+        L"Qiewer Raster Thumbnail Provider", kRasterThumbnailClsidKey, L"Version", kRasterThumbnailVersion);
 }
 
 bool IsAccessDeniedResult(HRESULT result) {
@@ -2233,6 +2245,7 @@ bool UnregisterThumbnailProvider(HWND) {
     }
     const HRESULT dllResult = CallDllRegistration("DllUnregisterServer");
     const bool userRemoved = DeleteClass(HKEY_CURRENT_USER);
+    const bool rasterUserRemoved = DeleteRasterClass(HKEY_CURRENT_USER);
     RefreshThumbnailCache();
     // A per-user fallback registration is valid when HKLM is not writable.
     // The DLL unregister entry point can still report ACCESS_DENIED for that
@@ -2240,7 +2253,7 @@ bool UnregisterThumbnailProvider(HWND) {
     // registration existed before the cleanup.
     const bool machineRemoved = SUCCEEDED(dllResult) ||
         (IsAccessDeniedResult(dllResult) && !machineClassRegistered);
-    return machineRemoved && userRemoved;
+    return machineRemoved && userRemoved && rasterUserRemoved;
 }
 
 void RefreshThumbnailCache() {

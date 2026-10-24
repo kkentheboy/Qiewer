@@ -17,7 +17,7 @@
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
     "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
     "installer": ["installer/**", "version.iss"],
-    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "tools/test_assets/**", "tools/*.cpp", "tools/*.h", "tools/tests/*.cpp", "tools/tests/*.h", "CMakeLists.txt"]
+    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "third_party/lucide_icons/**", "tools/test_assets/**", "tools/*.cpp", "tools/*.h", "tools/tests/*.cpp", "tools/tests/*.h", "CMakeLists.txt"]
   },
   "production_validation": {
     "application_targets": ["Qiewer"],
@@ -28,11 +28,51 @@
       "tools/test_pack_source_content_contract.py": ["pack_source.py", "tools/**"],
       "tools/test_release_validation_target_coverage.py": ["CMakeLists.txt", "**/CMakeLists.txt", "build_release*.bat", "tools/**"],
       "tools/test_pbr_fixture_contract.py": ["tools/test_assets/**"],
-      "tools/tests/test_shell_recovery.ps1": ["installer/**", "tools/tests/test_shell_recovery.ps1"],
-      "tools/tests/test_dev_conversion_preview.ps1": ["installer/**", "tools/tests/test_dev_conversion_preview.ps1"]
+      "tools/tests/test_shell_recovery.ps1": ["installer/**", "tools/tests/test_shell_recovery.ps1"]
     }
   },
   "tooling_tests": [
+    {
+      "paths": ["tools/test_ai_p0_viewport_export_flicker_contract.py"],
+      "tests": ["tools/test_ai_p0_viewport_export_flicker_contract.py"]
+    },
+    {
+      "paths": ["tools/test_all_supported_thumbnail_takeover_contract.py"],
+      "tests": ["tools/test_all_supported_thumbnail_takeover_contract.py"]
+    },
+    {
+      "paths": ["tools/test_animated_sequence_contract.py"],
+      "tests": ["tools/test_animated_sequence_contract.py"]
+    },
+    {
+      "paths": ["tools/test_cmyk_thumbnail_fix_contract.py"],
+      "tests": ["tools/test_cmyk_thumbnail_fix_contract.py"]
+    },
+    {
+      "paths": ["tools/test_exr_behavior_contract.py"],
+      "tests": ["tools/test_exr_behavior_contract.py"]
+    },
+    {
+      "paths": ["tools/test_pr13_pdf_worker_contract.py"],
+      "tests": ["tools/test_pr13_pdf_worker_contract.py"]
+    },
+    {
+      "paths": ["tools/test_raw_core_shadow_contract.py"],
+      "tests": ["tools/test_raw_core_shadow_contract.py"]
+    },
+    {
+      "paths": ["tools/test_thumbnail_badge_aspect_ratio_contract.py"],
+      "tests": ["tools/test_thumbnail_badge_aspect_ratio_contract.py"]
+    },
+    {
+      "paths": ["tools/test_running_image_panel_contract.py"],
+      "tests": ["tools/test_running_image_panel_contract.py"]
+    },
+    {
+      "paths": ["tools/test_running_image_panel_gui.py"],
+      "reason": "Manual two-process in-app preview regression requires an interactive desktop; Auto checks syntax only.",
+      "tests": []
+    },
     {
       "paths": ["tools/tests/test_p0_static_contract.py"],
       "tests": ["tools/tests/test_p0_static_contract.py"]
@@ -92,7 +132,7 @@
       "tests": []
     },
     {
-      "paths": ["tools/test_compare_shell_registration_contract.py"],
+      "paths": ["tools/test_compare_shell_registration_contract.py", "tools/shell_menu_order_probe.py"],
       "tests": ["tools/test_compare_shell_registration_contract.py"]
     },
     {

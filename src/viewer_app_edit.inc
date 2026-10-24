@@ -174,7 +174,8 @@
         const auto enterRect = CurrentNormalRectVisual(DestinationRect());
         quickEditAction_ = QuickEditAction::None;
         editorPresentation_ = EditorPresentation::FullEditor;
-        editorInspectorVisible_ = editActiveTool_ != fasticc::EditTool::None;
+        if (editActiveTool_ == fasticc::EditTool::None) editActiveTool_ = fasticc::EditTool::ColorAdjustment;
+        editorInspectorVisible_ = true;
         editorInspectorScrollOffset_ = 0.0f;
         EnsureEditorWorkspaceControls();
         fitMode_ = true; panX_ = 0.0f; panY_ = 0.0f;
@@ -239,25 +240,34 @@
         input.historyCollapsed = !editorHistoryVisible_;
         input.historyHeightDip = editorHistoryHeightDip_;
         input.inspectorScrollOffset = editorInspectorScrollOffset_;
-        input.inspectorContentHeightDip = 44.0f + 40.0f * EditorInspectorRowCount();
+        input.inspectorContentHeightDip = EditorInspectorContentHeightDip();
         return fasticc::BuildEditorShellLayout(input);
     }
 
-    float EditorInspectorRowCount() const noexcept {
+    float EditorInspectorContentHeightDip() const noexcept {
         switch (editActiveTool_) {
-            case fasticc::EditTool::AutoOptimize: return 4.0f;
-            case fasticc::EditTool::ColorAdjustment: return 12.0f;
-            case fasticc::EditTool::CropTransform: return 7.0f;
-            case fasticc::EditTool::Mask: return 8.0f;
-            case fasticc::EditTool::Annotation: return 7.0f;
-            default: return 0.0f;
+            case fasticc::EditTool::ColorAdjustment: {
+                // Match the card padding/header, actual parameter rows, gaps,
+                // and final action row; an estimated row count can overscroll it.
+                const auto cardHeight = [](int rows) {
+                    return 8.0f * 2.0f + 20.0f + 6.0f + rows * static_cast<float>(kButtonSize) +
+                        (rows - 1) * 6.0f + 12.0f;
+                };
+                return 44.0f + cardHeight(4) + cardHeight(2) + cardHeight(2) +
+                    cardHeight(3) + cardHeight(5) + static_cast<float>(kButtonSize);
+            }
+            case fasticc::EditTool::AutoOptimize: return 44.0f + 40.0f * 6.0f;
+            case fasticc::EditTool::CropTransform: return 44.0f + 40.0f * 7.0f;
+            case fasticc::EditTool::Mask: return 44.0f + 40.0f * 9.0f;
+            case fasticc::EditTool::Annotation: return 44.0f + 40.0f * 7.0f;
+            default: return 44.0f;
         }
     }
 
     void ScrollEditorInspector(float delta) {
         if (!FullEditorVisible()) return;
         const auto panel = EditorOptionPanelRect();
-        const float maximum = std::max(0.0f, UiF(44.0f + 40.0f * EditorInspectorRowCount()) -
+        const float maximum = std::max(0.0f, UiF(EditorInspectorContentHeightDip()) -
             (panel.bottom - panel.top - UiF(28.0f)));
         editorInspectorScrollOffset_ = std::clamp(editorInspectorScrollOffset_ + delta, 0.0f, maximum);
         LayoutToolbarButtons();
@@ -338,12 +348,9 @@
         const auto history = editWorkspaceRuntime_.Session().History();
         const float localY = static_cast<float>(y) - panel.top - UiF(6.0f) + editHistoryScrollOffset_;
         const int index = static_cast<int>(std::floor(localY / UiF(30.0f)));
-        if (index >= 0 && static_cast<std::size_t>(index) < history.size() && editWorkspaceRuntime_.Session().JumpToHistory(static_cast<std::size_t>(index))) {
-            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-            RefreshEditSessionPreview();
-            UpdateEditorControlTexts();
-            UpdateToolbarState();
-            UpdateTitle();
+        if (index >= 0 && static_cast<std::size_t>(index) < history.size() &&
+            PrepareEditorHistoryNavigation() && editWorkspaceRuntime_.Session().JumpToHistory(static_cast<std::size_t>(index))) {
+            RefreshEditSessionAfterHistoryNavigation();
         }
         const RECT dirty{static_cast<LONG>(std::floor(panel.left)), static_cast<LONG>(std::floor(panel.top)),
             static_cast<LONG>(std::ceil(panel.right)), static_cast<LONG>(std::ceil(panel.bottom))};
@@ -374,4 +381,134 @@
             return r.right > r.left && r.bottom > r.top && fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
         };
         return in(EditorToolRailAnimatedRect()) || in(EditorOptionPanelRect()) || in(EditorHistoryPanelRect()) || in(ToolbarPanelRect());
+    }
+
+    struct EditorCardHeaderHit {
+        std::wstring title;
+        int cardIndex = -1;
+    };
+
+    EditorCardHeaderHit HitTestEditorCardHeader(float x, float y) const {
+        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None) {
+            return {};
+        }
+        const D2D1_RECT_F optionPanel = EditorOptionPanelRect();
+        if (optionPanel.right <= optionPanel.left || optionPanel.bottom <= optionPanel.top) return {};
+        if (y < optionPanel.top + UiF(40.0f) || y > optionPanel.bottom) return {};
+
+        const auto content = CurrentEditorShellLayout().inspectorContent;
+        const float ox = content.left;
+        const float width = std::max(1.0f, content.right - content.left);
+        if (x < ox || x > ox + width) return {};
+
+        float oy = content.top + UiF(44.0f);
+        const float cardPadY = UiF(8.0f);
+        const float headerH = UiF(20.0f);
+        const float headerGap = UiF(6.0f);
+        const float rowH = UiF(kButtonSize);
+        const float rowGap = UiF(6.0f);
+        const float cardGap = UiF(12.0f);
+
+        struct CardSpec { const wchar_t* title; int rows; };
+        std::vector<CardSpec> cards;
+        if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
+            cards = {{L"基础光影", 4}, {L"白平衡", 2}, {L"饱和度", 2}, {L"高级色彩 (HSL)", 3}, {L"效果 (Effects)", 5}};
+        } else if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
+            cards = {{L"功能开关", 1}, {L"优化参数", 4}};
+        } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+            cards = {{L"裁剪比例", 1}, {L"目标尺寸 (像素)", 1}};
+        } else if (editActiveTool_ == fasticc::EditTool::Mask) {
+            cards = {{L"取样设置", 2}, {L"微调参数", 3}};
+        } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
+            cards = {{L"标注工具", 1}, {L"遮盖样式与颜色", 1}};
+            if (redactTool_ == fasticc::RedactToolKind::Brush && !editorAnnotationMoveMode_) {
+                cards.push_back({L"画笔大小", 1});
+            }
+        }
+
+        for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
+            const float cardHeight = cardPadY * 2.0f + headerH + headerGap +
+                static_cast<float>(cards[i].rows) * rowH +
+                static_cast<float>(std::max(0, cards[i].rows - 1)) * rowGap;
+            const D2D1_RECT_F tR = D2D1::RectF(ox, oy, ox + width, oy + cardPadY + headerH + headerGap);
+            if (x >= tR.left && x <= tR.right && y >= tR.top && y <= tR.bottom) {
+                return {cards[i].title, i};
+            }
+            oy += cardHeight + cardGap;
+        }
+        return {};
+    }
+
+    bool ResetEditorCardParameters(const std::wstring& title) {
+        if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
+        auto& session = editWorkspaceRuntime_.Session();
+        auto& state = session.State();
+
+        if (title == L"基础光影") {
+            state.color.exposureEv = 0.0f;
+            state.color.contrast = 0.0f;
+            state.color.highlights = 0.0f;
+            state.color.shadows = 0.0f;
+            session.Checkpoint(L"重置基础光影");
+        } else if (title == L"白平衡") {
+            state.color.temperature = 0.0f;
+            state.color.tint = 0.0f;
+            session.Checkpoint(L"重置白平衡");
+        } else if (title == L"饱和度") {
+            state.color.vibrance = 0.0f;
+            state.color.saturation = 0.0f;
+            session.Checkpoint(L"重置饱和度");
+        } else if (title == L"高级色彩 (HSL)") {
+            state.color.hslHueDegrees = 0.0f;
+            state.color.hslSaturation = 0.0f;
+            state.color.hslLightness = 0.0f;
+            session.Checkpoint(L"重置高级色彩");
+        } else if (title == L"效果 (Effects)") {
+            state.color.texture = 0.0f;
+            state.color.clarity = 0.0f;
+            state.color.dehaze = 0.0f;
+            state.color.vignette = 0.0f;
+            state.color.grain = 0.0f;
+            session.Checkpoint(L"重置效果");
+        } else if (title == L"优化参数") {
+            state.autoOptimize.strength = 0.80f;
+            state.autoOptimize.luminanceStrength = 1.0f;
+            state.autoOptimize.colorStrength = 1.0f;
+            state.autoOptimize.intent = fasticc::AutoOptimizeIntent{state.autoOptimize.enabled, 0.80f, 1.0f, 1.0f};
+            state.autoOptimize.intentValid = true;
+            session.Checkpoint(L"重置优化参数");
+        } else if (title == L"裁剪比例") {
+            cropAspectPreset_ = CropAspectPreset::Free;
+            cropAspectLock_ = false;
+            SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
+            if (currentImage_) {
+                cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                UpdateCropDimensionsDisplay();
+                InvalidateImageViewport();
+            }
+        } else if (title == L"目标尺寸 (像素)") {
+            if (currentImage_) {
+                cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                UpdateCropDimensionsDisplay();
+                InvalidateImageViewport();
+            }
+        } else if (title == L"取样设置" || title == L"微调参数") {
+            fasticc::ClearSessionMasks(session.State());
+            session.Checkpoint(L"恢复全部抠像");
+            InitializeEditorMaskTool();
+        } else if (title == L"画笔大小") {
+            SetRedactBrushDiameterPercent(60);
+        } else {
+            return false;
+        }
+
+        dirty_ = session.HasUnsavedChanges();
+        RefreshEditSessionPreview();
+        UpdateEditorControlTexts();
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
     }

@@ -92,6 +92,53 @@ int main(){
     assert(!s.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
     assert(s.QualityIntent()[0]==fasticc::CompareQualityIntent::NativeRequired);
 
+    {
+        fasticc::CompareSessionRuntime delivery;
+        const auto failed=delivery.BeginUpgradeRequest(0u,L"delivery.jpg");
+        delivery.SetActualSizePending(0u,true);
+        assert(delivery.RecordUpgradeDeliveryFailure(0u,failed.ticket));
+        assert(delivery.SettleUpgradeDeliveryFailure(0u));
+        assert(delivery.UpgradeState()[0]==fasticc::CompareUpgradeState::Failed &&
+               !delivery.ActualSizePending()[0]);
+        assert(!delivery.SettleUpgradeDeliveryFailure(0u));
+    }
+
+    // A role swap cancels old tickets without discarding the per-pane Native /
+    // 1:1 request. The request follows the business state into its new slot.
+    {
+        fasticc::CompareSessionRuntime swap;
+        fasticc::ImageLoadSource firstSource;
+        firstSource.kind=fasticc::ImageLoadSourceKind::File;
+        firstSource.path=L"first.jpg";
+        fasticc::ImageLoadSource secondSource;
+        secondSource.kind=fasticc::ImageLoadSourceKind::File;
+        secondSource.path=L"second.jpg";
+        fasticc::FileIdentityRecord firstIdentity{};
+        firstIdentity.valid=true; firstIdentity.fileSize=10u;
+        firstIdentity.hasStableFileId=true; firstIdentity.volumeSerialNumber=1u;
+        firstIdentity.fileIndex=1u;
+        fasticc::FileIdentityRecord secondIdentity=firstIdentity;
+        secondIdentity.fileIndex=2u;
+        swap.CommitPaneSource(0u,std::make_shared<fasticc::DecodedImage>(),firstSource,firstIdentity);
+        swap.CommitPaneSource(1u,std::make_shared<fasticc::DecodedImage>(),secondSource,secondIdentity);
+        swap.SetQualityIntent(0u,fasticc::CompareQualityIntent::NativeRequired);
+        swap.SetQualityIntent(1u,fasticc::CompareQualityIntent::NativePreferred);
+        swap.SetActualSizePending(0u,true);
+        swap.SetActualSizePending(1u,false);
+        const auto oldUpgrade=swap.BeginUpgradeRequest(0u,L"first.jpg");
+        swap.SetUpgradeState(0u,fasticc::CompareUpgradeState::Decoding);
+        swap.InvalidateLoadAndUpgradeForSwap(0u);
+        swap.InvalidateLoadAndUpgradeForSwap(1u);
+        swap.SwapPaneBusinessState(0u,1u);
+        assert(!swap.CanCommitUpgrade(0u,oldUpgrade.generation,oldUpgrade.ticket));
+        assert(swap.PanePath()[0]==L"second.jpg" && swap.PanePath()[1]==L"first.jpg");
+        assert(swap.QualityIntent()[0]==fasticc::CompareQualityIntent::NativePreferred &&
+               swap.QualityIntent()[1]==fasticc::CompareQualityIntent::NativeRequired);
+        assert(!swap.ActualSizePending()[0] && swap.ActualSizePending()[1]);
+        assert(swap.UpgradeState()[0]==fasticc::CompareUpgradeState::Idle &&
+               swap.UpgradeState()[1]==fasticc::CompareUpgradeState::Idle);
+    }
+
     const auto snapshot=s.SnapshotPane(0u);
     assert(snapshot.path==L"a.jpg" && snapshot.fileBytes==1234u);
 

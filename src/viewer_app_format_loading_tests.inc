@@ -555,11 +555,16 @@ int RunControlledFormatLoadingTests() {
         boundedPixels && boundedIdentityStable;
     const bool nativeSuccess = SUCCEEDED(nativeHr) && nativePixels;
     const bool animated = bounded && (bounded->IsAnimated() || bounded->animationSource);
+    const bool boundedRawReuseDenied = bounded && bounded->fromRawPreview &&
+        boundedAuthority != fasticc::RawPreviewAuthority::ValidatedEmbedded &&
+        boundedAuthority != fasticc::RawPreviewAuthority::ValidatedLibRaw;
     const bool cpuSuccess = boundedSuccess && cpuStore && (cpuLookup || viewportLookup);
     const bool viewportExpected = boundedSuccess && !animated;
-    const bool viewportSuccess = !viewportExpected || viewportLookup;
+    const bool viewportSuccess = boundedRawReuseDenied ? !viewportLookup :
+        (!viewportExpected || viewportLookup);
     const bool gpuExpected = boundedSuccess && renderTargetAvailable;
-    const bool gpuSuccess = !gpuExpected || (gpuStore && gpuLookup);
+    const bool gpuSuccess = boundedRawReuseDenied ? !gpuLookup :
+        (!gpuExpected || (gpuStore && gpuLookup));
     const bool nativeExpected = boundedSuccess;
     const bool nativeCacheApplicable = nativeStatic || nativeAnimatedComplete || nativeRawPreview;
     const bool nativeCacheSuccess = !nativeSuccess ||
@@ -852,6 +857,7 @@ int RunControlledFormatLoadingTests() {
          << "    \"store\": " << (cpuStore ? "true" : "false") << ",\n"
          << "    \"lookup\": " << (cpuLookup ? "true" : "false") << ",\n"
          << "    \"viewportLookup\": " << (viewportLookup ? "true" : "false") << ",\n"
+         << "    \"rawReuseDenied\": " << (boundedRawReuseDenied ? "true" : "false") << ",\n"
          << "    \"gpuStore\": " << (gpuStore ? "true" : "false") << ",\n"
          << "    \"gpuLookup\": " << (gpuLookup ? "true" : "false") << ",\n"
          << "    \"renderTarget\": " << (renderTargetAvailable ? "true" : "false") << "\n"
@@ -1007,20 +1013,12 @@ int RunControlledNativeNavigationTests() {
     FinalizeDeferredBrowseView();
     check(fitMode_ && panX_==0.0f && panY_==0.0f,L"target bitmap swap applies forced fast Fit once");
     const bool rememberedPreference=settings_.rememberZoomMode;
-    const bool priorLock=normalViewLockActive_;
-    normalViewLockActive_=true;fitMode_=false;actualZoom_=12.0f;zoomTarget_=actualZoom_;
-    panX_=37.0f;panY_=-21.0f;currentImageMatchesSource_=false;
-    ResetViewForNewImage(false);currentImageMatchesSource_=true;ApplyConfiguredInitialView();
-    const float lockedPanX=panX_,lockedPanY=panY_,lockedZoom=actualZoom_;
-    FinalizeDeferredBrowseView();
-    check(panX_==lockedPanX && panY_==lockedPanY && actualZoom_==lockedZoom,
-        L"target swap preserves the restored locked view position and scale");
-    normalViewLockActive_=false;settings_.rememberZoomMode=true;fitMode_=false;actualZoom_=1.2f;
+    settings_.rememberZoomMode=true;fitMode_=false;actualZoom_=1.2f;
     zoomAnimating_=true;zoomAnimTargetFit_=false;zoomAnimTargetScale_=1.8f;currentImageMatchesSource_=false;
     ResetViewForNewImage(false);currentImageMatchesSource_=true;FinalizeDeferredBrowseView();
     check(!fitMode_ && actualZoom_==1.8f && panX_==0.0f && panY_==0.0f,
         L"navigation during zoom retains the requested target after bitmap swap");
-    normalViewLockActive_=priorLock;settings_.rememberZoomMode=rememberedPreference;
+    settings_.rememberZoomMode=rememberedPreference;
     fitMode_=true;actualZoom_=1.0f;zoomTarget_=actualZoom_;
     navigationAwaitingNewFrame_=false;navigationProcessFeedbackActive_=false;
     navigationVisualAckPending_=false;navigationTargetVisualAckPending_=false;

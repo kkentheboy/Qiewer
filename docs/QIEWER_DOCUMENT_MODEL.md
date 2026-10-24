@@ -8,6 +8,12 @@ a measured power-loss guarantee for the filesystem or storage hardware.
 
 Status: **Current**.
 
+The existing native PSD image-edit synchronizer preserves content-transform-only
+changes (scale, offset and rotation) in its image-layer dirty projection. Reading
+controls before export or Save Copy cannot erase that pending transform. Export
+uses the same retained document; Save Copy leaves the source session dirty until
+an explicit original save or Undo, and never checkpoints the original implicitly.
+
 Standalone batch format conversion exports retained-source copies. It does not
 create or change a DocumentSession, dirty state or Undo history, and does not
 silently export unsaved viewer edits. The selected disk source is the input.
@@ -92,6 +98,15 @@ dirty status. Strength changes compose those components, and the ordinary
 color, mask, annotation and crop pipeline still runs. Baseline/chroma replay
 inputs cannot reuse an artifact for the unmodified source.
 
+Entering workspace Mask prepares its pre-crop/pre-annotation baseline and working
+input through the same owner-qualified preview worker when Restore is requested.
+Those inputs travel with the existing preview token and are adopted only after
+the normal source, document, state and generation checks. Switching tools retires
+that work; no preview pixels become document authority. Workspace Annotation
+commits directly through this active Session, independently of the legacy quick
+Redact entry flag. Parameter-card reset keeps the UI scalars and render intent in
+agreement and obeys the existing mutation admission policy.
+
 SDK `Success`, `Unavailable`, `Failed` and `Cancelled` remain typed through
 rendering and saving. An explicit degraded preview may preserve source pixels,
 but cannot populate successful artifacts or rendered-preview caches. Both
@@ -145,7 +160,10 @@ Quick crop retains the existing commit, cancel and exit handlers. Full editor co
 promotion. `ViewerApp` owns this discardable presentation choice, Inspector
 scroll and History visibility; none of them replaces Session dirty/history or
 the runtime/save ticket. Promotion reuses the same source, Session and history
-and is rejected while a commit owns the workspace. The retired O shortcut and
+and is rejected while a commit owns the workspace. File-backed promotion requires
+matching captured source identities. Missing or changed identity refuses the
+transition while retaining edits/history; a pathname cannot authenticate old pixels.
+Fresh production quick-edit admission also requires an accepted source identity. The retired O shortcut and
 automatic one-shot optimization flow are absent; the Full Auto Optimize tool
 keeps its JPEG/PNG eligibility and common Session/save ownership.
 
@@ -230,9 +248,28 @@ uses only the trusted transaction's committed primary identity; companion
 versions remain unchanged. Save completion settles output/checkpoint obligations
 before retiring a stale continuation. Conversion/compression retain legitimate
 disk Undo checkpoints; a retained source needs replacement-only Undo and no
-pure-recycle backup. Split's current success choices retain the original and
-either open the first slice or stay on the source. The historical recycle setting
-remains persisted but disabled while the capability is unavailable.
+pure-recycle backup. Split asks before task admission: keep the source and export,
+remove the source and export, or cancel. Closing/Esc/cancel publishes nothing and
+keeps the Split session. The removal choice applies only after complete successful
+nonempty publication: the existing delete worker protects the captured slice
+objects, creates the existing independent durable Undo checkpoint, then removes
+the exact captured source through FileCommitTransaction::DeleteOwnedFile. It
+does not expand RAW/JPEG companions or use Windows Recycle Bin. The existing
+deleted-asset Undo restores the original without consuming slices. Successful,
+acknowledged Split removal has session-only Undo: normal close may consume its
+owned checkpoint/map only while every captured slice remains the accepted version
+under protected handles. Empty `.qiewer_undo` directories are removed nonrecursively.
+History eviction retains this checkpoint under the existing close owner, without
+creating a false recovery note. Starting Undo revokes close-consumption authority;
+unknown, failed, stale, interrupted or externally changed results remain recovery
+data. Only the
+originating current view opens the identity-checked first slice after removal.
+Load generation, content revision and displayed source identity must still match,
+and the source-replacement policy must allow navigation. Newer edits or another
+workspace retain their UI state rather than being cleared by a late completion.
+Failure/empty/partial/stale completion retains the source. This explicit user
+choice supersedes T05's prohibition of this alternative for Split only. The
+historical native-recycle setting remains persisted but disabled.
 
 Current Final HEAD has:
 
@@ -413,6 +450,15 @@ Session history moves to S2 through its existing Undo handler; completion must
 mark S1 saved without resetting S2. Quality results and stale source/native
 requests cannot establish dirty state or replace the Session projection.
 
+In Full-editor Mask, the first Undo/Redo/history-selection action while a sample
+is pending cancels that sample only, invalidating the existing Chroma generation
+without moving DocumentSession history. A later committed history navigation
+retires Mask's working, baseline and distance/preview inputs; the existing
+owner-qualified preview worker prepares them again for the accepted Session
+state. The selected tool/polarity remain presentation state, and late work cannot
+restore the discarded sample or old working pixels. Undo remains available to
+cancel a pending sample even when the Session has no earlier checkpoint.
+
 ## 9. Unsupported/fallback rule
 
 Auto Optimize exposes immutable typed component results. The mutable bool
@@ -489,7 +535,9 @@ On normal application close, accepted clean ordinary in-place commits may retire
 their session Undo copies. The existing checkpoint owner retains publication and
 acceptance facts after UI-history eviction; physical cleanup protects and verifies
 the final committed output and the owned checkpoint/map. Unaccepted, uncertain,
-externally changed and deleted-file recovery remains available across close.
+externally changed and unresolved deleted-file recovery remains available across
+close. The explicitly accepted session-only Split Undo follows the all-slices
+close condition above; it does not grant permission to sweep old recovery folders.
 The current application recovery menu projects read-only discovered mappings onto
 the existing Undo executor after explicit user intent. It is not a second Session,
 history or persistent-document owner.
@@ -497,3 +545,16 @@ history or persistent-document owner.
 PSD/PSB 属性控件的格式化显示不能回写成用户未请求的编辑：原始字号
 显示未变化时保留文档完整精度，实际输入变化才进入原文字编辑路径。
 CMYK 文字像素编辑继续安全拒绝；仅层名编辑使用原层数据保存。
+
+Recovery classification distinguishes durable prepared intent whose original still
+matches at its source from an original moved into recovery. Missing staging alone
+cannot imply source loss. When discovery merges a map and journal, explicit restore
+protects, reads and validates both captured artifacts before publishing without
+overwrite, then cleans only those owned mapping/journal objects. Recovery pixels
+remain available for explicit identity-bound cleanup. A successful rollback attempts
+to remove its own journal and reports any cleanup failure.
+
+AI adjustment/isolation/export visibility includes every ancestor. Missing, cyclic
+or out-of-range parent chains fail closed; a hidden group cannot schedule isolated
+rendering for a visible-marked child. Index adoption remains before editable-element
+admission in the existing UI, without a second action history.

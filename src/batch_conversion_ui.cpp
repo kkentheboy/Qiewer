@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <condition_variable>
 #include <cwctype>
@@ -120,6 +121,8 @@ enum class UiEventKind : std::uint8_t {
 
 struct UiEvent {
     UiEventKind kind = UiEventKind::WorkerFinished;
+    // Cancellation is carried as state, never inferred from a localized error.
+    bool cancelled = false;
     std::uint64_t runId = 0u;
     std::uint64_t rowId = 0u;
     BatchConversionPreview preview{};
@@ -310,9 +313,10 @@ bool ParseUnsigned(const std::wstring& text, std::uint32_t& value, bool allowZer
         return false;
     }
     wchar_t* end = nullptr;
+    errno = 0;
     const unsigned long parsed = std::wcstoul(text.c_str(), &end, 10);
     while (end && *end && std::iswspace(*end)) ++end;
-    if (!end || end == text.c_str() || *end != L'\0' ||
+    if (errno == ERANGE || !end || end == text.c_str() || *end != L'\0' ||
         parsed > std::numeric_limits<std::uint32_t>::max()) return false;
     if (!allowZero && parsed == 0u) return false;
     value = static_cast<std::uint32_t>(parsed);
@@ -320,19 +324,26 @@ bool ParseUnsigned(const std::wstring& text, std::uint32_t& value, bool allowZer
 }
 
 bool ReadOptions(const DialogState& state, BatchConversionOptions& options, std::wstring* error) {
+    if (error) error->clear();
     if (state.options.psdAutoExport) {
         options = state.options;
         return true;
     }
+    options = state.options;
     options.format = SelectedFormat(state);
+    bool valid = true;
+    const auto setError = [&](const wchar_t* message) {
+        if (error && error->empty()) *error = message;
+        valid = false;
+    };
     const std::wstring qualityText = WindowText(state.qualityEdit);
     if (options.format == BatchConversionFormat::Jpeg) {
         std::uint32_t quality = 0u;
         if (!ParseUnsigned(qualityText, quality, false) || quality < 1u || quality > 100u) {
-            if (error) *error = L"JPG 质量必须是 1 到 100 之间的整数。";
-            return false;
+            setError(L"JPG 质量必须是 1 到 100 之间的整数。");
+        } else {
+            options.quality = static_cast<int>(quality);
         }
-        options.quality = static_cast<int>(quality);
     } else {
         // PNG/BMP/TIFF use their lossless/default encoder settings.  Keep a
         // sane value in the transport struct while ignoring an irrelevant,
@@ -341,20 +352,18 @@ bool ReadOptions(const DialogState& state, BatchConversionOptions& options, std:
     }
     std::uint32_t maxLongEdge = 0u;
     if (!ParseUnsigned(WindowText(state.maxLongEdgeEdit), maxLongEdge, true)) {
-        if (error) *error = L"最长边必须是非负整数，0 表示保留原尺寸。";
-        return false;
+        setError(L"最长边必须是非负整数，0 表示保留原尺寸。");
+    } else if (maxLongEdge > 1000000u) {
+        setError(L"最长边不能超过 1000000 像素。");
+    } else {
+        options.maxLongEdge = maxLongEdge;
     }
-    if (maxLongEdge > 1000000u) {
-        if (error) *error = L"最长边不能超过 1000000 像素。";
-        return false;
-    }
-    options.maxLongEdge = maxLongEdge;
     options.outputDirectory = WindowText(state.outputDirectoryEdit);
     while (!options.outputDirectory.empty() &&
            (options.outputDirectory.back() == L' ' || options.outputDirectory.back() == L'\t')) {
         options.outputDirectory.pop_back();
     }
-    return true;
+    return valid;
 }
 
 std::wstring StageText(const BatchRow& row) {
@@ -1116,6 +1125,7 @@ void RunWorker(DialogState* state, std::uint64_t runId, WorkerMode mode,
             }
             UiEvent completed;
             completed.kind = UiEventKind::InspectCompleted;
+            completed.cancelled = shouldCancel();
             completed.runId = runId;
             completed.rowId = task.rowId;
             completed.preview = std::move(preview);
@@ -1240,7 +1250,16 @@ void DrainEvents(DialogState& state) {
                 UpdateListItem(state, index);
                 break;
             case UiEventKind::InspectCompleted:
-                ApplyPreview(state, *row, std::move(event.preview));
+                if (event.cancelled) {
+                    DestroyPreview(event.preview);
+                    if (row->stage != RowStage::Completed && row->stage != RowStage::Failed &&
+                        row->stage != RowStage::Cancelled) {
+                        row->stage = RowStage::Cancelled;
+                        ++state.progressCompleted;
+                    }
+                } else {
+                    ApplyPreview(state, *row, std::move(event.preview));
+                }
                 UpdateListItem(state, index);
                 break;
             case UiEventKind::ConvertStarted:
@@ -1362,7 +1381,7 @@ void InvalidateTargetResults(DialogState& state) {
 void HandleOptionChange(DialogState& state) {
     if (state.suppressOptionChange || state.workerBusy) return;
     BatchConversionOptions next;
-    if (!ReadOptions(state, next, nullptr)) return;
+    (void)ReadOptions(state, next, nullptr);
     const bool changed = next.format != state.options.format || next.quality != state.options.quality ||
         next.maxLongEdge != state.options.maxLongEdge ||
         next.outputDirectory != state.options.outputDirectory;
@@ -1375,11 +1394,16 @@ void StartConversion(DialogState& state) {
     if (state.workerBusy || state.rows.empty()) return;
     BatchConversionOptions options;
     std::wstring error;
-    if (!ReadOptions(state, options, &error)) {
+    const bool valid = ReadOptions(state, options, &error);
+    const bool changed = options.format != state.options.format || options.quality != state.options.quality ||
+        options.maxLongEdge != state.options.maxLongEdge ||
+        options.outputDirectory != state.options.outputDirectory;
+    state.options = options;
+    if (changed) InvalidateTargetResults(state);
+    if (!valid) {
         MessageBoxW(state.hwnd, error.c_str(), L"批量格式转换", MB_OK | MB_ICONWARNING);
         return;
     }
-    state.options = std::move(options);
     std::vector<WorkerTask> tasks;
     for (const auto& row : state.rows) {
         if (row.stage == RowStage::Completed) continue;

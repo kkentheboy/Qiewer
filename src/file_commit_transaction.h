@@ -139,6 +139,13 @@ public:
         const std::wstring& committedPath,
         const FileIdentityRecord& expectedCommitted) noexcept;
 
+    // Split removal has multiple committed outputs. Keep every captured output
+    // protected while consuming its session-only checkpoint at normal close.
+    static bool RetireCommittedUndoCheckpoint(
+        const std::wstring& backup,
+        const FileIdentityRecord& expectedCheckpoint,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>& committedOutputs) noexcept;
+
     static FileCommitPublishResult ReplaceSource(
         const std::wstring& source,
         const std::wstring& stagedPath,

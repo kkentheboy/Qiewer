@@ -3,11 +3,13 @@
 #include "ai_element_model.h"
 #include "ai_neutral_document_adapter.h"
 #include "ai_neutral_normalizer.h"
+#include "ai_pdfium_runtime.h"
 
 #include <windows.h>
 #include <objbase.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -424,6 +427,31 @@ bool CheckNeutralModel() {
     return true;
 }
 
+bool CheckPdfiumExecutionLock() {
+    std::atomic<bool> start{false};
+    std::atomic<int> active{0};
+    std::atomic<bool> overlap{false};
+    const auto run = [&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        for (int i = 0; i != 64; ++i) {
+            qiewer::aiedit::detail::PdfiumExecutionGuard outer;
+            // Nested document helpers must be able to share the same execution
+            // scope without weakening the cross-document exclusion.
+            qiewer::aiedit::detail::PdfiumExecutionGuard nested;
+            if (active.fetch_add(1, std::memory_order_acq_rel) != 0)
+                overlap.store(true, std::memory_order_release);
+            Sleep(0);
+            active.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+    std::thread first(run);
+    std::thread second(run);
+    start.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+    return !overlap.load(std::memory_order_acquire);
+}
+
 } // namespace
 
 int main() {
@@ -442,6 +470,7 @@ int main() {
     ok = ok && adjustment.IsIdentity();
     adjustment.saturation = 0.5f;
     ok = ok && !adjustment.IsIdentity();
+    ok = ok && CheckPdfiumExecutionLock();
     ok = ok && CheckNeutralModel();
     ok = ok && CheckAiExportSafety();
 

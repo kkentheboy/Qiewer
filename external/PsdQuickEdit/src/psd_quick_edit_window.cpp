@@ -1383,6 +1383,10 @@ void InvalidateFastInteractionBackdrop();
 void ReleasePreviewD2DTarget();
 void SelectFontInCombo(const std::wstring& ps);
 int PsdSaveMessageBox(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type);
+bool PsdControlledGuiValidationMode() noexcept;
+bool ReadPsdControlledEnvironment(const wchar_t* name, std::wstring& out);
+bool ReadControlledRenderExportTarget(
+    std::filesystem::path& out, unsigned int& filterIndex);
 
 enum class UnifiedLayerKind {
     Text,
@@ -6136,22 +6140,25 @@ bool ConfirmPsdOutputTarget(const std::filesystem::path& target,
     const DWORD attributes = GetFileAttributesW(target.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD code = GetLastError();
-        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
-        MessageBoxW(g_hwnd, L"无法确认导出目标状态。", L"PSD 编辑", MB_OK | MB_ICONERROR);
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+            expected = {};
+            return true;
+        }
+        PsdSaveMessageBox(g_hwnd, L"无法确认导出目标状态。", L"PSD 编辑", MB_OK | MB_ICONERROR);
         return false;
     }
     if (!expected.valid || !expected.hasStableFileId) {
-        MessageBoxW(g_hwnd, L"无法确认覆盖目标身份。", L"PSD 编辑", MB_OK | MB_ICONERROR);
+        PsdSaveMessageBox(g_hwnd, L"无法确认覆盖目标身份。", L"PSD 编辑", MB_OK | MB_ICONERROR);
         return false;
     }
     const auto currentSource = fasticc::QueryFileIdentity(g_openPath, false);
     if (currentSource.valid && currentSource.hasStableFileId &&
         currentSource.volumeSerialNumber == expected.volumeSerialNumber && currentSource.fileIndex == expected.fileIndex) {
-        MessageBoxW(g_hwnd, L"导出或另存副本不能覆盖源文件及其物理别名，请使用保存原文档。", L"PSD 编辑", MB_OK | MB_ICONWARNING);
+        PsdSaveMessageBox(g_hwnd, L"导出或另存副本不能覆盖源文件及其物理别名，请使用保存原文档。", L"PSD 编辑", MB_OK | MB_ICONWARNING);
         return false;
     }
     const auto message = L"确定覆盖以下最终目标吗？\n\n" + target.wstring();
-    return MessageBoxW(g_hwnd, message.c_str(), L"确认覆盖", MB_YESNO | MB_ICONWARNING) == IDYES;
+    return PsdSaveMessageBox(g_hwnd, message.c_str(), L"确认覆盖", MB_YESNO | MB_ICONWARNING) == IDYES;
 }
 
 void ExportImageModulePreview() {
@@ -6175,11 +6182,11 @@ void ExportImageModulePreview() {
             ii.opacity != 255 || ii.clipping != 0) complex = true;
     }
     if (!any) {
-        MessageBoxW(g_hwnd, L"当前没有文字修改或图像替换需要渲染导出。", L"渲染导出", MB_OK | MB_ICONINFORMATION);
+        PsdSaveMessageBox(g_hwnd, L"当前没有文字修改或图像替换需要渲染导出。", L"渲染导出", MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (complex) {
-        const int result = MessageBoxW(g_hwnd,
+        const int result = PsdSaveMessageBox(g_hwnd,
             L"当前修改图层包含 Photoshop 图层效果/蒙版/混合属性。\n\n"
             L"导出功能会输出“当前预览渲染”，不会复刻 Photoshop 的完整 FX renderer。\n"
             L"PSD 另存本身仍会保留这些图层数据。\n\n继续导出预览图吗？",
@@ -6190,7 +6197,7 @@ void ExportImageModulePreview() {
     std::string note;
     auto full = NativeImagePreviewBase(note);
     if (!full) {
-        MessageBoxW(g_hwnd,
+        PsdSaveMessageBox(g_hwnd,
             (L"无法生成包含当前文字修改的 PSD 复合预览：\n" + Utf8ToWide(note)).c_str(),
             L"渲染导出", MB_OK | MB_ICONERROR);
         return;
@@ -6198,23 +6205,39 @@ void ExportImageModulePreview() {
     CompositeImageEditsInto(*full);
 
     std::filesystem::path src(g_openPath);
-    std::wstring initial = (src.parent_path() / (src.stem().wstring() + L"_render.png")).wstring();
-    wchar_t fileBuf[32768]{};
-    wcsncpy_s(fileBuf, initial.c_str(), _TRUNCATE);
-    const wchar_t* filter =
-        L"PNG 图像 (*.png)\0*.png\0"
-        L"JPEG 图像 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0"
-        L"TIFF 图像 (*.tif;*.tiff)\0*.tif;*.tiff\0\0";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    ofn.lpstrDefExt = L"png";
-    if (!GetSaveFileNameW(&ofn)) return;
-    const auto exportPath = qiewer::psdedit::detail::NormalizePreviewExportPath(fileBuf, ofn.nFilterIndex);
+    std::filesystem::path exportPath;
+    unsigned int exportFilterIndex = 0u;
+    const bool controlledExport = ReadControlledRenderExportTarget(
+        exportPath, exportFilterIndex);
+    if (controlledExport) {
+        // The controlled sequence supplies a project-local destination while
+        // still entering this production export button and publishing through
+        // the same staged output path. An empty path means the controlled
+        // configuration was rejected or the test intentionally cancelled.
+        if (exportPath.empty()) return;
+        exportPath = qiewer::psdedit::detail::NormalizePreviewExportPath(
+            exportPath, exportFilterIndex);
+    } else {
+        std::wstring initial = (src.parent_path() / (src.stem().wstring() + L"_render.png")).wstring();
+        wchar_t fileBuf[32768]{};
+        wcsncpy_s(fileBuf, initial.c_str(), _TRUNCATE);
+        const wchar_t* filter =
+            L"PNG 图像 (*.png)\0*.png\0"
+            L"JPEG 图像 (*.jpg;*.jpeg)\0*.jpg;*.jpeg\0"
+            L"TIFF 图像 (*.tif;*.tiff)\0*.tif;*.tiff\0\0";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_hwnd;
+        ofn.lpstrFilter = filter;
+        ofn.lpstrFile = fileBuf;
+        ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        ofn.lpstrDefExt = L"png";
+        if (!GetSaveFileNameW(&ofn)) return;
+        exportFilterIndex = ofn.nFilterIndex;
+        exportPath = qiewer::psdedit::detail::NormalizePreviewExportPath(
+            fileBuf, exportFilterIndex);
+    }
     fasticc::FileIdentityRecord targetIdentity{};
     if (!ConfirmPsdOutputTarget(exportPath, targetIdentity)) return;
     try {
@@ -6226,10 +6249,28 @@ void ExportImageModulePreview() {
         }
         const auto commit = stage.Publish(exportPath, targetIdentity.valid ? &targetIdentity : nullptr);
         if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
+        if (controlledExport) {
+            const auto rendered = LoadReplacementImageWic(exportPath);
+            if (rendered.width != full->width || rendered.height != full->height ||
+                rendered.rgba.empty()) {
+                throw std::runtime_error("Controlled PSD render export did not reopen as a complete image.");
+            }
+            std::error_code sizeError;
+            const auto bytes = std::filesystem::file_size(exportPath, sizeError);
+            if (sizeError || bytes == 0u) {
+                throw std::runtime_error("Controlled PSD render export has no published bytes.");
+            }
+            fasticc::AppendDiagnosticLog(
+                L"PSD_CONTROLLED_RENDER_EXPORT",
+                L"path=" + exportPath.wstring() + L" width=" +
+                    std::to_wstring(rendered.width) + L" height=" +
+                    std::to_wstring(rendered.height) + L" bytes=" +
+                    std::to_wstring(bytes));
+        }
         SetPsdOperationStatus(L"渲染导出完成：" + exportPath.wstring());
     } catch (const std::exception& e) {
-        MessageBoxW(g_hwnd, (L"导出失败：\n" + Utf8ToWide(e.what())).c_str(),
-                    L"渲染导出", MB_OK | MB_ICONERROR);
+        PsdSaveMessageBox(g_hwnd, (L"导出失败：\n" + Utf8ToWide(e.what())).c_str(),
+            L"渲染导出", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -6244,7 +6285,7 @@ void StoreCurrentImageEdits() {
     }
     const int mode = static_cast<int>(SendMessageW(g_imageFitCombo, CB_GETCURSEL, 0, 0));
     if (mode >= 0 && mode <= static_cast<int>(ImageFitMode::Center)) ii.fitMode = static_cast<ImageFitMode>(mode);
-    ii.dirty = ii.nameChanged || ii.sourceImage != nullptr || ImageContainerChanged(ii);
+    ii.dirty = ii.nameChanged || ii.sourceImage != nullptr || ImageContainerChanged(ii) || ImageContentTransformChanged(ii);
     if (ii.smartObjectEmbedded && !ii.smartObjectId.empty() && ii.sourceImage) {
         PropagateSharedSmartObjectEditState(
             static_cast<size_t>(g_selectedImageLayer), false);
@@ -7062,6 +7103,14 @@ bool ReadControlledSaveAsTarget(std::wstring& out) {
     out.clear();
     if (!g_controlledSaveSequenceActive || !PsdControlledGuiValidationMode()) return false;
 
+    std::wstring cancel;
+    if (ReadPsdControlledEnvironment(L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL", cancel) &&
+        cancel == L"1") {
+        fasticc::AppendDiagnosticLog(
+            L"PSD_CONTROLLED_SAVE_CANCEL", L"save-copy dialog returned cancel");
+        return true;
+    }
+
     std::wstring rootText;
     std::wstring targetText;
     if (!ReadPsdControlledEnvironment(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText) ||
@@ -7097,6 +7146,62 @@ bool ReadControlledSaveAsTarget(std::wstring& out) {
             g_hwnd,
             L"受控 PSD 保存目标路径无法解析。",
             L"PSD 保存测试配置错误",
+            MB_OK | MB_ICONERROR);
+    }
+    return true;
+}
+
+bool ReadControlledRenderExportTarget(
+    std::filesystem::path& out, unsigned int& filterIndex) {
+    out.clear();
+    filterIndex = 0u;
+    if (!g_controlledSaveSequenceActive || !PsdControlledGuiValidationMode()) return false;
+
+    std::wstring rootText;
+    std::wstring targetText;
+    if (!ReadPsdControlledEnvironment(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText) ||
+        !ReadPsdControlledEnvironment(
+            L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH", targetText)) {
+        PsdSaveMessageBox(
+            g_hwnd,
+            L"受控 PSD 渲染导出缺少测试根目录或导出目标。",
+            L"PSD 渲染导出测试配置错误",
+            MB_OK | MB_ICONERROR);
+        return true;
+    }
+
+    try {
+        const std::filesystem::path root = std::filesystem::path(rootText).lexically_normal();
+        const std::filesystem::path target = std::filesystem::path(targetText).lexically_normal();
+        const auto extension = Lower(target.extension().wstring());
+        const bool isPng = extension == L".png";
+        const bool isJpeg = extension == L".jpg" || extension == L".jpeg";
+        const bool isTiff = extension == L".tif" || extension == L".tiff";
+        const DWORD attributes = GetFileAttributesW(target.c_str());
+        const DWORD attributeError = attributes == INVALID_FILE_ATTRIBUTES
+            ? GetLastError() : ERROR_SUCCESS;
+        const bool targetMissing = attributes == INVALID_FILE_ATTRIBUTES &&
+            (attributeError == ERROR_FILE_NOT_FOUND || attributeError == ERROR_PATH_NOT_FOUND);
+        if (root.empty() || target.empty() ||
+            !_wcsicmp(root.c_str(), target.c_str()) ||
+            !PsdControlledPathInRoot(target, root) ||
+            (!isPng && !isJpeg && !isTiff) || !targetMissing) {
+            PsdSaveMessageBox(
+                g_hwnd,
+                L"受控 PSD 渲染导出目标必须是根目录内尚不存在的 PNG/JPEG/TIFF 文件。",
+                L"PSD 渲染导出测试配置错误",
+                MB_OK | MB_ICONERROR);
+            return true;
+        }
+        filterIndex = isJpeg ? 2u : (isTiff ? 3u : 1u);
+        out = target;
+        fasticc::AppendDiagnosticLog(
+            L"PSD_CONTROLLED_RENDER_EXPORT_TARGET", L"path=" + out.wstring());
+    } catch (...) {
+        PsdSaveMessageBox(
+            g_hwnd,
+            L"受控 PSD 渲染导出目标路径无法解析。",
+            L"PSD 渲染导出测试配置错误",
             MB_OK | MB_ICONERROR);
     }
     return true;
@@ -7254,6 +7359,10 @@ void SaveDocument() {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
         // The host receives the existing nonmodal save notification. Do not
         // add a second blocking success dialog after publication.
+        if (g_controlledSaveSequenceActive) {
+            fasticc::AppendDiagnosticLog(
+                L"PSD_CONTROLLED_SAVE_COPY", L"path=" + target.wstring());
+        }
         NotifyQuickEditSaved(false);
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
@@ -9738,6 +9847,7 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
     std::filesystem::path aliasPath;
     std::filesystem::path saveAsPath;
     std::filesystem::path externalPath;
+    std::filesystem::path renderExportPath;
     std::wstring initialText;
     std::wstring firstSavedText;
     std::wstring saveAsText;
@@ -9850,8 +9960,11 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
     aliasPath = makePath(L"alias");
     saveAsPath = makePath(L"save-as");
     externalPath = makePath(L"external");
+    renderExportPath = controlledRoot /
+        (L"qiewer-controlled-" + std::to_wstring(GetCurrentProcessId()) +
+         L"-" + std::to_wstring(GetTickCount64()) + L"-render.png");
     if (!pathAvailable(aliasPath) || !pathAvailable(saveAsPath) ||
-        !pathAvailable(externalPath)) {
+        !pathAvailable(externalPath) || !pathAvailable(renderExportPath)) {
         emitComplete(1, false);
         return static_cast<LRESULT>(-1);
     }
@@ -9902,6 +10015,13 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
         SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_PATH", nullptr);
         return sent;
     };
+    const auto sendSaveAsCancel = [&]() {
+        if (!SetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL", L"1")) return false;
+        const bool sent = sendCtrlS(true);
+        SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL", nullptr);
+        return sent;
+    };
     const auto sendCommand = [&](int id, HWND control) {
         if (!workspace || workspace != g_hwnd || !IsWindow(workspace)) return false;
         SendMessageW(
@@ -9910,6 +10030,15 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
             MAKEWPARAM(id, BN_CLICKED),
             reinterpret_cast<LPARAM>(control));
         return true;
+    };
+    const auto sendRenderExport = [&]() {
+        if (!SetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH", renderExportPath.c_str())) {
+            return false;
+        }
+        const bool sent = sendCommand(IDC_IMAGE_EXPORT_BUTTON, g_imageExportButton);
+        SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH", nullptr);
+        return sent;
     };
     const auto editAndConfirm = [&](const std::wstring& text) {
         if (!g_textEdit || !IsWindow(g_textEdit) || !g_textConfirmButton ||
@@ -10102,6 +10231,18 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
             if (!editAndConfirm(firstSavedText)) recordFailure(__LINE__);
         }
 
+        // Enter the native PSD render-export command with the real dirty
+        // document. The controlled destination only replaces the file-picker
+        // result; the production renderer, staged publish and WIC reopen all
+        // remain in the path under test.
+        if (!sendRenderExport()) recordFailure(__LINE__);
+        std::error_code renderSizeError;
+        const auto renderBytes = std::filesystem::file_size(renderExportPath, renderSizeError);
+        if (renderSizeError || renderBytes == 0u) recordFailure(__LINE__);
+        if (GetWindowTextString(g_infoLabel).find(renderExportPath.wstring()) == std::wstring::npos) {
+            recordFailure(__LINE__);
+        }
+
         // The first two operations exercise the production Ctrl+S path against
         // the controlled source copy and use the committed creator identity on
         // both calls.
@@ -10132,6 +10273,18 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
             if (!editAndConfirm(saveAsText)) recordFailure(__LINE__);
         }
         if (!SessionDirty()) recordFailure(__LINE__);
+
+        // Exercise the Save Copy cancellation result through the production
+        // Ctrl+Shift+S route. Cancellation must leave the pending edit, source
+        // identity and destination path untouched.
+        const auto sourceBeforeCancel = fasticc::QueryFileIdentity(sourcePath.wstring());
+        if (!sendSaveAsCancel()) recordFailure(__LINE__);
+        const auto sourceAfterCancel = fasticc::QueryFileIdentity(sourcePath.wstring());
+        if (!SessionDirty() || !sourceBeforeCancel.valid || !sourceAfterCancel.valid ||
+            !fasticc::SameFileIdentity(sourceBeforeCancel, sourceAfterCancel) ||
+            !pathAvailable(saveAsPath)) {
+            recordFailure(__LINE__);
+        }
 
         // Existing original and hard-link alias are both rejected by Save Copy;
         // the edit must remain dirty after each captured conflict dialog.
@@ -10276,6 +10429,242 @@ LRESULT RunControlledSaveSequence(HWND workspace) {
 
     clearControlledSaveMode();
     emitComplete(failures, closedAfterExitSave);
+    return static_cast<LRESULT>(failures);
+}
+
+LRESULT RunControlledExportFeedback(HWND workspace) {
+    int failures = 0;
+    bool renderReopened = false;
+    bool copyReopened = false;
+    bool sourceIdentityPreserved = false;
+    bool sourcePathPreserved = false;
+    bool transformDirtyPreserved = false;
+    std::filesystem::path controlledRoot;
+    std::filesystem::path sourcePath;
+    std::filesystem::path renderPath;
+    std::filesystem::path copyPath;
+
+    const auto recordFailure = [&](int line) {
+        ++failures;
+        fasticc::AppendDiagnosticLog(
+            L"PSD_EXPORT_FEEDBACK", L"FAIL line=" + std::to_wstring(line));
+    };
+    const auto emitComplete = [&](int resultFailures) noexcept {
+        try {
+            auto context = CurrentPsdMetricsContext(
+                g_previewGeneration.load(std::memory_order_relaxed), 0);
+            if (!context.empty()) context += L" ";
+            context += L"failures=" + std::to_wstring(resultFailures) +
+                L" transform_dirty_preserved=" + std::to_wstring(transformDirtyPreserved ? 1 : 0) +
+                L" render_reopened=" + std::to_wstring(renderReopened ? 1 : 0) +
+                L" copy_reopened=" + std::to_wstring(copyReopened ? 1 : 0) +
+                L" source_identity_preserved=" +
+                    std::to_wstring(sourceIdentityPreserved ? 1 : 0) +
+                L" source_path_preserved=" +
+                    std::to_wstring(sourcePathPreserved ? 1 : 0);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdSaveTotal,
+                context,
+                L"controlled_export_feedback_complete");
+        } catch (...) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdSaveTotal,
+                {},
+                L"controlled_export_feedback_complete");
+        }
+    };
+    const auto pathAvailable = [](const std::filesystem::path& path) noexcept {
+        return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+
+    wchar_t rootText[32768]{};
+    const DWORD rootLength = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+        static_cast<DWORD>(std::size(rootText)));
+    if (!PsdControlledGuiValidationMode() || rootLength == 0u ||
+        rootLength >= std::size(rootText) || !workspace || workspace != g_hwnd ||
+        !IsWindow(workspace) || !g_doc || !g_readyNotified || g_psdOpenBusy ||
+        g_textEditPending || SessionDirty() || g_openPath.empty() ||
+        g_controlledSaveSequenceActive) {
+        emitComplete(1);
+        return static_cast<LRESULT>(-1);
+    }
+
+    uint32_t expectedWidth = 0u;
+    uint32_t expectedHeight = 0u;
+    std::size_t expectedLayerRecords = 0u;
+    std::size_t expectedTextLayers = 0u;
+    std::size_t expectedImageLayers = 0u;
+    fasticc::FileIdentityRecord sourceIdentityBefore{};
+    try {
+        controlledRoot = std::filesystem::path(rootText).lexically_normal();
+        sourcePath = std::filesystem::path(g_openPath).lexically_normal();
+        const auto extension = Lower(sourcePath.extension().wstring());
+        if (controlledRoot.empty() || sourcePath.empty() ||
+            !PsdControlledPathInRoot(sourcePath, controlledRoot) ||
+            _wcsicmp(sourcePath.parent_path().c_str(), controlledRoot.c_str()) != 0 ||
+            (extension != L".psd" && extension != L".psb")) {
+            emitComplete(1);
+            return static_cast<LRESULT>(-1);
+        }
+
+        const auto source = psdtext::Document::load(sourcePath);
+        expectedWidth = source.width();
+        expectedHeight = source.height();
+        expectedLayerRecords = source.layerRecordCount();
+        expectedTextLayers = source.textLayerCount();
+        expectedImageLayers = source.imageLayerCount();
+        sourceIdentityBefore = fasticc::QueryFileIdentity(sourcePath.wstring(), false);
+        if (!sourceIdentityBefore.valid) {
+            emitComplete(1);
+            return static_cast<LRESULT>(-1);
+        }
+
+        const auto stem = L"qiewer-controlled-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetTickCount64());
+        renderPath = controlledRoot / (stem + L"-render.png");
+        copyPath = controlledRoot / (stem + L"-copy" + sourcePath.extension().wstring());
+        if (!pathAvailable(renderPath) || !pathAvailable(copyPath)) {
+            emitComplete(1);
+            return static_cast<LRESULT>(-1);
+        }
+    } catch (...) {
+        emitComplete(1);
+        return static_cast<LRESULT>(-1);
+    }
+
+    std::wstring priorRenderPath;
+    std::wstring priorSaveAsPath;
+    std::wstring priorSaveAsCancel;
+    const bool hadPriorRenderPath = ReadPsdControlledEnvironment(
+        L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH", priorRenderPath);
+    const bool hadPriorSaveAsPath = ReadPsdControlledEnvironment(
+        L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_PATH", priorSaveAsPath);
+    const bool hadPriorSaveAsCancel = ReadPsdControlledEnvironment(
+        L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL", priorSaveAsCancel);
+
+    g_controlledSaveSequenceActive = true;
+    const auto restoreControlledEnvironment = [&]() noexcept {
+        g_controlledSaveSequenceActive = false;
+        SetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH",
+            hadPriorRenderPath ? priorRenderPath.c_str() : nullptr);
+        SetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_PATH",
+            hadPriorSaveAsPath ? priorSaveAsPath.c_str() : nullptr);
+        SetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL",
+            hadPriorSaveAsCancel ? priorSaveAsCancel.c_str() : nullptr);
+    };
+
+    try {
+        if (!SetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH",
+                renderPath.c_str()) ||
+            !SetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_PATH",
+                copyPath.c_str()) ||
+            !SetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL", nullptr)) {
+            recordFailure(__LINE__);
+        } else {
+            // Exercise a real transform through the production slider route,
+            // including the UI synchronizer that previously cleared its dirty bit.
+            int imageIndex = -1;
+            for (size_t i = 0; i < g_doc->imageLayerCount(); ++i)
+                if (g_doc->imageContentTransformCapability(i)) {
+                    if (imageIndex < 0) imageIndex = static_cast<int>(i);
+                    if (g_doc->imageInfo(i).hasAlpha) { imageIndex = static_cast<int>(i); break; }
+                }
+            if (imageIndex < 0) {
+                recordFailure(__LINE__);
+            } else {
+                SetEditorMode(1);
+                LoadImageLayerIntoUi(imageIndex);
+                // Shrinking an opaque background would correctly hit the existing
+                // no-alpha save refusal; enlarge that case instead of weakening it.
+                SendMessageW(g_imageScaleTrack, TBM_SETPOS, TRUE,
+                    g_doc->imageInfo(static_cast<size_t>(imageIndex)).hasAlpha ? 90 : 110);
+                SendMessageW(workspace, WM_HSCROLL, TB_ENDTRACK, reinterpret_cast<LPARAM>(g_imageScaleTrack));
+                StoreCurrentImageEdits();
+                const auto& transformed = g_doc->imageInfo(static_cast<size_t>(imageIndex));
+                transformDirtyPreserved = SessionDirty() && transformed.dirty && ImageContentTransformChanged(transformed);
+                if (!transformDirtyPreserved) recordFailure(__LINE__);
+            }
+            // The render command is still the production image-export button;
+            // the controlled destination only replaces its native picker.
+            SendMessageW(
+                workspace,
+                WM_COMMAND,
+                MAKEWPARAM(IDC_IMAGE_EXPORT_BUTTON, BN_CLICKED),
+                reinterpret_cast<LPARAM>(g_imageExportButton));
+
+            try {
+                const auto rendered = LoadReplacementImageWic(renderPath);
+                std::error_code renderSizeError;
+                const auto renderBytes = std::filesystem::file_size(
+                    renderPath, renderSizeError);
+                if (renderSizeError || renderBytes == 0u || rendered.width == 0u ||
+                    rendered.height == 0u || rendered.rgba.size() !=
+                        static_cast<std::size_t>(rendered.width) * rendered.height * 4u) {
+                    recordFailure(__LINE__);
+                } else {
+                    renderReopened = true;
+                }
+            } catch (...) {
+                recordFailure(__LINE__);
+            }
+            if (!g_infoLabel || GetWindowTextString(g_infoLabel).find(
+                    renderPath.wstring()) == std::wstring::npos) {
+                recordFailure(__LINE__);
+            }
+
+            // SaveDocument is reached through the native Save Copy button and
+            // performs its normal PSD/PSB stage, structural reopen and publish.
+            SendMessageW(
+                workspace,
+                WM_COMMAND,
+                MAKEWPARAM(IDC_SAVE_BUTTON, BN_CLICKED),
+                reinterpret_cast<LPARAM>(g_saveButton));
+            try {
+                const auto reopened = psdtext::Document::load(copyPath);
+                if (reopened.width() != expectedWidth ||
+                    reopened.height() != expectedHeight ||
+                    reopened.layerRecordCount() != expectedLayerRecords ||
+                    reopened.textLayerCount() != expectedTextLayers ||
+                    reopened.imageLayerCount() != expectedImageLayers) {
+                    recordFailure(__LINE__);
+                } else {
+                    copyReopened = true;
+                }
+            } catch (...) {
+                recordFailure(__LINE__);
+            }
+
+            const auto sourceIdentityAfter = fasticc::QueryFileIdentity(
+                sourcePath.wstring(), false);
+            sourceIdentityPreserved = sourceIdentityBefore.valid &&
+                sourceIdentityAfter.valid &&
+                fasticc::SameFileIdentity(sourceIdentityBefore, sourceIdentityAfter) &&
+                sourceIdentityAfter.fileSize == sourceIdentityBefore.fileSize;
+            if (!sourceIdentityPreserved) recordFailure(__LINE__);
+            sourcePathPreserved = !g_openPath.empty() &&
+                _wcsicmp(g_openPath.c_str(), sourcePath.c_str()) == 0 &&
+                g_openIdentity.valid &&
+                fasticc::SameFileIdentity(g_openIdentity, sourceIdentityAfter);
+            if (!sourcePathPreserved) recordFailure(__LINE__);
+            if (!SessionDirty()) recordFailure(__LINE__); // A copy cannot checkpoint the source.
+            SendMessageW(workspace, WM_COMMAND, MAKEWPARAM(IDC_UNDO, BN_CLICKED), reinterpret_cast<LPARAM>(g_undoButton));
+            if (SessionDirty()) recordFailure(__LINE__);
+        }
+    } catch (...) {
+        recordFailure(__LINE__);
+    }
+
+    restoreControlledEnvironment();
+    emitComplete(failures);
     return static_cast<LRESULT>(failures);
 }
 

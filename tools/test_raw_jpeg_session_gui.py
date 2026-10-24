@@ -83,7 +83,7 @@ def main() -> int:
             shutil.copyfile(raw, run / (stem + raw.suffix))
             shutil.copyfile(jpeg, run / (stem + ".jpg"))
         (run / "settings.ini").write_text(
-            "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\nBrowseSortMode=1\n"
+            "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
             "[General]\nDefaultsRevision=530\nRawJpegGroupBrowse=0\n"
             "[Session]\nOpenLastOnStartup=0\n", encoding="utf-8")
         (run / "provenance.txt").write_text(f"RAW <- {raw}\nJPEG <- {jpeg}\n", encoding="utf-8")

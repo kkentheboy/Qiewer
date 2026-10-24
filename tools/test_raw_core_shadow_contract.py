@@ -34,6 +34,9 @@ required = {
         "const UINT sourceOrientation = rawcore::LibRawSourceOrientation(raw);" in worker,
     "legacy output avoids double orientation": "dcraw_make_mem_image is an output-stage API" in worker and
         "WriteLibRawBitmap(outputPath, *image, 1u)" in worker,
+    "Full RawCore production is profile-gated": "profile == LibRawRenderProfile::Full" in worker and
+        "BoundedColorDraft" in worker,
+    "Draft retains LibRaw half-size path": "raw->params.half_size = 1;" in worker,
     "ARW visual safety fallback": "PreferLegacyLibRawProductionForSource" in worker and
         'L".arw"' in worker and "!preferLegacyProduction" in worker,
     "JPEG parser rejects invalid marker bytes": "if (marker == 0x00 || marker == 0xFF) return false;" in worker,
@@ -68,7 +71,7 @@ legacy_bitmap = worker.index("WriteLibRawBitmap(outputPath, *image, 1u)")
 if not (unpack < shadow < production < production_write < legacy_process < legacy_bitmap):
     raise SystemExit("FAIL PR06 route order must be unpack -> optional Shadow -> RawCore production -> legacy fallback")
 
-route_guard = "if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&"
+route_guard = "if (error == 0 && profile == LibRawRenderProfile::Full &&\n        !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&"
 if route_guard not in worker or "!preferLegacyProduction)" not in worker:
     raise SystemExit("FAIL PR06 default production / forced legacy routing guard missing")
 

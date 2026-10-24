@@ -454,6 +454,18 @@ void AdvancedPreviewHost::Initialize(HWND owner, HINSTANCE instance, UINT comple
     instance_ = instance;
     completionMessage_ = completionMessage;
     initialized_ = owner_ != nullptr && instance_ != nullptr && completionMessage_ != 0u;
+    bridge_.SetResizeWorkCallback([this]() {
+        {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (stop_.load(std::memory_order_acquire)) return;
+            pendingResizeWork_ = true;
+        }
+        workCv_.notify_one();
+    });
+    bridge_.SetRequestRenderCallback([this]() {
+        if (!stop_.load(std::memory_order_acquire) && owner_ && completionMessage_)
+            PostMessageW(owner_, completionMessage_, 1u, 0);
+    });
 }
 
 void AdvancedPreviewHost::RequestStop() noexcept {
@@ -462,6 +474,7 @@ void AdvancedPreviewHost::RequestStop() noexcept {
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
+        pendingResizeWork_ = false;
     }
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     workCv_.notify_all();
@@ -470,6 +483,8 @@ void AdvancedPreviewHost::RequestStop() noexcept {
 void AdvancedPreviewHost::Shutdown() noexcept {
     RequestStop();
     if (worker_.joinable()) worker_.join();
+    bridge_.SetResizeWorkCallback({});
+    bridge_.SetRequestRenderCallback({});
     {
         std::lock_guard<std::mutex> lock(exportThreadMutex_);
         if (exportThread_.joinable()) {
@@ -997,17 +1012,28 @@ void AdvancedPreviewHost::WorkerMain() {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         WorkRequest request;
+        bool resizeOnly = false;
         {
             std::unique_lock<std::mutex> lock(workMutex_);
             workCv_.wait(lock, [this]() {
-                return stop_.load(std::memory_order_acquire) || pending_.has_value();
+                return stop_.load(std::memory_order_acquire) || pending_.has_value() || pendingResizeWork_;
             });
             if (stop_.load(std::memory_order_acquire)) break;
-            request = std::move(*pending_);
-            pending_.reset();
+            if (pending_) {
+                request = std::move(*pending_);
+                pending_.reset();
+            } else {
+                pendingResizeWork_ = false;
+                resizeOnly = true;
+            }
             if (request.kind == WorkKind::Browse2D && request.stageOnly) {
                 activeBrowse2DStagePath_ = NormalizePath(request.path);
             }
+        }
+
+        if (resizeOnly) {
+            bridge_.RunPendingResizeOnWorker();
+            continue;
         }
 
         std::unique_ptr<Completion> completion;
@@ -1500,7 +1526,12 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     // called on every deferred navigation, so resizing an unchanged viewport
     // used to erase the retained HDR/EXR frame before the next decode committed.
     if (allowGpuResize && sizeChanged) {
-        bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+        std::uint64_t generation = 0u;
+        {
+            std::lock_guard<std::mutex> lock(currentStateMutex_);
+            generation = currentGeneration_;
+        }
+        bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height), generation);
     }
     RefreshSurfaceVisibility();
     // A real resize discards the presented back buffer. Re-present immediately

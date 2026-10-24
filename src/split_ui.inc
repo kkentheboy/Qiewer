@@ -1041,6 +1041,50 @@
         return !previewRects.empty() && UnsafeSplitExportRectIndices(safetyInset).empty();
     }
 
+    enum class SplitExportChoice { Cancel, KeepSource, RemoveSource };
+
+    SplitExportChoice ChooseSplitExportSource(const std::wstring& sourcePath) {
+        constexpr int keep = 2291;
+        constexpr int remove = 2292;
+        const TASKDIALOG_BUTTON buttons[] = {
+            {keep, L"保留原图并切割"},
+            {remove, L"不保留原图并切割"}
+        };
+        const std::wstring content = L"原图：" + std::filesystem::path(sourcePath).filename().wstring() +
+            L"\n\n选择后才开始生成切片。关闭或取消不会生成文件。"
+            L"\n不保留原图：全部切片保存成功后移除原图，并打开第一张切片。"
+            L"可在本次程序关闭前用 Ctrl+Z 恢复原图；不移入 Windows 回收站。";
+        TASKDIALOGCONFIG config{};
+        config.cbSize = sizeof(config);
+        config.hwndParent = hwnd_;
+        config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+        config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+        config.pszWindowTitle = L"切割拼图";
+        config.pszMainInstruction = L"切割后是否保留原图？";
+        config.pszContent = content.c_str();
+        config.cButtons = static_cast<UINT>(std::size(buttons));
+        config.pButtons = buttons;
+        config.nDefaultButton = keep;
+        // Controlled tests operate the real native dialog, never replace its
+        // returned choice or run export before the dialog has closed.
+        if (ControlledGuiValidationMode() && controlledSplitDialogAction_ != 0) {
+            config.lpCallbackData = controlledSplitDialogAction_;
+            config.pfCallback = [](HWND dialog, UINT notification, WPARAM, LPARAM, LONG_PTR action)->HRESULT {
+                if (notification == TDN_CREATED) {
+                    if (action == 3) PostMessageW(dialog, WM_CLOSE, 0u, 0);
+                    else if (action == 4) PostMessageW(dialog, WM_KEYDOWN, VK_ESCAPE, 0);
+                    else PostMessageW(dialog, TDM_CLICK_BUTTON, action == 2 ? 2292u : 2291u, 0);
+                }
+                return S_OK;
+            };
+        }
+        int pressed = IDCANCEL;
+        if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr))) return SplitExportChoice::Cancel;
+        if (pressed == keep) return SplitExportChoice::KeepSource;
+        if (pressed == remove) return SplitExportChoice::RemoveSource;
+        return SplitExportChoice::Cancel;
+    }
+
     void ConfirmSplitExport() {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_) return;
         const std::wstring sourcePath = CurrentSourcePath();
@@ -1070,6 +1114,16 @@
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
             return;
         }
+        const auto sourceGeneration = splitGeneration_.load();
+        const auto sourceLoadGeneration = imageLoad_.CurrentGeneration();
+        const auto sourceRevision = contentMutationRevision_;
+        const auto choice = ChooseSplitExportSource(sourcePath);
+        if (choice == SplitExportChoice::Cancel) return;
+        // TaskDialog pumps messages. A choice cannot authorize a changed source,
+        // different geometry, a new load, shutdown or another pending operation.
+        if (shuttingDown_.load() || !IsSplitMode() || splitPreparing_ || splitExporting_ ||
+            sourceGeneration != splitGeneration_.load() || sourceLoadGeneration != imageLoad_.CurrentGeneration() ||
+            sourceRevision != contentMutationRevision_ || !SamePath(sourcePath, CurrentSourcePath())) return;
         if (!ArmOwnerCompletionTimer()) {
             ShowToast(L"无法启动切片导出任务：界面结果通道不可用。");
             UpdateToolbarState();
@@ -1090,8 +1144,10 @@
         try {
             auto pending = std::make_unique<SplitExportAsyncResult>();
             pending->sourcePath = sourcePath;
+            pending->removeSourceAfterExport = choice == SplitExportChoice::RemoveSource;
             pending->sourceIdentity = sourceIdentity;
             pending->outputs.reserve(exportRects.size());
+            pending->outputIdentities.reserve(exportRects.size());
             auxiliaryThreads_.emplace_back([this, requestId, generation, loadGeneration, contentRevision,
                     sourcePath, source, exportRects,
                     result = std::move(pending)]() mutable {
@@ -1138,9 +1194,10 @@
                             }
                             std::wstring outputPath = BuildSplitOutputPath(sourcePath, index, extension);
                             std::wstring publicationError;
+                            FileIdentityRecord publishedIdentity{};
                             if (outputPath.empty() || !SaveImageToChosenPath(*slice,
                                     outputPath, container, {}, &publicationError, factory,
-                                    nullptr, cancelled, nullptr, 100, false, 0u)) {
+                                    nullptr, cancelled, nullptr, 100, false, 0u, {}, &publishedIdentity)) {
                                 result->result = E_FAIL;
                                 result->error = L"第 " + std::to_wstring(index + 1u) +
                                     L" 张切片未发布。" + (outputPath.empty()
@@ -1148,6 +1205,7 @@
                                 break;
                             }
                             result->outputs.push_back(std::move(outputPath));
+                            result->outputIdentities.push_back(publishedIdentity);
                             if (ControlledGuiValidationMode() && controlledSplitExportFailAfter_.load() >= 0 &&
                                 result->outputs.size() >= static_cast<std::size_t>(controlledSplitExportFailAfter_.load())) {
                                 result->result = E_FAIL;
@@ -1226,8 +1284,16 @@
         return result;
     }
 
-    void HandleSplitExportReady(SplitExportAsyncResult* rawResult,
-        std::optional<bool> controlledKeepSourceAndOpen = std::nullopt) {
+    bool RemoveSplitSourceAndOpen(const SplitExportAsyncResult& exported) {
+        // Extend the existing delete worker/mailbox/Undo owner with the explicit
+        // completed split request. Never expand this source into RAW companions.
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>> members{
+            {exported.sourcePath, exported.sourceIdentity}};
+        return DeletePhotoAsset(exported.sourcePath, false, -1, CompareRole::Original,
+            false, &exported.sourceIdentity, &members, &exported);
+    }
+
+    void HandleSplitExportReady(SplitExportAsyncResult* rawResult) {
         std::unique_ptr<SplitExportAsyncResult> result(rawResult);
         if (!result || result->requestId == 0u) return;
         if (result->requestId != splitExportRequest_) {
@@ -1278,11 +1344,14 @@
         lastSplitOutputPath_ = firstOutput;
         CancelSplitMode();
 
-        // A successful split is already committed to disk. Keep the normal
-        // workspace in place and report it once through the existing non-modal
-        // toast. The controlled seam invokes the same production context-menu
-        // command used to open the remembered first output; production has no
-        // hidden navigation or source cleanup side effect.
+        if (result->removeSourceAfterExport) {
+            if (!RemoveSplitSourceAndOpen(*result))
+                ShowToast(L"切片已保存，未移除原图；原图已保留", 6000u);
+            return;
+        }
+
+        // The pre-export Keep choice retains this source view. Report once and
+        // expose the first output through the existing context-menu command.
         std::wstring message = L"切片已保存到原文件夹：" + outputFolder +
             L"（共 " + std::to_wstring(count) + L" 张，跳过 " +
             std::to_wstring(result->skippedBlank) + L" 张；原图已保留）";
@@ -1291,8 +1360,4 @@
                 L"；右键菜单可打开首张切片";
         }
         ShowToast(message, 6000u);
-        const bool openFirstOutput = controlledKeepSourceAndOpen.value_or(false);
-        if (openFirstOutput && !firstOutput.empty()) {
-            HandleCommand(kContextOpenLastSplitOutput, 0u, hwnd_);
-        }
     }

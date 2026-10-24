@@ -269,6 +269,7 @@ private:
     mutable std::mutex workMutex_;
     std::condition_variable workCv_;
     std::optional<WorkRequest> pending_;
+    bool pendingResizeWork_ = false; // existing executor, coalesced independently of navigation work
     // Protected by workMutex_. Prevent the 180 ms settled timer from restarting
     // the exact same speculative PreviewCore decode while it is still running.
     std::wstring activeBrowse2DStagePath_;

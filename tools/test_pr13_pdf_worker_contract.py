@@ -30,9 +30,17 @@ assert "++requestId_" in client
 assert "++generation" not in client
 assert "GenerationTag generation_" not in client
 assert "CpuSharedSurface::Create" in worker
-assert "DuplicateHandle" in worker
+assert "kPdfProtocolMinor" in protocol
+assert "ReleaseResource" in protocol
+assert "kPdfProtocolVersion" in client
+assert "kPdfProtocolVersion" in worker
+assert "DuplicateHandle" in client
+assert "DuplicateHandle" not in worker
+assert "parentProcess_" not in worker
+assert "exportedResources_" in worker
 assert "HandleType::Win32FileMapping" in worker
 assert "CpuSharedSurface::OpenInherited" in client
+assert "ReleaseResourceLocked" in client
 assert "cacheQuota_" in worker
 assert "SetCacheQuota" in protocol
 assert "ResourceBudgetCoordinator" not in worker + client

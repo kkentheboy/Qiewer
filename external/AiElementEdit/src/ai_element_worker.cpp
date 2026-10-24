@@ -133,6 +133,9 @@ void AiElementWorker::Stop() {
         ++renderGeneration_;
         cv_.notify_all();
     }
+    // The queue mutex is released before either join. The worker may be in a
+    // guarded PDFium render, and the index thread may be in a guarded load;
+    // neither join is allowed to wait while producers need mutex_.
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
     if (indexThread_.joinable() && indexThread_.get_id() != std::this_thread::get_id()) indexThread_.join();
 }
@@ -175,6 +178,8 @@ void AiElementWorker::ThreadMain() {
             job = std::move(jobs_.front());
             jobs_.pop_front();
         }
+        // Document/PDFium work runs after mutex_ is released. This keeps
+        // queue producers and Stop() independent of the runtime execution lane.
         try { if (job.fn) job.fn(); } catch (...) {}
     }
     document_.reset();
@@ -218,7 +223,16 @@ void AiElementWorker::StartElementIndex(const std::wstring& path) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stop_) return;
     }
-    if (indexThread_.joinable()) indexThread_.join();
+    if (indexThread_.joinable()) {
+        // Cancel the previous index before joining it; do this outside mutex_
+        // so a PDFium operation cannot block the worker queue.
+        stopIndex_.store(true, std::memory_order_release);
+        indexThread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_) return;
+    }
     stopIndex_.store(false, std::memory_order_release);
     const std::uint64_t generation = sessionGeneration_;
     indexThread_ = std::thread([this, generation, path] {
@@ -264,27 +278,39 @@ void AiElementWorker::AdoptIndexedDocument(std::unique_ptr<AiElementDocument> do
 
 void AiElementWorker::SetVisibility(std::uint32_t pageIndex, std::uint64_t id, bool visible) {
     Enqueue([this, pageIndex, id, visible] {
-        if (document_) document_->SetVisibility(pageIndex, id, visible);
+        if (document_) {
+            PdfiumExecutionGuard execution;
+            document_->SetVisibility(pageIndex, id, visible);
+        }
     });
 }
 
 void AiElementWorker::SetAdjustment(std::uint32_t pageIndex, std::uint64_t id,
     const AiElementAdjustment& adjustment) {
     Enqueue([this, pageIndex, id, adjustment] {
-        if (document_) document_->SetAdjustment(pageIndex, id, adjustment);
+        if (document_) {
+            PdfiumExecutionGuard execution;
+            document_->SetAdjustment(pageIndex, id, adjustment);
+        }
     });
 }
 
 void AiElementWorker::SetFillColor(std::uint32_t pageIndex, std::uint64_t id, const AiColorRgba8& color) {
     Enqueue([this, pageIndex, id, color] {
-        if (document_) document_->SetFillColor(pageIndex, id, color);
+        if (document_) {
+            PdfiumExecutionGuard execution;
+            document_->SetFillColor(pageIndex, id, color);
+        }
     });
 }
 
 void AiElementWorker::SetFillColors(std::uint32_t pageIndex,
     std::vector<std::pair<std::uint64_t, AiColorRgba8>> colors) {
     Enqueue([this, pageIndex, colors = std::move(colors)] {
-        if (document_) document_->SetFillColors(pageIndex, colors);
+        if (document_) {
+            PdfiumExecutionGuard execution;
+            document_->SetFillColors(pageIndex, colors);
+        }
     });
 }
 
@@ -302,6 +328,7 @@ void AiElementWorker::TransformElements(std::uint64_t transactionGeneration, std
         result->success = false;
 
         if (document_) {
+            PdfiumExecutionGuard execution;
             result->success = document_->TransformElements(pageIndex, ids, a, b, c, d, e, f);
             if (!result->success) {
                 result->error = L"变换操作失败";
@@ -343,8 +370,15 @@ std::uint64_t AiElementWorker::RequestPreview(std::uint32_t pageIndex, const AiR
                 result->viewY = viewY;
                 result->viewWidth = viewWidth;
                 result->viewHeight = viewHeight;
-                document_->RenderViewport(pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight, viewX, viewY,
-                    viewWidth, viewHeight, result->preview, result->error, &renderGeneration_, generation);
+                {
+                    // The public retained renderer can build its neutral shadow
+                    // before falling back to the legacy path, so serialize the
+                    // whole document entry point as one PDFium execution.
+                    PdfiumExecutionGuard execution;
+                    document_->RenderViewport(pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight,
+                        viewX, viewY, viewWidth, viewHeight, result->preview, result->error,
+                        &renderGeneration_, generation);
+                }
                 outcome = result->error.empty() && !result->preview.Empty() ? L"success" : L"failure";
                 if (generation != renderGeneration_.load(std::memory_order_acquire)) {
                     result.reset();

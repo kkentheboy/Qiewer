@@ -13,6 +13,7 @@
 
 namespace fs = std::filesystem;
 using fasticc::ipc::model3d::ModelWorkerClient;
+using fasticc::ipc::model3d::SurfaceReply;
 
 namespace {
 
@@ -78,9 +79,22 @@ bool WriteTriangleObj(const fs::path& path) {
 int HostCrashChild(const fs::path& model, const fs::path& pidFile) {
     ModelWorkerClient client;
     std::wstring error;
-    if (!client.LoadModel(model.wstring(), 77u, 320u, 240u, true, nullptr, error)) {
+    SurfaceReply initialSurface;
+    if (!client.LoadModel(model.wstring(), 77u, 320u, 240u, false, &initialSurface, error)) {
         std::wcerr << L"child worker load failed: " << error << L'\n';
         return 21;
+    }
+    SurfaceReply resizedSurface;
+    error.clear();
+    if (!client.ResizeModel(77u, 480u, 320u, resizedSurface, error)) {
+        std::wcerr << L"child worker resize failed: " << error << L'\n';
+        return 25;
+    }
+    if (initialSurface.surface.width != 320u || initialSurface.surface.height != 240u ||
+        resizedSurface.surface.width != 480u || resizedSurface.surface.height != 320u ||
+        resizedSurface.lease.resourceId == initialSurface.lease.resourceId) {
+        std::wcerr << L"child worker resize returned an invalid lease.\n";
+        return 26;
     }
     const DWORD workerPid = client.WorkerProcessId();
     if (workerPid == 0u) return 22;

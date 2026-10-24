@@ -33,6 +33,7 @@ using fasticc::ipc::ErrorCode;
 using fasticc::ipc::MessageHeader;
 using fasticc::ipc::model3d::MessageType;
 using fasticc::ipc::model3d::ModelWorkerClient;
+using fasticc::ipc::model3d::ResizePayload;
 using fasticc::ipc::model3d::SurfaceReply;
 
 namespace {
@@ -668,6 +669,15 @@ int wmain(int argc, wchar_t** argv) {
     malformed.generation = fasticc::GenerationTag(1u);
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
                "unknown protocol message was not rejected")) return 1;
+    ResizePayload invalidResize{};
+    if (!Check(fasticc::ipc::model3d::ValidateResizePayload(
+                   invalidResize, static_cast<std::uint32_t>(sizeof(invalidResize))) == ErrorCode::InvalidSurfaceSize,
+               "zero resize dimensions were not rejected")) return 1;
+    invalidResize.width = fasticc::ipc::model3d::kMaxSurfaceEdge + 1u;
+    invalidResize.height = 64u;
+    if (!Check(fasticc::ipc::model3d::ValidateResizePayload(
+                   invalidResize, static_cast<std::uint32_t>(sizeof(invalidResize))) == ErrorCode::InvalidSurfaceSize,
+               "oversized resize dimensions were not rejected")) return 1;
 
     std::cerr << "PHASE response correlation/reset\n";
     if (!Check(TestResponseCorrelationAndReset(models.front(), environmentHdr),
@@ -713,8 +723,9 @@ int wmain(int argc, wchar_t** argv) {
     // on a second D3D11 device in this host process, then consume keyed frame #1.
     std::cerr << "PHASE shared surface\n";
     SurfaceReply frame;
+    const std::uint64_t loadedGeneration = generation++;
     error.clear();
-    if (!Check(client.LoadModel(models.front().wstring(), generation++, 320u, 240u, false, &frame, error),
+    if (!Check(client.LoadModel(models.front().wstring(), loadedGeneration, 320u, 240u, false, &frame, error),
                "worker failed to publish shared model frame")) {
         std::wcerr << L"  " << error << L'\n';
         return 1;
@@ -724,6 +735,27 @@ int wmain(int argc, wchar_t** argv) {
                "worker returned invalid shared-surface lease")) return 1;
     std::cerr << "PHASE consume shared surface\n";
     if (!Check(OpenAndConsumeSharedSurface(frame), "host could not open/consume worker DXGI surface")) return 1;
+
+    // Resize is a host-generation-tagged worker request. A successful resize
+    // returns a distinct descriptor/lease while the old frame remains valid
+    // until the host adopts the new reply; stale generations are rejected
+    // without poisoning the worker channel.
+    SurfaceReply resizedFrame;
+    error.clear();
+    if (!Check(client.ResizeModel(loadedGeneration, 640u, 360u, resizedFrame, error),
+               "worker failed to rebuild shared surface for resize")) {
+        std::wcerr << L"  " << error << L'\n';
+        return 1;
+    }
+    if (!Check(resizedFrame.surface.width == 640u && resizedFrame.surface.height == 360u &&
+               resizedFrame.lease.resourceId != frame.lease.resourceId &&
+               OpenAndConsumeSharedSurface(resizedFrame),
+               "resized shared surface did not return a fresh consumable lease")) return 1;
+    SurfaceReply staleResize;
+    error.clear();
+    if (!Check(!client.ResizeModel(loadedGeneration - 1u, 800u, 450u, staleResize, error) &&
+               client.WorkerAlive(),
+               "stale resize unexpectedly changed or reset the worker")) return 1;
 
     // Generation authority remains host-owned: a staged scene cannot be activated
     // with a different generation, and the mismatch does not destroy the worker.

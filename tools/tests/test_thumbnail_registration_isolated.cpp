@@ -938,7 +938,26 @@ void TestProgIdWriteFailuresDoNotForceTakeover() {
 
 }  // namespace
 
+void TestRasterClassOwnedCleanup() {
+    constexpr wchar_t classPath[] = L"Software\\Classes\\CLSID\\{754A66FE-D13E-445B-BA7E-579086FF282B}";
+    const std::wstring inproc = std::wstring(classPath) + L"\\InprocServer32";
+    for (bool thirdParty : {false, true}) {
+        State().Reset();
+        const auto dll = fasticc::RasterProviderDllPath();
+        StoreString(Hive::CurrentUser, classPath, nullptr, L"Qiewer Raster Thumbnail Provider");
+        StoreString(Hive::CurrentUser, classPath, L"Version", fasticc::thumbnail_versions::kRasterProvider);
+        StoreString(Hive::CurrentUser, classPath, L"ThirdParty", L"retain");
+        StoreString(Hive::CurrentUser, inproc, nullptr, thirdParty ? L"C:\\ThirdParty\\provider.dll" : dll);
+        StoreString(Hive::CurrentUser, inproc, L"ThreadingModel", L"Apartment");
+        if (!fasticc::DeleteRasterClass(HKEY_CURRENT_USER)) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        if (HasValue(Hive::CurrentUser, inproc, nullptr) != thirdParty) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        if (HasValue(Hive::CurrentUser, classPath, L"Version") != thirdParty) qiewer_thumbnail_registration_test::Fail(__LINE__);
+        if (!HasValue(Hive::CurrentUser, classPath, L"ThirdParty")) qiewer_thumbnail_registration_test::Fail(__LINE__);
+    }
+}
+
 int main() {
+    TestRasterClassOwnedCleanup();
     TestPsbPhotoshopOverlayOwnership();
     TestPsbInstallerLifecycle();
     TestHdrAndPicOverlayOwnership();

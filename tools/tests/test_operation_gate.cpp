@@ -33,6 +33,7 @@ int main() {
         assert(gate.CanStartExternalEdit().allowed);
         assert(gate.CanCommit().allowed);
         assert(!gate.CanDelete().allowed);
+        assert(gate.CanRemoveSplitSource().allowed);
         assert(gate.CanDelete().block == OperationGateBlock::NativeRecycleUnavailable);
         assert(gate.CanPresentEditControls().allowed);
     }
@@ -55,6 +56,7 @@ int main() {
         assert(!gate.CanEnterEdit().allowed);
         assert(!gate.CanStartExternalEdit().allowed);
         assert(!gate.CanDelete().allowed);
+        assert(!gate.CanRemoveSplitSource().allowed);
     }
 
     {
@@ -67,6 +69,7 @@ int main() {
         assert(gate.CanEnterEdit().allowed);
         assert(!gate.CanStartExternalEdit().allowed);
         assert(!gate.CanDelete().allowed);
+        assert(!gate.CanRemoveSplitSource().allowed);
         assert(gate.CanNavigate().allowed);
     }
 
@@ -99,6 +102,7 @@ int main() {
         assert(gate.CanMutateImage().allowed);
         assert(!gate.CanStartExternalEdit().allowed);
         assert(!gate.CanDelete().allowed);
+        assert(!gate.CanRemoveSplitSource().allowed);
     }
 
     {

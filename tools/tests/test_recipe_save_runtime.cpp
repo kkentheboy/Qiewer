@@ -8,6 +8,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <windows.h>
 
@@ -34,6 +35,32 @@ std::unique_ptr<fasticc::RecipeSaveAsyncResult> MakeResult(
     result->latestGenerationToken = authority.token;
     return result;
 }
+
+class SubmissionReservationGuard final {
+public:
+    SubmissionReservationGuard(
+        fasticc::RecipeSaveRuntime& runtime,
+        std::wstring source,
+        std::uint64_t generation,
+        std::uint64_t revision)
+        : runtime_(runtime), source_(std::move(source)), generation_(generation),
+          revision_(revision) {}
+
+    ~SubmissionReservationGuard() {
+        if (active_) {
+            runtime_.CancelSubmission(source_, generation_, revision_);
+        }
+    }
+
+    void Release() noexcept { active_ = false; }
+
+private:
+    fasticc::RecipeSaveRuntime& runtime_;
+    std::wstring source_;
+    std::uint64_t generation_ = 0u;
+    std::uint64_t revision_ = 0u;
+    bool active_ = true;
+};
 
 void WriteBytes(const std::filesystem::path& path, const std::string& value) {
     std::ofstream stream(path, std::ios::binary | std::ios::trunc);
@@ -191,6 +218,239 @@ void CheckUndeliveredResultPayload() {
         results.front()->recipeRevision, fasticc::RecipeSaveTerminalKind::Undelivered);
     Check(!duplicate.accounted && runtime.PendingCount() == 0u,
           "duplicate terminal consumption must not decrement again");
+}
+
+void CheckUnqueuedReservationIsRetired() {
+    fasticc::RecipeSaveRuntime runtime;
+    const auto authority = runtime.BeginSubmission(L"unqueued-reservation.jpg", 44u);
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::DeleteSource;
+    Check(runtime.AttachPostActionToLatest(
+              L"unqueued-reservation.jpg", 44u, action, 4401u),
+          "an unqueued reservation must be able to own its post action");
+    Check(runtime.RequestSnapshot(authority.generation).has_value(),
+          "the reservation must be visible before cancellation");
+
+    Check(runtime.CancelGenerationsAndDropQueued() == 0u,
+          "an unqueued reservation must not be reported as a dropped queue item");
+    Check(!runtime.RequestSnapshot(authority.generation).has_value(),
+          "shutdown cancellation must retire an unqueued reservation");
+    Check(!runtime.HasQueuedSource(L"unqueued-reservation.jpg") &&
+              !runtime.PendingPostActionAuthority(L"unqueued-reservation.jpg"),
+          "retiring an unqueued reservation must clear only its source bookkeeping");
+    Check(runtime.PendingCount() == 0u,
+          "retiring an unqueued reservation must not affect pending count");
+
+    fasticc::RecipeSaveRuntime rollbackRuntime;
+    const auto rollback = rollbackRuntime.BeginSubmission(
+        L"begin-rollback.jpg", 440u);
+    Check(rollbackRuntime.AttachPostActionToLatest(
+              L"begin-rollback.jpg", 440u, action, 4402u),
+          "a pre-enqueue failure must be able to own its post action before rollback");
+    Check(rollbackRuntime.CancelSubmission(
+              L"begin-rollback.jpg", rollback.generation, 440u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled,
+          "pre-enqueue failure must symmetrically cancel its reservation");
+    Check(!rollbackRuntime.RequestSnapshot(rollback.generation).has_value() &&
+              !rollbackRuntime.HasQueuedSource(L"begin-rollback.jpg") &&
+              !rollbackRuntime.PendingPostActionAuthority(L"begin-rollback.jpg"),
+          "pre-enqueue rollback must retire its exact source bookkeeping");
+}
+
+void CheckEnqueueFailureReservationRollback() {
+    fasticc::RecipeSaveRuntime failureRuntime;
+    const std::wstring source = L"enqueue-failure.jpg";
+    const auto authority = failureRuntime.BeginSubmission(source, 441u);
+    {
+        SubmissionReservationGuard reservation(
+            failureRuntime, source, authority.generation, 441u);
+        Check(!failureRuntime.EnqueueLatest(
+                  MakeResult(L"different-source.jpg", 441u, authority), SamePath),
+              "a mismatched enqueue must fail without admitting the reservation");
+    }
+    Check(!failureRuntime.RequestSnapshot(authority.generation).has_value() &&
+              !failureRuntime.HasQueuedSource(source) &&
+              failureRuntime.PendingCount() == 0u,
+          "the reservation guard must retire an enqueue failure without pending ownership");
+
+    fasticc::RecipeSaveRuntime exceptionRuntime;
+    const std::wstring exceptionSource = L"enqueue-exception.jpg";
+    const auto exceptionAuthority = exceptionRuntime.BeginSubmission(exceptionSource, 442u);
+    bool caught = false;
+    try {
+        SubmissionReservationGuard reservation(
+            exceptionRuntime, exceptionSource, exceptionAuthority.generation, 442u);
+        Check(!exceptionRuntime.EnqueueLatest(
+                  MakeResult(L"different-exception-source.jpg", 442u, exceptionAuthority),
+                  SamePath),
+              "the exception sequence must begin with a failed enqueue");
+        throw std::runtime_error("simulate caller failure after enqueue rejection");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    Check(caught &&
+              !exceptionRuntime.RequestSnapshot(exceptionAuthority.generation).has_value() &&
+              !exceptionRuntime.HasQueuedSource(exceptionSource) &&
+              exceptionRuntime.PendingCount() == 0u,
+          "exception unwinding must retire the same unqueued reservation exactly once");
+
+    fasticc::RecipeSaveRuntime successRuntime;
+    const std::wstring successSource = L"enqueue-success.jpg";
+    const auto successAuthority = successRuntime.BeginSubmission(successSource, 443u);
+    {
+        SubmissionReservationGuard reservation(
+            successRuntime, successSource, successAuthority.generation, 443u);
+        Check(successRuntime.EnqueueLatest(
+                  MakeResult(successSource, 443u, successAuthority), SamePath),
+              "a matching enqueue must admit the reservation");
+        reservation.Release();
+    }
+    Check(successRuntime.PendingCount() == 1u &&
+              successRuntime.RequestSnapshot(successAuthority.generation).has_value(),
+          "a released reservation guard must not cancel an admitted request");
+    Check(successRuntime.CancelGenerationsAndDropQueued() == 1u &&
+              successRuntime.PendingCount() == 0u,
+          "the admitted guard sequence must remain normally cancellable");
+}
+
+void CheckCommittingReservationSurvivesShutdownCancellation() {
+    fasticc::RecipeSaveRuntime runtime;
+    const auto authority = runtime.BeginSubmission(L"committing-reservation.jpg", 45u);
+    runtime.EnqueueLatest(MakeResult(
+        L"committing-reservation.jpg", 45u, authority), SamePath);
+    auto running = runtime.WaitTakeNext();
+    Check(running && running->generation == authority.generation,
+          "committing reservation test must take the exact request");
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::OpenExternalEditor;
+    Check(runtime.AttachPostActionToLatest(
+              L"committing-reservation.jpg", 45u, action, 4501u),
+          "committing reservation must retain its post action");
+    Check(runtime.MarkReadyToCommit(
+              L"committing-reservation.jpg", authority.generation, 45u),
+          "committing reservation must become ready");
+    Check(runtime.TryBeginCommit(
+              L"committing-reservation.jpg", authority.generation, 45u) ==
+              fasticc::RecipeSaveCommitDecision::Started,
+          "committing reservation must acquire commit ownership");
+
+    const auto queued = runtime.BeginSubmission(L"queued-during-commit.jpg", 46u);
+    runtime.EnqueueLatest(MakeResult(
+        L"queued-during-commit.jpg", 46u, queued), SamePath);
+    fasticc::EditCommitPostAction queuedAction;
+    queuedAction.kind = fasticc::EditCommitPostActionKind::DeleteSource;
+    Check(runtime.AttachPostActionToLatest(
+              L"queued-during-commit.jpg", 46u, queuedAction, 4601u),
+          "shutdown test must attach the queued request action");
+    Check(runtime.CancelGenerationsAndDropQueued() == 1u,
+          "shutdown cancellation must report only the queued request as dropped");
+    const auto snapshot = runtime.RequestSnapshot(authority.generation);
+    Check(snapshot.has_value() && snapshot->state ==
+              fasticc::RecipeSaveRequestState::Committing,
+          "shutdown cancellation must preserve a request that owns commit");
+    Check(runtime.HasQueuedSource(L"committing-reservation.jpg") &&
+              runtime.PendingPostActionAuthority(
+                  L"committing-reservation.jpg").value_or(0u) == 4501u,
+          "shutdown cancellation must preserve committing source bookkeeping");
+    Check(!runtime.HasQueuedSource(L"queued-during-commit.jpg") &&
+              !runtime.PendingPostActionAuthority(L"queued-during-commit.jpg"),
+          "shutdown cancellation must clear only dropped generation bookkeeping");
+
+    Check(runtime.CompleteCommit(
+              L"committing-reservation.jpg", authority.generation, 45u, true),
+          "the preserved commit must still be completable");
+    const auto accounting = runtime.AccountCompletion(
+        L"committing-reservation.jpg", authority.generation, 45u);
+    Check(accounting.accounted && accounting.remaining == 0u,
+          "the preserved commit must retain one terminal accounting step");
+}
+
+void CheckLogicalPathKeyControlsSourceAliasing() {
+    const auto upperKey = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerCase\\Photo.JPG", L"C:\\QiewerCase",
+        fasticc::PathCasePolicy::Sensitive);
+    const auto lowerKey = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerCase\\photo.jpg", L"C:\\QiewerCase",
+        fasticc::PathCasePolicy::Sensitive);
+    Check(!upperKey.empty() && !lowerKey.empty() && upperKey != lowerKey,
+          "case-sensitive logical keys must preserve distinct source spellings");
+
+    fasticc::RecipeSaveRuntime runtime;
+    const auto upper = runtime.BeginSubmission(
+        L"C:\\QiewerCase\\Photo.JPG", 46u, upperKey);
+    runtime.EnqueueLatest(MakeResult(
+        L"C:\\QiewerCase\\Photo.JPG", 46u, upper), fasticc::SamePath);
+    const auto lower = runtime.BeginSubmission(
+        L"C:\\QiewerCase\\photo.jpg", 47u, lowerKey);
+    runtime.EnqueueLatest(MakeResult(
+        L"C:\\QiewerCase\\photo.jpg", 47u, lower), fasticc::SamePath);
+
+    Check(runtime.PendingCount() == 2u,
+          "logical path keys must prevent case-sensitive sources from aliasing");
+    Check(runtime.IsRevisionQueued(
+              L"C:\\QiewerCase\\photo.jpg", 47u, lowerKey),
+          "the logical key must locate the exact case-sensitive queued revision");
+    const auto upperCompletion = runtime.AccountCompletion(
+        L"C:\\QiewerCase\\Photo.JPG", upper.generation, 46u);
+    const auto lowerCompletion = runtime.AccountCompletion(
+        L"C:\\QiewerCase\\photo.jpg", lower.generation, 47u);
+    Check(upperCompletion.accounted && lowerCompletion.accounted &&
+              lowerCompletion.remaining == 0u,
+          "distinct logical source keys must each receive terminal accounting");
+
+    const auto insensitiveKey = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerCase\\Photo.JPG", L"C:\\QiewerCase",
+        fasticc::PathCasePolicy::Insensitive);
+    fasticc::RecipeSaveRuntime insensitiveRuntime;
+    const auto insensitive = insensitiveRuntime.BeginSubmission(
+        L"C:\\QiewerCase\\Photo.JPG", 48u, insensitiveKey);
+    insensitiveRuntime.EnqueueLatest(MakeResult(
+        L"C:\\QiewerCase\\photo.jpg", 48u, insensitive), fasticc::SamePath);
+    Check(insensitiveRuntime.PendingCount() == 1u &&
+              insensitiveRuntime.IsRevisionQueued(
+                  L"C:\\QiewerCase\\photo.jpg", 48u, insensitiveKey),
+          "case-insensitive logical policy must alias equivalent source spellings");
+    const auto currentAuthority = insensitiveRuntime.CurrentSubmissionAuthority(
+        L"C:\\QiewerCase\\photo.jpg", 48u, insensitiveKey);
+    Check(currentAuthority.has_value() &&
+              currentAuthority->generation == insensitive.generation &&
+              currentAuthority->token == insensitive.token &&
+              currentAuthority->sourceKey == insensitiveKey,
+          "the current authority query must return the exact aliased submission");
+    const auto insensitiveCompletion = insensitiveRuntime.AccountCompletion(
+        L"C:\\QiewerCase\\photo.jpg", insensitive.generation, 48u);
+    Check(insensitiveCompletion.accounted && insensitiveCompletion.remaining == 0u,
+          "case-insensitive aliased completion must retain exact accounting");
+    Check(!insensitiveRuntime.CurrentSubmissionAuthority(
+               L"C:\\QiewerCase\\photo.jpg", 48u, insensitiveKey),
+          "accounted submissions must no longer expose a current authority");
+
+    fasticc::RecipeSaveRuntime failedRuntime;
+    fasticc::FailedRecipeSaveSnapshot failedSnapshot;
+    failedSnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
+    failedSnapshot.sourceFileIdentity.logicalPathKey = insensitiveKey;
+    failedRuntime.StoreFailedSave(failedSnapshot);
+    Check(failedRuntime.HasFailedSaves() && failedRuntime.FailedSaveCount() == 1u &&
+              failedRuntime.FailedSaveSnapshots().front().sourcePath ==
+                  L"C:\\QiewerCase\\Photo.JPG",
+          "failed snapshots must retain display spelling while using the logical key");
+    const auto retryAuthority = failedRuntime.BeginSubmission(
+        L"C:\\QiewerCase\\photo.jpg", 49u, insensitiveKey);
+    Check(!failedRuntime.HasFailedSaves(),
+          "a same-logical-path submission must clear an aliased failed snapshot");
+    Check(failedRuntime.CancelSubmission(
+              L"C:\\QiewerCase\\photo.jpg", retryAuthority.generation, 49u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled,
+          "the failed alias retry reservation must be cancellable before enqueue");
+
+    fasticc::FailedRecipeSaveSnapshot eraseSnapshot;
+    eraseSnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
+    eraseSnapshot.sourceFileIdentity.logicalPathKey = insensitiveKey;
+    failedRuntime.StoreFailedSave(eraseSnapshot);
+    failedRuntime.EraseFailedSave(
+        L"C:\\QiewerCase\\photo.jpg", insensitiveKey);
+    Check(!failedRuntime.HasFailedSaves(),
+          "explicit failed-save cleanup must accept the existing logical key");
 }
 
 void CheckRealCommitBoundaryWithTransaction() {
@@ -365,6 +625,10 @@ int main() {
     CheckCommitCancellationWins();
     CheckCommitWinsCancellationCompletes();
     CheckUndeliveredResultPayload();
+    CheckCommittingReservationSurvivesShutdownCancellation();
+    CheckUnqueuedReservationIsRetired();
+    CheckEnqueueFailureReservationRollback();
+    CheckLogicalPathKeyControlsSourceAliasing();
     CheckRealCommitBoundaryWithTransaction();
 
     const auto firstAuthority = runtime.BeginSubmission(L"a.jpg", 1u);

@@ -52,14 +52,17 @@ public:
         const std::wstring& path, std::wstring& error, bool enumerateElements = false);
 
     const AiDocumentSnapshot& Snapshot() const noexcept {
+        PdfiumExecutionGuard execution;
         EnsureNeutralShadow();
         return snapshot_;
     }
     const AiNeutralDocument& NeutralDocument() const noexcept {
+        PdfiumExecutionGuard execution;
         EnsureNeutralShadow();
         return neutralDocument_;
     }
     const std::vector<fasticc::QiewerDocument>& NeutralQiewerDocuments() const noexcept {
+        PdfiumExecutionGuard execution;
         EnsureNeutralShadow();
         return neutralQiewerDocuments_;
     }
@@ -138,6 +141,7 @@ private:
     static AiRectF TransformRect(const AiRectF& rect, const AffineMatrix& matrix);
     ElementRecord* Find(std::uint32_t pageIndex, std::uint64_t id);
     const ElementRecord* Find(std::uint32_t pageIndex, std::uint64_t id) const;
+    bool IsEffectivelyVisible(std::uint32_t pageIndex, const ElementRecord& element) const;
     bool RenderConfigured(std::uint32_t pageIndex, const AiRectF& workspaceBounds,
         std::uint32_t pixelWidth, std::uint32_t pixelHeight,
         bool transparent, AiBitmap& out, std::wstring& error);

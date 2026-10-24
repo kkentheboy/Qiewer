@@ -102,6 +102,16 @@ if export_exts != export_verbs or export_exts != {'.psd', '.psb'}:
           ', '.join(sorted(export_verbs)))
     sys.exit(1)
 for ext in export_exts:
+    shell_prefix = f'SystemFileAssociations\\{ext}\\shell"'
+    order_lines = [ln for ln in text.splitlines() if shell_prefix in ln and 'Root: HKLM;' in ln]
+    if not any('ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"' in ln for ln in order_lines):
+        print(f'FAIL: {ext} Open and image export must be adjacent after canonical verbs')
+        sys.exit(1)
+    for verb in ('QiewerOpen', 'QiewerExportImage'):
+        prefix = f'SystemFileAssociations\\{ext}\\shell\\{verb}"'
+        if any(prefix in ln and 'ValueName: "Position"' in ln for ln in text.splitlines()):
+            print(f'FAIL: {ext} must not detach {verb} to the top/bottom of the menu')
+            sys.exit(1)
     prefix = f'SystemFileAssociations\\{ext}\\shell\\QiewerExportImage'
     ext_lines = [ln for ln in text.splitlines() if prefix in ln and 'Root: HKLM;' in ln]
     if not any('ValueName: ""; ValueData: "导出图片"' in ln for ln in ext_lines):
@@ -176,6 +186,21 @@ for needle in (
     if needle not in cleanup:
         print(f'FAIL: user shadow cleanup does not cover conversion class field {needle!r}')
         sys.exit(1)
+if sys.platform == 'win32':
+    from shell_menu_order_probe import verify_shell_menu_order
+    menu_cases = []
+    for ext in sorted(export_exts):
+        def registry_value(suffix):
+            pattern = (r'Subkey: "Software\\Classes\\SystemFileAssociations\\' +
+                       re.escape(ext) + re.escape(suffix) +
+                       r'"; ValueType: string; ValueName: ""; ValueData: "([^"]+)"')
+            return re.search(pattern, text).group(1)
+        menu_cases.append({'extension': ext, 'order': registry_value(r'\shell'),
+                           'open_label': registry_value(r'\shell\QiewerOpen'),
+                           'export_label': registry_value(r'\shell\QiewerExportImage')})
+    verify_shell_menu_order(root, menu_cases)
+else:
+    print('NOT_RUN: native Shell menu ordering requires Windows')
 print(f'UNIFIED SHELL OPEN + FORMAT CONVERSION CONTRACT PASS '
       f'({len(lines)} open DropTarget entries, {len(conversion_drop_lines)} conversion entries, '
       f'{len(export_exts)} PSD/PSB export entries)')

@@ -141,3 +141,10 @@ handler 的安装、恢复复用同一类型化备份 adapter，历史字符串�
 Capabilities FileAssociations 的已知名称与目标同样从安装器现有
 `RegisterCapability` 调用派生；未知名称即使数据恰好指向 Qiewer 也保留，
 已知名称被第三方接管时也不能删除。安装重配与卸载共用这一逐值实现。
+
+Shared badge policy derives RAW participation from the format catalogue and is used
+by both providers. Anonymous raster streams retain content-classification fallback.
+PSD composite source samples remain straight until source ICC conversion completes;
+RGB/gray no-ICC and failed-ICC paths, and CMYK fallback, premultiply exactly once
+before returning PBGRA. Raster COM class cleanup independently verifies its exact
+module ownership and removes only matching fields, preserving third-party values.

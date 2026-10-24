@@ -2,6 +2,22 @@
 
 Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
 
+Running-image IPC transports only a maximum-160px premultiplied sRGB BGRA
+rendition sampled from an already accepted host image, not a file reread or an
+embedded thumbnail. The receiving existing panel worker applies its captured
+monitor transform once before UI upload. A monitor change rejects that prepared
+preview; missing sRGB pixels or older peers use the existing disk-thumbnail path.
+Peer upload preserves that prepared color independently of the receiver's local
+black-and-white preview mode. Unchanged bounded pixels retain their row bitmap.
+
+The legacy DecodedImage carries the shared ColorDescriptor for explicit display
+preparation. S_FALSE from monitor preparation denotes identity sRGB only after a
+successful context/fallback selection; cancellation or execution failure leaves
+that descriptor unprepared. Identity display uses the complete sRGB backing
+without a duplicate full-sized displayPixels array. A transformed display keeps
+its complete display buffer. RAW provenance, physical identity, quality and the
+cache owner's display-context invalidation remain separately required.
+
 JPEG EXIF first-frame previews may conservatively remove symmetric opaque
 near-black padding when oriented thumbnail pixels and the oriented real source
 aspect agree on the resulting content rectangle. Detection runs before scaling;
@@ -160,6 +176,32 @@ when present, is an additional manual mask applied after semantic replay and
 does not replace or duplicate the Chroma result alpha.
 
 This is the no-double-transform rule.
+
+Raster Session colour replay accepts the normalized `srgbPixels` working
+buffer only. An absent working buffer is a render failure; monitor-prepared
+`displayPixels` cannot be promoted into editing data. Render clones retain
+source CMYK, draft and first-frame provenance. A requested display copy remains
+labelled Working/sRGB until the existing display preparation applies its transform.
+
+Within the existing Session renderer, exposure uses linear-light EV; temperature
+and tint are bounded sRGB channel gains. Tone, saturation, vibrance and HSL are
+bounded display-referred adjustments. Negative vibrance never reverses chroma.
+Texture uses a fine alpha-weighted local luminance mean, while clarity uses a
+broader mean with midtone weighting. Both preserve uniform regions and bound
+their detail contribution. Dehaze estimates a local dark-channel transmission
+and visible airlight, with a transmission floor; negative amounts add the same
+estimated atmospheric veil. These are Qiewer algorithms, not a compatibility
+claim for another editor's private processing.
+
+Spatial effects run after ordinary colour adjustment and before vignette,
+grain and inversion, on premultiplied working BGRA with straight-colour math
+and unchanged alpha. Their temporary fields belong to the render invocation,
+check its cancellation callback, and create no cache or Session authority.
+Vignette uses pixel-centre normalized coordinates. Grain interpolates the existing
+procedural field on a fixed 1024-cell long-edge image grid, so proxy and native
+replay use the same field at the same normalized location. Local filter radii
+scale with rendition size; bounded previews remain approximations of native
+filtering, rather than becoming export pixel authority.
 
 ## 7. Existing ordinary raster path
 

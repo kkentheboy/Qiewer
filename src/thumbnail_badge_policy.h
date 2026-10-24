@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h"
+
 #include <algorithm>
 #include <array>
 #include <cwctype>
@@ -44,6 +46,13 @@ inline bool IsStableProfessionalFormatBadge(std::wstring_view /*pathOrExtension*
 
 inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
+    const auto& format = qiewer::preview::DescribeFormat(extension);
+    if (qiewer::preview::HasFormatFeature(format.features, qiewer::preview::FormatFeature::Raw)) {
+        std::wstring label(extension.substr(1u));
+        std::transform(label.begin(), label.end(), label.begin(),
+            [](wchar_t ch) { return static_cast<wchar_t>(std::towupper(ch)); });
+        return label;
+    }
     if (extension == L".pdf") return L"PDF";
     if (extension == L".exr") return L"EXR";
     if (extension == L".hdr") return L"HDR";
@@ -66,26 +75,9 @@ inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtensio
 }
 
 inline std::wstring BakedBadgeLabelForFormatLabel(std::wstring_view formatLabel) {
-    const std::wstring normalized = Lowercase(formatLabel);
-    if (normalized == L"pdf") return L"PDF";
-    if (normalized == L"exr") return L"EXR";
-    if (normalized == L"hdr") return L"HDR";
-    if (normalized == L"pic") return L"PIC";
-    if (normalized == L"gif") return L"GIF";
-    if (normalized == L"webp") return L"WEBP";
-    if (normalized == L"svg") return L"SVG";
-    if (normalized == L"ico") return L"ICO";
-    if (normalized == L"bmp" || normalized == L"dib" || normalized == L"rle") return L"BMP";
-    if (normalized == L"tif" || normalized == L"tiff") return L"TIF";
-    if (normalized == L"heic" || normalized == L"heif") return L"HEIC";
-    if (normalized == L"avif") return L"AVIF";
-    if (normalized == L"jxr" || normalized == L"wdp" || normalized == L"hdp") return L"JXR";
-    if (normalized == L"fbx") return L"FBX";
-    if (normalized == L"obj") return L"OBJ";
-    if (normalized == L"stl") return L"STL";
-    if (normalized == L"glb") return L"GLB";
-    if (normalized == L"gltf") return L"GLTF";
-    return {};
+    return BakedBadgeLabelForExtension(
+        !formatLabel.empty() && formatLabel.front() == L'.'
+            ? std::wstring(formatLabel) : L"." + std::wstring(formatLabel));
 }
 
 inline bool HasBakedBadgeForExtension(std::wstring_view pathOrExtension) {

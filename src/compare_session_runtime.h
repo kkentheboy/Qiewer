@@ -260,6 +260,21 @@ public:
                                  const std::function<bool()>& deliver) const {
         return IsUpgradeGenerationCurrent(index,generation) && async_.DeliverIfCurrent(index,CompareAsyncLane::Upgrade,ticket,deliver);
     }
+    bool RecordUpgradeDeliveryFailure(std::size_t index,const UiAsyncTicket& ticket) {
+        return index<kPaneCount && async_.RecordDeliveryFailure(index,CompareAsyncLane::Upgrade,ticket);
+    }
+    std::optional<UiAsyncTicket> TakeUpgradeDeliveryFailure(std::size_t index) {
+        return index<kPaneCount ? async_.TakeDeliveryFailure(index,CompareAsyncLane::Upgrade) : std::nullopt;
+    }
+    // UI-owner settlement for a failed upgrade pointer delivery. A stale or
+    // already-consumed ticket leaves the current slot untouched.
+    bool SettleUpgradeDeliveryFailure(std::size_t index) {
+        const auto ticket = TakeUpgradeDeliveryFailure(index);
+        if (!ticket) return false;
+        upgradeState_[index]=CompareUpgradeState::Failed;
+        actualSizePending_[index]=false;
+        return true;
+    }
     bool IsLoadGenerationCurrent(std::size_t index,std::uint64_t generation) const noexcept {
         return index<kPaneCount && loadGeneration_[index].load(std::memory_order_acquire)==generation;
     }
@@ -283,6 +298,17 @@ public:
         ClearPendingLoad(index);
         actualSizePending_[index]=false;
         qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable;
+        upgradeState_[index]=CompareUpgradeState::Idle;
+    }
+    // Role swaps retire work for the old pane identities, but preserve the
+    // user's quality request. The caller then swaps these intent fields with
+    // the pane business state. In-flight work is reduced to Idle so a stale
+    // completion cannot masquerade as a request for the new role.
+    void InvalidateLoadAndUpgradeForSwap(std::size_t index) {
+        if(index>=kPaneCount) return;
+        ++loadGeneration_[index]; ++upgradeGeneration_[index];
+        async_.Cancel(index,CompareAsyncLane::Load); async_.Cancel(index,CompareAsyncLane::Upgrade);
+        ClearPendingLoad(index);
         upgradeState_[index]=CompareUpgradeState::Idle;
     }
     std::uint64_t BeginUpgrade(std::size_t index) {
@@ -476,7 +502,6 @@ public:
         std::swap(readyNativeImage_[first],readyNativeImage_[second]);
         std::swap(readyNativeIdentity_[first],readyNativeIdentity_[second]);
         ClearPendingLoad(first); ClearPendingLoad(second);
-        actualSizePending_[first]=false; actualSizePending_[second]=false;
         std::swap(qualityIntent_[first],qualityIntent_[second]);
         std::swap(upgradeState_[first],upgradeState_[second]);
         std::swap(zoomFactor_[first],zoomFactor_[second]);

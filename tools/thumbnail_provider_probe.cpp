@@ -192,6 +192,13 @@ void U32(std::vector<BYTE>& output, std::uint32_t value) {
     output.push_back(static_cast<BYTE>(value));
 }
 
+std::uint16_t PsdAlphaChannel(std::uint16_t colorMode) noexcept {
+    if (colorMode == 1u) return 1u;
+    if (colorMode == 3u) return 3u;
+    if (colorMode == 4u) return 4u;
+    return 0u;
+}
+
 void U64(std::vector<BYTE>& output, std::uint64_t value) {
     U32(output, static_cast<std::uint32_t>(value >> 32u));
     U32(output, static_cast<std::uint32_t>(value));
@@ -226,6 +233,51 @@ std::vector<BYTE> TestRow(std::uint32_t width, std::uint16_t depth, std::uint16_
         else row[x] = value;
     }
     return row;
+}
+
+BYTE PsdPatternValue(std::uint32_t x, std::uint32_t y, std::uint16_t channel) noexcept {
+    return static_cast<BYTE>((x * 29u + y * 17u + channel * 53u) & 255u);
+}
+
+BYTE PremultiplyByte(BYTE value, BYTE alpha) noexcept {
+    return static_cast<BYTE>((static_cast<unsigned>(value) * alpha + 127u) / 255u);
+}
+
+std::uint32_t ProbeSourceIndex(UINT targetIndex, std::uint32_t sourceLength,
+    UINT targetLength) noexcept {
+    const std::uint64_t numerator =
+        (static_cast<std::uint64_t>(targetIndex) * 2u + 1u) * sourceLength;
+    const std::uint32_t index = static_cast<std::uint32_t>(numerator /
+        (static_cast<std::uint64_t>(targetLength) * 2u));
+    return std::min(sourceLength - 1u, index);
+}
+
+std::array<BYTE, 4> ExpectedRgbPbgra(std::uint32_t x, std::uint32_t y,
+    BYTE alpha) noexcept {
+    const BYTE red = PsdPatternValue(x, y, 0u);
+    const BYTE green = PsdPatternValue(x, y, 1u);
+    const BYTE blue = PsdPatternValue(x, y, 2u);
+    return {{PremultiplyByte(blue, alpha), PremultiplyByte(green, alpha),
+        PremultiplyByte(red, alpha), alpha}};
+}
+
+std::array<BYTE, 4> ExpectedGrayPbgra(std::uint32_t x, std::uint32_t y,
+    BYTE alpha) noexcept {
+    const BYTE gray = PremultiplyByte(PsdPatternValue(x, y, 0u), alpha);
+    return {{gray, gray, gray, alpha}};
+}
+
+std::array<BYTE, 4> ExpectedCmykPbgra(std::uint32_t x, std::uint32_t y,
+    BYTE alpha) noexcept {
+    const UINT cyan = PsdPatternValue(x, y, 0u);
+    const UINT magenta = PsdPatternValue(x, y, 1u);
+    const UINT yellow = PsdPatternValue(x, y, 2u);
+    const UINT black = PsdPatternValue(x, y, 3u);
+    const BYTE red = static_cast<BYTE>((cyan * black + 127u) / 255u);
+    const BYTE green = static_cast<BYTE>((magenta * black + 127u) / 255u);
+    const BYTE blue = static_cast<BYTE>((yellow * black + 127u) / 255u);
+    return {{PremultiplyByte(blue, alpha), PremultiplyByte(green, alpha),
+        PremultiplyByte(red, alpha), alpha}};
 }
 
 std::uint32_t Adler32(const std::vector<BYTE>& bytes) {
@@ -346,12 +398,13 @@ std::vector<BYTE> ZipImageData(std::uint32_t width, std::uint32_t height,
 bool WritePsd(const std::filesystem::path& path, std::uint16_t version,
     std::uint32_t width, std::uint32_t height, std::uint16_t depth, std::uint16_t colorMode,
     std::uint16_t channels, std::uint16_t compression, bool alpha) {
+    const std::uint16_t alphaChannel = PsdAlphaChannel(colorMode);
     std::vector<BYTE> output = PsdPrefix(version, channels, width, height, depth, colorMode, compression);
     const std::size_t bytesPerRow = static_cast<std::size_t>(width) * (depth == 16u ? 2u : 1u);
     for (std::uint16_t channel = 0; channel < channels; ++channel) {
         for (std::uint32_t y = 0; y < height; ++y) {
             const auto row = TestRow(width, depth, channel, y,
-                alpha && channel == (colorMode == 4u ? 4u : 3u));
+                alpha && channel == alphaChannel);
             if (compression == 0u) {
                 output.insert(output.end(), row.begin(), row.end());
             } else {
@@ -597,6 +650,97 @@ bool ThumbnailHasDominantRed(const std::filesystem::path& path) {
     }
     DeleteObject(call.bitmap);
     return red;
+}
+
+struct DibPixel {
+    BYTE blue = 0u;
+    BYTE green = 0u;
+    BYTE red = 0u;
+    BYTE alpha = 0u;
+};
+
+bool ReadDibPixel(const DIBSECTION& section, LONG x, LONG y, DibPixel& pixel) noexcept {
+    if (!section.dsBm.bmBits || section.dsBm.bmBitsPixel != 32 ||
+        section.dsBm.bmWidth <= 0 || section.dsBm.bmHeight == 0 ||
+        x < 0 || y < 0 || x >= section.dsBm.bmWidth ||
+        y >= std::abs(section.dsBm.bmHeight) || section.dsBm.bmWidthBytes == 0) {
+        return false;
+    }
+    // This probe consumes CreateBgraBitmap's top-down backing. GDI's GetObject
+    // may report a positive DIBSECTION height even for that top-down allocation.
+    const LONG storageY = y;
+    const LONG stride = std::abs(section.dsBm.bmWidthBytes);
+    const auto* row = static_cast<const BYTE*>(section.dsBm.bmBits) +
+        static_cast<std::size_t>(storageY) * static_cast<std::size_t>(stride);
+    const BYTE* source = row + static_cast<std::size_t>(x) * 4u;
+    pixel.blue = source[0];
+    pixel.green = source[1];
+    pixel.red = source[2];
+    pixel.alpha = source[3];
+    return true;
+}
+
+bool BitmapContainsExpectedPbgra(HBITMAP bitmap,
+    const std::array<BYTE, 4>& expectedPixel,
+    std::uint32_t sourceX, std::uint32_t sourceY,
+    std::uint32_t sourceWidth, std::uint32_t sourceHeight) noexcept {
+    if (!bitmap || sourceWidth == 0u || sourceHeight == 0u ||
+        sourceX >= sourceWidth || sourceY >= sourceHeight) return false;
+    DIBSECTION section{};
+    if (GetObjectW(bitmap, sizeof(section), &section) != sizeof(section) ||
+        section.dsBm.bmBitsPixel != 32 || section.dsBm.bmWidth <= 0 ||
+        section.dsBm.bmHeight == 0) return false;
+    const LONG width = section.dsBm.bmWidth;
+    const LONG height = std::abs(section.dsBm.bmHeight);
+    // The synthetic provider badge is anchored in the lower-left. The upper
+    // half retains unmodified source pixels and is sufficient for this check.
+    for (LONG y = 0; y < height / 2; ++y) {
+        if (ProbeSourceIndex(static_cast<UINT>(y), sourceHeight,
+                static_cast<UINT>(height)) != sourceY) continue;
+        for (LONG x = 0; x < width; ++x) {
+            if (ProbeSourceIndex(static_cast<UINT>(x), sourceWidth,
+                    static_cast<UINT>(width)) != sourceX) continue;
+            DibPixel actual;
+            if (!ReadDibPixel(section, x, y, actual)) return false;
+            if (std::abs(static_cast<int>(actual.blue) - expectedPixel[0]) <= 2 &&
+                std::abs(static_cast<int>(actual.green) - expectedPixel[1]) <= 2 &&
+                std::abs(static_cast<int>(actual.red) - expectedPixel[2]) <= 2 &&
+                std::abs(static_cast<int>(actual.alpha) - expectedPixel[3]) <= 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool CheckPsdPixelFixture(const std::filesystem::path& path, const wchar_t* label,
+    const std::array<BYTE, 4>& expectedPixel) {
+    ProviderThumbnailCall call;
+    const bool invoked = CallProvider(path, call);
+    DIBSECTION section{};
+    const bool bitmap = call.bitmap &&
+        GetObjectW(call.bitmap, sizeof(section), &section) == sizeof(section);
+    const bool shape = bitmap && section.dsBm.bmBitsPixel == 32 &&
+        section.dsBm.bmWidth == 8 && std::abs(section.dsBm.bmHeight) == 4;
+    // (5,0) has source RGB samples above 128, so straight and once-premultiplied
+    // PBGRA are observably different. Its output region is in the badge-free top half.
+    const bool pixels = shape && BitmapContainsExpectedPbgra(call.bitmap, expectedPixel,
+        5u, 0u, 8u, 4u);
+    const bool passed = invoked && call.result == S_OK && call.alpha == WTSAT_ARGB && pixels;
+    if (!passed && shape) {
+        DibPixel observed{};
+        if (ReadDibPixel(section, 5, 0, observed))
+            std::wcout << L"sample BGRA=" << unsigned(observed.blue) << L"," << unsigned(observed.green)
+                << L"," << unsigned(observed.red) << L"," << unsigned(observed.alpha)
+                << L" expected=" << unsigned(expectedPixel[0]) << L"," << unsigned(expectedPixel[1])
+                << L"," << unsigned(expectedPixel[2]) << L"," << unsigned(expectedPixel[3]) << L"\n";
+    }
+    std::wcout << label << L" PBGRA pixels: " << (passed ? L"passed" : L"failed")
+        << L" (hr=0x" << std::hex << static_cast<unsigned long>(call.result)
+        << std::dec << L", alpha=" << static_cast<int>(call.alpha)
+        << L", shape=" << shape << L", expected=" << pixels << L")\n";
+    if (call.bitmap) DeleteObject(call.bitmap);
+    return passed;
 }
 
 bool WriteProviderBitmap(const std::filesystem::path& path, HBITMAP bitmap) {
@@ -1446,7 +1590,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     if (isolated) gDirectProviderHost = &directHost;
-    const std::array<std::tuple<std::wstring, bool>, 16> cases = {
+    const std::array<std::tuple<std::wstring, bool>, 17> cases = {
         std::tuple{L"small.psd", true},
         std::tuple{L"rle.psd", true},
         std::tuple{L"zip.psd", true},
@@ -1454,6 +1598,7 @@ int wmain(int argc, wchar_t** argv) {
         std::tuple{L"zip.psb", true},
         std::tuple{L"zip_prediction_16.psb", true},
         std::tuple{L"transparent.psd", true},
+        std::tuple{L"gray_alpha.psd", true},
         std::tuple{L"rgb16.psd", true},
         std::tuple{L"cmyk.psd", true},
         std::tuple{L"large.psd", true},
@@ -1471,6 +1616,7 @@ int wmain(int argc, wchar_t** argv) {
         WritePsdZip(root / L"zip.psb", 2u, 8u, 4u, 16u, 3u, 2u) &&
         WritePsdZip(root / L"zip_prediction_16.psb", 2u, 8u, 4u, 16u, 3u, 3u) &&
         WritePsd(root / L"transparent.psd", 1u, 8u, 4u, 8u, 3u, 4u, 0u, true) &&
+        WritePsd(root / L"gray_alpha.psd", 1u, 8u, 4u, 8u, 1u, 2u, 0u, true) &&
         WritePsd(root / L"rgb16.psd", 1u, 8u, 4u, 16u, 3u, 3u, 0u, false) &&
         WritePsd(root / L"cmyk.psd", 1u, 8u, 4u, 16u, 4u, 5u, 0u, true) &&
         WriteSparsePsd(root / L"large.psd") &&
@@ -1515,6 +1661,18 @@ int wmain(int argc, wchar_t** argv) {
         const bool result = ThumbnailForFile(root / name, expected);
         std::wcout << L"Fixture " << name << L": " << (result ? L"passed" : L"failed") << L"\n";
         ok = ok && result;
+    }
+    if (isolated) {
+        const auto transparentExpected = ExpectedRgbPbgra(5u, 0u, 128u);
+        const auto grayExpected = ExpectedGrayPbgra(5u, 0u, 128u);
+        const auto cmykExpected = ExpectedCmykPbgra(5u, 0u, 128u);
+        const bool transparentPixels = CheckPsdPixelFixture(root / L"transparent.psd",
+            L"Transparent RGB", transparentExpected);
+        const bool grayPixels = CheckPsdPixelFixture(root / L"gray_alpha.psd",
+            L"Gray", grayExpected);
+        const bool cmykPixels = CheckPsdPixelFixture(root / L"cmyk.psd",
+            L"CMYK", cmykExpected);
+        ok = ok && transparentPixels && grayPixels && cmykPixels;
     }
     const bool embedded1033 = ThumbnailForFile(root / L"embedded_1033.psd", true) &&
         ThumbnailHasDominantRed(root / L"embedded_1033.psd");

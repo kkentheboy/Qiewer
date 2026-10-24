@@ -166,7 +166,8 @@ inline bool MatchesGpuFrameVariant(
     if (entry.fromRawPreview != image.fromRawPreview) return false;
     if (entry.usedEmbeddedIcc != image.usedEmbeddedIcc) return false;
     if (entry.ignoredBrokenIcc != image.ignoredBrokenIcc) return false;
-    const bool imageDisplayPrepared = !image.displayPixels.empty();
+    const bool imageDisplayPrepared = !image.displayPixels.empty() ||
+        image.displayColor.state == ColorState::DisplayPrepared;
     if (entry.displayPrepared != imageDisplayPrepared) return false;
     return true;
 }
@@ -192,10 +193,14 @@ inline bool CanReuseRawPreview(
     const std::uint64_t required64 = pixelCount * 4u;
     if (required64 > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) return false;
     const std::size_t required = static_cast<std::size_t>(required64);
-    // A trusted preview must contain both the source sRGB bytes and the complete
-    // monitor-prepared display buffer. An absent/short display buffer means that
-    // the producer did not complete color preparation and must fail closed.
-    if (preview->srgbPixels.size() < required || preview->displayPixels.size() < required) return false;
+    // Explicit identity display reuses complete sRGB bytes. Empty pixels alone
+    // never prove preparation; a failed/unknown transform still fails closed.
+    const bool identityDisplay = preview->displayPixels.empty() &&
+        preview->displayColor.state == ColorState::DisplayPrepared &&
+        preview->displayColor.encoding == ColorEncoding::SRGB &&
+        preview->displayColor.profile.kind == ColorProfileKind::StandardSRGB;
+    if (preview->srgbPixels.size() < required ||
+        (preview->displayPixels.size() < required && !identityDisplay)) return false;
 
     const std::uint32_t decodedEdge = (std::max)(preview->width, preview->height);
     if (requestedQuality != 0u && decodedEdge < requestedQuality) return false;
@@ -461,6 +466,23 @@ private:
                 (resident->second->width > image->width || resident->second->height > image->height ||
                  (resident->second->maximumDecodedEdge > image->maximumDecodedEdge && image->maximumDecodedEdge != 0u))) {
                 // A late FastView or smaller proxy must not downgrade a resident Viewport Ready slot.
+                cacheLastUse_[path] = ++cacheUseCounter_;
+                if (makeCurrent) currentCachePath_ = path;
+                return true;
+            }
+            if (resident != cpuProxyCache_.end() && resident->second &&
+                image->fromRawPreview && resident->second->fromRawPreview &&
+                !image->editPreview && !image->sequenceProxy &&
+                resident->second->sourceWidth == image->sourceWidth &&
+                resident->second->sourceHeight == image->sourceHeight &&
+                resident->second->width >= image->width &&
+                resident->second->height >= image->height &&
+                (resident->second->width > image->width ||
+                 resident->second->height > image->height ||
+                 (resident->second->maximumDecodedEdge > image->maximumDecodedEdge &&
+                  image->maximumDecodedEdge != 0u))) {
+                // A late smaller RAW preview must not replace a larger
+                // same-source payload whose authority is still bound to it.
                 cacheLastUse_[path] = ++cacheUseCounter_;
                 if (makeCurrent) currentCachePath_ = path;
                 return true;
@@ -1009,6 +1031,7 @@ public:
         rawPreviewAuthority_.clear();
         cacheBytes_ = 0u;
         activePresentationPath_.clear();
+        currentCachePath_.clear();
         protectedCachePaths_.clear();
         neighbourCachePaths_.clear();
         prefetchQueue_.clear();
@@ -1275,12 +1298,21 @@ public:
                 (!sequenceMode && gpuCacheBytes_ > budget && gpuProxyBytes_ > proxyFloor) ||
                 (!sequenceMode && normalCount() > normalItemLimit)) &&
                gpuFrames_.size() > 1u) {
+            const bool itemPressure = !sequenceMode && normalCount() > normalItemLimit;
             auto choose = [&](bool allowProtected) {
                 auto candidate = gpuFrames_.end();
                 for (auto iterator = gpuFrames_.begin(); iterator != gpuFrames_.end(); ++iterator) {
                     if (iterator->first == currentPath) continue;
                     if (!sequenceMode && iterator->second.sequence) continue;
                     if (!allowProtected && isProtected(iterator->first)) continue;
+                    // A candidate that would consume the reserved Proxy floor
+                    // is not deletable for byte pressure. Filter it while
+                    // scanning so a later, smaller candidate can be reclaimed.
+                    if (!sequenceMode && !itemPressure && gpuCacheBytes_ > budget &&
+                        (iterator->second.bytes > gpuProxyBytes_ ||
+                         gpuProxyBytes_ - iterator->second.bytes < proxyFloor)) {
+                        continue;
+                    }
                     if (candidate == gpuFrames_.end() ||
                         iterator->second.lastUse < candidate->second.lastUse) {
                         candidate = iterator;
@@ -1291,12 +1323,6 @@ public:
             auto candidate = choose(false);
             if (candidate == gpuFrames_.end()) candidate = choose(true);
             if (candidate == gpuFrames_.end()) break;
-            const bool itemPressure = !sequenceMode && normalCount() > normalItemLimit;
-            if (!sequenceMode && !itemPressure && gpuCacheBytes_ > budget &&
-                (candidate->second.bytes > gpuProxyBytes_ ||
-                 gpuProxyBytes_ - candidate->second.bytes < proxyFloor)) {
-                break;
-            }
             ++result.removedEntries;
             if (candidate->second.sequence && candidate->second.bitmap) {
                 ++result.removedReadySequenceFrames;

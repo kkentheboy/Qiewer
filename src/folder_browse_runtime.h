@@ -388,9 +388,16 @@ public:
         similarityStop_ = false;
         for (std::size_t i = 0; i < 2u; ++i) similarityThreads_.emplace_back([this] { SimilarityWorkerLoop(); });
     }
-    std::uint64_t AdvanceSimilarityGeneration() {
-        const auto generation = similarityGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    // Test-only synchronization seam. The callback runs outside
+    // similarityMutex_ and cannot mutate runtime state; it only makes the
+    // generation hand-off race deterministic in the existing unit target.
+    void SetSimilarityBeforeComputeHookForTest(std::function<void(std::uint64_t)> hook) {
         std::lock_guard<std::mutex> lock(similarityMutex_);
+        similarityBeforeComputeHook_ = std::move(hook);
+    }
+    std::uint64_t AdvanceSimilarityGeneration() {
+        std::lock_guard<std::mutex> lock(similarityMutex_);
+        const auto generation = similarityGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         similarityQueue_.clear();
         similarityQueuedKeys_.clear();
         similarityNotificationQueued_.store(false, std::memory_order_release);
@@ -399,14 +406,20 @@ public:
     std::uint64_t SimilarityGeneration() const noexcept { return similarityGeneration_.load(std::memory_order_acquire); }
     void QueueSimilarity(const std::wstring& path, const std::shared_ptr<DecodedImage>& image,
                          std::uint64_t fileSize, std::uint64_t modified, std::uint64_t generation) {
-        if (path.empty() || !image || image->width == 0u || image->height == 0u || generation != SimilarityGeneration()) return;
+        if (path.empty() || !image || image->width == 0u || image->height == 0u) return;
         const LogicalPathKey key = KeyForPath(path);
         {
             std::lock_guard<std::mutex> lock(similarityMutex_);
+            // Generation, queue and dedup registration are one synchronized
+            // transition. A caller that observed the old generation before
+            // AdvanceSimilarityGeneration() acquired this lock cannot append
+            // stale work after the new queue has been cleared.
+            if (generation != similarityGeneration_.load(std::memory_order_acquire)) return;
             const auto cached = similarityCache_.find(key);
             if (cached != similarityCache_.end() && cached->second.valid && cached->second.fileSize == fileSize && cached->second.modified == modified) return;
-            if (similarityQueuedKeys_.count(key) != 0u) return;
-            similarityQueuedKeys_.insert(key);
+            const auto queued = similarityQueuedKeys_.find(key);
+            if (queued != similarityQueuedKeys_.end() && queued->second == generation) return;
+            similarityQueuedKeys_[key] = generation;
             similarityQueue_.push_back(SimilarityWork{generation, path, key, image, fileSize, modified});
         }
         similarityCondition_.notify_one();
@@ -432,7 +445,13 @@ public:
     }
     void AcknowledgeSimilarityNotification() noexcept { similarityNotificationQueued_.store(false, std::memory_order_release); }
     void RequestSimilarityWorkersStop() {
-        { std::lock_guard<std::mutex> lock(similarityMutex_); similarityStop_ = true; similarityQueue_.clear(); }
+        {
+            std::lock_guard<std::mutex> lock(similarityMutex_);
+            similarityStop_ = true;
+            similarityQueue_.clear();
+            similarityQueuedKeys_.clear();
+            similarityNotificationQueued_.store(false, std::memory_order_release);
+        }
         similarityCondition_.notify_all();
     }
     void JoinSimilarityWorkers() {
@@ -1088,12 +1107,23 @@ private:
                 if (similarityStop_) return;
                 work = std::move(similarityQueue_.front()); similarityQueue_.pop_front();
             }
+            std::function<void(std::uint64_t)> beforeCompute;
+            {
+                std::lock_guard<std::mutex> lock(similarityMutex_);
+                beforeCompute = similarityBeforeComputeHook_;
+            }
+            if (beforeCompute) beforeCompute(work.generation);
             ThumbnailSimilaritySignature signature = ComputeSimilarity(work);
             std::function<void()> notify;
             {
                 std::lock_guard<std::mutex> lock(similarityMutex_);
-                similarityQueuedKeys_.erase(work.key);
-                if (work.generation != similarityGeneration_.load(std::memory_order_acquire)) continue;
+                const auto queued = similarityQueuedKeys_.find(work.key);
+                // A stale worker may finish after a newer request for the same
+                // key. Only the generation that owns the registration may
+                // erase it, otherwise G2 can be silently de-duplicated forever.
+                if (queued != similarityQueuedKeys_.end() && queued->second == work.generation)
+                    similarityQueuedKeys_.erase(queued);
+                if (similarityStop_ || work.generation != similarityGeneration_.load(std::memory_order_acquire)) continue;
                 if (signature.valid) similarityCache_[work.key] = signature;
                 if (!similarityNotificationQueued_.exchange(true, std::memory_order_acq_rel)) notify = similarityNotify_;
             }
@@ -1152,10 +1182,11 @@ private:
     mutable std::mutex similarityMutex_;
     std::condition_variable similarityCondition_;
     std::deque<SimilarityWork> similarityQueue_;
-    std::unordered_set<LogicalPathKey> similarityQueuedKeys_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> similarityQueuedKeys_;
     std::unordered_map<LogicalPathKey,ThumbnailSimilaritySignature> similarityCache_;
     std::vector<std::thread> similarityThreads_;
     std::function<void()> similarityNotify_;
+    std::function<void(std::uint64_t)> similarityBeforeComputeHook_;
     std::atomic<std::uint64_t> similarityGeneration_{1u};
     std::atomic<bool> similarityNotificationQueued_{false};
     bool similarityStop_ = false;

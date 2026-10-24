@@ -58,8 +58,16 @@ assert 'SameFileIdentity(snapshot.identity, window.expectedIdentity)' in begin
 apply = MAIN[MAIN.index('void ApplyRunningImagePanelResult('):MAIN.index('bool ToolbarPanelContainsPoint', MAIN.index('void ApplyRunningImagePanelResult('))]
 assert 'result->generation != runningImagePanelActionGeneration_.load()' in apply
 assert 'RunningImagePanelSelfSnapshotMatchesCurrent(result->windows)' in apply
-query = MAIN[MAIN.index('if (data->dwData == kCompareQueryCopyData'):MAIN.index('if (data->dwData == kCompareAppendPathCopyData')]
+query = MAIN[MAIN.index('bool HandleCompareCopyData('):MAIN.index('if (data->dwData == kCompareAppendPathCopyData')]
 assert 'FullPath(displayedSourceIdentityPath_)' in query
+assert 'kRunningPreviewQueryCopyData' in query and 'kRunningPreviewStateCopyData' in query
+assert 'RunningImagePanelEligible() && !firstDrawPending_' in query
+assert 'currentImage_->srgbPixels' in query and 'kRunningPreviewEdge' in query
+assert 'item.self ? bitmap_ : item.previewBitmap.get()' in panel
+assert '!item.self && !item.preview && !item.path.empty()' in apply
+assert 'payload.width > kRunningPreviewEdge' in MAIN and 'payload.height > kRunningPreviewEdge' in MAIN
+assert 'payload.state.requestId != state->pendingRequestId' in MAIN
+assert 'payload.state.sourcePid != sourcePid' in MAIN
 assert 'ShowToast(L"部分窗口未关闭")' in apply
 assert 'autoCompareReportEmpty_ = true;' in apply
 assert 'autoCompareRollbackEmptySession_ = true;' in apply

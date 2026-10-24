@@ -18,6 +18,7 @@ enum class MessageType : std::uint16_t {
     SetCacheQuota = 0x0207,
     Shutdown = 0x0208,
     CrashProbe = 0x0209,
+    ReleaseResource = 0x020a,
     Result = 0x0280,
     OpenResult = 0x0281,
     DescriptorResult = 0x0282,
@@ -27,6 +28,12 @@ enum class MessageType : std::uint16_t {
     BoolResult = 0x0286,
     Error = 0x028f,
 };
+
+// PDF transport has an independent wire revision.  Keep the shared process
+// contract version untouched: an older PDF worker must reject the first
+// request instead of interpreting a worker-local handle as a host handle.
+constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 1u);
+constexpr ProtocolVersion kPdfProtocolVersion{kProtocolMajor, kPdfProtocolMinor};
 
 enum class Status : std::uint32_t {
     Ok = 0,
@@ -81,6 +88,10 @@ struct BlobReadyPayload final {
     std::uint32_t itemCount = 0u;
     std::uint32_t encoding = 1u;
 };
+struct ResourceReleasePayload final {
+    ResourceId resourceId = 0u;
+    LeaseId leaseId = 0u;
+};
 struct SearchResultPayload final {
     std::uint64_t matchCount = 0u;
     std::uint32_t snippetCount = 0u;
@@ -110,6 +121,7 @@ static_assert(std::is_trivially_copyable_v<OpenResultPayload>);
 static_assert(std::is_trivially_copyable_v<DescriptorResultPayload>);
 static_assert(std::is_trivially_copyable_v<SurfaceReadyPayload>);
 static_assert(std::is_trivially_copyable_v<BlobReadyPayload>);
+static_assert(std::is_trivially_copyable_v<ResourceReleasePayload>);
 static_assert(std::is_trivially_copyable_v<SearchResultPayload>);
 static_assert(std::is_trivially_copyable_v<SearchGeometryRecord>);
 static_assert(std::is_trivially_copyable_v<BoolResultPayload>);
@@ -125,7 +137,8 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::Open: case MessageType::PageDescriptor: case MessageType::RenderPreview:
     case MessageType::RenderPng: case MessageType::ExtractTextPages: case MessageType::SearchText:
     case MessageType::HasText: case MessageType::SetCacheQuota: case MessageType::Shutdown:
-    case MessageType::CrashProbe: case MessageType::Result: case MessageType::OpenResult:
+    case MessageType::CrashProbe: case MessageType::ReleaseResource:
+    case MessageType::Result: case MessageType::OpenResult:
     case MessageType::DescriptorResult: case MessageType::SurfaceReady: case MessageType::BlobReady:
     case MessageType::SearchResult: case MessageType::BoolResult: case MessageType::Error:
         return true;
@@ -134,7 +147,10 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
 }
 inline ErrorCode ValidateHeader(const fasticc::ipc::MessageHeader& header) noexcept {
     if (header.magic != kProtocolMagic) return ErrorCode::BadMagic;
-    if (!IsSupportedProtocol(header.version)) return ErrorCode::UnsupportedVersion;
+    if (header.version.major != kPdfProtocolVersion.major ||
+        header.version.minor != kPdfProtocolVersion.minor) {
+        return ErrorCode::UnsupportedVersion;
+    }
     if (header.headerSize != sizeof(fasticc::ipc::MessageHeader)) return ErrorCode::InvalidHeader;
     if (header.payloadSize > kMaxControlPayloadBytes) return ErrorCode::OversizedControlPayload;
     if (!IsKnownMessageType(PdfType(header))) return ErrorCode::InvalidMessageType;

@@ -4,7 +4,7 @@
 
 namespace {
 int failures = 0;
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #x, __FILE__, __LINE__); ++failures; } } while (false)
+#define CHECK(x, ...) do { if (!(x)) { std::fprintf(stderr, "CHECK failed: %s (%s:%d)\n", #x, __FILE__, __LINE__); ++failures; } } while (false)
 
 void TestRolesAndLanesAreIndependent() {
     fasticc::CompareAsyncRuntime runtime;
@@ -34,11 +34,34 @@ void TestClosingInvalidatesEverything() {
     CHECK(!runtime.CanCommit(0u, fasticc::CompareAsyncLane::Load, a));
     CHECK(!runtime.CanCommit(3u, fasticc::CompareAsyncLane::Upgrade, b));
 }
+
+void TestUpgradeDeliveryFailureIsOwnerSettled() {
+    fasticc::CompareAsyncRuntime runtime;
+    const auto first = runtime.Begin(0u, fasticc::CompareAsyncLane::Upgrade, L"first");
+    const auto second = runtime.Begin(1u, fasticc::CompareAsyncLane::Upgrade, L"second");
+
+    CHECK(runtime.RecordDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade, first),
+          "current failed delivery should enter the owner mailbox");
+    const auto settled = runtime.TakeDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade);
+    CHECK(settled && settled->generation == first.generation,
+          "owner should take exactly the failed upgrade ticket");
+    CHECK(!runtime.TakeDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade),
+          "delivery failure mailbox should transfer a ticket once");
+    CHECK(runtime.CanCommit(1u, fasticc::CompareAsyncLane::Upgrade, second),
+          "settling one failed slot must leave another upgrade slot current");
+
+    const auto stale = runtime.Begin(0u, fasticc::CompareAsyncLane::Upgrade, L"new");
+    CHECK(!runtime.RecordDeliveryFailure(0u, fasticc::CompareAsyncLane::Upgrade, first),
+          "stale failed delivery must not enter the owner mailbox");
+    CHECK(runtime.CanCommit(0u, fasticc::CompareAsyncLane::Upgrade, stale),
+          "newer upgrade ticket must remain committable after stale failure");
+}
 }
 
 int main() {
     TestRolesAndLanesAreIndependent();
     TestCancelAllOnlyCancelsRequestedLane();
     TestClosingInvalidatesEverything();
+    TestUpgradeDeliveryFailureIsOwnerSettled();
     return failures == 0 ? 0 : 1;
 }

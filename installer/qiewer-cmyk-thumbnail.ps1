@@ -2,8 +2,8 @@ param(
     [ValidateSet('Install', 'Uninstall', 'ModelBind', 'ModelRestore')]
     [string]$Mode = 'Install',
     [string]$DllPath = '',
-    [string]$ProviderVersion = '1.25.0',
-    [int]$CacheRevision = 25,
+    [string]$ProviderVersion = '1.26.0',
+    [int]$CacheRevision = 26,
     [string]$BackupKey = '',
     [string]$HandlerKey = '',
     [string]$ExpectedClsid = ''

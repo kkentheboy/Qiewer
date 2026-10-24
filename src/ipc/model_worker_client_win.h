@@ -68,6 +68,41 @@ public:
         return outcome == ResponseOutcome::Success;
     }
 
+    // Resize runs on the Host's existing coalescing worker, never on the UI thread.
+    // The request carries the host-owned generation; the worker returns a new
+    // shared-surface lease and leaves the old host lease untouched until the
+    // bridge commits that reply.
+    bool ResizeModel(
+        std::uint64_t generation,
+        std::uint32_t width,
+        std::uint32_t height,
+        SurfaceReply& surface,
+        std::wstring& error) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (width == 0u || height == 0u ||
+            width > kMaxSurfaceEdge || height > kMaxSurfaceEdge) {
+            error = L"3D worker: invalid resize dimensions.";
+            return false;
+        }
+        if (!EnsureWorkerLocked(error)) return false;
+        ResizePayload payload{};
+        payload.width = width;
+        payload.height = height;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(MessageType::Resize, generation, sizeof(payload), requestId, error) ||
+            !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome = ReadSurfaceLocked(generation, requestId, &surface, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
     bool ActivateStagedModel(std::uint64_t generation, SurfaceReply& surface, std::wstring& error) {
         std::lock_guard<std::mutex> lock(ioMutex_);
         if (!EnsureWorkerLocked(error)) return false;

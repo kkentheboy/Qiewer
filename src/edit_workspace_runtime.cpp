@@ -6,18 +6,51 @@
 
 namespace fasticc {
 
-void EditWorkspaceRuntime::EnsureRasterEditSession(
+namespace {
+
+bool ProvenSameEditSource(
+    const std::wstring& currentPath,
+    const FileIdentityRecord& currentIdentity,
+    const std::wstring& candidatePath,
+    const FileIdentityRecord& candidateIdentity) noexcept {
+    // A path is only a locator. For a file-backed edit session, reusing the
+    // existing document requires both sides of the hand-off to carry the same
+    // verified identity. Empty paths with no identity are the explicit
+    // memory-only/clipboard source and remain safely reusable.
+    const bool memoryOnly = currentPath.empty() && candidatePath.empty() &&
+        !currentIdentity.valid && !candidateIdentity.valid;
+    const bool verifiedFile = !currentPath.empty() && !candidatePath.empty() &&
+        SamePath(currentPath, candidatePath) && currentIdentity.valid &&
+        candidateIdentity.valid && SameFileIdentity(currentIdentity, candidateIdentity);
+    return memoryOnly || verifiedFile;
+}
+
+bool SameFilePathNeedsIdentityProof(
+    const std::wstring& currentPath,
+    const std::wstring& candidatePath) noexcept {
+    // A same-path hand-off is ambiguous until the file identity is proven.
+    // Keep the existing workspace in that case: replacing it would bind the
+    // user's edits to pixels whose source has not been authenticated.
+    return !currentPath.empty() && !candidatePath.empty() &&
+        SamePath(currentPath, candidatePath);
+}
+
+}  // namespace
+
+bool EditWorkspaceRuntime::EnsureRasterEditSession(
     std::shared_ptr<DecodedImage> sourceImage,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
-    // Empty URI is the stable source key for a transient clipboard image. Its
-    // invalid FileIdentityRecord keeps the session memory-only.
-    const bool sameSource = sourcePath_.empty() && sourcePath.empty()
-        ? true : SamePath(sourcePath_, sourcePath);
-    if (session_.Active() && sameSource &&
-        (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
+    if (session_.Active() && ProvenSameEditSource(
+            sourcePath_, sourceIdentity_, sourcePath, sourceIdentity)) {
         if (!originalPreview_ && sourceImage) originalPreview_ = sourceImage;
-        return;
+        return true;
+    }
+    if (session_.Active() && SameFilePathNeedsIdentityProof(sourcePath_, sourcePath)) {
+        // The caller may be observing the same path before or after identity
+        // preparation. Until both identities are present and equal, reject
+        // the promotion and preserve the current document/history.
+        return false;
     }
     CancelPrepare();
     closing_.store(false, std::memory_order_release);
@@ -47,23 +80,27 @@ void EditWorkspaceRuntime::EnsureRasterEditSession(
     const std::uint32_t sHeight = originalPreview_ ? (originalPreview_->sourceHeight ? originalPreview_->sourceHeight : originalPreview_->height) : 0u;
     session_.Begin(sWidth, sHeight);
     saveBusy_ = false;
+    return true;
 }
 
-void EditWorkspaceRuntime::BeginWorkspace(
+bool EditWorkspaceRuntime::BeginWorkspace(
     std::shared_ptr<DecodedImage> originalPreview,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
-    const bool sameSource = sourcePath_.empty() && sourcePath.empty()
-        ? true : SamePath(sourcePath_, sourcePath);
-    if (session_.Active() && sameSource &&
-        (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
+    if (session_.Active() && ProvenSameEditSource(
+            sourcePath_, sourceIdentity_, sourcePath, sourceIdentity)) {
         active_ = true;
         saveBusy_ = false;
         if (!originalPreview_ && originalPreview) originalPreview_ = std::move(originalPreview);
-        return;
+        return true;
     }
-    EnsureRasterEditSession(std::move(originalPreview), std::move(sourcePath), std::move(sourceIdentity));
+    if (session_.Active() && SameFilePathNeedsIdentityProof(sourcePath_, sourcePath)) {
+        // Preserve the current document/history and report refused promotion.
+        return false;
+    }
+    if (!EnsureRasterEditSession(std::move(originalPreview), std::move(sourcePath), std::move(sourceIdentity))) return false;
     active_ = true;
+    return true;
 }
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
@@ -265,6 +302,7 @@ void EditWorkspaceRuntime::StoreRenderedPreview(
     if (!image) return;
     const std::size_t imageBytes = ImageByteSize(image);
     std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    RecalculateRenderedPreviewCacheBytesLocked();
     const auto it = previewCache_.find(key);
     if (it != previewCache_.end()) {
         previewCacheBytes_ = previewCacheBytes_ >= it->second.byteSize
@@ -303,6 +341,7 @@ void EditWorkspaceRuntime::ClearRenderedPreviewCache() {
 
 void EditWorkspaceRuntime::TrimRenderedPreviewCache(std::size_t targetBudgetBytes) {
     std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    RecalculateRenderedPreviewCacheBytesLocked();
     while (previewCacheBytes_ > targetBudgetBytes && !previewCache_.empty()) {
         auto oldest = previewCache_.begin();
         for (auto iter = previewCache_.begin(); iter != previewCache_.end(); ++iter) {
@@ -316,9 +355,26 @@ void EditWorkspaceRuntime::TrimRenderedPreviewCache(std::size_t targetBudgetByte
     }
 }
 
+void EditWorkspaceRuntime::RecalculateRenderedPreviewCacheBytesLocked() noexcept {
+    previewCacheBytes_ = 0u;
+    for (auto& entry : previewCache_) {
+        entry.second.byteSize = ImageByteSize(entry.second.image);
+        previewCacheBytes_ += entry.second.byteSize;
+    }
+}
+
+void EditWorkspaceRuntime::RecalculateRenderedPreviewCacheBytes() noexcept {
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    RecalculateRenderedPreviewCacheBytesLocked();
+}
+
 std::size_t EditWorkspaceRuntime::RenderedPreviewCacheBytes() const noexcept {
     std::lock_guard<std::mutex> lock(previewCacheMutex_);
-    return previewCacheBytes_;
+    // Read the shared payload directly so callers cannot observe a stale
+    // accounting value when displayPixels was prepared after insertion.
+    std::size_t total = 0u;
+    for (const auto& entry : previewCache_) total += ImageByteSize(entry.second.image);
+    return total;
 }
 
 bool EditWorkspaceRuntime::IsPreviewCurrent(

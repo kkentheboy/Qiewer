@@ -61,9 +61,16 @@ need("TaskDialogIndirect" not in split_completion and
      "原图已保留）" in split_completion and
      "lastSplitOutputPath_ = firstOutput;" in split_completion and
      "右键菜单可打开首张切片" in split_completion and
-     "const bool openFirstOutput = controlledKeepSourceAndOpen.value_or(false);" in split_completion and
-     "HandleCommand(kContextOpenLastSplitOutput, 0u, hwnd_);" in split_completion,
-     "Split success must retain the source, expose the first output through the non-modal toast/menu path, and preserve the controlled test seam")
+     "if (result->removeSourceAfterExport)" in split_completion and
+     "RemoveSplitSourceAndOpen(*result)" in split_completion,
+     "Split success must apply the pre-export source choice, retaining the first-output menu for kept sources")
+need(confirm_export.index("ChooseSplitExportSource(sourcePath)") < confirm_export.index("ArmOwnerCompletionTimer()") and
+     confirm_export.index("choice == SplitExportChoice::Cancel") < confirm_export.index("++splitRequestSequence_") and
+     "保留原图并切割" in ui and "不保留原图并切割" in ui and
+     "FileCommitTransaction::DeleteOwnedFile(expected.first, expected.second)" in main and
+     "PrepareDeletedAssetUndoRecord" in main and "CanRemoveSplitSource" in main and
+     "DeletePhotoAsset(exported.sourcePath" in ui,
+     "Split must choose before publication, cancel without task admission, and use identity-bound removal with existing Undo")
 need("NativeRecycleAvailable" not in split_completion and
      "RecycleSplitSource(sourcePath, sourceIdentity, {})" not in split_completion and
      "if (!adapter)" in ui,

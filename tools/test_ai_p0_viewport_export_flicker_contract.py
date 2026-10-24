@@ -20,7 +20,8 @@ checks = {
     "page switch reselects initial view": "BuildTree(s); SyncAdjustmentControls(s); ChooseInitialView(s);" in WINDOW,
     "selection is located only when outside canvas": "EnsureSelectionVisible" in WINDOW and "selectedRect.left >= canvas.left" in WINDOW,
     "group child export is explicit and visible-only": "BeginExportGroupChildren" in WINDOW and "VisibleDirectChildren" in WINDOW and 'L"导出子项"' in WINDOW,
-    "hidden export has explicit error": "不能导出隐藏或不存在的 AI 元素" in DOCUMENT and "不能导出位于隐藏组中的 AI 元素" in DOCUMENT,
+    "hidden export has explicit error": ("不能导出隐藏或不存在的 AI 元素" in DOCUMENT and
+        "!IsEffectivelyVisible(pageIndex, *element)" in DOCUMENT),
     "separate export avoids filename collisions": "UniquePngPath" in WORKER and 'L" (" + std::to_wstring(suffix) + L").png"' in WORKER,
     "ai layout avoids all-child redraw": "RDW_ALLCHILDREN" not in WINDOW and "RDW_NOERASE" in WINDOW,
     "psd layout moves without immediate erase repaint": ("BeginDeferWindowPos" in PSD and

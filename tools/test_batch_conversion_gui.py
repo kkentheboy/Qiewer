@@ -44,8 +44,16 @@ user.SetForegroundWindow.argtypes = [wintypes.HWND]
 user.SetForegroundWindow.restype = wintypes.BOOL
 user.BringWindowToTop.argtypes = [wintypes.HWND]
 user.BringWindowToTop.restype = wintypes.BOOL
+user.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user.WindowFromPoint.argtypes = [wintypes.POINT]
+user.WindowFromPoint.restype = wintypes.HWND
+user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user.GetAncestor.restype = wintypes.HWND
 user.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user.AttachThreadInput.restype = wintypes.BOOL
+user.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+    wintypes.UINT, wintypes.UINT, wintypes.UINT]
 user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 user.OpenInputDesktop.restype = wintypes.HANDLE
 user.SetThreadDesktop.argtypes = [wintypes.HANDLE]
@@ -98,8 +106,12 @@ def bind_input_desktop():
 
 
 def focus_capture_target(hwnd):
-    """Require the test-owned dialog to be the foreground capture target."""
+    """Raise the owned dialog; capture separately verifies crop ownership."""
     assert hwnd and user.IsWindow(hwnd), "capture target HWND is no longer valid"
+    # AttachThreadInput requires a message queue on both participating threads.
+    # This harness otherwise only sends cross-process messages and may have none.
+    pending = wintypes.MSG()
+    user.PeekMessageW(ctypes.byref(pending), None, 0, 0, 0)
     current_thread = kernel32.GetCurrentThreadId()
     target_thread = user.GetWindowThreadProcessId(hwnd, None)
     foreground = user.GetForegroundWindow()
@@ -111,16 +123,15 @@ def focus_capture_target(hwnd):
                 if user.AttachThreadInput(current_thread, thread, True):
                     attached.append(thread)
         user.BringWindowToTop(hwnd)
+        user.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x43)
         user.SetForegroundWindow(hwnd)
     finally:
         for thread in reversed(attached):
             user.AttachThreadInput(current_thread, thread, False)
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        if user.GetForegroundWindow() == hwnd:
-            return
-        time.sleep(0.01)
-    raise AssertionError("test dialog did not become the foreground capture target")
+    # Foreground activation can be refused while the user interacts with
+    # another application. The owned window is topmost, and the capture path
+    # still rejects every crop that is outside it or occluded by another HWND.
+    time.sleep(0.05)
 
 
 def wait(process, condition, explanation, timeout=45):
@@ -151,13 +162,15 @@ def windows(pid, class_name="QiewerBatchConversionDialog"):
 
 
 @contextmanager
-def dialog(exe, arguments, run):
+def dialog(exe, arguments, run, env_overrides=None):
     if _capture_desktop is None:
         bind_input_desktop()
     env = os.environ.copy()
     env.update(QIEWER_CONTROLLED_GUI_TEST="1", QIEWER_VERBOSE_DIAGNOSTICS="1",
         QIEWER_CONTROLLED_GUI_TEST_ROOT=str(run),
         TEMP=str(run), TMP=str(run))
+    if env_overrides:
+        env.update({key: str(value) for key, value in env_overrides.items()})
     process = subprocess.Popen([str(exe), *map(str, arguments)], env=env)
     hwnd = 0
     try:
@@ -228,6 +241,15 @@ def finished(process, hwnd, expected):
         "正在取消剩余" not in text(control(hwnd, 6211)), expected)
 
 
+def wait_exit(process, explanation, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timeout: {explanation}")
+
+
 def capture(hwnd, path):
     if os.environ.get("QIEWER_BATCH_SCREENSHOTS") == "1":
         from PIL import ImageGrab
@@ -238,20 +260,24 @@ def capture(hwnd, path):
 
 
 def grab_window_region(hwnd, screen_bbox):
-    """Capture a region from the test-owned HWND, never from the desktop."""
+    """Capture only the visible region owned by the test HWND."""
     from PIL import ImageGrab
-    focus_capture_target(hwnd)
     window_rect = bounds(hwnd)
     left, top, right, bottom = screen_bbox
-    local_bbox = (left - window_rect.left, top - window_rect.top,
-                  right - window_rect.left, bottom - window_rect.top)
-    image = ImageGrab.grab(window=hwnd)
-    if (local_bbox[0] < 0 or local_bbox[1] < 0 or
-            local_bbox[2] > image.width or local_bbox[3] > image.height or
-            local_bbox[2] <= local_bbox[0] or local_bbox[3] <= local_bbox[1]):
+    # HWND/PrintWindow capture can restore a maximized window and forces a
+    # repaint, invalidating both the geometry and the partial-paint evidence.
+    # Sample the presented pixels only after proving the crop is wholly inside
+    # this owned window and its children.
+    if not (window_rect.left <= left < right <= window_rect.right and
+            window_rect.top <= top < bottom <= window_rect.bottom):
         raise AssertionError(
-            f"capture region escaped test HWND: bbox={screen_bbox}, window={window_rect}, image={image.size}")
-    return image.crop(local_bbox)
+            f"capture region escaped test HWND: bbox={screen_bbox}, "
+            f"window={(window_rect.left, window_rect.top, window_rect.right, window_rect.bottom)}")
+    for x in (left, (left + right) // 2, right - 1):
+        for y in (top, (top + bottom) // 2, bottom - 1):
+            hit = user.WindowFromPoint(wintypes.POINT(x, y))
+            assert hit and user.GetAncestor(hit, 2) == hwnd, "capture region is occluded"
+    return ImageGrab.grab(bbox=screen_bbox, all_screens=True)
 
 
 def check_row_repaint(hwnd, count, run):
@@ -260,6 +286,9 @@ def check_row_repaint(hwnd, count, run):
     Do not call RedrawWindow or PrintWindow before sampling: a full repaint
     hides the partial-paint regression that previously erased task rows.
     """
+    # Activation can settle a newly created dialog's initial placement. Do it
+    # before deriving geometry, never inside the pixel capture itself.
+    focus_capture_target(hwnd)
     table = control(hwnd, 6209)
     header = send(table, 0x101F)
     # ShowWindow/WM_DPICHANGED can finish layout after the initiating call
@@ -497,6 +526,78 @@ def main():
             for path in cancelled_output.glob("*.png"))
     assert all(path.read_bytes() == originals[jpg] for path in cancellation_sources)
 
+    # Cancellation must also retire an inspection run that is cancelled before
+    # its first item completes.  Keep enough independent project-local copies
+    # to leave the serial worker busy while the command is delivered.
+    early_sources = []
+    for number in range(96):
+        path = root / f"early-cancel-{number}.jpg"
+        shutil.copyfile(jpg, path)
+        early_sources.append(path)
+    with dialog(exe, ["--batch-convert", *early_sources], root) as (process, hwnd):
+        command(hwnd, 6213)
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)) and
+            "正在后台处理" not in text(control(hwnd, 6211)) and
+            "正在取消剩余" not in text(control(hwnd, 6211)),
+            "early inspection cancellation settles")
+        summary = text(control(hwnd, 6211))
+        assert "已取消 0；" not in summary, summary
+        assert not list(root.glob("early-cancel-*_converted.jpg")), \
+            "inspection cancellation reached conversion"
+        settled = summary
+        time.sleep(0.25)
+        assert text(control(hwnd, 6211)) == settled
+        assert not list(root.glob("early-cancel-*_converted.jpg")), \
+            "cancelled inspection restarted conversion"
+    assert all(path.read_bytes() == originals[jpg] for path in early_sources)
+
+    # Close must cancel the active conversion and wait for its worker before
+    # destroying the dialog.  The WM_CLOSE path is the same path used by the
+    # title-bar X and Alt+F4; Escape is exercised separately below.
+    close_output = root / "close-while-converting-output"
+    close_output.mkdir()
+    with dialog(exe, ["--batch-convert", *early_sources], root) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "close-run inspection")
+        set_format(hwnd, 1)
+        set_text(control(hwnd, 6204), str(close_output))
+        command(hwnd, 1)
+        wait(process, lambda: list(close_output.glob("*.png")),
+            "close-run publishes the current item before close")
+        assert user.PostMessageW(hwnd, 0x0010, 0, 0), "WM_CLOSE was not queued"
+        wait_exit(process, "close waits for active conversion to settle")
+    assert not list(close_output.glob(".qiewer_*")), "close leaked an owned stage"
+    assert all(path.read_bytes() == originals[jpg] for path in early_sources)
+
+    escape_output = root / "escape-while-converting-output"
+    escape_output.mkdir()
+    with dialog(exe, ["--batch-convert", *early_sources], root) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "escape-run inspection")
+        set_format(hwnd, 1)
+        set_text(control(hwnd, 6204), str(escape_output))
+        command(hwnd, 1)
+        assert user.PostMessageW(hwnd, 0x0100, 0x1B, 0), "Escape was not queued"
+        wait_exit(process, "Escape waits for active conversion to settle")
+    assert not list(escape_output.glob(".qiewer_*")), "Escape leaked an owned stage"
+    assert all(path.read_bytes() == originals[jpg] for path in early_sources)
+
+    # PublishNew can report an identity-unknown result after the destination
+    # has already become visible.  The UI must count that row as uncertain /
+    # failed while retaining the published file for inspection, rather than
+    # claiming a successful conversion or deleting the output on close.
+    publication_output = root / "publication-unknown-output"
+    publication_output.mkdir()
+    with dialog(exe, ["--batch-convert", jpg], root,
+                {"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE": "1"}) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "publication inspection")
+        set_format(hwnd, 1)
+        set_text(control(hwnd, 6204), str(publication_output))
+        command(hwnd, 1)
+        finished(process, hwnd, "已完成 0；失败 1")
+        outputs = list(publication_output.glob("*.png"))
+        assert len(outputs) == 1 and outputs[0].stat().st_size > 0, outputs
+        assert not list(publication_output.glob(".qiewer_*")), "publication uncertainty leaked a stage"
+        assert jpg.read_bytes() == originals[jpg]
+
     # The toolbar Tools command enters the same panel and returns to its owner.
     process = subprocess.Popen([str(exe), str(jpg)], env=env)
     main_window = 0
@@ -627,8 +728,35 @@ def psd_export_main():
                 mean = ImageStat.Stat(difference).mean
                 assert all(channel == 0 for channel in mean), (source, mean)
                 print(f"Decoder + matching encoder reference: {source.name}: mean absolute error {mean}")
+
+    # The PSD/PSB shell route starts conversion automatically, so cancellation
+    # must retire the remaining serial tasks through the same worker path.
+    # Use independent project-local copies to avoid the input de-duplication
+    # rule and retain every source for the post-close check.
+    if real_sources:
+        psd_cancel_sources = []
+        psd_cancel_before = {}
+        for number in range(48):
+            source = root / f"psd-cancel-{number}{real_sources[0].suffix}"
+            shutil.copyfile(real_sources[0], source)
+            psd_cancel_sources.append(source)
+            psd_cancel_before[source] = (source.stat().st_size, source.stat().st_mtime_ns)
+        with dialog(exe, ["--export-psd", *psd_cancel_sources], root) as (process, hwnd):
+            command(hwnd, 6213)
+            wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)) and
+                "正在后台处理" not in text(control(hwnd, 6211)) and
+                "正在取消剩余" not in text(control(hwnd, 6211)),
+                "PSD auto-export cancellation settles", timeout=180)
+            summary = text(control(hwnd, 6211))
+            assert "已取消 0；" not in summary, summary
+            outputs = [path for path in root.iterdir()
+                if path.stem.startswith("psd-cancel-") and path.suffix.lower() in (".jpg", ".png")]
+            assert len(outputs) < len(psd_cancel_sources), (summary, outputs)
+            assert not list(root.glob(".qiewer_*")), "PSD cancellation leaked an owned stage"
+        assert all((source.stat().st_size, source.stat().st_mtime_ns) == identity
+            for source, identity in psd_cancel_before.items())
     print(f"PASS: PSD/PSB automatic export, full dimensions, alpha, RGB output, failure continuation, "
-          f"source retention and numbered collisions. Artifacts: {root}")
+          f"source retention, numbered collisions and automatic-export cancellation. Artifacts: {root}")
     return 0
 
 

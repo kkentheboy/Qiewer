@@ -69,25 +69,31 @@ require('kThumbnailContextCompareSelection' in MAIN and '打开到对比模式' 
 require('pendingThumbnailComparePaths_' in MAIN and 'TryResumePendingThumbnailCompareOpen()' in MAIN,
         'normal-mode multi-selection needs deferred Compare entry after selected source commit')
 
-# 5. Pinned Favorites first, frequent folders appended without duplicates, persistent setting.
+# 5. Pinned Favorites and a separate recent-folder section, with persistent pins.
 require('std::wstring thumbnailFavoriteFolders;' in SETTINGS, 'favorite folders setting missing')
 require('ThumbnailFavoriteFolders' in PERSIST, 'favorite folders persistence missing')
 require('SetThumbnailFolderFavorite(' in MAIN and '固定到收藏夹' in MAIN and '从收藏夹取消固定' in MAIN,
         'sidebar pin/unpin actions missing')
 favorites = block(MAIN, 'std::vector<std::wstring> ThumbnailSidebarFavoriteRows(', 'std::wstring ThumbnailCommittedDirectory()')
-require('thumbnailFavoriteFolders_' in favorites and 'ThumbnailFrequentFolders()' in favorites,
-        'favorites list must merge manual pins and frequent folders')
-require('SamePath(existing, path)' in favorites,
-        'frequent rows must de-duplicate manual favorites')
-require('ThumbnailFrequentFolders()' in favorites and 'std::stable_sort(frequent.begin(), frequent.end()' not in favorites,
-        'frequent rows must preserve runtime open-count ranking instead of being alphabetically re-sorted')
-require('L"收藏夹"' in MAIN and 'L"常用文件夹"' not in MAIN,
-        'frequent folders should live under Favorites, not a separate heading')
+require('thumbnailFavoriteFolders_' in favorites and 'ThumbnailFrequentFolders()' not in favorites,
+        'favorites list must contain only manually pinned folders')
+recent = block(MAIN, 'std::vector<std::wstring> ThumbnailSidebarRecentRows(', 'std::wstring ThumbnailCommittedDirectory()')
+require('for (const auto& path : folderBrowse_.ThumbnailRecentFolders())' in recent,
+        'recent rows must preserve the runtime recent-folder order')
+require('ThumbnailSidebarFolderVisible(path)' in recent and 'ThumbnailFolderIsFavorite(path)' in recent,
+        'recent rows must filter hidden and already-pinned folders')
+require('SamePath(existing, path)' in recent,
+        'recent rows must de-duplicate equivalent paths')
+if 'std::stable_sort' in recent:
+    raise AssertionError('recent rows must preserve owner order rather than being re-sorted')
+require('L"收藏夹"' in MAIN and 'L"最近文件夹"' in MAIN,
+        'favorites and recent folders must have separate sidebar headings')
 
-# 6. Hidden directories are excluded from worker, expansion probes and favorite/frequent rows.
+# 6. Hidden directories are excluded from worker, expansion probes and favorite/recent rows.
 visible_helper = block(MAIN, 'bool ThumbnailSidebarFolderVisible(', 'std::vector<std::wstring> ThumbnailSidebarFavoriteRows(')
-require('FILE_ATTRIBUTE_HIDDEN' in visible_helper and 'ThumbnailSidebarFolderVisible(path)' in favorites,
-        'favorite/frequent rows need Windows hidden-folder filtering')
+require('FILE_ATTRIBUTE_HIDDEN' in visible_helper and 'ThumbnailSidebarFolderVisible(path)' in favorites and
+        'ThumbnailSidebarFolderVisible(path)' in recent,
+        'favorite/recent rows need Windows hidden-folder filtering')
 require(thumbnail_worker.count('FILE_ATTRIBUTE_HIDDEN') >= 1,
         'thumbnail folder enumeration must filter hidden directories')
 require('FILE_ATTRIBUTE_HIDDEN' in probe,

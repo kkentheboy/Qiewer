@@ -248,7 +248,7 @@ if(WIN32)
         )
         set_target_properties(QiewerCmykThumbnail PROPERTIES
             OUTPUT_NAME "QiewerCmykThumbnail"
-            VERSION "1.19.0"
+            VERSION "1.20.0"
         )
         if(MSVC)
             # TinyEXR 1.0.13 contains one intentional/unavoidable unreachable-code
@@ -1302,6 +1302,16 @@ endif()
 add_test(NAME QiewerTemporaryGroupRuntimeTests COMMAND QiewerTemporaryGroupRuntimeTests)
 
 if(WIN32)
+    # Native recycle experiments remain opt-in. The registered test exercises
+    # CLI admission and path boundaries without touching files or the Shell.
+    add_executable(QiewerRecycleNativeProbe EXCLUDE_FROM_ALL tools/recycle_native_probe.cpp)
+    target_compile_features(QiewerRecycleNativeProbe PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerRecycleNativeProbe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(QiewerRecycleNativeProbe PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerRecycleNativeProbeAdmission COMMAND QiewerRecycleNativeProbe --self-test)
+
     add_executable(QiewerRecipeSaveRuntimeTests
         tools/tests/test_recipe_save_runtime.cpp
         src/file_commit_transaction.cpp
@@ -1475,8 +1485,8 @@ endforeach()
 set_tests_properties(QiewerAiExportCommitTests PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME QiewerShellRecoveryIsolatedTests COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}"
     -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shell_recovery.ps1")
-add_test(NAME QiewerDevConversionPreviewTests COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}"
-    -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_dev_conversion_preview.ps1")
+# test_dev_conversion_preview.ps1 exercises dev-environment registry staging outside CTest;
+# tooling validation runs it only when installer/qiewer-dev-conversion.ps1 changes.
 
 add_executable(QiewerOperationGateTests
     tools/tests/test_operation_gate.cpp
@@ -1900,6 +1910,7 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerFormatConversionShellHostTests
     QiewerPdfWorker
     QiewerRecipeSaveRuntimeTests
+    QiewerRecycleNativeProbe
     QiewerOcrTests
     QiewerPreviewPbrTests
     QiewerModelWorkerTests

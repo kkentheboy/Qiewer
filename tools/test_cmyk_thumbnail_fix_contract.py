@@ -52,8 +52,8 @@ assert "Previous${Prefix}Kind" in manual_uninstall and "Previous${Prefix}Raw" in
 assert "Stop-Process -Name explorer" not in manual_install and "Stop-Process -Name explorer" not in manual_uninstall
 
 # The provider is part of the normal installer, independent of default-open tasks.
-assert '#define CmykThumbnailProviderVersion "1.25.0"' in installer
-assert '#define CmykThumbnailCacheRevision "25"' in installer
+assert '#define CmykThumbnailProviderVersion "1.26.0"' in installer
+assert '#define CmykThumbnailCacheRevision "26"' in installer
 assert 'Source: "{#PackageStageDir}\\QiewerCmykThumbnail.dll"' in installer
 assert 'Source: "qiewer-cmyk-thumbnail.ps1"' in installer
 assert "InstallCmykThumbnailProvider" in installer

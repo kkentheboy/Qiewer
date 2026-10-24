@@ -1107,7 +1107,8 @@ HRESULT DecodeLibRawToFile(
     // Explicit Shadow keeps the PR05 comparison contract on the old production
     // path; forced legacy, unsupported input, injected failure, or adapter write
     // failure all fall through to the unchanged LibRaw production path below.
-    if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&
+    if (error == 0 && profile == LibRawRenderProfile::Full &&
+        !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&
         !preferLegacyProduction) {
         rawcore::RawCoreProductionSnapshot rawCoreProduction;
         rawcore::RunRawCoreProduction(raw, rawCoreProduction);

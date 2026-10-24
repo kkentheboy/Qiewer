@@ -1,5 +1,7 @@
 #pragma once
 
+#include "image_surface.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -15,7 +17,8 @@ namespace fasticc {
 
 // Legacy production payload for the current viewer decode/cache/display path.
 // PR03 intentionally keeps this authority intact; new consumers bridge through
-// decoded_image_surface_adapter.h instead of growing DecodedImage further.
+// decoded_image_surface_adapter.h. Display preparation reuses the shared color
+// descriptor so identity sRGB display does not require a second pixel copy.
 struct DecodedImage {
     UINT width = 0;
     UINT height = 0;
@@ -36,6 +39,7 @@ struct DecodedImage {
     std::uint64_t recipeRevision = 0;
     std::vector<BYTE> srgbPixels;
     std::vector<BYTE> displayPixels;
+    ColorDescriptor displayColor{};
     std::vector<std::vector<BYTE>> animationSrgbFrames;
     std::vector<std::vector<BYTE>> animationDisplayFrames;
     std::vector<UINT> animationDelaysMs;

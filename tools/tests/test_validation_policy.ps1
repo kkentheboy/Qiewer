@@ -57,6 +57,7 @@ foreach ($case in @(
     @{ files = @("docs/README.md"); deferred = $false; fast = 0 },
     @{ files = @("src/png_worker.cpp"); deferred = $false; fast = 1 },
     @{ files = @('tools/test_assets/batch_conversion/basketball1.png', 'tools/test_assets/batch_conversion/README.md'); deferred = $false; fast = 1 },
+    @{ files = @('third_party/lucide_icons/paths.inc', 'third_party/lucide_icons/search.svg', 'third_party/lucide_icons/README.md'); deferred = $false; fast = 1 },
     @{ files = @(); deferred = $false; fast = 0 },
     @{ files = @('version.iss'); deferred = $false; fast = 0 },
     @{ files = @('tools/run_validation.ps1'); deferred = $false; fast = 0 },

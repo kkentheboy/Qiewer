@@ -142,6 +142,33 @@ check('NotifyQuickEditSaved(false);' in ui and
 check('if (!batch) row(g_infoLabel, 44);' in ui,
       'PSD operation status is not placed on the existing workspace status surface')
 
+# The controlled GUI sequence must enter the same production render-export and
+# Save Copy callers as the user-facing buttons. Its file destinations are
+# project-local test inputs; they only replace the native picker result and do
+# not bypass staging, publication, or image reopen checks.
+check('ReadControlledRenderExportTarget' in ui and
+      'QIEWER_CONTROLLED_GUI_TEST_RENDER_EXPORT_PATH' in ui and
+      'PSD_CONTROLLED_RENDER_EXPORT' in ui and
+      'sendRenderExport()' in ui,
+      'PSD controlled sequence does not exercise and reopen the native render-export path')
+check('PSD_CONTROLLED_SAVE_COPY' in ui and
+      'NotifyQuickEditSaved(false);' in ui,
+      'PSD controlled sequence has no positive Save Copy publication evidence')
+check('QIEWER_CONTROLLED_GUI_TEST_SAVE_AS_CANCEL' in ui and
+      'PSD_CONTROLLED_SAVE_CANCEL' in ui and
+      'sendSaveAsCancel()' in ui,
+      'PSD controlled sequence does not assert Save Copy cancellation preserves the edit')
+store_image_start = ui.index('void StoreCurrentImageEdits() {')
+store_image = ui[store_image_start:ui.index('std::wstring BuildImageStatus(', store_image_start)]
+check('ImageContentTransformChanged(ii)' in store_image and
+      'transform_dirty_preserved=' in ui,
+      'PSD UI synchronization must preserve a scale/offset/rotation-only edit for save and export')
+check('RunControlledExportFeedback(HWND workspace)' in read(ROOT / 'src' / 'psd_quick_edit.h') and
+      'transform_dirty_preserved=' in ui and
+      'controlled_export_feedback_complete' in ui and
+      'source_identity_preserved' in ui,
+      'PSD controlled export feedback seam does not cover transformed non-text PSD copies')
+
 if errors:
     print('PsdQuickEdit static P0 contract: FAILED')
     for e in errors:
