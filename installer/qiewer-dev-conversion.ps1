@@ -64,6 +64,22 @@ foreach ($ext in $exportExtensions) {
         [pscustomobject]@{Key="$verb\command"; Name=''; Data=('"' + $viewer + '" --export-psd "%1"')},
         [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; Data=$clsid})
 }
+$exportPlanCount = $plan.Count
+# Retain exact restore support for the superseded, append-only Position plan.
+# Its participation comes from the same export rows; it is never applied again.
+$oldPositionPlan = @($plan)
+foreach ($ext in @($exportExtensions | Sort-Object -Descending)) {
+    $oldPositionPlan += [pscustomobject]@{
+        Key="Software\Classes\SystemFileAssociations\$ext\shell\QiewerOpen";
+        Name='Position'; Data='Top'}
+}
+# Explicit order keeps the pair together after canonical verbs, without Top.
+$shellOrders = [regex]::Matches($installer,
+    'Subkey: "Software\\Classes\\(SystemFileAssociations\\\.[A-Za-z0-9]+\\shell)"; ValueType: string; ValueName: ""; ValueData: "([^"]+)"')
+foreach ($order in $shellOrders) {
+    $plan += [pscustomobject]@{Key=('Software\Classes\' + $order.Groups[1].Value);
+        Name=''; Data=$order.Groups[2].Value}
+}
 function Read-Key([string]$Path) {
     if ($simulated) {
         if (-not $RegistryStore.ContainsKey($Path)) { return $null }
@@ -116,10 +132,25 @@ function Restore-State($State) {
     # Validate the complete backup before any write. A modified backup cannot
     # expand restoration outside these exact named HKCU values and ancestors.
     $entryCount = @($State.Entries).Count
-    if ($State.Version -ne 1 -or ($entryCount -ne $plan.Count -and $entryCount -ne $legacyPlanCount)) {
-        throw 'Invalid DEV backup.'
+    if ($State.Version -ne 1) { throw 'Invalid DEV backup.' }
+    $restorePlan = $null
+    $candidates = @(
+        [pscustomobject]@{Items=@($plan)},
+        [pscustomobject]@{Items=@($oldPositionPlan)},
+        [pscustomobject]@{Items=@($plan | Select-Object -First $exportPlanCount)},
+        [pscustomobject]@{Items=@($plan | Select-Object -First $legacyPlanCount)})
+    foreach ($candidate in $candidates) {
+        if ($entryCount -ne $candidate.Items.Count) { continue }
+        $matches = $true
+        for ($i=0; $i -lt $entryCount; ++$i) {
+            $entry=$State.Entries[$i]; $item=$candidate.Items[$i]
+            if ($entry.Key -cne $item.Key -or $entry.Name -cne $item.Name -or $entry.OwnedData -cne $item.Data) {
+                $matches = $false; break
+            }
+        }
+        if ($matches) { $restorePlan = @($candidate.Items); break }
     }
-    $restorePlan = @($plan | Select-Object -First $entryCount)
+    if ($null -eq $restorePlan) { throw 'DEV backup does not match a supported exact registration plan.' }
     $allowedNodes = @{}
     foreach ($item in $restorePlan) {
         $cursor = $item.Key

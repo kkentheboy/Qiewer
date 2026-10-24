@@ -24,7 +24,7 @@ Only the files explicitly listed in this section are Current Authority. A file i
 The following documents are planned work and design discussion material, not current implementation Authority or execution authorization. Implement in order, starting each later branch from the merged dependency; completed plans move to history or are explicitly marked Historical.
 
 - [2026-10-18 audit repairs and sub-agent work plan](plans/QIEWER_AUDIT_REPAIR_PLAN_20261018.md) — F1–F19 repair packages, dependencies, worker assignments and verification; pending execution.
-- [2026-10-22 window preview and operation UX repair plan](plans/QIEWER_WINDOW_PREVIEW_AND_OPERATION_UX_PLAN_20261022.md) — U1–U7 taskbar previews, safe source recycling, cancellation behavior and completion feedback; U3–U7 local implementation and internal evidence recorded; U1 measurement, U2 safety work and remaining manual acceptance pending.
+- [2026-10-22 window preview and operation UX repair plan](plans/QIEWER_WINDOW_PREVIEW_AND_OPERATION_UX_PLAN_20261022.md) — U1–U7 in-app running-image cards, source disposition, cancellation and completion feedback. Section 10 records the clarified pre-export choice and user-authorized Undo-backed Split removal; native recycle remains unavailable. Local runtime evidence and remaining manual acceptance are recorded with each candidate.
 
 ## Historical evidence
 

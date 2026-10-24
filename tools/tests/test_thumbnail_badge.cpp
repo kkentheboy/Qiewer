@@ -1,10 +1,21 @@
 #include "thumbnail_badge.h"
+#include "thumbnail_badge_policy.h"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 
 int main() {
+    using namespace fasticc::thumbnail_badge_policy;
+    assert(BakedBadgeLabelForExtension(L"camera.ARW") == L"ARW");
+    assert(BakedBadgeLabelForFormatLabel(L"nef") == L"NEF");
+    assert(BakedBadgeLabelForFormatLabel(L"PNG").empty());
+    assert(BakedBadgeLabelForExtension(L"image.psd").empty());
+    assert(BakedBadgeLabelForExtension(L"image.psb").empty());
+    assert(BakedBadgeLabelForFormatLabel(L"AI").empty());
+    for (const auto& format : qiewer::preview::detail::kFormats)
+        if (qiewer::preview::HasFormatFeature(format.features, qiewer::preview::FormatFeature::Raw))
+            assert(!BakedBadgeLabelForExtension(format.extension).empty());
     assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(256, 256) == 23);
     assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(320, 180) == 29);
     assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(180, 320) == 29);

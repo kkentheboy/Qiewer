@@ -6,8 +6,12 @@
 #include <shlguid.h>
 #include <wrl/client.h>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <filesystem>
@@ -29,7 +33,123 @@ void PrimePbrDirectoryIndex(const std::vector<std::wstring>&) {}
 
 namespace { void Check(bool v, const char* m){ if(!v){ std::cerr << "FAIL: " << m << '\n'; std::exit(1);} } }
 
+namespace {
+
+std::shared_ptr<fasticc::DecodedImage> SimilarityFixtureImage() {
+    auto image = std::make_shared<fasticc::DecodedImage>();
+    image->width = 2u;
+    image->height = 2u;
+    image->srgbPixels.resize(16u, 128u);
+    return image;
+}
+
+bool WaitForSimilarity(
+    fasticc::FolderBrowseRuntime& runtime,
+    const std::wstring& path,
+    std::uint64_t fileSize,
+    std::uint64_t modified) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (runtime.FindSimilaritySignature(path, fileSize, modified)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
+
+void TestSimilarityGenerationAndStopLifecycle() {
+    fasticc::FolderBrowseRuntime runtime;
+    const auto image = SimilarityFixtureImage();
+    const std::wstring firstPath = L"C:\\similarity\\first.png";
+    const std::wstring secondPath = L"C:\\similarity\\second.png";
+    const std::uint64_t generation1 = runtime.SimilarityGeneration();
+
+    std::mutex gateMutex;
+    std::condition_variable gateCondition;
+    std::size_t generation1Entered = 0u;
+    std::size_t generation2Entered = 0u;
+    std::size_t releaseGeneration1 = 0u;
+    std::size_t releaseGeneration2 = 0u;
+    runtime.SetSimilarityBeforeComputeHookForTest([&](std::uint64_t generation) {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        if (generation == generation1) {
+            ++generation1Entered;
+            gateCondition.notify_all();
+            gateCondition.wait(lock, [&] { return releaseGeneration1 != 0u; });
+            --releaseGeneration1;
+        } else {
+            ++generation2Entered;
+            gateCondition.notify_all();
+            gateCondition.wait(lock, [&] { return releaseGeneration2 != 0u; });
+            --releaseGeneration2;
+        }
+    });
+    runtime.EnsureSimilarityWorkersStarted([] {});
+    runtime.QueueSimilarity(firstPath, image, 1u, 1u, generation1);
+    runtime.QueueSimilarity(secondPath, image, 2u, 1u, generation1);
+    {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        Check(gateCondition.wait_for(lock, std::chrono::seconds(3), [&] {
+            return generation1Entered == 2u;
+        }), "both G1 workers should reach the deterministic similarity barrier");
+    }
+
+    const std::uint64_t generation2 = runtime.AdvanceSimilarityGeneration();
+    runtime.QueueSimilarity(firstPath, image, 1u, 2u, generation2);
+    {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        releaseGeneration1 = 1u;
+        gateCondition.notify_all();
+        Check(gateCondition.wait_for(lock, std::chrono::seconds(3), [&] {
+            return generation2Entered == 1u;
+        }), "G2 should enter after one G1 worker completes");
+    }
+
+    // G1 completion must not erase G2's registration. Queueing the same G2 key
+    // again therefore remains a no-op; the old key-only set accepted a second
+    // item after G1 erased the registration.
+    runtime.QueueSimilarity(firstPath, image, 1u, 2u, generation2);
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        releaseGeneration1 = 1u;
+        releaseGeneration2 = 2u;
+        gateCondition.notify_all();
+    }
+    Check(WaitForSimilarity(runtime, firstPath, 1u, 2u),
+        "G2 same-key work should complete after G1 completion");
+    {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        // Allow an old implementation's duplicate queued G2 item to reach the
+        // second worker before asserting the generation-tagged registration.
+        gateCondition.wait_for(lock, std::chrono::milliseconds(500), [&] {
+            return generation2Entered >= 2u;
+        });
+        Check(generation2Entered == 1u,
+            "G1 completion must not admit a duplicate G2 same-key registration");
+    }
+    runtime.SetSimilarityBeforeComputeHookForTest(std::function<void(std::uint64_t)>{});
+    runtime.RequestSimilarityWorkersStop();
+    runtime.JoinSimilarityWorkers();
+
+    // Stopping with work still queued must clear both the queue and the
+    // generation-tagged dedup registration so the same key can be restarted.
+    fasticc::FolderBrowseRuntime restarted;
+    const auto restartImage = SimilarityFixtureImage();
+    const std::wstring restartPath = L"C:\\similarity\\restart.png";
+    const auto restartGeneration = restarted.SimilarityGeneration();
+    restarted.QueueSimilarity(restartPath, restartImage, 9u, 9u, restartGeneration);
+    restarted.RequestSimilarityWorkersStop();
+    restarted.EnsureSimilarityWorkersStarted([] {});
+    restarted.QueueSimilarity(restartPath, restartImage, 9u, 9u, restartGeneration);
+    Check(WaitForSimilarity(restarted, restartPath, 9u, 9u),
+        "stop/restart must clear queued-key registration");
+    restarted.RequestSimilarityWorkersStop();
+    restarted.JoinSimilarityWorkers();
+}
+
+}  // namespace
+
 int main(){
+    TestSimilarityGenerationAndStopLifecycle();
     // Deletion projects the scan's exact directory policy, even when the
     // other case-distinct JPG/RAW record appears first in scan order.
     {

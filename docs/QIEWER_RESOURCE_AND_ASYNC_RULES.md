@@ -1,5 +1,21 @@
 # Qiewer Resource and Async Rules
 
+The running-image panel reuses its existing worker/query and generation. Each
+active peer row may retain at most 160x160 sRGB/display pixels and one small D2D
+bitmap; replacement/clear destroys that row's resources. Query responses validate
+version, exact byte size, request id, HWND/PID and bounded dimensions. The sender
+only samples an already presented CPU image; no decoding, file read or full GPU
+readback runs in the query. The receiver transforms on the existing worker;
+WM_PAINT only uploads the small row bitmap. Device loss clears the GPU handles.
+The UiPayloadMailbox retains panel payloads across failed posts; ordinary owner
+messages drain them through the same generation/self checks. Closing stops
+admission, joins producers and releases row resources before render-target/COM
+teardown. All bitmap recreation paths release row GPU resources; profile changes
+also discard old prepared row pixels. Equal bounded pixels reuse the prior bitmap.
+The self card projects existing tiled presentation rather than its marker bitmap.
+The completed first raster paint broadcasts readiness through the existing
+window-change notification, avoiding the periodic refresh delay for new peers.
+
 Compare picker initialization reads the current scan kind from FolderBrowseRuntime.
 A same-directory ordinary scan keeps its ticket for source indexing and prefix
 discovery, then requests the picker directory snapshot on completion. A stale
@@ -407,16 +423,14 @@ Same-thread recursive fallback initialization fails closed instead of
 deadlocking. Native concurrent and reentrant PDF tests remain required
 before T09 is considered fully verified.
 
-Safety boundaries still needing native Windows closure: ordinary JPG/RAW
-deletion checks identities but submits pathnames to `SHFileOperationW`, so a
-last-moment path replacement remains possible. The Split object-bound staging
-path protects against that replacement but gives Shell a staging pathname,
-which is not the original Recycle Bin restore location. Neither route may be
-reported as fully race-free and native-Restore-correct until the two properties
-are demonstrated together. The shutdown watchdog no longer forcibly terminates the host after its
-diagnostic deadline: I/O that remains blocked may delay program exit.
-Atomic new-transaction admission and durable crash journals still require
-separate implementation before shutdown is considered fully safe.
+Native recycle remains unavailable: ordinary JPG/RAW deletion does not submit
+pathnames to Shell. Existing staging/callback simulations do not establish both
+physical identity and native Recycle Bin Restore naming/location. They cannot
+enable production recycling. The user-authorized Split removal instead uses
+checkpoint-backed DeleteOwnedFile as described in the current file-commit rules
+below. The shutdown watchdog does not forcibly terminate the host after its
+diagnostic deadline: I/O that remains blocked may delay program exit. Existing
+commit admission and versioned journals do not establish native Restore support.
 
 PSD Save Copy publishes only a new name and rejects existing targets (including
 source aliases). PSD Ctrl+S now rejects adopting a post-publication pathname
@@ -431,19 +445,16 @@ committed output before completion, the checkpoint stays on disk for recovery
 and the stale continuation retires. WebP output cleanup uses a DELETE handle
 that denies shared deletion, compares its identity and marks that same file
 object for deletion; a failed publication never owns the candidate filename.
-Save-triggered deletion carries expected identity into backup creation and
-revalidates the captured post-backup identities before recycling files.
-Split's delete-and-jump additionally uses `FileCommitTransaction::RecycleSource`:
-after creating the existing deletion undo checkpoint, a DELETE handle denies
-shared writes/deletes and validates the expected stable file identity. It
-renames that object without replacement to a unique sibling path before the
-recoverable Shell adapter receives the staging path. A concurrent new file
-at the original path is never the Shell target. Adapter failure restores the
-staged object by identity-checked, non-replacing handle rename, or reports its
-recovery path and retains the undo backup when the original cannot be located.
-Unknown identity, cancellation and failed recovery never authorize permanent
-deletion or a jump. Project-local callback simulations verify this boundary;
-they do not establish real Shell/Explorer acceptance.
+Save-triggered deletion retains captured source/member versions but remains
+unavailable while native recycle is disabled. Production Split removal uses the
+explicit pre-export choice, the existing delete worker/checkpoint and
+FileCommitTransaction::DeleteOwnedFile. Its DELETE handle denies shared
+writes/deletes and validates the expected object/version; it does not submit an
+original or staging pathname to Shell. RecycleSplitSource/RecycleSource callback
+simulations remain isolated test evidence only. Unknown source identity,
+cancellation and incomplete export never authorize source removal or a jump.
+Successful acknowledged Split session Undo expires at normal close only under
+the protected all-slices cleanup condition below, independently of native Restore.
 
 Local OCR registers its owning worker record before launching a thread. Any
 registration/launch failure cancels and joins a launched worker, retires the
@@ -524,7 +535,7 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - When the final browse target already has a current bounded FastView decode, the settle timer gives that request a short remaining budget before falling back to foreground. It must not cancel and restart the same expensive decoder just because key release occurred. During this handoff, the window title remains paired with the displayed image and advances when the matching target frame commits.
 - GPU keeps Proxy and Native-recent entries in separate quality slots and separate byte accounting. Native-recent uses a soft budget; normal browsing reserves a Proxy floor. If the protected current Native is itself larger than its soft share, total GPU residency may temporarily exceed the nominal cache target rather than evicting the Proxy base below that floor.
 - GPU frame entries bind to the exact DecodedImage payload instance (payloadBinding / payloadAddress) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags). Reusing cached D2D bitmaps requires matching payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
-- RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source/display buffers and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
+- RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source pixels plus either a complete transformed display buffer or an explicit identity-sRGB display descriptor, and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
 - HEIC/HEIF/AVIF and other existing bounded/specialized foreground routes remain on that route until format-specific Direct-Native A/B evidence validates a change. MP alone is not routing authority.
 - These policies do not mint generation/tickets and do not create a Global CacheManager or Global Decode Scheduler.
@@ -585,7 +596,7 @@ byte budget, accounting for source and display buffers. Worker-local quotas rema
 When navigating away from a PDF session under normal browsing, `PdfSessionRuntime` moves
 its page working set and view bookmark into an `InactiveDocumentRecord` bounded by LRU
 (maximum 2 inactive documents, 30s idle TTL). The backend `PdfDocumentSession` is released
-on exit; final remote wrapper release closes its owned worker transport and backend.
+on exit; the final registered remote wrapper release closes the shared worker transport and backend.
 Transport leases are execution-lifetime bookkeeping, not a second document generation.
 Explicit opens obtain fresh metadata even for the same path; an older wrapper's late
 release cannot close the newer open. COM/session release may finish on the existing
@@ -675,7 +686,7 @@ Viewport Ready retained record.
 
 Embedded-animation presentation starts at original-pixel 100 percent on open,
 navigation and cache return, regardless of source size, auto-fit, remembered
-static zoom or the Normal view lock. This applies to GIF and decoder-identified
+static zoom. This applies to GIF and decoder-identified
 animated PNG/WebP, including an identified first-frame proxy. ViewerApp remains
 the presentation owner; proxy scale uses source width divided by decoded width.
 Complete playback replaces that proxy at the same original-pixel default.
@@ -909,6 +920,15 @@ an unselected current item may stream view-order PIDLs in cancellable batches;
 it retains neither a full-folder path snapshot nor COM objects. Startup provenance
 still requires its captured source and selected/focused opened item.
 
+Ordinary browse always requests FollowExplorer, with the existing natural-name
+fallback when no verified view is available. The former right-click sort selector,
+manual folder refresh, last-session jump and Normal view-lock commands are retired;
+the old BrowseSortMode preference is ignored. Remembered static zoom and startup
+last-session restore retain their existing settings. Thumbnail browsing keeps its
+independent sort controls. Its Normal and Compare sidebars show pinned favorites
+and recent folders under separate headings; recent rows use the existing runtime's
+recency order and omit hidden folders and pinned duplicates.
+
 `tools/test_raster_viewport_navigation.py` runs bounded project-local real-sample
 checks with the existing controlled-GUI mode. That mode also excludes cross-window
 image-panel polling, so a probe cannot read pictures from unrelated running
@@ -990,12 +1010,23 @@ acceptance until the new result is accepted. UI-history eviction does not erase
 these facts. After all producers join, close releases only accepted copies whose
 final output is still the captured version, held against writes/deletes while
 the checkpoint and protected mapping are consumed. Missing/foreign maps, busy or
-changed outputs, failed/stale/undelivered results and deletion recovery stay.
+changed outputs, failed/stale/undelivered results and unresolved deletion recovery stay.
+The user-authorized successful Split removal also has session-only Undo. Its exact
+successful UI receipt accepts the captured slice versions in this same checkpoint
+owner; the worker never creates cleanup authority. After all producers join,
+normal close holds every slice against writes/deletes while consuming the owned
+checkpoint and verified mapping. History eviction keeps that owner's close facts
+and does not create false recovery notes. Successful retirement removes matching
+live Undo references before clearing UI history, so cleanup cannot recreate notes.
+Missing, changed or busy slices preserve the backup; unrelated directory contents
+are never swept. Starting deleted-asset Undo revokes accepted close cleanup before
+the restore worker starts, including cancellation/failed-post/closing cases.
 The last owned copy/map removal also attempts nonrecursive empty-directory
 removal of its `.qiewer_undo` parent; unrelated contents are never swept.
 Failed Recipe completion may release a checkpoint only when the source still
 matches its captured version. Deleted-asset record retirement releases its
-checkpoints only after every restored target matches its committed identity;
+checkpoints only after every restored target matches its committed identity,
+apart from the explicitly accepted session-only Split normal-close path above;
 partial preparation, uncertain failure and history eviction retain the maps.
 DeleteUndoCheckpoint requires the captured checkpoint identity and validates the
 mapping through the same protected mapping handle.
@@ -1086,7 +1117,15 @@ records. No transport id creates request or generation authority.
 
 The native recycle adapter currently fails closed with T05 BLOCKED before any
 Shell mutation, per the explicitly selected product boundary. Ordinary, thumbnail,
-Compare, Split and conversion/compression source cleanup retain source files.
+Compare and conversion/compression source cleanup retain source files. Split's
+explicit pre-export removal choice instead uses the user-authorized existing
+Undo checkpoint plus identity-bound DeleteOwnedFile; it never enables native
+recycling. Close/Esc/cancel returns before worker/timer/request admission. Complete
+nonempty current export is required before submitting its exact source to the
+existing delete worker. Published slice identities are protected against writes
+and replacement until source removal finishes. The existing file-commit admission,
+delete generation/mailbox/close drain and durable Undo retention cover this work;
+stale view completion may retain disk effects/Undo but cannot navigate another view.
 OperationGate exposes that capability before DeletePhotoAsset handles editing,
 OCR, checkpoints or task admission. Unavailable deletion changes presentation
 only. Save post-actions carry the captured source/member versions; completion
@@ -1121,3 +1160,13 @@ Waiting callers check their own cancellation on bounded wakeups, invoking probes
 outside the mutex so PageCount re-entry cannot deadlock. Open/render/progress work
 remains outside the state lock; successful fallback/pageCount publication stays
 synchronized and failure permits retry.
+
+EditWorkspaceRuntime recounts retained rendered previews after display preparation
+and before budget trimming, so a cache-resident payload's display-buffer growth is
+included in its owner's accounting. It does not acquire browse-cache ownership.
+
+Batch inspection cancellation is a typed completion state. Ready rows remain ready;
+an interrupted inspection remains unfinished and can be explicitly retried. Cancel
+never re-arms the automatic inspection timer. Valid option fields stay synchronized
+when another field is temporarily invalid; conversion still validates the complete
+controls before launch.

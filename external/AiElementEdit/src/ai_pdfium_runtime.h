@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,23 @@ constexpr int FPDF_RENDER_NO_NATIVETEXT = 0x04;
 constexpr int FPDF_RENDER_TOBECONTINUED = 1;
 constexpr int FPDF_RENDER_DONE = 2;
 constexpr int FPDF_RENDER_FAILED = 3;
+
+// PDFium's process-wide library state and the handles it creates are shared
+// by every AI document. Keep one execution lane for loading, page/object
+// access, rendering, mutation, and teardown. A recursive mutex is deliberate:
+// document operations call other guarded helpers, and the runtime loader may
+// release a partially constructed PdfiumApi while its outer load scope is held.
+std::recursive_mutex& PdfiumExecutionMutex() noexcept;
+
+class PdfiumExecutionGuard final {
+public:
+    PdfiumExecutionGuard() : lock_(PdfiumExecutionMutex()) {}
+    PdfiumExecutionGuard(const PdfiumExecutionGuard&) = delete;
+    PdfiumExecutionGuard& operator=(const PdfiumExecutionGuard&) = delete;
+
+private:
+    std::lock_guard<std::recursive_mutex> lock_;
+};
 
 struct PdfiumApi final {
     using InitLibraryFn = void (__stdcall*)();

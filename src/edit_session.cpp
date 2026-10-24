@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -161,8 +162,12 @@ bool ColorStateEqual(const ColorAdjustmentState& a, const ColorAdjustmentState& 
     return NearlyEqual(a.exposureEv, b.exposureEv) && NearlyEqual(a.contrast, b.contrast) &&
         NearlyEqual(a.highlights, b.highlights) && NearlyEqual(a.shadows, b.shadows) &&
         NearlyEqual(a.temperature, b.temperature) && NearlyEqual(a.tint, b.tint) &&
+        NearlyEqual(a.vibrance, b.vibrance) &&
         NearlyEqual(a.saturation, b.saturation) && NearlyEqual(a.hslHueDegrees, b.hslHueDegrees) &&
         NearlyEqual(a.hslSaturation, b.hslSaturation) && NearlyEqual(a.hslLightness, b.hslLightness) &&
+        NearlyEqual(a.texture, b.texture) && NearlyEqual(a.clarity, b.clarity) &&
+        NearlyEqual(a.dehaze, b.dehaze) && NearlyEqual(a.vignette, b.vignette) &&
+        NearlyEqual(a.grain, b.grain) &&
         a.invert == b.invert;
 }
 
@@ -283,19 +288,27 @@ void CopyMetadata(const DecodedImage& source, DecodedImage& target) {
     target.recipeRevision = source.recipeRevision;
     target.usedEmbeddedIcc = source.usedEmbeddedIcc;
     target.ignoredBrokenIcc = source.ignoredBrokenIcc;
+    target.sourceCmyk = source.sourceCmyk;
     target.fromRawPreview = source.fromRawPreview;
     target.fromPsdPreview = source.fromPsdPreview;
     target.sequenceProxy = source.sequenceProxy;
     target.displayProxy = source.displayProxy;
+    target.progressiveDraft = source.progressiveDraft;
+    target.firstFrameOnly = source.firstFrameOnly;
     target.animationSource = source.animationSource;
 }
 
 std::shared_ptr<DecodedImage> CloneImage(const DecodedImage& source) {
+    // Display-prepared bytes may contain the monitor transform. They cannot
+    // become editable working pixels, including on the identity path.
+    const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
+    if (!source.width || !source.height || count > std::numeric_limits<std::size_t>::max() / 4u ||
+        source.srgbPixels.size() < count * 4u) return {};
     auto result = std::make_shared<DecodedImage>();
     result->width = source.width;
     result->height = source.height;
     CopyMetadata(source, *result);
-    result->srgbPixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
+    result->srgbPixels = source.srgbPixels;
     result->displayPixels.clear();
     return result;
 }
@@ -351,12 +364,186 @@ void HslToRgb(const Hsl& hsl, float& r, float& g, float& b) noexcept {
     b = HueSection(p, q, h - 1.0f / 3.0f);
 }
 
+// Separable, alpha-weighted box mean. Transparent neighbours contribute no
+// colour; clipped windows are normalized by their actual coverage. Scratch
+// storage belongs to this render, and cancellation is observed on both axes.
+bool LocalMean(const DecodedImage& image, const std::vector<float>& values,
+    unsigned radius, std::vector<float>& mean, const std::function<bool()>& cancel) {
+    const auto w = image.width, h = image.height;
+    std::vector<std::array<float, 2>> rows(values.size());
+    mean.resize(values.size());
+    for (unsigned y = 0; y < h; ++y) {
+        if (cancel && cancel()) return false;
+        double sum = 0.0, weight = 0.0;
+        unsigned next = 0;
+        for (unsigned x = 0; x < w; ++x) {
+            const auto end = static_cast<unsigned>(std::min<std::uint64_t>(w, std::uint64_t(x) + radius + 1u));
+            for (; next < end; ++next) {
+                const auto i = std::size_t(y) * w + next;
+                const float a = image.srgbPixels[i * 4u + 3u] / 255.0f;
+                sum += values[i] * a; weight += a;
+            }
+            if (x > radius) {
+                const auto i = std::size_t(y) * w + x - radius - 1u;
+                const float a = image.srgbPixels[i * 4u + 3u] / 255.0f;
+                sum -= values[i] * a; weight -= a;
+            }
+            rows[std::size_t(y) * w + x] = {static_cast<float>(sum), static_cast<float>(weight)};
+        }
+    }
+    for (unsigned x = 0; x < w; ++x) {
+        if (cancel && cancel()) return false;
+        double sum = 0.0, weight = 0.0;
+        unsigned next = 0;
+        for (unsigned y = 0; y < h; ++y) {
+            const auto end = static_cast<unsigned>(std::min<std::uint64_t>(h, std::uint64_t(y) + radius + 1u));
+            for (; next < end; ++next) {
+                const auto& row = rows[std::size_t(next) * w + x];
+                sum += row[0]; weight += row[1];
+            }
+            if (y > radius) {
+                const auto& row = rows[std::size_t(y - radius - 1u) * w + x];
+                sum -= row[0]; weight -= row[1];
+            }
+            const auto i = std::size_t(y) * w + x;
+            mean[i] = weight > 1e-8 ? static_cast<float>(sum / weight) : values[i];
+        }
+    }
+    return true;
+}
+
+bool LocalMinimum(std::vector<float>& values, unsigned w, unsigned h,
+    unsigned radius, const std::function<bool()>& cancel) {
+    std::vector<float> scratch(values.size());
+    std::vector<unsigned> queue(std::max(w, h));
+    for (unsigned axis = 0; axis < 2u; ++axis) {
+        const unsigned lines = axis == 0 ? h : w, length = axis == 0 ? w : h;
+        const auto index = [=](unsigned line, unsigned p) {
+            return axis == 0 ? std::size_t(line) * w + p : std::size_t(p) * w + line;
+        };
+        for (unsigned line = 0; line < lines; ++line) {
+            if (cancel && cancel()) return false;
+            unsigned head = 0, tail = 0, next = 0;
+            for (unsigned p = 0; p < length; ++p) {
+                const auto end = static_cast<unsigned>(std::min<std::uint64_t>(length, std::uint64_t(p) + radius + 1u));
+                for (; next < end; ++next) {
+                    while (tail > head && values[index(line, queue[tail - 1u])] >= values[index(line, next)]) --tail;
+                    queue[tail++] = next;
+                }
+                while (tail > head && std::uint64_t(queue[head]) + radius < p) ++head;
+                scratch[index(line, p)] = values[index(line, queue[head])];
+            }
+        }
+        values.swap(scratch);
+    }
+    return true;
+}
+
+bool ApplySpatialColorEffects(DecodedImage& image, const ColorAdjustmentState& state,
+    const std::function<bool()>& cancel) {
+    const float dehaze = ClampSigned100(state.dehaze) / 100.0f;
+    const float texture = ClampSigned100(state.texture) / 100.0f;
+    const float clarity = ClampSigned100(state.clarity) / 100.0f;
+    if (dehaze == 0.0f && texture == 0.0f && clarity == 0.0f) return true;
+    const auto count = std::size_t(image.width) * image.height;
+    const unsigned edge = std::max(image.width, image.height);
+    std::vector<float> field(count), filtered;
+    if (dehaze != 0.0f) {
+        // A bounded dark-channel atmospheric model, in the existing sRGB
+        // working representation. Estimate airlight from the brightest visible
+        // sample. A transmission floor bounds amplification/noise near white.
+        std::array<float, 3> air{1.0f, 1.0f, 1.0f};
+        float brightest = -1.0f;
+        for (std::size_t i = 0; i < count; ++i) {
+            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
+            const auto off = i * 4u;
+            const float a = image.srgbPixels[off + 3u] / 255.0f;
+            if (a < 0.5f) continue;
+            const float b = image.srgbPixels[off] / (255.0f * a);
+            const float g = image.srgbPixels[off + 1u] / (255.0f * a);
+            const float r = image.srgbPixels[off + 2u] / (255.0f * a);
+            const float luma = 0.0722f * b + 0.7152f * g + 0.2126f * r;
+            if (luma > brightest) {
+                brightest = luma;
+                air = {std::max(0.1f, b), std::max(0.1f, g), std::max(0.1f, r)};
+            }
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
+            const auto off = i * 4u;
+            const float a = image.srgbPixels[off + 3u] / 255.0f;
+            field[i] = 1.0f;
+            if (a > 0.0f) for (unsigned c = 0; c < 3u; ++c)
+                field[i] = std::min(field[i], image.srgbPixels[off + c] / (255.0f * a * air[c]));
+        }
+        if (!LocalMinimum(field, image.width, image.height, std::max(1u, edge / 128u), cancel)) return false;
+        // Smooth patch transitions before reconstructing RGB to limit halos.
+        if (!LocalMean(image, field, std::max(1u, edge / 256u), filtered, cancel)) return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
+            const auto off = i * 4u;
+            const float a = image.srgbPixels[off + 3u] / 255.0f;
+            if (a <= 0.0f) continue;
+            const float transmission = std::max(0.25f, 1.0f - 0.85f * std::abs(dehaze) * filtered[i]);
+            for (unsigned c = 0; c < 3u; ++c) {
+                const float value = image.srgbPixels[off + c] / (255.0f * a);
+                const float adjusted = dehaze > 0.0f ? (value - air[c]) / transmission + air[c]
+                    : value * transmission + air[c] * (1.0f - transmission);
+                image.srgbPixels[off + c] = static_cast<BYTE>(std::lround(Clamp01(adjusted) * a * 255.0f));
+            }
+        }
+    }
+    if (texture == 0.0f && clarity == 0.0f) return true;
+    for (std::size_t i = 0; i < count; ++i) {
+        if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
+        const auto off = i * 4u;
+        const float a = image.srgbPixels[off + 3u] / 255.0f;
+        field[i] = a > 0.0f ? (0.0722f * image.srgbPixels[off] +
+            0.7152f * image.srgbPixels[off + 1u] + 0.2126f * image.srgbPixels[off + 2u]) / (255.0f * a) : 0.0f;
+    }
+    for (unsigned effect = 0; effect < 2u; ++effect) {
+        const float amount = effect == 0 ? texture : clarity;
+        if (amount == 0.0f) continue;
+        const unsigned radius = effect == 0 ? std::max(1u, edge / 512u) : std::max(2u, edge / 64u);
+        if (!LocalMean(image, field, radius, filtered, cancel)) return false;
+        for (std::size_t i = 0; i < count; ++i) {
+            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
+            const auto off = i * 4u;
+            const float a = image.srgbPixels[off + 3u] / 255.0f;
+            if (a <= 0.0f) continue;
+            const float detail = field[i] - filtered[i];
+            const float midtone = effect == 0 ? 1.0f : 4.0f * field[i] * (1.0f - field[i]);
+            const float delta = amount * midtone * (effect == 0 ? 0.65f : 0.8f) * detail /
+                (1.0f + 8.0f * std::abs(detail));
+            for (unsigned c = 0; c < 3u; ++c) {
+                const float value = image.srgbPixels[off + c] / (255.0f * a);
+                image.srgbPixels[off + c] = static_cast<BYTE>(std::lround(Clamp01(value + delta) * a * 255.0f));
+            }
+        }
+    }
+    return true;
+}
+
+float GrainSample(float x, float y) noexcept {
+    const auto noise = [](unsigned px, unsigned py) {
+        // Existing procedural grain mixer, now sampled in image coordinates.
+        std::uint32_t h = px * 374761393u + py * 668265263u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return (static_cast<float>(h & 0xFFFFu) / 65535.0f - 0.5f) * 2.0f;
+    };
+    const auto ix = static_cast<unsigned>(std::floor(x)), iy = static_cast<unsigned>(std::floor(y));
+    const float fx = x - ix, fy = y - iy;
+    const float top = noise(ix, iy) * (1.0f - fx) + noise(ix + 1u, iy) * fx;
+    const float bottom = noise(ix, iy + 1u) * (1.0f - fx) + noise(ix + 1u, iy + 1u) * fx;
+    return top * (1.0f - fy) + bottom * fy;
+}
+
 std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     const DecodedImage& source,
     const ColorAdjustmentState& state,
     const std::function<bool()>& shouldCancel) {
     if (state.IsIdentity()) return CloneImage(source);
-    const auto& pixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
+    const auto& pixels = source.srgbPixels;
     const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
     if (source.width == 0u || source.height == 0u || count > std::numeric_limits<std::size_t>::max() / 4u ||
         pixels.size() < count * 4u) return {};
@@ -370,9 +557,14 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     const float highlightAmount = ClampSigned100(state.highlights) / 100.0f;
     const float temperature = ClampSigned100(state.temperature) / 100.0f;
     const float tint = ClampSigned100(state.tint) / 100.0f;
+    const float vibrance = ClampSigned100(state.vibrance) / 100.0f;
     const float saturationFactor = std::max(0.0f, 1.0f + ClampSigned100(state.saturation) / 100.0f);
     const float hslSaturationFactor = std::max(0.0f, 1.0f + ClampSigned100(state.hslSaturation) / 100.0f);
     const float lightnessAmount = ClampSigned100(state.hslLightness) / 100.0f;
+    const float vignette = ClampSigned100(state.vignette) / 100.0f;
+    const float grain = std::clamp(state.grain, 0.0f, 100.0f) / 100.0f;
+    const float invW = source.width > 0 ? 1.0f / source.width : 0.0f;
+    const float invH = source.height > 0 ? 1.0f / source.height : 0.0f;
     float hueShift = std::fmod(state.hslHueDegrees, 360.0f);
     if (hueShift > 180.0f) hueShift -= 360.0f;
     if (hueShift < -180.0f) hueShift += 360.0f;
@@ -423,6 +615,21 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
         g = Clamp01(luma + (g - luma) * saturationFactor);
         b = Clamp01(luma + (b - luma) * saturationFactor);
 
+        if (std::abs(vibrance) > 0.001f) {
+            luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+            const float maxC = std::max({r, g, b});
+            const float minC = std::min({r, g, b});
+            const float chroma = maxC - minC;
+            float vWeight = 1.0f - chroma;
+            if (r > g && g >= b && chroma > 0.05f) {
+                vWeight *= 0.5f;
+            }
+            const float vFactor = 1.0f + vibrance * vWeight * (vibrance < 0.0f ? 1.0f : 1.5f);
+            r = Clamp01(luma + (r - luma) * vFactor);
+            g = Clamp01(luma + (g - luma) * vFactor);
+            b = Clamp01(luma + (b - luma) * vFactor);
+        }
+
         Hsl hsl = RgbToHsl(r, g, b);
         hsl.h = std::fmod(hsl.h + hueShift + 360.0f, 360.0f);
         hsl.s = Clamp01(hsl.s * hslSaturationFactor);
@@ -430,6 +637,50 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
         else hsl.l += hsl.l * lightnessAmount;
         hsl.l = Clamp01(hsl.l);
         HslToRgb(hsl, r, g, b);
+
+        const auto pack = [a](float c) -> BYTE {
+            return static_cast<BYTE>(std::lround(Clamp01(c) * a * 255.0f));
+        };
+        output->srgbPixels[off] = pack(b);
+        output->srgbPixels[off + 1u] = pack(g);
+        output->srgbPixels[off + 2u] = pack(r);
+    }
+
+    if (!ApplySpatialColorEffects(*output, state, shouldCancel)) return {};
+    if (vignette == 0.0f && grain == 0.0f && !state.invert) return output;
+    const float grainScale = 1024.0f / static_cast<float>(std::max(source.width, source.height));
+    for (std::size_t i = 0; i < count; ++i) {
+        if ((i & 0x7FFFu) == 0u && shouldCancel && shouldCancel()) return {};
+        const auto off = i * 4u;
+        const float a = output->srgbPixels[off + 3u] / 255.0f;
+        if (a <= 0.0f) continue;
+        float b = Clamp01(output->srgbPixels[off] / (255.0f * a));
+        float g = Clamp01(output->srgbPixels[off + 1u] / (255.0f * a));
+        float r = Clamp01(output->srgbPixels[off + 2u] / (255.0f * a));
+
+        if (std::abs(vignette) > 0.001f) {
+            const float nx = ((static_cast<float>(i % source.width) + 0.5f) * invW - 0.5f) * 2.0f;
+            const float ny = ((static_cast<float>(i / source.width) + 0.5f) * invH - 0.5f) * 2.0f;
+            const float distSq = nx * nx + ny * ny;
+            if (distSq > 0.20f) {
+                const float vFalloff = std::clamp((distSq - 0.20f) / 1.5f, 0.0f, 1.0f);
+                const float vGain = 1.0f + vignette * 0.75f * vFalloff;
+                r = Clamp01(r * vGain);
+                g = Clamp01(g * vGain);
+                b = Clamp01(b * vGain);
+            }
+        }
+
+        if (grain > 0.001f) {
+            const float n = GrainSample((static_cast<float>(i % source.width) + 0.5f) * grainScale,
+                (static_cast<float>(i / source.width) + 0.5f) * grainScale);
+            const float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+            const float gMid = 1.0f - 2.0f * std::abs(luma - 0.5f);
+            const float gNoise = n * grain * 0.18f * std::max(0.2f, gMid);
+            r = Clamp01(r + gNoise);
+            g = Clamp01(g + gNoise);
+            b = Clamp01(b + gNoise);
+        }
 
         if (state.invert) {
             r = 1.0f - r;
@@ -458,7 +709,7 @@ std::shared_ptr<DecodedImage> ApplyMaskState(
         std::all_of(alpha->begin(), alpha->end(), [](std::uint8_t value) { return value == 255u; })) {
         return CloneImage(source);
     }
-    const auto& pixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
+    const auto& pixels = source.srgbPixels;
     const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
     if (pixels.size() < count * 4u) return {};
     auto output = CloneImage(source);
@@ -581,8 +832,12 @@ bool ColorAdjustmentState::IsIdentity() const noexcept {
     return NearlyEqual(exposureEv, 0.0f) && NearlyEqual(contrast, 0.0f) &&
         NearlyEqual(highlights, 0.0f) && NearlyEqual(shadows, 0.0f) &&
         NearlyEqual(temperature, 0.0f) && NearlyEqual(tint, 0.0f) &&
+        NearlyEqual(vibrance, 0.0f) &&
         NearlyEqual(saturation, 0.0f) && NearlyEqual(hslHueDegrees, 0.0f) &&
-        NearlyEqual(hslSaturation, 0.0f) && NearlyEqual(hslLightness, 0.0f) && !invert;
+        NearlyEqual(hslSaturation, 0.0f) && NearlyEqual(hslLightness, 0.0f) &&
+        NearlyEqual(texture, 0.0f) && NearlyEqual(clarity, 0.0f) &&
+        NearlyEqual(dehaze, 0.0f) && NearlyEqual(vignette, 0.0f) &&
+        NearlyEqual(grain, 0.0f) && !invert;
 }
 
 void ColorAdjustmentState::Reset() noexcept { *this = {}; }
@@ -1022,8 +1277,11 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     }
 
     current->editPreview = true;
-    if (options.produceDisplayPixels) current->displayPixels = current->srgbPixels;
-    else current->displayPixels.clear();
+    if (options.produceDisplayPixels) {
+        current->displayPixels = current->srgbPixels;
+        current->displayColor = {ColorState::Working, ColorEncoding::SRGB,
+            {ColorProfileKind::StandardSRGB, "sRGB"}};
+    } else current->displayPixels.clear();
     if (renderResult && (state.renderBaseState || !state.mask.chromaOperations.empty())) {
         renderResult->restoreArtifactEligible = false;
         renderResult->restoreLuminance.reset();

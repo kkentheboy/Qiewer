@@ -21,13 +21,13 @@ assert 'AddRequestedRasterBadge' in RASTER, "shared raster badge application is 
 for label in ('GIF', 'EXR', 'HDR'):
     assert f'L"{label}"' in RASTER, f"{label} format badge must remain"
 
-# 2. Version synchronization: provider 1.25.0 and cache revision 25.
-assert 'kRasterProvider[] = L"1.25.0";' in VERSIONS, "kRasterProvider version is stale"
-assert 'VERSION "1.19.0"' in CMAKELIST, "CMake target VERSION for QiewerCmykThumbnail not updated"
-assert '#define CmykThumbnailProviderVersion "1.25.0"' in ISS, "Inno Setup CmykThumbnailProviderVersion not updated"
-assert '#define CmykThumbnailCacheRevision "25"' in ISS, "Inno Setup CmykThumbnailCacheRevision not updated"
-assert "[string]$ProviderVersion = '1.25.0'" in PS1, "PowerShell script ProviderVersion not updated"
-assert '[int]$CacheRevision = 25' in PS1, "PowerShell script CacheRevision not updated"
+# 2. Version synchronization: provider 1.26.0 and cache revision 26.
+assert 'kRasterProvider[] = L"1.26.0";' in VERSIONS, "kRasterProvider version is stale"
+assert 'VERSION "1.20.0"' in CMAKELIST, "CMake target VERSION for QiewerShellExtension not updated"
+assert '#define CmykThumbnailProviderVersion "1.26.0"' in ISS, "Inno Setup CmykThumbnailProviderVersion not updated"
+assert '#define CmykThumbnailCacheRevision "26"' in ISS, "Inno Setup CmykThumbnailCacheRevision not updated"
+assert "[string]$ProviderVersion = '1.26.0'" in PS1, "PowerShell script ProviderVersion not updated"
+assert '[int]$CacheRevision = 26' in PS1, "PowerShell script CacheRevision not updated"
 
 # 3. Main viewer: normal browsing is always flat 2D; automatic HDR360 switching is absent.
 dispatch = MAIN[MAIN.index('void DispatchDeferredAdvancedPreviewBrowse'):MAIN.index('struct PdfGalleryItemLayout')]

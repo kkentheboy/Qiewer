@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cwctype>
@@ -394,8 +395,11 @@ int SettingsIniDocument::GetInt(std::wstring_view section, std::wstring_view key
     const std::wstring value = Get(section, key);
     if (value.empty()) return fallback;
     wchar_t* end = nullptr;
+    errno = 0;
     const long parsed = std::wcstol(value.c_str(), &end, 10);
-    if (!end || end == value.c_str() || parsed < std::numeric_limits<int>::min() ||
+    while (end && *end && std::iswspace(*end)) ++end;
+    if (errno == ERANGE || !end || end == value.c_str() || *end != L'\0' ||
+        parsed < std::numeric_limits<int>::min() ||
         parsed > std::numeric_limits<int>::max()) {
         return fallback;
     }
@@ -502,7 +506,6 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.autoSaveEdits = document.GetInt(L"Editing", L"AutoSaveEdits", 0) != 0;
     settings.replaceSourceAfterFormatChange = document.GetInt(L"Editing", L"ReplaceSourceAfterFormatChange", 0) != 0;
     settings.chromaLastCombineMode = ClampInt(document, L"Editing", L"ChromaLastCombineMode", 0, 0, 2);
-    settings.browseSortMode = ClampInt(document, L"Viewing", L"BrowseSortMode", 0, 0, 6);
     settings.wheelBehavior = ClampInt(document, L"Interaction", L"WheelBehavior", 0, 0, 2);
     settings.staticImageEditorExecutable = document.Get(L"Editing", L"StaticEditorExecutable",
         document.Get(L"Editing", L"EditorExecutable"));
@@ -552,7 +555,6 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
-    QIEWER_STORE(L"Viewing", L"BrowseSortMode", browseSortMode);
     QIEWER_STORE(L"Interaction", L"WheelBehavior", wheelBehavior);
     document.Set(L"Interaction", L"RightMouseGestures", settings.rightMouseGestures ? L"1" : L"0");
     document.Set(L"Interaction", L"ShowGestureResultHint", settings.showGestureResultHint ? L"1" : L"0");
@@ -597,7 +599,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
 AppSettings MergeSettings(const AppSettings& current, const AppSettings* baseline, const AppSettings& disk) {
     AppSettings merged = baseline ? disk : current;
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
-    QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
+    QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(rawJpegGroupBrowse); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
     QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode);
     QIEWER_MERGE_FIELD(thumbnailRecentFolders); QIEWER_MERGE_FIELD(thumbnailFrequentFolders); QIEWER_MERGE_FIELD(thumbnailFavoriteFolders); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);

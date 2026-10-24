@@ -29,8 +29,8 @@
 #define FormatConversionDropClsidInno "{{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
-#define CmykThumbnailProviderVersion "1.25.0"
-#define CmykThumbnailCacheRevision "25"
+#define CmykThumbnailProviderVersion "1.26.0"
+#define CmykThumbnailCacheRevision "26"
 #define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + ".dll"
 
 [Setup]
@@ -268,6 +268,11 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
+
+; Keep the Qiewer pair adjacent in the normal static-verb group. Canonical open
+; remains first; Position=Top would detach QiewerOpen from image export.
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell"; ValueType: string; ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell"; ValueType: string; ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"
 
 ; PSD/PSB image export verb. Reuse the format-conversion DropTarget transport and
 ; keep the command available for multi-selection through the Player model.
@@ -1375,6 +1380,16 @@ begin
   if not Result then begin
     Log('[ERROR] Qiewer Open verb binding mismatch for ' + Ext +
       '; expected Clsid={#CompareDropClsid}; actual=' + Actual);
+  end;
+  if Result and ((Ext = '.psd') or (Ext = '.psb')) then begin
+    Actual := '';
+    Result := RegQueryStringValue(HKLM,
+      'Software\Classes\SystemFileAssociations\' + Ext +
+      '\shell', '', Actual) and
+      (CompareText(Actual, 'open,edit,QiewerOpen,QiewerExportImage') = 0);
+    if not Result then
+      Log('[ERROR] Qiewer Open and image export must be adjacent for ' + Ext +
+        '; expected open,edit,QiewerOpen,QiewerExportImage; actual=' + Actual);
   end;
 end;
 

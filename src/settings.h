@@ -150,7 +150,6 @@ struct AppSettings {
     int quickJpegQuality = 90;
     int quickPngQuality = 90;
     int chromaLastCombineMode = 0;  // 0=Replace, 1=Add, 2=Subtract
-    int browseSortMode = 0;         // 0=FollowExplorer, 1=NameAsc, 2=NameDesc, 3=ModifiedDesc, 4=ModifiedAsc, 5=SizeDesc, 6=SizeAsc
     int wheelBehavior = 0;           // 0=Zoom, 1=Previous/Next, 2=Long-image scroll
     bool sequenceAutoLoop = true;
     bool preferRasterCompanion = true;

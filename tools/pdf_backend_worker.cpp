@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,18 @@ bool ControlledPdfTestHooksEnabled() noexcept {
     const DWORD length = GetEnvironmentVariableW(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
+}
+
+void SignalTestResourceOwned() noexcept {
+#if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t name[256]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_RESOURCE_OWNED_EVENT", name, static_cast<DWORD>(std::size(name)));
+    if (length == 0u || length >= std::size(name)) return;
+    UniqueWinHandle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name));
+    if (event) SetEvent(event.Get());
+#endif
 }
 
 DWORD TestRenderDelayMilliseconds() noexcept {
@@ -121,8 +134,8 @@ std::vector<std::byte> SerializeStrings(const std::vector<std::wstring>& strings
 
 class PdfWorkerServer final {
 public:
-    PdfWorkerServer(HANDLE commandRead, HANDLE responseWrite, HANDLE parentProcess)
-        : commandRead_(commandRead), responseWrite_(responseWrite), parentProcess_(parentProcess) {}
+    PdfWorkerServer(HANDLE commandRead, HANDLE responseWrite)
+        : commandRead_(commandRead), responseWrite_(responseWrite) {}
 
     int Run() {
         for (;;) {
@@ -155,14 +168,17 @@ public:
             case MessageType::SetCacheQuota:
                 if (!HandleSetQuota(header)) return 29;
                 break;
+            case MessageType::ReleaseResource:
+                if (!HandleReleaseResource(header)) return 30;
+                break;
             case MessageType::Shutdown:
-                if (header.payloadSize != 0u || !SendResult(header)) return 30;
+                if (header.payloadSize != 0u || !SendResult(header)) return 31;
                 return 0;
             case MessageType::CrashProbe:
                 TerminateProcess(GetCurrentProcess(), 0xE1C3u);
-                return 31;
+                return 32;
             default:
-                if (!Discard(header.payloadSize)) return 32;
+                if (!Discard(header.payloadSize)) return 33;
                 if (!SendError(header, Status::InvalidMessage, L"PDF worker: unsupported request.")) return 33;
                 break;
             }
@@ -175,6 +191,18 @@ private:
         std::uint32_t maximumEdge = 0u;
         std::shared_ptr<DecodedImage> image;
         std::uint64_t bytes = 0u;
+    };
+
+    struct ExportedResource final {
+        LeaseId leaseId = 0u;
+        CpuSharedSurface surface{};
+
+        ExportedResource(LeaseId lease, CpuSharedSurface&& value) noexcept
+            : leaseId(lease), surface(std::move(value)) {}
+        ExportedResource(const ExportedResource&) = delete;
+        ExportedResource& operator=(const ExportedResource&) = delete;
+        ExportedResource(ExportedResource&&) noexcept = default;
+        ExportedResource& operator=(ExportedResource&&) noexcept = default;
     };
 
     bool Discard(std::uint32_t bytes) {
@@ -448,6 +476,7 @@ private:
             return SendError(header, Status::TextFailed, L"PDF worker: search response too large.");
         }
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(MessageType::SearchResult);
         response.payloadSize = static_cast<std::uint32_t>(total);
         response.requestId = header.requestId;
@@ -489,9 +518,26 @@ private:
         return SendResult(header);
     }
 
+    bool HandleReleaseResource(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(ResourceReleasePayload)) return false;
+        ResourceReleasePayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (header.resourceId == 0u || payload.resourceId != header.resourceId ||
+            payload.leaseId == 0u) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid resource release.");
+        }
+        const auto it = exportedResources_.find(payload.resourceId);
+        if (it == exportedResources_.end() || it->second.leaseId != payload.leaseId) {
+            return SendError(header, Status::HandleTransferFailed, L"PDF worker: unknown resource lease.");
+        }
+        exportedResources_.erase(it);
+        return SendResult(header);
+    }
+
     template <typename Payload>
     bool SendPayload(const MessageHeader& request, MessageType type, const Payload& payload) {
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(type);
         response.payloadSize = sizeof(payload);
         response.requestId = request.requestId;
@@ -503,6 +549,7 @@ private:
 
     bool SendResult(const MessageHeader& request) {
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(MessageType::Result);
         response.payloadSize = 0u;
         response.requestId = request.requestId;
@@ -519,6 +566,7 @@ private:
         const std::uint32_t bytes =
             payload.messageChars * static_cast<std::uint32_t>(sizeof(wchar_t));
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(MessageType::Error);
         response.payloadSize = sizeof(payload) + bytes;
         response.requestId = request.requestId;
@@ -529,6 +577,16 @@ private:
             return false;
         }
         return bytes == 0u || WriteExact(responseWrite_, message.data(), bytes);
+    }
+
+    void NextResourceLease(ResourceId& resourceId, LeaseId& leaseId) {
+        do {
+            ++resourceId_;
+        } while (resourceId_ == 0u || exportedResources_.find(resourceId_) != exportedResources_.end());
+        ++leaseId_;
+        if (leaseId_ == 0u) ++leaseId_;
+        resourceId = resourceId_;
+        leaseId = leaseId_;
     }
 
     bool SendImageSurface(
@@ -545,39 +603,39 @@ private:
         }
         std::memcpy(surface.Data(), image->srgbPixels.data(), image->srgbPixels.size());
 
-        ++resourceId_;
-        if (resourceId_ == 0u) ++resourceId_;
-        ++leaseId_;
-        if (leaseId_ == 0u) ++leaseId_;
-        HANDLE parentHandle = nullptr;
-        if (!DuplicateHandle(
-                GetCurrentProcess(), surface.MappingHandle(), parentProcess_, &parentHandle,
-                0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
-            return SendError(request, Status::HandleTransferFailed, L"PDF worker: surface handle transfer failed.");
-        }
+        ResourceId resourceId = 0u;
+        LeaseId leaseId = 0u;
+        NextResourceLease(resourceId, leaseId);
+        auto resource = exportedResources_.emplace(
+            resourceId, ExportedResource{leaseId, std::move(surface)});
 
+        // Test observation only: the mapping is already worker-owned and has
+        // not been published or duplicated into the host. It never pauses work.
+        SignalTestResourceOwned();
         SurfaceReadyPayload payload{};
-        payload.lease.resourceId = resourceId_;
-        payload.lease.leaseId = leaseId_;
-        payload.lease.byteSize = surface.ByteSize();
+        payload.lease.resourceId = resourceId;
+        payload.lease.leaseId = leaseId;
+        payload.lease.byteSize = resource.first->second.surface.ByteSize();
         payload.lease.handleValue =
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+                resource.first->second.surface.MappingHandle()));
         payload.lease.handleType = HandleType::Win32FileMapping;
         payload.width = image->width;
         payload.height = image->height;
         payload.rowStrideBytes = image->width * 4u;
 
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(MessageType::SurfaceReady);
         response.payloadSize = sizeof(payload);
         response.requestId = request.requestId;
         response.generation = request.generation;
-        response.resourceId = resourceId_;
+        response.resourceId = resourceId;
         if (WriteExact(responseWrite_, &response, sizeof(response)) &&
             WriteExact(responseWrite_, &payload, sizeof(payload))) {
             return true;
         }
-        CloseRemoteHandle(parentHandle);
+        exportedResources_.erase(resourceId);
         return false;
     }
 
@@ -590,53 +648,39 @@ private:
             return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: text shared resource allocation failed.");
         }
         std::memcpy(surface.Data(), bytes.data(), bytes.size());
-        ++resourceId_;
-        if (resourceId_ == 0u) ++resourceId_;
-        ++leaseId_;
-        if (leaseId_ == 0u) ++leaseId_;
-        HANDLE parentHandle = nullptr;
-        if (!DuplicateHandle(
-                GetCurrentProcess(), surface.MappingHandle(), parentProcess_, &parentHandle,
-                0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
-            return SendError(request, Status::HandleTransferFailed, L"PDF worker: text handle transfer failed.");
-        }
+        ResourceId resourceId = 0u;
+        LeaseId leaseId = 0u;
+        NextResourceLease(resourceId, leaseId);
+        auto resource = exportedResources_.emplace(
+            resourceId, ExportedResource{leaseId, std::move(surface)});
 
         BlobReadyPayload payload{};
-        payload.lease.resourceId = resourceId_;
-        payload.lease.leaseId = leaseId_;
-        payload.lease.byteSize = surface.ByteSize();
+        payload.lease.resourceId = resourceId;
+        payload.lease.leaseId = leaseId;
         payload.lease.handleValue =
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+                resource.first->second.surface.MappingHandle()));
+        payload.lease.byteSize = resource.first->second.surface.ByteSize();
         payload.lease.handleType = HandleType::Win32FileMapping;
         payload.itemCount = itemCount;
 
         MessageHeader response{};
+        response.version = kPdfProtocolVersion;
         response.type = WireType(MessageType::BlobReady);
         response.payloadSize = sizeof(payload);
         response.requestId = request.requestId;
         response.generation = request.generation;
-        response.resourceId = resourceId_;
+        response.resourceId = resourceId;
         if (WriteExact(responseWrite_, &response, sizeof(response)) &&
             WriteExact(responseWrite_, &payload, sizeof(payload))) {
             return true;
         }
-        CloseRemoteHandle(parentHandle);
+        exportedResources_.erase(resourceId);
         return false;
-    }
-
-    void CloseRemoteHandle(HANDLE parentHandle) noexcept {
-        if (!parentHandle || !parentProcess_) return;
-        HANDLE localDuplicate = nullptr;
-        if (DuplicateHandle(
-                parentProcess_, parentHandle, GetCurrentProcess(), &localDuplicate,
-                0u, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
-            if (localDuplicate) CloseHandle(localDuplicate);
-        }
     }
 
     HANDLE commandRead_ = nullptr;
     HANDLE responseWrite_ = nullptr;
-    HANDLE parentProcess_ = nullptr;
     std::wstring sessionPath_;
     std::shared_ptr<PdfDocumentSession> session_;
     std::deque<CachedRender> renderCache_;
@@ -644,6 +688,7 @@ private:
     std::uint64_t cacheQuota_ = kDefaultRenderCacheQuota;
     std::uint64_t resourceId_ = 0u;
     std::uint64_t leaseId_ = 0u;
+    std::unordered_map<ResourceId, ExportedResource> exportedResources_;
 };
 
 bool ParseHandle(const wchar_t* text, HANDLE& handle) {
@@ -658,15 +703,13 @@ bool ParseHandle(const wchar_t* text, HANDLE& handle) {
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5 || std::wstring(argv[1]) != L"--qiewer-pdf-worker") return 2;
+    if (argc != 4 || std::wstring(argv[1]) != L"--qiewer-pdf-worker") return 2;
     HANDLE commandRead = nullptr;
     HANDLE responseWrite = nullptr;
-    HANDLE parentProcess = nullptr;
     if (!ParseHandle(argv[2], commandRead) ||
-        !ParseHandle(argv[3], responseWrite) ||
-        !ParseHandle(argv[4], parentProcess)) {
+        !ParseHandle(argv[3], responseWrite)) {
         return 3;
     }
-    PdfWorkerServer server(commandRead, responseWrite, parentProcess);
+    PdfWorkerServer server(commandRead, responseWrite);
     return server.Run();
 }

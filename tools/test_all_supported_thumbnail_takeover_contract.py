@@ -103,12 +103,12 @@ assert 'Remove-Item -LiteralPath $HandlerPath -Recurse' not in restore_one
 uninstall_generic = PS1[PS1.index('$genericCurrent ='):PS1.index('    Remove-QiewerRasterClassValues $classKey')]
 assert 'Remove-QiewerDefaultAndPruneEmptyHandler $GenericImageHandlerPath' in uninstall_generic
 assert 'Remove-Item -LiteralPath $GenericImageHandlerPath -Recurse' not in uninstall_generic
-assert 'kRasterProvider[] = L"1.25.0"' in VERS
-assert 'VERSION "1.19.0"' in CMAKE
-assert '#define CmykThumbnailProviderVersion "1.25.0"' in ISS
-assert '#define CmykThumbnailCacheRevision "25"' in ISS
-assert "[string]$ProviderVersion = '1.25.0'" in PS1
-assert '[int]$CacheRevision = 25' in PS1
+assert 'kRasterProvider[] = L"1.26.0"' in VERS
+assert 'VERSION "1.20.0"' in CMAKE
+assert '#define CmykThumbnailProviderVersion "1.26.0"' in ISS
+assert '#define CmykThumbnailCacheRevision "26"' in ISS
+assert "[string]$ProviderVersion = '1.26.0'" in PS1
+assert '[int]$CacheRevision = 26' in PS1
 
 # Execute the production PowerShell restore/class/state helpers against the
 # in-memory registry backend. The harness extracts only function definitions,

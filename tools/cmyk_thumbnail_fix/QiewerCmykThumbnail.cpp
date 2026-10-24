@@ -1,6 +1,7 @@
 #include <windows.h>
 #include "../../src/thumbnail_provider_versions.h"
 #include "../../src/thumbnail_badge.h"
+#include "../../src/thumbnail_badge_policy.h"
 #include <objbase.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -601,35 +602,10 @@ std::wstring RasterStreamExtensionLabel(IStream* stream) noexcept {
     return label;
 }
 
-bool IsRawBadgeExtensionLabel(const std::wstring& label) noexcept {
-    static constexpr std::array<const wchar_t*, 30> labels = {
-        L"3FR", L"ARI", L"ARW", L"BAY", L"CR2", L"CR3", L"CRW", L"DCR", L"DNG",
-        L"ERF", L"FFF", L"GPR", L"IIQ", L"K25", L"KDC", L"MEF", L"MOS", L"MRW",
-        L"NEF", L"NRW", L"ORF", L"PEF", L"RAF", L"RAW", L"RW2", L"RWL", L"SR2",
-        L"SRF", L"SRW", L"X3F"};
-    for (const wchar_t* item : labels) {
-        if (_wcsicmp(label.c_str(), item) == 0) return true;
-    }
-    return false;
-}
-
 std::wstring RequestedRasterBadgeLabel(const std::wstring& extensionLabel,
-    RasterKind kind) noexcept {
-    if (IsRawBadgeExtensionLabel(extensionLabel)) return extensionLabel;
-    if (_wcsicmp(extensionLabel.c_str(), L"WEBP") == 0) return L"WEBP";
-    if (_wcsicmp(extensionLabel.c_str(), L"ICO") == 0) return L"ICO";
-    if (_wcsicmp(extensionLabel.c_str(), L"PIC") == 0) return L"PIC";
-    if (_wcsicmp(extensionLabel.c_str(), L"HDR") == 0) return L"HDR";
-    if (_wcsicmp(extensionLabel.c_str(), L"EXR") == 0) return L"EXR";
-    if (_wcsicmp(extensionLabel.c_str(), L"SVG") == 0) return L"SVG";
-    if (_wcsicmp(extensionLabel.c_str(), L"GIF") == 0) return L"GIF";
-    if (_wcsicmp(extensionLabel.c_str(), L"BMP") == 0 || _wcsicmp(extensionLabel.c_str(), L"DIB") == 0 ||
-        _wcsicmp(extensionLabel.c_str(), L"RLE") == 0) return L"BMP";
-    if (_wcsicmp(extensionLabel.c_str(), L"TIF") == 0 || _wcsicmp(extensionLabel.c_str(), L"TIFF") == 0) return L"TIF";
-    if (_wcsicmp(extensionLabel.c_str(), L"HEIC") == 0 || _wcsicmp(extensionLabel.c_str(), L"HEIF") == 0) return L"HEIC";
-    if (_wcsicmp(extensionLabel.c_str(), L"AVIF") == 0) return L"AVIF";
-    if (_wcsicmp(extensionLabel.c_str(), L"JXR") == 0 || _wcsicmp(extensionLabel.c_str(), L"WDP") == 0 ||
-        _wcsicmp(extensionLabel.c_str(), L"HDP") == 0) return L"JXR";
+    RasterKind kind) {
+    const auto label = fasticc::thumbnail_badge_policy::BakedBadgeLabelForFormatLabel(extensionLabel);
+    if (!label.empty()) return label;
 
     // Content classification fallbacks when extension name is unavailable through stream
     if (kind == RasterKind::Gif) return L"GIF";

@@ -7,7 +7,7 @@
 
 namespace qiewer::aiedit::detail {
 namespace {
-std::mutex g_runtimeMutex;
+std::recursive_mutex g_runtimeMutex;
 std::weak_ptr<PdfiumApi> g_runtimeWeak;
 
 std::filesystem::path ExecutableDirectory() {
@@ -60,14 +60,19 @@ HMODULE LoadRuntimeDll(std::wstring& resolvedPath) {
 }
 }
 
+std::recursive_mutex& PdfiumExecutionMutex() noexcept {
+    return g_runtimeMutex;
+}
+
 PdfiumApi::~PdfiumApi() {
+    PdfiumExecutionGuard execution;
     if (destroyLibrary) destroyLibrary();
     if (module) FreeLibrary(module);
 }
 
 std::shared_ptr<PdfiumApi> PdfiumApi::Load(std::wstring& error) {
     error.clear();
-    std::lock_guard<std::mutex> lock(g_runtimeMutex);
+    PdfiumExecutionGuard execution;
     if (auto existing = g_runtimeWeak.lock()) return existing;
 
     auto api = std::shared_ptr<PdfiumApi>(new PdfiumApi());
@@ -137,6 +142,7 @@ std::shared_ptr<PdfiumApi> PdfiumApi::Load(std::wstring& error) {
 }
 
 std::wstring DescribePdfiumError(const PdfiumApi& api, const wchar_t* prefix) {
+    PdfiumExecutionGuard execution;
     const unsigned long code = api.getLastError ? api.getLastError() : 0ul;
     std::wstring result = prefix ? prefix : L"PDFium 操作失败";
     if (code) result += L" (" + std::to_wstring(code) + L")";

@@ -27,6 +27,20 @@ check('AiRectF artboardBounds{};' in model, 'AiPageSnapshot does not preserve re
 for token in ['FPDFPage_GetMediaBox','FPDFPage_SetMediaBox','FPDFPage_GetCropBox','FPDFPage_SetCropBox']:
     check(token in runtime_cpp, f'PDFium page-box API not dynamically resolved: {token}')
 check('HasPageBoxEditing()' in runtime_h, 'Page-box capability guard missing')
+check('std::recursive_mutex' in runtime_h and 'PdfiumExecutionGuard' in runtime_h and
+      'PdfiumExecutionGuard execution;' in runtime_cpp,
+      'PDFium load/init/destroy are not covered by the shared execution guard')
+check('PdfiumExecutionGuard execution;' in doc and
+      'bool AiElementDocument::RenderAdjustedRegion' in doc and
+      'IsEffectivelyVisible(pageIndex, e)' in doc,
+      'AI document render/mutation paths do not use the shared PDFium execution lane')
+check('PdfiumExecutionGuard execution;' in worker and
+      'public retained renderer can build its neutral shadow' in worker,
+      'AI worker does not serialize the retained/legacy PDFium entry point')
+check('bool AiElementDocument::IsEffectivelyVisible' in doc and
+      'const std::size_t maximumHops = page.elements.size();' in doc and
+      'return parentId == 0;' in doc,
+      'AI element visibility does not conservatively bound malformed parent chains')
 check('const AiRectF& workspaceBounds' in doc_h and 'const AiRectF& workspaceBounds' in worker_h,
       'Workspace bounds are not carried through document/worker APIs')
 check('pageSetMediaBox' in doc and 'pageSetCropBox' in doc and 'restorePageBoxes' in doc,
@@ -36,7 +50,8 @@ check('当前 pdfium.dll 不支持渲染画板外 AI 内容' in doc,
 check('VisibleWorkspaceBounds' in doc and 'CurrentWorkspaceBounds' in ui,
       'Visible artwork workspace calculation missing')
 check('!element.state.visible || !element.state.bounds.Valid() || !element.children.empty()' in doc and
-      'bool effectivelyVisible = true;' in doc and 'if (effectivelyVisible) out = UnionRect(out, element.state.bounds);' in doc,
+      'bool effectivelyVisible = true;' in doc and
+      'if (effectivelyVisible) out = UnionRect(out, element.state.bounds);' in doc,
       'Document workspace can still drop visible orphan leaves when PDFium omits a Form/Group wrapper')
 check('Illustrator/PDF object trees can contain an orphaned leaf' in ui and
       'bool effectivelyVisible = true;' in ui and 'if (effectivelyVisible) out = UnionRect(out, element.bounds);' in ui,
@@ -110,6 +125,14 @@ check('for (const auto& row : properties)' in ui and
 check('ParsePages' in doc and 'EnumerateElements' in doc and
       'AiElementDocument::Open(path, result->error, true)' in worker,
       'Vector page open and editable element indexing are not separated')
+stop_body = worker[worker.index('void AiElementWorker::Stop'):worker.index('void AiElementWorker::DetachTarget')]
+check('thread_.joinable()' in stop_body and 'indexThread_.joinable()' in stop_body and
+      stop_body.index('thread_.join()') > stop_body.index('stopIndex_.store') and
+      stop_body.index('indexThread_.join()') > stop_body.index('stopIndex_.store'),
+      'AI worker joins can still wait for PDFium while holding the queue lock')
+thread_main = worker[worker.index('void AiElementWorker::ThreadMain'):worker.index('void AiElementWorker::Open')]
+check('job.fn()' in thread_main and 'std::unique_lock<std::mutex> lock(mutex_)' in thread_main,
+      'AI worker still executes document work under its queue lock')
 check('kMessageAiIndexReady' in worker_h and 'AdoptIndexedDocument' in worker and
       'AI 矢量内容已就绪 · 正在建立元素索引' in ui,
       'Asynchronous element index handoff is not visible or adoptable')

@@ -70,7 +70,7 @@ assert ('帧时间' in SETTINGS or '原始帧时' in SETTINGS)
 
 initial_view = section('void ApplyConfiguredInitialView()', 'void ResetViewForNewImage')
 animation_default = initial_view.split('if (CurrentSourceUsesEmbeddedAnimation())', 1)[1].split(
-    'if (normalViewLockActive_', 1)[0]
+    'if (!currentImage_ || settings_.autoFit)', 1)[0]
 assert 'fitMode_ = false;' in animation_default
 assert 'sourceWidth' in animation_default and 'currentImage_->width' in animation_default
 assert 'RestoreGifViewState' not in initial_view

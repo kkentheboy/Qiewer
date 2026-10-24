@@ -1,7 +1,7 @@
 # 多窗口预览、原图回收与操作提示修复方案
 
 日期：2026-10-22  
-状态：**部分实施：U3–U7 的源码候选与内部验证已落地；U1/U2 未完成，真实视觉验收仍待补齐。**  
+状态：**U1 应用内面板已修复；U2 原生回收仍未启用。切割前选择与撤销备份式移除见第 10 节；成功切图的正常退出清理按用户澄清补齐，见第 11 节。**
 性质：执行计划，不是 Current Authority；不扩大系统操作、真实文件删除、注册表、发布或 Git 远端写入的授权。
 
 ## 1. 本轮需求与证据
@@ -70,6 +70,10 @@ U3 无须等待 U2 才能交付；先去掉误导性的完成选择窗口，原�
 
 ### 第二波：任务栏预览性能
 
+**定位已纠正（2026-10-23）：** 本节原 DWM 路线不适用于用户截图。
+截图的关闭其他窗口/对比按钮属于 `DrawRunningImagePanel`；后续实现以第 9 节为准。
+以下原路线仅作为调查历史保留，不再是本问题的实施要求。
+
 sub B 分析/实现所分配适配与测试，主 Agent 串行整合 U1；sub A 复核身份/过时与生命周期；sub C 并行准备 U2 隔离测试。
 
 1. 先用 2–3 个自有窗口复现前台、完全遮挡、最小化、第一次/重复悬停。记录请求到达、应用提供位图、实际可见的时间，区分 UI 线程阻塞、窗口绘制、DWM 请求和系统展示延迟。
@@ -111,6 +115,8 @@ sub B 分析/实现所分配适配与测试，主 Agent 串行整合 U1；sub A 
 5. 主 Agent 复核第一波并验证，随后进入 U1；U2 可行性分析与隔离测试并行，真实回收执行仍遵守独立授权边界。
 
 ## 8. 本轮执行记录（2026-10-23，非 Authority）
+
+本节属于上一轮候选的历史记录；当前续修结论以第 9 节为准。
 
 候选：`codex/remove-recent-notifications`，HEAD 仍为
 `0fefdc226ebb3c5d9344e837aac95ff2dcd9b323` 加当前工作区；保留接管时已有修改。
@@ -162,3 +168,143 @@ U1 需要可观察真实任务栏/Peek 的复现与测量，再决定完整 DWM 
 当前探针不足以推断 2–3 秒来源，更不构成优化成功。
 U2 需要满足身份与原生还原语义的可行方案，真实回收实验仍须根 AGENTS 的独立授权与再次确认。
 原生 PSD 正向完成提示与全部手工视觉动作继续从固定 dev 入口验收。
+
+## 9. 续修候选（2026-10-23，非 Authority）
+
+分支：`codex/complete-window-operation-fixes`；基于 `9996525` 的工作区候选。
+用户并发修改的 CMake/验证策略中 DEV conversion 测试登记调整保留，未回退。
+本轮未 commit/push/建立 PR，未启用 Shell 或修改注册表。
+
+### 实现与实际验证
+
+- **U1 定位纠正并修复应用内面板**：截图属于 `DrawRunningImagePanel`，
+  不是任务栏。原先按文件路径排队获取缩略图，且 self 卡片受目录扫描身份影响。
+  当前 self 直接使用现有 bitmap；peer 通过现有 IPC query 返回已接受图像的
+  最大 160px sRGB rendition，在原 worker 做接收显示器转换，保留原请求/窗口/
+  文件身份与面板 generation 检查。首次绘制完成发送原有窗口变化通知。
+  peer 资源只留在当前面板行，不污染磁盘缩略图缓存；旧进程保留原 fallback。
+  本轮误判后试作的 DWM 改动已撤回，相关毫秒级探针结果不作本问题证据。
+- 实际双进程 JPEG/PNG 窗口和卡片截图通过，第二窗口启动后约 **672/750 ms**
+  两个宿主均取得已上屏的 self/peer 卡片；含启动、主图加载与观测开销，
+  不冒充单独 IPC 耗时。证据：`out/operation-inapp-panel-verified/summary.json`
+  和对应 `actual-window.png`/`actual-card-*.png`。
+- **U2 仍未完成**：用户先授权、再确认后执行
+  `out/recycle_native_probe.exe --execute --hold tools/test_assets/jpeg_exif/left01.jpg`。
+  仅新建项目自有副本；持有现有 DELETE + FILE_SHARE_READ 保护句柄时，
+  Shell `PerformOperations`/`PostDeleteItem` 返回 **0x80270027**
+  （SDK `COPYENGINE_E_SHARING_VIOLATION_SRC`）。副本仍在原位，物理身份不变。
+  没有执行 stage 回收、原生 Restore、真实原图删除或清空回收站。
+  日志：`out/recycle-native-probe-hold.log`。这不能证明原生回收已修复；
+  当前 capability 继续关闭，Windows 原名/原目录还原与严格物理身份的适配仍待解决。
+- **U3/U4/U5**：最终程序 case 22/23 PASS；包括切片完整/部分/空输出/过时/
+  投递失败保护、保存选择失败与取消、跨格式压缩保留源与 Undo。
+  证据：`out/operation-split-final.log`、`out/operation-file-safety-final.log`。
+  ×/Esc/Alt+F4 的返回分支有生产入口回归，未逐一声称已做物理键鼠验收。
+- **U6 新复现并修复 PSD 纯变换 dirty 丢失**：真实控件缩放后点击导出，
+  `StoreCurrentImageEdits` 遗漏 `ImageContentTransformChanged`，把 dirty 清掉。
+  已沿现有规则补回；没有绕过无 Alpha 图层暴露透明区域的保存拒绝。
+  case 37 不再放行未修改文档，而是通过生产滑块变更，再导出/另存副本/reopen，
+  检查源身份不变、副本不 checkpoint 原会话，最后通过生产 Undo 收尾。
+  真实 `2layers.psd`、`2layers.psb`、`transparentbg-gimp.psd` 均 PASS：
+  `out/operation-psd-transform-verified.log`、`out/operation-psb-transform-verified.log`、
+  `out/operation-psd-alpha-transform-verified.log`。
+- **U7**：批量真实 JPEG/PNG GUI 新增初始检查取消、转换中 WM_CLOSE/Esc、
+  发布后身份不确定但保留输出等序列；`out/operation-batch-verified.log` PASS。
+  没有加入无行为收益的 admission mutex。真实 PSD/PSB 自动导出及取消旧验证
+  位于 `out/u7-psd-regression/`；同模块 source/worker 行为本轮未改变。
+- 全量验证遇到现有临时组缓存并发测试的时序预期错误：生产锁等待有 8 ms
+  上界，但测试要求两个竞争写入者都成功。未改生产等待或安全措施；回归改为
+  至少一者发布、pair 一致、拒绝者清理自身 stage 后可明确重试。
+  目标重编并连续 20 次 PASS：`out/operation-cache-regression.log`。
+
+### 最终验证与交付
+
+- 最终源码候选经统一入口 `-Mode Full -BuildDir build` 完成编译与普通完整
+  CTest：164 项、0 失败、1 项按条件跳过（`QiewerAiExportCommitTests`），
+  79.75 秒；日志 `out/operation-completion-full-final.log`。
+- 同一验证入口函数恢复执行当前 tooling 分派 PASS：
+  `out/operation-completion-tooling-final.log`。最终 EXE 的双窗口实际面板复测
+  PASS，第二窗口启动至两宿主卡片就绪分别约 672 / 765 ms；截图非空，
+  `out/operation-inapp-panel-final/summary.json`。此时间含进程启动与首图加载。
+- 完整运行包已用 `tools/dev_run.ps1 -Mode Deploy -BuildDir build` 部署，
+  随后对同一 build 执行 `-Mode Verify` PASS；固定位置为
+  `%LOCALAPPDATA%/Programs/QiewerDev/Qiewer.exe`，EXE SHA256 为
+  `79E2634AA04E4CAF33AB5A45CE525CEEC249356E8A2A99BE1686FCDBA025CEDD`。
+  日志 `out/operation-completion-deploy.log`、`out/operation-completion-verify.log`。
+  没有 Enable/Disable、注册表写入或 Explorer 集成。
+- 用户同期修改的 CMake/validation policy 内容保留；不提交或推送 Git。
+  本轮未执行 3D Soak、正式安装包或真实 Explorer 外观验收；上述 PASS
+  不代表这些验收通过，更不代表 U2 原生回收完成。
+
+## 10. 用户澄清后的切割行为（2026-10-23，本轮候选）
+
+用户明确指出：之前关闭原图选项弹窗后切片仍生成，要求先选择再切割；
+同时明确允许使用现有撤销备份。此指令调整 Split 的原图处置产品要求，
+不授权全局开启原生回收或修改系统。第 9 节“切割后仅通知、总保留源”的
+交互已被本节取代；原生回收实验结论仍有效。
+
+- `ConfirmSplitExport` 验证切割几何后、启动 timer/请求/worker 之前显示原生
+  选择框：保留原图并切割、不保留原图并切割、取消；×/Esc/取消不生成文件。
+  对话框返回后再次检查 generation、load、content revision 和源路径。
+- Keep 只导出切片并保留原图。Remove 的意图随原请求结果传输；仅完整成功、
+  非空且仍当前的结果可进入原图处置。失败、部分输出、空输出和过时结果均
+  保留源。完成通知不再承担是否执行切割的选择职责。
+- Remove 扩展现有 `DeletePhotoAsset` worker/mailbox/Undo；成员集严格只有
+  当时源文件，不扩展 RAW/JPEG 配对。保护实际发布的切片身份并建立现有持久
+  独立撤销点后，通过 `DeleteOwnedFile` 的 DELETE 句柄校验与移除原对象。
+  现有提交/关闭 admission 与回收结果通道仍保留最后备份；不使用路径删除，
+  不声称进入 Windows 回收站，也不改变普通 Delete 的 native capability。
+- 成功后只有源视图仍当前且第一张切片身份仍匹配，才通过现有 `OpenPath`
+  打开该切片；源撤销记录由既有 deleted-asset Undo 管理，撤销不删除切片。
+- 完成回调还核对 load generation、content revision、显示源身份和现有
+  CanReplaceSource；移除期间产生新编辑或进入其他工作区时，不清掉修改或强行跳图。
+- 最终 `Auto -BaseRef HEAD -BuildDir build` 因共享 CMake 测试输入回退完整
+  构建/普通 CTest：164 项、0 失败、1 条件跳过，82.68 秒；tooling PASS。
+  `out/operation-completion-auto.log` 中生产构建的该结果与脚本自测夹具分开记录。
+- 最终构建实跑 case 22 PASS：原生弹窗 ×/Esc 不创建请求/文件，Keep 保留源，
+  Remove 完整切割后实际移除源并打开本次第一张；Undo 恢复源且保留切片。
+  另实跑“物理移除完成、投递前用户真实翻转”的延迟结果序列，新 dirty/Session
+  状态仍在且不跳图，逆向翻转后源文件 Undo 可用。进程退出后逐字节比较源与
+  仓库样本相同。日志 `out/split-source-choice-delivery.log` 与其 `0/Logs/Qiewer.log`。
+  现有恢复/失败投递 case 35 PASS：`out/split-source-choice-recovery-delivery.log`。
+- 完整包已 Deploy/Verify 到 `%LOCALAPPDATA%/Programs/QiewerDev/Qiewer.exe`；
+  EXE SHA256 `B7E838F473084BC402513F9C0FE1E0B59758B832A773D33CAABAA545439342BB`。
+  证据 `out/split-source-choice-deploy.log`、`out/split-source-choice-verify.log`。
+  未启用注册表/系统集成。用户的 CMake/validation policy 改动保留，未提交/推送。
+- Auto 的 3D Soak 提示来自 CMake 测试登记改动；经最终 diff 核对，3D 生产源码
+  与目标定义未变化，本轮不因该无关改动机械重跑 3D 长稳态，也不声称其验收 PASS。
+
+## 11. 成功切图的撤销备份寿命（2026-10-23，本轮候选）
+
+用户指出 `.qiewer_undo` 应在程序正常关闭后清理。旧提交已实现普通保存/覆盖的
+accepted Undo 正常退出清理；第 10 节却复用了长期删除恢复记录，未接入成功切图
+的正常退出寿命。用户本次明确要求正常关闭时结束这类撤销能力，本节取代此前
+对成功 Split 撤销备份一律跨关闭保留的处理，失败/不确定恢复仍然保留。
+
+- 成功切图且原图已移除的准确 UI 回执，才把本次所有切片的发布身份接入既有
+  checkpoint owner 的 close acceptance。Worker/文件夹名/扫描不能授予清理权。
+- 程序关闭、全部 producer join 后，通过既有事务 authority 同时保护全部切片，
+  确认仍是所提交版本，再消费本次拥有的备份和受保护映射；只移除空目录，
+  不递归扫描或删除未知/旧恢复文件。切片缺失、修改或被写入占用均保留备份。
+- UI Undo 历史淘汰后，既有 checkpoint owner 仍持有正常退出责任；不为正常
+  session-only 备份写入误导性的恢复 note。清理成功后退休对应 live history
+  引用，避免随后的 history clear 再创建 note。失败则保留恢复说明。
+- 开始 Undo 时先撤销旧 close acceptance，再启动现有恢复 worker；取消、过时、
+  失败投递或关闭不能用旧成功回执消费仍在恢复的备份。UI 明确标注关闭前可撤销。
+- 最终统一 Auto 对共享 CMake 输入回退完整普通 CTest：164 项、0 失败、
+  1 条件跳过，86.86 秒；tooling PASS。已保存本候选日志
+  `out/split-undo-close-auto-final.log`。新增多切片关闭清理单元测试随既有
+  `QiewerFileCommitTransactionTests` 实际执行 PASS。
+- 最终 EXE 的真实 JPEG/native GUI case 38 四个退出序列全 PASS：正常退出
+  清理备份/映射并移除空目录；先淘汰历史再退出仍清理；改写任一切片后保留
+  原始备份/映射；同目录第三方文件保留且不再制造 false recovery note。
+  证据 `out/split-undo-close-final.log` 与其 0–3 子目录。
+- case 22（关闭/取消不导出、Keep、Remove/首张跳转、活跃 Undo、较新编辑保护、
+  退出后逐字节恢复一致）PASS：`out/split-undo-availability-final.log`；
+  case 35 恢复/失败投递回归 PASS：`out/split-undo-recovery-final.log`。
+  最终 Authority 文档检查与 diff check PASS。3D scope 判断复用第 10 节理由。
+- 完整包 Deploy/Verify PASS，固定开发版仍是
+  `%LOCALAPPDATA%/Programs/QiewerDev/Qiewer.exe`，EXE SHA256
+  `18ED4FD071EC4A45C6DBCB49982535A8932A6E2FB9ADD39D872E9012F839793A`。
+  证据 `out/split-undo-close-deploy.log`、`out/split-undo-close-verify.log`。
+  没有注册表/系统集成、Git commit/push 或未知旧恢复目录清扫。

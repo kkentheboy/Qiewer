@@ -354,6 +354,40 @@ int RunTransactionParentTest() {
         assert(std::filesystem::exists(externalCheckpoint.backupPath));
         assert(std::filesystem::exists(externalCheckpoint.mappingPath));
     }
+    {
+        const auto splitRoot = root / L"split-normal-close";
+        std::filesystem::create_directory(splitRoot);
+        const auto original = splitRoot / L"original.bin";
+        const auto first = splitRoot / L"slice01.bin";
+        const auto second = splitRoot / L"slice02.bin";
+        WriteBytes(original, "original split bytes");
+        const auto checkpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(original.wstring(), L"");
+        assert(checkpoint.Succeeded());
+        WriteBytes(first, "first published slice");
+        WriteBytes(second, "second published slice");
+        const std::vector<std::pair<std::wstring, fasticc::FileIdentityRecord>> outputs{
+            {first.wstring(), fasticc::QueryFileIdentity(first.wstring())},
+            {second.wstring(), fasticc::QueryFileIdentity(second.wstring())}};
+        assert(fasticc::FileCommitTransaction::DeleteOwnedFile(original.wstring(), checkpoint.sourceIdentity));
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity,
+            std::vector<std::pair<std::wstring, fasticc::FileIdentityRecord>>{}));
+        auto wrongOutput = outputs;
+        wrongOutput.back().second = outputs.front().second;
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity, wrongOutput));
+        HANDLE writer = CreateFileW(second.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(writer != INVALID_HANDLE_VALUE);
+        assert(!fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity, outputs));
+        assert(ReadBytes(checkpoint.backupPath) == "original split bytes");
+        CloseHandle(writer);
+        assert(fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
+            checkpoint.backupPath, checkpoint.checkpointIdentity, outputs));
+        assert(!std::filesystem::exists(std::filesystem::path(checkpoint.backupPath).parent_path()));
+        assert(ReadBytes(first) == "first published slice" && ReadBytes(second) == "second published slice");
+    }
     const std::filesystem::path fallbackUndo = root / L"undo";
     WriteBytes(source, "before");
     const fasticc::FileIdentityRecord initial = fasticc::QueryFileIdentity(source.wstring());
@@ -461,6 +495,81 @@ int RunTransactionParentTest() {
     assert(sawLegacy && sawSentinel);
     assert(std::filesystem::exists(legacyJournal));
     assert(std::filesystem::exists(sentinelJournal));
+
+    // A durable recycle intent can precede the source rename. Its absent
+    // staging path is not a missing source when the original still matches.
+    {
+        const auto intentSource = root / L"prepared-intent-source.bin";
+        const auto staging = root / L"prepared-intent.staging";
+        const auto journal = root / L"prepared-intent.journal";
+        WriteBytes(intentSource, "original-not-moved");
+        const auto identity = fasticc::QueryFileIdentity(intentSource.wstring());
+        std::wstring text = L"QIEWER_RECYCLE_V2\r\nversion=2\r\nstage=prepared\r\nsource=" +
+            intentSource.wstring() + L"\r\nstaging=" + staging.wstring() + L"\r\n";
+        AppendPersistedIdentity(text, L"original", identity);
+        AppendPersistedIdentity(text, L"prepared", identity);
+        WriteWideBytes(journal, text);
+        const auto records = fasticc::FileCommitTransaction::DiscoverRecovery(root.wstring());
+        const auto found = std::find_if(records.begin(), records.end(), [&](const auto& record) {
+            return record.journalPath == journal.wstring();
+        });
+        assert(found != records.end());
+        assert(found->state == fasticc::FileCommitRecoveryState::Prepared);
+        assert(!found->originalPathMissing);
+        assert(!fasticc::FileCommitTransaction::RestoreRecoveredCheckpoint(*found, identity).committed);
+        assert(ReadBytes(intentSource) == "original-not-moved");
+        assert(std::filesystem::exists(journal));
+    }
+
+    // A coalesced map/journal needs both protected artifacts. A changed journal
+    // must not be ignored merely because its map still validates.
+    for (int mode : {0, 1, 2}) {
+        const bool changeJournal = mode == 1;
+        const bool reject = mode != 0;
+        const std::wstring suffix = mode == 2 ? L"map-mismatch" : (changeJournal ? L"changed" : L"valid");
+        const auto mergedSource = root / (L"merged-" + suffix + L".bin");
+        const auto mergedRecovery = root / (L"merged-" + suffix + L".staging");
+        const auto mergedJournal = root / (L"merged-" + suffix + L".journal");
+        const auto mergedMap = std::filesystem::path(mergedRecovery.wstring() + L".map");
+        WriteBytes(mergedSource, "merged-original");
+        const auto mergedIdentity = fasticc::QueryFileIdentity(mergedSource.wstring());
+        assert(MoveFileW(mergedSource.c_str(), mergedRecovery.c_str()));
+        // Checkpoint identity is captured after the rename, which can advance
+        // NTFS ChangeTime. The journal retains the pre-rename original version.
+        const auto mergedCheckpointIdentity =
+            fasticc::QueryFileIdentity(mergedRecovery.wstring());
+        std::wstring journalText = L"QIEWER_RECYCLE_V2\r\nversion=2\r\nstage=source_moved\r\nsource=" +
+            mergedSource.wstring() + L"\r\nstaging=" + mergedRecovery.wstring() + L"\r\n";
+        AppendPersistedIdentity(journalText, L"original", mergedIdentity);
+        AppendPersistedIdentity(journalText, L"prepared", mergedIdentity);
+        WriteWideBytes(mergedJournal, journalText);
+        std::wstring mapText = L"QIEWER_CHECKPOINT_MAP_V2\r\noriginal=" + mergedSource.wstring() +
+            L"\r\ncheckpoint=" + mergedRecovery.wstring() + L"\r\n";
+        auto mapSourceIdentity = mergedIdentity;
+        if (mode == 2) ++mapSourceIdentity.fileIndex;
+        AppendPersistedIdentity(mapText, L"source", mapSourceIdentity);
+        AppendPersistedIdentity(mapText, L"checkpoint", mergedCheckpointIdentity);
+        WriteWideBytes(mergedMap, mapText);
+        const auto mergedRecords = fasticc::FileCommitTransaction::DiscoverRecovery(root.wstring());
+        const auto merged = std::find_if(mergedRecords.begin(), mergedRecords.end(), [&](const auto& record) {
+            return record.journalPath == mergedJournal.wstring();
+        });
+        assert(merged != mergedRecords.end() && merged->hasMapping && merged->hasJournal);
+        if (changeJournal) WriteWideBytes(mergedJournal, L"changed unknown content");
+        const auto mergedResult = fasticc::FileCommitTransaction::RestoreRecoveredCheckpoint(
+            *merged, mergedCheckpointIdentity);
+        if (mergedResult.committed != !reject) {
+            std::fwprintf(stderr, L"Merged recovery mode=%d state=%d error=%lu: %ls\n",
+                mode, static_cast<int>(merged->state), mergedResult.errorCode,
+                mergedResult.error.c_str());
+        }
+        assert(mergedResult.committed == !reject);
+        assert(std::filesystem::exists(mergedRecovery));
+        assert(std::filesystem::exists(mergedJournal) == reject);
+        assert(std::filesystem::exists(mergedMap) == reject);
+        if (reject) assert(!std::filesystem::exists(mergedSource));
+        else assert(ReadBytes(mergedSource) == "merged-original");
+    }
 
     // A V2 replace journal is an explicit, restart-discovered recovery
     // candidate after the original has been moved but before publication.

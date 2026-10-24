@@ -10,6 +10,13 @@ location and synchronization owner.
 
 Status: **Current**. Process isolation changes execution location, never business authority by itself.
 
+Running-image preview query/response tags extend the existing Compare worker
+window transport without changing Compare state/transfer message layouts.
+The response carries the original state identity plus a bounded sRGB rendition;
+request/source/version/size validation precedes copying. Older hosts fall back
+to the unchanged state query and disk thumbnails. These pixels are per-row UI
+presentation, never permission to edit, close, recycle or transfer the source.
+
 The format-conversion Shell DropTarget reads the complete CF_HDROP selection
 and launches one sibling Qiewer process with `--quick-compress` plus its paths.
 One input retains the legacy direct compression behavior; multiple inputs open
@@ -90,13 +97,12 @@ The Host keeps user-visible/session state:
 
 Only Host Runtime/Session authorities may mint/invalidate generations.
 
-Ordinary PDF closes its backend on final wrapper release. The single PDF worker
-transport has a lifetime lease so late release of an old wrapper cannot close a
-newer open. Explicit document open obtains fresh same-path metadata; transport
-recovery preserves the current lease's eventual cleanup obligation. This lease
-is also protected from an already-cancelled queued open: after acquiring the
-transport lock, that open returns before resetting the live backend or lease. The lease
-does not own page selection, view state, cache identity or Host generation.
+Ordinary PDF registers each live remote wrapper's execution lease in the existing
+PdfWorkerClient. Closing one wrapper cannot revoke another's lease, including an
+older wrapper that reopens execution resources after an interleaved temporary open.
+The final registered user releases the worker; transport reset/crash does not erase
+that eventual cleanup obligation. A cancelled queued Open returns before replacing
+a live backend. These leases own no page, view, cache identity or Host generation.
 
 ## 3. Worker Authority
 
@@ -117,7 +123,7 @@ Qiewer already had RAW process isolation. The RAW worker performs LibRaw open/un
 Current behavior:
 
 - RawCore produces scene/working-linear RGB;
-- supported production RAW input uses RawCore;
+- supported Full-profile production RAW input uses RawCore; Draft retains bounded LibRaw half-size development;
 - unsupported/fault paths retain the guarded legacy LibRaw processed-RGB fallback;
 - prepared RawCore work may use optional CUDA acceleration and falls back to the frozen CPU implementation when CUDA is unavailable/fails;
 - RAW worker does not own Viewer navigation or display-generation authority.
@@ -318,3 +324,27 @@ protocol-failure/reset path; other exceptions are not swallowed. A malformed
 envelope or invalid numeric payload never grants permission to close that
 number as a client-owned resource. This does not establish ownership of a
 handle whose transfer message was never fully delivered.
+
+PDF shared-resource replies use the PDF-specific wire revision 1.1. The worker
+retains its source mapping under ResourceId/LeaseId; only after validating a full
+reply does the host duplicate the worker-local handle into local RAII ownership.
+Image and text consumers release the worker lease after use. Partial/rejected
+responses, duplicate failure, cancellation and failed release reset the transport;
+no unconsumed handle has already been deposited in the host. Shared process/model
+protocol versions remain unchanged and older PDF peers reject the new revision.
+
+AI's existing PDFium runtime adapter serializes library initialization, document,
+page/object, render/mutation and teardown calls across documents and threads.
+Recursive entry within one document operation shares that execution lock. Worker
+queue locks are released before execution and before joining index/render work;
+PDFium serialization does not transfer AI session/history authority to the runtime.
+
+3D resize carries bounded Host dimensions and the current generation through the
+existing AdvancedPreviewHost executor. One coalesced resize marker is serviced
+after pending navigation work; it cannot overwrite a queued load/environment.
+The worker returns a newly sized shared-surface lease. UI Render validates and
+adopts only the latest generation/resize serial while retaining the old frame.
+Focus maps child-client coordinates to the accepted remote surface and rejects
+picks while resize is pending. Shutdown cancels the same executor and detaches
+its scheduling/render callbacks after join; no second thread or Session owner
+is introduced.

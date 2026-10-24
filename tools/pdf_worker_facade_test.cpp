@@ -320,6 +320,160 @@ bool TestFreshWorkerOpenAndLateRelease(const std::filesystem::path& path) {
     return true;
 }
 
+bool TestWorkerLeaseInterleave(
+    const std::filesystem::path& pathA, const std::filesystem::path& pathB) {
+    if (!SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", nullptr) ||
+        !WriteFixture(pathA, 3u) || !WriteFixture(pathB, 2u)) return false;
+
+    auto& client = fasticc::ipc::pdfworker::PdfWorkerClient::Shared();
+    client.Shutdown();
+    std::wstring error;
+    auto sessionA = fasticc::PdfDocumentSession::Open(pathA.wstring(), error);
+    if (!sessionA || sessionA->PageCount() != 3u) return false;
+    const auto pidA = client.WorkerProcessIdForTest();
+    if (pidA == 0u) return false;
+
+    // A stays alive while B explicitly opens a different document.  The
+    // explicit open is allowed to replace execution-local backend state, but
+    // B's later release must not retire A's transport lease.
+    auto sessionB = fasticc::PdfDocumentSession::Open(pathB.wstring(), error);
+    if (!sessionB || sessionB->PageCount() != 2u) return false;
+    const auto pidB = client.WorkerProcessIdForTest();
+    if (pidB == 0u) return false;
+
+    std::shared_ptr<fasticc::DecodedImage> imageB;
+    if (!sessionB->RenderPreview(0u, 192u, imageB, error, nullptr, true) || !imageB) return false;
+    std::vector<std::wstring> textB;
+    if (client.ExtractTextPages(pathB.wstring(), textB, error, nullptr, 1u) !=
+            fasticc::ipc::pdfworker::CallStatus::Success || textB.empty()) return false;
+
+    sessionB.reset();
+    if (client.WorkerProcessIdForTest() != pidB) return false;
+
+    // A's request switches the worker backend back to A while the same
+    // process/transport remains leased by the surviving wrapper.
+    std::shared_ptr<fasticc::DecodedImage> imageA;
+    if (!sessionA->RenderPreview(0u, 192u, imageA, error, nullptr, true) || !imageA) return false;
+    std::vector<std::wstring> textA;
+    if (client.ExtractTextPages(pathA.wstring(), textA, error, nullptr, 1u) !=
+            fasticc::ipc::pdfworker::CallStatus::Success || textA.empty()) return false;
+    if (client.WorkerProcessIdForTest() != pidB) return false;
+
+    sessionA.reset();
+    const bool retired = client.WorkerProcessIdForTest() == 0u;
+    client.Shutdown();
+    if (retired) {
+        std::wcout << L"PASS: PDF A/B lease interleave preserves A and retires worker after final release\n";
+    }
+    return retired;
+}
+
+bool TestWorkerSharedResourceChurn(const std::filesystem::path& path) {
+    using fasticc::ipc::pdfworker::CallStatus;
+    auto& client = fasticc::ipc::pdfworker::PdfWorkerClient::Shared();
+    client.Shutdown();
+    std::wstring error;
+    std::uint32_t pageCount = 0u;
+    if (client.Open(path.wstring(), pageCount, error, nullptr, 1u) != CallStatus::Success ||
+        pageCount == 0u) return false;
+    const HANDLE worker = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+        client.WorkerProcessIdForTest());
+    if (!worker) return false;
+    DWORD firstHostHandles = 0u;
+    DWORD firstWorkerHandles = 0u;
+    DWORD lastHostHandles = 0u;
+    DWORD lastWorkerHandles = 0u;
+    bool passed = true;
+    for (unsigned int cycle = 0u; cycle <= 100u; ++cycle) {
+        // Cycle zero warms the decoder and the text path. Every following
+        // request creates and releases both image and text mapping leases.
+        std::shared_ptr<fasticc::DecodedImage> image;
+        std::vector<std::wstring> pages;
+        if (client.RenderPreview(path.wstring(), cycle % pageCount, 192u,
+                image, error, nullptr, 1u) != CallStatus::Success || !image ||
+            client.ExtractTextPages(path.wstring(), pages, error, nullptr, 1u) !=
+                CallStatus::Success || pages.size() != pageCount ||
+            !GetProcessHandleCount(GetCurrentProcess(), &lastHostHandles) ||
+            !GetProcessHandleCount(worker, &lastWorkerHandles)) {
+            passed = false;
+            break;
+        }
+        if (cycle == 0u) {
+            firstHostHandles = lastHostHandles;
+            firstWorkerHandles = lastWorkerHandles;
+        } else if (lastHostHandles > firstHostHandles + 2u ||
+                   lastWorkerHandles > firstWorkerHandles + 2u) {
+            passed = false;
+            break;
+        }
+    }
+    CloseHandle(worker);
+    client.Shutdown();
+    std::wcout << (passed ? L"PASS" : L"FAIL")
+        << L": PDF 100 image/text resource cycles; host handles="
+        << firstHostHandles << L"->" << lastHostHandles << L", worker handles="
+        << firstWorkerHandles << L"->" << lastWorkerHandles << L"\n";
+    return passed;
+}
+
+bool TestWorkerUnadoptedResourceCancellation(const std::filesystem::path& path) {
+    using fasticc::ipc::pdfworker::CallStatus;
+    auto& client = fasticc::ipc::pdfworker::PdfWorkerClient::Shared();
+    client.Shutdown();
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    const auto eventName = L"Local\\QiewerPdfResourceOwned_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    ScopedEnvironment eventEnvironment(
+        L"QIEWER_PDF_TEST_RESOURCE_OWNED_EVENT", eventName.c_str());
+    fasticc::ipc::UniqueWinHandle resourceOwned(
+        CreateEventW(nullptr, TRUE, FALSE, eventName.c_str()));
+    if (!controlled.ok() || !eventEnvironment.ok() || !resourceOwned) return false;
+    DWORD initialHandles = 0u;
+    DWORD finalHandles = 0u;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &initialHandles)) return false;
+    for (unsigned int cycle = 0u; cycle < 100u; ++cycle) {
+        std::wstring error;
+        std::uint32_t pageCount = 0u;
+        std::shared_ptr<fasticc::DecodedImage> image;
+        if (client.Open(path.wstring(), pageCount, error, nullptr, 1u) != CallStatus::Success ||
+            client.RenderPreview(path.wstring(), 0u, 192u, image, error, nullptr, 1u) !=
+                CallStatus::Success) return false;
+        image.reset();
+        DWORD hostHandles = 0u;
+        bool observedResource = false;
+        bool hostStayedBounded = true;
+        const bool measured = ResetEvent(resourceOwned.Get()) &&
+            GetProcessHandleCount(GetCurrentProcess(), &hostHandles);
+        // The worker signals only after inserting its mapping lease. The
+        // ordinary read probe runs again between SurfaceReady's header and
+        // payload, so cancellation precedes host adoption without a delay.
+        const fasticc::PdfCancellationProbe probe([&]() {
+            if (WaitForSingleObject(resourceOwned.Get(), 0u) != WAIT_OBJECT_0) return false;
+            DWORD currentHost = 0u;
+            observedResource = true;
+            hostStayedBounded = GetProcessHandleCount(GetCurrentProcess(), &currentHost) &&
+                currentHost <= hostHandles;
+            return true;
+        });
+        const auto status = measured ? client.RenderPreview(path.wstring(), 0u,
+            192u, image, error, probe, 1u) : CallStatus::OperationFailed;
+        client.Shutdown();
+        if (!measured || status != CallStatus::Cancelled || image ||
+            !observedResource || !hostStayedBounded ||
+            !GetProcessHandleCount(GetCurrentProcess(), &finalHandles) ||
+            finalHandles > initialHandles + 2u) {
+            std::wcerr << L"Unadopted cancellation cycle=" << cycle
+                << L" status=" << static_cast<int>(status)
+                << L" resource=" << observedResource
+                << L" hostBounded=" << hostStayedBounded << L"\n";
+            return false;
+        }
+    }
+    std::wcout << L"PASS: PDF 100 cancellations with a worker-owned unadopted mapping; host handles="
+        << initialHandles << L"->" << finalHandles << L"\n";
+    return true;
+}
+
 bool TestPdfCancellationLifecycle(
     const std::filesystem::path& path, const std::filesystem::path& artifacts, bool useWorker) {
     const auto fail = [useWorker](const wchar_t* stage) {
@@ -805,6 +959,10 @@ int wmain(int argc, wchar_t** argv) {
     auto remote = fasticc::PdfDocumentSession::Open(fixture.wstring(), error, nullptr); std::shared_ptr<fasticc::DecodedImage> remoteImage;
     if (!remote || remote->PageCount() != fallback->PageCount() || !remote->RenderPreview(0u, 192u, remoteImage, error, nullptr, true) || !remoteImage || remoteImage->width != fallbackImage->width || remoteImage->height != fallbackImage->height || remoteImage->srgbPixels != fallbackImage->srgbPixels) return Fail(L"worker-backed facade parity failed", error);
     std::vector<std::wstring> pages; if (!fasticc::ExtractPdfTextPages(fixture.wstring(), pages, error, nullptr) || pages.empty()) return Fail(L"worker-backed public text facade failed", error);
+    // Keep the parity fixture's lease local to this check.  Later lifecycle
+    // cases must observe their own last-wrapper release and worker teardown.
+    remote.reset();
+    fallback.reset();
     const auto navigation=artifacts/L"qiewer_pdf_navigation_40.pdf";
     if (!WriteFixture(navigation,40u) || !TestPageCacheNavigation(navigation)) return Fail(L"real PDF LRU navigation failed");
     std::wstring suppliedPdf = argc > 1 ? argv[1] : L"";
@@ -826,6 +984,15 @@ int wmain(int argc, wchar_t** argv) {
         return Fail(L"B5 PDF short-return reuse failed");
     if (!TestFreshWorkerOpenAndLateRelease(artifacts/L"qiewer_pdf_replaced.pdf"))
         return Fail(L"PDF worker fresh open / release failed");
+    const auto leaseA = artifacts / L"qiewer_pdf_lease_a.pdf";
+    const auto leaseB = artifacts / L"qiewer_pdf_lease_b.pdf";
+    if (!TestWorkerLeaseInterleave(leaseA, leaseB))
+        return Fail(L"PDF worker A/B lease interleave failed");
+    if (!TestWorkerSharedResourceChurn(suppliedPdf.empty() ? fixture :
+            std::filesystem::path(suppliedPdf)))
+        return Fail(L"PDF shared resource handle churn failed");
+    if (!TestWorkerUnadoptedResourceCancellation(fixture))
+        return Fail(L"PDF unadopted resource cancellation failed");
     if (!TestPdfFallbackWaitingCancellation(navigation))
         return Fail(L"PDF fallback waiting cancellation failed");
     const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";

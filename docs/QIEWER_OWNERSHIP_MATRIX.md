@@ -48,6 +48,24 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 
 `RecipeSaveRuntime` also owns the request transition that arbitrates cancel
 versus file commit, exact terminal accounting and undelivered fallback results.
+Its logical source keys carry the ingested CasePolicy. A reservation that fails
+before queue admission is cancelled without decrementing another request's
+pending count. Queue admission claims pending ownership only after storage succeeds;
+dropping queued generations clears only their own source bookkeeping. A request
+already Committing retains its transaction and eventual terminal responsibility.
+Folder similarity queue/dedup registration carries the owning generation under
+one mutex; an older completion cannot erase a newer generation's registration.
+Compare role swaps retire old tickets while preserving the content's quality and
+pending actual-size intent. Failed upgrade delivery records the exact ticket in
+the existing async owner; only UI-owner consumption settles the pane state.
+
+The running-image panel's existing row projection owns its small peer rendition
+and active D2D bitmap as presentation resources only. Queries carry the existing
+request id, source HWND/PID and file identity; panel generation/current-self
+checks admit results. Pixels never enter the ordinary thumbnail/source caches,
+so unsaved peer pixels cannot replace the disk-image authority. Device loss
+releases peer GPU resources and reconstructs them from the retained row pixels.
+
 ViewerApp performs rendering/transactions and owns transport mailboxes; neither
 the mailbox nor `FileCommitTransaction` becomes a generation or save authority.
 PSD's existing native owner allocates monotonic history node identities and
@@ -231,7 +249,19 @@ Resource-pressure clarification:
 
 OperationGate is the single read-only native-recycle capability policy, including
 its unavailable reason. It owns no mutable request or Session state. ViewerApp
-projects it into settings, Split and command presentation. EditCommitPostAction
+projects it into settings and command presentation. The explicit Split export
+choice is captured before launching its existing worker; cancel admits no task.
+After complete, nonempty, current publication, the same delete worker/mailbox and
+deleted-asset Undo owner execute the user-authorized checkpoint-backed source
+removal. CanRemoveSplitSource shares deletion's readiness checks without claiming
+native recycle capability. Its exact member set contains only the captured source;
+slice identity leases protect the published results during removal. No new state
+owner or delete executor is introduced. The same existing checkpoint identity map
+owns successful Split normal-close acceptance and all captured slice versions,
+including after UI-history eviction. The delete result only transports versions;
+UI receipt accepts them. Close protects all slices before consuming its own
+checkpoint/map; deleted-Undo admission revokes that acceptance before restoration.
+Uncertain results remain recovery data. EditCommitPostAction
 carries the requested source member set and originating view generation; it is
 transport within the existing save/post-action owners, not a second authority.
 Copy publication never replaces those source identities; in-place publication

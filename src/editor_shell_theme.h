@@ -118,17 +118,35 @@ inline void DrawHistoryPane(HDC dc, const InspectorSplit& split, HFONT font,
 }
 
 enum class ToolGlyph { Optimize, Color, Crop, Mask, Annotation, Select, Text, Image, Transform, Batch, Cluster,
-    Undo, Redo, Menu, Exit, Save, History, ChevronDown, ChevronUp, ChevronLeft, ChevronRight };
+    Undo, Redo, Menu, Exit, Save, SaveCopy, History, ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
+    Fit, Actual };
 
 inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyph glyph) noexcept {
+    if (glyph == ToolGlyph::Actual) {
+        const int prevMode = SetBkMode(target, TRANSPARENT);
+        const COLORREF prevColor = SetTextColor(target, color);
+        const int fontHeight = std::clamp<int>(static_cast<int>(std::lround((rect.bottom - rect.top) * 0.44f)), 11, 16);
+        HFONT hFont = CreateFontW(-fontHeight, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ prevFont = SelectObject(target, hFont);
+        RECT textRect = rect;
+        DrawTextW(target, L"1:1", -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(target, prevFont);
+        DeleteObject(hFont);
+        SetTextColor(target, prevColor);
+        SetBkMode(target, prevMode);
+        return;
+    }
+
     using qiewer::lucide::Icon;
     Icon icon{};
     switch (glyph) {
         case ToolGlyph::Optimize: icon = Icon::WandSparkles; break;
         case ToolGlyph::Color: icon = Icon::SlidersHorizontal; break;
         case ToolGlyph::Crop: icon = Icon::Crop; break;
-        case ToolGlyph::Mask: icon = Icon::ScanFace; break;
-        case ToolGlyph::Annotation: icon = Icon::Pencil; break;
+        case ToolGlyph::Mask: icon = Icon::BanknoteX; break;
+        case ToolGlyph::Annotation: icon = Icon::Stamp; break;
         case ToolGlyph::Select: icon = Icon::MousePointer2; break;
         case ToolGlyph::Text: icon = Icon::Type; break;
         case ToolGlyph::Image: icon = Icon::Image; break;
@@ -140,11 +158,14 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::Menu: icon = Icon::Ellipsis; break;
         case ToolGlyph::Exit: icon = Icon::LogOut; break;
         case ToolGlyph::Save: icon = Icon::Save; break;
+        case ToolGlyph::SaveCopy: icon = Icon::CopyPlus; break;
         case ToolGlyph::History: icon = Icon::RotateCcw; break;
         case ToolGlyph::ChevronDown: icon = Icon::ChevronDown; break;
         case ToolGlyph::ChevronUp: icon = Icon::ChevronUp; break;
         case ToolGlyph::ChevronLeft: icon = Icon::ChevronLeft; break;
         case ToolGlyph::ChevronRight: icon = Icon::ChevronRight; break;
+        case ToolGlyph::Fit: icon = Icon::Search; break;
+        default: break;
     }
     const int extent = static_cast<int>(std::lround(
         std::min(rect.right - rect.left, rect.bottom - rect.top) * kToolGlyphScale));

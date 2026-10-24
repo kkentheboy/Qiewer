@@ -69,10 +69,14 @@ bool CheckedPixelBufferSize(
 void CopyMetadata(const DecodedImage& source, DecodedImage& target) {
     target.usedEmbeddedIcc = source.usedEmbeddedIcc;
     target.ignoredBrokenIcc = source.ignoredBrokenIcc;
+    target.sourceCmyk = source.sourceCmyk;
     target.fromRawPreview = source.fromRawPreview;
     target.fromPsdPreview = source.fromPsdPreview;
     target.sequenceProxy = source.sequenceProxy;
     target.displayProxy = source.displayProxy;
+    target.progressiveDraft = source.progressiveDraft;
+    target.firstFrameOnly = source.firstFrameOnly;
+    target.animationSource = source.animationSource;
     target.maximumDecodedEdge = source.maximumDecodedEdge;
     target.outputWidth = source.outputWidth;
     target.outputHeight = source.outputHeight;

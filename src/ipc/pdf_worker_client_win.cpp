@@ -186,13 +186,6 @@ bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
     SetHandleInformation(commandWrite.Get(), HANDLE_FLAG_INHERIT, 0u);
     SetHandleInformation(responseRead.Get(), HANDLE_FLAG_INHERIT, 0u);
 
-    UniqueWinHandle parentProcess(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, GetCurrentProcessId()));
-    if (!parentProcess ||
-        !SetHandleInformation(parentProcess.Get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
-        error = L"PDF worker: failed to create parent process handle.";
-        return false;
-    }
-
     SIZE_T attributeBytes = 0u;
     InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attributeBytes);
     if (attributeBytes == 0u) {
@@ -210,7 +203,7 @@ bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
         ~AttributeGuard() { if (value) DeleteProcThreadAttributeList(value); }
     } guard{attributes};
 
-    HANDLE inherited[] = {commandRead.Get(), responseWrite.Get(), parentProcess.Get()};
+    HANDLE inherited[] = {commandRead.Get(), responseWrite.Get()};
     if (!UpdateProcThreadAttribute(
             attributes, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             inherited, sizeof(inherited), nullptr, nullptr)) {
@@ -220,8 +213,7 @@ bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
 
     std::wstring commandLine = L"\"" + workerPath + L"\" --qiewer-pdf-worker " +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(commandRead.Get())) + L" " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(responseWrite.Get())) + L" " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(parentProcess.Get()));
+        std::to_wstring(reinterpret_cast<std::uintptr_t>(responseWrite.Get()));
     std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
     mutableCommand.push_back(L'\0');
 
@@ -257,7 +249,6 @@ bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
 
     commandRead.Reset();
     responseWrite.Reset();
-    parentProcess.Reset();
     commandWrite_ = std::move(commandWrite);
     responseRead_ = std::move(responseRead);
     process_ = std::move(process);
@@ -375,6 +366,7 @@ bool PdfWorkerClient::SendHeaderLocked(
     MessageType type, std::uint64_t generation, std::uint32_t payloadSize,
     RequestId requestId, std::wstring& error, const PdfCancellationProbe& probe) {
     fasticc::ipc::MessageHeader header{};
+    header.version = kPdfProtocolVersion;
     header.type = WireType(type);
     header.payloadSize = payloadSize;
     header.requestId = requestId;
@@ -409,6 +401,61 @@ bool PdfWorkerClient::ReadHeader(
         return false;
     }
     return true;
+}
+
+bool PdfWorkerClient::AdoptResourceLocked(
+    const fasticc::ipc::MessageHeader& header, const ResourceLease& lease,
+    CpuSharedSurface& surface, std::wstring& error) {
+    surface.Reset();
+    if (header.resourceId == 0u || lease.resourceId != header.resourceId ||
+        ValidateLease(lease) != ErrorCode::None ||
+        lease.handleType != HandleType::Win32FileMapping ||
+        lease.handleValue == 0u ||
+        lease.handleValue == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(INVALID_HANDLE_VALUE))) {
+        error = L"PDF worker returned an invalid resource lease.";
+        return false;
+    }
+    if (!process_) {
+        error = L"PDF worker process is unavailable for resource transfer.";
+        return false;
+    }
+
+    const HANDLE source = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(lease.handleValue));
+    HANDLE localRaw = nullptr;
+    if (!DuplicateHandle(
+            process_.Get(), source, GetCurrentProcess(), &localRaw,
+            0u, FALSE, DUPLICATE_SAME_ACCESS) || localRaw == nullptr) {
+        error = L"PDF worker resource handle could not be duplicated.";
+        return false;
+    }
+    UniqueWinHandle local(localRaw);
+    surface = CpuSharedSurface::OpenInherited(local.Get(), lease.byteSize);
+    if (!surface.IsValid()) {
+        error = L"PDF worker shared resource could not be opened.";
+        return false;
+    }
+    // OpenInherited moved the same handle value into the surface RAII owner.
+    (void)local.Release();
+    return true;
+}
+
+bool PdfWorkerClient::ReleaseResourceLocked(const ResourceLease& lease, std::wstring& error) {
+    if (lease.resourceId == 0u || lease.leaseId == 0u) return false;
+    ResourceReleasePayload payload{};
+    payload.resourceId = lease.resourceId;
+    payload.leaseId = lease.leaseId;
+
+    fasticc::ipc::MessageHeader header{};
+    header.version = kPdfProtocolVersion;
+    header.type = WireType(MessageType::ReleaseResource);
+    header.payloadSize = sizeof(payload);
+    header.requestId = NextRequestIdLocked();
+    header.resourceId = lease.resourceId;
+    if (!WriteExact(commandWrite_.Get(), &header, sizeof(header), error) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
+        return false;
+    }
+    return ReadResultLocked(header.requestId, 0u, {}, error) == CallStatus::Success;
 }
 
 CallStatus PdfWorkerClient::ReadErrorLocked(
@@ -581,19 +628,31 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
+    const std::uint64_t expectedStride = static_cast<std::uint64_t>(result.width) * 4u;
+    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(result.rowStrideBytes) * result.height;
     if (result.width == 0u || result.height == 0u ||
-        result.rowStrideBytes != result.width * 4u ||
-        result.lease.byteSize != static_cast<std::uint64_t>(result.rowStrideBytes) * result.height ||
+        expectedStride > std::numeric_limits<std::uint32_t>::max() ||
+        result.rowStrideBytes != static_cast<std::uint32_t>(expectedStride) ||
+        expectedBytes == 0u || result.lease.byteSize != expectedBytes ||
         result.lease.handleType != HandleType::Win32FileMapping ||
-        result.lease.handleValue == 0u) {
+        result.lease.handleValue == 0u || result.lease.resourceId != header.resourceId ||
+        ValidateLease(result.lease) != ErrorCode::None) {
         error = L"PDF worker returned an invalid shared surface descriptor.";
+        std::wstring releaseError;
+        if (ValidateLease(result.lease) == ErrorCode::None &&
+            result.lease.resourceId == header.resourceId &&
+            !ReleaseResourceLocked(result.lease, releaseError)) {
+            ResetWorkerLocked();
+        } else if (ValidateLease(result.lease) != ErrorCode::None ||
+                   result.lease.resourceId != header.resourceId) {
+            ResetWorkerLocked();
+        }
         return CallStatus::TransportFailed;
     }
-    HANDLE mapping = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(result.lease.handleValue));
-    CpuSharedSurface shared = CpuSharedSurface::OpenInherited(mapping, result.lease.byteSize);
-    if (!shared.IsValid()) {
-        CloseHandle(mapping);
-        error = L"PDF worker shared surface could not be opened.";
+    CpuSharedSurface shared;
+    if (!AdoptResourceLocked(header, result.lease, shared, error)) {
+        std::wstring releaseError;
+        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
         return CallStatus::TransportFailed;
     }
     auto decoded = std::make_shared<DecodedImage>();
@@ -605,6 +664,8 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     decoded->displayProxy = true;
     decoded->srgbPixels.resize(static_cast<std::size_t>(result.lease.byteSize));
     std::memcpy(decoded->srgbPixels.data(), shared.Data(), decoded->srgbPixels.size());
+    std::wstring releaseError;
+    if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
     image = std::move(decoded);
     return CallStatus::Success;
 }
@@ -711,21 +772,35 @@ CallStatus PdfWorkerClient::ExtractTextPagesLocked(
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (result.lease.handleType != HandleType::Win32FileMapping ||
-        result.lease.handleValue == 0u || result.lease.byteSize == 0u) {
+        result.lease.handleValue == 0u || result.lease.byteSize == 0u ||
+        result.lease.resourceId != header.resourceId ||
+        ValidateLease(result.lease) != ErrorCode::None) {
         error = L"PDF worker returned an invalid text shared resource.";
+        std::wstring releaseError;
+        if (ValidateLease(result.lease) == ErrorCode::None &&
+            result.lease.resourceId == header.resourceId &&
+            !ReleaseResourceLocked(result.lease, releaseError)) {
+            ResetWorkerLocked();
+        } else if (ValidateLease(result.lease) != ErrorCode::None ||
+                   result.lease.resourceId != header.resourceId) {
+            ResetWorkerLocked();
+        }
         return CallStatus::TransportFailed;
     }
-    HANDLE mapping = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(result.lease.handleValue));
-    CpuSharedSurface shared = CpuSharedSurface::OpenInherited(mapping, result.lease.byteSize);
-    if (!shared.IsValid()) {
-        CloseHandle(mapping);
-        error = L"PDF worker text shared resource could not be opened.";
+    CpuSharedSurface shared;
+    if (!AdoptResourceLocked(header, result.lease, shared, error)) {
+        std::wstring releaseError;
+        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
         return CallStatus::TransportFailed;
     }
     if (!ReadSerializedStrings(shared.Data(), shared.ByteSize(), result.itemCount, pages)) {
         error = L"PDF worker text shared resource is malformed.";
+        std::wstring releaseError;
+        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
         return CallStatus::TransportFailed;
     }
+    std::wstring releaseError;
+    if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
     return CallStatus::Success;
 }
 
@@ -888,7 +963,6 @@ CallStatus PdfWorkerClient::Open(
     // An obsolete queued open must not tear down a newer live session after
     // it finally acquires the transport lock.
     if (probe && probe()) return CallStatus::Cancelled;
-    currentSessionLease_ = 0u;
     // A Host document open requests fresh metadata, including same-path return.
     // Reset the execution-local single document instead of retaining its stream.
     ResetWorkerLocked();
@@ -898,8 +972,14 @@ CallStatus PdfWorkerClient::Open(
         status = OpenLocked(path, pageCount, error, probe, generation);
     }
     if (status == CallStatus::Success) {
-        currentSessionLease_ = ++sessionLeaseSerial_;
-        if (sessionLease) *sessionLease = currentSessionLease_;
+        if (sessionLease) {
+            do {
+                ++sessionLeaseSerial_;
+            } while (sessionLeaseSerial_ == 0u ||
+                activeSessionLeases_.find(sessionLeaseSerial_) != activeSessionLeases_.end());
+            activeSessionLeases_.insert(sessionLeaseSerial_);
+            *sessionLease = sessionLeaseSerial_;
+        }
     } else if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed) {
         ResetWorkerLocked();
     }
@@ -916,10 +996,12 @@ CallStatus PdfWorkerClient::Open(
 
 void PdfWorkerClient::ReleaseSession(std::uint64_t sessionLease) noexcept {
     std::lock_guard<std::mutex> lock(ioMutex_);
-    // A late old wrapper must never close a more recently opened document.
-    if (sessionLease != 0u && sessionLease == currentSessionLease_) {
+    // A late old wrapper retires only its own usage.  The worker transport is
+    // reclaimed after the last real host wrapper, so an older release cannot
+    // close a newer open or interrupt a still-live session.
+    if (sessionLease != 0u && activeSessionLeases_.erase(sessionLease) != 0u &&
+        activeSessionLeases_.empty()) {
         ResetWorkerLocked();
-        currentSessionLease_ = 0u;
     }
 }
 
@@ -1070,6 +1152,11 @@ bool PdfWorkerClient::CrashProbeForTest(std::wstring& error) {
     return true;
 }
 
+std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    return static_cast<std::uint32_t>(processId_);
+}
+
 void PdfWorkerClient::Shutdown() noexcept {
     std::lock_guard<std::mutex> lock(ioMutex_);
     if (WorkerAliveLocked() && commandWrite_) {
@@ -1080,6 +1167,7 @@ void PdfWorkerClient::Shutdown() noexcept {
         }
     }
     ResetWorkerLocked();
+    activeSessionLeases_.clear();
 }
 
 } // namespace fasticc::ipc::pdfworker
@@ -1092,5 +1180,6 @@ PdfWorkerClient& PdfWorkerClient::Shared() noexcept {
     return instance;
 }
 PdfWorkerClient::~PdfWorkerClient() = default;
+std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept { return 0u; }
 }
 #endif

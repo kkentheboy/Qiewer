@@ -1392,6 +1392,12 @@ void FinalizeJournalRecord(
         }
         const FileIdentityRecord prepared = QueryFileIdentity(record.preparedPath, false);
         if (!HasStableIdentity(prepared)) {
+            if (stage == L"prepared" && originalMatches &&
+                IsMissingPath(record.preparedPath) && IsMissingPath(record.recoveryPath)) {
+                record.state = FileCommitRecoveryState::Prepared;
+                AppendDiagnostic(record, L"prepared intent 的原对象仍在原位，尚未移入 recovery");
+                return;
+            }
             if (!preparedPublished) {
                 record.state = FileCommitRecoveryState::SourceMissing;
                 AppendDiagnostic(record, L"prepared 对象不存在或身份无法确认");
@@ -1719,11 +1725,11 @@ void ScanRecoveryDirectory(
             false, records, entryCount);
 }
 
-FileCommitPublishResult RestoreJournalRecovery(
+bool ProtectJournalRecovery(
     const FileCommitRecoveryRecord& record,
-    const FileIdentityRecord& expectedRecovery) {
-    FileCommitPublishResult result;
-    result.recoveryPath = record.recoveryPath;
+    const FileIdentityRecord& expectedRecovery,
+    ScopedFileHandle& journal,
+    FileCommitPublishResult& result) {
     const bool recoverableStage = record.stage == L"prepared" ||
         record.stage == L"original_moved" ||
         record.stage == L"source_moved" || record.stage == L"callback_pending";
@@ -1739,31 +1745,31 @@ FileCommitPublishResult RestoreJournalRecovery(
         record.state == FileCommitRecoveryState::Legacy) {
         result.errorCode = ERROR_INVALID_PARAMETER;
         result.error = L"恢复记录缺少可验证的 V2 journal 或处于拒绝恢复状态。";
-        return result;
+        return false;
     }
     if (!HasStableIdentity(record.journalIdentity)) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"journal 身份无法确认，未执行恢复。";
-        return result;
+        return false;
     }
 
     // Keep the exact journal object open with write/delete sharing denied.
     // Every parsed byte and the eventual cleanup decision must refer to this
     // same object; reopening by path after discovery would accept a replaced
     // journal or mapping.
-    ScopedFileHandle journal(CreateFileW(
+    journal.reset(CreateFileW(
         record.journalPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES | DELETE,
         FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (journal.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
         result.error = Win32ErrorText(L"无法保护恢复 journal，未执行恢复：", result.errorCode);
-        return result;
+        return false;
     }
     const FileIdentityRecord currentJournal = QueryFileHandleIdentity(journal.value);
     if (!MatchesStableIdentity(record.journalIdentity, currentJournal)) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"恢复 journal 身份已变化，未执行恢复。";
-        return result;
+        return false;
     }
 
     DWORD journalReadError = ERROR_SUCCESS;
@@ -1775,7 +1781,7 @@ FileCommitPublishResult RestoreJournalRecovery(
         result.error = journalTooLarge
             ? L"恢复 journal 超过长度上限，未执行恢复。"
             : Win32ErrorText(L"无法读取恢复 journal，未执行恢复：", journalReadError);
-        return result;
+        return false;
     }
     const FileCommitRecoveryRecord parsed = ParseJournalText(
         record.journalPath, journalText, &currentJournal);
@@ -1786,20 +1792,32 @@ FileCommitPublishResult RestoreJournalRecovery(
         !HasStableIdentity(parsed.originalIdentity) ||
         !HasStableIdentity(parsed.preparedIdentity) ||
         !HasStableIdentity(parsed.recoveryIdentity) ||
+        !MatchesStableVersion(parsed.originalIdentity, record.originalIdentity) ||
         !MatchesStableIdentity(parsed.journalIdentity, record.journalIdentity) ||
         !MatchesStableVersion(parsed.originalIdentity, parsed.recoveryIdentity) ||
         parsed.state != FileCommitRecoveryState::OriginalMoved) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"恢复 journal 内容、阶段或对象版本无法与发现记录相符，未执行恢复。";
-        return result;
+        return false;
     }
     const FileIdentityRecord currentRecovery = QueryFileIdentity(record.recoveryPath, false);
     if (!MatchesStableIdentity(expectedRecovery, currentRecovery) ||
         !MatchesStableVersion(parsed.originalIdentity, currentRecovery)) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"恢复对象身份或版本已变化，未执行恢复。";
-        return result;
+        return false;
     }
+
+    return true;
+}
+
+FileCommitPublishResult RestoreJournalRecovery(
+    const FileCommitRecoveryRecord& record,
+    const FileIdentityRecord& expectedRecovery) {
+    FileCommitPublishResult result;
+    result.recoveryPath = record.recoveryPath;
+    ScopedFileHandle journal;
+    if (!ProtectJournalRecovery(record, expectedRecovery, journal, result)) return result;
 
     const DWORD targetAttributes = GetFileAttributesW(record.originalPath.c_str());
     if (targetAttributes != INVALID_FILE_ATTRIBUTES) {
@@ -2032,13 +2050,34 @@ bool FileCommitTransaction::RetireCommittedUndoCheckpoint(
     const FileIdentityRecord& expectedCheckpoint,
     const std::wstring& committedPath,
     const FileIdentityRecord& expectedCommitted) noexcept {
-    if (committedPath.empty() || !HasStableIdentity(expectedCommitted)) return false;
-    ScopedFileHandle committed(CreateFileW(
-        committedPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (committed.value == INVALID_HANDLE_VALUE || !IsRegularFileHandle(committed.value) ||
-        !SameFileIdentity(expectedCommitted, QueryFileHandleIdentity(committed.value))) return false;
-    return DeleteUndoCheckpointImpl(backup, expectedCheckpoint, true);
+    try {
+        return RetireCommittedUndoCheckpoint(backup, expectedCheckpoint,
+            std::vector<std::pair<std::wstring, FileIdentityRecord>>{{committedPath, expectedCommitted}});
+    } catch (...) { return false; }
+}
+
+bool FileCommitTransaction::RetireCommittedUndoCheckpoint(
+    const std::wstring& backup,
+    const FileIdentityRecord& expectedCheckpoint,
+    const std::vector<std::pair<std::wstring, FileIdentityRecord>>& committedOutputs) noexcept {
+    if (committedOutputs.empty()) return false;
+    try {
+        struct ProtectedOutputs {
+            std::vector<HANDLE> handles;
+            ~ProtectedOutputs() { for (HANDLE file : handles) CloseHandle(file); }
+        } outputs;
+        outputs.handles.reserve(committedOutputs.size());
+        for (const auto& expected : committedOutputs) {
+            if (expected.first.empty() || !HasStableIdentity(expected.second)) return false;
+            HANDLE file = CreateFileW(expected.first.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            outputs.handles.push_back(file);
+            if (!IsRegularFileHandle(file) ||
+                !SameFileIdentity(expected.second, QueryFileHandleIdentity(file))) return false;
+        }
+        return DeleteUndoCheckpointImpl(backup, expectedCheckpoint, true);
+    } catch (...) { return false; }
 }
 
 bool FileCommitTransaction::DeleteOwnedFile(
@@ -2176,6 +2215,18 @@ FileCommitPublishResult FileCommitTransaction::RestoreRecoveredCheckpoint(
         return result;
     }
 
+    ScopedFileHandle journal;
+    if (record.hasJournal) {
+        if (!MatchesStableVersion(mapped.sourceIdentity, record.originalIdentity) ||
+            !ProtectJournalRecovery(record, expectedCheckpoint, journal, result)) {
+            if (result.error.empty()) {
+                result.errorCode = ERROR_INVALID_DATA;
+                result.error = L"checkpoint 映射与 journal 的原对象版本不一致，未执行恢复。";
+            }
+            return result;
+        }
+    }
+
     const DWORD targetAttributes = GetFileAttributesW(record.originalPath.c_str());
     if (targetAttributes != INVALID_FILE_ATTRIBUTES) {
         result.errorCode = ERROR_FILE_EXISTS;
@@ -2198,8 +2249,12 @@ FileCommitPublishResult FileCommitTransaction::RestoreRecoveredCheckpoint(
     // protected.  Delete only that original object through the same handle;
     // the checkpoint itself is deliberately retained for a later explicit
     // identity-bound cleanup.
-    if (!DeleteHandleObject(mapping.value, record.mappingIdentity))
-        result.error = L"恢复已发布，但自身 checkpoint 映射清理失败，映射已保留。";
+    if (record.hasJournal && !DeleteHandleObject(journal.value, record.journalIdentity))
+        result.error = L"恢复已发布，但自身 journal 清理失败，journal 已保留。";
+    if (!DeleteHandleObject(mapping.value, record.mappingIdentity)) {
+        if (!result.error.empty()) result.error += L"；";
+        result.error += L"恢复已发布，但自身 checkpoint 映射清理失败，映射已保留。";
+    }
     return result;
 }
 
@@ -2361,9 +2416,10 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         const bool restored = RenameFileHandleWithoutReplacement(
             original.value, source, restoreError);
         if (restored) {
-            clearJournal();
+            const bool journalCleared = clearJournal();
             result.errorCode = renameError;
             result.error = Win32ErrorText(L"目标被占用或发布失败，原件已无覆盖恢复：", renameError);
+            if (!journalCleared) result.error += L"；自身事务记录清理失败，记录已保留：" + journalPath;
         } else {
             result.errorCode = restoreError;
             result.recoveryPath = recoveryPath;
@@ -2571,12 +2627,16 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
             if (restored) {
                 renamed = false;
                 result.recoveryPath.clear();
+                if (!clearJournal())
+                    result.error = L"源文件已恢复，但自身事务记录清理失败，记录已保留：" + journalPath;
             }
             sourceHandle.reset();
             result.errorCode = restored ? ERROR_INVALID_DATA : restoreError;
+            const std::wstring cleanupDiagnostic = result.error;
             result.error = restored
                 ? L"回收暂存对象身份无法确认，源文件已恢复。"
                 : Win32ErrorText(L"回收暂存对象身份无法确认且源文件无法恢复，暂存路径已保留。Windows 错误代码：", restoreError);
+            if (!cleanupDiagnostic.empty()) result.error += L"；" + cleanupDiagnostic;
             return result;
         }
         sourceHandle.reset();
@@ -2593,7 +2653,7 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
         try {
             if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
                 result.recoveryPath.clear();
-                clearJournal();
+                if (!clearJournal()) result.error += L"；自身事务记录清理失败，记录已保留：" + journalPath;
             }
         } catch (...) {
             result.recoveryPath = stagingPath;
@@ -2664,8 +2724,7 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
                 journal.value, journalText(L"recovered", &stagedIdentity), journalWriteError)) {
             journalUpdateFailed = true;
         }
-        if (!journalUpdateFailed) clearJournal();
-        else result.error += L"；事务记录阶段刷新失败，记录已保留";
+        if (!clearJournal()) result.error += L"；自身事务记录清理失败，记录已保留：" + journalPath;
     } else {
         result.error += L"; persistent recovery journal=" + journalPath;
     }

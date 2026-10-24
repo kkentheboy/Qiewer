@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace fasticc::ipc::pdfworker {
@@ -69,6 +70,7 @@ public:
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     bool SetCacheQuota(std::uint64_t bytes, std::wstring& error);
     bool CrashProbeForTest(std::wstring& error);
+    std::uint32_t WorkerProcessIdForTest() const noexcept;
     void Shutdown() noexcept;
 
 private:
@@ -92,6 +94,8 @@ private:
         const PdfCancellationProbe& probe = {}) const;
     bool ReadExact(HANDLE, void*, DWORD, const PdfCancellationProbe&, std::wstring&);
     bool ReadHeader(HANDLE, fasticc::ipc::MessageHeader&, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
+    bool AdoptResourceLocked(const fasticc::ipc::MessageHeader&, const ResourceLease&, CpuSharedSurface&, std::wstring&);
+    bool ReleaseResourceLocked(const ResourceLease&, std::wstring&);
     RequestId NextRequestIdLocked() noexcept;
     bool SendHeaderLocked(MessageType, std::uint64_t, std::uint32_t, RequestId,
         std::wstring&, const PdfCancellationProbe& probe = {});
@@ -110,7 +114,7 @@ private:
     std::uint64_t requestId_ = 0u;
     // Transport lifetime only; never a Viewer/PDF generation authority.
     std::uint64_t sessionLeaseSerial_ = 0u;
-    std::uint64_t currentSessionLease_ = 0u;
+    std::unordered_set<std::uint64_t> activeSessionLeases_;
     std::uint64_t desiredCacheQuota_ = kDefaultRenderCacheQuota;
 #endif
 };

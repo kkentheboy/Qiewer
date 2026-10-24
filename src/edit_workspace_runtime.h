@@ -70,11 +70,11 @@ public:
         }
     };
 
-    void BeginWorkspace(
+    bool BeginWorkspace(
         std::shared_ptr<DecodedImage> originalPreview,
         std::wstring sourcePath,
         FileIdentityRecord sourceIdentity);
-    void EnsureRasterEditSession(
+    bool EnsureRasterEditSession(
         std::shared_ptr<DecodedImage> sourceImage,
         std::wstring sourcePath,
         FileIdentityRecord sourceIdentity);
@@ -164,6 +164,10 @@ public:
     void StoreRenderedPreview(const RenderedPreviewCacheKey& key, std::shared_ptr<DecodedImage> image);
     void ClearRenderedPreviewCache();
     void TrimRenderedPreviewCache(std::size_t targetBudgetBytes);
+    // A rendered preview may gain its monitor-prepared display buffer after it
+    // enters this cache. Recompute entry sizes from the shared payload before
+    // the owner applies a memory budget or reports cache usage.
+    void RecalculateRenderedPreviewCacheBytes() noexcept;
     std::size_t RenderedPreviewCacheBytes() const noexcept;
     std::size_t RenderedPreviewCacheBudget() const noexcept { return previewCacheBudget_; }
     void SetRenderedPreviewCacheBudget(std::size_t budgetBytes) noexcept { previewCacheBudget_ = budgetBytes; }
@@ -189,6 +193,8 @@ public:
     static bool IsGpuPreviewKey(const std::wstring& key) noexcept;
 
 private:
+    void RecalculateRenderedPreviewCacheBytesLocked() noexcept;
+
     UiAsyncGate prepareGate_;
     bool active_ = false;
     bool prepareBusy_ = false;

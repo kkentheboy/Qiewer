@@ -66,8 +66,12 @@ installation acceptance, because the HKCU override otherwise continues to win
 over a later installation's HKLM conversion verb.
 
 The same preview plan includes the installer's PSD/PSB `导出图片` verbs, routed
-to `--export-psd` through the independent host. An older conversion-only backup
-is still validated against its exact original plan before Disable; Disable then
+to `--export-psd` through the independent host. It derives the PSD/PSB Shell
+verb order from the installer: canonical Open/Edit, followed by adjacent
+`QiewerOpen` and `QiewerExportImage`. Neither Qiewer verb is pinned to the menu
+top or bottom. Open commands and selection transports retain their owners.
+Older conversion-only, conversion-plus-export and superseded Position backups
+are still validated against their exact original plans before Disable; Disable then
 Enable (with the required system-integration confirmation) installs the expanded
 plan. Existing backups are never replaced by a repeated Enable.
 

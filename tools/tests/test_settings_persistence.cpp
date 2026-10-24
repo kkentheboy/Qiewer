@@ -44,6 +44,13 @@ int main() {
         L"[Editing]\r\nEditorExecutable=\"C:\\Old Editor\\editor.exe\"\r\n"
         L"AutoOptimizeStrength=bad\r\n[Viewing]\r\nToolbarAutoHideSeconds=bad\r\n");
     CHECK(document.Get(L"playback", L"defaultfps") == L"48");
+    SettingsIniDocument integerSyntax;
+    integerSyntax.Set(L"Numbers", L"Whitespace", L" \t42 \r\n");
+    integerSyntax.Set(L"Numbers", L"TrailingText", L"42x");
+    integerSyntax.Set(L"Numbers", L"Overflow", L"2147483648");
+    CHECK(integerSyntax.GetInt(L"Numbers", L"Whitespace", -1) == 42);
+    CHECK(integerSyntax.GetInt(L"Numbers", L"TrailingText", -7) == -7);
+    CHECK(integerSyntax.GetInt(L"Numbers", L"Overflow", -9) == -9);
     const AppSettings parsed = DecodeSettingsIni(document);
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
@@ -55,6 +62,10 @@ int main() {
     const AppSettings disabledHelpValue = DecodeSettingsIni(ParseSettingsIni(
         L"[Viewing]\r\nShowModeHelpButton=0\r\n"));
     CHECK(!disabledHelpValue.showModeHelpButton);
+    const AppSettings legacyBrowseSortValue = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\r\nBrowseSortMode=6\r\n"));
+    CHECK(legacyBrowseSortValue.thumbnailSortMode == 0 && legacyBrowseSortValue.wheelBehavior == 0);
+    CHECK(EncodeSettingsIni(legacyBrowseSortValue).Get(L"Viewing", L"BrowseSortMode").empty());
 
     const AppSettings defaultShortcuts;
     CHECK(defaultShortcuts.rawJpegGroupBrowse);
@@ -302,7 +313,7 @@ int main() {
     persisted.thumbnailRecentFolders = L"C:\\recent";
     persisted.thumbnailFrequentFolders = L"C:\\frequent";
     persisted.thumbnailFavoriteFolders = L"C:\\favorite";
-    persisted.browseSortMode = 4;
+    persisted.chromaLastCombineMode = 1;
     persisted.wheelBehavior = 2;
     persisted.ocrEngine = 1;
     persisted.showModeHelpButton = false;
@@ -329,7 +340,7 @@ int main() {
     CHECK(loaded.thumbnailRecentFolders == L"C:\\recent");
     CHECK(loaded.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
-    CHECK(loaded.browseSortMode == 4 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
+    CHECK(loaded.chromaLastCombineMode == 1 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
     CHECK(!loaded.showModeHelpButton);
     CHECK(loaded.preferRasterCompanion && loaded.rawJpegGroupBrowse);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
@@ -346,7 +357,7 @@ int main() {
     CHECK(readDiskValue(L"Viewing", L"ThumbnailRecentFolders") == L"C:\\recent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFrequentFolders") == L"C:\\frequent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
-    CHECK(readDiskValue(L"Viewing", L"BrowseSortMode") == L"4");
+    CHECK(readDiskValue(L"Editing", L"ChromaLastCombineMode") == L"1");
     CHECK(readDiskValue(L"Viewing", L"ShowModeHelpButton") == L"0");
     CHECK(readDiskValue(L"General", L"PreferRasterCompanion") == L"1");
     CHECK(readDiskValue(L"General", L"RawJpegGroupBrowse") == L"1");
@@ -367,7 +378,7 @@ int main() {
     CHECK(afterUnrelatedSave.thumbnailRecentFolders == L"C:\\recent");
     CHECK(afterUnrelatedSave.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(afterUnrelatedSave.thumbnailFavoriteFolders == L"C:\\favorite");
-    CHECK(afterUnrelatedSave.browseSortMode == 4 && afterUnrelatedSave.wheelBehavior == 2 &&
+    CHECK(afterUnrelatedSave.chromaLastCombineMode == 1 && afterUnrelatedSave.wheelBehavior == 2 &&
         afterUnrelatedSave.ocrEngine == 1);
     CHECK(!afterUnrelatedSave.showModeHelpButton);
     CHECK(afterUnrelatedSave.preferRasterCompanion && afterUnrelatedSave.rawJpegGroupBrowse);
@@ -508,7 +519,7 @@ int main() {
     AppSettings firstSettings = first.Load();
     AppSettings secondSettings = second.Load();
     firstSettings.lastSequenceFps = 111;
-    firstSettings.browseSortMode = 5;
+    firstSettings.chromaLastCombineMode = 2;
     firstSettings.showModeHelpButton = true;
     secondSettings.quickJpegQuality = 77;
     secondSettings.wheelBehavior = 1;
@@ -519,7 +530,7 @@ int main() {
     CHECK(second.Save(secondSettings));
     const AppSettings concurrentSaved = SettingsPersistenceStore(options).Load();
     CHECK(concurrentSaved.lastSequenceFps == 111 && concurrentSaved.quickJpegQuality == 77);
-    CHECK(concurrentSaved.browseSortMode == 5 && concurrentSaved.wheelBehavior == 1);
+    CHECK(concurrentSaved.chromaLastCombineMode == 2 && concurrentSaved.wheelBehavior == 1);
     CHECK(concurrentSaved.showModeHelpButton);
     CHECK(!concurrentSaved.thumbnailSidebarExpanded && concurrentSaved.thumbnailSidebarWidth == 333);
     CHECK(concurrentSaved.thumbnailSortMode == 5);
@@ -540,7 +551,7 @@ int main() {
     CHECK(conflictSecond.Save(conflictSecondSettings));
     const AppSettings conflictLoaded = SettingsPersistenceStore(options).Load();
     CHECK(conflictLoaded.thumbnailSidebarWidth == 334);
-    CHECK(conflictLoaded.browseSortMode == 5 && conflictLoaded.wheelBehavior == 1);
+    CHECK(conflictLoaded.chromaLastCombineMode == 2 && conflictLoaded.wheelBehavior == 1);
 
     SettingsPersistenceOptions missingHelpOptions = options;
     missingHelpOptions.settingsPath = (root / L"missing_show_help.ini").wstring();

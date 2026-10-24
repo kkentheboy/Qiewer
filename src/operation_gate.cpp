@@ -89,6 +89,21 @@ OperationGateDecision OperationGate::CanReplaceSource() const noexcept {
 }
 
 OperationGateDecision OperationGate::CanDelete() const noexcept {
+    const auto ready = CanPrepareSourceRemoval();
+    if (!ready.allowed) return ready;
+    if (!NativeRecycleAvailable()) return Block(OperationGateBlock::NativeRecycleUnavailable);
+    return Allow();
+}
+
+OperationGateDecision OperationGate::CanRemoveSplitSource() const noexcept {
+    const auto ready = CanPrepareSourceRemoval();
+    if (!ready.allowed) return ready;
+    if (!state_.normalWorkspace) return Block(OperationGateBlock::WorkspaceMode);
+    if (!state_.hasSource) return Block(OperationGateBlock::NoSource);
+    return Allow();
+}
+
+OperationGateDecision OperationGate::CanPrepareSourceRemoval() const noexcept {
     if (state_.shuttingDown) return Block(OperationGateBlock::ShuttingDown);
     if (!state_.windowEnabled) return Block(OperationGateBlock::WindowDisabled);
     if (state_.closeDrainPending) return Block(OperationGateBlock::CloseDrainPending);
@@ -100,7 +115,6 @@ OperationGateDecision OperationGate::CanDelete() const noexcept {
     if (state_.folderRefreshBusy) return Block(OperationGateBlock::FolderRefresh);
     if (state_.recipeSaveBusy) return Block(OperationGateBlock::RecipeSaveBusy);
     if (state_.fileCommitBusy) return Block(OperationGateBlock::FileCommitBusy);
-    if (!NativeRecycleAvailable()) return Block(OperationGateBlock::NativeRecycleUnavailable);
     return Allow();
 }
 

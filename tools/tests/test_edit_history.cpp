@@ -2,11 +2,473 @@
 #include "restore_artifact_cache.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 using namespace fasticc;
+
+static std::uint8_t PremultiplyByte(float value, std::uint8_t alpha = 255u) {
+    const float clamped = std::clamp(value, 0.0f, 1.0f);
+    return static_cast<std::uint8_t>(std::clamp<long>(
+        std::lround(clamped * static_cast<float>(alpha)), 0l, 255l));
+}
+
+static void SetPbgraPixel(
+    DecodedImage& image, std::uint32_t x, std::uint32_t y,
+    float r, float g, float b, std::uint8_t alpha = 255u) {
+    const std::size_t offset =
+        (static_cast<std::size_t>(y) * image.width + x) * 4u;
+    image.srgbPixels[offset + 0u] = PremultiplyByte(b, alpha);
+    image.srgbPixels[offset + 1u] = PremultiplyByte(g, alpha);
+    image.srgbPixels[offset + 2u] = PremultiplyByte(r, alpha);
+    image.srgbPixels[offset + 3u] = alpha;
+}
+
+static DecodedImage MakeColorFixture(std::uint32_t width = 9u, std::uint32_t height = 9u) {
+    DecodedImage image;
+    image.width = image.sourceWidth = width;
+    image.height = image.sourceHeight = height;
+    image.srgbPixels.resize(static_cast<std::size_t>(width) * height * 4u);
+    for (std::uint32_t y = 0u; y < height; ++y) {
+        for (std::uint32_t x = 0u; x < width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(width);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(height);
+            const float checker = ((x + y) & 1u) ? 0.035f : -0.025f;
+            SetPbgraPixel(image, x, y,
+                0.12f + 0.72f * u,
+                0.16f + 0.62f * v,
+                0.22f + 0.42f * (0.65f * u + 0.35f * v) + checker);
+        }
+    }
+    return image;
+}
+
+static DecodedImage MakeUniformFixture(
+    std::uint32_t width, std::uint32_t height, std::uint8_t value) {
+    DecodedImage image;
+    image.width = image.sourceWidth = width;
+    image.height = image.sourceHeight = height;
+    image.srgbPixels.assign(static_cast<std::size_t>(width) * height * 4u, value);
+    for (std::size_t offset = 3u; offset < image.srgbPixels.size(); offset += 4u) {
+        image.srgbPixels[offset] = 255u;
+    }
+    return image;
+}
+
+static DecodedImage MakeImpulseFixture() {
+    DecodedImage image = MakeUniformFixture(9u, 9u, 96u);
+    SetPbgraPixel(image, 4u, 4u, 0.95f, 0.95f, 0.95f);
+    return image;
+}
+
+static DecodedImage MakeFogFixture() {
+    DecodedImage image;
+    image.width = image.sourceWidth = 9u;
+    image.height = image.sourceHeight = 9u;
+    image.srgbPixels.resize(9u * 9u * 4u);
+    // A synthetic atmospheric-veil image: the observed pixel is a scene color
+    // attenuated by a spatially varying transmission plus bright airlight.
+    // It gives a deterministic model witness without prescribing a commercial
+    // dehaze look.
+    for (std::uint32_t y = 0u; y < image.height; ++y) {
+        for (std::uint32_t x = 0u; x < image.width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / image.width;
+            const float v = (static_cast<float>(y) + 0.5f) / image.height;
+            const float transmission = 0.25f + 0.68f * u;
+            const float sceneR = 0.12f + 0.68f * v;
+            const float sceneG = 0.20f + 0.55f * u;
+            const float sceneB = 0.10f + 0.70f * (1.0f - v);
+            SetPbgraPixel(image, x, y,
+                sceneR * transmission + 0.86f * (1.0f - transmission),
+                sceneG * transmission + 0.90f * (1.0f - transmission),
+                sceneB * transmission + 0.92f * (1.0f - transmission));
+        }
+    }
+    return image;
+}
+
+static bool SamePixels(const DecodedImage& a, const DecodedImage& b) {
+    return a.width == b.width && a.height == b.height && a.srgbPixels == b.srgbPixels;
+}
+
+static bool HasPixelChange(const DecodedImage& before, const DecodedImage& after) {
+    return before.srgbPixels != after.srgbPixels;
+}
+
+static bool PremultipliedAndAlphaStable(
+    const DecodedImage& source, const DecodedImage& rendered) {
+    if (source.width != rendered.width || source.height != rendered.height ||
+        source.srgbPixels.size() != rendered.srgbPixels.size()) return false;
+    for (std::size_t offset = 0u; offset < source.srgbPixels.size(); offset += 4u) {
+        const std::uint8_t sourceAlpha = source.srgbPixels[offset + 3u];
+        if (rendered.srgbPixels[offset + 3u] != sourceAlpha ||
+            rendered.srgbPixels[offset + 0u] > sourceAlpha ||
+            rendered.srgbPixels[offset + 1u] > sourceAlpha ||
+            rendered.srgbPixels[offset + 2u] > sourceAlpha) return false;
+        if (sourceAlpha == 0u &&
+            (rendered.srgbPixels[offset + 0u] != 0u ||
+             rendered.srgbPixels[offset + 1u] != 0u ||
+             rendered.srgbPixels[offset + 2u] != 0u)) return false;
+    }
+    return true;
+}
+
+static float StraightChannel(
+    const DecodedImage& image, std::size_t pixel, std::size_t channel) {
+    const std::size_t offset = pixel * 4u;
+    if (offset + 3u >= image.srgbPixels.size() || channel > 2u) return 0.0f;
+    const float alpha = image.srgbPixels[offset + 3u] / 255.0f;
+    return alpha > 0.0f ? image.srgbPixels[offset + channel] / (255.0f * alpha) : 0.0f;
+}
+
+static float StraightLuma(const DecodedImage& image, std::size_t pixel) {
+    return 0.0722f * StraightChannel(image, pixel, 0u) +
+        0.7152f * StraightChannel(image, pixel, 1u) +
+        0.2126f * StraightChannel(image, pixel, 2u);
+}
+
+static bool TestColorRenderSessionSemantics() {
+    bool ok = true;
+    const DecodedImage colorSource = MakeColorFixture();
+    const auto baseline = RenderEditSession(colorSource, EditSessionState{});
+    if (!baseline) {
+        std::cerr << "Color RenderEditSession fixture did not render\n";
+        return false;
+    }
+
+    // Every numeric color control must reach the production RenderEditSession
+    // path, produce bounded premultiplied pixels, and preserve alpha.
+    struct ParameterCase {
+        const char* name;
+        float value;
+        std::function<void(ColorAdjustmentState&, float)> set;
+    };
+    const std::vector<ParameterCase> parameters = {
+        {"exposure", 1.5f, [](auto& c, float v) { c.exposureEv = v; }},
+        {"contrast", 60.0f, [](auto& c, float v) { c.contrast = v; }},
+        {"highlights", 60.0f, [](auto& c, float v) { c.highlights = v; }},
+        {"shadows", -60.0f, [](auto& c, float v) { c.shadows = v; }},
+        {"temperature", 75.0f, [](auto& c, float v) { c.temperature = v; }},
+        {"tint", -75.0f, [](auto& c, float v) { c.tint = v; }},
+        {"vibrance", 60.0f, [](auto& c, float v) { c.vibrance = v; }},
+        {"saturation", 60.0f, [](auto& c, float v) { c.saturation = v; }},
+        {"hsl hue", 90.0f, [](auto& c, float v) { c.hslHueDegrees = v; }},
+        {"hsl saturation", 60.0f, [](auto& c, float v) { c.hslSaturation = v; }},
+        {"hsl lightness", 35.0f, [](auto& c, float v) { c.hslLightness = v; }},
+        {"texture", 100.0f, [](auto& c, float v) { c.texture = v; }},
+        {"clarity", 100.0f, [](auto& c, float v) { c.clarity = v; }},
+        {"dehaze", 100.0f, [](auto& c, float v) { c.dehaze = v; }},
+        {"vignette", 80.0f, [](auto& c, float v) { c.vignette = v; }},
+        {"grain", 100.0f, [](auto& c, float v) { c.grain = v; }},
+    };
+    auto translucent = colorSource;
+    for (std::size_t off = 0; off < translucent.srgbPixels.size(); off += 4u) {
+        for (unsigned c = 0; c < 3u; ++c) translucent.srgbPixels[off + c] /= 2u;
+        translucent.srgbPixels[off + 3u] = 128u;
+    }
+    std::fill(translucent.srgbPixels.begin(), translucent.srgbPixels.begin() + 4, 0u);
+    for (const auto& parameter : parameters) {
+        EditSessionState state;
+        parameter.set(state.color, parameter.value);
+        const auto rendered = RenderEditSession(colorSource, state);
+        if (!rendered || !HasPixelChange(*baseline, *rendered) ||
+            !PremultipliedAndAlphaStable(colorSource, *rendered)) {
+            std::cerr << "Color parameter failed production render/bounds: "
+                      << parameter.name << "\n";
+            ok = false;
+        }
+        const float limit = std::string(parameter.name) == "exposure" ? 5.0f : 100.0f;
+        for (float sign : {-1.0f, 1.0f}) {
+            parameter.set(state.color, sign * limit);
+            const auto atLimit = RenderEditSession(translucent, state);
+            if (!atLimit || !PremultipliedAndAlphaStable(translucent, *atLimit)) {
+                std::cerr << "Invalid translucent extreme: " << parameter.name << '\n'; ok = false;
+            }
+            if (std::string(parameter.name) == "hsl hue") continue;
+            parameter.set(state.color, sign * 10000.0f);
+            const auto pastLimit = RenderEditSession(translucent, state);
+            if (!atLimit || !pastLimit || !SamePixels(*atLimit, *pastLimit)) {
+                std::cerr << "Unclamped extreme: " << parameter.name << '\n'; ok = false;
+            }
+        }
+    }
+
+    const auto renderColor = [](const DecodedImage& source, float ColorAdjustmentState::* member, float value) {
+        EditSessionState state;
+        state.color.*member = value;
+        return RenderEditSession(source, state);
+    };
+    const auto require = [&](bool passed, const char* name) {
+        if (!passed) { ok = false; std::cerr << "Color direction failed: " << name << '\n'; }
+    };
+    auto gray = MakeUniformFixture(2u, 1u, 64u);
+    SetPbgraPixel(gray, 1u, 0u, 0.75f, 0.75f, 0.75f);
+    for (const auto member : {&ColorAdjustmentState::exposureEv, &ColorAdjustmentState::highlights,
+            &ColorAdjustmentState::shadows, &ColorAdjustmentState::hslLightness}) {
+        const float value = member == &ColorAdjustmentState::exposureEv ? 1.0f : 50.0f;
+        const auto up = renderColor(gray, member, value), down = renderColor(gray, member, -value);
+        require(up && down && StraightLuma(*up, 0) > StraightLuma(gray, 0) &&
+            StraightLuma(*down, 0) < StraightLuma(gray, 0), "tone sign");
+        if (up && member == &ColorAdjustmentState::highlights)
+            require(StraightLuma(*up, 1) - StraightLuma(gray, 1) >
+                StraightLuma(*up, 0) - StraightLuma(gray, 0), "highlight selectivity");
+        if (up && member == &ColorAdjustmentState::shadows)
+            require(StraightLuma(*up, 0) - StraightLuma(gray, 0) >
+                StraightLuma(*up, 1) - StraightLuma(gray, 1), "shadow selectivity");
+    }
+    const auto contrastUp = renderColor(gray, &ColorAdjustmentState::contrast, 50),
+        contrastDown = renderColor(gray, &ColorAdjustmentState::contrast, -50);
+    require(contrastUp && contrastDown && StraightLuma(*contrastUp, 0) < StraightLuma(gray, 0) &&
+        StraightLuma(*contrastUp, 1) > StraightLuma(gray, 1) &&
+        StraightLuma(*contrastDown, 0) > StraightLuma(gray, 0) &&
+        StraightLuma(*contrastDown, 1) < StraightLuma(gray, 1), "contrast around midpoint");
+    const auto warm = renderColor(gray, &ColorAdjustmentState::temperature, 100),
+        cool = renderColor(gray, &ColorAdjustmentState::temperature, -100),
+        magenta = renderColor(gray, &ColorAdjustmentState::tint, 100),
+        green = renderColor(gray, &ColorAdjustmentState::tint, -100);
+    require(warm && cool && StraightChannel(*warm, 0, 2) > StraightChannel(*warm, 0, 0) &&
+        StraightChannel(*cool, 0, 2) < StraightChannel(*cool, 0, 0), "temperature red/blue");
+    require(magenta && green && StraightChannel(*magenta, 0, 1) < StraightChannel(*magenta, 0, 2) &&
+        StraightChannel(*green, 0, 1) > StraightChannel(*green, 0, 2), "tint green/magenta");
+    auto red = MakeUniformFixture(1u, 1u, 0u);
+    SetPbgraPixel(red, 0, 0, 0.7f, 0.3f, 0.3f);
+    const auto chroma = [](const DecodedImage& image) {
+        return std::max({image.srgbPixels[0], image.srgbPixels[1], image.srgbPixels[2]}) -
+            std::min({image.srgbPixels[0], image.srgbPixels[1], image.srgbPixels[2]});
+    };
+    for (const auto member : {&ColorAdjustmentState::vibrance, &ColorAdjustmentState::saturation,
+            &ColorAdjustmentState::hslSaturation}) {
+        const auto up = renderColor(red, member, 50), down = renderColor(red, member, -50);
+        require(up && down && chroma(*up) > chroma(red) && chroma(*down) < chroma(red), "chroma sign");
+    }
+    const auto rotatedHue = renderColor(red, &ColorAdjustmentState::hslHueDegrees, 120);
+    require(rotatedHue && rotatedHue->srgbPixels[1] > rotatedHue->srgbPixels[2] &&
+        rotatedHue->srgbPixels[1] > rotatedHue->srgbPixels[0], "hue red to green");
+
+    // Negative vibrance is desaturation toward luma; it must not cross the
+    // source hue or turn a B>G>R PBGRA sample into B<G<R.
+    DecodedImage vibranceSource = MakeUniformFixture(1u, 1u, 0u);
+    SetPbgraPixel(vibranceSource, 0u, 0u, 0.4f, 0.5f, 0.6f);
+    EditSessionState negativeVibrance;
+    negativeVibrance.color.vibrance = -100.0f;
+    const auto desaturated = RenderEditSession(vibranceSource, negativeVibrance);
+    if (!desaturated || !PremultipliedAndAlphaStable(vibranceSource, *desaturated)) {
+        std::cerr << "Negative vibrance did not render a valid PBGRA sample\n";
+        ok = false;
+    } else {
+        const int r = desaturated->srgbPixels[2u];
+        const int g = desaturated->srgbPixels[1u];
+        const int b = desaturated->srgbPixels[0u];
+        if (!(r <= g && g <= b && b - r <= 52)) {
+            std::cerr << "Negative vibrance reversed the B>G>R hue\n";
+            ok = false;
+        }
+    }
+
+    // Invert operates on straight color while retaining premultiplied alpha;
+    // transparent RGB is canonicalized to zero rather than exposing garbage.
+    DecodedImage invertSource = MakeUniformFixture(2u, 1u, 0u);
+    SetPbgraPixel(invertSource, 0u, 0u, 0.4f, 0.5f, 0.6f, 128u);
+    invertSource.srgbPixels[4u] = 220u;
+    invertSource.srgbPixels[5u] = 40u;
+    invertSource.srgbPixels[6u] = 10u;
+    invertSource.srgbPixels[7u] = 0u;
+    EditSessionState invertState;
+    invertState.color.invert = true;
+    const auto inverted = RenderEditSession(invertSource, invertState);
+    const bool invertPbgraValid = inverted && PremultipliedAndAlphaStable(invertSource, *inverted) &&
+        inverted->srgbPixels[0u] == PremultiplyByte(0.4f, 128u) &&
+        inverted->srgbPixels[1u] == PremultiplyByte(0.5f, 128u) &&
+        inverted->srgbPixels[2u] == PremultiplyByte(0.6f, 128u) &&
+        inverted->srgbPixels[3u] == 128u && inverted->srgbPixels[4u] == 0u &&
+        inverted->srgbPixels[5u] == 0u && inverted->srgbPixels[6u] == 0u &&
+        inverted->srgbPixels[7u] == 0u;
+    if (!invertPbgraValid) {
+        std::cerr << "Invert did not preserve transparent PBGRA direction/range\n";
+        ok = false;
+    }
+
+    // Texture and clarity are local operators with different support. A flat
+    // gray field is invariant, while an impulse changes only nearby pixels.
+    const auto uniform = MakeUniformFixture(9u, 9u, 160u);
+    EditSessionState textureState;
+    textureState.color.texture = 100.0f;
+    EditSessionState clarityState;
+    clarityState.color.clarity = 100.0f;
+    const auto textureFlat = RenderEditSession(uniform, textureState);
+    const auto clarityFlat = RenderEditSession(uniform, clarityState);
+    if (!textureFlat || !clarityFlat || !SamePixels(uniform, *textureFlat) ||
+        !SamePixels(uniform, *clarityFlat)) {
+        std::cerr << "Texture/Clarity changed uniform gray\n";
+        ok = false;
+    }
+    const auto impulse = MakeImpulseFixture();
+    const auto impulseBase = RenderEditSession(impulse, EditSessionState{});
+    const auto textureImpulse = RenderEditSession(impulse, textureState);
+    const auto clarityImpulse = RenderEditSession(impulse, clarityState);
+    const std::size_t farOffset = (0u * impulse.width + 0u) * 4u;
+    const bool textureFarStable = textureImpulse && impulseBase &&
+        textureImpulse->srgbPixels[farOffset] == impulseBase->srgbPixels[farOffset];
+    const bool clarityFarStable = clarityImpulse && impulseBase &&
+        clarityImpulse->srgbPixels[farOffset] == impulseBase->srgbPixels[farOffset];
+    if (!impulseBase || !textureImpulse || !clarityImpulse || !textureFarStable ||
+        !clarityFarStable || SamePixels(*textureImpulse, *clarityImpulse)) {
+        std::cerr << "Texture/Clarity are not local or do not use distinct scales\n";
+        ok = false;
+    }
+    for (const auto member : {&ColorAdjustmentState::texture, &ColorAdjustmentState::clarity}) {
+        const auto up = renderColor(impulse, member, 100), down = renderColor(impulse, member, -100);
+        require(up && down && StraightLuma(*up, 40) > StraightLuma(impulse, 40) &&
+            StraightLuma(*down, 40) < StraightLuma(impulse, 40), "detail enhancement/smoothing");
+    }
+    EditSessionState cancelledEffects;
+    cancelledEffects.color.texture = cancelledEffects.color.clarity = cancelledEffects.color.dehaze = 100;
+    int cancellationChecks = 0;
+    require(!RenderEditSession(colorSource, cancelledEffects, {}, [&] { return ++cancellationChecks > 5; }) &&
+        cancellationChecks == 6, "cancellation during spatial filtering");
+
+    // Pixel-center coordinates keep a 1x1 vignette unchanged and make all
+    // four samples of a 2x2 image geometrically symmetric.
+    EditSessionState vignetteState;
+    vignetteState.color.vignette = 100.0f;
+    const auto oneByOne = MakeUniformFixture(1u, 1u, 128u);
+    const auto vignetteOne = RenderEditSession(oneByOne, vignetteState);
+    const auto twoByTwo = MakeUniformFixture(2u, 2u, 128u);
+    const auto vignetteTwo = RenderEditSession(twoByTwo, vignetteState);
+    bool vignetteSymmetric = vignetteOne && SamePixels(oneByOne, *vignetteOne) && vignetteTwo;
+    if (vignetteSymmetric) {
+        for (std::size_t offset = 4u; offset < vignetteTwo->srgbPixels.size(); offset += 4u) {
+            vignetteSymmetric = vignetteSymmetric &&
+                std::equal(vignetteTwo->srgbPixels.begin(), vignetteTwo->srgbPixels.begin() + 4,
+                    vignetteTwo->srgbPixels.begin() + static_cast<std::ptrdiff_t>(offset));
+        }
+    }
+    if (!vignetteSymmetric) {
+        std::cerr << "Vignette failed pixel-center 1x1/2x2 symmetry\n";
+        ok = false;
+    }
+
+    // Same input RGB in different neighbourhoods must receive different veil
+    // estimates. Unlike a cross-product residual, this cannot pass merely
+    // because a global affine transform rounds its output bytes differently.
+    auto spatialFog = MakeUniformFixture(15u, 7u, 210u);
+    SetPbgraPixel(spatialFog, 3, 3, 0.65f, 0.65f, 0.65f);
+    SetPbgraPixel(spatialFog, 11, 3, 0.65f, 0.65f, 0.65f);
+    SetPbgraPixel(spatialFog, 2, 3, 0.15f, 0.15f, 0.15f);
+    const auto spatialResult = renderColor(spatialFog, &ColorAdjustmentState::dehaze, 100);
+    require(spatialResult && std::abs(StraightLuma(*spatialResult, 3u * 15u + 3u) -
+        StraightLuma(*spatialResult, 3u * 15u + 11u)) > 0.01f, "dehaze neighbourhood response");
+    const auto fog = MakeFogFixture();
+    EditSessionState dehazeState;
+    dehazeState.color.dehaze = 100.0f;
+    const auto dehazed = RenderEditSession(fog, dehazeState);
+    const auto hazed = renderColor(fog, &ColorAdjustmentState::dehaze, -100);
+    require(dehazed && hazed && StraightLuma(*dehazed, 4u * 9u + 7u) <
+        StraightLuma(fog, 4u * 9u + 7u) && StraightLuma(*hazed, 4u * 9u + 7u) >
+        StraightLuma(fog, 4u * 9u + 7u), "dehaze removes/adds veil");
+
+    // Grain is sampled in normalized source space, so aligned proxy/native
+    // pixels (including odd dimensions) receive the same deterministic noise.
+    DecodedImage proxy = MakeUniformFixture(9u, 9u, 128u);
+    proxy.sourceWidth = proxy.sourceHeight = 27u;
+    proxy.maximumDecodedEdge = 9u;
+    proxy.displayProxy = true;
+    DecodedImage native = MakeUniformFixture(27u, 27u, 128u);
+    EditSessionState grainState;
+    grainState.color.grain = 100.0f;
+    const auto grainProxy = RenderEditSession(proxy, grainState);
+    const auto grainNative = RenderEditSession(native, grainState);
+    bool grainStable = grainProxy && grainNative;
+    for (const auto& point : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{2u, 2u}, {4u, 4u}}) {
+        if (!grainStable) break;
+        const auto [px, py] = point;
+        const std::uint32_t nx = px * 3u + 1u;
+        const std::uint32_t ny = py * 3u + 1u;
+        const std::size_t proxyOffset =
+            (static_cast<std::size_t>(py) * proxy.width + px) * 4u;
+        const std::size_t nativeOffset =
+            (static_cast<std::size_t>(ny) * native.width + nx) * 4u;
+        grainStable = std::equal(
+            grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset),
+            grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset + 4u),
+            grainNative->srgbPixels.begin() + static_cast<std::ptrdiff_t>(nativeOffset));
+    }
+    if (!grainStable) {
+        std::cerr << "Grain changed at aligned proxy/native coordinates\n";
+        ok = false;
+    }
+
+    // RenderEditSession consumes Working/sRGB pixels, never a display-only
+    // prepared copy. It also preserves source/progressive provenance and
+    // labels an optional display copy as unprepared Working/sRGB data.
+    DecodedImage displayOnly;
+    displayOnly.width = displayOnly.height = 1u;
+    displayOnly.displayPixels = {1u, 2u, 3u, 255u};
+    displayOnly.displayColor = {ColorState::DisplayPrepared, ColorEncoding::DisplayEncoded,
+        {ColorProfileKind::Monitor, "monitor"}};
+    EditSessionState displayOnlyEdit;
+    displayOnlyEdit.color.exposureEv = 1.0f;
+    if (RenderEditSession(displayOnly, displayOnlyEdit)) {
+        std::cerr << "DisplayPrepared-only input was accepted as editable sRGB\n";
+        ok = false;
+    }
+    DecodedImage provenance = MakeColorFixture(3u, 3u);
+    provenance.sourceCmyk = true;
+    provenance.firstFrameOnly = true;
+    provenance.progressiveDraft = true;
+    EditSessionState provenanceEdit;
+    provenanceEdit.color.exposureEv = 0.25f;
+    EditSessionRenderOptions displayOptions;
+    displayOptions.produceDisplayPixels = true;
+    const auto provenanceResult = RenderEditSession(provenance, provenanceEdit, displayOptions);
+    if (!provenanceResult || !provenanceResult->sourceCmyk ||
+        !provenanceResult->firstFrameOnly || !provenanceResult->progressiveDraft ||
+        provenanceResult->displayPixels != provenanceResult->srgbPixels ||
+        provenanceResult->displayColor.state != ColorState::Working ||
+        provenanceResult->displayColor.encoding != ColorEncoding::SRGB) {
+        std::cerr << "RenderEditSession lost source/progressive provenance or Working display label\n";
+        ok = false;
+    }
+    provenanceEdit.crop.enabled = true;
+    provenanceEdit.crop.right = 0.75f;
+    AnnotationObject provenanceAnnotation;
+    provenanceAnnotation.effect = RedactEffectKind::SolidWhite;
+    provenanceAnnotation.tool = RedactToolKind::Rectangle;
+    provenanceAnnotation.points = {{0.1f, 0.1f}, {0.6f, 0.6f}};
+    provenanceEdit.annotation.Add(provenanceAnnotation);
+    const auto provenanceRecipe = RenderEditSession(provenance, provenanceEdit);
+    require(provenanceRecipe && provenanceRecipe->sourceCmyk && provenanceRecipe->firstFrameOnly &&
+        provenanceRecipe->progressiveDraft, "crop and annotation retain source provenance");
+
+    // Reset is a semantic edit and must round-trip through the same history
+    // entry as the 16 numeric controls and invert, including dirty state.
+    EditSession history;
+    history.Begin(9u, 9u);
+    history.State().color = ColorAdjustmentState{
+        1.0f, 20.0f, 30.0f, -30.0f, 25.0f, -25.0f, 40.0f, 35.0f,
+        90.0f, 30.0f, 20.0f, 40.0f, 55.0f, 45.0f, 60.0f, 70.0f, true};
+    const EditSessionState edited = history.State();
+    const bool editedCheckpoint = history.Checkpoint(L"all color controls");
+    history.State().color.Reset();
+    const bool resetCheckpoint = history.Checkpoint(L"reset color controls");
+    if (!editedCheckpoint || !resetCheckpoint || !history.State().color.IsIdentity() ||
+        history.HasUnsavedChanges() || !history.Undo() ||
+        !PersistentEquivalent(history.State(), edited) || !history.HasUnsavedChanges() ||
+        !history.Redo() || !history.State().color.IsIdentity() ||
+        history.HasUnsavedChanges()) {
+        std::cerr << "Color Reset/Undo/Redo did not restore semantic state\n";
+        ok = false;
+    }
+
+    if (ok) std::cout << "PASS production color RenderEditSession semantics\n";
+    return ok;
+}
+
 static bool TestChromaSessionReplay() {
     DecodedImage source;
     source.width = source.sourceWidth = 64u;
@@ -108,7 +570,8 @@ static bool TestChromaSessionReplay() {
     return true;
 }
 int main(){
-    bool ok=TestChromaSessionReplay(); EditSession s; s.Begin(4000,3000);
+    bool ok=TestColorRenderSessionSemantics();
+    ok &= TestChromaSessionReplay(); EditSession s; s.Begin(4000,3000);
     ok &= s.CurrentHistoryNodeId() == 1u && s.StateVersion() >= 1u;
     auto h=s.History(); ok &= h.size()==1 && h[0].label==L"原始状态" && h[0].historyNodeId == 1u && s.CurrentHistoryIndex()==0 && !s.CanUndo();
     const auto v0 = s.StateVersion();

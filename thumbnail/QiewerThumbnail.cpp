@@ -1646,6 +1646,7 @@ bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BY
         }
         // A malformed/unsupported transform is metadata failure, not image failure.
         // Keep the decoded RGB composite as the fail-soft fallback.
+        if (!alpha.empty()) fasticc::icc_core::ApplyAlphaPlaneToPbgra(alpha, pixels);
         return true;
     }
     if (colorMode == 4u) {
@@ -1660,9 +1661,15 @@ bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BY
         if (FAILED(fasticc::icc_core::ConvertCmykToSrgbFallback(
                 outputWidth, outputHeight, cmyk, pixels))) return false;
         if (!alpha.empty()) {
-            for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) {
-                pixels[pixel * 4u + 3u] = alpha[pixel];
-            }
+            fasticc::icc_core::ApplyAlphaPlaneToPbgra(alpha, pixels);
+        }
+    } else {
+        // RGB without ICC and grayscale composites are decoded straight BGRA.
+        // The provider contract and CreateBitmapFromPixels consume PBGRA.
+        for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) {
+            BYTE* bgra = pixels.data() + pixel * 4u;
+            for (std::size_t channel = 0u; channel < 3u; ++channel)
+                bgra[channel] = static_cast<BYTE>((static_cast<unsigned>(bgra[channel]) * bgra[3] + 127u) / 255u);
         }
     }
     return true;

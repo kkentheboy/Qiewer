@@ -418,9 +418,25 @@ int main() {
     twoWriterStart.store(true, std::memory_order_release);
     writerThreadA.join();
     writerThreadB.join();
-    Check(writerA && writerB, "both cache writers should publish under the cache mutex");
+    // The production cache deliberately uses a bounded (8 ms) lock wait.
+    // A write-through publication can outlast that wait on a busy disk. The
+    // other writer may correctly refuse and clean only its own temporary file.
+    Check(writerA || writerB, "at least one concurrent cache writer must publish");
     Check(fasticc::ResolveTemporaryGroupThumbnailCache(twoWriterSource.wstring(), resolved),
         "two cache writers must leave a readable image/meta pair");
+    const auto retryRejectedWriter = [&](bool published, const std::wstring& temporary,
+                                         const char* bytes) {
+        if (published) return;
+        Check(!fs::exists(fs::path(temporary)), "rejected cache writer must clean its own stage");
+        WriteFixtureBytes(fs::path(temporary), bytes);
+        Check(fasticc::CommitTemporaryGroupThumbnailCache(
+            twoWriterSource.wstring(), twoWriterFingerprint, temporary),
+            "rejected cache writer must publish on an explicit uncontended retry");
+        Check(fasticc::ResolveTemporaryGroupThumbnailCache(twoWriterSource.wstring(), resolved),
+            "explicit retry must retain a readable image/meta pair");
+    };
+    retryRejectedWriter(writerA, twoWriterTemporaryA, "writer-a");
+    retryRejectedWriter(writerB, twoWriterTemporaryB, "writer-b");
 
     fs::remove_all(cacheRoot, cacheError);
     fs::remove_all(storeRoot, error);

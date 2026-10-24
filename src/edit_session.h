@@ -44,10 +44,16 @@ struct ColorAdjustmentState {
     float shadows = 0.0f;
     float temperature = 0.0f;
     float tint = 0.0f;
+    float vibrance = 0.0f;
     float saturation = 0.0f;
     float hslHueDegrees = 0.0f;
     float hslSaturation = 0.0f;
     float hslLightness = 0.0f;
+    float texture = 0.0f;
+    float clarity = 0.0f;
+    float dehaze = 0.0f;
+    float vignette = 0.0f;
+    float grain = 0.0f;
     bool invert = false;
 
     bool IsIdentity() const noexcept;

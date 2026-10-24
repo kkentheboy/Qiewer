@@ -281,6 +281,7 @@ AiElementDocument::~AiElementDocument() {
 }
 
 void AiElementDocument::ClosePdfDocument() noexcept {
+    PdfiumExecutionGuard execution;
     if (api_) {
         for (auto& page : pages_) {
             if (page.page) api_->closePage(page.page);
@@ -293,6 +294,7 @@ void AiElementDocument::ClosePdfDocument() noexcept {
 }
 
 bool AiElementDocument::HasPageObjects() const {
+    PdfiumExecutionGuard execution;
     if (!api_ || !api_->pageCountObjects) return false;
     for (const auto& page : pages_) {
         if (page.page && api_->pageCountObjects(page.page) > 0) return true;
@@ -314,6 +316,7 @@ std::unique_ptr<AiElementDocument> AiElementDocument::Open(
     if (!doc->api_) return {};
 
     const auto loadPdfBytes = [&](const wchar_t* failurePrefix) -> bool {
+        PdfiumExecutionGuard execution;
         doc->document_ = doc->api_->loadMemDocument64(
             doc->pdfBytes_.data(), doc->pdfBytes_.size(), nullptr);
         if (!doc->document_) {
@@ -367,6 +370,7 @@ std::unique_ptr<AiElementDocument> AiElementDocument::Open(
 }
 
 bool AiElementDocument::ParsePages(std::wstring& error) {
+    PdfiumExecutionGuard execution;
     snapshot_ = {};
     snapshot_.path = source_.path;
     snapshot_.runtimePath = api_->DllPath();
@@ -420,6 +424,7 @@ bool AiElementDocument::ParsePages(std::wstring& error) {
 }
 
 bool AiElementDocument::EnumerateElements(std::wstring& error) {
+    PdfiumExecutionGuard execution;
     error.clear();
     if (pages_.size() != snapshot_.pages.size()) {
         error = L"AI 画板元数据尚未准备好";
@@ -546,6 +551,23 @@ const AiElementDocument::ElementRecord* AiElementDocument::Find(std::uint32_t pa
     return it == page.byId.end() ? nullptr : &page.elements[it->second];
 }
 
+bool AiElementDocument::IsEffectivelyVisible(
+    std::uint32_t pageIndex, const ElementRecord& element) const {
+    if (pageIndex >= pages_.size() || !element.state.visible) return false;
+    const auto& page = pages_[pageIndex];
+    std::uint64_t parentId = element.state.parentId;
+    const std::size_t maximumHops = page.elements.size();
+    for (std::size_t hops = 0; parentId && hops < maximumHops; ++hops) {
+        const auto parentIt = page.byId.find(parentId);
+        if (parentIt == page.byId.end() || parentIt->second >= page.elements.size()) return false;
+        const auto& parent = page.elements[parentIt->second];
+        if (!parent.state.visible) return false;
+        parentId = parent.state.parentId;
+    }
+    // A cycle or an overlong malformed chain is conservatively invisible.
+    return parentId == 0;
+}
+
 bool AiElementDocument::SetVisibility(std::uint32_t pageIndex, std::uint64_t id, bool visible) {
     auto* element = Find(pageIndex, id);
     if (!element || pageIndex >= snapshot_.pages.size()) return false;
@@ -575,6 +597,7 @@ bool AiElementDocument::SetAdjustment(std::uint32_t pageIndex, std::uint64_t id,
 
 
 bool AiElementDocument::SetFillColor(std::uint32_t pageIndex, std::uint64_t id, const AiColorRgba8& color) {
+    PdfiumExecutionGuard execution;
     auto* element = Find(pageIndex, id);
     if (!element || pageIndex >= snapshot_.pages.size() || !color.valid || !api_->pageObjSetFillColor) return false;
     if (!api_->pageObjSetFillColor(element->object, color.r, color.g, color.b, color.a)) return false;
@@ -590,6 +613,7 @@ bool AiElementDocument::SetFillColor(std::uint32_t pageIndex, std::uint64_t id, 
 
 bool AiElementDocument::SetFillColors(std::uint32_t pageIndex,
     const std::vector<std::pair<std::uint64_t, AiColorRgba8>>& colors) {
+    PdfiumExecutionGuard execution;
     if (pageIndex >= pages_.size() || pageIndex >= snapshot_.pages.size() || !api_->pageObjSetFillColor) return false;
     bool changed = false;
     for (const auto& [id, color] : colors) {
@@ -609,6 +633,7 @@ bool AiElementDocument::SetFillColors(std::uint32_t pageIndex,
 
 bool AiElementDocument::TransformElements(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
     double a, double b, double c, double d, double e, double f) {
+    PdfiumExecutionGuard execution;
     if (pageIndex >= pages_.size() || pageIndex >= snapshot_.pages.size() || !api_->HasObjectTransform()) return false;
     if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || !std::isfinite(d) ||
         !std::isfinite(e) || !std::isfinite(f)) return false;
@@ -652,7 +677,8 @@ bool AiElementDocument::TransformElements(std::uint32_t pageIndex, const std::ve
     const std::unordered_set<std::uint64_t> rootSet(roots.begin(), roots.end());
     auto belongsToRoot = [&](const ElementRecord& record) {
         std::uint64_t current = record.state.id;
-        while (current) {
+        std::size_t hops = 0;
+        while (current && hops++ < pages_[pageIndex].elements.size()) {
             if (rootSet.find(current) != rootSet.end()) return true;
             const auto* node = Find(pageIndex, current);
             if (!node) break;
@@ -683,16 +709,20 @@ void AiElementDocument::SetAllActive(PageRecord& page, bool active) {
 
 void AiElementDocument::ApplyBaseVisibility(PageRecord& page) {
     if (!api_->pageObjSetIsActive) return;
-    for (auto& element : page.elements) api_->pageObjSetIsActive(element.object, element.state.visible ? 1 : 0);
+    const auto pageIndex = static_cast<std::uint32_t>(&page - pages_.data());
+    for (auto& element : page.elements)
+        api_->pageObjSetIsActive(element.object, IsEffectivelyVisible(pageIndex, element) ? 1 : 0);
 }
 
 void AiElementDocument::RestoreBaseVisibility(PageRecord& page) { ApplyBaseVisibility(page); }
 
 void AiElementDocument::ActivateAncestors(PageRecord& page, std::uint64_t id) {
     if (!api_->pageObjSetIsActive) return;
-    auto* current = Find(static_cast<std::uint32_t>(&page - pages_.data()), id);
-    while (current && current->state.parentId) {
-        auto* parent = Find(static_cast<std::uint32_t>(&page - pages_.data()), current->state.parentId);
+    const auto pageIndex = static_cast<std::uint32_t>(&page - pages_.data());
+    auto* current = Find(pageIndex, id);
+    if (!current || !IsEffectivelyVisible(pageIndex, *current)) return;
+    for (std::size_t hops = 0; current && current->state.parentId && hops++ < page.elements.size();) {
+        auto* parent = Find(pageIndex, current->state.parentId);
         if (!parent || !parent->state.visible) break;
         api_->pageObjSetIsActive(parent->object, 1);
         current = parent;
@@ -704,7 +734,8 @@ void AiElementDocument::ActivateSubtree(PageRecord& page, std::uint64_t id) {
     const auto it = page.byId.find(id);
     if (it == page.byId.end()) return;
     auto& element = page.elements[it->second];
-    if (!element.state.visible) return;
+    const auto pageIndex = static_cast<std::uint32_t>(&page - pages_.data());
+    if (!IsEffectivelyVisible(pageIndex, element)) return;
     api_->pageObjSetIsActive(element.object, 1);
     for (const auto child : element.children) ActivateSubtree(page, child);
 }
@@ -719,7 +750,8 @@ std::vector<std::uint64_t> AiElementDocument::NormalizeSelection(std::uint32_t p
         if (!selected.count(id)) continue;
         const auto* element = Find(pageIndex, id);
         bool covered = false;
-        while (element && element->state.parentId) {
+        std::size_t hops = 0;
+        while (element && element->state.parentId && hops++ < pages_[pageIndex].elements.size()) {
             if (selected.count(element->state.parentId)) { covered = true; break; }
             element = Find(pageIndex, element->state.parentId);
         }
@@ -822,6 +854,7 @@ bool AiElementDocument::RenderConfiguredRegion(std::uint32_t pageIndex, const Ai
         error = L"AI 渲染需要的内存过大";
         return false;
     }
+    PdfiumExecutionGuard execution;
     out.width = viewWidth;
     out.height = viewHeight;
     try { out.bgra.assign(static_cast<std::size_t>(bytes64), std::uint8_t{0}); }
@@ -905,6 +938,7 @@ bool AiElementDocument::RenderIsolatedRegion(std::uint32_t pageIndex,
     std::uint32_t viewX, std::uint32_t viewY, std::uint32_t viewWidth, std::uint32_t viewHeight,
     AiBitmap& out, std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration,
     std::uint64_t expectedGeneration) {
+    PdfiumExecutionGuard execution;
     if (pageIndex >= pages_.size()) return false;
     if (!api_->HasObjectActivation()) {
         error = L"当前 pdfium.dll 不支持元素隔离渲染";
@@ -985,13 +1019,15 @@ bool AiElementDocument::RenderAdjustedRegion(std::uint32_t pageIndex, const AiRe
     std::uint32_t pagePixelHeight, std::uint32_t viewX, std::uint32_t viewY,
     std::uint32_t viewWidth, std::uint32_t viewHeight, AiBitmap& out, std::wstring& error,
     const std::atomic<std::uint64_t>* cancelGeneration, std::uint64_t expectedGeneration) {
+    PdfiumExecutionGuard execution;
     if (pageIndex >= pages_.size()) return false;
     if (RenderCancelled(cancelGeneration, expectedGeneration)) return false;
     auto& page = pages_[pageIndex];
     ApplyBaseVisibility(page);
     std::vector<std::uint64_t> adjusted;
     for (const auto& e : page.elements) {
-        if (e.state.visible && !e.state.adjustment.IsIdentity()) adjusted.push_back(e.state.id);
+        if (IsEffectivelyVisible(pageIndex, e) && !e.state.adjustment.IsIdentity())
+            adjusted.push_back(e.state.id);
     }
     adjusted = NormalizeSelection(pageIndex, adjusted);
     if (adjusted.empty() || !api_->HasObjectActivation()) {
@@ -1078,6 +1114,7 @@ bool AiElementDocument::CropToBounds(const AiBitmap& full, float pageWidth, floa
 
 bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
     std::uint32_t dpi, bool transparent, AiBitmap& out, AiRectF* selectionBounds, std::wstring& error) {
+    PdfiumExecutionGuard execution;
     error.clear(); out = {};
     if (pageIndex >= snapshot_.pages.size() || dpi < 36u || dpi > 1200u) {
         error = L"AI 导出参数无效"; return false;
@@ -1086,18 +1123,9 @@ bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vect
     if (normalized.empty()) { error = L"请先选择要导出的元素"; return false; }
     for (const auto id : normalized) {
         const auto* element = Find(pageIndex, id);
-        if (!element || !element->state.visible) {
+        if (!element || !IsEffectivelyVisible(pageIndex, *element)) {
             error = L"不能导出隐藏或不存在的 AI 元素";
             return false;
-        }
-        auto parentId = element->state.parentId;
-        while (parentId) {
-            const auto* parent = Find(pageIndex, parentId);
-            if (!parent || !parent->state.visible) {
-                error = L"不能导出位于隐藏组中的 AI 元素";
-                return false;
-            }
-            parentId = parent->state.parentId;
         }
     }
     const AiRectF bounds = UnionBounds(pageIndex, normalized);
@@ -1121,7 +1149,8 @@ bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vect
     const std::unordered_set<std::uint64_t> selectedRoots(normalized.begin(), normalized.end());
     const auto belongsToSelection = [&](const ElementRecord& record) {
         std::uint64_t current = record.state.id;
-        while (current) {
+        std::size_t hops = 0;
+        while (current && hops++ < pages_[pageIndex].elements.size()) {
             if (selectedRoots.find(current) != selectedRoots.end()) return true;
             const auto* node = Find(pageIndex, current);
             if (!node) break;
@@ -1132,7 +1161,8 @@ bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vect
     std::vector<std::uint64_t> adjusted;
     if (api_->HasObjectActivation()) {
         for (const auto& record : pages_[pageIndex].elements) {
-            if (record.state.visible && belongsToSelection(record) && !record.state.adjustment.IsIdentity())
+            if (IsEffectivelyVisible(pageIndex, record) && belongsToSelection(record) &&
+                !record.state.adjustment.IsIdentity())
                 adjusted.push_back(record.state.id);
         }
         adjusted = NormalizeSelection(pageIndex, adjusted);
@@ -1411,15 +1441,8 @@ std::uint64_t AiElementDocument::HitTest(std::uint32_t pageIndex, float pageX, f
     std::vector<const ElementRecord*> candidates;
     candidates.reserve(page.elements.size());
     for (const auto& element : page.elements) {
-        if (!element.state.visible || !Contains(element.state.bounds, pageX, pageY)) continue;
-        bool ancestorVisible = true;
-        auto parentId = element.state.parentId;
-        while (parentId) {
-            const auto* parent = Find(pageIndex, parentId);
-            if (!parent || !parent->state.visible) { ancestorVisible = false; break; }
-            parentId = parent->state.parentId;
-        }
-        if (ancestorVisible) candidates.push_back(&element);
+        if (IsEffectivelyVisible(pageIndex, element) && Contains(element.state.bounds, pageX, pageY))
+            candidates.push_back(&element);
     }
     if (candidates.empty()) return 0;
     std::sort(candidates.begin(), candidates.end(), [](const auto* a, const auto* b) {

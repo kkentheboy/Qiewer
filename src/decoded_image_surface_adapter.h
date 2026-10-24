@@ -110,13 +110,26 @@ inline DecodedImageAdapterResult AdaptDecodedImageToRendition(
     }
 
     if (!image.displayPixels.empty()) {
-        ColorDescriptor displayColor{};
-        displayColor.state = ColorState::DisplayPrepared;
-        displayColor.encoding = ColorEncoding::DisplayEncoded;
-        displayColor.profile = context.displayProfile;
+        ColorDescriptor displayColor = image.displayColor;
+        if (displayColor.state != ColorState::DisplayPrepared) {
+            displayColor.state = ColorState::DisplayPrepared;
+            displayColor.encoding = ColorEncoding::DisplayEncoded;
+            displayColor.profile = context.displayProfile;
+        }
         rendition.displayPreparedSurface = ImageSurface::CreateOwned(
             rendition.decodedDimensions, legacyFormat, std::move(displayColor),
             std::vector<std::uint8_t>(image.displayPixels.begin(), image.displayPixels.end()));
+        if (!rendition.displayPreparedSurface) return result;
+    } else if (rendition.workingSurface &&
+        image.displayColor.state == ColorState::DisplayPrepared &&
+        image.displayColor.encoding == ColorEncoding::SRGB &&
+        image.displayColor.profile.kind == ColorProfileKind::StandardSRGB) {
+        // The immutable working surface already owns the same identity-display
+        // bytes. Retain its lifetime without copying a second full pixel array.
+        rendition.displayPreparedSurface = ImageSurface::CreateExternalReadOnly(
+            rendition.decodedDimensions, legacyFormat, image.displayColor,
+            rendition.workingSurface->Data(), rendition.workingSurface->ByteSize(),
+            rendition.workingSurface);
         if (!rendition.displayPreparedSurface) return result;
     }
 

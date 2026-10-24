@@ -35,12 +35,17 @@ require('D2D1_RECT_F addressBar{};', 'thumbnail chrome must expose an Explorer-s
 require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar', 'current path must move to the top address bar')
 require('BuildThumbnailSidebarTreeRows', 'sidebar must build Explorer-like hierarchy rows')
 require('thumbnailTreeLevels', 'thumbnail worker must provide sibling levels for the active path')
-if 'L"最近文件夹"' in MAIN:
-    raise AssertionError('recent-folder section must be removed; frequent folders are the only auxiliary list')
+require('L"最近文件夹"', 'recent-folder heading is missing')
 require('L"收藏夹"', 'favorites heading is missing')
-require('ThumbnailSidebarFavoriteRows', 'favorites must merge pinned folders with non-duplicate frequent folders')
-if 'L"常用文件夹"' in MAIN:
-    raise AssertionError('frequent folders must be appended under Favorites rather than rendered as a separate section')
+require('ThumbnailSidebarFavoriteRows', 'favorites rows are missing')
+require('ThumbnailSidebarRecentRows', 'recent-folder rows are missing')
+require('ThumbnailRecentFolders()', 'recent-folder rows must use the runtime recent-folder source')
+favorite_rows = MAIN[MAIN.index('std::vector<std::wstring> ThumbnailSidebarFavoriteRows('):
+                      MAIN.index('std::vector<std::wstring> ThumbnailSidebarRecentRows(')]
+if 'ThumbnailFrequentFolders()' in favorite_rows:
+    raise AssertionError('frequent folders must not be merged into the Favorites section')
+if MAIN.count('DrawThumbnailText(L"最近文件夹"') < 2:
+    raise AssertionError('normal and compare thumbnail sidebars must both render the recent-folder heading')
 require('GetLogicalDriveStringsW', 'sidebar root level must enumerate sibling Windows drive roots')
 require('ThumbnailLogicalDriveRoots()', 'sidebar tree must use the logical-drive root list')
 require('const D2D1_RECT_F card=D2D1::RectF(chrome.sidebar.left+UiF(12),chrome.sidebar.bottom-cardHeight-UiF(12)',

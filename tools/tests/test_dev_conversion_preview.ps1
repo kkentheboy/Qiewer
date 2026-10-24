@@ -11,6 +11,17 @@ $store[$key] = @{
     'Icon'=[pscustomobject]@{Kind='Binary'; Data=[byte[]]@(3,8,7)}
     'ThirdParty'=[pscustomobject]@{Kind='DWord'; Data=91}
 }
+$psdOpen = 'Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen'
+$psbOpen = 'Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen'
+$psdShell = 'Software\Classes\SystemFileAssociations\.psd\shell'
+$psbShell = 'Software\Classes\SystemFileAssociations\.psb\shell'
+$store[$psdShell] = @{
+    ''=[pscustomobject]@{Kind='ExpandString'; Data='%PREVIOUS_VERB_ORDER%'}
+}
+$store[$psdOpen] = @{
+    'Position'=[pscustomobject]@{Kind='ExpandString'; Data='%QIEWER_PREVIOUS_POSITION%'}
+    'ThirdParty'=[pscustomobject]@{Kind='String'; Data='keep-open'}
+}
 function Need([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 $before = $store.Count
 $plan = @(& $script -Mode Plan -RegistryStore $store -TestStatePath $state)
@@ -26,6 +37,15 @@ foreach ($exportVerb in @($exportKey, $psbExportKey)) {
     Need ($store["$exportVerb\command"][''].Data -like '* --export-psd "%1"') 'Export command is missing.'
     Need ($store["$exportVerb\DropTarget"]['Clsid'].Data -eq $store["$key\DropTarget"]['Clsid'].Data) 'Export must reuse the independent DEV transport.'
 }
+foreach ($shell in @($psdShell, $psbShell)) {
+    Need ($store[$shell][''].Kind -eq 'String' -and
+        $store[$shell][''].Data -eq 'open,edit,QiewerOpen,QiewerExportImage') 'Qiewer Open/export must be adjacent after canonical verbs.'
+}
+Need (-not @($plan | Where-Object { $_ -like '*[[]Position[]]*' }).Count) 'The plan must not pin a verb to Top or Bottom.'
+foreach ($openVerb in @($psdOpen, $psbOpen)) {
+    Need (-not $store.ContainsKey("$openVerb\command") -and
+        -not $store.ContainsKey("$openVerb\DropTarget")) 'Ordering must not replace the Open transport.'
+}
 Need ($store[$key]['ThirdParty'].Data -eq 91) 'Enable touched an unrelated value.'
 # Preserve a third-party change made after Enable, including its data kind.
 $store[$key]['Icon'] = [pscustomobject]@{Kind='String'; Data='external-new-icon'}
@@ -40,6 +60,12 @@ Need ($store[$key]['Icon'].Data -eq 'external-new-icon') 'Disable overwrote a th
 Need ($store[$key]['ThirdParty'].Data -eq 91 -and $store.ContainsKey($foreignSubkey)) 'Disable removed external content.'
 Need (-not $store[$key].ContainsKey('MultiSelectModel')) 'New owned value was not removed.'
 Need (-not @($store.Keys | Where-Object { $_ -like '*\LocalServer32' }).Count) 'Created LocalServer key was not pruned.'
+Need ($store[$psdOpen]['Position'].Kind -eq 'ExpandString' -and
+    $store[$psdOpen]['Position'].Data -eq '%QIEWER_PREVIOUS_POSITION%' -and
+    $store[$psdOpen]['ThirdParty'].Data -eq 'keep-open') 'Original Open ordering type/data were not restored.'
+Need (-not $store.ContainsKey($psbOpen)) 'New Open ordering key was not pruned.'
+Need ($store[$psdShell][''].Kind -eq 'ExpandString' -and
+    $store[$psdShell][''].Data -eq '%PREVIOUS_VERB_ORDER%') 'Original Shell order type/data were not restored.'
 
 # An all-new install restores to the exact empty simulated registry.
 $empty = @{}; $emptyState = Join-Path $run 'empty.clixml'
@@ -52,15 +78,53 @@ $legacy = @{}; $legacyPath = Join-Path $run 'legacy.clixml'
 & $script -Mode Enable -RegistryStore $legacy -TestStatePath $legacyPath
 $legacyBackup = Import-Clixml -LiteralPath $legacyPath
 $legacyBackup.Entries = @($legacyBackup.Entries | Where-Object { $_.Key -notlike '*\QiewerExportImage*' })
+$legacyBackup.Entries = @($legacyBackup.Entries | Where-Object { $_.Key -notmatch 'SystemFileAssociations\\\.ps[db]\\shell$' })
 $legacyBackup.MissingNodes = @($legacyBackup.MissingNodes | Where-Object { $_ -notlike '*\QiewerExportImage*' -and
+    $_ -notlike '*\QiewerOpen' -and
     $_ -notmatch 'SystemFileAssociations\\\.ps[db](\\shell)?$' })
 $legacyBackup | Export-Clixml -LiteralPath $legacyPath -Depth 8
 foreach ($entryKey in @($legacy.Keys)) {
-    if ($entryKey -like '*\QiewerExportImage*' -or
+    if ($entryKey -like '*\QiewerExportImage*' -or $entryKey -like '*\QiewerOpen' -or
         $entryKey -match 'SystemFileAssociations\\\.ps[db](\\shell)?$') { $legacy.Remove($entryKey) }
 }
 & $script -Mode Disable -RegistryStore $legacy -TestStatePath $legacyPath
 Need ($legacy.Count -eq 0) 'The exact legacy backup did not restore cleanly.'
+
+# The previous conversion-plus-export layout remains restorable as well.
+$previous = @{}; $previousPath = Join-Path $run 'previous-export.clixml'
+& $script -Mode Enable -RegistryStore $previous -TestStatePath $previousPath
+$previousBackup = Import-Clixml -LiteralPath $previousPath
+$previousBackup.Entries = @($previousBackup.Entries | Where-Object { $_.Key -notmatch 'SystemFileAssociations\\\.ps[db]\\shell$' })
+$previousBackup.MissingNodes = @($previousBackup.MissingNodes | Where-Object { $_ -notlike '*\QiewerOpen' })
+$previousBackup | Export-Clixml -LiteralPath $previousPath -Depth 8
+foreach ($entryKey in @($previous.Keys)) {
+    if ($entryKey -in @($psdShell,$psbShell)) { $previous[$entryKey].Remove('') }
+}
+& $script -Mode Disable -RegistryStore $previous -TestStatePath $previousPath
+Need ($previous.Count -eq 0) 'The previous export backup did not restore cleanly.'
+
+# The superseded Top plan has the same entry count as the new Shell-order plan.
+# Validate its exact fields rather than accepting a count-compatible backup.
+$oldTop = @{}; $oldTopPath = Join-Path $run 'old-top.clixml'
+& $script -Mode Enable -RegistryStore $oldTop -TestStatePath $oldTopPath
+$oldTopBackup = Import-Clixml -LiteralPath $oldTopPath
+$oldTopBackup.Entries = @($oldTopBackup.Entries | Where-Object { $_.Key -notin @($psdShell,$psbShell) })
+foreach ($openVerb in @($psdOpen,$psbOpen)) {
+    $oldTopBackup.Entries += [pscustomobject]@{Key=$openVerb; Name='Position'; OwnedData='Top'; Existed=$false; Kind='String'; Data=$null}
+    $oldTopBackup.MissingNodes += $openVerb
+    $oldTop[$openVerb] = @{'Position'=[pscustomobject]@{Kind='String'; Data='Top'}}
+}
+foreach ($shell in @($psdShell,$psbShell)) { $oldTop[$shell].Remove('') }
+$oldTopBackup | Export-Clixml -LiteralPath $oldTopPath -Depth 8
+& $script -Mode Disable -RegistryStore $oldTop -TestStatePath $oldTopPath
+Need ($oldTop.Count -eq 0) 'The superseded Top backup did not restore cleanly.'
+
+# A later third-party ordering choice is not ours to roll back.
+$changedOrder = @{}; $changedOrderPath = Join-Path $run 'changed-order.clixml'
+& $script -Mode Enable -RegistryStore $changedOrder -TestStatePath $changedOrderPath
+$changedOrder[$psbShell][''] = [pscustomobject]@{Kind='String'; Data='external-order'}
+& $script -Mode Disable -RegistryStore $changedOrder -TestStatePath $changedOrderPath
+Need ($changedOrder[$psbShell][''].Data -eq 'external-order') 'Disable replaced a third-party ordering change.'
 # A malformed backup cannot expand the write scope.
 $bad = @{}; $badState = Join-Path $run 'tampered.clixml'
 & $script -Mode Enable -RegistryStore $bad -TestStatePath $badState

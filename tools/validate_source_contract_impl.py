@@ -659,7 +659,7 @@ def main() -> int:
         # automatic save/format conversion, last-session restore and chroma key.
         "sequenceSession_.UpdateBufferUi(", "ApplyConfiguredInitialView",
         "settings_.autoSaveEdits", "MovePathToRecycleBin", "VerifySavedImageFile",
-        "OpenLastSessionImage", "EnterChromaMode", "StartChromaPreview",
+        "RememberCurrentPathForNextSession", "EnterChromaMode", "StartChromaPreview",
         "ApplyChromaKey", "ChromaBackgroundMode", "TrackPopupMenu"), failures)
     require_tokens("sequence session", sequence_session_h, (
         "ResolveSequencePlaybackMode", "DropFrameWarmup", "RequestPlaybackWarmup",
@@ -1511,7 +1511,7 @@ def main() -> int:
         failures.append("previous/next chevron direction regression")
     normal_browser_prefetch = extract_function(main_cpp, "void QueueNormalThumbnailBrowserPrefetch()")
     compare_browser_prefetch = extract_function(main_cpp, "void QueueCompareEmptyPickerPrefetch(int pane)")
-    for token in ("layout.firstItem", "layout.visibleCapacity", "ThumbnailSourcePath(candidate)",
+    for token in ("layout.firstItem", "layout.visibleCapacity", "return candidate;",
                   "EnqueuePrefetchCandidates(paths, false, kThumbnailPreviewEdge"):
         if token not in normal_browser_prefetch:
             failures.append(f"viewport thumbnail prefetch regression: missing {token}")
@@ -1749,7 +1749,7 @@ def main() -> int:
     if "MovePathsToRecycleBin" not in main_cpp or "PhotoAssetPaths" not in main_cpp:
         failures.append("4.5.14 RAW+JPG paired recycle-bin deletion is missing")
     for token in ("CompareRole::Original", "SwitchHiddenComparePaneRole",
-                  "compareSession_.RoleMru()", "QueueCompareEmptyPickerPrefetch", "ThumbnailSourcePath(candidate)"):
+                  "compareSession_.RoleMru()", "QueueCompareEmptyPickerPrefetch", "return candidate;"):
         if token not in main_cpp:
             failures.append(f"compare/RAW viewport-thumbnail regression missing: {token}")
     operation_hover = extract_function(main_cpp, "void HandleOperationMenuHover(")
@@ -2065,8 +2065,13 @@ def main() -> int:
     for token in ("WorkspaceMode::Compare", "CanReplaceCurrentSource"):
         if token not in drop_4525 + extract_function(main_cpp, "bool CanReplaceCurrentSource("):
             failures.append(f"4.5.25 drag/drop workspace guard missing: {token}")
-    if "kContextRefreshFolder" not in main_cpp or "RefreshCurrentFolder()" not in main_cpp:
-        failures.append("4.5.25 folder refresh context command is missing")
+    for retired_command in ("kContextRefreshFolder", "kContextLastSessionImage",
+                            "kContextToggleViewLock", "kContextSortMenu",
+                            "RefreshCurrentFolder(", "OpenLastSessionImage(",
+                            "NormalViewLock", "normalViewLock", "SetBrowseSortMode(",
+                            "ShowSortModeMenu(", "settings_.browseSortMode"):
+        if retired_command in main_cpp:
+            failures.append(f"retired viewer context-menu code remains: {retired_command}")
     for token in ("kButtonSequenceLoop", "sequenceLoopButton_", "settings_.sequenceAutoLoop"):
         if token not in main_cpp:
             failures.append(f"4.5.25 sequence loop toolbar toggle missing: {token}")
@@ -2096,8 +2101,7 @@ def main() -> int:
                   "InvalidateCachedPath"):
         if token not in refresh_ready_4526:
             failures.append(f"4.5.26 incremental refresh/failure guard missing: {token}")
-    for token in ("QiewerContextPopup", "ShowRoundedContextPopup", "CreateRoundRectRgn",
-                  'L"刷新当前文件夹"'):
+    for token in ("QiewerContextPopup", "ShowRoundedContextPopup", "CreateRoundRectRgn"):
         if token not in main_cpp:
             failures.append(f"4.5.26 rounded context popup missing: {token}")
     operation_available_4526 = extract_function(main_cpp, "bool OperationAvailable(")
@@ -2818,15 +2822,13 @@ def main() -> int:
     undo_last_4535 = extract_function(main_cpp, "void UndoLastEdit(")
     if "QueryFileQuickFingerprint" not in main_cpp or "hasCommittedFingerprint" not in undo_last_4535:
         failures.append("4.5.36 disk Undo cannot detect same-size/same-mtime external rewrites")
-    refresh_folder_4535 = extract_function(main_cpp, "void RefreshCurrentFolder(")
     queue_scan_4536 = extract_function(main_cpp, "void QueueFolderScan(")
     handle_scan_4536 = extract_function(main_cpp, "void HandleFolderScanReady(")
-    if "ClearAllMemoryCaches(false)" in refresh_folder_4535 or \
-            "refreshCacheBaselines" not in queue_scan_4536 or \
+    if "refreshCacheBaselines" not in queue_scan_4536 or \
             "refreshChangedCachePaths" not in handle_scan_4536 or \
             ("visibleChangedOnDisk = true" not in handle_scan_4536 and \
              "visibleChangedOnDisk = refresh" not in handle_scan_4536):
-        failures.append("4.5.36 explicit refresh does not preserve warm caches while validating same-size/same-mtime rewrites")
+        failures.append("folder rescan does not preserve warm caches while validating same-size/same-mtime rewrites")
     for runtime_field in ("sequenceBufferSeconds", "maximumCacheMegabytes", "rawCacheMegabytes",
                           "rawBackgroundTimeoutMs", "rawForegroundTimeoutMs", "undoSteps",
                           "preserveFileTimesOnRotate", "preserveExif", "preserveIcc", "savePreviewBesideSource"):

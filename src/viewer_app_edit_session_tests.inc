@@ -1617,7 +1617,7 @@
         const auto retainedCheckpoint = retainedRecord.files.empty() ? std::wstring{} : retainedRecord.files.front().second;
         auto result = std::make_unique<DeletePhotoAsyncResult>();
         result->generation = deletePhotoGeneration_.load() - 1u;
-        result->recycleAttempted = true;
+        result->sourceRemovalAttempted = true;
         result->undoRecord = retainedRecord;
         const auto failedPost = deletePhotoMailbox_.PublishRetained(std::move(result), [](std::uintptr_t) { return false; });
         check(failedPost.id && !failedPost.posted && deletePhotoMailbox_.PendingCount() == 1u,
@@ -1885,6 +1885,113 @@
             editorToolAutoButton_ && editorExitButton_,
             L"Full promotion reuses the same Session and lazily creates controls");
         check(!QuickCropModeHintVisible(), L"Full editor does not retain the quick crop mode hint");
+        check(editActiveTool_ == fasticc::EditTool::ColorAdjustment && editorInspectorVisible_ &&
+            IsWindowVisible(editorColorExposureButton_),
+            L"Full entry without an explicit quick tool selects color adjustment and shows its parameters");
+
+        // Exercise the real owner-draw path for the six newly-added inspector
+        // controls on a private compatible DC.  This catches an ID falling
+        // through DrawOwnerButton without changing the visible window.
+        const std::array<std::pair<UINT, HWND>, 6> newInspectorButtons{{
+            {kEditorColorVibrance, editorColorVibranceButton_},
+            {kEditorEffectsTexture, editorEffectsTextureButton_},
+            {kEditorEffectsClarity, editorEffectsClarityButton_},
+            {kEditorEffectsDehaze, editorEffectsDehazeButton_},
+            {kEditorEffectsVignette, editorEffectsVignetteButton_},
+            {kEditorEffectsGrain, editorEffectsGrainButton_}}};
+        HDC drawScreenDc = hwnd_ ? GetDC(hwnd_) : nullptr;
+        HDC drawMemoryDc = drawScreenDc ? CreateCompatibleDC(drawScreenDc) : nullptr;
+        HBITMAP drawBitmap = drawScreenDc ? CreateCompatibleBitmap(drawScreenDc, Ui(90), Ui(kButtonSize)) : nullptr;
+        HGDIOBJ drawOldBitmap = nullptr;
+        bool ownerDrawsNewInspector = drawScreenDc && drawMemoryDc && drawBitmap;
+        if (ownerDrawsNewInspector) {
+            drawOldBitmap = SelectObject(drawMemoryDc, drawBitmap);
+            for (const auto& [id, control] : newInspectorButtons) {
+                DRAWITEMSTRUCT item{};
+                item.CtlID = id;
+                item.hwndItem = control;
+                item.hDC = drawMemoryDc;
+                item.rcItem = RECT{0, 0, Ui(90), Ui(kButtonSize)};
+                ownerDrawsNewInspector = ownerDrawsNewInspector && DrawOwnerButton(&item);
+            }
+
+            // Fit is a one-shot view action, so its background should match
+            // Save Copy even when the camera is already fitted. Test the actual
+            // renderer in normal, hovered and pressed states.
+            const bool fitBeforeDraw = fitMode_;
+            const HWND hoverBeforeDraw = hoveredButton_;
+            bool fitMatchesAction = true;
+            for (bool fitted : {false, true}) {
+                fitMode_ = fitted;
+                for (int feedback = 0; feedback < 3; ++feedback) {
+                    const auto sampleActionBackground = [&](UINT id, HWND control) -> COLORREF {
+                        hoveredButton_ = feedback == 1 ? control : nullptr;
+                        DRAWITEMSTRUCT item{};
+                        item.CtlID = id;
+                        item.hwndItem = control;
+                        item.hDC = drawMemoryDc;
+                        item.itemState = feedback == 2 ? ODS_SELECTED : 0u;
+                        item.rcItem = RECT{0, 0, Ui(40), Ui(kButtonSize)};
+                        if (!DrawOwnerButton(&item)) return CLR_INVALID;
+                        return GetPixel(drawMemoryDc, Ui(4), Ui(kButtonSize / 2));
+                    };
+                    const COLORREF fitBackground = sampleActionBackground(kEditorFit, editorFitButton_);
+                    const COLORREF actionBackground = sampleActionBackground(kEditorSaveCopy, editorSaveCopyButton_);
+                    fitMatchesAction = fitMatchesAction && fitBackground != CLR_INVALID &&
+                        fitBackground == actionBackground;
+                }
+            }
+            fitMode_ = fitBeforeDraw;
+            hoveredButton_ = hoverBeforeDraw;
+            check(fitMatchesAction, L"Fit uses ordinary action feedback independently of the fitted camera state");
+        }
+        if (drawOldBitmap) SelectObject(drawMemoryDc, drawOldBitmap);
+        if (drawBitmap) DeleteObject(drawBitmap);
+        if (drawMemoryDc) DeleteDC(drawMemoryDc);
+        if (drawScreenDc) ReleaseDC(hwnd_, drawScreenDc);
+        check(ownerDrawsNewInspector,
+            L"new color/effects inspector controls all use the production owner-draw path");
+
+        // Check the actual UI -> Session mapping, rather than testing only
+        // ColorAdjustmentState assignments in the pixel-algorithm tests.
+        struct ColorControlCase {
+            EditorParameterKind kind;
+            float fasticc::ColorAdjustmentState::* member;
+        };
+        const std::array<ColorControlCase, 16> colorControls{{
+            {EditorParameterKind::Exposure, &fasticc::ColorAdjustmentState::exposureEv},
+            {EditorParameterKind::Contrast, &fasticc::ColorAdjustmentState::contrast},
+            {EditorParameterKind::Highlights, &fasticc::ColorAdjustmentState::highlights},
+            {EditorParameterKind::Shadows, &fasticc::ColorAdjustmentState::shadows},
+            {EditorParameterKind::Temperature, &fasticc::ColorAdjustmentState::temperature},
+            {EditorParameterKind::Tint, &fasticc::ColorAdjustmentState::tint},
+            {EditorParameterKind::Vibrance, &fasticc::ColorAdjustmentState::vibrance},
+            {EditorParameterKind::Saturation, &fasticc::ColorAdjustmentState::saturation},
+            {EditorParameterKind::Hue, &fasticc::ColorAdjustmentState::hslHueDegrees},
+            {EditorParameterKind::HslSaturation, &fasticc::ColorAdjustmentState::hslSaturation},
+            {EditorParameterKind::Lightness, &fasticc::ColorAdjustmentState::hslLightness},
+            {EditorParameterKind::Texture, &fasticc::ColorAdjustmentState::texture},
+            {EditorParameterKind::Clarity, &fasticc::ColorAdjustmentState::clarity},
+            {EditorParameterKind::Dehaze, &fasticc::ColorAdjustmentState::dehaze},
+            {EditorParameterKind::Vignette, &fasticc::ColorAdjustmentState::vignette},
+            {EditorParameterKind::Grain, &fasticc::ColorAdjustmentState::grain}}};
+        const auto mappingBefore = CurrentEditSessionState();
+        for (const auto& item : colorControls) {
+            editWorkspaceRuntime_.Session().State() = mappingBefore;
+            const float value = item.kind == EditorParameterKind::Exposure ? 0.5f : 30.0f;
+            SetEditorParameterValue(item.kind, value, false);
+            auto expected = mappingBefore;
+            expected.color.*item.member = value;
+            const HWND control = EditorControlForParameter(item.kind);
+            check(control && EditorParameterForControl(control) == item.kind &&
+                EditorParameterValue(item.kind) == value &&
+                PersistentEquivalent(expected, CurrentEditSessionState()),
+                L"color control maps to exactly its own Session parameter");
+        }
+        editWorkspaceRuntime_.Session().State() = mappingBefore;
+        editorParameterScrubChanged_ = false;
+        UpdateEditorControlTexts();
+
         // Native EDIT focus notifications travel through the production command
         // dispatcher. They must not be treated as toolbar clicks that return
         // focus to the Viewer before the user can type a crop dimension.
@@ -1943,6 +2050,11 @@
             expandedCustom.destination.left == collapsedCustom.destination.left &&
             expandedCustom.destination.top == collapsedCustom.destination.top,
             L"Full inspector toggle preserves custom zoom and pan");
+        const auto beforeFitNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        HandleCommand(kEditorFit, BN_CLICKED, editorFitButton_);
+        check(fitMode_ && panX_ == 0.0f && panY_ == 0.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeFitNode,
+            L"Full editor Fit action restores the view without adding edit history");
         editorInspectorVisible_ = true;
         LayoutToolbarButtons();
         SetFocus(editorColorExposureButton_);
@@ -1951,6 +2063,276 @@
             GetFocus() != editorColorExposureButton_,
             L"Full inspector scrolling reaches the final parameter and retires hidden focus");
         fitMode_ = savedFit; actualZoom_ = savedZoom; panX_ = savedPanX; panY_ = savedPanY;
+
+        // Full-editor regressions must use the real tool-selection and worker
+        // owners.  Keep a complete semantic baseline so the temporary checks
+        // below cannot change the older exit/quick-session assertions.
+        const auto fullRegressionState = editWorkspaceRuntime_.Session().State();
+        const auto fullRegressionRevision = editWorkspaceRuntime_.Session().Revision();
+        const auto fullRegressionHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto fullRegressionNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const bool fullRegressionDirty = dirty_;
+        const fasticc::EditTool fullRegressionTool = editActiveTool_;
+        const auto pumpEditorMessages = [&]() {
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        };
+        const auto waitRestoreIdleForEditTest = [&](ULONGLONG timeoutMs) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (GetTickCount64() < deadline) {
+                pumpEditorMessages();
+                DrainRestorePreviewCompletions();
+                if (!editWorkspaceRuntime_.RestoreRequestActive()) return true;
+                Sleep(5u);
+            }
+            pumpEditorMessages();
+            DrainRestorePreviewCompletions();
+            return !editWorkspaceRuntime_.RestoreRequestActive();
+        };
+
+        // Each card reset must stay within its visible parameter group.
+        SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        auto& groupedColorSession = editWorkspaceRuntime_.Session();
+        groupedColorSession.State().color.temperature = 23.0f;
+        groupedColorSession.State().color.tint = -17.0f;
+        groupedColorSession.State().color.saturation = 35.0f;
+        groupedColorSession.State().color.vibrance = 42.0f;
+        groupedColorSession.Checkpoint(L"card reset test setup");
+        const auto groupedColorState = groupedColorSession.State();
+        auto expectedCardReset = groupedColorState;
+        expectedCardReset.color.temperature = 0.0f;
+        expectedCardReset.color.tint = 0.0f;
+        check(ResetEditorCardParameters(L"白平衡") &&
+            PersistentEquivalent(expectedCardReset, groupedColorSession.State()),
+            L"White balance card reset preserves saturation and vibrance");
+        UndoEditSessionState();
+        check(HistoryEquivalent(groupedColorState, groupedColorSession.State()),
+            L"White balance card reset is undoable");
+        expectedCardReset = groupedColorState;
+        expectedCardReset.color.saturation = 0.0f;
+        expectedCardReset.color.vibrance = 0.0f;
+        check(ResetEditorCardParameters(L"饱和度") &&
+            PersistentEquivalent(expectedCardReset, groupedColorSession.State()),
+            L"Saturation card reset preserves white balance and other color parameters");
+        UndoEditSessionState();
+        check(HistoryEquivalent(groupedColorState, groupedColorSession.State()),
+            L"Saturation card reset is undoable");
+        UndoEditSessionState();
+        check(HistoryEquivalent(fullRegressionState, groupedColorSession.State()) &&
+            groupedColorSession.CurrentHistoryNodeId() == fullRegressionNode && dirty_ == fullRegressionDirty,
+            L"Card reset regression restores the original Session and history");
+
+        // Full Annotation is not the legacy modal Redact owner.  In
+        // particular redactSessionUsesDocument_ must stay false while the
+        // production handler still commits the object into DocumentSession.
+        SelectEditTool(fasticc::EditTool::Annotation);
+        const auto annotationBefore = CurrentEditSessionState();
+        const auto annotationBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const std::size_t annotationCount = annotationBefore.annotation.objects.size();
+        redactGesturePoints_.clear();
+        redactGesturePoints_.push_back({0.20f, 0.20f});
+        redactGesturePoints_.push_back({0.65f, 0.65f});
+        ApplyCurrentRedactGesture();
+        check(IsRedactMode() && editActiveTool_ == fasticc::EditTool::Annotation &&
+            !redactSessionUsesDocument_ &&
+            CurrentEditSessionState().annotation.objects.size() == annotationCount + 1u &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != annotationBeforeNode && dirty_,
+            L"Full Annotation selection commits a brush into DocumentSession without the legacy redact flag");
+        UndoEditSessionState();
+        check(HistoryEquivalent(annotationBefore, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationBeforeNode && !dirty_,
+            L"Full Annotation brush Undo restores the exact pre-gesture state");
+
+        const bool restorePlanReady = EnsureEditorAutoOptimizePlan();
+        check(restorePlanReady && CurrentEditSessionState().autoOptimize.planValid &&
+            CurrentEditSessionState().autoOptimize.plan.restoreEngineActive,
+            L"Full editor creates a Restore-backed auto-optimize plan");
+        if (restorePlanReady) {
+            SelectEditTool(fasticc::EditTool::AutoOptimize);
+            SetEditorParameterValue(EditorParameterKind::AutoStrength, 41.0f, false);
+            SetEditorParameterValue(EditorParameterKind::AutoLuminance, 52.0f, false);
+            SetEditorParameterValue(EditorParameterKind::AutoColor, 63.0f, false);
+            const auto saveBusyState = CurrentEditSessionState();
+            const auto saveBusyRevision = editWorkspaceRuntime_.Session().Revision();
+            const auto saveBusyNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            const bool saveBusyDirty = dirty_;
+            editWorkspaceRuntime_.MarkSaveQueued();
+            check(!ResetEditorCardParameters(L"优化参数") &&
+                HistoryEquivalent(saveBusyState, CurrentEditSessionState()) &&
+                editWorkspaceRuntime_.Session().Revision() == saveBusyRevision &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == saveBusyNode &&
+                dirty_ == saveBusyDirty,
+                L"SaveBusy rejects the optimization-card reset without mutating Session history");
+            editWorkspaceRuntime_.MarkSaveFailed();
+
+            const bool resetAccepted = ResetEditorCardParameters(L"优化参数");
+            const auto& resetAuto = CurrentEditSessionState().autoOptimize;
+            const auto close = [](float left, float right) {
+                return std::fabs(left - right) <= 0.000001f;
+            };
+            check(resetAccepted && close(resetAuto.strength, 0.80f) &&
+                close(resetAuto.luminanceStrength, 1.0f) && close(resetAuto.colorStrength, 1.0f) &&
+                resetAuto.intentValid && resetAuto.intent.enabled == resetAuto.enabled &&
+                close(resetAuto.intent.correctionStrength, resetAuto.strength) &&
+                close(resetAuto.intent.denoiseStrength, resetAuto.luminanceStrength) &&
+                close(resetAuto.intent.saturationStrength, resetAuto.colorStrength),
+                L"optimization-card reset keeps legacy .8/1/1 values and intent values identical");
+            check(waitRestoreIdleForEditTest(10000u),
+                L"optimization-card reset settles its Restore preview before Mask selection");
+
+            SelectEditTool(fasticc::EditTool::Annotation);
+            const auto optimizedAnnotationState = CurrentEditSessionState();
+            const auto optimizedAnnotationCount = optimizedAnnotationState.annotation.objects.size();
+            redactGesturePoints_ = {{0.25f, 0.25f}, {0.70f, 0.70f}};
+            ApplyCurrentRedactGesture();
+            check(!redactSessionUsesDocument_ &&
+                CurrentEditSessionState().autoOptimize.enabled &&
+                CurrentEditSessionState().annotation.objects.size() == optimizedAnnotationCount + 1u &&
+                waitRestoreIdleForEditTest(10000u),
+                L"Full Annotation commits and renders a brush after Restore auto optimization");
+            UndoEditSessionState();
+            check(HistoryEquivalent(optimizedAnnotationState, CurrentEditSessionState()) &&
+                waitRestoreIdleForEditTest(10000u),
+                L"optimized Annotation Undo preserves auto optimization and its prior state");
+
+            // First make Mask preparation genuinely asynchronous, then switch
+            // away before the worker can publish.  The old token must be
+            // retired and its completion must not repopulate chroma inputs.
+            controlledRestoreDelayMs_.store(220u);
+            const ULONGLONG maskDispatchStarted = GetTickCount64();
+            SelectEditTool(fasticc::EditTool::Mask);
+            const ULONGLONG maskDispatchMs = GetTickCount64() - maskDispatchStarted;
+            const auto staleMaskToken = pendingRestorePreviewToken_;
+            const auto maskStateBeforeSwitch = CurrentEditSessionState();
+            check(maskDispatchMs < 150u && staleMaskToken.Valid() &&
+                editWorkspaceRuntime_.RestoreRequestActive(),
+                L"Mask selection dispatches an owner-qualified asynchronous preparation");
+            controlledRestoreDelayMs_.store(0u);
+            const ULONGLONG switchStarted = GetTickCount64();
+            SelectEditTool(fasticc::EditTool::Annotation);
+            const ULONGLONG switchMs = GetTickCount64() - switchStarted;
+            check(switchMs < 150u && !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleMaskToken) &&
+                !chromaSessionBaseline_ && !chromaWorkingImage_,
+                L"switching away from Mask cancels the pending preparation immediately");
+            const bool staleMaskSettled = waitRestoreIdleForEditTest(10000u);
+            editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            pumpEditorMessages();
+            DrainRestorePreviewCompletions();
+            check(staleMaskSettled && !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleMaskToken) &&
+                !chromaSessionBaseline_ && !chromaWorkingImage_ &&
+                HistoryEquivalent(maskStateBeforeSwitch, CurrentEditSessionState()),
+                L"late cancelled Mask completion cannot write chroma inputs or edit state");
+
+            // Re-enter Mask and wait for the real Restore owner completion,
+            // rather than calling RenderEditSession directly in the test.
+            SelectEditTool(fasticc::EditTool::Mask);
+            bool maskReady = false;
+            const ULONGLONG maskDeadline = GetTickCount64() + 10000u;
+            while (GetTickCount64() < maskDeadline) {
+                pumpEditorMessages();
+                DrainRestorePreviewCompletions();
+                if (!editWorkspaceRuntime_.RestoreRequestActive() && chromaSessionBaseline_ &&
+                    chromaWorkingImage_ && !chromaSessionBaseline_->srgbPixels.empty() &&
+                    !chromaWorkingImage_->srgbPixels.empty()) {
+                    maskReady = true;
+                    break;
+                }
+                Sleep(5u);
+            }
+            editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            pumpEditorMessages();
+            DrainRestorePreviewCompletions();
+            check(maskReady && chromaSessionBaseline_ && chromaWorkingImage_,
+                L"Restore-enabled Mask selection prepares baseline and working images asynchronously");
+
+            if (maskReady) {
+                const auto pendingState = CurrentEditSessionState();
+                const auto pendingNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+                for (bool keyboard : {false, true}) {
+                    StartChromaPreview(0u, 0u, true, true, false);
+                    const auto pendingGeneration = chromaGeneration_.load();
+                    check(HasPendingChromaAction(), L"Full Mask has an uncommitted sample before Undo");
+                    if (keyboard) HandleEditWorkspaceKeyRoute('Z', true);
+                    else HandleCommand(kEditorUndo, BN_CLICKED, editorUndoButton_);
+                    pumpEditorMessages();
+                    check(!HasPendingChromaAction() && !chromaBusy_ && !chromaPendingPreview_ &&
+                        chromaGeneration_.load() != pendingGeneration &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == pendingNode &&
+                        HistoryEquivalent(pendingState, CurrentEditSessionState()),
+                        L"Full Mask button/Ctrl-Z cancels only the pending sample and retires its generation");
+                }
+                const auto priorWorking = chromaWorkingImage_;
+                UndoEditSessionState();
+                check(waitRestoreIdleForEditTest(10000u) && chromaWorkingImage_ &&
+                    chromaWorkingImage_ != priorWorking &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != pendingNode,
+                    L"Full Mask committed Undo rebuilds its working input for the new history state");
+                const auto undoWorking = chromaWorkingImage_;
+                RedoEditSessionState();
+                maskReady = waitRestoreIdleForEditTest(10000u) && chromaWorkingImage_ && chromaSessionBaseline_;
+                check(maskReady && chromaWorkingImage_ != undoWorking &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == pendingNode &&
+                    HistoryEquivalent(pendingState, CurrentEditSessionState()),
+                    L"Full Mask Redo rebuilds its working input and restores the exact Session state");
+            }
+
+            const std::size_t maskOperationsBefore = CurrentEditSessionState().mask.chromaOperations.size();
+            const auto maskCommitNodeBefore = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            if (maskReady) StartChromaPreview(0u, 0u, false, true, true);
+            bool maskCommitted = false;
+            const ULONGLONG chromaDeadline = GetTickCount64() + 15000u;
+            while (maskReady && GetTickCount64() < chromaDeadline) {
+                pumpEditorMessages();
+                DrainRestorePreviewCompletions();
+                if (!chromaBusy_ && !editWorkspaceRuntime_.RestoreRequestActive() &&
+                    CurrentEditSessionState().mask.chromaOperations.size() == maskOperationsBefore + 1u) {
+                    maskCommitted = true;
+                    break;
+                }
+                Sleep(5u);
+            }
+            editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            pumpEditorMessages();
+            DrainRestorePreviewCompletions();
+            check(maskCommitted && chromaSessionChanged_ &&
+                CurrentEditSessionState().mask.chromaOperations.size() == maskOperationsBefore + 1u &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != maskCommitNodeBefore && dirty_,
+                L"actual Mask StartChromaPreview commit reaches DocumentSession through the worker message");
+        }
+
+        // Undo the temporary branch through the production handler, cancel and
+        // join any owner worker, then restore the exact semantic baseline
+        // before the pre-existing Full-editor cleanup below runs.
+        controlledRestoreDelayMs_.store(0u);
+        while (editWorkspaceRuntime_.Session().CurrentHistoryIndex() > fullRegressionHistory &&
+            editWorkspaceRuntime_.Session().CanUndo()) {
+            UndoEditSessionState();
+        }
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        pumpEditorMessages();
+        DrainRestorePreviewCompletions();
+        if (editActiveTool_ == fasticc::EditTool::Mask) CancelEditorTransientAction();
+        chromaSessionChanged_ = false;
+        editActiveTool_ = fullRegressionTool;
+        redactGesturePoints_.clear();
+        redactSessionApplied_ = false;
+        redactSessionUsesDocument_ = false;
+        redactSessionHistoryStartNodeId_ = 0u;
+        editorParameterScrubChanged_ = false;
+        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        RefreshEditSessionPreview();
+        check(editActiveTool_ == fullRegressionTool &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == fullRegressionHistory &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == fullRegressionNode &&
+            editWorkspaceRuntime_.Session().Revision() == fullRegressionRevision &&
+            HistoryEquivalent(fullRegressionState, CurrentEditSessionState()) &&
+            dirty_ == fullRegressionDirty && !redactSessionUsesDocument_,
+            L"Full-editor regressions restore the original Session state, history cursor, dirty state, and tool");
         editorInspectorVisible_ = false; editorInspectorScrollOffset_ = 0.0f;
         editActiveTool_ = fasticc::EditTool::None;
         LeaveEditWorkspaceNow();
@@ -2244,8 +2626,10 @@
         check(editWorkspaceRuntime_.Session().HasUnsavedChanges() && dirty_,
             L"quick edit retains dirty state before workspace reuse");
         check(EnterEditWorkspace(), L"quick session enters edit workspace");
-        check(editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.Session().Active(),
-            L"edit workspace reuses quick DocumentSession");
+        check(editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.Session().Active() &&
+            editActiveTool_ == fasticc::EditTool::ColorAdjustment && editorInspectorVisible_ &&
+            IsWindowVisible(editorColorExposureButton_),
+            L"edit workspace reuses quick DocumentSession and opens color adjustment by default");
         check(HistoryEquivalent(quickStateBeforeWorkspace, editWorkspaceRuntime_.Session().State()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickHistoryBeforeWorkspace && dirty_,
             L"edit workspace preserves quick state and history");
@@ -2968,6 +3352,20 @@
             fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST",
                 std::wstring(ok ? L"PASS " : L"FAIL ") + label);
         };
+        fasticc::EditSessionState realColor;
+        realColor.color.exposureEv = 0.1f;
+        realColor.color.vibrance = -100.0f;
+        realColor.color.texture = 50.0f;
+        realColor.color.clarity = 50.0f;
+        realColor.color.dehaze = 25.0f;
+        realColor.color.vignette = -25.0f;
+        realColor.color.grain = 25.0f;
+        const auto realColorResult = fasticc::RenderEditSession(*currentImage_, realColor);
+        check(realColorResult && realColorResult->width == currentImage_->width &&
+            realColorResult->height == currentImage_->height &&
+            realColorResult->srgbPixels.size() == currentImage_->srgbPixels.size() &&
+            realColorResult->srgbPixels != currentImage_->srgbPixels,
+            L"real decoded sample renders the combined color and spatial effects path");
         const ULONGLONG deadline = GetTickCount64() + 45000u;
         const auto waitFor = [&](const std::function<bool()>& predicate) {
             const ULONGLONG started = GetTickCount64();
@@ -3174,6 +3572,7 @@
         if (std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal() !=
             std::filesystem::path(rootText).lexically_normal()) return -1;
         int failures = 0;
+        controlledSplitDialogAction_ = 1;
         const auto check = [&](bool ok, const wchar_t* label) {
             if (!ok) ++failures;
             fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
@@ -3308,6 +3707,22 @@
         SetFocus(hwnd_);
         controlledSplitCaptureResult_ = true;
         controlledSplitExportResult_ = E_PENDING;
+        const auto entriesInRoot = [&]() {
+            return static_cast<std::size_t>(std::distance(std::filesystem::directory_iterator(rootText),
+                std::filesystem::directory_iterator{}));
+        };
+        const auto entriesBeforeChoice = entriesInRoot();
+        const auto requestsBeforeChoice = splitRequestSequence_;
+        for (int action : {3, 4}) {
+            controlledSplitDialogAction_ = action;
+            ConfirmSplitExport();
+            check(IsSplitMode() && !splitExporting_ && splitExportRequest_ == 0u &&
+                splitRequestSequence_ == requestsBeforeChoice && entriesInRoot() == entriesBeforeChoice &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+                action == 3 ? L"native choice dialog close cancels before any export or file creation"
+                    : L"native choice dialog Escape cancels before any export or file creation");
+        }
+        controlledSplitDialogAction_ = 1;
         ConfirmSplitExport();
         check(splitExporting_ && waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }),
             L"real export worker retains failed post with published slices");
@@ -3431,7 +3846,7 @@
         const auto preservedSource = CurrentSourcePath();
         const auto deleteGenerationBeforeChoices = deletePhotoGeneration_.load();
         const auto deletedUndoBeforeChoices = deletedAssetUndoStack_.size();
-        const auto completeWithChoice = [&](bool openFirst) {
+        const auto completeKeepingSource = [&]() {
             auto completed = std::make_unique<SplitExportAsyncResult>();
             completed->requestId = splitExportRequest_ = ++splitRequestSequence_;
             completed->generation = splitGeneration_.load();
@@ -3442,9 +3857,9 @@
             completed->outputs = completeOutputs;
             completed->result = S_OK;
             splitExporting_ = true;
-            HandleSplitExportReady(completed.release(), openFirst);
+            HandleSplitExportReady(completed.release());
         };
-        completeWithChoice(false);
+        completeKeepingSource();
         check(!IsSplitMode() && SamePath(CurrentSourcePath(), preservedSource) &&
             SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
             deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
@@ -3453,26 +3868,127 @@
         EnterSplitMode();
         const bool choiceDetectionReady = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
         SendMessageW(hwnd_, WM_NULL, 0, 0);
-        check(choiceDetectionReady && IsSplitMode() && !splitPreparing_, L"second source-preserving choice reenters real Split owner");
+        check(choiceDetectionReady && IsSplitMode() && !splitPreparing_, L"remove-source choice reenters real Split owner");
         if (choiceDetectionReady && IsSplitMode() && !completeOutputs.empty()) {
-            completeWithChoice(true);
-            const auto openDeadline = GetTickCount64() + 10000u;
-            while (!SamePath(CurrentSourcePath(), completeOutputs.front()) && GetTickCount64() < openDeadline) {
+            splitSession_.Reset(fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2));
+            controlledSplitDialogAction_ = 2;
+            ConfirmSplitExport();
+            check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }),
+                L"native remove-source choice starts actual export only after confirmation");
+            SendMessageW(hwnd_, WM_NULL, 0, 0);
+            const auto firstSlice = lastSplitOutputPath_;
+            const auto pumpUntil = [&](const auto& ready) {
+              const auto deadline = GetTickCount64() + 10000u;
+              while (!ready() && GetTickCount64() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                Sleep(5u);
+              }
+              return ready();
+            };
+            const bool removedAndOpened = pumpUntil([&] { return !deletePhotoBusy_ &&
+                SamePath(CurrentSourcePath(), firstSlice) && !folderBrowse_.FolderRefreshInProgress(); });
+            check(removedAndOpened && !IsSplitMode() &&
+                GetFileAttributesW(preservedSource.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                QueryFileIdentity(firstSlice).valid && filesExist(completeOutputs) &&
+                deletedAssetUndoStack_.size() == deletedUndoBeforeChoices + 1u,
+                L"confirmed full split removes exact original and opens first slice with existing Undo record");
+            if (removedAndOpened) {
+                check(UndoLastDeletedAsset(), L"split source removal admits existing deleted-asset Undo");
+                check(pumpUntil([&] { return !deletedAssetUndoBusy_ && QueryFileIdentity(preservedSource).valid; }) &&
+                    GetFileAttributesW(firstSlice.c_str()) != INVALID_FILE_ATTRIBUTES,
+                    L"split removal Undo restores original without deleting any slices");
+                check(pumpUntil([&] { return SamePath(CurrentSourcePath(), preservedSource) &&
+                    IsCurrentImageReadyForEditing() && !folderBrowse_.FolderRefreshInProgress(); }),
+                    L"restored source becomes ready for pending-completion edit regression");
+                EnterSplitMode();
+                const bool redetected = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
+                SendMessageW(hwnd_, WM_NULL, 0, 0);
+                if (redetected && IsSplitMode()) {
+                    splitSession_.Reset(fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2));
+                    ConfirmSplitExport();
+                    check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }),
+                        L"second confirmed export reaches owner");
+                    SendMessageW(hwnd_, WM_NULL, 0, 0);
+                    check(waitFor([&] { return deletePhotoMailbox_.PendingCount() != 0u; }),
+                        L"physical removal waits for owner delivery");
+                    auto late = deletePhotoMailbox_.TakeOldest();
+                    const auto revisionBeforeEdit = contentMutationRevision_;
+                    FlipCurrent(true);
+                    check(dirty_ && contentMutationRevision_ > revisionBeforeEdit,
+                        L"real quick flip creates unsaved edits before removal completion delivery");
+                    if (late) HandleDeletePhotoReady(late.release());
+                    check(dirty_ && editWorkspaceRuntime_.Session().HasUnsavedChanges() &&
+                        SamePath(CurrentSourcePath(), preservedSource),
+                        L"late split removal completion preserves newer edits and cannot auto-navigate");
+                    FlipCurrent(true);
+                    check(!dirty_, L"inverse quick flip returns test source to clean state");
+                    check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_ &&
+                        QueryFileIdentity(preservedSource).valid; }),
+                        L"late completion retains a working original-file Undo checkpoint");
+                } else check(false, L"second real Split detection completes");
+            }
+        }
+        controlledSplitDialogAction_ = 0;
+        CancelSplitMode();
+        settings_.uiAnimations = originalAnimations;
+        fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledSplitCloseTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || CurrentSourcePath().empty()) return -1;
+        wchar_t root[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", root, static_cast<DWORD>(std::size(root)));
+        const auto source = CurrentSourcePath();
+        if (std::filesystem::path(source).parent_path().lexically_normal() !=
+            std::filesystem::path(root).lexically_normal()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"SPLIT_CLOSE_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto pumpUntil = [&](const auto& ready) {
+            const auto deadline = GetTickCount64() + 10000u;
+            while (!ready() && GetTickCount64() < deadline) {
                 MSG message{};
                 while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                     TranslateMessage(&message); DispatchMessageW(&message);
                 }
                 Sleep(5u);
             }
-            check(!IsSplitMode() && SamePath(CurrentSourcePath(), completeOutputs.front()) &&
-                SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
-                deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
-                deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
-                L"production successful completion keep-and-open opens first slice and retains all files without delete admission");
+            return ready();
+        };
+        controlledSplitDialogAction_ = 2;
+        EnterSplitMode();
+        const bool detected = pumpUntil([&] { return IsSplitMode() && !splitPreparing_ && splitSourceImage_; });
+        check(detected, L"real Split detection is ready");
+        if (detected) {
+            splitSession_.Reset(fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2));
+            ConfirmSplitExport();
+            const bool opened = pumpUntil([&] { return !deletePhotoBusy_ && !lastSplitOutputPath_.empty() &&
+                SamePath(CurrentSourcePath(), lastSplitOutputPath_) && IsCurrentImageReadyForEditing(); });
+            check(opened && !QueryFileIdentity(source).valid, L"confirmed cut removes source and opens first output");
+            check(deletedAssetUndoStack_.size() == 1u && deletedAssetUndoStack_.back().sessionUndoOnly,
+                L"accepted split removal is session-only Undo");
+            if (deletedAssetUndoStack_.size() == 1u && !deletedAssetUndoStack_.back().files.empty()) {
+                const auto backup = deletedAssetUndoStack_.back().files.front().second;
+                check(QueryFileIdentity(backup).valid && std::filesystem::exists(backup + L".map"),
+                    L"original checkpoint and durable mapping remain available while open");
+                wchar_t mode[8]{};
+                GetEnvironmentVariableW(L"QIEWER_TEST_SPLIT_CLOSE_MODE", mode, static_cast<DWORD>(std::size(mode)));
+                if (mode[0] == L'1') {
+                    ClearDeletedAssetUndoHistory();
+                    check(deletedAssetUndoStack_.empty() && QueryFileIdentity(backup).valid &&
+                        !std::filesystem::exists(backup + L".recovery.txt"),
+                        L"history retirement retains checkpoint under existing close owner without a false recovery note");
+                }
+            }
         }
-        CancelSplitMode();
-        settings_.uiAnimations = originalAnimations;
-        fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        controlledSplitDialogAction_ = 0;
+        fasticc::AppendDiagnosticLog(L"SPLIT_CLOSE_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
 
@@ -3692,8 +4208,6 @@
                     L"phase 2 current RAW format label is real and single-line");
                 check(RawViewportJpegCompanionPath(rawPath).empty(),
                     L"group mode has no RAW viewport JPG alias");
-                check(SamePath(ThumbnailSourcePath(rawPath), rawPath),
-                    L"group mode thumbnails use the real RAW source");
                 check(PhotoAssetPaths(rawPath).size() == 1u,
                     L"group mode PhotoAssetPaths keeps the current RAW as one member");
                 const auto expected = RawJpegGroupLocalNeighbour(*rawIndex, 1);
@@ -3951,9 +4465,8 @@
                 L"Normal owner commits the deferred OFF scan after Sequence exit");
             check(settings_.preferRasterCompanion && restoredCompanion &&
                 SamePath(*restoredCompanion, jpgPath) &&
-                SamePath(ThumbnailSourcePath(rawPath), jpgPath) &&
                 SamePath(RawViewportJpegCompanionPath(rawPath), jpgPath),
-                L"OFF scan restores the existing filtered RAW companion projection");
+                L"OFF scan restores the RAW viewport companion without changing the real thumbnail source");
             check(frames.size() == 3u && SamePath(frames[0], sequence001Path) &&
                 SamePath(frames[1], sequence002Path) && SamePath(frames[2], sequence003Path),
                 L"folder projection rebuild leaves the retained Sequence frame catalog unchanged");

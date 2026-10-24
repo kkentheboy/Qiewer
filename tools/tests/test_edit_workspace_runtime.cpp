@@ -17,6 +17,79 @@ void Check(bool value, const char* message) {
 int main() {
     fasticc::EditWorkspaceRuntime runtime;
 
+    // A file path is not sufficient provenance for promoting an existing edit
+    // session. Missing or changed file identity must reject the same-path
+    // hand-off while preserving the current document, pixels, and history.
+    {
+        auto identity = [](std::uint64_t fileIndex) {
+            fasticc::FileIdentityRecord result{};
+            result.valid = true;
+            result.fileSize = 11u;
+            result.hasStableFileId = true;
+            result.volumeSerialNumber = 3u;
+            result.fileIndex = fileIndex;
+            return result;
+        };
+        fasticc::EditWorkspaceRuntime identityRuntime;
+        auto firstPreview = std::make_shared<fasticc::DecodedImage>();
+        firstPreview->width = firstPreview->height = 1u;
+        firstPreview->srgbPixels.resize(4u, 1u);
+        identityRuntime.BeginWorkspace(firstPreview, L"same.png", {});
+        const auto firstDocument = identityRuntime.Document().Id();
+        identityRuntime.Session().MutableState().color.exposureEv = 0.25f;
+        const auto firstStateVersion = identityRuntime.Session().StateVersion();
+
+        auto verifiedPreview = std::make_shared<fasticc::DecodedImage>();
+        verifiedPreview->width = verifiedPreview->height = 1u;
+        verifiedPreview->srgbPixels.resize(4u, 2u);
+        identityRuntime.BeginWorkspace(verifiedPreview, L"same.png", identity(7u));
+        Check(identityRuntime.OriginalPreview() == firstPreview &&
+                  !identityRuntime.SourceIdentity().valid &&
+                  identityRuntime.Document().Id() == firstDocument &&
+                  identityRuntime.Session().StateVersion() == firstStateVersion,
+              "same-path promotion must preserve the session when old identity is missing");
+
+        auto missingAgain = std::make_shared<fasticc::DecodedImage>();
+        missingAgain->width = missingAgain->height = 1u;
+        missingAgain->srgbPixels.resize(4u, 3u);
+        identityRuntime.EnsureRasterEditSession(missingAgain, L"same.png", {});
+        Check(identityRuntime.OriginalPreview() == firstPreview &&
+                  !identityRuntime.SourceIdentity().valid &&
+                  identityRuntime.Document().Id() == firstDocument &&
+                  identityRuntime.Session().StateVersion() == firstStateVersion,
+              "same-path promotion must reject a missing identity without reset");
+
+        // A verified source can be opened explicitly under a distinct path;
+        // subsequent same-path calls with either missing or changed identity
+        // must still preserve that workspace.
+        identityRuntime.BeginWorkspace(verifiedPreview, L"verified.png", identity(7u));
+        const auto verifiedDocument = identityRuntime.Document().Id();
+        identityRuntime.Session().MutableState().color.exposureEv = 0.5f;
+        const auto verifiedStateVersion = identityRuntime.Session().StateVersion();
+        identityRuntime.EnsureRasterEditSession(nullptr, L"verified.png", identity(7u));
+        Check(identityRuntime.Document().Id() == verifiedDocument &&
+                  identityRuntime.Session().StateVersion() == verifiedStateVersion &&
+                  identityRuntime.OriginalPreview() == verifiedPreview,
+              "verified same-source hand-off must preserve edit history and pixels");
+
+        identityRuntime.EnsureRasterEditSession(missingAgain, L"verified.png", {});
+        Check(identityRuntime.OriginalPreview() == verifiedPreview &&
+                  identityRuntime.SourceIdentity().valid &&
+                  identityRuntime.Document().Id() == verifiedDocument &&
+                  identityRuntime.Session().StateVersion() == verifiedStateVersion,
+              "same-path promotion must reject a missing new identity");
+
+        auto changedPreview = std::make_shared<fasticc::DecodedImage>();
+        changedPreview->width = changedPreview->height = 1u;
+        changedPreview->srgbPixels.resize(4u, 4u);
+        identityRuntime.EnsureRasterEditSession(changedPreview, L"verified.png", identity(8u));
+        Check(identityRuntime.OriginalPreview() == verifiedPreview &&
+                  identityRuntime.SourceIdentity().fileIndex == 7u &&
+                  identityRuntime.Document().Id() == verifiedDocument &&
+                  identityRuntime.Session().StateVersion() == verifiedStateVersion,
+              "same-path promotion must reject a changed file identity");
+    }
+
     runtime.BeginWorkspace(nullptr, L"source.png", {});
     Check(runtime.Active(), "workspace should become active");
     Check(runtime.SourcePath() == L"source.png", "workspace should own source path");
@@ -202,6 +275,22 @@ int main() {
     Check(runtime.LookupRenderedPreview(key1) != nullptr, "key1 should still be present");
     Check(runtime.LookupRenderedPreview(key2) == nullptr, "key2 should have been evicted by LRU");
     Check(runtime.LookupRenderedPreview(key3) != nullptr, "key3 should be present");
+
+    // Display preparation may expand a payload after insertion. Recalculate
+    // from the shared image before applying a memory budget.
+    runtime.ClearRenderedPreviewCache();
+    runtime.SetRenderedPreviewCacheBudget(12u);
+    auto expanded = std::make_shared<fasticc::DecodedImage>();
+    expanded->srgbPixels.resize(8u);
+    const auto expandedKey = runtime.MakePreviewKey(3u);
+    runtime.StoreRenderedPreview(expandedKey, expanded);
+    expanded->displayPixels.resize(8u);
+    runtime.RecalculateRenderedPreviewCacheBytes();
+    Check(runtime.RenderedPreviewCacheBytes() == 16u,
+          "cache accounting must include display buffer expansion");
+    runtime.TrimRenderedPreviewCache(12u);
+    Check(runtime.LookupRenderedPreview(expandedKey) == nullptr,
+          "trim must use recalculated display-buffer bytes");
 
     // 2. Async authority & IsPreviewCurrent
     const auto currentGen = runtime.NextPreviewGeneration();
