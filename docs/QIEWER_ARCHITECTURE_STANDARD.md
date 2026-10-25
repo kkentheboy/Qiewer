@@ -106,6 +106,13 @@ identity, cancellation and publication authority remain unchanged.
 PDF text search reserves its visible top panel and gutter in the existing Fit
 viewport. Closing search restores that geometry; custom zoom/pan keep the full
 client canvas. Page, search match and zoom state remain PdfSessionRuntime state.
+PDF's top page rail and page badge are ViewerApp presentation: pointer movement
+or page navigation reveals them, two seconds of idle hides them completely,
+and rail hover or captured scrubbing holds them visible. Animation-disabled mode
+keeps the same idle behavior without a fade. Rail clicks, dragging and wheel
+navigation use the existing PdfSessionRuntime page request/currentness path;
+hover alone never changes a page. The existing feedback ticker stops once this
+presentation settles, including while the pointer rests over the rail.
 
 ## 4. Shared data contracts
 
