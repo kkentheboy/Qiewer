@@ -827,12 +827,15 @@ constexpr int kMaximumSequenceFps = 240;
 bool ControlledGuiValidationMode() noexcept;
 thread_local bool gControlledFileSafetyDialogCapture = false;
 thread_local bool gControlledFileSafetyRecoveryConsent = false;
+thread_local bool gControlledFileSafetyChangedDeleteConsent = false;
 
 int ShowCenteredMessageBox(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type) {
     if (gControlledFileSafetyDialogCapture && ControlledGuiValidationMode()) {
         fasticc::AppendDiagnosticLog(L"FILE_SAFETY_DIALOG", text ? text : L"");
         if (gControlledFileSafetyRecoveryConsent && caption &&
             wcscmp(caption, L"Qiewer 文件恢复") == 0 && (type & MB_TYPEMASK) == MB_YESNO) return IDYES;
+        if (gControlledFileSafetyChangedDeleteConsent && caption &&
+            wcscmp(caption, L"文件已变化") == 0 && (type & MB_TYPEMASK) == MB_YESNO) return IDYES;
         return (type & MB_TYPEMASK) == MB_OK ? IDOK : IDCANCEL;
     }
     return fasticc::ShowCenteredMessageBox(owner, text, caption, type);
@@ -1836,6 +1839,7 @@ struct DeletePhotoAsyncResult {
     int deleteDirection = 1;
     bool deletingCurrentNormalPhoto = false;
     std::vector<std::wstring> paths;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> nativeRecycleVersions;
     DeletedAssetUndoRecord undoRecord;
     std::wstring error;
     bool fromThumbnailSelection = false;
@@ -11768,8 +11772,8 @@ private:
         };
         for (size_t i = 0; i < buttons_.size(); ++i) buttons_[i] = CreateOwnerButton(captions[i], ids[i]);
 
-        operationsButton_ = CreateOwnerButton(L"工具", kButtonOperations, 52);
-        autoOptimizeButton_ = CreateOwnerButton(L"编辑", kButtonAutoOptimize, 52);
+        operationsButton_ = CreateOwnerButton(L"工具", kButtonOperations);
+        autoOptimizeButton_ = CreateOwnerButton(L"编辑", kButtonAutoOptimize);
 
         // Dedicated AdvancedPreview toolbar controls: created once, shown only
         // while an explicit read-only advanced session is active.
@@ -18897,8 +18901,8 @@ void RefreshUiFeedbackTicker() {
             // Crop reused this browse rail before PR66. Only true Normal drops
             // the shared Open HWND and slot; Crop retains its original entry.
             if (cropToolbar) show(openButton_, true);
-            const int optimizeWidth = Ui(52);
-            const int operationWidth = Ui(52);
+            const int optimizeWidth = buttonSize;
+            const int operationWidth = buttonSize;
             const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
                 gap * (cropToolbar ? 7 : 6) + groupGap * 3 + operationWidth +
                 gap + optimizeWidth;
@@ -22399,7 +22403,8 @@ void RefreshUiFeedbackTicker() {
             case kCompareLayoutThreeColumns: icon = Icon::Columns3; break;
             case kCompareLayoutFourGrid: icon = Icon::Grid2x2; break;
             case kButtonSave: icon = Icon::Save; break;
-            case kButtonAutoOptimize: icon = Icon::WandSparkles; break;
+            case kButtonOperations: icon = Icon::TableOfContents; break;
+            case kButtonAutoOptimize: icon = Icon::SquarePen; break;
             case kButtonPrevious: icon = Icon::ChevronLeft; break;
             case kButtonNext: icon = Icon::ChevronRight; break;
             case kPdfPreviousPage: icon = Icon::ChevronLeft; break;
@@ -22933,7 +22938,7 @@ void RefreshUiFeedbackTicker() {
             DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
         } else if (compactPdfNavigation) {
             DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
-        } else if (id == kButtonModeGuidanceHelp) {
+        } else if (id == kButtonModeGuidanceHelp || id == kButtonOperations || id == kButtonAutoOptimize) {
             // Preserve the native accessible name while painting the Lucide icon.
             DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
         } else if (caption[0] == L'\0') {
@@ -50071,7 +50076,7 @@ void RefreshUiFeedbackTicker() {
                     ownership.committedPath, ownership.committedIdentity)
                 : fasticc::FileCommitTransaction::RetireCommittedUndoCheckpoint(
                     entry.first, ownership.checkpointIdentity, ownership.committedSplitOutputs);
-            // A retired Split checkpoint must not be turned into a new recovery
+            // A retired session checkpoint must not be turned into a new recovery
             // note when the live UI history is cleared immediately afterwards.
             for (auto& record : deletedAssetUndoStack_) {
                 if (!record.sessionUndoOnly) continue;
@@ -50113,6 +50118,43 @@ void RefreshUiFeedbackTicker() {
                 !SameFileIdentity(found->second.checkpointIdentity, record.backupIdentities.front().second)) return false;
             found->second.committedSplitOutputs = outputs;
             found->second.acceptedForClose = true;
+            return true;
+        } catch (...) { return false; }
+    }
+
+    bool AcceptNativeRecycleUndoForClose(const DeletedAssetUndoRecord& record,
+        const std::vector<std::wstring>& sources,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>& recycledVersions) {
+        if (record.files.empty() || record.files.size() != record.backupIdentities.size() ||
+            record.files.size() != sources.size() || sources.size() != recycledVersions.size() ||
+            record.containsUncertain || record.unresolvedRecovery) return false;
+        try {
+            std::lock_guard<std::mutex> lock(checkpointIdentityMutex_);
+            // Validate the entire selection before accepting any checkpoint.
+            std::vector<UndoCheckpointOwnership> accepted;
+            accepted.reserve(record.files.size());
+            for (std::size_t i = 0u; i < record.files.size(); ++i) {
+                const auto& file = record.files[i];
+                const auto& recycled = recycledVersions[i];
+                const auto found = checkpointIdentities_.find(file.second);
+                if (file.first != sources[i] || recycled.first.empty() ||
+                    !recycled.second.valid || !recycled.second.hasStableFileId ||
+                    found == checkpointIdentities_.end() || found->second.sourcePath != file.first ||
+                    record.backupIdentities[i].first != file.second ||
+                    !SameFileIdentity(found->second.checkpointIdentity, record.backupIdentities[i].second) ||
+                    !fasticc::SameFileIdentityIgnoringChangeTime(found->second.sourceIdentity, recycled.second))
+                    return false;
+                auto ownership = found->second;
+                ownership.committedPath = recycled.first;
+                ownership.committedIdentity = recycled.second;
+                ownership.acceptedForClose = true;
+                accepted.push_back(std::move(ownership));
+            }
+            // All allocating copies completed above. The existing ownership
+            // records are moved only after the whole selection is ready.
+            for (std::size_t i = 0u; i < record.files.size(); ++i) {
+                checkpointIdentities_.at(record.files[i].second) = std::move(accepted[i]);
+            }
             return true;
         } catch (...) { return false; }
     }
@@ -51186,7 +51228,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::vector<std::wstring> PhotoAssetPaths(const std::wstring& displayPath,
-        std::vector<std::pair<std::wstring, FileIdentityRecord>>* capturedMembers = nullptr) const {
+        std::vector<std::pair<std::wstring, FileIdentityRecord>>* capturedMembers = nullptr,
+        bool allowChangedVersions = false) const {
         std::vector<std::wstring> paths;
         if (capturedMembers) capturedMembers->clear();
         if (displayPath.empty()) return paths;
@@ -51195,10 +51238,12 @@ void RefreshUiFeedbackTicker() {
         if (settings_.rawJpegGroupBrowse && workspaceMode_ == WorkspaceMode::Normal) {
             // A browse group never expands the user's current-member operation.
             // Keep the full-scan identity requirement before admitting that one
-            // source; the ordinary transaction and T05 refusal remain unchanged.
+            // source. Manual deletion may review a changed version explicitly;
+            // continuations retain the original strict snapshot requirement.
             const auto fingerprint = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(displayPath));
             if (!fingerprint || !fingerprint->identity.valid ||
-                !SameFileIdentity(fingerprint->identity, QueryFileIdentity(displayPath))) return {};
+                (!allowChangedVersions &&
+                 !SameFileIdentity(fingerprint->identity, QueryFileIdentity(displayPath)))) return {};
             if (capturedMembers) capturedMembers->front().second = fingerprint->identity;
             return paths;
         }
@@ -51226,8 +51271,9 @@ void RefreshUiFeedbackTicker() {
                     asset.rawPath, fasticc::FullPath(L"."), currentPolicy);
                 if (!rawKey.empty() && !(rawKey == key)) {
                     if (!asset.displayIdentity.valid || !asset.rawIdentity.valid ||
-                        !SameFileIdentity(asset.displayIdentity, QueryFileIdentity(displayPath)) ||
-                        !SameFileIdentity(asset.rawIdentity, QueryFileIdentity(asset.rawPath))) return {};
+                        (!allowChangedVersions &&
+                         (!SameFileIdentity(asset.displayIdentity, QueryFileIdentity(displayPath)) ||
+                          !SameFileIdentity(asset.rawIdentity, QueryFileIdentity(asset.rawPath))))) return {};
                     paths.push_back(asset.rawPath);
                     if (capturedMembers) {
                         capturedMembers->front().second = asset.displayIdentity;
@@ -51240,34 +51286,104 @@ void RefreshUiFeedbackTicker() {
         return paths;
     }
 
-    static bool MovePathsToRecycleBinWithOwner(
-        const std::vector<std::wstring>& paths,
-        HWND owner) {
-        // A missing member is not a completed recycle operation.
-        // Never silently submit only a subset to Shell and report success.
-        if (paths.empty()) return false;
-        std::vector<wchar_t> from;
-        for (const auto& path : paths) {
-            if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-                return false;
-            from.insert(from.end(), path.begin(), path.end());
-            from.push_back(L'\0');
+    bool ConfirmDeleteSourceVersions(
+        const std::wstring& displayPath, int comparePane, CompareRole compareRole,
+        std::vector<std::pair<std::wstring, FileIdentityRecord>>& capturedMembers,
+        bool& sourceChangeConfirmed) {
+        sourceChangeConfirmed = false;
+        if (capturedMembers.empty()) return false;
+        auto baselineMembers = capturedMembers;
+        // The accepted image/pane version is the open-time reference. Never
+        // refresh that presentation authority merely to authorize deletion.
+        FileIdentityRecord openedIdentity{};
+        const auto roleIndex = CompareRoleIndex(compareRole);
+        if (comparePane >= 0 &&
+            SamePath(compareSession_.PanePath()[roleIndex], displayPath)) {
+            openedIdentity = compareSession_.PaneIdentity()[roleIndex];
+        } else if (SamePath(displayedSourceIdentityPath_, displayPath)) {
+            openedIdentity = displayedSourceIdentity_;
+        } else {
+            openedIdentity = CachedFolderIdentity(displayPath);
         }
-        if (from.empty()) return false;
-        from.push_back(L'\0');
-        (void)owner;
-        // User-authorized T05 decision: Shell path APIs have no expected File
-        // ID/version submission, and staging does not promise native Restore
-        // names/locations. Refuse before any mutation until that boundary is
-        // validated; neither private trash nor permanent deletion is a fallback.
-        SetLastError(ERROR_NOT_SUPPORTED);
-        fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
-            L"T05 BLOCKED: native recycle refused; all source files retained.");
-        return false;
+        for (auto& member : baselineMembers) {
+            if (SamePath(member.first, displayPath)) {
+                // An unknown reference must be reviewed as well; a new stat
+                // cannot establish that it is the image the user opened.
+                member.second = openedIdentity;
+                break;
+            }
+        }
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> currentMembers;
+        currentMembers.reserve(baselineMembers.size());
+        std::wstring changedFiles;
+        for (const auto& member : baselineMembers) {
+            const auto current = QueryFileIdentity(
+                member.first, fasticc::FileIdentityQuerySite::WriteBoundary, false);
+            if (!current.valid || !current.hasStableFileId) {
+                ShowToast(L"文件不存在、被占用或无法确认身份，未执行删除");
+                return false;
+            }
+            if (!SameFileIdentity(member.second, current)) {
+                if (!changedFiles.empty()) changedFiles += L"\n";
+                changedFiles += member.first;
+            }
+            currentMembers.emplace_back(member.first, current);
+        }
+        if (!changedFiles.empty()) {
+            const std::wstring message =
+                L"以下文件自打开或目录扫描后已被修改或替换，当前显示可能不是磁盘上的最新内容：\n\n" +
+                changedFiles +
+                L"\n\n是否将磁盘上的当前文件移入回收站？\n"
+                L"继续删除不会把当前未保存的编辑写入这些文件。";
+            if (ShowCenteredMessageBox(hwnd_, message.c_str(), L"文件已变化",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return false;
+        }
+        // A replacement while the prompt was open is a new, unapproved
+        // version. Let the user retry rather than silently adopt it.
+        for (const auto& member : currentMembers) {
+            if (!SameFileIdentity(member.second, QueryFileIdentity(
+                    member.first, fasticc::FileIdentityQuerySite::WriteBoundary, false))) {
+                ShowToast(L"文件在确认期间再次变化，已取消删除，请重试");
+                return false;
+            }
+        }
+        capturedMembers = std::move(currentMembers);
+        sourceChangeConfirmed = !changedFiles.empty();
+        return true;
     }
 
-    bool MovePathsToRecycleBin(const std::vector<std::wstring>& paths) {
-        return MovePathsToRecycleBinWithOwner(paths, hwnd_);
+    static bool MovePathsToRecycleBinWithOwner(
+        const std::vector<std::wstring>& paths,
+        HWND owner,
+        const std::vector<FileIdentityRecord>* expectedVersions = nullptr) {
+        // Pathnames alone are not deletion consent. Every caller supplies the
+        // version it already reviewed/checkpointed, including save/convert.
+        if (paths.empty() || !expectedVersions || expectedVersions->size() != paths.size()) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        for (std::size_t i = 0u; i < paths.size(); ++i) {
+            if (!(*expectedVersions)[i].valid || !SameFileIdentity((*expectedVersions)[i],
+                    QueryFileIdentity(paths[i], fasticc::FileIdentityQuerySite::WriteBoundary, false))) {
+                SetLastError(ERROR_INVALID_DATA);
+                return false;
+            }
+        }
+        for (std::size_t i = 0u; i < paths.size(); ++i) {
+            const auto recycled = fasticc::FileCommitTransaction::RecycleNativeSource(
+                paths[i], &(*expectedVersions)[i], owner);
+            if (!recycled.error.empty()) fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", recycled.error);
+            if (!recycled.recycled) {
+                SetLastError(recycled.errorCode ? recycled.errorCode : ERROR_FUNCTION_FAILED);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool MovePathsToRecycleBin(const std::vector<std::wstring>& paths,
+        const std::vector<FileIdentityRecord>* expectedVersions = nullptr) {
+        return MovePathsToRecycleBinWithOwner(paths, hwnd_, expectedVersions);
     }
 
     static bool RecordSuccessfulRecycle(DeletePhotoAsyncResult& result,
@@ -51275,6 +51391,8 @@ void RefreshUiFeedbackTicker() {
         const fasticc::FileCommitRecycleResult& recycled) {
         if (!recycled.recycled) return false;
         result.paths.push_back(effectPath);
+        result.nativeRecycleVersions.emplace_back(
+            recycled.nativeRecycleFilePath, recycled.nativeRecycleFileIdentity);
         if (recycled.error.empty()) return true;
         // The disk effect happened, but durable finalization still needs
         // attention. Keep both the actual effect and its recovery diagnostic.
@@ -51327,7 +51445,7 @@ void RefreshUiFeedbackTicker() {
             ShowToast(L"文件已被其他程序替换，已取消保存后的删除");
             return false;
         }
-        const FileIdentityRecord deletionIdentity = expectedIdentity ? *expectedIdentity : FileIdentityRecord{};
+        FileIdentityRecord deletionIdentity = expectedIdentity ? *expectedIdentity : FileIdentityRecord{};
         if (displayPath.empty()) {
             pendingThumbnailDeletePresentation_.reset();
             return false;
@@ -51356,11 +51474,23 @@ void RefreshUiFeedbackTicker() {
             if (std::none_of(paths.begin(), paths.end(), [&](const auto& member) {
                     return SamePath(member, displayPath); })) return false;
         } else {
-            paths = PhotoAssetPaths(displayPath, &capturedMembers);
+            paths = PhotoAssetPaths(displayPath, &capturedMembers, !expectedIdentity && !splitExport);
         }
         if (paths.empty()) {
             ShowToast(L"照片配对快照已过时或身份未确认，已取消删除");
             return false;
+        }
+        bool sourceChangeConfirmed = false;
+        if (!splitExport && !expectedIdentity && !requestedMembers) {
+            if (!ConfirmDeleteSourceVersions(displayPath, comparePane, compareRole,
+                    capturedMembers, sourceChangeConfirmed)) {
+                pendingThumbnailDeletePresentation_.reset();
+                return false;
+            }
+            const auto display = std::find_if(capturedMembers.begin(), capturedMembers.end(),
+                [&](const auto& member) { return SamePath(member.first, displayPath); });
+            if (display == capturedMembers.end()) return false;
+            deletionIdentity = display->second;
         }
         const bool presentationMatches = pendingThumbnailDeletePresentation_ &&
             SamePath(pendingThumbnailDeletePresentation_->path, displayPath);
@@ -51371,7 +51501,7 @@ void RefreshUiFeedbackTicker() {
         }
         const bool deletingCurrentNormalPhoto = workspaceMode_ == WorkspaceMode::Normal &&
             SamePath(displayPath, CurrentSourcePath());
-        if (deletingCurrentNormalPhoto && dirty_ && !splitExport) {
+        if (deletingCurrentNormalPhoto && dirty_ && !splitExport && !sourceChangeConfirmed) {
             if (IsChromaMode()) {
                 if (HasPendingChromaAction()) CancelPendingChromaAction();
                 FinishChromaMode();
@@ -51426,7 +51556,7 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (deletingCurrentNormalPhoto) CancelOcr();
-        if (confirm && settings_.confirmDelete) {
+        if (confirm && settings_.confirmDelete && !sourceChangeConfirmed) {
             std::wstring message = paths.size() > 1u
                 ? L"确定将当前 JPG/RAW 照片一起移入回收站吗？\n\n"
                 : L"确定将当前图片移入回收站吗？\n\n";
@@ -51551,9 +51681,6 @@ void RefreshUiFeedbackTicker() {
                         effectPaths.reserve(identitiesAfterBackup.size());
                         for (const auto& expected : identitiesAfterBackup) effectPaths.push_back(expected.first);
                         bool completed = true;
-                        const auto recycleOwnedStage = [](const std::vector<std::wstring>& paths) {
-                            return MovePathsToRecycleBinWithOwner(paths, nullptr);
-                        };
                         FileCommitActivity commitActivity(
                             activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
                         if (!commitActivity.Allowed() || cancelled()) {
@@ -51579,11 +51706,8 @@ void RefreshUiFeedbackTicker() {
                                     }
                                     break;
                                 }
-                                const auto recycled = fasticc::FileCommitTransaction::RecycleSource(
-                                    expected.first, &expected.second,
-                                    [&recycleOwnedStage](const std::wstring& ownedStage) {
-                                        return recycleOwnedStage({ownedStage});
-                                    });
+                                const auto recycled = fasticc::FileCommitTransaction::RecycleNativeSource(
+                                    expected.first, &expected.second, nullptr, cancelled);
                                 const bool recovered = !recycled.recycled && recycled.recoveryPath.empty() &&
                                     fasticc::SameFileIdentityIgnoringChangeTime(expected.second,
                                         QueryFileIdentity(expected.first, false));
@@ -51695,6 +51819,9 @@ void RefreshUiFeedbackTicker() {
         result->deletingCurrentNormalPhoto = result->deletingCurrentNormalPhoto && displayWasRecycled;
         if (result->splitSourceRemoval && result->success && displayWasRecycled)
             result->undoRecord.sessionUndoOnly = AcceptSplitUndoForClose(result->undoRecord, result->splitOutputVersions);
+        else if (!result->splitSourceRemoval && result->success)
+            result->undoRecord.sessionUndoOnly = AcceptNativeRecycleUndoForClose(
+                result->undoRecord, result->paths, result->nativeRecycleVersions);
         PushDeletedAssetUndoRecord(std::move(result->undoRecord));
         if (!result->success && !shuttingDown_.load())
             ShowCenteredMessageBox(hwnd_, result->error.c_str(), L"部分删除完成", MB_OK | MB_ICONWARNING);
@@ -51781,8 +51908,9 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    bool MovePathToRecycleBin(const std::wstring& path) {
-        return MovePathsToRecycleBin(std::vector<std::wstring>{path});
+    bool MovePathToRecycleBin(const std::wstring& path, const FileIdentityRecord& expectedIdentity) {
+        const std::vector<FileIdentityRecord> expectedVersions{expectedIdentity};
+        return MovePathsToRecycleBin(std::vector<std::wstring>{path}, &expectedVersions);
     }
 
     bool SaveImageToChosenPath(
@@ -52509,15 +52637,15 @@ void RefreshUiFeedbackTicker() {
                     result.warning = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
                     FileCommitActivity commitActivity(activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
-                    if (commitActivity.Allowed() && MovePathToRecycleBin(source)) {
+                    if (commitActivity.Allowed() && MovePathToRecycleBin(source, expectedFileIdentity)) {
                         result.sourceRecycledAfterConversion = true;
                         SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
                     } else {
-                        result.warning = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
+                        result.warning = L"格式转换结果已保存；原文件未能移入回收站，原文件或撤销备份已保留";
                     }
                 }
                 if (!result.sourceRecycledAfterConversion && result.warning.empty()) {
-                    result.warning = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
+                    result.warning = L"格式转换结果已保存；原文件未能移入回收站，原文件或撤销备份已保留";
                 }
             }
             if (!saved && !result.backupPath.empty()) {
@@ -53482,13 +53610,13 @@ void RefreshUiFeedbackTicker() {
                     saveStatusWarning_ = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
                     FileCommitActivity commitActivity(activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
-                    sourceRecycled = commitActivity.Allowed() && MovePathToRecycleBin(source);
+                    sourceRecycled = commitActivity.Allowed() && MovePathToRecycleBin(source, expectedSourceIdentity);
                 }
                 if (sourceRecycled) {
                     SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
                     InvalidateCachedPath(source);
                 } else if (!sourceChangedAfterSave) {
-                    saveStatusWarning_ = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
+                    saveStatusWarning_ = L"格式转换结果已保存；原文件未能移入回收站，原文件或撤销备份已保留";
                     if (notifyUser) {
                         ShowCenteredMessageBox(
                             hwnd_,
@@ -58614,8 +58742,8 @@ void StartCustomCompression() {
                     // The final summary reports both files without a failure dialog.
                 } else if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source))) {
                     error = L"压缩文件已生成，但原文件随后发生变化；两份文件均已保留。";
-                } else if (!MovePathToRecycleBin(source)) {
-                    error = L"压缩文件已生成；T05 BLOCKED：原生回收尚未验证，两份文件均已保留。";
+                } else if (!MovePathToRecycleBin(source, backupIdentity)) {
+                    error = L"压缩文件已生成；原文件未能移入回收站，原文件或撤销备份已保留。";
                 } else {
                     sourceRemovedByCommit = true;
                 }

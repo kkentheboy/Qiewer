@@ -1,4 +1,5 @@
 #include "pdf_worker_client_win.h"
+#include "../file_identity.h"
 
 #ifdef _WIN32
 
@@ -19,6 +20,28 @@ namespace {
 constexpr DWORD kPollMilliseconds = 15u;
 constexpr ULONGLONG kResponseTimeoutMilliseconds = 30000u;
 constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
+
+bool DecodeExportIdentity(
+    const ExportIdentityPayload& wire, FileIdentityRecord& identity) noexcept {
+    identity = {};
+    if ((wire.flags & kExportIdentityKnownFlags) == 0u ||
+        (wire.flags & ~kExportIdentityKnownFlags) != 0u ||
+        (wire.flags & (kExportIdentityValid | kExportIdentityStableFileId)) !=
+            (kExportIdentityValid | kExportIdentityStableFileId) ||
+        wire.fileIndex == 0u) {
+        return false;
+    }
+    identity.fileSize = wire.fileSize;
+    identity.fileIndex = wire.fileIndex;
+    identity.changeTime = wire.changeTime;
+    identity.volumeSerialNumber = wire.volumeSerialNumber;
+    identity.lastWrite.dwLowDateTime = wire.lastWriteLow;
+    identity.lastWrite.dwHighDateTime = wire.lastWriteHigh;
+    identity.hasStableFileId = true;
+    identity.hasChangeTime = (wire.flags & kExportIdentityHasChangeTime) != 0u;
+    identity.valid = true;
+    return true;
+}
 
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
@@ -504,6 +527,37 @@ CallStatus PdfWorkerClient::ReadResultLocked(
     return CallStatus::Success;
 }
 
+CallStatus PdfWorkerClient::ReadExportResultLocked(
+    RequestId requestId, std::uint64_t generation,
+    const PdfCancellationProbe& probe, std::wstring& error,
+    FileIdentityRecord& committedIdentity) {
+    committedIdentity = {};
+    fasticc::ipc::MessageHeader header{};
+    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+        return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    if (header.requestId != requestId) {
+        error = L"PDF worker returned a mismatched request id.";
+        return CallStatus::TransportFailed;
+    }
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) != MessageType::ExportResult ||
+        header.payloadSize != sizeof(ExportResultPayload)) {
+        error = L"PDF worker returned an invalid export result payload.";
+        return CallStatus::TransportFailed;
+    }
+    ExportResultPayload payload{};
+    if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), probe, error)) {
+        return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    if (!DecodeExportIdentity(payload.committedIdentity, committedIdentity)) {
+        error = L"PDF worker returned an invalid committed export identity.";
+        committedIdentity = {};
+        return CallStatus::TransportFailed;
+    }
+    return CallStatus::Success;
+}
+
 bool PdfWorkerClient::RetryableTransportFailureLocked(
     CallStatus status, const std::wstring&) const noexcept {
     return status == CallStatus::TransportFailed;
@@ -673,7 +727,7 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
 CallStatus PdfWorkerClient::RenderPngLocked(
     const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
-    std::uint64_t generation) {
+    std::uint64_t generation, FileIdentityRecord* committedIdentity) {
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
@@ -722,7 +776,12 @@ CallStatus PdfWorkerClient::RenderPngLocked(
         PreservePdfExportTemporaryDiagnostic(outputPath, temporaryPath, error, true);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
-    const CallStatus status = ReadResultLocked(id, generation, probe, error);
+    FileIdentityRecord remoteIdentity{};
+    const CallStatus status = ReadExportResultLocked(
+        id, generation, probe, error, remoteIdentity);
+    if (status == CallStatus::Success && committedIdentity) {
+        *committedIdentity = remoteIdentity;
+    }
     if (status != CallStatus::Success) {
         // ReadExact resets for cancellation/timeout; explicit reset here also
         // covers a broken pipe. A normal backend operation error keeps the
@@ -1040,14 +1099,15 @@ CallStatus PdfWorkerClient::RenderPreview(
 CallStatus PdfWorkerClient::RenderPng(
     const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
-    std::uint64_t generation) {
+    std::uint64_t generation, FileIdentityRecord* committedIdentity) {
     std::lock_guard<std::mutex> lock(ioMutex_);
     // A lost export response is publication-ambiguous.  Do not replay a file
     // request automatically; the proxy treats TransportFailed as terminal for
     // export and preserves any unknown worker stages for diagnosis.
     error.clear();
+    if (committedIdentity) *committedIdentity = {};
     const CallStatus status = RenderPngLocked(
-        path, pageIndex, outputPath, targetDpi, error, probe, generation);
+        path, pageIndex, outputPath, targetDpi, error, probe, generation, committedIdentity);
     if (status == CallStatus::TransportFailed) {
         AppendWorkerExitDiagnosticLocked(error);
         ResetWorkerLocked();
@@ -1058,10 +1118,12 @@ CallStatus PdfWorkerClient::RenderPng(
 CallStatus PdfWorkerClient::RenderPng(
     const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error, const std::atomic<bool>* cancel,
-    std::uint64_t generation) {
-    if (!cancel) return RenderPng(path, pageIndex, outputPath, targetDpi, error, PdfCancellationProbe{}, generation);
+    std::uint64_t generation, FileIdentityRecord* committedIdentity) {
+    if (!cancel) return RenderPng(path, pageIndex, outputPath, targetDpi, error,
+        PdfCancellationProbe{}, generation, committedIdentity);
     return RenderPng(path, pageIndex, outputPath, targetDpi, error,
-        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), generation);
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }),
+        generation, committedIdentity);
 }
 
 CallStatus PdfWorkerClient::ExtractTextPages(

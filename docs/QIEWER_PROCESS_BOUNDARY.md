@@ -208,6 +208,13 @@ closing it. `FileCommitTransaction::PublishNew` verifies that identity and
 publishes without replacing a destination. The worker carries the actual inner
 publication identity into the second envelope-to-final `PublishNew`; a fresh
 query of the envelope pathname cannot authorize that second commit.
+The successful export reply carries a fixed-width physical identity from that
+final `PublishNew` result. The host validates the complete response's version,
+request, generation, payload and identity flags before returning the optional
+`FileIdentityRecord`; it never queries the final pathname to manufacture this
+evidence. Failure, cancellation and an incomplete reply leave that output empty.
+The identity describes the published version, not a lease on a path which may
+have changed before response delivery.
 Normal backend failure cleans through the held creator handle. After worker
 termination the host lacks creator evidence and retains unknown siblings with
 diagnostics; a request-derived name alone cannot authorize deletion.
@@ -220,6 +227,21 @@ the actual successful paths/counts. Candidate selection is only a naming hint;
 the transaction refuses a concurrent occupant. Already committed pages survive
 cancellation, stale UI completion and close. Photoshop outputs also retain
 unknown objects rather than recursively cleaning a directory by name or age.
+
+Native recycle is a separate execution boundary in FileCommitTransaction. It
+uses IFileOperation on the approved original path, checks the approved version
+before admission and in PreDeleteItem, requests recycle rather than permanent
+deletion, and records the actual PostDeleteItem result and returned recycle item.
+The user's 2026-10-25 source-change confirmation policy accepts standard Shell
+path-operation semantics; these checks are not an atomic physical-object lock.
+The existing deletion worker owns cancellation and per-member Undo/recovery;
+save/conversion/compression pass their checkpointed expected source versions to
+that same execution adapter. No helper becomes a Session or generation owner.
+The existing controlled GUI test context refuses native Shell execution before
+admission, so normal automated tests cannot modify the system Recycle Bin.
+Explicit independent native probes require the separate system-operation
+authorization prescribed in AGENTS.md. Unknown/partial results retain backups;
+late cancellation cannot erase an already confirmed recycle effect.
 
 ## 7. AI PDFium is a separate boundary
 
@@ -325,7 +347,8 @@ envelope or invalid numeric payload never grants permission to close that
 number as a client-owned resource. This does not establish ownership of a
 handle whose transfer message was never fully delivered.
 
-PDF shared-resource replies use the PDF-specific wire revision 1.1. The worker
+PDF replies use the PDF-specific wire revision 1.2, including the export identity
+response. Shared-resource ownership retains the 1.1 transfer semantics: the worker
 retains its source mapping under ResourceId/LeaseId; only after validating a full
 reply does the host duplicate the worker-local handle into local RAII ownership.
 Image and text consumers release the worker lease after use. Partial/rejected

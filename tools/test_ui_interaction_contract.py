@@ -160,22 +160,23 @@ require('CurrentOperationGate().CanDelete().allowed' in main and
         'state_.fileCommitBusy' in operation_gate,
         'destructive Delete hotkey is not protected by the shared async-source OperationGate')
 
-# Native recycle is one capability projection. Settings keeps the historical
-# value visible but disables the control, while its tooltip reads the same
-# reason source used by other UI surfaces.
+# Native recycle is one capability projection.  The standard Windows path is
+# now available, so the persisted preference remains an ordinary enabled
+# setting; the shared capability query still owns the projection.
 require('#include "operation_gate.h"' in settings and
         'OperationGate::NativeRecycleAvailable()' in settings and
         'SetWindowTextW(state.replaceSourceAfterFormatChange' in settings and
         'L"格式转换后回收原文件"' in settings and
-        'L"格式转换后回收原文件（当前不可用，原文件保留）"' in settings and
         'EnableWindow(state.replaceSourceAfterFormatChange' in settings,
-        'Settings does not label, disable, and retain the unavailable native-recycle preference')
+        'Settings does not project the shared native-recycle capability')
 require('#include "operation_gate.h"' in tooltip_catalog and
-        'OperationGate::NativeRecycleUnavailableReason()' in tooltip_catalog,
-        'Settings recycle tooltip does not use the shared native-recycle capability reason')
+        'OperationGate::NativeRecycleAvailable()' in tooltip_catalog and
+        '仅当保存流程明确要求替换源文件且必须转换格式时' in tooltip_catalog,
+        'Settings recycle tooltip does not use the shared native-recycle capability')
 require('NativeRecycleAvailable' in operation_gate_h and
-        'NativeRecycleUnavailableReason' in operation_gate_h,
-        'OperationGate native-recycle capability declaration is missing')
+        'NativeRecycleUnavailableReason' in operation_gate_h and
+        re.search(r'NativeRecycleAvailable\(\).*?return true;', operation_gate_h, re.S),
+        'OperationGate native-recycle capability declaration is missing or disabled')
 
 # Visual-state semantics: no retired Selection destructive toolbar action remains.
 require('const bool dangerAction = false;' in main,
@@ -620,24 +621,28 @@ require('if (pressed == kSavePromptOverwrite && overwriteAllowed && rememberOver
         'if (pressed == kSavePromptOverwrite && overwriteAllowed) return SaveWriteChoice::Overwrite;' in save_prompt,
         'save prompt does not bind the preference update and overwrite result to the positive overwrite ID')
 
-# U5: cross-format compression treats ordinary source retention as a successful
-# outcome.  A real source-change/recycle failure still owns the warning path,
-# while the unavailable-capability branch must reach the single completion toast.
+# U5: cross-format compression treats native recycle as part of the confirmed
+# commit.  It must recheck the opened source identity immediately before the
+# irreversible Shell action, retain the existing commit/shutdown activity gate,
+# and surface a warning while retaining the source if that action fails.
 compression_compare_summary = block(main, '    void DrawCompressionSummary()',
                                     '    struct CompareEmptyPickerLayout')
 confirm_compression = block(main, '    void ConfirmCompression()',
                             '    std::shared_ptr<DecodedImage> BuildInvertedImage(')
-retention_branch = block(confirm_compression,
-                         'if (!fasticc::OperationGate::NativeRecycleAvailable())',
-                         '} else if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source)))')
+compression_recycle = block(confirm_compression,
+                            'if (SamePath(source, finalPath))',
+                            'if (!committed)')
 require('NativeRecycleAvailable()' in compression_compare_summary and
         '确认后保存新文件，原文件保留' in compression_compare_summary and
         '确认后保存新文件并回收原文件' in compression_compare_summary,
         'compression compare summary does not project the native-recycle disposition')
-require('Source retention is the announced successful outcome.' in retention_branch and
-        'error =' not in retention_branch and
-        'ShowCenteredMessageBox' not in retention_branch,
-        'normal cross-format source retention still enters the error/warning path')
+require('SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression_recycle and
+        'FileCommitActivity' in compression_recycle and
+        ('MovePathToRecycleBin(source, backupIdentity)' in compression_recycle or
+         'FileCommitTransaction::RecycleNativeSource' in compression_recycle) and
+        'sourceRemovedByCommit' in compression_recycle and
+        'error =' in compression_recycle,
+        'cross-format commit does not recheck source identity and use the guarded native recycle path')
 require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);' in confirm_compression and
         'ShowToast(compressionSummary, 6000u);' in confirm_compression,
         'compression completion does not separate real warnings from the single success feedback')

@@ -268,6 +268,16 @@ Copy publication never replaces those source identities; in-place publication
 transfers only the transaction-returned primary identity. All members are checked
 again before the existing delete preparation, without rescanning companions.
 
+Ordinary native deletion retains these same worker, mailbox, Undo and checkpoint
+owners. Changed-source consent updates only the request's captured member versions;
+display/folder versions remain with their existing authorities. FileCommitTransaction
+executes standard Shell original-path recycle with preflight and PreDeleteItem
+checks, without claiming atomic pathname binding. A clean delivered result may
+accept normal-close cleanup only with the returned recycle object's matching
+physical identity/version. The existing checkpoint map retains this acceptance
+across history eviction; Undo revokes it and close protects/rechecks the object.
+Unknown, changed, partial, stale or undelivered results retain recovery copies.
+
 1. Only the Current owner/writer may mutate the state in its row.
 2. A Worker owns execution-local parser/render/cache state only; it never becomes the Session owner.
 3. `GenerationTag` is data. It does not grant permission to increment/invalidate a generation.

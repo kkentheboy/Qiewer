@@ -1304,9 +1304,16 @@ add_test(NAME QiewerTemporaryGroupRuntimeTests COMMAND QiewerTemporaryGroupRunti
 if(WIN32)
     # Native recycle experiments remain opt-in. The registered test exercises
     # CLI admission and path boundaries without touching files or the Shell.
-    add_executable(QiewerRecycleNativeProbe EXCLUDE_FROM_ALL tools/recycle_native_probe.cpp)
+    add_executable(QiewerRecycleNativeProbe EXCLUDE_FROM_ALL
+        tools/recycle_native_probe.cpp
+        src/file_commit_transaction.cpp
+        src/file_identity.cpp
+        src/path_utils.cpp
+        src/atomic_file_writer.cpp
+    )
     target_compile_features(QiewerRecycleNativeProbe PRIVATE cxx_std_17)
     target_compile_definitions(QiewerRecycleNativeProbe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(QiewerRecycleNativeProbe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     if(MSVC)
         target_compile_options(QiewerRecycleNativeProbe PRIVATE /W4 /WX /permissive- /utf-8)
     endif()

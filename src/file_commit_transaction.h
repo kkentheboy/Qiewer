@@ -111,6 +111,26 @@ struct FileCommitRecycleResult {
     bool recycled = false;
     unsigned long errorCode = 0ul;
     std::wstring recoveryPath;
+    // Native Shell recycle evidence.  A nonempty source-path disappearance is
+    // never sufficient: callers may only treat the operation as recycled when
+    // PostDeleteItem reported success and supplied a newly-created recycle
+    // item.  The HRESULTs and display name are diagnostics for that evidence;
+    // the display name is not an authority for restore or cleanup.
+    bool nativePostDeleteCalled = false;
+    bool nativeNewlyCreated = false;
+    unsigned long nativePostDeleteHr = 0x8000FFFFul;
+    unsigned long nativePerformOperationsHr = 0x8000FFFFul;
+    bool nativeOperationsAborted = false;
+    std::wstring nativeRecycleItemDisplayName;
+    // A copy of the exact PIDL returned by PostDeleteItem.  It is result data
+    // only: no COM/Shell ownership is retained and callers must not treat the
+    // bytes as a substitute for the callback's success evidence.
+    std::vector<unsigned char> nativeRecycleItemIdList;
+    // Exact filesystem object returned by PostDeleteItem, when it still has
+    // the approved source's stable identity and content version. Close may
+    // retire an independent Undo checkpoint only while this version survives.
+    std::wstring nativeRecycleFilePath;
+    FileIdentityRecord nativeRecycleFileIdentity{};
     std::wstring error;
 };
 
@@ -198,6 +218,25 @@ public:
         const std::wstring& source,
         const FileIdentityRecord* expectedIdentity,
         const RecoverableRecycleCallback& recoverableRecycleCallback);
+
+    // Recycle the currently authorized object at its original path through
+    // the Windows Shell.  The source is never renamed to a private staging
+    // path, so native Recycle Bin metadata can retain the original name and
+    // directory.  The expected identity is checked before Shell admission and
+    // again from PreDeleteItem; this is a preflight plus callback check, not an
+    // atomic compare-and-swap and it cannot promise a zero-width pathname race
+    // across Shell's own dispatch.  A changed/replaced source is rejected
+    // rather than silently recycling the current pathname occupant.  No
+    // permanent delete or private-trash fallback is performed.  Cancellation
+    // and all incomplete/ambiguous Shell results remain the caller's
+    // Undo/recovery responsibility.  If the caller is already MTA, the
+    // implementation uses one joined STA worker for this call only; it does
+    // not change or uninitialize the caller's COM apartment.
+    static FileCommitRecycleResult RecycleNativeSource(
+        const std::wstring& source,
+        const FileIdentityRecord* expectedIdentity,
+        HWND owner = nullptr,
+        const std::function<bool()>& shouldCancel = {});
 };
 
 } // namespace fasticc

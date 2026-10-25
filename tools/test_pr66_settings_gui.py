@@ -640,9 +640,9 @@ def switch_state(hwnd: int) -> int:
     return int(value or 0)
 
 
-def check_replace_source_unavailable(settings: int, ids: dict[str, int], process,
-                                     deadline: float, label: str) -> None:
-    """Check the retained preference on the General page without invoking it."""
+def check_replace_source_available(settings: int, ids: dict[str, int], process,
+                                   deadline: float, label: str) -> None:
+    """Check the enabled native-recycle preference without invoking it."""
     general_tab = direct_child_for_id(settings, ids["general_tab"])
     post_settings_button(settings, ids["general_tab"], general_tab, process, deadline)
     replace_source = direct_child_for_id(settings, ids["replace_source"])
@@ -654,10 +654,10 @@ def check_replace_source_unavailable(settings: int, ids: dict[str, int], process
         process=process,
         deadline=deadline,
     )
-    if user32.IsWindowEnabled(replace_source):
-        raise AssertionError(f"{label} replace-source switch is enabled while native recycle is unavailable")
+    if not user32.IsWindowEnabled(replace_source):
+        raise AssertionError(f"{label} replace-source switch is disabled while native recycle is available")
     text = window_text(replace_source).strip()
-    if "当前不可用" not in text or "原文件保留" not in text:
+    if text != "格式转换后回收原文件":
         raise AssertionError(f"{label} replace-source label is inaccurate: {text!r}")
     if switch_state(replace_source) != 2:
         raise AssertionError(f"{label} retained replace-source preference is not checked")
@@ -2115,7 +2115,7 @@ def run(exe: Path, artifact_root: Path,
             if initial_replace_disk != "1":
                 raise AssertionError(
                     f"fixture did not load ReplaceSourceAfterFormatChange=1: {initial_replace_disk!r}")
-            check_replace_source_unavailable(settings, ids, process, deadline, "initial")
+            check_replace_source_available(settings, ids, process, deadline, "initial")
 
             # Verify all source-declared native children exist, without reading
             # text from the OCR Secret fields or invoking any immediate action.
@@ -2321,7 +2321,7 @@ def run(exe: Path, artifact_root: Path,
             print("[PASS] RAW/JPG, showModeHelpButton, and retained replace-source Cancel leave isolated INI unchanged")
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
-            check_replace_source_unavailable(settings, ids, process, deadline, "after Cancel")
+            check_replace_source_available(settings, ids, process, deadline, "after Cancel")
             resize_settings(settings, 520, 420, process, deadline)
             check_files_system_layout(settings, ids, process, deadline,
                                        "narrow after Cancel", expected_raw_state=2,
@@ -2371,7 +2371,7 @@ def run(exe: Path, artifact_root: Path,
                     f"Save changed retained ReplaceSourceAfterFormatChange: {saved_replace_disk!r}")
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
-            check_replace_source_unavailable(settings, ids, process, deadline, "after Save")
+            check_replace_source_available(settings, ids, process, deadline, "after Save")
             resize_settings(settings, 520, 420, process, deadline)
             check_files_system_layout(settings, ids, process, deadline,
                                        "narrow after Save", expected_raw_state=1,

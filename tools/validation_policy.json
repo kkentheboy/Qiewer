@@ -33,6 +33,14 @@
   },
   "tooling_tests": [
     {
+      "paths": ["tools/test_file_commit_authority_contract.py"],
+      "tests": ["tools/test_file_commit_authority_contract.py"]
+    },
+    {
+      "paths": ["tools/tests/test_validation_changed_files.ps1"],
+      "tests": ["tools/tests/test_validation_changed_files.ps1"]
+    },
+    {
       "paths": ["tools/test_ai_p0_viewport_export_flicker_contract.py"],
       "tests": ["tools/test_ai_p0_viewport_export_flicker_contract.py"]
     },

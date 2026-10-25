@@ -63,6 +63,20 @@ DWORD TestRenderDelayMilliseconds() noexcept {
 #endif
 }
 
+ExportIdentityPayload EncodeExportIdentity(const FileIdentityRecord& identity) noexcept {
+    ExportIdentityPayload wire{};
+    if (!identity.valid || !identity.hasStableFileId || identity.fileIndex == 0u) return wire;
+    wire.fileSize = identity.fileSize;
+    wire.fileIndex = identity.fileIndex;
+    wire.changeTime = identity.changeTime;
+    wire.volumeSerialNumber = identity.volumeSerialNumber;
+    wire.lastWriteLow = identity.lastWrite.dwLowDateTime;
+    wire.lastWriteHigh = identity.lastWrite.dwHighDateTime;
+    wire.flags = kExportIdentityValid | kExportIdentityStableFileId;
+    if (identity.hasChangeTime) wire.flags |= kExportIdentityHasChangeTime;
+    return wire;
+}
+
 DWORD TestPublishHoldMilliseconds() noexcept {
 #if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
     if (!ControlledPdfTestHooksEnabled()) return 0u;
@@ -394,7 +408,7 @@ private:
         // the response.  It makes the publication-unknown transport path
         // deterministic without changing production behavior.
         if (const DWORD hold = TestPublishHoldMilliseconds(); hold != 0u) Sleep(hold);
-        return SendResult(header);
+        return SendExportResult(header, published.committedIdentity);
     }
 
     bool HandleExtractText(const MessageHeader& header) {
@@ -556,6 +570,20 @@ private:
         response.generation = request.generation;
         response.resourceId = request.resourceId;
         return WriteExact(responseWrite_, &response, sizeof(response));
+    }
+
+    bool SendExportResult(
+        const MessageHeader& request, const FileIdentityRecord& committedIdentity) {
+        const ExportIdentityPayload identity = EncodeExportIdentity(committedIdentity);
+        if ((identity.flags & (kExportIdentityValid | kExportIdentityStableFileId)) !=
+                (kExportIdentityValid | kExportIdentityStableFileId)) {
+            // A successful publication without creator identity is ambiguous;
+            // do not downgrade it to a normal error or invent path evidence.
+            return false;
+        }
+        ExportResultPayload payload{};
+        payload.committedIdentity = identity;
+        return SendPayload(request, MessageType::ExportResult, payload);
     }
 
     bool SendError(const MessageHeader& request, Status status, const std::wstring& rawMessage) {

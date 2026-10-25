@@ -185,7 +185,7 @@ that projection using the current setting (including the legacy companion
 projection when the flag is OFF). It does not replace or change the
 SequenceSession frame catalog/content.
 In this grouped view, current-member operations use its full-scan identity only;
-the existing old-mode paired confirmation and native-recycle refusal remain.
+the existing old-mode paired confirmation and source-version review remain.
 
 Opt-in `QIEWER_PROFILE_UI_RESOURCES` plus verbose UI timings observe brush acquisition, metadata HUD, Toast and the
 shared Lucide draw call. These diagnostic scopes are absent when verbose logging
@@ -423,14 +423,19 @@ Same-thread recursive fallback initialization fails closed instead of
 deadlocking. Native concurrent and reentrant PDF tests remain required
 before T09 is considered fully verified.
 
-Native recycle remains unavailable: ordinary JPG/RAW deletion does not submit
-pathnames to Shell. Existing staging/callback simulations do not establish both
-physical identity and native Recycle Bin Restore naming/location. They cannot
-enable production recycling. The user-authorized Split removal instead uses
+Native recycle uses the approved original path under the user's 2026-10-25
+standard Windows behavior choice. Manual deletion reviews changed or unknown
+source versions before editing/OCR/save/checkpoint side effects; consent updates
+only that local request. FileCommitTransaction checks the approved version before
+Shell admission and in PreDeleteItem. These are not an atomic pathname binding.
+Successful PostDeleteItem with a returned recycle item establishes the effect;
+late cancellation or operation errors retain that effect and recovery obligations.
+Controlled tests refuse real Shell execution, and simulations do not establish
+real Recycle Bin Restore naming/location. The user-authorized Split removal uses
 checkpoint-backed DeleteOwnedFile as described in the current file-commit rules
 below. The shutdown watchdog does not forcibly terminate the host after its
 diagnostic deadline: I/O that remains blocked may delay program exit. Existing
-commit admission and versioned journals do not establish native Restore support.
+commit admission and versioned journals do not establish real-system acceptance.
 
 PSD Save Copy publishes only a new name and rejects existing targets (including
 source aliases). PSD Ctrl+S now rejects adopting a post-publication pathname
@@ -445,8 +450,8 @@ committed output before completion, the checkpoint stays on disk for recovery
 and the stale continuation retires. WebP output cleanup uses a DELETE handle
 that denies shared deletion, compares its identity and marks that same file
 object for deletion; a failed publication never owns the candidate filename.
-Save-triggered deletion retains captured source/member versions but remains
-unavailable while native recycle is disabled. Production Split removal uses the
+Save-triggered deletion retains captured source/member versions and uses the same
+native execution boundary without rescanning companions. Production Split removal uses the
 explicit pre-export choice, the existing delete worker/checkpoint and
 FileCommitTransaction::DeleteOwnedFile. Its DELETE handle denies shared
 writes/deletes and validates the expected object/version; it does not submit an
@@ -1011,6 +1016,11 @@ these facts. After all producers join, close releases only accepted copies whose
 final output is still the captured version, held against writes/deletes while
 the checkpoint and protected mapping are consumed. Missing/foreign maps, busy or
 changed outputs, failed/stale/undelivered results and unresolved deletion recovery stay.
+Clean delivered native deletion may accept the same session-only cleanup when
+PostDeleteItem returns the approved source object's stable filesystem identity
+and version in the Recycle Bin. Close protects and rechecks that returned object
+before retiring the owned backup/map; unknown or changed objects retain recovery.
+History eviction preserves this acceptance and starting Undo revokes it.
 The user-authorized successful Split removal also has session-only Undo. Its exact
 successful UI receipt accepts the captured slice versions in this same checkpoint
 owner; the worker never creates cleanup authority. After all producers join,
@@ -1026,7 +1036,7 @@ removal of its `.qiewer_undo` parent; unrelated contents are never swept.
 Failed Recipe completion may release a checkpoint only when the source still
 matches its captured version. Deleted-asset record retirement releases its
 checkpoints only after every restored target matches its committed identity,
-apart from the explicitly accepted session-only Split normal-close path above;
+apart from the explicitly accepted native-delete/Split normal-close paths above;
 partial preparation, uncertain failure and history eviction retain the maps.
 DeleteUndoCheckpoint requires the captured checkpoint identity and validates the
 mapping through the same protected mapping handle.
@@ -1115,12 +1125,12 @@ and CloseAndTake drains posted-but-undispatched payloads before owner teardown.
 Late producers rejected by a closed mailbox preserve their durable recovery
 records. No transport id creates request or generation authority.
 
-The native recycle adapter currently fails closed with T05 BLOCKED before any
-Shell mutation, per the explicitly selected product boundary. Ordinary, thumbnail,
-Compare and conversion/compression source cleanup retain source files. Split's
-explicit pre-export removal choice instead uses the user-authorized existing
-Undo checkpoint plus identity-bound DeleteOwnedFile; it never enables native
-recycling. Close/Esc/cancel returns before worker/timer/request admission. Complete
+The native recycle adapter uses the source-version review and standard Shell
+semantics described above; it never falls back to permanent deletion. Ordinary,
+thumbnail, Compare and conversion/compression callers retain their existing
+checkpoint and result owners. Split's explicit pre-export removal choice uses
+the existing Undo checkpoint plus identity-bound DeleteOwnedFile, independently
+of native recycling. Close/Esc/cancel returns before worker/timer/request admission. Complete
 nonempty current export is required before submitting its exact source to the
 existing delete worker. Published slice identities are protected against writes
 and replacement until source removal finishes. The existing file-commit admission,
@@ -1141,8 +1151,8 @@ generation change still retires it. Synchronous saves use that same source token
 and post-action authority, retiring on failure and binding thumbnail presentation
 before physical save. Explicit controlled-test callbacks observe validated member
 sets at the post-action boundary; they never enable the native Shell adapter.
-Conversion and
-compression do not attempt known-unavailable source recycling. In-place saves
+Conversion and compression pass their checkpointed expected source versions to
+the same native recycle adapter. In-place saves
 still need source checkpoints; retained-source conversions use the existing
 replacement-only Undo without preparing a pure-recycle checkpoint.
 If a retained-source output is locked during replacement-only Undo, the existing
@@ -1152,8 +1162,8 @@ the snapshot or change the retained source. Each retry revalidates the same
 committed output identity before deletion.
 Empty or incomplete member lists also fail. Project-local callback simulations
 exercise exact-object staging and partial/uncertain outcomes; they do not establish
-native recycle naming/location/Restore behavior. That boundary needs isolated
-system verification before native submission can be enabled.
+native recycle naming/location/Restore behavior. Real-system acceptance remains
+separate and requires the system-operation authorization prescribed in AGENTS.md.
 
 PDF fallback initialization retains its existing per-session mutex/opener state.
 Waiting callers check their own cancellation on bounded wakeups, invoking probes

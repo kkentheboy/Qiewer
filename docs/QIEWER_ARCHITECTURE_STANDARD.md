@@ -151,6 +151,11 @@ owner accepted a clean physical publication. Its existing checkpoint identity
 map carries that acceptance across UI-history eviction. FileCommitTransaction
 protects and verifies the committed output while retiring the owned copy/map;
 failed, stale, undelivered, changed or otherwise unresolved recovery survives.
+Clean delivered native deletes use this same close owner: PostDeleteItem must
+return the selected object's stable filesystem identity and version, and close
+must protect and verify that Recycle Bin object before retiring the private
+backup/map. Undo revokes acceptance; history eviction does not. Only empty
+private directories are removed, while unknown or changed objects keep recovery.
 Ordinary retained backups and diagnostics are available on demand without an
 open-time notification. Proactive recovery notices require a recognized
 interrupted transaction, verified recovery identities and a confirmed missing
@@ -210,8 +215,15 @@ See `docs/QIEWER_DOCUMENT_MODEL.md`.
 ## 7. Process boundary
 
 Native recycle availability is a read-only capability of the existing
-OperationGate policy. DeletePhotoAsset rejects an unavailable capability before
-dirty/tool/OCR, save, checkpoint or worker side effects. DeleteSource transports
+OperationGate policy. Manual Delete compares the accepted image/pane or folder
+snapshot with the current file versions before dirty/tool/OCR, save, checkpoint
+or worker side effects. A changed or unknown reference requires explicit review
+of the disk's current files; cancellation leaves the existing owners unchanged.
+Only that request's local member versions change after consent. The user's
+2026-10-25 decision uses standard Windows original-path recycle with preflight
+and PreDeleteItem checks, rather than an atomic physical-object/CAS guarantee.
+FileCommitTransaction executes it; existing delete Undo and recovery retain
+checkpoint ownership. DeleteSource transports
 the originally captured member identities in EditCommitPostAction; only a trusted
 in-place transaction result may replace the primary source identity. RecipeSaveRuntime
 and the existing post-action authority retain request/currentness ownership.
@@ -249,7 +261,7 @@ load path. The single-line format HUD is a switch button only for a proven pair;
 JPG is the initial representative and an accepted switch shares the RAW/JPG
 choice across live viewer hosts until their last handle closes. Current-member
 operations retain source identity and transaction/
-recovery checks, including the native-recycle T05 refusal.
+recovery checks, including manual-delete change review and native-recycle evidence.
 
 ## 8. Color authority and fast-path protection
 

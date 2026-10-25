@@ -8,6 +8,8 @@ were already bundled for the running-image actions.
 `banknote-x.svg`, `stamp.svg`, and `copy-plus.svg` use that same commit for
 the editor's Mask, Annotation, and Save Copy actions.
 `search.svg` uses that same commit for the editor's Fit action.
+`table-of-contents.svg` and `square-pen.svg` provide toolbar icons for the
+Tools and Edit buttons.
 
 Keep the ISC and Feather MIT notices in `LICENSE` with redistributed assets.
 The checked-in `paths.inc` is derived from the SVGs by

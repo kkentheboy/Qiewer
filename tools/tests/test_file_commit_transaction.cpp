@@ -233,6 +233,34 @@ bool InterruptChildAtEvent(
 } // namespace
 
 int RunTransactionParentTest() {
+    // Native recycle admission must reject invalid input and an already
+    // cancelled request before opening a path, initializing COM, or invoking
+    // any Shell operation.  These checks are intentionally non-destructive;
+    // the real native recycle round-trip remains an explicit manual probe.
+    const auto invalidNativeRecycle = fasticc::FileCommitTransaction::RecycleNativeSource(
+        L"", nullptr);
+    assert(!invalidNativeRecycle.recycled);
+    assert(invalidNativeRecycle.errorCode == ERROR_INVALID_PARAMETER);
+    fasticc::FileIdentityRecord nativeCancelledIdentity{};
+    nativeCancelledIdentity.valid = true;
+    nativeCancelledIdentity.hasStableFileId = true;
+    nativeCancelledIdentity.volumeSerialNumber = 1u;
+    nativeCancelledIdentity.fileIndex = 1u;
+    const auto cancelledNativeRecycle = fasticc::FileCommitTransaction::RecycleNativeSource(
+        L"unused-native-recycle-admission-path.bin", &nativeCancelledIdentity, nullptr,
+        []() { return true; });
+    assert(!cancelledNativeRecycle.recycled);
+    assert(cancelledNativeRecycle.errorCode == ERROR_CANCELLED);
+    assert(cancelledNativeRecycle.recoveryPath.empty());
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        const auto controlledNativeRecycle = fasticc::FileCommitTransaction::RecycleNativeSource(
+            L"unused-native-recycle-controlled-path.bin", &nativeCancelledIdentity);
+        assert(!controlledNativeRecycle.recycled);
+        assert(controlledNativeRecycle.errorCode == ERROR_NOT_SUPPORTED);
+        assert(controlledNativeRecycle.recoveryPath.empty());
+    }
+
     // Keep all test-created files under this checkout's ignored output tree.
     // CTest starts from build/, while direct execution commonly starts from
     // the project root; normalize both cases before creating the per-run leaf.

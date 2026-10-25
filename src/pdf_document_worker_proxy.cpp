@@ -410,15 +410,8 @@ bool PdfDocumentSession::RenderPng(
         return fallback->RenderPng(
             pageIndex, outputPath, targetDpi, error, probe, committedIdentity);
     }
-    // Only the concrete backend can supply creator evidence. Reject this
-    // unsupported request before starting a remote side effect, rather than
-    // reporting failure after a successfully published file.
-    if (committedIdentity) {
-        error = L"远程 PDF 导出不支持返回提交对象身份，未执行导出";
-        return false;
-    }
     const CallStatus remote = PdfWorkerClient::Shared().RenderPng(
-        impl_->path, pageIndex, outputPath, targetDpi, error, probe, 0u);
+        impl_->path, pageIndex, outputPath, targetDpi, error, probe, 0u, committedIdentity);
     if (remote == CallStatus::Success) {
         return true;
     }
