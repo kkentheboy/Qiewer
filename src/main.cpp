@@ -38914,11 +38914,7 @@ void RefreshUiFeedbackTicker() {
     void EndPdfPageScrub(bool commit) {
         if (!pdfPageScrubbing_) return;
         pdfPageScrubbing_ = false;
-        if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::PdfPageScrub) {
-            EndPointerInteraction();
-        } else if (GetCapture() == hwnd_) {
-            ReleaseCapture();
-        }
+        if (GetCapture() == hwnd_) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 
         const std::uint32_t finalPage = commit ? pdfPageScrubTargetPage_ : pdfPageScrubInitialPage_;

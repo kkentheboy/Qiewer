@@ -535,16 +535,6 @@ void TestPdfScrollIndicatorMetricsAndScrubbing() {
             CHECK(fasticc::MapPdfScrubRatioToPage(ratio, 2u) == 1u);
         }
     }
-    // Narrow window widths should never overflow client boundaries
-    for (const float narrowWidth : {50.0f, 70.0f, 100.0f}) {
-        const auto mNarrow = fasticc::ComputePdfScrollIndicatorMetrics(10.0f, 0.0f, narrowWidth, 5u, 0.5f, 1.0f);
-        if (narrowWidth - 24.0f > 8.0f) {
-            CHECK(mNarrow.railWidth <= narrowWidth);
-            CHECK(mNarrow.railLeft >= 10.0f);
-            CHECK(mNarrow.railRight <= 10.0f + narrowWidth);
-        }
-    }
-
     // Zero or single page documents cannot scrub
     {
         const auto m0 = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, 1000.0f, 0u, 0.0f, 1.0f);

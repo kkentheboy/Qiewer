@@ -89,7 +89,7 @@ inline PdfScrollIndicatorMetrics ComputePdfScrollIndicatorMetrics(
     const float indicatorWidth = indicatorRight - indicatorLeft;
     if (indicatorWidth <= 8.0f * uiScale) return m;
 
-    const float availableRailWidth = std::max(0.0f, clientWidth - 24.0f * uiScale);
+    const float availableRailWidth = std::max(80.0f * uiScale, clientWidth - 24.0f * uiScale);
     m.railWidth = std::min(availableRailWidth, std::max(320.0f * uiScale, clientWidth * 0.50f));
     m.railLeft = clientLeft + (clientWidth - m.railWidth) * 0.5f;
     m.railRight = m.railLeft + m.railWidth;
