@@ -26,13 +26,16 @@ enum class MessageType : std::uint16_t {
     BlobReady = 0x0284,
     SearchResult = 0x0285,
     BoolResult = 0x0286,
+    ExportResult = 0x0287,
     Error = 0x028f,
 };
 
 // PDF transport has an independent wire revision.  Keep the shared process
 // contract version untouched: an older PDF worker must reject the first
-// request instead of interpreting a worker-local handle as a host handle.
-constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 1u);
+// request instead of interpreting a worker-local handle as a host handle.  The
+// export identity response is the 1.2 PDF-local revision (1.1 carried the
+// shared-resource reply changes).
+constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 2u);
 constexpr ProtocolVersion kPdfProtocolVersion{kProtocolMajor, kPdfProtocolMinor};
 
 enum class Status : std::uint32_t {
@@ -110,6 +113,27 @@ struct SearchGeometryRecord final {
     float bottom = 0.0f;
 };
 struct BoolResultPayload final { std::uint8_t value = 0u; std::uint8_t reserved[7]{}; };
+// This is deliberately a fixed-width projection of FileIdentityRecord.  It
+// carries no LogicalPathKey or pathname; the worker's committed object is the
+// sole source, and a host must never rebuild it by querying the final path.
+struct ExportIdentityPayload final {
+    std::uint64_t fileSize = 0u;
+    std::uint64_t fileIndex = 0u;
+    std::int64_t changeTime = 0;
+    std::uint32_t volumeSerialNumber = 0u;
+    std::uint32_t lastWriteLow = 0u;
+    std::uint32_t lastWriteHigh = 0u;
+    std::uint32_t flags = 0u;
+};
+struct ExportResultPayload final {
+    ExportIdentityPayload committedIdentity{};
+};
+
+constexpr std::uint32_t kExportIdentityValid = 1u << 0u;
+constexpr std::uint32_t kExportIdentityStableFileId = 1u << 1u;
+constexpr std::uint32_t kExportIdentityHasChangeTime = 1u << 2u;
+constexpr std::uint32_t kExportIdentityKnownFlags =
+    kExportIdentityValid | kExportIdentityStableFileId | kExportIdentityHasChangeTime;
 
 static_assert(std::is_trivially_copyable_v<PathPayload>);
 static_assert(std::is_trivially_copyable_v<PagePayload>);
@@ -125,6 +149,12 @@ static_assert(std::is_trivially_copyable_v<ResourceReleasePayload>);
 static_assert(std::is_trivially_copyable_v<SearchResultPayload>);
 static_assert(std::is_trivially_copyable_v<SearchGeometryRecord>);
 static_assert(std::is_trivially_copyable_v<BoolResultPayload>);
+static_assert(sizeof(ExportIdentityPayload) == 40u);
+static_assert(sizeof(ExportResultPayload) == sizeof(ExportIdentityPayload));
+static_assert(std::is_standard_layout_v<ExportIdentityPayload> &&
+    std::is_trivially_copyable_v<ExportIdentityPayload>);
+static_assert(std::is_standard_layout_v<ExportResultPayload> &&
+    std::is_trivially_copyable_v<ExportResultPayload>);
 
 constexpr fasticc::ipc::MessageType WireType(MessageType type) noexcept {
     return static_cast<fasticc::ipc::MessageType>(static_cast<std::uint16_t>(type));
@@ -140,7 +170,8 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::CrashProbe: case MessageType::ReleaseResource:
     case MessageType::Result: case MessageType::OpenResult:
     case MessageType::DescriptorResult: case MessageType::SurfaceReady: case MessageType::BlobReady:
-    case MessageType::SearchResult: case MessageType::BoolResult: case MessageType::Error:
+    case MessageType::SearchResult: case MessageType::BoolResult:
+    case MessageType::ExportResult: case MessageType::Error:
         return true;
     default: return false;
     }

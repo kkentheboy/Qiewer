@@ -192,10 +192,14 @@ existing validation aggregate before non-soak CTest. Installer scope invokes
 the effective-source checks and actual formal Inno compilation; missing compiler
 or package inputs cannot be reported as completed validation.
 
-Unavailable native recycle is projected from OperationGate into delete commands,
-settings and Split. Delete refusal precedes dirty/tool/OCR/save/task effects.
-Settings preserve their historical preference while projecting it as unavailable;
-source retention and successful output publication are reported independently.
+Native recycle capability is projected from OperationGate into delete commands
+and settings, preserving the persisted preference. Manual deletion reviews changed
+or unknown source versions before dirty/tool/OCR/save/task effects. Execution uses
+standard original-path Shell semantics with version preflight and PreDeleteItem,
+without claiming atomic physical-object binding. Split keeps its separately
+authorized checkpoint-backed removal. Source retention and successful output
+publication are reported independently; real-system acceptance is separate from
+controlled tests and requires AGENTS.md system-operation authorization.
 
 `tools/validation_policy.json` remains the machine authority for validation
 classification and soak scope; `tools/run_validation.ps1` is the execution entry.

@@ -105,8 +105,8 @@ public:
     bool RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
         std::uint32_t targetDpi, std::wstring& error,
         const PdfCancellationProbe& probe,
-        // Concrete worker backends use this to bind the outer envelope to
-        // the object actually published; a remote proxy cannot return it.
+        // Both backends return the identity captured by the final transaction;
+        // the remote proxy transports it without querying the output pathname.
         FileIdentityRecord* committedIdentity = nullptr);
     bool RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
         std::uint32_t targetDpi, std::wstring& error,

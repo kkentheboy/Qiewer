@@ -71,13 +71,16 @@ need(confirm_export.index("ChooseSplitExportSource(sourcePath)") < confirm_expor
      "PrepareDeletedAssetUndoRecord" in main and "CanRemoveSplitSource" in main and
      "DeletePhotoAsset(exported.sourcePath" in ui,
      "Split must choose before publication, cancel without task admission, and use identity-bound removal with existing Undo")
-need("NativeRecycleAvailable" not in split_completion and
-     "RecycleSplitSource(sourcePath, sourceIdentity, {})" not in split_completion and
-     "if (!adapter)" in ui,
-     "Split completion must retain the adapter-backed recycle simulation without enabling native recycle")
+need("if (result->removeSourceAfterExport)" in split_completion and
+     "RemoveSplitSourceAndOpen(*result)" in split_completion and
+     "CanRemoveSplitSource" in main and
+     "if (splitRemoval)" in main and
+     "FileCommitTransaction::DeleteOwnedFile(expected.first, expected.second)" in main,
+     "Split removal must retain its identity-bound checkpoint/Undo path independently of native recycle")
 need("NativeRecycleAvailable" in operation_gate and
+     "return true;" in operation_gate and
      "NativeRecycleUnavailableReason" in operation_gate,
-     "OperationGate does not declare the shared native recycle capability")
+     "OperationGate does not declare the enabled shared native recycle capability")
 need("detection_.boundaries, 0" in preview_rects and
      "detection_.boundaries, safetyInset" in export_rects and
      "const int inset = std::max(0, safetyInset);" in build_rects and

@@ -6,6 +6,10 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shobjidl_core.h>
+#include <shlobj.h>
+
+#include "../src/file_commit_transaction.h"
+#include "../src/file_identity.h"
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -15,6 +19,7 @@
 #include <cstddef>
 #include <clocale>
 #include <cwchar>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -40,6 +45,7 @@ enum class Mode {
     None,
     Hold,
     Stage,
+    NativeRoundtrip,
 };
 
 struct Options {
@@ -547,12 +553,30 @@ void PrintUsage() {
         << L"  recycle_native_probe.exe --plan [--hold|--stage] [fixture]\n"
         << L"  recycle_native_probe.exe --hold <project fixture path>\n"
         << L"  recycle_native_probe.exe --execute --hold <project fixture path>\n"
+        << L"  recycle_native_probe.exe --native-roundtrip\n"
+        << L"  recycle_native_probe.exe --execute --native-roundtrip\n"
         << L"  recycle_native_probe.exe --stage <project fixture path>\n\n"
-        << L"只有 --execute --hold 才会调用 IFileOperation；stage 永不执行。\n"
+        << L"只有显式 --execute 才会创建副本并调用 Shell；stage 永不执行。\n"
+        << L"native-roundtrip 使用 production FileCommitTransaction 原生回收接口；\n"
+        << L"不会枚举回收站、直接写入 $I 文件或自动处理其他回收项目。\n"
         << L"允许的 fixture：tools\\test_assets\\jpeg_exif\\left01.jpg\n";
 }
 
 void PrintPlan(Mode mode, const std::wstring& fixtureArgument) {
+    if (mode == Mode::NativeRoundtrip) {
+        std::wcout
+            << L"原生回收/还原计划（本次仅展示，不创建文件、不调用 Shell）：\n"
+            << L"命令：recycle_native_probe.exe --execute --native-roundtrip\n"
+            << L"读取：项目内 tools/test_assets/jpeg_exif/left01.jpg，不修改该样本。\n"
+            << L"写入：独占新建 test_artifacts/recycle-native-probe/run-<GUID>/left01.jpg。\n"
+            << L"执行：同一 production RecycleNativeSource 回收该副本，再仅对其回调返回\n"
+            << L"      的确切回收项调用 Windows 原生 undelete，核对原路径/身份/原字节。\n"
+            << L"边界：不枚举或清空回收站，不永久删除，不写注册表，不操作用户原图，\n"
+            << L"      不覆盖已有还原目标；保留本轮副本和日志。\n"
+            << L"回滚：正常执行后副本已还原；还原失败时保留确切回收项，供人工原生还原。\n"
+            << L"本执行涉及系统回收站，须获得项目规定的授权及再次确认。\n";
+        return;
+    }
     std::wcout
         << L"实验计划（本次只输出计划，不创建文件、不调用 Shell、不接触回收站）：\n"
         << L"目的：验证持有 DELETE + FILE_SHARE_READ 句柄时，IFileOperation(DeleteItem) 的\n"
@@ -572,6 +596,13 @@ void PrintPlan(Mode mode, const std::wstring& fixtureArgument) {
     } else if (mode == Mode::Hold) {
         std::wcout
             << L"hold：需要显式追加 --execute 才创建副本并调用静默 IFileOperation。\n";
+    } else if (mode == Mode::NativeRoundtrip) {
+        std::wcout
+            << L"native-roundtrip：仅 --execute 才会复制项目 JPEG 副本并调用\n"
+            << L"       production FileCommitTransaction::RecycleNativeSource。\n"
+            << L"       回收项由 PostDeleteItem 提供；不会枚举/操作其他回收项目，\n"
+            << L"       也不会直接写入 $I。当前 probe 不自动执行 Restore，\n"
+            << L"       仅输出确切 Shell item，供人工对该 item 执行原生 Restore。\n";
     } else {
         std::wcout
             << L"执行命令（审阅后由主 agent 串行运行）：\n"
@@ -656,6 +687,183 @@ int RunHold(const std::wstring& fixtureArgument) {
         : 0;
 }
 
+bool ValidReturnedIdList(const std::vector<unsigned char>& bytes) {
+    std::size_t offset = 0u;
+    while (offset + sizeof(USHORT) <= bytes.size()) {
+        USHORT length = 0u;
+        std::memcpy(&length, bytes.data() + offset, sizeof(length));
+        if (length == 0u) return offset + sizeof(length) == bytes.size();
+        if (length < sizeof(length) || length > bytes.size() - offset) return false;
+        offset += length;
+    }
+    return false;
+}
+
+HRESULT RestoreReturnedItem(const std::vector<unsigned char>& bytes) {
+    // Only the exact PIDL returned by this invocation's PostDeleteItem is
+    // eligible. No enumeration of the user's Recycle Bin is performed.
+    if (!ValidReturnedIdList(bytes)) return E_INVALIDARG;
+    const auto* absolute = reinterpret_cast<PCIDLIST_ABSOLUTE>(bytes.data());
+    IShellFolder* parent = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    HRESULT hr = SHBindToParent(absolute, IID_PPV_ARGS(&parent), &child);
+    if (FAILED(hr)) return hr;
+    IContextMenu* context = nullptr;
+    hr = parent->GetUIObjectOf(nullptr, 1u, &child, IID_IContextMenu, nullptr,
+        reinterpret_cast<void**>(&context));
+    parent->Release();
+    if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_NOINTERFACE;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) { context->Release(); return HRESULT_FROM_WIN32(GetLastError()); }
+    hr = context->QueryContextMenu(menu, 0u, 1u, 0x1000u, CMF_NORMAL);
+    UINT restoreOffset = 0u;
+    bool found = false;
+    if (SUCCEEDED(hr)) {
+        const UINT count = LOWORD(hr);
+        for (UINT offset = 0u; offset < count; ++offset) {
+            char verb[256]{};
+            if (SUCCEEDED(context->GetCommandString(offset, GCS_VERBA, nullptr,
+                    verb, static_cast<UINT>(std::size(verb)))) &&
+                std::strcmp(verb, "undelete") == 0) {
+                restoreOffset = offset;
+                found = true;
+                break;
+            }
+        }
+        if (!found) hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    }
+    DestroyMenu(menu);
+    if (found) {
+        CMINVOKECOMMANDINFOEX invoke{};
+        invoke.cbSize = sizeof(invoke);
+        invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI;
+        invoke.lpVerb = MAKEINTRESOURCEA(restoreOffset);
+        invoke.lpVerbW = MAKEINTRESOURCEW(restoreOffset);
+        invoke.nShow = SW_HIDE;
+        hr = context->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
+    }
+    context->Release();
+    return hr;
+}
+
+bool SameFileBytes(const std::wstring& left, const std::wstring& right) {
+    ScopedHandle a(CreateFileW(left.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    ScopedHandle b(CreateFileW(right.c_str(), GENERIC_READ, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!a.valid() || !b.valid()) return false;
+    unsigned char first[16384]{};
+    unsigned char second[16384]{};
+    for (;;) {
+        DWORD firstBytes = 0u, secondBytes = 0u;
+        if (!ReadFile(a.get(), first, sizeof(first), &firstBytes, nullptr) ||
+            !ReadFile(b.get(), second, sizeof(second), &secondBytes, nullptr) ||
+            firstBytes != secondBytes) return false;
+        if (firstBytes == 0u) return true;
+        if (std::memcmp(first, second, firstBytes) != 0) return false;
+    }
+}
+
+int RunNativeRoundtrip() {
+    const std::wstring root = FindProjectRoot();
+    if (root.empty()) {
+        std::wcerr << L"找不到 Qiewer 项目根目录。\n";
+        return kExecutionError;
+    }
+
+    std::wstring fixture;
+    std::wstring error;
+    if (!ValidateFixturePath(root, std::wstring{}, fixture, error)) {
+        std::wcerr << error << L"\n";
+        return kUsageError;
+    }
+
+    RunPaths paths;
+    if (!CreateOwnedFixtureCopy(root, fixture, paths, error)) {
+        std::wcerr << error << L"\n";
+        return kExecutionError;
+    }
+
+    const fasticc::FileIdentityRecord expected =
+        fasticc::QueryFileIdentity(paths.copy, false);
+    if (!expected.valid || !expected.hasStableFileId) {
+        std::wcerr << L"无法为本轮副本取得稳定身份，未调用原生回收。\n"
+                   << L"owned_copy=" << paths.copy << L"\n";
+        return kExecutionError;
+    }
+
+    std::wcout << L"project_root=" << paths.root << L"\n"
+               << L"fixture=" << paths.fixture << L"\n"
+               << L"owned_run_directory=" << paths.runDirectory << L"\n"
+               << L"owned_copy=" << paths.copy << L"\n"
+               << L"expected_original_path=" << paths.copy << L"\n";
+
+    const auto result = fasticc::FileCommitTransaction::RecycleNativeSource(
+        paths.copy, &expected, nullptr);
+    std::wcout << L"recycled=" << (result.recycled ? L"true" : L"false") << L"\n"
+               << L"error_code=" << result.errorCode << L"\n"
+               << L"native_post_delete_called="
+               << (result.nativePostDeleteCalled ? L"true" : L"false") << L"\n"
+               << L"native_post_delete_hr="
+               << FormatHresult(static_cast<HRESULT>(result.nativePostDeleteHr)) << L"\n"
+               << L"native_newly_created="
+               << (result.nativeNewlyCreated ? L"true" : L"false") << L"\n"
+               << L"native_perform_operations_hr="
+               << FormatHresult(static_cast<HRESULT>(result.nativePerformOperationsHr)) << L"\n"
+               << L"native_operations_aborted="
+               << (result.nativeOperationsAborted ? L"true" : L"false") << L"\n"
+               << L"native_recycle_item="
+               << (result.nativeRecycleItemDisplayName.empty()
+                   ? L"(display name unavailable)" : result.nativeRecycleItemDisplayName)
+               << L"\n"
+               << L"native_recycle_item_idlist_bytes="
+               << result.nativeRecycleItemIdList.size() << L"\n"
+               << L"source_exists_after="
+               << (GetFileAttributesW(paths.copy.c_str()) != INVALID_FILE_ATTRIBUTES
+                   ? L"true" : L"false") << L"\n";
+    if (!result.error.empty()) std::wcout << L"diagnostic=" << result.error << L"\n";
+
+    if (!result.recycled) {
+        std::wcout << L"未确认原生回收；本轮副本不执行 Restore。\n";
+        return kExecutionError;
+    }
+
+    // The original slot belongs exclusively to this newly-created run. A
+    // competing occupant is never overwritten or removed by this probe.
+    SetLastError(ERROR_SUCCESS);
+    const DWORD afterRecycle = GetFileAttributesW(paths.copy.c_str());
+    const DWORD missingError = GetLastError();
+    if (afterRecycle != INVALID_FILE_ATTRIBUTES ||
+        (missingError != ERROR_FILE_NOT_FOUND && missingError != ERROR_PATH_NOT_FOUND)) {
+        std::wcout << L"native_restore=refused_original_slot_unavailable\n";
+        return kExecutionError;
+    }
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) {
+        std::wcout << L"native_restore_com=" << FormatHresult(com) << L"\n";
+        return kExecutionError;
+    }
+    const HRESULT restore = RestoreReturnedItem(result.nativeRecycleItemIdList);
+    CoUninitialize();
+    std::wcout << L"native_restore_hr=" << FormatHresult(restore) << L"\n";
+    if (FAILED(restore)) {
+        std::wcout << L"native_restore=failed_item_retained_for_manual_restore\n";
+        return kExecutionError;
+    }
+    const ULONGLONG deadline = GetTickCount64() + 15000u;
+    while (GetTickCount64() < deadline &&
+        GetFileAttributesW(paths.copy.c_str()) == INVALID_FILE_ATTRIBUTES) Sleep(20u);
+    const auto restored = fasticc::QueryFileIdentity(paths.copy, false);
+    const bool identityMatches = fasticc::SameFileIdentityIgnoringChangeTime(expected, restored);
+    const bool bytesMatch = SameFileBytes(paths.copy, paths.fixture);
+    std::wcout << L"restored_original_path=" << paths.copy << L"\n"
+        << L"restored_identity_matches=" << (identityMatches ? L"true" : L"false") << L"\n"
+        << L"restored_bytes_match=" << (bytesMatch ? L"true" : L"false") << L"\n"
+        << L"native_restore=" << (identityMatches && bytesMatch ? L"passed" : L"unconfirmed") << L"\n"
+        << L"本轮副本及目录保留；未清空回收站、未修改其他项目。\n";
+    return identityMatches && bytesMatch ? 0 : kExecutionError;
+}
+
 bool ParseOptions(int argc, wchar_t** argv, Options& options, std::wstring& error) {
     for (int index = 1; index < argc; ++index) {
         const std::wstring argument(argv[index]);
@@ -665,6 +873,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options, std::wstring& erro
             options.plan = true;
         } else if (argument == L"--execute") {
             options.execute = true;
+        } else if (argument == L"--native-roundtrip") {
+            if (options.mode != Mode::None) {
+                error = L"native-roundtrip 不能与其他执行模式同时使用。";
+                return false;
+            }
+            options.mode = Mode::NativeRoundtrip;
         } else if (argument == L"--hold" || argument == L"--stage") {
             if (options.mode != Mode::None) {
                 error = L"--hold 和 --stage 只能选择一个。";
@@ -717,8 +931,11 @@ int RunSelfTest() {
         !parses({L"probe", L"--execute"}, false, false) ||
         !parses({L"probe", L"--plan"}, true, false) ||
         !parses({L"probe", L"--hold", kFixtureRelativePath}, true, false) ||
+        !parses({L"probe", L"--native-roundtrip"}, true, false) ||
+        !parses({L"probe", L"--execute", L"--native-roundtrip"}, true, true) ||
         !parses({L"probe", L"--plan", L"--execute"}, false, false) ||
         !parses({L"probe", L"--hold"}, false, false) ||
+        !parses({L"probe", L"--native-roundtrip", kFixtureRelativePath}, false, false) ||
         !parses({L"probe", L"--hold", kFixtureRelativePath,
             L"--stage", kFixtureRelativePath}, false, false) ||
         !parses({L"probe", L"--self-test", L"--execute"}, false, false) ||
@@ -752,6 +969,14 @@ int wmain(int argc, wchar_t** argv) {
         PrintPlan(Mode::Stage, options.fixtureArgument);
         std::wcout << L"stage 模式当前不支持执行；未读取 fixture，未创建副本。\n";
         return options.execute ? kUnsupportedMode : 0;
+    }
+
+    if (options.mode == Mode::NativeRoundtrip) {
+        if (!options.execute) {
+            PrintPlan(Mode::NativeRoundtrip, {});
+            return 0;
+        }
+        return RunNativeRoundtrip();
     }
 
     if (!options.execute) {

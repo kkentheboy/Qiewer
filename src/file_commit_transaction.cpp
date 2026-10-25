@@ -2,6 +2,16 @@
 
 #include <windows.h>
 #include <aclapi.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj_core.h>
+#include <shobjidl_core.h>
+
+#if defined(_MSC_VER)
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "uuid.lib")
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -10,9 +20,12 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <iomanip>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <sstream>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -74,6 +87,262 @@ std::wstring UniqueBackupLeaf() {
 std::wstring Win32ErrorText(const wchar_t* prefix, DWORD error) {
     return std::wstring(prefix) + std::to_wstring(error);
 }
+
+std::wstring HresultText(const wchar_t* prefix, HRESULT hr) {
+    std::wostringstream text;
+    text << (prefix ? prefix : L"") << L"0x" << std::uppercase << std::hex
+         << std::setw(8) << std::setfill(L'0')
+         << static_cast<unsigned long>(hr);
+    return text.str();
+}
+
+bool CancellationRequested(
+    const std::function<bool()>& shouldCancel) noexcept {
+    try {
+        return shouldCancel && shouldCancel();
+    } catch (...) {
+        return true;
+    }
+}
+
+class NativeRecycleProgressSink final : public IFileOperationProgressSink {
+public:
+    NativeRecycleProgressSink(
+        const std::wstring& source,
+        const FileIdentityRecord& expectedIdentity,
+        const std::function<bool()>& shouldCancel) noexcept
+        : source_(source), expectedIdentity_(expectedIdentity),
+          shouldCancel_(shouldCancel) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(
+        REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IFileOperationProgressSink) {
+            *object = static_cast<IFileOperationProgressSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&references_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG count = static_cast<ULONG>(InterlockedDecrement(&references_));
+        if (count == 0u) delete this;
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT result) override {
+        finishHr_ = result;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreRenameItem(
+        DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PostRenameItem(
+        DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PreMoveItem(
+        DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PostMoveItem(
+        DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreCopyItem(
+        DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PostCopyItem(
+        DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(
+        DWORD flags, IShellItem* item) override {
+        // FOFX_RECYCLEONDELETE asks the Shell to recycle, but the callback's
+        // transfer flags are the only per-item evidence that the actual
+        // ITransferSource path still permits recycle.  Refuse a callback that
+        // would take the permanent-delete branch even if the outer operation
+        // flags were configured correctly.
+        if ((flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) == 0u) {
+            permanentDeleteBranch_ = true;
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        if (CancellationRequested(shouldCancel_)) {
+            cancelled_ = true;
+            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
+
+        if (!item) {
+            identityMismatch_ = true;
+            return E_INVALIDARG;
+        }
+
+        PWSTR callbackPath = nullptr;
+        const HRESULT pathHr = item->GetDisplayName(SIGDN_FILESYSPATH, &callbackPath);
+        if (FAILED(pathHr) || !callbackPath || !*callbackPath) {
+            if (callbackPath) CoTaskMemFree(callbackPath);
+            identityMismatch_ = true;
+            return FAILED(pathHr) ? pathHr : E_INVALIDARG;
+        }
+        std::wstring callbackPathValue;
+        try {
+            callbackPathValue.assign(callbackPath);
+        } catch (...) {
+            CoTaskMemFree(callbackPath);
+            identityMismatch_ = true;
+            return E_OUTOFMEMORY;
+        }
+        CoTaskMemFree(callbackPath);
+
+        // Validate the item supplied by Shell, not only the original source
+        // pathname.  A source-path query alone can follow a pathname swap and
+        // therefore cannot establish that psiItem is the authorized object.
+        const FileIdentityRecord callbackIdentity =
+            QueryFileIdentity(callbackPathValue, false);
+        if (!MatchesStableIdentity(expectedIdentity_, callbackIdentity) ||
+            !SameFileIdentity(expectedIdentity_, callbackIdentity)) {
+            identityMismatch_ = true;
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        const FileIdentityRecord current = QueryFileIdentity(source_, false);
+        if (!MatchesStableIdentity(expectedIdentity_, current) ||
+            !SameFileIdentity(expectedIdentity_, current)) {
+            identityMismatch_ = true;
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(
+        DWORD, IShellItem*, HRESULT result, IShellItem* newlyCreated) override {
+        postDeleteCalled_ = true;
+        postDeleteHr_ = result;
+        newlyCreated_ = newlyCreated != nullptr;
+        if (newlyCreated) {
+            CaptureDisplayName(newlyCreated);
+            CaptureIdList(newlyCreated);
+            if (SUCCEEDED(result)) CaptureRetainedVersion(newlyCreated);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE PreNewItem(
+        DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE PostNewItem(
+        DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+
+    bool cancelled() const noexcept { return cancelled_; }
+    bool identityMismatch() const noexcept { return identityMismatch_; }
+    bool postDeleteCalled() const noexcept { return postDeleteCalled_; }
+    bool newlyCreated() const noexcept { return newlyCreated_; }
+    bool permanentDeleteBranch() const noexcept { return permanentDeleteBranch_; }
+    HRESULT postDeleteHr() const noexcept { return postDeleteHr_; }
+    HRESULT finishHr() const noexcept { return finishHr_; }
+    const std::wstring& displayName() const noexcept { return displayName_; }
+    const std::vector<unsigned char>& idList() const noexcept { return idList_; }
+    const std::wstring& retainedPath() const noexcept { return retainedPath_; }
+    const FileIdentityRecord& retainedIdentity() const noexcept { return retainedIdentity_; }
+
+private:
+    void CaptureRetainedVersion(IShellItem* item) noexcept {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+            try {
+                const auto identity = QueryFileIdentity(path, false);
+                // Recycling renames the same object and may update ChangeTime.
+                // A missing, copied or changed object is not cleanup evidence.
+                if (SameFileIdentityIgnoringChangeTime(expectedIdentity_, identity)) {
+                    retainedPath_ = path;
+                    retainedIdentity_ = identity;
+                }
+            } catch (...) { retainedPath_.clear(); retainedIdentity_ = {}; }
+        }
+        if (path) CoTaskMemFree(path);
+    }
+
+    void CaptureDisplayName(IShellItem* item) noexcept {
+        PWSTR value = nullptr;
+        HRESULT hr = item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &value);
+        if (FAILED(hr) || !value) {
+            if (value) CoTaskMemFree(value);
+            value = nullptr;
+            hr = item->GetDisplayName(SIGDN_NORMALDISPLAY, &value);
+        }
+        if (SUCCEEDED(hr) && value) {
+            try { displayName_ = value; } catch (...) { displayName_.clear(); }
+        }
+        if (value) CoTaskMemFree(value);
+    }
+
+    void CaptureIdList(IShellItem* item) noexcept {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        const HRESULT hr = SHGetIDListFromObject(item, &pidl);
+        if (FAILED(hr) || !pidl) return;
+        const UINT size = ILGetSize(pidl);
+        if (size != 0u) {
+            try {
+                idList_.assign(
+                    reinterpret_cast<const unsigned char*>(pidl),
+                    reinterpret_cast<const unsigned char*>(pidl) + size);
+            } catch (...) {
+                idList_.clear();
+            }
+        }
+        CoTaskMemFree(pidl);
+    }
+
+    ~NativeRecycleProgressSink() = default;
+
+    LONG references_ = 1;
+    const std::wstring& source_;
+    const FileIdentityRecord& expectedIdentity_;
+    const std::function<bool()>& shouldCancel_;
+    bool cancelled_ = false;
+    bool identityMismatch_ = false;
+    bool postDeleteCalled_ = false;
+    bool newlyCreated_ = false;
+    bool permanentDeleteBranch_ = false;
+    HRESULT postDeleteHr_ = E_UNEXPECTED;
+    HRESULT finishHr_ = E_UNEXPECTED;
+    std::wstring displayName_;
+    std::vector<unsigned char> idList_;
+    std::wstring retainedPath_;
+    FileIdentityRecord retainedIdentity_{};
+};
+
+struct ScopedComApartment {
+    HRESULT result = E_UNEXPECTED;
+    bool initialized = false;
+
+    ScopedComApartment() noexcept
+        : result(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)),
+          initialized(SUCCEEDED(result)) {}
+
+    ~ScopedComApartment() {
+        if (initialized) CoUninitialize();
+    }
+
+    ScopedComApartment(const ScopedComApartment&) = delete;
+    ScopedComApartment& operator=(const ScopedComApartment&) = delete;
+};
 
 bool SameStableFileObject(
     const FileIdentityRecord& left,
@@ -2729,6 +2998,341 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
         result.error += L"; persistent recovery journal=" + journalPath;
     }
     return result;
+}
+
+FileCommitRecycleResult RecycleNativeSourceOnThread(
+    const std::wstring& source,
+    const FileIdentityRecord* expectedIdentity,
+    HWND owner,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitRecycleResult result;
+    try {
+    if (source.empty() || !expectedIdentity ||
+        !HasStableIdentity(*expectedIdentity)) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"原生回收源路径或授权身份无效。";
+        return result;
+    }
+    // Existing controlled GUI/worker tests are allowed to exercise the
+    // ordinary transaction path, but must never reach a real Shell recycle
+    // operation.  The explicit native probe does not set this marker; there
+    // is intentionally no environment escape hatch for the controlled path.
+    if (ControlledGuiTestEnabled()) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = L"受控测试上下文禁止执行原生 Shell 回收，源文件保留。";
+        return result;
+    }
+    if (CancellationRequested(shouldCancel)) {
+        result.errorCode = ERROR_CANCELLED;
+        result.error = L"原生回收在执行前已取消，源文件保留。";
+        return result;
+    }
+
+    // This is an admission check only.  Do not retain the DELETE handle while
+    // calling Shell: that would turn the existing source-sharing policy into
+    // a Shell sharing violation.  The PreDeleteItem callback repeats the
+    // identity/version check immediately before the Shell mutation.
+    ScopedFileHandle sourceHandle(OpenExclusiveDeleteHandle(source));
+    if (sourceHandle.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(
+            L"无法在原生回收前核验源文件身份。Windows 错误代码：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord openedIdentity = QueryFileHandleIdentity(sourceHandle.value);
+    if (!MatchesStableIdentity(*expectedIdentity, openedIdentity) ||
+        !SameFileIdentity(*expectedIdentity, openedIdentity)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"源文件自授权后已修改或被替换，未执行原生回收。";
+        return result;
+    }
+    sourceHandle.reset();
+    if (CancellationRequested(shouldCancel)) {
+        result.errorCode = ERROR_CANCELLED;
+        result.error = L"原生回收在 Shell 调用前已取消，源文件保留。";
+        return result;
+    }
+
+    // Confirm that the authorized version is still at the original pathname
+    // after releasing the admission handle.  This is deliberately only a
+    // preflight; PreDeleteItem is the final callback-side check before the
+    // Shell operation is allowed to proceed.
+    const FileIdentityRecord pathIdentity = QueryFileIdentity(source, false);
+    if (!MatchesStableIdentity(*expectedIdentity, pathIdentity) ||
+        !SameFileIdentity(*expectedIdentity, pathIdentity)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"原路径上的文件版本已变化，未执行原生回收。";
+        return result;
+    }
+
+    ScopedComApartment apartment;
+    if (FAILED(apartment.result)) {
+        result.errorCode = static_cast<unsigned long>(apartment.result);
+        result.error = HresultText(
+            L"无法在当前线程初始化 STA COM，未执行原生回收：", apartment.result);
+        return result;
+    }
+
+    IFileOperation* operation = nullptr;
+    HRESULT hr = CoCreateInstance(
+        CLSID_FileOperation, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&operation));
+    if (FAILED(hr) || !operation) {
+        result.errorCode = static_cast<unsigned long>(FAILED(hr) ? hr : E_NOINTERFACE);
+        result.error = HresultText(L"无法创建 Windows Shell 文件操作：", hr);
+        return result;
+    }
+
+    if (owner) {
+        hr = operation->SetOwnerWindow(owner);
+        if (FAILED(hr)) {
+            result.errorCode = static_cast<unsigned long>(hr);
+            result.error = HresultText(L"无法设置 Shell 操作宿主窗口：", hr);
+            operation->Release();
+            return result;
+        }
+    }
+
+    constexpr DWORD flags = FOF_SILENT | FOF_NOCONFIRMATION |
+        FOF_NOCONFIRMMKDIR | FOF_NOERRORUI | FOF_NO_CONNECTED_ELEMENTS |
+        FOF_ALLOWUNDO |
+        FOFX_ADDUNDORECORD | FOFX_EARLYFAILURE | FOFX_RECYCLEONDELETE;
+    hr = operation->SetOperationFlags(flags);
+    if (FAILED(hr)) {
+        result.errorCode = static_cast<unsigned long>(hr);
+        result.error = HresultText(L"无法配置原生回收 Shell 标志：", hr);
+        operation->Release();
+        return result;
+    }
+
+    NativeRecycleProgressSink* sink =
+        new (std::nothrow) NativeRecycleProgressSink(
+            source, *expectedIdentity, shouldCancel);
+    if (!sink) {
+        result.errorCode = ERROR_OUTOFMEMORY;
+        result.error = L"无法创建原生回收进度回调，源文件保留。";
+        operation->Release();
+        return result;
+    }
+
+    DWORD adviseCookie = 0u;
+    const HRESULT adviseHr = operation->Advise(sink, &adviseCookie);
+    if (FAILED(adviseHr)) {
+        result.errorCode = static_cast<unsigned long>(adviseHr);
+        result.error = HresultText(L"无法安装原生回收进度回调：", adviseHr);
+        sink->Release();
+        operation->Release();
+        return result;
+    }
+
+    IShellItem* item = nullptr;
+    hr = SHCreateItemFromParsingName(
+        source.c_str(), nullptr, IID_PPV_ARGS(&item));
+    if (SUCCEEDED(hr)) {
+        if (item) {
+            hr = operation->DeleteItem(item, nullptr);
+        } else {
+            hr = E_NOINTERFACE;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        result.nativePerformOperationsHr = static_cast<unsigned long>(
+            operation->PerformOperations());
+        BOOL aborted = FALSE;
+        const HRESULT abortedHr = operation->GetAnyOperationsAborted(&aborted);
+        result.nativeOperationsAborted = aborted != FALSE;
+        if (FAILED(abortedHr) &&
+            result.nativePerformOperationsHr == static_cast<unsigned long>(S_OK)) {
+            result.nativePerformOperationsHr = static_cast<unsigned long>(abortedHr);
+        }
+    }
+
+    if (item) item->Release();
+    const HRESULT unadviseHr = operation->Unadvise(adviseCookie);
+
+    result.nativePostDeleteCalled = sink->postDeleteCalled();
+    result.nativeNewlyCreated = sink->newlyCreated();
+    result.nativePostDeleteHr = static_cast<unsigned long>(sink->postDeleteHr());
+    try {
+        result.nativeRecycleItemDisplayName = sink->displayName();
+    } catch (...) {
+        result.nativeRecycleItemDisplayName.clear();
+    }
+    try {
+        result.nativeRecycleItemIdList = sink->idList();
+    } catch (...) {
+        result.nativeRecycleItemIdList.clear();
+    }
+    try {
+        result.nativeRecycleFilePath = sink->retainedPath();
+        result.nativeRecycleFileIdentity = sink->retainedIdentity();
+    } catch (...) {
+        result.nativeRecycleFilePath.clear();
+        result.nativeRecycleFileIdentity = {};
+    }
+    const bool cancelled = sink->cancelled() || CancellationRequested(shouldCancel);
+    const bool identityMismatch = sink->identityMismatch();
+    const bool permanentDeleteBranch = sink->permanentDeleteBranch();
+    const HRESULT postDeleteHr = sink->postDeleteHr();
+    const bool postDeleteSucceeded = sink->postDeleteCalled() &&
+        SUCCEEDED(postDeleteHr) && sink->newlyCreated();
+    sink->Release();
+    operation->Release();
+
+    // Once PostDeleteItem has supplied a successful result and a newly
+    // created Shell item, the physical effect is evidenced even if a later
+    // transport/cleanup observation reports cancellation, abort, or another
+    // error.  Never turn that evidence back into "not recycled".
+    result.recycled = postDeleteSucceeded;
+
+    if (cancelled) {
+        result.errorCode = ERROR_CANCELLED;
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但取消信号在回收后到达；请按返回项处理 Undo。"
+            : L"原生回收已取消；未确认回收项，源文件状态需由调用者处理。";
+        return result;
+    }
+    if (identityMismatch) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但回调后身份复核报告变化；请保留返回项并由调用者处理 Undo。"
+            : L"PreDeleteItem 发现源文件身份或版本已变化，未执行原生回收。";
+        return result;
+    }
+    if (permanentDeleteBranch) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但 Shell 回调未带回收标志；请按返回项处理 Undo。"
+            : L"Shell 回调未带 TSF_DELETE_RECYCLE_IF_POSSIBLE，拒绝永久删除分支。";
+        return result;
+    }
+    if (FAILED(hr)) {
+        result.errorCode = static_cast<unsigned long>(hr);
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但 Shell 操作返回后续错误；请按返回项处理 Undo。"
+            : HresultText(L"Shell 原生回收操作失败：", hr);
+        return result;
+    }
+    if (result.nativePerformOperationsHr == 0x8000FFFFul) {
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但未取得 PerformOperations 结果；请按返回项处理 Undo。"
+            : L"Shell 未执行完整原生回收操作，源文件状态需由调用者处理。";
+        return result;
+    }
+    const HRESULT performHr = static_cast<HRESULT>(result.nativePerformOperationsHr);
+    if (FAILED(performHr) || result.nativeOperationsAborted) {
+        result.errorCode = FAILED(performHr)
+            ? static_cast<unsigned long>(performHr) : ERROR_OPERATION_ABORTED;
+        result.error = postDeleteSucceeded
+            ? L"回收项已由 PostDeleteItem 确认，但 PerformOperations 随后报告失败或中止；请按返回项处理 Undo。"
+            : (FAILED(performHr)
+                ? HresultText(L"Shell PerformOperations 失败：", performHr)
+                : L"Shell 原生回收被中止，源文件状态需由调用者处理。");
+        return result;
+    }
+    if (!postDeleteSucceeded) {
+        result.errorCode = FAILED(postDeleteHr)
+            ? static_cast<unsigned long>(postDeleteHr) : ERROR_INVALID_DATA;
+        result.error = FAILED(postDeleteHr)
+            ? HresultText(L"PostDeleteItem 报告失败，未确认回收项：", postDeleteHr)
+            : L"PostDeleteItem 未返回成功的回收项，源路径状态不足以证明已回收。";
+        return result;
+    }
+    if (FAILED(unadviseHr)) {
+        // The physical Shell effect is already evidenced.  Preserve the
+        // success bit but surface callback finalization as a diagnostic so
+        // callers do not mistake it for a clean transport completion.
+        result.recycled = true;
+        result.errorCode = static_cast<unsigned long>(unadviseHr);
+        result.error = HresultText(L"回收已完成，但 Shell 回调解除失败：", unadviseHr);
+        return result;
+    }
+    result.recycled = true;
+    result.errorCode = ERROR_SUCCESS;
+    result.error.clear();
+    return result;
+    } catch (...) {
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        try {
+            result.error = result.recycled
+                ? L"回收结果已由 PostDeleteItem 确认，但诊断收尾发生异常；请按返回项处理 Undo。"
+                : L"原生回收发生异常，源文件状态需由调用者处理。";
+        } catch (...) {
+            result.error.clear();
+        }
+        return result;
+    }
+}
+
+FileCommitRecycleResult FileCommitTransaction::RecycleNativeSource(
+    const std::wstring& source,
+    const FileIdentityRecord* expectedIdentity,
+    HWND owner,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitRecycleResult result;
+    if (source.empty() || !expectedIdentity ||
+        !HasStableIdentity(*expectedIdentity)) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"原生回收源路径或授权身份无效。";
+        return result;
+    }
+    // Keep the existing controlled GUI/worker tests unable to reach a real
+    // Shell mutation.  This guard is intentionally before COM probing and
+    // before the STA fallback; the explicit native probe does not set it.
+    if (ControlledGuiTestEnabled()) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = L"受控测试上下文禁止执行原生 Shell 回收，源文件保留。";
+        return result;
+    }
+
+    if (CancellationRequested(shouldCancel)) {
+        result.errorCode = ERROR_CANCELLED;
+        result.error = L"原生回收在执行前已取消，源文件保留。";
+        return result;
+    }
+
+    // An MTA (common in recipe/WIC workers) cannot be changed into an STA.
+    // In that case run the exact same execution helper on one short-lived,
+    // joined STA thread.  No COM uninitialization is attempted on the caller
+    // thread after RPC_E_CHANGED_MODE, and no thread/service owner persists.
+    ScopedComApartment apartmentProbe;
+    if (apartmentProbe.result == RPC_E_CHANGED_MODE) {
+        try {
+            std::thread sta([&]() {
+                try {
+                    result = RecycleNativeSourceOnThread(
+                        source, expectedIdentity, owner, shouldCancel);
+                } catch (...) {
+                    result.recycled = false;
+                    result.errorCode = ERROR_FUNCTION_FAILED;
+                    try {
+                        result.error = L"专用 STA 回收线程发生未处理异常，结果未确认；请保留 Undo 并核对实际回收项。";
+                    } catch (...) {
+                        result.error.clear();
+                    }
+                }
+            });
+            sta.join();
+        } catch (...) {
+            result.recycled = false;
+            result.errorCode = ERROR_FUNCTION_FAILED;
+            try {
+                result.error = L"无法创建专用 STA 回收线程，源文件保留。";
+            } catch (...) {
+                result.error.clear();
+            }
+        }
+        return result;
+    }
+    if (FAILED(apartmentProbe.result)) {
+        result.errorCode = static_cast<unsigned long>(apartmentProbe.result);
+        result.error = HresultText(
+            L"无法在当前线程初始化 STA COM，未执行原生回收：", apartmentProbe.result);
+        return result;
+    }
+    return RecycleNativeSourceOnThread(
+        source, expectedIdentity, owner, shouldCancel);
 }
 
 } // namespace fasticc

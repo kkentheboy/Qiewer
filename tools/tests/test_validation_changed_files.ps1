@@ -2,6 +2,8 @@
 # The caller owns execution; all writes are bounded to test_artifacts.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $artifactRoot = [IO.Path]::GetFullPath((Join-Path $repo "test_artifacts"))

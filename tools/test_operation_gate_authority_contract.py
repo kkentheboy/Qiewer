@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig').replace('\r\n', '\n')
@@ -13,6 +14,22 @@ for token in (
     'CanDelete()', 'CanEnterEdit()', 'CanStartExternalEdit()',
     'CanPresentEditControls()'):
     assert token in GATE_H + GATE_CPP, token
+
+# Native recycle is now a supported production capability.  Enabling the
+# capability must not remove the shared destructive-operation safety boundary:
+# shutdown, close drain, in-flight delete/Undo, and file-commit activity still
+# belong to OperationGate rather than to individual input routes.
+assert re.search(
+    r'static\s+constexpr\s+bool\s+NativeRecycleAvailable\(\)\s+noexcept\s*\{\s*return\s+true;\s*\}',
+    GATE_H,
+    re.S,
+), 'NativeRecycleAvailable must advertise the standard Windows capability'
+for token in (
+    'if (state_.shuttingDown)', 'if (state_.closeDrainPending)',
+    'if (state_.deleteBusy)', 'if (state_.deletedUndoBusy)',
+    'if (state_.fileCommitBusy)',
+):
+    assert token in GATE_CPP, f'OperationGate source-removal safety lost: {token}'
 
 assert '#include "operation_gate.h"' in MAIN
 assert 'BuildOperationGateState() const' in MAIN

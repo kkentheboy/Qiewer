@@ -59,12 +59,13 @@ assert 'FileCommitTransaction::DeleteOwnedFile(' in undo
 delete_worker = block('bool DeletePhotoAsset(', 'bool MovePathToRecycleBin(')
 assert 'FileCommitActivity commitActivity(' in delete_worker
 assert 'if (!commitActivity.Allowed() || cancelled())' in delete_worker
-assert 'MovePathsToRecycleBinWithOwner(paths, nullptr)' in delete_worker
+assert 'FileCommitTransaction::RecycleNativeSource(' in delete_worker
+assert 'expected.first, &expected.second, nullptr, cancelled' in delete_worker
 # Shell may never claim success for zero files or silently skip a member.
 recycle_adapter = block('static bool MovePathsToRecycleBinWithOwner(', 'bool MovePathsToRecycleBin(')
-assert 'if (paths.empty()) return false;' in recycle_adapter
-assert 'if (from.empty()) return false;' in recycle_adapter
-assert 'GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)' in recycle_adapter
+assert 'paths.empty() || !expectedVersions || expectedVersions->size() != paths.size()' in recycle_adapter
+assert 'SameFileIdentity((*expectedVersions)[i]' in recycle_adapter
+assert 'FileCommitTransaction::RecycleNativeSource(' in recycle_adapter
 assert 'return false;' in recycle_adapter
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
@@ -147,7 +148,7 @@ assert 'test_file_commit_authority_contract.py' in CMAKE
 assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN
 assert 'std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_)' in MAIN
 assert re.search(r'if\s*\(!commitActivity.Allowed\(\)\s*\|\|\s*cancelled\(\)\)\s*\{\s*result->error = ERROR_CANCELLED;', delete_undo)
-assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source))' in MAIN
+assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source, expectedFileIdentity))' in MAIN
 
 # PDF fallback opens its local backend outside the session mutex and prevents
 # a recursive open from acquiring the same in-flight gate.

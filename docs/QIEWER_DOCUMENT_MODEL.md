@@ -240,9 +240,17 @@ Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
 ## 5. PSD backend boundary
 
-Delete requests first consult OperationGate's native-recycle capability. The
-current unavailable capability leaves dirty/history, Chroma drafts, OCR and
-save/delete queues unchanged. A saved copy cannot become DeleteSource's target:
+Delete requests first consult OperationGate's native-recycle capability and
+ordinary busy/close admission. Before any dirty/tool/OCR, save, checkpoint or
+worker side effect, manual deletion compares the accepted displayed/pane version
+and captured companions with current disk versions. A modification, replacement
+or unknown open-time reference requires a warning even when ordinary delete
+confirmation is disabled. Cancellation changes neither the Session nor those
+captured member versions. Consent authorizes the current disk versions only in
+this local request; another change while the warning is open cancels it. The
+display/folder authorities keep their accepted versions. Changed-source consent
+never writes the old unsaved image over the new disk object.
+A saved copy cannot become DeleteSource's target:
 the request carries its original source/member versions. In-place continuation
 uses only the trusted transaction's committed primary identity; companion
 versions remain unchanged. Save completion settles output/checkpoint obligations
@@ -268,8 +276,9 @@ Load generation, content revision and displayed source identity must still match
 and the source-replacement policy must allow navigation. Newer edits or another
 workspace retain their UI state rather than being cleared by a late completion.
 Failure/empty/partial/stale completion retains the source. This explicit user
-choice supersedes T05's prohibition of this alternative for Split only. The
-historical native-recycle setting remains persisted but disabled.
+choice remains the Split-specific behavior; ordinary deletion now follows the
+standard native policy described above. The native-recycle setting is enabled
+and retains its persisted preference.
 
 Current Final HEAD has:
 
@@ -361,10 +370,15 @@ return record; case-sensitive directories keep distinct keys.
 
 PDF export is an execution transaction owned by the active PDF/session caller,
 not persistent document content. The backend writes each page to a
-request-specific sibling and atomically publishes the final PNG only after the
-complete stream is flushed. Cancellation, timeout, worker reset or shutdown
-cleans the request siblings while preserving an existing final file; a later
-successful request may replace that file through the same commit boundary.
+request-specific, creator-owned sibling and publishes the final PNG without
+replacement only after the complete stream is flushed. A competing final file
+is preserved. A successful remote export may return the physical identity of
+the final transaction's committed object; changing the final pathname before
+response delivery cannot substitute another object in that result. Failure or
+an unconfirmed response returns no identity, never a fresh pathname query.
+Cancellation, timeout, worker reset or shutdown retains committed files and
+unknown worker siblings; only proven owned temporary objects may be cleaned.
+An export whose publication is unconfirmed is not automatically replayed.
 Export cancellation therefore cannot create a partial persistent document or
 change page/history/dirty authority.
 
@@ -412,17 +426,34 @@ guards protect pathname ownership during encoding; publication compares the
 completed stage identity after transferring its handle protection.
 
 Ordinary image deletion projects the folder owner's case policy into JPG/RAW
-selection and deduplicates physical objects before checkpointing. The existing
-delete worker recycles each exact version through `RecycleSource`; the Shell
-adapter receives only a private staging path. Results notify only actually
-recycled members. A successful physical recycle with a durable-journal warning
+selection and deduplicates physical objects before checkpointing. Unknown or
+changed namespace/case policies cannot silently select different companions.
+The existing delete worker checkpoints each approved version and calls
+`RecycleNativeSource` on its original path. The user's 2026-10-25 behavior choice
+replaces the former native-recycle prohibition: identity/version preflight and
+PreDeleteItem detect changes, but there is no atomic binding between the final
+check and the Shell's path operation. The original path is not renamed into
+private staging, preserving native Restore naming. No permanent-deletion or
+private-trash fallback is introduced. Windows must report successful PostDeleteItem
+and a nonnull recycle item before a member counts as recycled; disappearance
+alone is insufficient. Known effects remain recorded even when cancellation or
+an operation-level error arrives afterward. Results notify only actually
+recycled members. A successful physical recycle with a finalization warning
 still reports that effect, but retains and surfaces the warning instead of
 claiming complete finalization. Partially completed or uncertain members retain
 their private Undo copies and any transaction recovery path. Delivered UI records follow
 the existing bounded Undo history, but evicting a record cannot discharge an
 independent physical checkpoint's recovery responsibility: its existing durable
-mapping and read-only discovery remain available. Only identity-verified complete
-restoration may retire the matching owned checkpoints. A stale result,
+mapping and read-only discovery remain available. A clean delivered native-delete
+result may accept session-only Undo cleanup through the existing checkpoint owner
+when PostDeleteItem also supplies the same source object's filesystem path and
+version in the Recycle Bin. Normal close protects and rechecks that returned
+object before retiring its owned checkpoint and mapping; it removes only an
+empty `.qiewer_undo` directory. Acceptance survives history eviction, and starting
+Undo revokes it. Missing/changed/unknown recycle objects retain recovery copies;
+directory names, source absence and successful callbacks alone cannot authorize
+cleanup. Identity-verified complete restoration may also retire matching owned
+checkpoints. A stale result,
 cancellation, failed post, or shutdown also persists an exclusive `.recovery.txt`
 note alongside retained copies; the note is diagnostic, never replay or cleanup
 authority. New `qiewer_recovery_` checkpoint names are not candidates for legacy

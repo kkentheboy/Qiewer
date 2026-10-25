@@ -63,6 +63,21 @@ bool WriteBytes(const std::filesystem::path& path, const std::vector<char>& byte
     return output.good();
 }
 
+bool WriteBytesCreateNew(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    if (bytes.size() > static_cast<std::size_t>(0xffffffffu)) return false;
+    const HANDLE file = CreateFileW(
+        path.wstring().c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0u;
+    const DWORD bytesToWrite = static_cast<DWORD>(bytes.size());
+    const bool writtenOk = bytesToWrite == 0u ||
+        (WriteFile(file, bytes.data(), bytesToWrite, &written, nullptr) &&
+            written == bytesToWrite);
+    CloseHandle(file);
+    return writtenOk;
+}
+
 struct CancellationState final {
     std::atomic<bool> cancelled{false};
     std::atomic<std::uint32_t> polls{0u};
@@ -403,6 +418,8 @@ bool TestWorkerSharedResourceChurn(const std::filesystem::path& path) {
             firstWorkerHandles = lastWorkerHandles;
         } else if (lastHostHandles > firstHostHandles + 2u ||
                    lastWorkerHandles > firstWorkerHandles + 2u) {
+            std::wcout << L"FAIL: PDF resource churn exceeded handle allowance at cycle "
+                << cycle << L"\n";
             passed = false;
             break;
         }
@@ -493,6 +510,24 @@ bool TestPdfCancellationLifecycle(
     std::wstring error;
     auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
     if (!session || session->PageCount() < 32u) return fail(L"open-session");
+
+    // Every export identity output is an out-parameter.  A caller that reuses
+    // its record must not retain a prior object after pre-admission cancel.
+    const auto preCancelledOutput = runArtifacts /
+        (useWorker ? L"pdf_lifecycle_worker_pre_cancelled.png" :
+            L"pdf_lifecycle_inproc_pre_cancelled.png");
+    fasticc::FileIdentityRecord preCancelledIdentity{};
+    preCancelledIdentity.valid = true;
+    preCancelledIdentity.hasStableFileId = true;
+    preCancelledIdentity.fileIndex = 0x12345678u;
+    std::wstring preCancelledError;
+    if (session->RenderPng(
+            0u, preCancelledOutput.wstring(), 96u, preCancelledError,
+            fasticc::PdfCancellationProbe([]() { return true; }),
+            &preCancelledIdentity) || preCancelledIdentity.valid ||
+        std::filesystem::exists(preCancelledOutput)) {
+        return fail(L"pre-cancel-identity");
+    }
 
     // This is the real thumbnail-wall batch surface.  The owning probe is
     // deliberately allowed to cancel after several transport/queue polls so
@@ -660,8 +695,13 @@ bool TestPdfCancellationLifecycle(
     // sentinel remains byte-for-byte intact; a fresh no-name target still
     // publishes successfully through the same backend.
     std::wstring conflictError;
+    fasticc::FileIdentityRecord conflictIdentity{};
+    conflictIdentity.valid = true;
+    conflictIdentity.hasStableFileId = true;
+    conflictIdentity.fileIndex = 0x87654321u;
     if (session->RenderPng(0u, secondOutput.wstring(), 96u, conflictError,
-        fasticc::PdfCancellationProbe{}) || ReadBytes(secondOutput) != sentinel ||
+        fasticc::PdfCancellationProbe{}, &conflictIdentity) ||
+        conflictIdentity.valid || ReadBytes(secondOutput) != sentinel ||
         (!useWorker && HasPdfTemporaryFiles(runArtifacts)))
         return fail(L"no-overwrite-conflict");
     const auto freshOutput = runArtifacts / (useWorker ?
@@ -670,15 +710,16 @@ bool TestPdfCancellationLifecycle(
     if (!session->RenderPng(0u, freshOutput.wstring(), 96u, freshError,
         fasticc::PdfCancellationProbe{}) || ReadBytes(freshOutput).size() < 8u)
         return fail(L"fresh-output-after-conflict");
-    if (useWorker) {
-        const auto unsupportedOutput = runArtifacts / L"identity-not-supported.png";
-        fasticc::FileIdentityRecord unsupportedIdentity{};
-        std::wstring unsupportedError;
-        if (session->RenderPng(0u, unsupportedOutput.wstring(), 96u, unsupportedError,
-                fasticc::PdfCancellationProbe{}, &unsupportedIdentity) ||
-            std::filesystem::exists(unsupportedOutput))
-            return fail(L"unsupported-identity-request-had-side-effect");
-    }
+    const auto identityOutput = runArtifacts /
+        (useWorker ? L"pdf_lifecycle_worker_identity.png" : L"pdf_lifecycle_inproc_identity.png");
+    fasticc::FileIdentityRecord committedIdentity{};
+    std::wstring identityError;
+    if (!session->RenderPng(0u, identityOutput.wstring(), 96u, identityError,
+            fasticc::PdfCancellationProbe{}, &committedIdentity) ||
+        !committedIdentity.valid || !committedIdentity.hasStableFileId ||
+        !fasticc::SameFileIdentity(
+            committedIdentity, fasticc::QueryFileIdentity(identityOutput.wstring(), false)))
+        return fail(L"export-identity-roundtrip");
 
     // Shutdown and recovery are part of the same lifecycle.  The in-process
     // session joins its owner thread; the worker path resets the process and
@@ -704,6 +745,102 @@ bool TestPdfCancellationLifecycle(
         << L" queuedMs=" << queuedElapsed
         << L" threads=" << threadsBefore << L"->" << threadsAfter << L"\n";
     return true;
+}
+
+bool TestPdfWorkerIdentityAfterPathReplacement(
+    const std::filesystem::path& path, const std::filesystem::path& artifacts) {
+    using fasticc::ipc::pdfworker::PdfWorkerClient;
+    PdfWorkerClient::Shared().Shutdown();
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironment hold(L"QIEWER_PDF_TEST_PUBLISH_HOLD_MS", L"2000");
+    ScopedEnvironment worker(L"QIEWER_PDF_WORKER", nullptr);
+    if (!controlled.ok() || !hold.ok() || !worker.ok()) return false;
+
+    std::wstring error;
+    auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+    if (!session || session->PageCount() == 0u) {
+        PdfWorkerClient::Shared().Shutdown();
+        return false;
+    }
+    const auto output = artifacts /
+        (L"pdf_worker_identity_original_" + std::to_wstring(GetCurrentProcessId()) +
+            L"_" + std::to_wstring(GetTickCount64()) + L".png");
+    const std::wstring outputName = output.wstring();
+    const std::wstring parked = outputName + L".parked";
+    const std::wstring foreign = outputName + L".foreign";
+    if (std::filesystem::exists(output) || std::filesystem::exists(parked) ||
+        std::filesystem::exists(foreign)) {
+        session.reset();
+        PdfWorkerClient::Shared().Shutdown();
+        return false;
+    }
+
+    const std::vector<char> sentinel{'F', 'O', 'R', 'E', 'I', 'G', 'N'};
+    fasticc::FileIdentityRecord returnedIdentity{};
+    fasticc::FileIdentityRecord originalIdentity{};
+    fasticc::FileIdentityRecord parkedIdentity{};
+    std::wstring exportError;
+    bool exportOk = false;
+    std::atomic<bool> exporterFinished{false};
+    std::thread exporter([&]() {
+        exportOk = session->RenderPng(
+            0u, outputName, 96u, exportError,
+            fasticc::PdfCancellationProbe{}, &returnedIdentity);
+        exporterFinished.store(true, std::memory_order_release);
+    });
+
+    bool observedOriginal = false;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(5000);
+    while (std::chrono::steady_clock::now() < deadline) {
+        originalIdentity = fasticc::QueryFileIdentity(output.wstring(), false);
+        if (originalIdentity.valid) {
+            observedOriginal = true;
+            break;
+        }
+        Sleep(2u);
+    }
+
+    bool createdForeign = false;
+    bool parkedOriginal = false;
+    bool placedForeign = false;
+    bool swappedBeforeResponse = false;
+    if (observedOriginal && !exporterFinished.load(std::memory_order_acquire)) {
+        // Preserve the published object under a unique name first.  Both
+        // renames are no-replace operations, so the test never destroys an
+        // object merely to create the foreign occupant.
+        parkedOriginal = MoveFileExW(
+            outputName.c_str(), parked.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (parkedOriginal && !exporterFinished.load(std::memory_order_acquire)) {
+            parkedIdentity = fasticc::QueryFileIdentity(parked, false);
+            // CREATE_NEW proves that the test owns the replacement object
+            // before it races the response; no path-based overwrite helper is
+            // involved.
+            createdForeign = WriteBytesCreateNew(foreign, sentinel);
+            if (createdForeign && !exporterFinished.load(std::memory_order_acquire)) {
+                placedForeign = MoveFileExW(
+                    foreign.c_str(), outputName.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+                swappedBeforeResponse = placedForeign &&
+                    !exporterFinished.load(std::memory_order_acquire);
+            }
+        }
+    }
+    if (exporter.joinable()) exporter.join();
+    const auto finalIdentity = fasticc::QueryFileIdentity(outputName, false);
+    const bool passed = observedOriginal && parkedOriginal && createdForeign &&
+        placedForeign && swappedBeforeResponse && exportOk &&
+        originalIdentity.valid && returnedIdentity.valid &&
+        fasticc::SameFileIdentity(returnedIdentity, originalIdentity) &&
+        parkedIdentity.valid && fasticc::SameFileIdentityIgnoringChangeTime(
+            parkedIdentity, originalIdentity) && finalIdentity.valid &&
+        !fasticc::SameFileIdentity(returnedIdentity, finalIdentity) &&
+        ReadBytes(output) == sentinel && !ReadBytes(parked).empty();
+    session.reset();
+    PdfWorkerClient::Shared().Shutdown();
+    if (passed) {
+        std::wcout << L"PASS: PDF worker export identity survives final-path replacement\n";
+    }
+    return passed;
 }
 
 bool TestPdfWorkerTimeoutAndReset(const std::filesystem::path& path) {
@@ -754,7 +891,7 @@ bool TestPdfWorkerTimeoutAndReset(const std::filesystem::path& path) {
     if (freshExportOk || std::filesystem::exists(freshExportTarget)) return false;
 
     // Publication can complete before the worker response reaches the host.
-    // Hold after the final commit and before SendResult so the host observes a
+    // Hold after the final commit and before its reply so the host observes a
     // TransportFailed with a real final PNG and an explicit path check.
     if (!SetEnvironmentVariableW(L"QIEWER_PDF_TEST_RENDER_DELAY_MS", nullptr)) return false;
     {
@@ -765,13 +902,19 @@ bool TestPdfWorkerTimeoutAndReset(const std::filesystem::path& path) {
             (L"qiewer_pdf_publication_unknown_" + std::to_wstring(GetCurrentProcessId()) +
                 L"_" + std::to_wstring(GetTickCount64()) + L".png");
         std::wstring publicationError;
+        fasticc::FileIdentityRecord publicationIdentity{};
+        publicationIdentity.valid = true;
+        publicationIdentity.hasStableFileId = true;
+        publicationIdentity.fileIndex = 0xabcdef01u;
         const auto publicationStatus =
             fasticc::ipc::pdfworker::PdfWorkerClient::Shared().RenderPng(
                 path.wstring(), 0u, publicationTarget.wstring(), 96u,
-                publicationError, fasticc::PdfCancellationProbe{}, 0u);
+                publicationError, fasticc::PdfCancellationProbe{}, 0u,
+                &publicationIdentity);
         if (publicationStatus != fasticc::ipc::pdfworker::CallStatus::TransportFailed ||
             !std::filesystem::exists(publicationTarget) ||
             ReadBytes(publicationTarget).size() < 8u ||
+            publicationIdentity.valid ||
             publicationError.find(L"本页提交结果未确认，请检查最终路径：") == std::wstring::npos) {
             return false;
         }
@@ -999,6 +1142,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, true) ||
+        !TestPdfWorkerIdentityAfterPathReplacement(lifecycle, artifacts) ||
         !TestPdfInProcessTimeoutAndReset(lifecycle) ||
         !TestPdfWorkerTimeoutAndReset(lifecycle))
         return Fail(L"PDF worker/in-process cancellation lifecycle failed");

@@ -1,5 +1,6 @@
 #include "pdf_document.h"
 #include "pdf_text_search.h"
+#include "file_identity.h"
 #include "ipc/pdf_worker_client_win.h"
 #include <Windows.h>
 #include <cmath>
@@ -56,7 +57,14 @@ int wmain() {
     if (client.RenderPreview(fixture.wstring(), 0u, 256u, remoteImage, error, nullptr, 43u) != CallStatus::Success || !remoteImage || remoteImage->width != localImage->width || remoteImage->height != localImage->height || remoteImage->srgbPixels != localImage->srgbPixels) return Fail(L"worker SharedSurface render parity failed", error);
     std::shared_ptr<fasticc::DecodedImage> cachedImage;
     if (client.RenderPreview(fixture.wstring(), 0u, 256u, cachedImage, error, nullptr, 44u) != CallStatus::Success || !cachedImage || cachedImage->srgbPixels != remoteImage->srgbPixels) return Fail(L"worker render-cache replay failed", error);
-    if (client.RenderPng(fixture.wstring(), 0u, exportPath.wstring(), 96u, error, nullptr, 45u) != CallStatus::Success || !std::filesystem::exists(exportPath) || std::filesystem::file_size(exportPath) == 0u) return Fail(L"worker PNG export failed", error);
+    fasticc::FileIdentityRecord exportIdentity{};
+    if (client.RenderPng(fixture.wstring(), 0u, exportPath.wstring(), 96u, error, nullptr, 45u,
+            &exportIdentity) != CallStatus::Success || !std::filesystem::exists(exportPath) ||
+        std::filesystem::file_size(exportPath) == 0u || !exportIdentity.valid ||
+        !exportIdentity.hasStableFileId ||
+        !fasticc::SameFileIdentity(exportIdentity,
+            fasticc::QueryFileIdentity(exportPath.wstring(), false)))
+        return Fail(L"worker PNG export identity failed", error);
     const auto exportedBytes = ReadBytes(exportPath);
     error.clear();
     if (client.RenderPng(fixture.wstring(), 0u, exportPath.wstring(), 96u, error, nullptr, 45u) == CallStatus::Success ||

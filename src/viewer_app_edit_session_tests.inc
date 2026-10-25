@@ -496,6 +496,12 @@
             DialogCapture() { gControlledFileSafetyDialogCapture = true; }
             ~DialogCapture() { gControlledFileSafetyDialogCapture = false; }
         } capture;
+        struct ChangedDeleteConsentCapture {
+            bool previous = gControlledFileSafetyChangedDeleteConsent;
+            ~ChangedDeleteConsentCapture() {
+                gControlledFileSafetyChangedDeleteConsent = previous;
+            }
+        } changedDeleteConsentCapture;
         int failures = 0;
         const auto check = [&](bool ok, const wchar_t* label) {
             if (!ok) ++failures;
@@ -516,6 +522,12 @@
         photoAssets_ = full.assets;
         const auto originalDisplay = QueryFileIdentity(display);
         const auto originalRaw = QueryFileIdentity(raw);
+        auto rejectedExpectedIdentity = originalDisplay;
+        if (rejectedExpectedIdentity.valid) {
+            rejectedExpectedIdentity.fileSize = rejectedExpectedIdentity.fileSize ==
+                (std::numeric_limits<std::uint64_t>::max)()
+                ? 0u : rejectedExpectedIdentity.fileSize + 1u;
+        }
         const auto deleteGenerationBefore = deletePhotoGeneration_.load(std::memory_order_acquire);
         const auto deletedUndoCountBefore = deletedAssetUndoStack_.size();
         const auto recipePendingBefore = recipeSave_.PendingCount();
@@ -696,7 +708,7 @@
                         pendingThumbnailDeletePresentation_.reset();
                         const auto before = captureDeleteState();
                         const bool admitted = DeletePhotoAsset(display, false, entry == 2 ? 0 : -1,
-                            CompareRole::Original, entry == 1, &originalDisplay);
+                            CompareRole::Original, entry == 1, &rejectedExpectedIdentity);
                         const auto after = captureDeleteState();
                         const bool sourceIdentitiesUnchanged =
                             sameIdentity(originalDisplay, QueryFileIdentity(display)) &&
@@ -714,7 +726,7 @@
                             L" autoSave=" + std::to_wstring(autoSaveState) +
                             L" chromaPending=" + std::to_wstring(chromaPending ? 1 : 0) +
                             L" ocrActive=" + std::to_wstring(ocrActive ? 1 : 0) +
-                            L" before any side effect";
+                            L" with explicit expected identity mismatch before any side effect";
                         if (!unchanged) ++failures;
                         fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST",
                             std::wstring(unchanged ? L"PASS " : L"FAIL ") + label);
@@ -759,6 +771,53 @@
         if (foreign != INVALID_HANDLE_VALUE) CloseHandle(foreign);
         photoAssets_ = full.assets;
         check(created && PhotoAssetPaths(display).empty(), L"actual RAW replacement invalidates paired path snapshot");
+        // The changed-version warning is a local authorization step. Exercise
+        // both dialog outcomes without admitting DeletePhotoAsset, starting a
+        // worker, or invoking the Shell adapter.
+        if (created) {
+            const auto displayedBeforeChangedCheck = displayedSourceIdentity_;
+            std::vector<std::pair<std::wstring, FileIdentityRecord>> changedMembers;
+            const auto changedPaths = PhotoAssetPaths(display, &changedMembers, true);
+            check(changedPaths.size() == 2u && changedMembers.size() == 2u,
+                L"manual changed-version path selection keeps the JPG/RAW pair for review");
+            const auto unchangedMembers = changedMembers;
+            bool sourceChangeConfirmed = false;
+            gControlledFileSafetyChangedDeleteConsent = false;
+            const auto sameIdentityForCheck = [](const FileIdentityRecord& left,
+                                                 const FileIdentityRecord& right) {
+                return (!left.valid && !right.valid) || SameFileIdentity(left, right);
+            };
+            const bool cancelledChangedDelete = ConfirmDeleteSourceVersions(
+                display, -1, CompareRole::Original, changedMembers, sourceChangeConfirmed);
+            const auto sameMembers = [](const auto& left, const auto& right) {
+                if (left.size() != right.size()) return false;
+                for (std::size_t index = 0u; index < left.size(); ++index) {
+                    if (left[index].first != right[index].first ||
+                        (!left[index].second.valid && right[index].second.valid) ||
+                        (left[index].second.valid &&
+                         !SameFileIdentity(left[index].second, right[index].second))) return false;
+                }
+                return true;
+            };
+            check(!cancelledChangedDelete && !sourceChangeConfirmed &&
+                sameMembers(changedMembers, unchangedMembers) &&
+                sameIdentityForCheck(displayedBeforeChangedCheck, displayedSourceIdentity_),
+                L"changed RAW version warning cancel leaves local members and displayed identity unchanged");
+
+            changedMembers = unchangedMembers;
+            sourceChangeConfirmed = false;
+            gControlledFileSafetyChangedDeleteConsent = true;
+            const bool acceptedChangedDelete = ConfirmDeleteSourceVersions(
+                display, -1, CompareRole::Original, changedMembers, sourceChangeConfirmed);
+            const auto changedRaw = std::find_if(changedMembers.begin(), changedMembers.end(),
+                [&](const auto& item) { return SamePath(item.first, raw); });
+            check(acceptedChangedDelete && sourceChangeConfirmed &&
+                changedRaw != changedMembers.end() && changedRaw->second.valid &&
+                SameFileIdentity(changedRaw->second, QueryFileIdentity(raw)) &&
+                sameIdentityForCheck(displayedBeforeChangedCheck, displayedSourceIdentity_),
+                L"changed RAW version warning confirmation refreshes only local delete members");
+            gControlledFileSafetyChangedDeleteConsent = false;
+        }
         DeletedAssetUndoRecord preparation;
         check(!PrepareDeletedAssetUndoRecord(paths, display, false, preparation, &originalDisplay,
                 nullptr, {}, &capturedMembers) && QueryFileIdentity(raw).fileSize == sizeof(bytes) &&
@@ -1070,9 +1129,9 @@
                 !postCommitActionAuthority_.Active() && recipeSave_.PendingCount() == 0u,
                 L"legacy real completion survives only its own reload and executes exact committed source pair");
         }
-        check(!fasticc::OperationGate::NativeRecycleAvailable() && QueryFileIdentity(source).valid &&
+        check(fasticc::OperationGate::NativeRecycleAvailable() && QueryFileIdentity(source).valid &&
             QueryFileIdentity(companion).valid && QueryFileIdentity(output).valid,
-            L"all local simulations preserve files and keep production native recycle unavailable");
+            L"all local simulations preserve files while production native recycle remains capability-enabled");
         fasticc::AppendDiagnosticLog(L"POST_ACTION_IDENTITY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
@@ -1430,9 +1489,12 @@
                 &GUID_ContainerFormatPng, wicFactory_) &&
             SameFileIdentity(recipeSourceIdentity, recipeSourceAfter),
             L"real recipe format conversion publishes verified alpha PNG output and preserves JPEG source identity");
-        check(rendering && rendering->backupPath.empty() && retainedWarning &&
-            !rendering->sourceRecycledAfterConversion,
-            L"recipe format conversion retains source when native recycle capability is unavailable");
+        const bool recipeSourceRecycled = rendering && rendering->sourceRecycledAfterConversion &&
+            !QueryFileIdentity(recipeSourceJpeg).valid;
+        const bool recipeSourceRetained = rendering && !rendering->sourceRecycledAfterConversion &&
+            QueryFileIdentity(recipeSourceJpeg).valid && retainedWarning;
+        check(rendering && (recipeSourceRecycled || recipeSourceRetained),
+            L"recipe format conversion keeps the reviewed source either recycled or explicitly retained");
         const auto recipeAccounted = recipeSave_.AccountCompletion(
             recipeSourceJpeg, recipeAuthority.generation, recipeRevision);
         check(recipeAccounted.accounted && recipeAccounted.remaining == 0u,
@@ -1501,11 +1563,75 @@
             L"delete only image then real Undo retains refresh target after cleanup");
         check(GetFileAttributesW(deletedCheckpoint.c_str()) == INVALID_FILE_ATTRIBUTES,
             L"deleted Undo checkpoint released only after verified restoration");
+        // A native recycle request without the reviewed open-time versions must
+        // be rejected before Shell admission; this keeps the test project
+        // untouched while asserting the new version-confirmation boundary.
         const bool nativeRecycled = MovePathsToRecycleBinWithOwner({original, deleted}, nullptr);
         const DWORD nativeRecycleError = GetLastError();
-        check(!nativeRecycled && nativeRecycleError == ERROR_NOT_SUPPORTED &&
+        check(!nativeRecycled && nativeRecycleError == ERROR_INVALID_PARAMETER &&
             QueryFileIdentity(original).valid && QueryFileIdentity(deleted).valid,
-            L"native JPG RAW recycle boundary is fail closed T05 BLOCKED");
+            L"native recycle requires reviewed open-time identities before Shell admission");
+        // Exercise the delivered native-delete receipt and real close owner
+        // with project-local rename simulations. No Shell/Recycle Bin is used.
+        for (int variant = 0; variant != 6; ++variant) {
+            const auto closeRoot = root / (L"delete-close-" + std::to_wstring(variant));
+            std::filesystem::create_directory(closeRoot);
+            const auto closeSource = (closeRoot / L"original.bin").wstring();
+            const auto returnedItem = (closeRoot / L"returned-item.bin").wstring();
+            check(sentinel(closeSource), L"normal delete close source fixture");
+            auto completed = std::make_unique<DeletePhotoAsyncResult>();
+            completed->generation = deletePhotoGeneration_.load();
+            completed->success = true;
+            completed->sourceRemovalAttempted = true;
+            completed->displayPath = closeSource;
+            check(PrepareDeletedAssetUndoRecord({closeSource}, closeSource, false, completed->undoRecord),
+                L"normal delete uses existing independent checkpoint owner");
+            if (completed->undoRecord.files.empty()) continue;
+            const auto checkpoint = completed->undoRecord.files.front().second;
+            const auto undoDirectory = std::filesystem::path(checkpoint).parent_path();
+            check(MoveFileExW(closeSource.c_str(), returnedItem.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE,
+                L"project-local simulation moves exact selected object");
+            fasticc::FileCommitRecycleResult receipt;
+            receipt.recycled = true;
+            if (variant != 4) {
+                receipt.nativeRecycleFilePath = returnedItem;
+                receipt.nativeRecycleFileIdentity = QueryFileIdentity(returnedItem, false);
+            }
+            check(RecordSuccessfulRecycle(*completed, closeSource, receipt),
+                L"successful recycle records physical effect separately from close proof");
+            HandleDeletePhotoReady(completed.release());
+            check(!deletedAssetUndoStack_.empty() &&
+                deletedAssetUndoStack_.back().sessionUndoOnly == (variant != 4),
+                L"only identity-proven delivered recycle accepts session close cleanup");
+            if (variant == 2) {
+                const auto version = QueryFileIdentity(returnedItem, false);
+                check(fasticc::FileCommitTransaction::DeleteOwnedFile(returnedItem, version) && sentinel(returnedItem),
+                    L"returned recycle item replaced before close simulation");
+            } else if (variant == 3) {
+                check(sentinel((undoDirectory / L"unrelated.txt").wstring()), L"foreign Undo directory occupant fixture");
+            } else if (variant == 5) {
+                RevokeDeletedUndoCloseAcceptance(deletedAssetUndoStack_.back());
+                deletedAssetUndoStack_.back().recoveryRequired = true;
+            }
+            if (variant == 1) ClearDeletedAssetUndoHistory();
+            RetireAcceptedUndoCheckpointsOnClose();
+            ClearDeletedAssetUndoHistory();
+            check(intact(returnedItem) && !QueryFileIdentity(closeSource).valid,
+                L"close cleanup leaves returned recycle object and selected source disposition intact");
+            if (variant == 0 || variant == 1) {
+                check(!std::filesystem::exists(undoDirectory),
+                    L"clean native delete close removes owned backup mapping and empty Undo directory including after history eviction");
+            } else if (variant == 3) {
+                check(!QueryFileIdentity(checkpoint).valid && !std::filesystem::exists(checkpoint + L".map") &&
+                    !std::filesystem::exists(checkpoint + L".recovery.txt") &&
+                    intact((undoDirectory / L"unrelated.txt").wstring()),
+                    L"close cleanup preserves foreign directory contents without false recovery notes");
+            } else {
+                check(QueryFileIdentity(checkpoint).valid && std::filesystem::exists(checkpoint + L".map") &&
+                    std::filesystem::exists(checkpoint + L".recovery.txt"),
+                    L"missing proof replaced recycle item and revoked Undo retain durable recovery copies");
+            }
+        }
         // Produce a durable interrupted recycle simulation in this test root,
         // then use the actual review menu and existing Undo executor to recover.
         const auto recoveredSource = (root / L"explicit-recovery.png").wstring();
@@ -4283,10 +4409,10 @@
             check(members.size() == 2u, L"old-mode paired operation scope remains intact");
             const auto jpgBefore = QueryFileIdentity(jpgPath);
             const auto rawBefore = QueryFileIdentity(rawPath);
-            check(!MovePathsToRecycleBin(members) && GetLastError() == ERROR_NOT_SUPPORTED &&
+            check(!MovePathsToRecycleBin(members) && GetLastError() == ERROR_INVALID_PARAMETER &&
                 SameFileIdentity(jpgBefore, QueryFileIdentity(jpgPath)) &&
                 SameFileIdentity(rawBefore, QueryFileIdentity(rawPath)),
-                L"existing T05 refusal preserves both original fixture members");
+                L"native recycle rejects missing expected identity versions before Shell");
             break;
         }
         case 8u: {

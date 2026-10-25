@@ -50,10 +50,12 @@ public:
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     CallStatus RenderPng(const std::wstring& path, std::uint32_t pageIndex,
         const std::wstring& outputPath, std::uint32_t targetDpi, std::wstring& error,
-        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u,
+        FileIdentityRecord* committedIdentity = nullptr);
     CallStatus RenderPng(const std::wstring& path, std::uint32_t pageIndex,
         const std::wstring& outputPath, std::uint32_t targetDpi, std::wstring& error,
-        const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+        const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u,
+        FileIdentityRecord* committedIdentity = nullptr);
     CallStatus ExtractTextPages(const std::wstring& path, std::vector<std::wstring>& pages,
         std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
     CallStatus ExtractTextPages(const std::wstring& path, std::vector<std::wstring>& pages,
@@ -80,7 +82,7 @@ private:
     CallStatus OpenLocked(const std::wstring&, std::uint32_t&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus PageDescriptorLocked(const std::wstring&, std::uint32_t, PdfPageDescriptor&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus RenderPreviewLocked(const std::wstring&, std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
-    CallStatus RenderPngLocked(const std::wstring&, std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus RenderPngLocked(const std::wstring&, std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const PdfCancellationProbe&, std::uint64_t, FileIdentityRecord*);
     CallStatus ExtractTextPagesLocked(const std::wstring&, std::vector<std::wstring>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus SearchTextLocked(const std::wstring&, const std::wstring&, PdfTextSearchReport&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus HasTextLocked(const std::wstring&, bool&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
@@ -103,6 +105,7 @@ private:
     bool SendPathLocked(MessageType, std::uint64_t, const Payload&, const std::wstring&, RequestId,
         std::wstring&, const PdfCancellationProbe& probe = {});
     CallStatus ReadResultLocked(RequestId, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
+    CallStatus ReadExportResultLocked(RequestId, std::uint64_t, const PdfCancellationProbe&, std::wstring&, FileIdentityRecord&);
     CallStatus ReadErrorLocked(const fasticc::ipc::MessageHeader&, const PdfCancellationProbe&, std::wstring&);
     bool RetryableTransportFailureLocked(CallStatus, const std::wstring&) const noexcept;
     mutable std::mutex ioMutex_;
