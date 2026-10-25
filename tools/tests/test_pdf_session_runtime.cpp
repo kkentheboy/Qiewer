@@ -511,6 +511,30 @@ void TestPdfScrubLatestWinsLargeDocument() {
 }
 
 void TestPdfScrollIndicatorMetricsAndScrubbing() {
+    // Idle hides both rail and page badge; hover/drag pins them, even without animation.
+    for (const bool animations : {false, true}) {
+        CHECK(fasticc::ComputePdfScrollIndicatorOpacity(0u, false, animations) == 1.0f);
+        CHECK(fasticc::ComputePdfScrollIndicatorOpacity(1999u, false, animations) == 1.0f);
+        CHECK(fasticc::ComputePdfScrollIndicatorOpacity(2200u, false, animations) == 0.0f);
+        CHECK(fasticc::ComputePdfScrollIndicatorOpacity(60000u, true, animations) == 1.0f);
+        // Renewed movement restarts the hold instead of leaving the badge faded.
+        CHECK(fasticc::ComputePdfScrollIndicatorOpacity(0u, false, animations) == 1.0f);
+    }
+    CHECK(fasticc::ComputePdfScrollIndicatorOpacity(2075u, false, true) == 0.5f);
+    CHECK(fasticc::ComputePdfScrollIndicatorOpacity(2075u, false, false) == 0.0f);
+
+    // A two-page thumb used almost the whole rail, leaving only ~12 DIP of travel
+    // in wide windows. Size against the rail so each page retains useful travel.
+    for (const float width : {400.0f, 1000.0f, 1600.0f}) {
+        for (const float scale : {1.0f, 1.5f, 2.0f}) {
+            const auto m = fasticc::ComputePdfScrollIndicatorMetrics(0, 0, width, 2u, 0, scale);
+            CHECK(m.canScrub);
+            CHECK(m.thumbWidth < m.railWidth);
+            CHECK(m.travel >= m.railWidth * 0.5f - 0.01f);
+            const float ratio = fasticc::ComputePdfScrubRatioFromPointer(m, m.railRight, m.thumbWidth);
+            CHECK(fasticc::MapPdfScrubRatioToPage(ratio, 2u) == 1u);
+        }
+    }
     // Zero or single page documents cannot scrub
     {
         const auto m0 = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, 1000.0f, 0u, 0.0f, 1.0f);

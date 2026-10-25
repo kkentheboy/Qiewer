@@ -528,6 +528,8 @@ struct PdfDocumentSession::Impl {
     bool Invoke(const PdfCancellationProbe& probe,
         std::function<bool(const std::atomic<bool>*)> work,
         bool highPriority = false) {
+        // A pre-cancelled caller must not race the owner or wait behind its queue.
+        if (probe && probe()) return false;
         auto localCancel = std::make_shared<std::atomic<bool>>(false);
         auto promise = std::make_shared<std::promise<bool>>();
         auto future = promise->get_future();

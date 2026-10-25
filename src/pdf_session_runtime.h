@@ -52,6 +52,19 @@ struct PdfScrollIndicatorMetrics {
     bool canScrub = false;
 };
 
+inline constexpr std::uint64_t kPdfScrollIndicatorHoldMs = 2000u;
+inline constexpr std::uint64_t kPdfScrollIndicatorFadeMs = 150u;
+
+// Presentation only: disabling animation still preserves idle auto-hide.
+inline float ComputePdfScrollIndicatorOpacity(
+    std::uint64_t idleMs, bool interacting, bool animations) noexcept {
+    if (interacting || idleMs <= kPdfScrollIndicatorHoldMs) return 1.0f;
+    if (!animations) return 0.0f;
+    const float t = std::clamp(static_cast<float>(idleMs - kPdfScrollIndicatorHoldMs) /
+        static_cast<float>(kPdfScrollIndicatorFadeMs), 0.0f, 1.0f);
+    return 1.0f - t * t * (3.0f - 2.0f * t);
+}
+
 inline std::uint32_t MapPdfScrubRatioToPage(float positionRatio, std::uint32_t pageCount) noexcept {
     if (pageCount <= 1u) return 0u;
     const float clamped = std::clamp(positionRatio, 0.0f, 1.0f);
@@ -82,8 +95,8 @@ inline PdfScrollIndicatorMetrics ComputePdfScrollIndicatorMetrics(
     m.railRight = m.railLeft + m.railWidth;
 
     const float originalThumbWidth = pageCount <= 1u
-        ? indicatorWidth
-        : std::clamp(indicatorWidth / static_cast<float>(pageCount), 18.0f * uiScale, indicatorWidth);
+        ? m.railWidth
+        : std::clamp(m.railWidth / static_cast<float>(pageCount), 18.0f * uiScale, m.railWidth);
     m.thumbWidth = std::min(originalThumbWidth, m.railWidth);
     m.travel = m.railWidth - m.thumbWidth;
     m.canScrub = (pageCount > 1u && m.travel > 0.001f);

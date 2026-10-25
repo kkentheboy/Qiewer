@@ -559,9 +559,8 @@ bool TestPdfCancellationLifecycle(
         std::chrono::steady_clock::now() - ocrStarted).count();
     if (ocrOk || cancelledOcrImage || ocrElapsed > 2000) return fail(L"ocr-cancel");
 
-    // Hold one real export callback inside the backend, then enqueue a second
-    // export with an already-cancelled probe.  In-process proves queue
-    // retirement; the worker facade proves transport admission cancellation.
+    // Hold a real export callback while pre-cancelled preview/export callers
+    // must be rejected before admission, without waiting for the busy owner.
     const auto firstOutput = runArtifacts / (useWorker ? L"pdf_lifecycle_worker_first.png" : L"pdf_lifecycle_inproc_first.png");
     const auto secondOutput = runArtifacts / (useWorker ? L"pdf_lifecycle_worker_existing.png" : L"pdf_lifecycle_inproc_existing.png");
     const std::vector<char> sentinel{'Q', 'I', 'E', 'W', 'E', 'R', '-', 'F', 'I', 'N', 'A', 'L'};
@@ -569,6 +568,8 @@ bool TestPdfCancellationLifecycle(
 
     std::atomic<bool> firstProgress{false};
     std::atomic<bool> firstDone{false};
+    std::atomic<bool> releaseFirst{false};
+    bool firstWaitExpired = false;
     bool firstOk = false;
     std::wstring firstError;
     std::thread first([&]() {
@@ -579,9 +580,14 @@ bool TestPdfCancellationLifecycle(
             [&](std::size_t done, std::size_t) {
                 if (done == 1u) {
                     firstProgress.store(true, std::memory_order_release);
-                    // Give the second caller a deterministic window while the
-                    // first backend request remains in its owning lifecycle.
-                    Sleep(250u);
+                    // Keep the owner occupied until the pre-cancelled callers return.
+                    // The deadline makes the old enqueue-before-probe race fail
+                    // deterministically instead of hanging the test on a busy owner.
+                    const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(5);
+                    while (!releaseFirst.load(std::memory_order_acquire) &&
+                        std::chrono::steady_clock::now() < deadline) Sleep(1u);
+                    firstWaitExpired = !releaseFirst.load(std::memory_order_acquire);
                 }
             });
         firstDone.store(true, std::memory_order_release);
@@ -590,9 +596,18 @@ bool TestPdfCancellationLifecycle(
         !firstProgress.load(std::memory_order_acquire) &&
         !firstDone.load(std::memory_order_acquire); ++wait) Sleep(2u);
     if (!firstProgress.load(std::memory_order_acquire)) {
+        releaseFirst.store(true, std::memory_order_release);
         if (first.joinable()) first.join();
         return fail(L"first-export");
     }
+
+    std::shared_ptr<fasticc::DecodedImage> busyOcrImage;
+    std::wstring busyOcrError;
+    const auto busyOcrStarted = std::chrono::steady_clock::now();
+    const bool busyOcrOk = session->RenderPreview(0u, 2048u, busyOcrImage,
+        busyOcrError, fasticc::PdfCancellationProbe([]() { return true; }), true);
+    const auto busyOcrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - busyOcrStarted).count();
 
     std::wstring queuedError;
     const auto queuedStarted = std::chrono::steady_clock::now();
@@ -602,7 +617,15 @@ bool TestPdfCancellationLifecycle(
     const auto queuedElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - queuedStarted).count();
     const auto afterQueued = ReadBytes(secondOutput);
+    releaseFirst.store(true, std::memory_order_release);
     if (first.joinable()) first.join();
+    if (busyOcrOk || busyOcrImage || busyOcrElapsed > 2000 || firstWaitExpired) {
+        std::wcerr << L"DEBUG: pre-cancelled preview requestOk=" << busyOcrOk
+            << L" image=" << static_cast<bool>(busyOcrImage)
+            << L" elapsedMs=" << busyOcrElapsed
+            << L" ownerWaitExpired=" << firstWaitExpired << L"\n";
+        return fail(L"pre-cancelled-preview-admission");
+    }
     if (queuedOk || afterQueued != sentinel || queuedElapsed > 5000 || !firstOk ||
         ReadBytes(firstOutput).empty()) return fail(L"queued-export-cancel");
 

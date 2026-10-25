@@ -314,8 +314,6 @@ constexpr UINT kEdgeComparePreviewDurationMs = 110;
 constexpr UINT kEdgeCompareCommitFadeDurationMs = 140;
 constexpr UINT kNavigationCounterHoldMs = 520;
 constexpr UINT kPdfScrollIndicatorMoveMs = 180;
-constexpr UINT kPdfScrollIndicatorHoldMs = 500;
-constexpr UINT kPdfScrollIndicatorFadeMs = 150;
 constexpr UINT kRotationVisualDurationMs = 120;
 constexpr UINT kFlipVisualDurationMs = 145;
 constexpr UINT kCropVisualDurationMs = 130;
@@ -8415,6 +8413,7 @@ private:
         WNDPROC original = app ? app->oldPdfPageEditWndProc_ : nullptr;
         TrackEditImeComposition(hwnd, message);
         if (app) {
+            if (message == WM_MOUSEMOVE) app->UpdatePdfScrollIndicatorFromCursor();
             if (message == WM_KEYDOWN) {
                 if (wParam == VK_RETURN) {
                     app->CommitPdfPageEdit();
@@ -8437,6 +8436,7 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->oldPdfSearchEditWndProc_ : nullptr;
         TrackEditImeComposition(hwnd, message);
+        if (app && message == WM_MOUSEMOVE) app->UpdatePdfScrollIndicatorFromCursor();
         if (app && message == WM_KEYDOWN) {
             if (wParam == VK_RETURN) {
                 app->SubmitPdfSearch((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
@@ -9352,6 +9352,7 @@ private:
             }
 
             case WM_DPICHANGED: {
+                ClearPdfScrollIndicatorInteraction();
                 uiMotionRuntime_.InvalidateDisplayTiming();
                 CancelPendingFullUpgrade();
                 AdvanceRecipePreviewGeneration();
@@ -9393,6 +9394,7 @@ private:
             }
 
             case WM_ENTERSIZEMOVE: {
+                ClearPdfScrollIndicatorInteraction();
                 MarkFullResolutionViewInteraction();
                 // Live resize intentionally hides Qiewer's floating toolbar. Keep the
                 // resize loop lightweight instead of painting a frozen toolbar image.
@@ -9434,6 +9436,7 @@ private:
             }
 
             case WM_SIZE: {
+                ClearPdfScrollIndicatorInteraction();
                 ResetBrowseWheelZoomGroup();
                 const bool liveWindowGesture = windowMoveSizeActive_;
                 if (liveWindowGesture) {
@@ -9890,6 +9893,7 @@ private:
 
             case WM_ACTIVATE:
                 if (LOWORD(wParam) == WA_INACTIVE) {
+                    ClearPdfScrollIndicatorInteraction();
                     fileDetailsToggleKeyDown_ = false;
                     CloseModeGuidancePopup();
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
@@ -10506,6 +10510,10 @@ private:
                         }
                         return 0;
                     }
+                    // Captured scrubbing remains the sole page-input owner until release.
+                    if (pdfPageScrubbing_) return 0;
+                    UpdatePdfScrollIndicatorFromCursor();
+                    StartPdfScrollIndicator(PdfNavigationBasePage());
                     const bool ctrlDown =
                         (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 ||
                         (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -12330,6 +12338,7 @@ private:
     }
 
     void UpdateToolbarAutoHideFromCursor() {
+        UpdatePdfScrollIndicatorFromCursor();
         if (toolbarSuppressedForLiveWindowResize_) return;
         if (modeGuidancePopupOpen_) {
             CancelToolbarAutoHideIdleTimer();
@@ -14687,10 +14696,11 @@ void RefreshUiFeedbackTicker() {
             pdfScrollIndicatorStartedAt_ = 0u;
             InvalidatePdfScrollIndicator();
         }
-        if (pdfScrollIndicatorActive_ && settings_.uiAnimations &&
+        if (pdfScrollIndicatorActive_ && !pdfScrollIndicatorHovered_ && !pdfPageScrubbing_ &&
             pdfScrollIndicatorLastActivityAt_ != 0u &&
             GetTickCount64() - pdfScrollIndicatorLastActivityAt_ >=
-                static_cast<ULONGLONG>(kPdfScrollIndicatorHoldMs + kPdfScrollIndicatorFadeMs)) {
+                fasticc::kPdfScrollIndicatorHoldMs +
+                    (settings_.uiAnimations ? fasticc::kPdfScrollIndicatorFadeMs : 0u)) {
             pdfScrollIndicatorLastActivityAt_ = 0u;
             InvalidatePdfScrollIndicator();
         }
@@ -38649,25 +38659,55 @@ void RefreshUiFeedbackTicker() {
 
     float PdfScrollIndicatorOpacity() const noexcept {
         if (!pdfScrollIndicatorActive_) return 0.0f;
-        if (pdfPageScrubbing_) return 1.0f;
-        if (!settings_.uiAnimations || pdfScrollIndicatorLastActivityAt_ == 0u) return 0.10f;
-        const ULONGLONG elapsed = GetTickCount64() - pdfScrollIndicatorLastActivityAt_;
-        if (elapsed <= static_cast<ULONGLONG>(kPdfScrollIndicatorHoldMs)) return 1.0f;
-        const ULONGLONG fadeElapsed = elapsed - static_cast<ULONGLONG>(kPdfScrollIndicatorHoldMs);
-        const float t = std::clamp(
-            static_cast<float>(fadeElapsed) /
-                static_cast<float>(std::max<UINT>(1u, kPdfScrollIndicatorFadeMs)),
-            0.0f, 1.0f);
-        const float eased = t * t * (3.0f - 2.0f * t);
-        return 1.0f - 0.90f * eased;
+        if (pdfPageScrubbing_ || pdfScrollIndicatorHovered_) return 1.0f;
+        if (pdfScrollIndicatorLastActivityAt_ == 0u) return 0.0f;
+        return fasticc::ComputePdfScrollIndicatorOpacity(
+            GetTickCount64() - pdfScrollIndicatorLastActivityAt_, false, settings_.uiAnimations);
     }
 
     bool PdfScrollIndicatorNeedsTicks() const noexcept {
-        if (!pdfScrollIndicatorActive_) return false;
-        if (pdfPageScrubbing_) return true;
-        if (!settings_.uiAnimations || pdfScrollIndicatorLastActivityAt_ == 0u) return false;
-        return GetTickCount64() - pdfScrollIndicatorLastActivityAt_ <
-            static_cast<ULONGLONG>(kPdfScrollIndicatorHoldMs + kPdfScrollIndicatorFadeMs);
+        if (!pdfScrollIndicatorActive_ || !pdfRuntime_.DocumentActive() ||
+            pdfRuntime_.PageSelectionActive()) return false;
+        if (settings_.uiAnimations && pdfScrollIndicatorStartedAt_ != 0u) return true;
+        return !pdfPageScrubbing_ && !pdfScrollIndicatorHovered_ &&
+            pdfScrollIndicatorLastActivityAt_ != 0u;
+    }
+
+    void UpdatePdfScrollIndicatorFromCursor() {
+        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !hwnd_) {
+            pdfScrollIndicatorHovered_ = false;
+            pdfScrollIndicatorPointerKnown_ = false;
+            return;
+        }
+        POINT point{};
+        if (!GetCursorPos(&point) || !ScreenToClient(hwnd_, &point)) return;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        POINT screenPoint = point;
+        ClientToScreen(hwnd_, &screenPoint);
+        const HWND underPointer = WindowFromPoint(screenPoint);
+        const bool inside = PtInRect(&client, point) != FALSE &&
+            (underPointer == hwnd_ || IsChild(hwnd_, underPointer));
+        const bool hovered = inside && underPointer == hwnd_ &&
+            PdfScrollIndicatorHitTest(point.x, point.y, true);
+        const bool moved = inside && (!pdfScrollIndicatorPointerKnown_ ||
+            point.x != pdfScrollIndicatorPointer_.x || point.y != pdfScrollIndicatorPointer_.y);
+        const bool hoverChanged = hovered != pdfScrollIndicatorHovered_;
+        pdfScrollIndicatorHovered_ = hovered;
+        pdfScrollIndicatorPointerKnown_ = inside;
+        pdfScrollIndicatorPointer_ = point;
+        if (!moved && !hoverChanged) return;
+        if (!pdfScrollIndicatorActive_) StartPdfScrollIndicator(PdfNavigationBasePage());
+        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        InvalidatePdfScrollIndicator();
+        RefreshUiFeedbackTicker();
+    }
+
+    void ClearPdfScrollIndicatorInteraction() {
+        pdfScrollIndicatorHovered_ = false;
+        pdfScrollIndicatorPointerKnown_ = false;
+        pdfScrollIndicatorLastActivityAt_ = 0u;
+        InvalidatePdfScrollIndicator();
     }
 
     void InvalidatePdfScrollIndicator() {
@@ -38680,10 +38720,9 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartPdfScrollIndicator(std::uint32_t targetPage) {
-        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || pdfRuntime_.Document().PageCount() <= 1u) return;
+        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || pdfRuntime_.Document().PageCount() == 0u) return;
         const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
-        const float next = static_cast<float>(std::min(targetPage, pageCount - 1u)) /
-            static_cast<float>(pageCount - 1u);
+        const float next = fasticc::MapPdfPageToScrubRatio(targetPage, pageCount);
         pdfScrollIndicatorStartPosition_ = PdfScrollIndicatorPosition();
         pdfScrollIndicatorTargetPosition_ = next;
         pdfScrollIndicatorActive_ = true;
@@ -38712,6 +38751,7 @@ void RefreshUiFeedbackTicker() {
 
         const std::uint32_t page = std::min(PdfNavigationBasePage(), pageCount - 1u);
         const float opacity = PdfScrollIndicatorOpacity();
+        if (opacity <= 0.0f) return;
 
         ID2D1SolidColorBrush* track = GetCachedSolidColorBrush(
             D2D1::ColorF(0.78f, 0.78f, 0.78f, 0.72f * opacity));
@@ -38736,10 +38776,8 @@ void RefreshUiFeedbackTicker() {
                 m.top + UiF(8.0f) + badgeHeight);
             ID2D1SolidColorBrush* badgeBg = GetCachedSolidColorBrush(
                 D2D1::ColorF(0.12f, 0.13f, 0.15f, 0.90f * opacity));
-            const float textTone = 0.12f + 0.85f * std::clamp(
-                (opacity - 0.10f) / 0.90f, 0.0f, 1.0f);
             ID2D1SolidColorBrush* badgeText = GetCachedSolidColorBrush(
-                D2D1::ColorF(textTone, textTone, textTone, opacity));
+                D2D1::ColorF(0.97f, 0.97f, 0.97f, opacity));
             if (badgeBg) renderTarget_->FillRoundedRectangle(
                 D2D1::RoundedRect(badge, UiF(7.0f), UiF(7.0f)), badgeBg);
             const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
@@ -38757,10 +38795,12 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(track);
     }
 
-    bool PdfScrollIndicatorHitTest(int x, int y) const {
+    bool PdfScrollIndicatorHitTest(int x, int y, bool includeBadge = false) const {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !hwnd_) return false;
+        if (pdfRuntime_.SearchPanelActive() &&
+            IsPointInsideRect(PdfSearchPanelRect(), static_cast<float>(x), static_cast<float>(y))) return false;
         const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
-        if (pageCount <= 1u) return false;
+        if (pageCount == 0u || (!includeBadge && pageCount <= 1u)) return false;
         RECT client{};
         GetClientRect(hwnd_, &client);
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
@@ -38768,7 +38808,15 @@ void RefreshUiFeedbackTicker() {
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
             static_cast<float>(client.left), static_cast<float>(client.top), clientWidth,
             pageCount, position, UiF(1.0f));
-        if (!m.canScrub) return false;
+        if (!m.canScrub && !includeBadge) return false;
+
+        if (includeBadge) {
+            const float center = static_cast<float>(client.left) + clientWidth * 0.5f;
+            if (static_cast<float>(x) >= center - UiF(56.0f) &&
+                static_cast<float>(x) <= center + UiF(56.0f) &&
+                static_cast<float>(y) >= m.top + UiF(8.0f) &&
+                static_cast<float>(y) <= m.top + UiF(38.0f)) return true;
+        }
 
         const float hitTop = static_cast<float>(client.top);
         const float hitBottom = m.top + m.height + UiF(14.0f);
@@ -38876,6 +38924,7 @@ void RefreshUiFeedbackTicker() {
 
         pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
         InvalidatePdfScrollIndicator();
+        RefreshUiFeedbackTicker();
         UpdateToolbarState();
         InvalidateImageViewport();
     }
@@ -39074,6 +39123,7 @@ void RefreshUiFeedbackTicker() {
         ClampPdfGalleryScrollRowToCurrentMetrics();
         BeginToolbarContentTransition();
         pdfRuntime_.SetPageSelectionActive(true);
+        ClearPdfScrollIndicatorInteraction();
         // Build the complete first-frame skeleton before starting motion. The current
         // page can use bitmap_ immediately; remaining thumbnails arrive into stable
         // placeholders without changing gallery geometry.
@@ -39102,6 +39152,7 @@ void RefreshUiFeedbackTicker() {
         pdfRuntime_.SetGalleryPrefetchPending(false);
         pdfRuntime_.ClearThumbnailGpuPromotionQueue();
         ClearPdfThumbnailCache();
+        StartPdfScrollIndicator(PdfNavigationBasePage());
         LayoutToolbarButtons();
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -39655,6 +39706,8 @@ void RefreshUiFeedbackTicker() {
         pdfScrollIndicatorActive_ = false;
         pdfScrollIndicatorStartedAt_ = 0u;
         pdfScrollIndicatorLastActivityAt_ = 0u;
+        pdfScrollIndicatorHovered_ = false;
+        pdfScrollIndicatorPointerKnown_ = false;
         BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, generation, L"正在打开 PDF…");
         const std::uint32_t initialPreviewEdge = PdfNavigationPreviewEdge();
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
@@ -40272,6 +40325,7 @@ void RefreshUiFeedbackTicker() {
                     return;
                 }
                 DisplayPdfPageImage(result->image, false, result->previewEdge);
+                StartPdfScrollIndicator(pdfRuntime_.PageIndex());
                 if (restored) {
                     if (!restoredFit && result->bookmarkRasterWidth != 0u && result->image->width != 0u)
                         restoredZoom *= static_cast<float>(result->bookmarkRasterWidth) / result->image->width;
@@ -65358,6 +65412,9 @@ private:
     float pdfScrollIndicatorStartPosition_ = 0.0f;
     float pdfScrollIndicatorTargetPosition_ = 0.0f;
     ULONGLONG pdfScrollIndicatorLastActivityAt_ = 0u;
+    bool pdfScrollIndicatorHovered_ = false;
+    bool pdfScrollIndicatorPointerKnown_ = false;
+    POINT pdfScrollIndicatorPointer_{};
     bool pdfPageScrubbing_ = false;
     float pdfPageScrubGrabOffset_ = 0.0f;
     std::uint32_t pdfPageScrubInitialPage_ = 0u;

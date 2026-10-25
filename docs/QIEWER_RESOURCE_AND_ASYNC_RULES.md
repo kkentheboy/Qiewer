@@ -612,6 +612,14 @@ instant return without redundant decoding.
 
 ### 6.4.1 PDF request and export cancellation
 
+The in-process document executor checks an owning probe before enqueueing work.
+An already-cancelled caller returns without competing with the document owner or
+waiting for an unrelated queued operation. Once admitted, cancellation continues
+through the existing local token and owner-task retirement before captured result
+references are released. The facade lifecycle regression holds a real export
+callback until pre-cancelled preview/export callers return, covering this admission
+boundary without changing the existing cancellation latency limits.
+
 The PDF worker façade and the Windows PDF in-process backend implement the same
 request lifecycle. Thumbnail batches and the single-page preview used by the
 OCR/image path receive an owning `PdfCancellationProbe`; the probe is copied
