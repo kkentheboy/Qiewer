@@ -385,6 +385,11 @@ transfers or retains its undo checkpoint, without executing a stale post action.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.
+Clipboard preparation captures its Session/source proof before reentrant UI
+presentation, rechecks after presentation and validates that proof again at
+delivery. Its worker only renders the immutable snapshot and never mutates the
+Session; failed, stale, cancelled and closing requests retire their existing
+clipboard request/lease without publishing pixels.
 Split detection/export and editor detection use this same transport. Their
 ViewerApp-owned operation ids are distinct from transport ids and must match
 before retiring busy/overlay/launch intent; an old result with a matching
@@ -395,14 +400,14 @@ join. Committed Split slices remain published files on failure,
 stale completion or close. Export reserves output accounting before publication
 and carries its source identity, load generation and content revision. The
 post-dialog continuation rechecks the original operation context.
-While either owner has an active Split detection/export or editor-detection
+While an owner has an active PDF page/export/send, Split detection/export or editor-detection
 request, `ViewerApp` may arm its single local `kOwnerCompletionTimerId` at
-100 ms. Each tick only invokes the existing Split/editor mailbox drains; it is
+100 ms. Each tick only invokes the existing owner mailbox drains; it is
 transport maintenance, not scheduling, currentness, or a second owner. The
 timer stops when no active request or retained terminal remains and is stopped
 on shutdown. If arming fails, the owner does not launch the corresponding
-worker and performs the same busy/overlay cleanup and toolbar refresh as its
-existing launch-failure path.
+worker. Owners that already claimed busy/overlay state retire it through their
+existing launch-failure path; PDF pages arm before claiming that state.
 Transport ids do not grant currentness. A failed post retains its payload for
 the next owner action; shutdown transfers pending payloads to owner cleanup
 after stopping workers. Cleanup retires only the matching request generation,
@@ -568,6 +573,9 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - GPU frame entries bind to the exact DecodedImage payload instance (payloadBinding / payloadAddress) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags). Reusing cached D2D bitmaps requires matching payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
 - RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source pixels plus either a complete transformed display buffer or an explicit identity-sRGB display descriptor, and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
+- Zoom-detail in-flight state starts only after its existing upgrade lane accepts
+  the request. Memory or worker-start admission failure leaves that demand
+  retryable under the same image generation, without weakening the peak budget.
 - HEIC/HEIF/AVIF and other existing bounded/specialized foreground routes remain on that route until format-specific Direct-Native A/B evidence validates a change. MP alone is not routing authority.
 - These policies do not mint generation/tickets and do not create a Global CacheManager or Global Decode Scheduler.
 
@@ -689,6 +697,13 @@ and COM. The controlled message-7 queued-open mode keeps the UI dispatcher
 occupied until the real open result is queued, then synchronously runs WM_CLOSE;
 the dropped notification cannot strand its session. Failed posts release their
 unpublished result, while ticket/generation checks remain with PdfSessionRuntime.
+
+Foreground page results remain in the existing PDF completion mailbox even when
+PostMessage fails. The already-armed owner timer consumes them through the normal
+ticket/document/page handler and continues any queued page. Mailbox allocation
+failure or worker exception records the exact page-request generation for UI-owner
+terminal retirement; a stale terminal cannot clear a newer busy request. Shutdown
+stops the timer, cancels/joins producers and closes this same mailbox.
 
 The in-process document executor checks an owning probe before enqueueing work.
 An already-cancelled caller returns without competing with the document owner or

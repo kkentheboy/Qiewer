@@ -63,7 +63,11 @@ def write_pdf_fixture(path: Path, page_count: int = 8) -> None:
 
 
 def main() -> int:
-    pdf_mode = len(sys.argv) in (5, 6)
+    raster_mode = len(sys.argv) == 5 and sys.argv[3] == "--raster-fixture"
+    raster_source = Path(sys.argv[4]).resolve() if raster_mode else None
+    if raster_source is not None and not raster_source.is_file():
+        raise ValueError("raster fixture must be an existing real image")
+    pdf_mode = len(sys.argv) in (5, 6) and not raster_mode
     queued_open_close = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--queued-open-close"
     shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] in ("--shutdown", "--queued-open-close")
     pdf_start = len(sys.argv) == 4 and sys.argv[3] == "--pdf-start"
@@ -72,7 +76,7 @@ def main() -> int:
             pdf_mode and (not Path(sys.argv[3]).is_file() or sys.argv[4] not in ("worker", "in-process") or
                           (len(sys.argv) == 6 and not shutdown_mode))):
         print("usage: test_stage3_production.py <Qiewer.exe> <project-artifact-directory> "
-              "[--pdf-start | <PDF> <worker|in-process> [--shutdown|--queued-open-close]]")
+              "[--raster-fixture <image> | --pdf-start | <PDF> <worker|in-process> [--shutdown|--queued-open-close]]")
         return 2
     exe = Path(sys.argv[1]).resolve()
     root = Path(sys.argv[2]).resolve()
@@ -82,6 +86,9 @@ def main() -> int:
     root.mkdir(parents=True, exist_ok=False)
     for name, color in (("A.png", "red"), ("B.png", "green"), ("C.png", "blue"), ("Original.png", "red")):
         fixture = Image.new("RGB", (240, 160), color)
+        if raster_source is not None and name in ("A.png", "Original.png"):
+            with Image.open(raster_source) as photo:
+                fixture = photo.convert("RGB").resize((240, 160))
         if name in ("A.png", "Original.png"):
             # Asymmetric pixels make flip/rotation/render assertions meaningful.
             fixture.paste("white", (0, 0, 80, 53))

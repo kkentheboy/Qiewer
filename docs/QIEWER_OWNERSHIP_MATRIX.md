@@ -59,6 +59,12 @@ Compare role swaps retire old tickets while preserving the content's quality and
 pending actual-size intent. Failed upgrade delivery records the exact ticket in
 the existing async owner; only UI-owner consumption settles the pane state.
 
+Clipboard copy transports a captured DocumentSession rendition: Session
+state/source currentness stays with EditWorkspaceRuntime, while ViewerApp owns
+its copy request/mailbox. PDF page failed-post results and scalar terminals are
+consumed by ViewerApp's existing completion timer; only its UI thread invokes
+PdfSessionRuntime page completion and queued-page continuation.
+
 The running-image panel's existing row projection owns its small peer rendition
 and active D2D bitmap as presentation resources only. Queries carry the existing
 request id, source HWND/PID and file identity; panel generation/current-self

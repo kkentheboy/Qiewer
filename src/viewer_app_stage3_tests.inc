@@ -219,6 +219,48 @@
             L"realOcrCancel latencyMs=" + std::to_wstring(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - realOcrCancelAt).count()));
+        // Fail the first result post at the production transport boundary. The
+        // existing owner timer must consume it and launch the queued real page.
+        retireExistingPdfJobs();
+        pdfRuntime_.ClearPageCache();
+        const auto failedPage = pdfRuntime_.PageIndex();
+        const auto nextPage = (failedPage + 1u) % pdfRuntime_.Document().PageCount();
+        const auto failedWork = pdfRuntime_.BeginPageRequest(failedPage);
+        const auto failedTicket = BeginPdfAsyncOperation(fasticc::PdfAsyncKind::PagePreview,
+            pdfRuntime_.Document().path, failedWork.operationGeneration);
+        check(ArmOwnerCompletionTimer(), L"page delivery arms the existing completion timer");
+        RequestPdfPage(nextPage, 4096u, true);
+        auto failedPost = std::make_unique<PdfAsyncResult>();
+        failedPost->kind = fasticc::PdfAsyncKind::PagePreview;
+        failedPost->generation = pdfRuntime_.Generation();
+        failedPost->operationGeneration = failedWork.operationGeneration;
+        failedPost->ticket = failedTicket;
+        failedPost->path = pdfRuntime_.Document().path;
+        failedPost->pageIndex = failedPage;
+        failedPost->cancelled = true;
+        const auto retainedBefore = pdfExportMailbox_.PendingCount();
+        check(!PublishPdfPageResult(std::move(failedPost), [](std::uintptr_t) { return false; }) &&
+                pdfExportMailbox_.PendingCount() == retainedBefore + 1u && pdfRuntime_.PageBusy(),
+            L"failed page post retains its exact result without worker-side busy mutation");
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.PageRequestGeneration() > failedWork.operationGeneration,
+            L"owner fallback drains failed post and launches queued page request");
+        for (auto& worker : auxiliaryThreads_) if (worker.joinable()) worker.join();
+        auxiliaryThreads_.clear();
+        while (PeekMessageW(&terminal, hwnd_, kMessagePdfReady, kMessagePdfReady, PM_REMOVE))
+            DispatchMessageW(&terminal);
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.PageBusy() && pdfRuntime_.PageIndex() == nextPage,
+            L"queued real page renders after failed post and retires busy exactly once");
+        const auto staleWork = pdfRuntime_.BeginPageRequest(nextPage);
+        const auto currentWork = pdfRuntime_.BeginPageRequest(nextPage);
+        HandlePdfPageTerminal(staleWork.operationGeneration);
+        check(pdfRuntime_.PageBusy(), L"stale page terminal preserves a newer request");
+        RecordPdfPageTerminalFailure(currentWork.operationGeneration);
+        RecordPdfPageTerminalFailure(staleWork.operationGeneration);
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.PageBusy(), L"latest scalar terminal survives an older failed producer");
+
         // Deliver a result carrying a valid current document generation but a
         // ticket invalidated by the owner. This invokes the real UI result
         // handler, including its final CanCommit gate, so a late page result

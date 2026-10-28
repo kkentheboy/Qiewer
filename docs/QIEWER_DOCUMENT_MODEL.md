@@ -50,6 +50,18 @@ It explicitly does **not** own selection, active tool, Undo/Redo cursors, dirty 
 
 ## 2. DocumentSession = unique action/history authority
 
+Full-size clipboard copy replays the captured DocumentSession state through its
+existing renderer, including annotations and masks; the legacy Recipe alone
+cannot represent current Session edits. File-backed copies decode against the
+captured source identity. Memory-backed copies retain the original pixels or
+encoded input. Delivery checks the captured document, source context and state
+version before replacing clipboard contents. Copy preparation creates no history
+entry, dirty transition or save authority.
+
+If closing denies file-commit admission after encoding, the save caller retires
+only its identity-proven uncommitted stage. A replacement object at that pathname
+is retained; the closed admission never permits publication or source overwrite.
+
 `DocumentSession` is the existing raster `EditSession` evolved in place. `using EditSession = DocumentSession` exists only for source compatibility; it is the same type/storage and is not a second authority.
 
 It owns:

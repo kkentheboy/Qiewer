@@ -1102,7 +1102,7 @@ else:
          'zoom demand treats a pending bounded proxy as if native detail were already ready')
 
 arm_full_start = main.find('void ArmCurrentFullUpgrade(')
-arm_full_end = main.find('void QueueFullUpgrade(', arm_full_start)
+arm_full_end = main.find('bool QueueFullUpgrade(', arm_full_start)
 if arm_full_start < 0 or arm_full_end < 0:
     failures.append('ArmCurrentFullUpgrade missing')
 else:

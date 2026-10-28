@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(Qiewer LANGUAGES C CXX)
 
+option(BUILD_TESTING "Build Qiewer tests" ON)
 enable_testing()
 
 set(QIEWER_VERSION "4.5.201")

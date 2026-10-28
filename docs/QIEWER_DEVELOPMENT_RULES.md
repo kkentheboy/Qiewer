@@ -1,5 +1,9 @@
 # Qiewer Development Rules
 
+Fresh CMake configurations default BUILD_TESTING to ON while preserving an
+explicit OFF. Local VS Code tests delegate to tools/run_validation.ps1 Full;
+the validation policy and entry point retain build/test selection authority.
+
 Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTURE_STANDARD.md` first.
 
 1. **No second writable authority.** Find the current owner before adding state.

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 from pathlib import Path
 from contract_effective_sources import read_effective_installer, read_effective_release
+from test_release_validation_target_coverage import (
+    check_vscode_tests_route, cmake_set_block, targets_in,
+)
 
 root = Path(__file__).resolve().parents[1]
 cmake = (root / "external/AiElementEdit/CMakeLists.txt").read_text(encoding="utf-8")
@@ -51,8 +54,15 @@ assert "PdfDocumentSessionInProcess::Open" in proxy
 assert "add_dependencies(QiewerAiElementEdit QiewerPdfWorker)" in cmake
 for script_name, script in (("tools/vscode_build.bat", vscode_build), ("build_release.bat", release_build)):
     assert "QiewerPdfWorker.exe" in script, f"{script_name} does not ship QiewerPdfWorker.exe"
-    assert "QiewerPdfWorkerSmokeTests" in script, f"{script_name} does not build PR13 smoke tests"
-    assert "QiewerPdfWorkerFacadeTests" in script, f"{script_name} does not build PR13 facade tests"
+    if script_name == "tools/vscode_build.bat":
+        check_vscode_tests_route()
+        root_cmake = (root / "CMakeLists.txt").read_text(encoding="utf-8")
+        validation_targets = targets_in(cmake_set_block(root_cmake, "QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES"))
+        for target in ("QiewerPdfWorkerSmokeTests", "QiewerPdfWorkerFacadeTests"):
+            assert target in validation_targets, f"unified validation omits {target}"
+    else:
+        assert "QiewerPdfWorkerSmokeTests" in script, f"{script_name} does not build PR13 smoke tests"
+        assert "QiewerPdfWorkerFacadeTests" in script, f"{script_name} does not build PR13 facade tests"
 assert 'Source: "{#PackageStageDir}\\QiewerPdfWorker.exe"' in installer
 close_filter = next((line for line in installer.splitlines() if line.startswith("CloseApplicationsFilter=")), "")
 assert "QiewerPdfWorker.exe" in close_filter
