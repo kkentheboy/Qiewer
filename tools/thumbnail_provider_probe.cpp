@@ -1398,8 +1398,12 @@ bool RunRasterStreamThumbnailProbe(const std::filesystem::path& fixture,
         HGDIOBJ oldBitmap = dc ? SelectObject(dc, bitmap) : nullptr;
         if (dc && oldBitmap) {
             for (int y = height / 2; y < height && !opaqueBadge; ++y) {
-                for (int x = width / 2; x < width; ++x) {
-                    if (GetPixel(dc, x, y) == fill) {
+                // The shared badge contract anchors the label at lower-left.
+                // Searching the opposite half rejected valid EXR/HDR output.
+                for (int x = 0; x < std::max(1, width / 2); ++x) {
+                    DibPixel pixel{};
+                    if (GetPixel(dc, x, y) == fill && ReadDibPixel(section, x, y, pixel) &&
+                        pixel.alpha == 255u) {
                         opaqueBadge = true;
                         break;
                     }
@@ -1418,7 +1422,9 @@ bool RunRasterStreamThumbnailProbe(const std::filesystem::path& fixture,
         (thumbnail ? L"passed" : L"failed") << L" (create=0x" << std::hex <<
         static_cast<unsigned long>(createHr) << L", init=0x" <<
         static_cast<unsigned long>(initHr) << L", thumb=0x" <<
-        static_cast<unsigned long>(thumbHr) << std::dec << L")\n";
+        static_cast<unsigned long>(thumbHr) << std::dec << L", alpha=" << static_cast<int>(alpha)
+        << L", width=" << section.dsBm.bmWidth << L", height=" << std::abs(section.dsBm.bmHeight)
+        << L", badgeExpected=" << expectsBadge << L", opaqueBadge=" << opaqueBadge << L")\n";
     if (bitmap) DeleteObject(bitmap);
     if (stream) stream->Release();
     if (initializer) initializer->Release();

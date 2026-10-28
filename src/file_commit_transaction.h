@@ -9,6 +9,13 @@
 
 namespace fasticc {
 
+struct FileCommitBackupAttempt {
+    bool fallback = false;
+    std::wstring stage;
+    unsigned long errorCode = 0ul;
+    std::wstring error;
+};
+
 struct FileCommitBackupResult {
     std::wstring backupPath;
     // Durable mapping for the checkpoint.  The mapping is flushed before a
@@ -21,10 +28,16 @@ struct FileCommitBackupResult {
     // restore or delete a checkpoint after a pathname replacement.
     FileIdentityRecord checkpointIdentity{};
     FileIdentityRecord mappingIdentity{};
+    // Diagnostics carry no source paths, SID or ACL contents. Keep earlier
+    // sibling failures when a fallback is attempted (including on success).
+    std::wstring stage;
+    unsigned long errorCode = 0ul;
+    std::vector<FileCommitBackupAttempt> attempts;
     std::wstring error;
 
     bool Succeeded() const noexcept {
-        return !backupPath.empty() && !mappingPath.empty() && sourceIdentity.valid &&
+        return error.empty() && errorCode == 0ul &&
+            !backupPath.empty() && !mappingPath.empty() && sourceIdentity.valid &&
             sourceIdentity.hasStableFileId && checkpointIdentity.valid &&
             checkpointIdentity.hasStableFileId && mappingIdentity.valid &&
             mappingIdentity.hasStableFileId;

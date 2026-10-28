@@ -21,16 +21,18 @@ Only the files explicitly listed in this section are Current Authority. A file i
 
 ## Execution plans (non-Authority)
 
-The following documents are planned work and design discussion material, not current implementation Authority or execution authorization. Implement in order, starting each later branch from the merged dependency; completed plans move to history or are explicitly marked Historical.
+The following documents are planned work and design discussion material, not current implementation Authority or execution authorization. Their files are currently absent from the working tree; the names below preserve navigation context without linking to missing files. Their historical task status is not the status of the current candidate.
 
-- [2026-10-18 audit repairs and sub-agent work plan](plans/QIEWER_AUDIT_REPAIR_PLAN_20261018.md) — F1–F19 repair packages, dependencies, worker assignments and verification; pending execution.
-- [2026-10-22 window preview and operation UX repair plan](plans/QIEWER_WINDOW_PREVIEW_AND_OPERATION_UX_PLAN_20261022.md) — U1–U7 in-app running-image cards, source disposition, cancellation and completion feedback. Section 10 records the clarified pre-export choice and user-authorized Undo-backed Split removal. Its former native-recycle prohibition is superseded by the user's 2026-10-25 source-change confirmation policy in Current Authority; the standard native implementation and its real-system acceptance are separate evidence.
+- 2026-10-18 audit repairs and sub-agent work plan (`plans/QIEWER_AUDIT_REPAIR_PLAN_20261018.md`, absent) — F1–F19 repair packages, dependencies, worker assignments and verification; historical plan status requires later execution evidence.
+- 2026-10-22 window preview and operation UX repair plan (`plans/QIEWER_WINDOW_PREVIEW_AND_OPERATION_UX_PLAN_20261022.md`, absent) — U1–U7 in-app running-image cards, source disposition, cancellation and completion feedback. Section 10 recorded the clarified pre-export choice and user-authorized Undo-backed Split removal. Its former native-recycle prohibition is superseded by the user's 2026-10-25 source-change confirmation policy in Current Authority; the standard native implementation and its real-system acceptance are separate evidence.
 
 ## Historical evidence
 
-Completed plans, migration ledgers, execution logs, responsibility snapshots and superseded baselines live under `docs/history/`. They are retained for traceability only and must not override Current Authority.
+Retained plans, migration ledgers, execution logs, responsibility snapshots and superseded baselines belong under `docs/history/` and must not override Current Authority. Retired files remain available through Git history for traceability; their removal does not establish acceptance of the current candidate.
 
-- [PR 1 local candidate execution](history/PR01_LOCAL_CANDIDATE_EXECUTION_20261016.md)
-- [PR 2 delete and behavior execution plan](history/PR02_DELETE_AND_BEHAVIOR_EXECUTION_PLAN_20261016.md)
-- [PR 3 user experience and engineering execution plan](history/PR03_UX_AND_ENGINEERING_EXECUTION_PLAN_20261016.md)
-- [2026-10-12 Windows data-safety acceptance and supporting artifacts](history/windows-data-safety-20261012/Qiewer_Windows_Data_Safety_Acceptance.md) — historical HEAD and test results, not acceptance evidence for the current candidate.
+The following historical files are also currently absent from the working tree; their existing deletions are preserved:
+
+- PR 1 local candidate execution — `history/PR01_LOCAL_CANDIDATE_EXECUTION_20261016.md`.
+- PR 2 delete and behavior execution plan — `history/PR02_DELETE_AND_BEHAVIOR_EXECUTION_PLAN_20261016.md`.
+- PR 3 user experience and engineering execution plan — `history/PR03_UX_AND_ENGINEERING_EXECUTION_PLAN_20261016.md`.
+- 2026-10-12 Windows data-safety acceptance and supporting artifacts — `history/windows-data-safety-20261012/Qiewer_Windows_Data_Safety_Acceptance.md`; historical HEAD and test results, not acceptance evidence for the current candidate.

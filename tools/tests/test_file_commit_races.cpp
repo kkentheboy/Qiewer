@@ -1,7 +1,9 @@
 // Exercise the actual transaction with deterministic interleaving at Win32's
 // rename boundary. All objects belong to this finite, project-local test.
 #include <windows.h>
+#include <aclapi.h>
 #include <cassert>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -9,11 +11,105 @@
 #include <string>
 
 namespace {
-enum class Injection { None, SwapSource, ClaimDestination, SwapStage };
+enum class Injection {
+    None,
+    SwapSource,
+    ClaimDestination,
+    SwapStage,
+    CheckpointSecurityRead,
+    CheckpointStageCreate,
+    CheckpointStageWrite,
+    CheckpointStageFlush,
+    CheckpointMappingWrite,
+};
 Injection injection = Injection::None;
 std::filesystem::path raceSourcePath, raceStagePath, raceOutsiderPath;
 unsigned int renames = 0u;
 bool injected = false;
+HANDLE faultStageHandle = INVALID_HANDLE_VALUE;
+HANDLE faultMappingHandle = INVALID_HANDLE_VALUE;
+
+bool HasPathToken(LPCWSTR path, const wchar_t* token) {
+    return path != nullptr && token != nullptr && std::wstring(path).find(token) != std::wstring::npos;
+}
+
+bool IsMappingPath(LPCWSTR path) {
+    if (path == nullptr) return false;
+    const std::wstring value(path);
+    return value.size() >= 4u && value.compare(value.size() - 4u, 4u, L".map") == 0;
+}
+
+DWORD WINAPI InterleavedGetSecurityInfo(
+    HANDLE object,
+    SE_OBJECT_TYPE objectType,
+    SECURITY_INFORMATION securityInformation,
+    PSID* owner,
+    PSID* group,
+    PACL* dacl,
+    PACL* sacl,
+    PSECURITY_DESCRIPTOR* descriptor) {
+    if (injection == Injection::CheckpointSecurityRead) {
+        injected = true;
+        return ERROR_ACCESS_DENIED;
+    }
+    return ::GetSecurityInfo(
+        object, objectType, securityInformation, owner, group, dacl, sacl, descriptor);
+}
+
+HANDLE WINAPI InterleavedCreateFileW(
+    LPCWSTR path,
+    DWORD access,
+    DWORD shareMode,
+    LPSECURITY_ATTRIBUTES securityAttributes,
+    DWORD creationDisposition,
+    DWORD flagsAndAttributes,
+    HANDLE templateFile) {
+    if (injection == Injection::CheckpointStageCreate &&
+        HasPathToken(path, L".qiewer_undo_restore_")) {
+        injected = true;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE handle = ::CreateFileW(
+        path, access, shareMode, securityAttributes, creationDisposition,
+        flagsAndAttributes, templateFile);
+    if (handle != INVALID_HANDLE_VALUE && HasPathToken(path, L".qiewer_undo_restore_"))
+        faultStageHandle = handle;
+    if (handle != INVALID_HANDLE_VALUE && IsMappingPath(path))
+        faultMappingHandle = handle;
+    return handle;
+}
+
+BOOL WINAPI InterleavedWriteFile(
+    HANDLE file,
+    LPCVOID buffer,
+    DWORD bytesToWrite,
+    LPDWORD bytesWritten,
+    LPOVERLAPPED overlapped) {
+    if (injection == Injection::CheckpointStageWrite && file == faultStageHandle) {
+        injected = true;
+        SetLastError(ERROR_WRITE_FAULT);
+        if (bytesWritten) *bytesWritten = 0u;
+        return FALSE;
+    }
+    if (injection == Injection::CheckpointMappingWrite && file == faultMappingHandle) {
+        injected = true;
+        SetLastError(ERROR_WRITE_FAULT);
+        if (bytesWritten) *bytesWritten = 0u;
+        return FALSE;
+    }
+    return ::WriteFile(file, buffer, bytesToWrite, bytesWritten, overlapped);
+}
+
+BOOL WINAPI InterleavedFlushFileBuffers(HANDLE file) {
+    if (injection == Injection::CheckpointStageFlush && file == faultStageHandle) {
+        injected = true;
+        SetLastError(ERROR_WRITE_FAULT);
+        return FALSE;
+    }
+    return ::FlushFileBuffers(file);
+}
+
 void Write(const std::filesystem::path& path, const std::string& bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -50,8 +146,16 @@ BOOL WINAPI InterleavedSetFileInformationByHandle(
 } // namespace
 
 #define SetFileInformationByHandle InterleavedSetFileInformationByHandle
+#define GetSecurityInfo InterleavedGetSecurityInfo
+#define CreateFileW InterleavedCreateFileW
+#define WriteFile InterleavedWriteFile
+#define FlushFileBuffers InterleavedFlushFileBuffers
 #include "../../src/file_commit_transaction.cpp"
 #undef SetFileInformationByHandle
+#undef GetSecurityInfo
+#undef CreateFileW
+#undef WriteFile
+#undef FlushFileBuffers
 
 int main() {
     const auto root = std::filesystem::current_path() / L"test_artifacts" /
@@ -125,6 +229,74 @@ int main() {
     assert(FlushFileBuffers(writer));
     CloseHandle(writer);
     assert(Read(checkpoint.backupPath) == "snapshot-before");
+
+    // Checkpoint preparation faults must identify the failing phase and retain
+    // the source. Every fault below is injected for both sibling and fallback
+    // attempts; no failed data-stage attempt may publish a checkpoint.
+    const std::string sourceBeforeFaults = Read(raceSourcePath);
+    const auto faultIdentity = fasticc::QueryFileIdentity(raceSourcePath.wstring());
+    const auto assertCheckpointFault = [&](Injection fault,
+        const wchar_t* expectedStage, DWORD expectedCode) {
+        injection = fault;
+        injected = false;
+        faultStageHandle = INVALID_HANDLE_VALUE;
+        faultMappingHandle = INVALID_HANDLE_VALUE;
+        const auto result = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            raceSourcePath.wstring(), (root / L"undo").wstring(), &faultIdentity);
+        injection = Injection::None;
+        faultStageHandle = INVALID_HANDLE_VALUE;
+        faultMappingHandle = INVALID_HANDLE_VALUE;
+        assert(injected);
+        assert(!result.Succeeded());
+        assert(result.stage == expectedStage);
+        assert(result.errorCode == expectedCode);
+        assert(!result.error.empty());
+        assert(result.attempts.size() == 2u);
+        assert(!result.attempts[0].fallback && result.attempts[0].stage == expectedStage &&
+            result.attempts[0].errorCode == expectedCode);
+        assert(result.attempts[1].fallback && result.attempts[1].stage == expectedStage &&
+            result.attempts[1].errorCode == expectedCode);
+        assert(result.backupPath.empty() && result.mappingPath.empty());
+        assert(std::filesystem::exists(raceSourcePath));
+        assert(Read(raceSourcePath) == sourceBeforeFaults);
+    };
+    assertCheckpointFault(
+        Injection::CheckpointSecurityRead, L"source-security", ERROR_ACCESS_DENIED);
+    assertCheckpointFault(
+        Injection::CheckpointStageCreate, L"stage-create", ERROR_ACCESS_DENIED);
+    assertCheckpointFault(
+        Injection::CheckpointStageWrite, L"stage-write", ERROR_WRITE_FAULT);
+    assertCheckpointFault(
+        Injection::CheckpointStageFlush, L"stage-flush", ERROR_WRITE_FAULT);
+
+    // Mapping persistence happens after the independent checkpoint has been
+    // published. A mapping write fault must retain both artifacts and its
+    // receipt; it must not silently retry into fallback or report success.
+    injection = Injection::CheckpointMappingWrite;
+    injected = false;
+    faultStageHandle = INVALID_HANDLE_VALUE;
+    faultMappingHandle = INVALID_HANDLE_VALUE;
+    const auto mappingFault = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        raceSourcePath.wstring(), (root / L"undo").wstring(), &faultIdentity);
+    injection = Injection::None;
+    faultStageHandle = INVALID_HANDLE_VALUE;
+    faultMappingHandle = INVALID_HANDLE_VALUE;
+    assert(injected);
+    assert(!mappingFault.Succeeded());
+    assert(mappingFault.stage == L"mapping");
+    assert(mappingFault.errorCode == ERROR_WRITE_FAULT);
+    assert(!mappingFault.error.empty());
+    assert(mappingFault.attempts.size() == 1u);
+    assert(!mappingFault.attempts.front().fallback &&
+        mappingFault.attempts.front().stage == L"mapping" &&
+        mappingFault.attempts.front().errorCode == ERROR_WRITE_FAULT);
+    assert(!mappingFault.backupPath.empty() && !mappingFault.mappingPath.empty());
+    assert(std::filesystem::exists(mappingFault.backupPath));
+    assert(std::filesystem::exists(mappingFault.mappingPath));
+    assert(mappingFault.checkpointIdentity.valid && mappingFault.checkpointIdentity.hasStableFileId);
+    assert(!mappingFault.Succeeded());
+    assert(Read(mappingFault.backupPath) == sourceBeforeFaults);
+    assert(Read(raceSourcePath) == sourceBeforeFaults);
 
     // An open writable handle prevents a raceSourcePath commit; no sharing fallback.
     Write(raceSourcePath, "locked");

@@ -54,12 +54,88 @@ int main() {
     assert(CompareFileTime(&fallbackB.lastWrite, &stableReplacement.lastWrite) == 0);
     assert(!fasticc::SameFileIdentity(stableReplacement, fallbackB));
 
-    // NormalizeFallbackPath case-folding check
-    assert(fasticc::NormalizeFallbackPath(L"C:\\Test\\Image.JPG") ==
-           fasticc::NormalizeFallbackPath(L"c:\\test\\image.jpg"));
+    // Fallback normalization must reuse the captured path policy rather than
+    // applying an unconditional process-locale case fold. Unknown and
+    // Sensitive are exact; only an explicitly Insensitive key may alias case.
+    assert(fasticc::NormalizeFallbackPath(
+               L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG") !=
+           fasticc::NormalizeFallbackPath(
+               L"c:\\qieweridentitycaseprobe\\upper\\image.jpg"));
+    assert(fasticc::NormalizeFallbackPath(
+               L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG",
+               fasticc::PathCasePolicy::Insensitive) ==
+           fasticc::NormalizeFallbackPath(
+               L"c:\\qieweridentitycaseprobe\\upper\\image.jpg",
+               fasticc::PathCasePolicy::Insensitive));
+    assert(fasticc::NormalizeFallbackPath(
+               L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG",
+               fasticc::PathCasePolicy::Sensitive) !=
+           fasticc::NormalizeFallbackPath(
+               L"c:\\qieweridentitycaseprobe\\upper\\image.jpg",
+               fasticc::PathCasePolicy::Sensitive));
 
-    // D2: stable-ID queries keep the normal path cheap, but a later mixed
-    // stable/fallback comparison still canonicalizes reliably on demand.
+    const auto sensitiveUpper = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG", L"C:\\",
+        fasticc::PathCasePolicy::Sensitive);
+    const auto sensitiveLower = fasticc::MakeLogicalPathKey(
+        L"c:\\qieweridentitycaseprobe\\upper\\image.jpg", L"C:\\",
+        fasticc::PathCasePolicy::Sensitive);
+    const auto unknownUpper = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG", L"C:\\",
+        fasticc::PathCasePolicy::Unknown);
+    const auto unknownLower = fasticc::MakeLogicalPathKey(
+        L"c:\\qieweridentitycaseprobe\\upper\\image.jpg", L"C:\\",
+        fasticc::PathCasePolicy::Unknown);
+    const auto insensitiveUpper = fasticc::MakeLogicalPathKey(
+        L"C:\\QiewerIdentityCaseProbe\\Upper\\Image.JPG", L"C:\\",
+        fasticc::PathCasePolicy::Insensitive);
+    const auto insensitiveLower = fasticc::MakeLogicalPathKey(
+        L"c:\\qieweridentitycaseprobe\\upper\\image.jpg", L"C:\\",
+        fasticc::PathCasePolicy::Insensitive);
+    assert(!sensitiveUpper.empty() && !sensitiveLower.empty());
+    assert(!unknownUpper.empty() && !unknownLower.empty());
+    assert(!insensitiveUpper.empty() && !insensitiveLower.empty());
+
+    const auto MakeFallback = [](const fasticc::LogicalPathKey& key) {
+        fasticc::FileIdentityRecord identity;
+        identity.valid = true;
+        identity.fileSize = 123u;
+        identity.logicalPathKey = key;
+        identity.normalizedPath = key.DisplayPath();
+        return identity;
+    };
+    assert(!fasticc::SameFileIdentity(
+        MakeFallback(sensitiveUpper), MakeFallback(sensitiveLower)));
+    assert(!fasticc::SameFileIdentity(
+        MakeFallback(unknownUpper), MakeFallback(unknownLower)));
+    assert(fasticc::SameFileIdentity(
+        MakeFallback(insensitiveUpper), MakeFallback(insensitiveLower)));
+    auto insensitiveWithoutKey = MakeFallback(insensitiveLower);
+    insensitiveWithoutKey.logicalPathKey.clear();
+    assert(!fasticc::SameFileIdentity(
+        MakeFallback(insensitiveUpper), insensitiveWithoutKey));
+    assert(!fasticc::SameFileIdentity(
+        MakeFallback(insensitiveLower), MakeFallback(sensitiveLower)));
+
+    // A captured insensitive key also governs a mixed stable/fallback check;
+    // the comparison itself must not reopen or stat either path.
+    auto mixedStable = MakeFallback(insensitiveUpper);
+    mixedStable.hasStableFileId = true;
+    mixedStable.volumeSerialNumber = 42u;
+    mixedStable.fileIndex = 100u;
+    const auto mixedFallback = MakeFallback(insensitiveLower);
+    assert(fasticc::SameFileIdentity(mixedStable, mixedFallback));
+
+    auto sensitiveStable = MakeFallback(sensitiveUpper);
+    sensitiveStable.hasStableFileId = true;
+    sensitiveStable.volumeSerialNumber = 42u;
+    sensitiveStable.fileIndex = 100u;
+    assert(!fasticc::SameFileIdentity(
+        sensitiveStable, MakeFallback(sensitiveLower)));
+
+    // D2: stable-ID queries keep the normal path cheap, and a later mixed
+    // stable/fallback comparison reuses the captured logical key without
+    // reopening or stat'ing either path.
     const auto identityFixture = std::filesystem::path(fasticc::FullPath(L".")) /
         L"test_artifacts" / L"d2-identity.txt";
     std::filesystem::create_directories(identityFixture.parent_path());
@@ -81,7 +157,9 @@ int main() {
         assert(fasticc::SameFileIdentity(fallbackIdentity, stableIdentity));
 
         // Compatibility: callers that construct a fallback record without the
-        // new canonical-authority flag must still get reliable path comparison.
+        // logical key or canonical-authority flag must still get exact path
+        // comparison without an additional filesystem query.
+        fallbackIdentity.logicalPathKey.clear();
         fallbackIdentity.normalizedPath = identityFixture.wstring();
         fallbackIdentity.normalizedPathCanonical = false;
         assert(fasticc::SameFileIdentity(stableIdentity, fallbackIdentity));

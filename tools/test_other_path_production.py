@@ -371,6 +371,501 @@ def _metrics_summary(state: dict[str, object], start_index: int) -> dict[str, ob
     }
 
 
+class _GpuDedicatedBytes:
+    """Read the same Windows Dedicated Usage metric used by the 3D soak."""
+    def __init__(self, pid: int):
+        self.pid_prefix = f"pid_{pid}_"
+        self.api = ctypes.WinDLL("pdh")
+        self.query = wintypes.HANDLE()
+        self.counter = wintypes.HANDLE()
+        self.api.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t,
+                                         ctypes.POINTER(wintypes.HANDLE)]
+        self.api.PdhAddEnglishCounterW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR,
+            ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+        self.api.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+        self.api.PdhGetFormattedCounterArrayW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        self.api.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+        if self.api.PdhOpenQueryW(None, 0, ctypes.byref(self.query)) != 0:
+            raise OSError("cannot open GPU memory query")
+        if self.api.PdhAddEnglishCounterW(self.query,
+                r"\GPU Process Memory(*)\Dedicated Usage", 0,
+                ctypes.byref(self.counter)) != 0:
+            self.close()
+            raise OSError("GPU Dedicated Usage counter unavailable")
+
+    def close(self):
+        if self.query:
+            self.api.PdhCloseQuery(self.query)
+            self.query = wintypes.HANDLE()
+
+    def sample(self) -> int | None:
+        class ValueUnion(ctypes.Union):
+            _fields_ = [("large", ctypes.c_longlong), ("double", ctypes.c_double),
+                        ("long", wintypes.LONG), ("text", wintypes.LPWSTR)]
+        class Value(ctypes.Structure):
+            _fields_ = [("status", wintypes.DWORD), ("value", ValueUnion)]
+        class Item(ctypes.Structure):
+            _fields_ = [("name", wintypes.LPWSTR), ("formatted", Value)]
+        if self.api.PdhCollectQueryData(self.query) != 0:
+            return None
+        size, count = wintypes.DWORD(), wintypes.DWORD()
+        self.api.PdhGetFormattedCounterArrayW(self.counter, 0x400,
+            ctypes.byref(size), ctypes.byref(count), None)
+        if not size.value:
+            return None
+        storage = ctypes.create_string_buffer(size.value)
+        if self.api.PdhGetFormattedCounterArrayW(self.counter, 0x400,
+                ctypes.byref(size), ctypes.byref(count), storage) != 0:
+            return None
+        items = ctypes.cast(storage, ctypes.POINTER(Item))
+        values = [items[i].formatted.value.large for i in range(count.value)
+                  if items[i].name and items[i].name.startswith(self.pid_prefix)
+                  and items[i].formatted.status in (0, 1)]
+        return sum(max(0, value) for value in values) if values else None
+
+
+@contextmanager
+def _raster_private_bytes_sampler(process, interval_seconds: float = 0.05):
+    """Sample only the private bytes of the Viewer process owned by case39."""
+    stop = threading.Event()
+    state: dict[str, object] = {
+        "started": time.monotonic(),
+        "interval_ms": round(interval_seconds * 1000.0, 3),
+        "samples": [],
+        "errors": [],
+        "gpu_errors": [],
+    }
+
+    def sample_loop():
+        gpu = None
+        try:
+            gpu = _GpuDedicatedBytes(process.pid)
+        except Exception as error:
+            state["gpu_errors"].append(str(error))
+        while not stop.is_set():
+            if process.poll() is not None:
+                break
+            try:
+                private_value = _private_bytes(process.pid)
+                state["samples"].append({
+                    "elapsed_ms": round(
+                        (time.monotonic() - state["started"]) * 1000.0, 3),
+                    "private_bytes": private_value,
+                    "gpu_dedicated_bytes": gpu.sample() if gpu else None,
+                })
+            except Exception as error:  # pragma: no cover - defensive Win32 teardown
+                state["errors"].append(str(error))
+            if stop.wait(interval_seconds):
+                break
+        if gpu:
+            gpu.close()
+
+    thread = threading.Thread(target=sample_loop, name="raster-private-bytes")
+    thread.start()
+    try:
+        yield state
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        if thread.is_alive():
+            state["errors"].append("private-byte sampler did not stop within 5 seconds")
+            # OpenProcess/GetProcessMemoryInfo are bounded Win32 calls. Finish
+            # the join before the summary reads the final peak.
+            thread.join()
+
+
+def _query_qpc_frequency() -> int | None:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.QueryPerformanceFrequency.argtypes = [ctypes.POINTER(ctypes.c_longlong)]
+    kernel32.QueryPerformanceFrequency.restype = wintypes.BOOL
+    frequency = ctypes.c_longlong()
+    if not kernel32.QueryPerformanceFrequency(ctypes.byref(frequency)) or frequency.value <= 0:
+        return None
+    return int(frequency.value)
+
+
+def _profile_fields(line: str) -> dict[str, str]:
+    return dict(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)", line))
+
+
+def _field_int(fields: dict[str, str], name: str) -> int | None:
+    value = fields.get(name)
+    if value is None:
+        return None
+    try:
+        return int(value, 0)
+    except ValueError:
+        return None
+
+
+def _field_float(fields: dict[str, str], name: str) -> float | None:
+    value = fields.get(name)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _raster_profile_events(text: str) -> list[dict[str, object]]:
+    events: list[dict[str, object]] = []
+    profile_stages = {
+        "parameter-input", "parameter-settled", "preview-queue", "restore-ready", "preview-present",
+    }
+    for line_number, line in enumerate(text.splitlines()):
+        if "AUTO_OPT_PROFILE" in line:
+            fields = _profile_fields(line)
+            stage = fields.get("stage")
+            if stage in profile_stages:
+                events.append({
+                    "line": line_number,
+                    "kind": "profile",
+                    "stage": stage,
+                    "fields": fields,
+                })
+        elif "EDIT_PREVIEW_PAINT" in line:
+            events.append({
+                "line": line_number,
+                "kind": "paint",
+                "stage": "paint",
+                "fields": _profile_fields(line),
+            })
+    return events
+
+
+def _latency_statistics(values: list[float]) -> dict[str, object]:
+    return {
+        "n": len(values),
+        "p50_ms": _percentile(values, 50),
+        "p95_ms": _percentile(values, 95),
+        "min_ms": round(min(values), 3) if values else None,
+        "max_ms": round(max(values), 3) if values else None,
+    }
+
+
+def _gesture_diagnostic_records(text: str) -> tuple[list[dict[str, int]], list[dict[str, int]]]:
+    begins: list[dict[str, int]] = []
+    after_up: list[dict[str, int]] = []
+    for line in text.splitlines():
+        if "RASTER_PREVIEW_TEST" not in line:
+            continue
+        fields = _profile_fields(line)
+        gesture_id = _field_int(fields, "id")
+        qpc = _field_int(fields, "qpc")
+        if gesture_id is None or qpc is None:
+            continue
+        record = {"id": gesture_id, "qpc": qpc}
+        if "GESTURE_BEGIN" in line:
+            begins.append(record)
+        elif "GESTURE_AFTER_UP" in line:
+            after_up.append(record)
+    return begins, after_up
+
+
+def _raster_performance_summary(
+        text: str, sampler_state: dict[str, object]) -> dict[str, object]:
+    """Build case39 timing evidence from production diagnostics only."""
+    events = _raster_profile_events(text)
+    parameter_inputs = [event for event in events
+                        if event["stage"] in ("parameter-input", "parameter-settled")]
+    queued = [event for event in events if event["stage"] == "preview-queue"]
+    ready = [event for event in events if event["stage"] == "restore-ready"]
+    presents = [event for event in events if event["stage"] == "preview-present"]
+    paints = [event for event in events if event["kind"] == "paint"]
+    frequency = _query_qpc_frequency()
+    required_parameter_input_fields = {"state", "document", "context", "qpc", "handlerMs"}
+    required_preview_present_fields = {
+        "request", "state", "document", "context", "interactive", "queuedQpc", "image", "width", "height",
+        "inputWidth", "inputHeight", "renderMs", "iccMs", "presentMs", "totalMs", "presented",
+    }
+    parameter_input_complete_count = sum(
+        required_parameter_input_fields.issubset(event["fields"])
+        for event in parameter_inputs)
+    preview_present_complete_count = sum(
+        required_preview_present_fields.issubset(event["fields"])
+        for event in presents)
+
+    successful_presents = []
+    for event in presents:
+        fields = event["fields"]
+        if _field_int(fields, "presented") == 1 and _field_int(fields, "image"):
+            successful_presents.append(event)
+
+    used_paints: set[int] = set()
+    paired_frames: list[dict[str, object]] = []
+    unmatched_successful_presents = 0
+    for present_index, present in enumerate(successful_presents):
+        present_fields = present["fields"]
+        present_image = _field_int(present_fields, "image")
+        next_successful_present_line = (
+            successful_presents[present_index + 1]["line"]
+            if present_index + 1 < len(successful_presents) else None)
+        paint_index = None
+        paint_event = None
+        for index, candidate in enumerate(paints):
+            if index in used_paints or candidate["line"] <= present["line"]:
+                continue
+            if (next_successful_present_line is not None and
+                    candidate["line"] >= next_successful_present_line):
+                break
+            if _field_int(candidate["fields"], "image") == present_image:
+                paint_index = index
+                paint_event = candidate
+                break
+        if paint_event is None:
+            unmatched_successful_presents += 1
+            continue
+        used_paints.add(paint_index)
+        paint_fields = paint_event["fields"]
+        paint_qpc = _field_int(paint_fields, "qpc")
+        queued_qpc = _field_int(present_fields, "queuedQpc")
+        state_version = _field_int(present_fields, "state")
+        document_id = _field_int(present_fields, "document")
+        context_epoch = _field_int(present_fields, "context")
+        input_event = None
+        if state_version is not None and document_id is not None and context_epoch is not None:
+            for candidate in parameter_inputs:
+                expected_stage = ("parameter-input" if
+                    _field_int(present_fields, "interactive") == 1 else "parameter-settled")
+                if candidate["stage"] != expected_stage:
+                    continue
+                candidate_qpc = _field_int(candidate["fields"], "qpc")
+                if (
+                        _field_int(candidate["fields"], "state") == state_version and
+                        _field_int(candidate["fields"], "document") == document_id and
+                        _field_int(candidate["fields"], "context") == context_epoch and
+                        (queued_qpc is None or
+                         (candidate_qpc is not None and candidate_qpc <= queued_qpc))):
+                    input_event = candidate
+        input_qpc = _field_int(input_event["fields"], "qpc") if input_event else None
+
+        def qpc_delta_ms(start: int | None, end: int | None) -> float | None:
+            if frequency is None or start is None or end is None or end < start:
+                return None
+            return round((end - start) * 1000.0 / frequency, 3)
+
+        paired_frames.append({
+            "request": _field_int(present_fields, "request"),
+            "state": state_version,
+            "document": document_id,
+            "context": context_epoch,
+            "interactive": _field_int(present_fields, "interactive"),
+            "presented": _field_int(present_fields, "presented"),
+            "image": present_image,
+            "width": _field_int(present_fields, "width"),
+            "height": _field_int(present_fields, "height"),
+            "inputWidth": _field_int(present_fields, "inputWidth"),
+            "inputHeight": _field_int(present_fields, "inputHeight"),
+            "queuedQpc": queued_qpc,
+            "inputQpc": input_qpc,
+            "inputKind": input_event["stage"] if input_event else None,
+            "paintQpc": paint_qpc,
+            "handlerMs": _field_float(input_event["fields"], "handlerMs")
+                if input_event else None,
+            "renderMs": _field_float(present_fields, "renderMs"),
+            "iccMs": _field_float(present_fields, "iccMs"),
+            "presentMs": _field_float(present_fields, "presentMs"),
+            "uploadMs": _field_float(present_fields, "presentMs"),
+            "totalMs": _field_float(present_fields, "totalMs"),
+            "inputToPaintMs": qpc_delta_ms(input_qpc, paint_qpc),
+            "queueToPaintMs": qpc_delta_ms(queued_qpc, paint_qpc),
+            "diagnosticComplete": (
+                required_preview_present_fields.issubset(present_fields) and
+                input_event is not None and
+                required_parameter_input_fields.issubset(input_event["fields"])),
+        })
+
+    gesture_begin_records, gesture_after_up_records = _gesture_diagnostic_records(text)
+    after_up_by_id: dict[int, list[int]] = {}
+    for record in gesture_after_up_records:
+        after_up_by_id.setdefault(record["id"], []).append(record["qpc"])
+    for frame in paired_frames:
+        frame["gestureId"] = None
+        input_qpc = frame.get("inputQpc")
+        if input_qpc is None:
+            continue
+        matching_gestures = []
+        for begin in gesture_begin_records:
+            after_values = [value for value in after_up_by_id.get(begin["id"], [])
+                            if value >= begin["qpc"]]
+            if after_values and begin["qpc"] <= input_qpc <= after_values[0]:
+                matching_gestures.append(begin["id"])
+        if matching_gestures:
+            frame["gestureId"] = matching_gestures[-1]
+
+    measurable_frames = [frame for frame in paired_frames
+                         if frame.get("inputToPaintMs") is not None and
+                         frame.get("queueToPaintMs") is not None and
+                         frame.get("diagnosticComplete") and
+                         frame.get("interactive") is not None and
+                         frame.get("handlerMs") is not None and
+                         frame.get("renderMs") is not None and
+                         frame.get("iccMs") is not None and
+                         frame.get("presentMs") is not None and
+                         frame.get("totalMs") is not None]
+    interactive_frames = [frame for frame in measurable_frames
+                          if frame.get("interactive") == 1]
+    settled_frames = [frame for frame in measurable_frames
+                      if frame.get("interactive") != 1]
+
+    def frame_values(frames: list[dict[str, object]], name: str) -> list[float]:
+        return [float(frame[name]) for frame in frames if frame.get(name) is not None]
+
+    def frame_latency_statistics(frames: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            "input_to_paint": _latency_statistics(frame_values(frames, "inputToPaintMs")),
+            "queue_to_paint": _latency_statistics(frame_values(frames, "queueToPaintMs")),
+            "handler": _latency_statistics(frame_values(frames, "handlerMs")),
+            "render": _latency_statistics(frame_values(frames, "renderMs")),
+            "icc": _latency_statistics(frame_values(frames, "iccMs")),
+            "upload_present": _latency_statistics(frame_values(frames, "uploadMs")),
+            "total": _latency_statistics(frame_values(frames, "totalMs")),
+        }
+
+    queue_requests = []
+    for event in queued:
+        fields = event["fields"]
+        queue_requests.append({
+            "request": _field_int(fields, "request"),
+            "state": _field_int(fields, "state"),
+            "document": _field_int(fields, "document"),
+            "context": _field_int(fields, "context"),
+            "interactive": _field_int(fields, "interactive"),
+        })
+    ready_requests = []
+    for event in ready:
+        fields = event["fields"]
+        ready_requests.append({
+            "request": _field_int(fields, "request"),
+            "state": _field_int(fields, "state"),
+            "document": _field_int(fields, "document"),
+            "context": _field_int(fields, "context"),
+            "current": _field_int(fields, "current"),
+            "status": _field_int(fields, "status"),
+        })
+    queued_ids = {item["request"] for item in queue_requests if item["request"] is not None}
+    ready_ids = {item["request"] for item in ready_requests if item["request"] is not None}
+    unobserved_ready_ids = sorted(queued_ids - ready_ids)
+    expired_results = [event for event in ready
+                       if _field_int(event["fields"], "current") == 0]
+    failed_ready_results = [event for event in ready
+                            if _field_int(event["fields"], "current") == 1 and
+                            (_field_int(event["fields"], "status") not in (None, 0) or
+                             _field_int(event["fields"], "imageBytes") == 0)]
+    unpresented_results = [event for event in presents
+                           if _field_int(event["fields"], "presented") != 1]
+
+    expected_gestures = {1, 2, *range(101, 131)}
+    raw_begin_ids = {record["id"] for record in gesture_begin_records}
+    raw_after_up_ids = {record["id"] for record in gesture_after_up_records}
+    matched_frame_gesture_ids = {
+        frame["gestureId"] for frame in paired_frames if frame.get("gestureId") is not None}
+    actual_begins = matched_frame_gesture_ids & expected_gestures & raw_begin_ids
+    actual_after_up = matched_frame_gesture_ids & expected_gestures & raw_after_up_ids
+    matched_frame_counts: dict[int, int] = {}
+    for frame in paired_frames:
+        gesture_id = frame.get("gestureId")
+        if gesture_id is not None:
+            matched_frame_counts[gesture_id] = matched_frame_counts.get(gesture_id, 0) + 1
+
+    samples = sampler_state.get("samples", [])
+    private_values = [sample["private_bytes"] for sample in samples
+                      if sample.get("private_bytes") is not None]
+    gpu_values = [sample["gpu_dedicated_bytes"] for sample in samples
+                  if sample.get("gpu_dedicated_bytes") is not None]
+    sampler_errors = list(sampler_state.get("errors", []))
+    measurement_status = "PASS" if measurable_frames and frequency is not None else "NOT_MEASURED"
+    return {
+        "measurement_status": measurement_status,
+        "measurement_pass": measurement_status == "PASS",
+        "qpc_frequency": frequency,
+        "paint_contract": (
+            "only a successful preview-present image followed by the first matching "
+            "EDIT_PREVIEW_PAINT after successful EndDraw/full viewport is a valid frame"
+        ),
+        "input_clock_contract": "Interactive starts at the matching move handler; Settled starts at the matching release handler before checkpoint. QPC must precede queue admission; document/context/state must match.",
+        "latency_ms": {
+            "all": frame_latency_statistics(measurable_frames),
+            "interactive": frame_latency_statistics(interactive_frames),
+            "settled": frame_latency_statistics(settled_frames),
+        },
+        "frames": paired_frames,
+        "result_counts": {
+            "parameter_input_count": len(parameter_inputs),
+            "parameter_input_complete_count": parameter_input_complete_count,
+            "preview_queue_count": len(queued),
+            "restore_ready_count": len(ready),
+            "preview_present_count": len(presents),
+            "preview_present_complete_count": preview_present_complete_count,
+            "successful_preview_present_count": len(successful_presents),
+            "valid_paint_count": len(paired_frames),
+            "measurable_frame_count": len(measurable_frames),
+            "unmatched_successful_present_count": unmatched_successful_presents,
+            "expired_result_count": len(expired_results),
+            "failed_restore_result_count": len(failed_ready_results),
+            "unpresented_result_count": len(unpresented_results),
+            "failed_or_unpresented_result_count": (
+                len(failed_ready_results) + len(unpresented_results)),
+            "queue_without_observed_ready_count": len(unobserved_ready_ids),
+            "queue_without_observed_ready_requests": unobserved_ready_ids,
+            "queue_without_observed_ready_note": (
+                "This is a coalesced-or-unobserved count from queue/ready logs, "
+                "not an exact cancellation count."),
+        },
+        "queue_requests": queue_requests,
+        "restore_ready_requests": ready_requests,
+        "gesture_statistics": {
+            "expected_edit_gesture_count": len(expected_gestures),
+            "edit_gesture_begin_count": len(actual_begins),
+            "edit_gesture_after_up_count": len(actual_after_up),
+            "edit_gesture_begin_ids": sorted(actual_begins),
+            "edit_gesture_after_up_ids": sorted(actual_after_up),
+            "missing_begin_ids": sorted(expected_gestures - actual_begins),
+            "missing_after_up_ids": sorted(expected_gestures - actual_after_up),
+            "matched_frame_count_by_gesture": {
+                str(gesture_id): count for gesture_id, count in sorted(matched_frame_counts.items())
+            },
+            "save_setup_begin_count": 1 if 500 in matched_frame_gesture_ids else 0,
+            "save_setup_after_up_count": (
+                1 if 500 in matched_frame_gesture_ids and 500 in raw_after_up_ids else 0),
+            "raw_log_begin_count": len(gesture_begin_records),
+            "raw_log_after_up_count": len(gesture_after_up_records),
+            "raw_log_begin_ids": sorted(raw_begin_ids),
+            "raw_log_after_up_ids": sorted(raw_after_up_ids),
+            "count_basis": "only gestures with at least one successfully matched EndDraw/full-viewport frame count toward edit/save gesture totals",
+        },
+        "ram_private_bytes": {
+            "sample_interval_ms": sampler_state.get("interval_ms"),
+            "sample_count": len(samples),
+            "private_bytes_samples": len(private_values),
+            "private_bytes_peak": max(private_values) if private_values else None,
+            "private_bytes_first": private_values[0] if private_values else None,
+            "private_bytes_last": private_values[-1] if private_values else None,
+            "sampler_errors": sampler_errors,
+            "scope": "test-owned Viewer process private bytes only",
+        },
+        "vram": {
+            "status": "MEASURED" if gpu_values else "NOT_MEASURED",
+            "dedicated_bytes_samples": len(gpu_values),
+            "dedicated_bytes_peak": max(gpu_values) if gpu_values else None,
+            "dedicated_bytes_first": gpu_values[0] if gpu_values else None,
+            "dedicated_bytes_last": gpu_values[-1] if gpu_values else None,
+            "errors": sampler_state.get("gpu_errors", []),
+            "scope": "Windows GPU Process Memory Dedicated Usage, summed over the test-owned Viewer PID instances; not GPU cache bytes or total system VRAM",
+        },
+    }
+
+
+def _write_raster_performance_summary(
+        run: Path, log: Path, sampler_state: dict[str, object]) -> tuple[Path, dict[str, object]]:
+    summary = _raster_performance_summary(_read_log(log), sampler_state)
+    path = run / "performance-summary.json"
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path, summary
+
+
 def _observe_structured(
         process,
         log: Path,
@@ -489,12 +984,13 @@ def main() -> int:
         34: "DROP_COLLECTION_TEST",
         35: "DELETE_RECOVERY_TEST",
         38: "SPLIT_CLOSE_TEST",
+        39: "RASTER_PREVIEW_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
         print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-38")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
@@ -564,7 +1060,7 @@ def main() -> int:
         fixture_sources = {"fruits.jpg": "fruits.jpg"}
         fixtures = ("fruits.jpg",)
 
-    if case in (30, 31):
+    if case in (30, 31) or (case == 39 and sample_path is not None):
         fixture_sources = {"fruits.jpg": str(sample_path)}
     if case == 38:
         fixtures = ("fruits.jpg",) * 4
@@ -925,6 +1421,8 @@ def main() -> int:
             result = gui.ULONG_PTR()
             started = time.monotonic()
             message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22, 23, 26, 30) else 30000
+            if case == 39:
+                message_timeout_ms = 180000
 
             def execute():
                 if not gui.user32.SendMessageTimeoutW(
@@ -933,6 +1431,9 @@ def main() -> int:
                     raise AssertionError(
                         f"production case {case} exceeded {message_timeout_ms} milliseconds")
 
+            tag = tags[case]
+            raster_summary_path = None
+            raster_summary = None
             if case == 11:
                 with expected_restore_save_dialog(process, hwnd) as dismissed:
                     # A sent test message encloses the real modal error prompt.
@@ -944,10 +1445,24 @@ def main() -> int:
                     wait_for(process, log, "COMPLETE failures=", timeout=60)
                 if len(dismissed) != 1:
                     raise AssertionError(f"expected exactly one owned Restore save failure prompt, got {len(dismissed)}")
+            elif case == 39:
+                # Case39 is the only production path that owns a bounded,
+                # low-frequency private-byte sample. Stop/join it before writing the peak so
+                # the JSON cannot race its final sample.
+                sampler_state = None
+                try:
+                    with _raster_private_bytes_sampler(process) as sampled:
+                        sampler_state = sampled
+                        execute()
+                        text = wait_for(process, log, "COMPLETE failures=", timeout=5)
+                finally:
+                    if sampler_state is not None:
+                        raster_summary_path, raster_summary = _write_raster_performance_summary(
+                            run, log, sampler_state)
             else:
                 execute()
-            tag = tags[case]
-            text = wait_for(process, log, "COMPLETE failures=", timeout=5)
+            if case != 39:
+                text = wait_for(process, log, "COMPLETE failures=", timeout=5)
             failures = [line for line in text.splitlines() if tag and f"[{tag}]" in line and "FAIL " in line]
             if result.value or failures or not any(
                     f"[{tag}]" in line and "COMPLETE failures=0" in line for line in text.splitlines()):
@@ -975,7 +1490,15 @@ def main() -> int:
                     published_slices[-1].write_bytes(b"external replacement must preserve the original checkpoint")
                 elif index == 3:
                     (undo_dir / "unrelated.txt").write_bytes(b"keep unrelated user data")
-            print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
+            if case == 39:
+                measurement_status = raster_summary["measurement_status"] if raster_summary else "NOT_MEASURED"
+                print(
+                    f"PASS case=39 real_sample={tested_sample} "
+                    f"performance_summary={raster_summary_path} "
+                    f"measurement={measurement_status} "
+                    f"elapsed={time.monotonic() - started:.3f}s")
+            else:
+                print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
         if case == 22:
             if source.read_bytes() != (samples / fixture_sources[name]).read_bytes():
                 raise AssertionError("split removal Undo did not restore the original bytes")

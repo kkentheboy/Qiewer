@@ -49,6 +49,10 @@ private:
 
 struct OwnerDaclSnapshot {
     std::vector<BYTE> bytes;
+    std::vector<BYTE> ownerBytes;
+    std::vector<BYTE> daclBytes;
+    bool daclPresent = false;
+    bool daclProtected = false;
 };
 
 OwnerDaclSnapshot CaptureOwnerAndDacl(const std::filesystem::path& path) {
@@ -66,6 +70,29 @@ OwnerDaclSnapshot CaptureOwnerAndDacl(const std::filesystem::path& path) {
     OwnerDaclSnapshot snapshot;
     const auto* begin = reinterpret_cast<const BYTE*>(descriptor);
     snapshot.bytes.assign(begin, begin + length);
+    DWORD revision = 0u;
+    SECURITY_DESCRIPTOR_CONTROL control = 0u;
+    assert(GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE);
+    snapshot.daclProtected = (control & SE_DACL_PROTECTED) != 0u;
+    assert(owner != nullptr && IsValidSid(owner) != FALSE);
+    const DWORD ownerLength = GetLengthSid(owner);
+    assert(ownerLength > 0u);
+    const auto* ownerBegin = reinterpret_cast<const BYTE*>(owner);
+    snapshot.ownerBytes.assign(ownerBegin, ownerBegin + ownerLength);
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    assert(GetSecurityDescriptorDacl(
+        descriptor, &daclPresent, &dacl, &daclDefaulted) != FALSE);
+    snapshot.daclPresent = daclPresent != FALSE;
+    if (snapshot.daclPresent) {
+        assert(dacl != nullptr && IsValidAcl(dacl) != FALSE);
+        ACL_SIZE_INFORMATION aclSize{};
+        assert(GetAclInformation(
+            dacl, &aclSize, sizeof(aclSize), AclSizeInformation) != FALSE);
+        assert(aclSize.AclBytesInUse > 0u);
+        const auto* daclBegin = reinterpret_cast<const BYTE*>(dacl);
+        snapshot.daclBytes.assign(daclBegin, daclBegin + aclSize.AclBytesInUse);
+    }
     assert(LocalFree(descriptor) == nullptr);
     return snapshot;
 }
@@ -87,6 +114,24 @@ void SetDifferentProjectOwnedDacl(const std::filesystem::path& path) {
     const DWORD status = SetNamedSecurityInfoW(
         const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
         DACL_SECURITY_INFORMATION, nullptr, nullptr, dacl, nullptr);
+    assert(LocalFree(descriptor) == nullptr);
+    assert(status == ERROR_SUCCESS);
+}
+
+void SetProtectedProjectOwnedDacl(const std::filesystem::path& path) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    assert(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &descriptor, nullptr) != FALSE);
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    assert(GetSecurityDescriptorDacl(
+        descriptor, &daclPresent, &dacl, &daclDefaulted) != FALSE);
+    assert(daclPresent != FALSE && dacl != nullptr);
+    const DWORD status = SetNamedSecurityInfoW(
+        const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, dacl, nullptr);
     assert(LocalFree(descriptor) == nullptr);
     assert(status == ERROR_SUCCESS);
 }
@@ -439,6 +484,59 @@ int RunTransactionParentTest() {
     const auto mappingAfterCreate = fasticc::QueryFileIdentity(backup.mappingPath);
     assert(backup.mappingIdentity.valid && backup.mappingIdentity.hasStableFileId);
     assert(fasticc::SameFileIdentity(backup.mappingIdentity, mappingAfterCreate));
+
+    // A checkpoint must preserve a source-owned protected DACL even when both
+    // the source sibling root and the fallback root have different inherited
+    // ACLs.  The expected success here is the regression reproduction: the
+    // old byte-copy stage inherited each destination parent ACL and was then
+    // rejected by the source/stage Owner+DACL comparison.
+    const auto aclCheckpointSourceParent = root / L"acl-checkpoint-source-parent";
+    const auto aclCheckpointSource = aclCheckpointSourceParent / L"source.bin";
+    const auto aclCheckpointFallback = root / L"acl-checkpoint-fallback";
+    const auto aclCheckpointRestoreParent = root / L"acl-checkpoint-restore-parent";
+    const auto aclCheckpointRestoreDestination =
+        aclCheckpointRestoreParent / L"restored.bin";
+    std::filesystem::create_directories(aclCheckpointSourceParent);
+    std::filesystem::create_directories(aclCheckpointFallback);
+    std::filesystem::create_directories(aclCheckpointRestoreParent);
+    WriteBytes(aclCheckpointSource, "protected-acl-checkpoint");
+    const auto aclCheckpointSiblingOccupant = aclCheckpointSourceParent / L".qiewer_undo";
+    WriteBytes(aclCheckpointSiblingOccupant, "sibling-path-is-not-a-directory");
+    SetProtectedProjectOwnedDacl(aclCheckpointSource);
+    SetDifferentProjectOwnedDacl(aclCheckpointFallback);
+    SetDifferentProjectOwnedDacl(aclCheckpointRestoreParent);
+    const auto aclCheckpointSourceIdentity =
+        fasticc::QueryFileIdentity(aclCheckpointSource.wstring());
+    const auto aclCheckpointSourceMetadata = CaptureOwnerAndDacl(aclCheckpointSource);
+    const auto aclCheckpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        aclCheckpointSource.wstring(), aclCheckpointFallback.wstring(),
+        &aclCheckpointSourceIdentity);
+    assert(aclCheckpoint.Succeeded());
+    assert(aclCheckpoint.attempts.size() == 1u);
+    assert(!aclCheckpoint.attempts.front().fallback &&
+        aclCheckpoint.attempts.front().stage == L"sibling-directory");
+    assert(ReadBytes(aclCheckpoint.backupPath) == "protected-acl-checkpoint");
+    const auto aclCheckpointMetadata = CaptureOwnerAndDacl(aclCheckpoint.backupPath);
+    assert(aclCheckpointMetadata.ownerBytes == aclCheckpointSourceMetadata.ownerBytes);
+    assert(aclCheckpointMetadata.daclPresent == aclCheckpointSourceMetadata.daclPresent);
+    assert(aclCheckpointMetadata.daclBytes == aclCheckpointSourceMetadata.daclBytes);
+    assert(aclCheckpointMetadata.daclProtected == aclCheckpointSourceMetadata.daclProtected);
+    const auto aclCheckpointRestore = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+        aclCheckpoint.backupPath, aclCheckpointRestoreDestination.wstring(),
+        aclCheckpoint.checkpointIdentity);
+    assert(aclCheckpointRestore.committed);
+    assert(ReadBytes(aclCheckpointRestoreDestination) == "protected-acl-checkpoint");
+    const auto aclCheckpointRestoreMetadata =
+        CaptureOwnerAndDacl(aclCheckpointRestoreDestination);
+    assert(aclCheckpointRestoreMetadata.ownerBytes == aclCheckpointSourceMetadata.ownerBytes);
+    assert(aclCheckpointRestoreMetadata.daclPresent == aclCheckpointSourceMetadata.daclPresent);
+    assert(aclCheckpointRestoreMetadata.daclBytes == aclCheckpointSourceMetadata.daclBytes);
+    assert(aclCheckpointRestoreMetadata.daclProtected == aclCheckpointSourceMetadata.daclProtected);
+    assert(fasticc::FileCommitTransaction::DeleteUndoCheckpoint(
+        aclCheckpoint.backupPath, aclCheckpoint.checkpointIdentity));
+    assert(DeleteFileW(aclCheckpointRestoreDestination.c_str()) != FALSE);
+    assert(DeleteFileW(aclCheckpointSiblingOccupant.c_str()) != FALSE);
+    assert(DeleteFileW(aclCheckpointSource.c_str()) != FALSE);
 
     // A restart-style discovery is read-only.  The persisted mapping carries
     // both the source and checkpoint identities and is sufficient for the
@@ -1029,6 +1127,12 @@ int RunTransactionParentTest() {
     auto rejected = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
         writerSource.wstring(), fallbackUndo.wstring(), &writerIdentity);
     assert(!rejected.Succeeded());
+    assert(rejected.stage == L"source-open");
+    assert(rejected.errorCode == ERROR_SHARING_VIOLATION);
+    assert(rejected.attempts.size() == 1u);
+    assert(!rejected.attempts.front().fallback &&
+        rejected.attempts.front().stage == L"source-open" &&
+        rejected.attempts.front().errorCode == ERROR_SHARING_VIOLATION);
     assert(ReadBytes(writerSource) == "protected-content");
     CloseHandle(writer);
     auto afterWriterClosed = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
@@ -1051,6 +1155,12 @@ int RunTransactionParentTest() {
             return true;
         });
     assert(cancellationProbeCalled && !cancelledCheckpoint.Succeeded());
+    assert(cancelledCheckpoint.stage == L"cancel");
+    assert(cancelledCheckpoint.errorCode == ERROR_CANCELLED);
+    assert(cancelledCheckpoint.attempts.size() == 1u);
+    assert(!cancelledCheckpoint.attempts.front().fallback &&
+        cancelledCheckpoint.attempts.front().stage == L"cancel" &&
+        cancelledCheckpoint.attempts.front().errorCode == ERROR_CANCELLED);
     assert(cancelledCheckpoint.backupPath.empty() && cancelledCheckpoint.mappingPath.empty());
     assert(ReadBytes(cancelledCheckpointSource) == cancelledBefore);
     assert(DeleteFileW(cancelledCheckpointSource.c_str()) != FALSE);
@@ -1301,6 +1411,15 @@ int RunTransactionParentTest() {
     const auto adsCheckpoint = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
         adsSource.wstring(), fallbackUndo.wstring(), &adsIdentity);
     assert(!adsCheckpoint.Succeeded());
+    assert(adsCheckpoint.stage == L"source-streams");
+    assert(adsCheckpoint.errorCode == ERROR_INVALID_DATA);
+    assert(adsCheckpoint.attempts.size() == 2u);
+    assert(!adsCheckpoint.attempts[0].fallback &&
+        adsCheckpoint.attempts[0].stage == L"source-streams" &&
+        adsCheckpoint.attempts[0].errorCode == ERROR_INVALID_DATA);
+    assert(adsCheckpoint.attempts[1].fallback &&
+        adsCheckpoint.attempts[1].stage == L"source-streams" &&
+        adsCheckpoint.attempts[1].errorCode == ERROR_INVALID_DATA);
     assert(adsCheckpoint.error.find(L"不支持") != std::wstring::npos);
     assert(ReadBytes(adsSource) == adsSourceBytesBefore);
     assert(ReadBytes(adsPath) == adsBytesBefore);
@@ -1467,9 +1586,9 @@ int RunTransactionParentTest() {
         readonlyCheckpointSource.c_str(), FILE_ATTRIBUTE_NORMAL) != FALSE);
     assert(DeleteFileW(readonlyCheckpointSource.c_str()) != FALSE);
 
-    // A destination parent with a different inherited DACL cannot receive a
-    // byte-only checkpoint copy.  The source checkpoint and its descriptor
-    // remain untouched, while the owned destination stage is discarded.
+    // A destination parent with a different inherited DACL still receives an
+    // exact checkpoint descriptor.  Compare semantic Owner/DACL state rather
+    // than the self-relative descriptor packing or auto-inherited control bit.
     const auto aclRestoreParent = root / L"acl-restore-parent";
     const auto aclRestoreDestination = aclRestoreParent / L"restored.bin";
     std::filesystem::create_directories(aclRestoreParent);
@@ -1477,10 +1596,23 @@ int RunTransactionParentTest() {
     const auto backupMetadataBeforeRestore = CaptureOwnerAndDacl(backup.backupPath);
     const auto aclRestore = fasticc::FileCommitTransaction::RestoreCheckpointNew(
         backup.backupPath, aclRestoreDestination.wstring(), backup.checkpointIdentity);
-    assert(!aclRestore.committed);
-    assert(!std::filesystem::exists(aclRestoreDestination));
+    assert(aclRestore.committed);
+    assert(ReadBytes(aclRestoreDestination) == "before");
+    const auto aclRestoreMetadata = CaptureOwnerAndDacl(aclRestoreDestination);
+    assert(aclRestoreMetadata.ownerBytes == backupMetadataBeforeRestore.ownerBytes);
+    assert(aclRestoreMetadata.daclPresent == backupMetadataBeforeRestore.daclPresent);
+    assert(aclRestoreMetadata.daclBytes == backupMetadataBeforeRestore.daclBytes);
+    assert(aclRestoreMetadata.daclProtected == backupMetadataBeforeRestore.daclProtected);
+    assert(fasticc::SameFileIdentity(
+        aclRestore.committedIdentity,
+        fasticc::QueryFileIdentity(aclRestoreDestination.wstring())));
     assert(ReadBytes(backup.backupPath) == "before");
-    assert(CaptureOwnerAndDacl(backup.backupPath).bytes == backupMetadataBeforeRestore.bytes);
+    const auto backupMetadataAfterRestore = CaptureOwnerAndDacl(backup.backupPath);
+    assert(backupMetadataAfterRestore.ownerBytes == backupMetadataBeforeRestore.ownerBytes);
+    assert(backupMetadataAfterRestore.daclPresent == backupMetadataBeforeRestore.daclPresent);
+    assert(backupMetadataAfterRestore.daclBytes == backupMetadataBeforeRestore.daclBytes);
+    assert(backupMetadataAfterRestore.daclProtected == backupMetadataBeforeRestore.daclProtected);
+    assert(DeleteFileW(aclRestoreDestination.c_str()) != FALSE);
 
     const std::filesystem::path newStage = root / L"new-stage.bin";
     const std::filesystem::path destination = root / L"published.bin";

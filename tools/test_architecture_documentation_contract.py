@@ -181,6 +181,10 @@ def main() -> int:
         "docs/history/PHASE0_10_FINAL_AUDIT.md",
         "docs/history/PHASE0_10_MIGRATION_LEDGER.md",
     ):
+        # Historical evidence may be retired independently of Current Authority.
+        # If retained, it must still be labelled so it cannot masquerade as current.
+        if not (ROOT / historical).is_file():
+            continue
         text = read(historical)
         require(text, ["Historical", "Superseded"], historical)
 

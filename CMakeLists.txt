@@ -195,6 +195,8 @@ if(WIN32)
     target_compile_definitions(QiewerShellDropHost PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_link_libraries(QiewerShellDropHost PRIVATE ole32 shell32 user32 uuid)
+    # The installed DropTarget reports failures through this sibling process.
+    add_dependencies(QiewerThumbnail QiewerShellDropHost)
     if(MSVC)
         set_property(TARGET QiewerShellDropHost PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -659,6 +661,14 @@ if(WIN32)
     endif()
     # Both transport probes open the visible batch-conversion dialog. Keep the
     # independent host buildable for explicit manual validation, outside CTest.
+    # These two modes exercise transport errors/quoting without any GUI or
+    # registration and are safe in the ordinary automated validation entry.
+    add_test(NAME QiewerShellSelectionErrorTests
+        COMMAND QiewerFormatConversionShellHostTests --selection-errors)
+    add_test(NAME QiewerShellArgumentQuotingTests
+        COMMAND QiewerFormatConversionShellHostTests --quote-only)
+    set_tests_properties(QiewerShellSelectionErrorTests QiewerShellArgumentQuotingTests
+        PROPERTIES TIMEOUT 10)
 
     add_executable(QiewerThumbnailProviderProbe
         tools/thumbnail_provider_probe.cpp

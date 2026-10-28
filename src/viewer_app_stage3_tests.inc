@@ -262,12 +262,13 @@
         return failures;
     }
 
-    LRESULT RunControlledPdfShutdownProbe() {
+    LRESULT RunControlledPdfShutdownProbe(bool queuedOpen = false) {
         if (!ControlledGuiValidationMode() || !pdfRuntime_.DocumentActive() ||
             !pdfRuntime_.Session() || pdfRuntime_.Document().PageCount() == 0u) return -1;
         wchar_t renderEventName[512]{};
         const DWORD renderEventNameLength = GetEnvironmentVariableW(
-            L"QIEWER_PDF_TEST_RENDER_STARTED_EVENT", renderEventName,
+            queuedOpen ? L"QIEWER_PDF_TEST_OPEN_POSTED_EVENT" :
+                L"QIEWER_PDF_TEST_RENDER_STARTED_EVENT", renderEventName,
             static_cast<DWORD>(std::size(renderEventName)));
         HANDLE renderStartedEvent = nullptr;
         if (renderEventNameLength != 0u && renderEventNameLength < std::size(renderEventName)) {
@@ -307,6 +308,24 @@
             fasticc::AppendDiagnosticLog(L"PDF_SHUTDOWN_TEST",
                 L"FAIL render-start event reset failed");
             return 1;
+        }
+
+        if (queuedOpen) {
+            const std::wstring path = pdfRuntime_.Document().path;
+            const std::uint32_t page = pdfRuntime_.PageIndex();
+            EnterPdfDocument(path, page);
+            // Deliberately do not pump posted messages. The real open producer
+            // queues its result while this UI handler retains dispatch, then
+            // the real WM_CLOSE destroys the HWND before that result is taken.
+            const DWORD wait = WaitForSingleObject(renderStartedEvent, 15000u);
+            CloseHandle(renderStartedEvent);
+            const auto pending = pdfExportMailbox_.PendingCount();
+            fasticc::AppendDiagnosticLog(L"PDF_OPEN_CLOSE_TEST",
+                L"posted=" + std::to_wstring(wait == WAIT_OBJECT_0 ? 1 : 0) +
+                L" pending=" + std::to_wstring(pending));
+            if (wait != WAIT_OBJECT_0) return 1;
+            SendMessageW(hwnd_, WM_CLOSE, 0u, 0);
+            return 0;
         }
 
         // Exercise the same gallery production caller used by the real PDF UI,

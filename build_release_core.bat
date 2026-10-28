@@ -262,6 +262,7 @@ if /I "%QIEWER_DEFER_MODEL_3D_SOAK%"=="1" (
 mkdir dist 2>nul
 copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
 copy /y "build\QiewerPdfWorker.exe" "dist\QiewerPdfWorker.exe" >nul
+copy /y "build\QiewerShellDropHost.exe" "dist\QiewerShellDropHost.exe" >nul || goto :failed
 copy /y "build\libraw.dll" "dist\libraw.dll" >nul
 copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
 copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
@@ -277,6 +278,7 @@ copy /y "build\QiewerModelWorker.exe" "dist\QiewerModelWorker.exe" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed
+if not exist "dist\QiewerShellDropHost.exe" goto :failed
 if not exist "dist\libraw.dll" goto :failed
 if not exist "dist\pdfium.dll" goto :failed
 if not exist "dist\libzstd.dll" goto :failed
@@ -302,6 +304,7 @@ mkdir "%PACKAGE_STAGE%" >nul 2>&1
 if errorlevel 1 goto :failed
 copy /y "%QIEWER_EXE%" "%PACKAGE_STAGE%\Qiewer.exe" >nul || goto :failed
 copy /y "build\QiewerPdfWorker.exe" "%PACKAGE_STAGE%\QiewerPdfWorker.exe" >nul || goto :failed
+copy /y "build\QiewerShellDropHost.exe" "%PACKAGE_STAGE%\QiewerShellDropHost.exe" >nul || goto :failed
 copy /y "build\libraw.dll" "%PACKAGE_STAGE%\libraw.dll" >nul || goto :failed
 copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
 copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed

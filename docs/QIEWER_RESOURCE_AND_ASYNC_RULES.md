@@ -302,6 +302,23 @@ An already Fit-ready Native whose dimensions fit the actual viewport uses one
 bounded upload, as a Fit proxy does. Oversized Native/detail keeps cooperative
 staging; the controlled direct-Native upload test still exercises that path.
 
+Same-source quality replacements of at least 32 MiB reuse that existing
+ViewerApp cooperative slot. The retained result carries its original lane,
+ticket, generation, content revision and upgrade epoch; no foreground busy
+lease is acquired for this quality work. Each UI copy is bounded to 8 MiB;
+a soft four-millisecond turn budget is checked between copies, and input is
+dispatched between turns.
+View changes retain reusable pixels and restart the existing 200 ms stable-view
+window; a fully uploaded bitmap still waits for that qualification. Every turn
+and final publication rechecks currentness and the captured display context.
+Cancellation, copy failure, context invalidation, device loss and shutdown
+release the staging resource while preserving the previous complete frame.
+Quality-copy failure does not retry a whole-image upload on the UI thread.
+Optional browse-view diagnostics carry the existing interaction revision,
+generation, path and physical image/target widths from wheel admission to a
+successful full-viewport EndDraw. They observe the view owner and grant no
+request or commit authority; EndDraw is not physical display scanout.
+
 Optional codec adapters check cancellation between WebP input chunks or TIFF
 strips and before publishing any complete pixels. A codec call within one chunk
 or strip may remain noninterruptible. Adapter input/output/strip and libtiff
@@ -332,6 +349,11 @@ Generation is writable authority state. It belongs to the original Runtime/Sessi
 `GenerationTag` is immutable data copied into a request/result/Surface/IPC header. Workers, transport, render nodes and adapters may carry or compare it. They may not increment it, reset it to create a new session, or use it to become the owner.
 
 ## 4. Required async lifecycle
+
+EditWorkspaceRuntime may join its current preview producers while the owner is
+still open. New admission is re-armed only after those producers retire. Closing
+and destruction keep admission closed for both latest-preview and recipe work;
+joining alone cannot reopen a closed owner or overlap old and new executors.
 
 Every asynchronous path must map to this semantic lifecycle:
 
@@ -465,6 +487,10 @@ Local OCR registers its owning worker record before launching a thread. Any
 registration/launch failure cancels and joins a launched worker, retires the
 request, and releases its temporary input. Completion exceptions also leave a
 terminal, reapable worker; an old completion cannot clear a newer OCR request.
+The Windows recognizer's per-call apartment scope outlives all local WinRT
+wrappers on success, cancellation and exceptions. Cancellation requests native
+Cancel without adding a synchronous wait for recognition to reach its terminal
+state; the controller retains its existing worker/join ownership.
 Whole-document PDF OCR snapshots the configured engine and executes each page
 through OcrController. The existing OCR ticket, request/image generations and
 shutdown probe own cancellation; the page controller cancels and joins its
@@ -567,6 +593,17 @@ badge output, or confer RAW preview authority on a Shell thumbnail.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
 
+Independent thumbnail hosts can set `QIEWER_THUMBNAIL_DIAGNOSTIC_DIR` to keep
+provider diagnostics with their owned local artifacts. Without that process
+override the installed provider retains its existing user log destination.
+This changes diagnostic I/O only; pixel output, badge policy and registration
+ownership are unchanged.
+
+Raster scrub release records its own parameter-settled input timestamp and final
+Session version after checkpointing. Timing analysis pairs that event with the
+same document/context/state and a later queued request, separately from move
+inputs, so canonical settled frames are not attributed to a different edit.
+
 Structured PSD/AI phase events install their optional sink only when verbose
 diagnostics are enabled. Numeric-context helpers skip formatting without a sink;
 the timing scope takes a non-owning string view and catches its context-copy
@@ -611,6 +648,47 @@ for fresh structural metadata, but already-cached page rasters skip `RenderPrevi
 instant return without redundant decoding.
 
 ### 6.4.1 PDF request and export cancellation
+
+The in-process PDF document executor retains native work independently of the
+facade wrapper once a cancelled/timed-out operation exceeds its drain deadline.
+`PdfNativeRetirement` is execution-only state in that same executor: it owns the
+async operation, completion event and a closure retaining the page/output stream.
+The executor's shared Impl retains the input/document and its initialized MTA.
+It rejects new requests and retires queued promises without executing their work;
+those promises settle before their callers release borrowed results. Stop may
+then detach this self-owned executor, allowing facade destruction to return.
+The retirement closure has no caller output references, pathname publication,
+Session state or generation and can never commit a late result. Both load and
+render failure paths use it. Only terminal status plus the registered completion
+notification permits Close and native-resource release; an unknown status or
+failed event/notification registration is not completion. Without notification
+proof the existing executor retains the native resources/MTA until process exit.
+A permanently non-cooperative native operation intentionally
+retains its resources/MTA until process exit instead of risking early teardown.
+No second executor, scheduler or Session authority is introduced.
+
+After native work drains, the same executor releases its PDF objects/factories
+and asks COM to reclaim unused servers. The last initialized PDF owner retries
+for the existing two-second grace. If the DLL is still referenced, Stop can
+return while this executor keeps its MTA alive and continues COM reclamation;
+RoUninitialize occurs only after retirement or another initialized PDF owner
+has taken over the MTA lifetime. Module presence is observed without acquiring,
+pinning or forcibly unloading a DLL. The owner count covers initialized execution
+owners only, and owns no document/page/generation decisions. The existing facade
+tests cover failed completion registration with terminal status, a non-cooperative
+Started action, delayed completion notification,
+close/reopen while resources remain retained, and real native document references
+surviving beyond the grace. Fault simulation is reported separately from a real
+Windows native hang. `PDF_NATIVE_RETIRE` at the grace deadline remains diagnostic
+evidence rather than a successful retirement assertion.
+
+OpenDocument uses the existing PDF completion mailbox for backend-bearing
+results, including the interval between a successful PostMessage and dispatch.
+After joining producers, ViewerApp closes that mailbox before retiring rendering
+and COM. The controlled message-7 queued-open mode keeps the UI dispatcher
+occupied until the real open result is queued, then synchronously runs WM_CLOSE;
+the dropped notification cannot strand its session. Failed posts release their
+unpublished result, while ticket/generation checks remain with PdfSessionRuntime.
 
 The in-process document executor checks an owning probe before enqueueing work.
 An already-cancelled caller returns without competing with the document owner or
@@ -776,18 +854,42 @@ inputs. Only typed successful canonical-source results are stored. Cache hits
 continue through the remaining Session render pipeline; baseline/chroma replay
 uses its actual input and cannot consume canonical raw-source components.
 
-Restore misses use the existing EditWorkspaceRuntime worker registry and
-UiPayloadMailbox transport. Workers observe only atomic cancellation identity;
-UI delivery validates the complete preview identity and retires the exact
-request. Failed message posting retains the owned payload for the next owner
-action, and shutdown closes transport before joining workers and shutting down
-the composition-owned service. Degraded/unavailable results are neither
+Raster preview misses, including ordinary colour rendering and Restore artifact
+composition, use one serial EditWorkspaceRuntime executor and one replaceable
+latest pending closure. The separate recipe-upgrade worker registry retains its
+existing lifecycle. Parameter scrubbing samples current Session state without
+resetting its repeating timer on each input. The Runtime owns the interaction
+epoch and exact work request: admitting a newer request cancels running older
+pixels even within that gesture. Already completed source/document/context-qualified
+snapshots may display in monotonically accepted request order, without entering
+settled CPU/GPU or Restore artifact caches. Ending the gesture invalidates these
+snapshots; its one checkpoint precedes the final settled request. Cache hits
+retire older requests through the same Runtime's presentation barrier.
+At mouse-down the same executor prewarms one immutable viewport/ROI Working
+input retained by EditWorkspaceRuntime. Parameter replacement reuses its pixels;
+preparation cancellation follows the gesture/source lifetime, while colour render
+cancellation follows the exact request. View geometry changes replace the input;
+mouse-up, source replacement, tool/context cancellation and close release it.
+Non-Fit colour results upload only that ROI into a presentation resource, with
+source-relative placement over the existing full-frame geometry; old alpha is
+excluded beneath the replaced rectangle. Settled delivery retires the ROI.
+Workers observe atomic cancellation identity and prepare monitor pixels with
+their own COM/WIC factory. UI delivery validates source/document/context and the
+captured monitor profile; settled results additionally require exact request,
+preview generation and Session state version. UiPayloadMailbox retains failed
+posts; edit preparation uses mailbox IDs rather than raw HWND payload pointers.
+Shutdown transfers retained results to the Viewer owner, cancels and joins both
+executors, then releases results and the composition-owned Restore service.
+Degraded/unavailable results are neither
 successful CPU/GPU preview entries nor artifacts, so a later explicit retry
 can recover through the same service.
 
 File-backed workers verify the source identity before and after rendering; UI
 delivery compares the carried identity with the existing folder snapshot.
 Edit-preview GPU residents bind the exact immutable CPU payload and its variant.
+A replacement bitmap or complete tile set is prepared before installing the
+new CPU/GPU pair. Failed preparation retains LastGood. Oversize tiled images
+never enter the single-bitmap cache as their one-pixel presentation marker.
 A current failed terminal without pixels may report an execution error even if
 the final source query could not complete; it cannot commit pixels or artifacts.
 
@@ -829,6 +931,12 @@ Shutdown owner is the component that owns the worker/runtime lifetime. It must:
 7. prevent late callbacks from committing.
 
 No background worker may outlive the owner whose state it could commit into.
+
+FolderBrowseRuntime's initial-path and scan stop operations cancel their own
+active authority tickets before clearing pending work and notifying waiters.
+Its destructor stops and joins these executors as well as order/similarity work;
+callers do not need to supply a separate ticket cancellation for safe destruction.
+Cancellation remains cooperative and does not promise to interrupt arbitrary I/O.
 
 ### Progressive draft transport
 
@@ -1069,13 +1177,23 @@ after metadata preparation before journaling. A failed replacement returns the
 same protected stage's updated identity for ordinary caller cleanup, without
 adopting a fresh pathname occupant or deleting an uncertain recovery object.
 No Session/History owner changes.
-Independent checkpoint/recovery copies apply the same metadata checks before
-copying bytes; unsupported ADS, readonly sources, EFS, multiple links or inherited
-owner/DACL differences refuse safely and retain the source. This avoids presenting
+Independent checkpoint/recovery stages and checkpoint mappings are created with
+the protected source handle's Owner/DACL descriptor before any content is written.
+The actual created object's Owner/DACL must still match; unreadable descriptors,
+unassignable owners or incompatible inherited permissions fail closed. No source
+ACL or privilege is changed. Ordinary attributes, times and supported provenance
+are preserved on the owned copy. ReplaceSource's strict Owner/DACL admission is
+unchanged. Unsupported ADS, readonly sources, EFS and multiple links still refuse
+safely and retain the source. This avoids presenting
 a default-stream-only or less protected copy as a complete checkpoint. Native EFS
 acceptance requires its own authorized environment and is not implied by these
 refusal checks. Time-preserving publication refreshes the same staged handle's
 version after SetFileTime so its journal describes the actual prepared object.
+Checkpoint diagnostics carry the exact stage, native error and each sibling or
+fallback attempt through the existing delete owner to the failed member in UI.
+Logs omit source paths and security descriptor contents. A failed durable mapping
+retains the published checkpoint and mapping receipt, cannot report success and
+does not retry into a fallback that would replace that recovery responsibility.
 Codec stream adapters borrow the exact creator handle for writes and native
 pixel verification; they own no Session or publication decision.
 PublishNew records the final destination as soon as its handle rename succeeds.

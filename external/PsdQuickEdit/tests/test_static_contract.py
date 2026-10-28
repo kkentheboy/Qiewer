@@ -88,9 +88,9 @@ check('WM_APP_PSD_OPEN_READY' in ui and
       '.detach()' not in ui[ui.index('void OpenPsd('):ui.index('bool ValidateFontsBeforeSave', ui.index('void OpenPsd('))],
       'PSD document parsing is not routed through a bounded latest-wins worker')
 check('WM_APP_PSD_PREVIEW_READY' in ui and
-      'PostPsdOpenAsyncResult(job.notify, std::move(openResult));' in ui and
+      'PostPsdOpenResultIfCurrent(job, std::move(openResult))' in ui and
       'auto base = document->mergedPreview(job.previewEdge, note);' in ui and
-      ui.index('PostPsdOpenAsyncResult(job.notify, std::move(openResult));') <
+      ui.index('PostPsdOpenResultIfCurrent(job, std::move(openResult))') <
       ui.index('auto base = document->mergedPreview(job.previewEdge, note);') and
       'g_allUnifiedLayers = std::move(result->unifiedLayers);' in ui and
       'ApplyLayerFilterPreserveSelection(false);' in ui and
@@ -98,7 +98,7 @@ check('WM_APP_PSD_PREVIEW_READY' in ui and
       'PSD document/layer UI is not committed before merged-preview hydration')
 check('result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);' in ui and
       ui.index('result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);') <
-      ui.index('PostPsdOpenAsyncResult(job.notify, std::move(openResult));'),
+      ui.index('PostPsdOpenResultIfCurrent(job, std::move(openResult))'),
       'PSD layer-tree traversal is still deferred to the UI thread')
 check('g_hostEntryPreviewBgra.assign' in ui and
       'options.hostPreviewBgra' in ui and
@@ -123,6 +123,32 @@ check('void StopPreviewWorker()' in ui and
       'g_previewPendingJob.reset();' in ui[ui.rindex('void StopPreviewWorker()'):ui.index('void ShutdownPreviewWorker()', ui.rindex('void StopPreviewWorker()'))] and
       '.join()' not in ui[ui.rindex('void StopPreviewWorker()'):ui.index('void ShutdownPreviewWorker()', ui.rindex('void StopPreviewWorker()'))],
       'PSD workspace close can still join a heavy exact-preview worker on the UI thread')
+preview_worker = ui[ui.index('void PreviewWorkerMain()'):ui.index('void EnsurePreviewWorkerStarted()', ui.index('void PreviewWorkerMain()'))]
+check('std::lock_guard<std::mutex> postLock(g_previewWorkerMutex);' in preview_worker and
+      'g_previewGeneration.load(std::memory_order_relaxed) == job.generation' in preview_worker and
+      'PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));' in preview_worker,
+      'PSD exact-preview final stale check and PostMessage are not linearized with StopPreviewWorker')
+check('PostPsdOpenResultIfCurrent' in ui and
+      'PostPsdInitialPreviewIfCurrent' in ui and
+      'std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);' in ui[ui.index('bool PostPsdOpenResultIfCurrent'):ui.index('void NotifyHostPsdReady')],
+      'PSD open/initial-preview producers can post after open-generation invalidation')
+layer_worker = ui[ui.index('void LayerThumbWorkerMain()'):ui.index('void EnsureLayerThumbWorkers()', ui.index('void LayerThumbWorkerMain()'))]
+check('std::lock_guard<std::mutex> postLock(g_layerThumbQueueMutex);' in layer_worker and
+      '!g_layerThumbWorkersStop && !stale() && IsWindow(job.notify)' in layer_worker and
+      'PostMessageW(job.notify, WM_APP_LAYER_THUMB_READY' in layer_worker,
+      'PSD layer-thumbnail producer can post after epoch cancellation/close drain')
+check('SetControlledPreviewPostPause' in ui and
+      'ControlledPreviewPostPaused' in ui and
+      'ConsumeControlledPreviewPostAccepted' in ui and
+      'producer did not reach its pre-post pause' in read(ROOT / 'tests' / 'core_selftest.cpp'),
+      'PSD close regression does not exercise a producer paused immediately before final PostMessage')
+check('void ShutdownNativeExecution() noexcept' in ui and
+      'ShutdownLayerThumbWorkers();' in ui and
+      'ShutdownPreviewWorker();' in ui and
+      'ShutdownPsdOpenWorker();' in ui and
+      'qiewer::psdedit::ShutdownNativeExecution();' in ui and
+      'qiewer::psdedit::ShutdownNativeExecution();' in read(ROOT / 'tests' / 'core_selftest.cpp'),
+      'PSD native workers do not share the public final join API with the static finalizer')
 check('deferShowUntilReady' in ui and 'NotifyHostPsdReady(true);' in ui and
       'kMessageQuickEditReady' in read(ROOT / 'src' / 'psd_quick_edit.h'),
       'PSD editor cannot defer reveal until its first stable preview is ready')

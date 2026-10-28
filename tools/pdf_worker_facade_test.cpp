@@ -4,6 +4,8 @@
 #include "ipc/pdf_worker_client_win.h"
 #include <Windows.h>
 #include <TlHelp32.h>
+#include <processsnapshot.h>
+#include <map>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -383,25 +385,108 @@ bool TestWorkerLeaseInterleave(
     return retired;
 }
 
-bool TestWorkerSharedResourceChurn(const std::filesystem::path& path) {
+using PdfHandleSnapshot = std::map<std::uintptr_t, std::wstring>;
+
+bool CapturePdfHandleSnapshot(HANDLE process, PdfHandleSnapshot& handles) {
+    HPSS snapshot = nullptr;
+    const DWORD captured = PssCaptureSnapshot(process,
+        PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION |
+        PSS_CREATE_USE_VM_ALLOCATIONS, 0u, &snapshot);
+    if (captured != ERROR_SUCCESS) {
+        std::wcout << L"PDF handle snapshot capture error=" << captured << L"\n";
+        return false;
+    }
+    HPSSWALK marker = nullptr;
+    DWORD status = PssWalkMarkerCreate(nullptr, &marker);
+    if (status == ERROR_SUCCESS) {
+        PSS_HANDLE_ENTRY entry{};
+        while ((status = PssWalkSnapshot(snapshot, PSS_WALK_HANDLES, marker,
+                &entry, sizeof(entry))) == ERROR_SUCCESS) {
+            std::wstring type = entry.TypeName ? std::wstring(entry.TypeName,
+                entry.TypeNameLength / sizeof(wchar_t)) : L"<unknown>";
+            while (!type.empty() && type.back() == L'\0') type.pop_back();
+            handles.emplace(reinterpret_cast<std::uintptr_t>(entry.Handle), std::move(type));
+        }
+        PssWalkMarkerFree(marker);
+    }
+    const DWORD freed = PssFreeSnapshot(GetCurrentProcess(), snapshot);
+    if (status != ERROR_NO_MORE_ITEMS || freed != ERROR_SUCCESS) {
+        std::wcout << L"PDF handle snapshot walk/free error=" << status << L"/" << freed << L"\n";
+        return false;
+    }
+    return true;
+}
+
+void PrintPdfHandleDelta(const wchar_t* label, const PdfHandleSnapshot& before,
+    const PdfHandleSnapshot& after) {
+    std::map<std::wstring, long> counts;
+    for (const auto& [handle, type] : before) { (void)handle; --counts[type]; }
+    for (const auto& [handle, type] : after) { (void)handle; ++counts[type]; }
+    std::wcout << L"PDF handle type delta (" << label << L"):";
+    for (const auto& [type, count] : counts) {
+        if (count != 0) std::wcout << L" " << type << L"=" << count;
+    }
+    std::wcout << L"\n";
+    for (const auto& [handle, type] : after) {
+        const auto old = before.find(handle);
+        if (old == before.end() || old->second != type)
+            std::wcout << L"  added handle=" << handle << L" type=" << type << L"\n";
+    }
+}
+
+bool TestWorkerSharedResourceChurn(const std::filesystem::path& path,
+    bool diagnose = false, bool injectMappingLeak = false, bool* exceededAllowance = nullptr) {
     using fasticc::ipc::pdfworker::CallStatus;
+    if (exceededAllowance) *exceededAllowance = false;
     auto& client = fasticc::ipc::pdfworker::PdfWorkerClient::Shared();
     client.Shutdown();
     std::wstring error;
     std::uint32_t pageCount = 0u;
     if (client.Open(path.wstring(), pageCount, error, nullptr, 1u) != CallStatus::Success ||
         pageCount == 0u) return false;
-    const HANDLE worker = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-        client.WorkerProcessIdForTest());
+    const HANDLE worker = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ |
+        PROCESS_DUP_HANDLE, FALSE, client.WorkerProcessIdForTest());
     if (!worker) return false;
+    // The measured loop visits pages 0..100 (modulo pageCount). Warm that
+    // exact bounded page set, not only page zero, before sampling its initial
+    // count. Cold diagnostics identified retained Timer/Semaphore pairs with
+    // no File/Section growth; those are not per-request mapping leases.
+    // The original 100 measured cycles and +2 allowance below stay unchanged.
+    if (!diagnose) {
+        const auto warmPages = std::min(pageCount, 101u);
+        std::vector<std::wstring> warmText;
+        for (std::uint32_t page = 0u; page < warmPages; ++page) {
+            std::shared_ptr<fasticc::DecodedImage> warmImage;
+            if (client.RenderPreview(path.wstring(), page, 192u, warmImage, error, nullptr, 1u) !=
+                    CallStatus::Success || !warmImage) {
+                CloseHandle(worker);
+                client.Shutdown();
+                return false;
+            }
+        }
+        if (client.ExtractTextPages(path.wstring(), warmText, error, nullptr, 1u) !=
+                CallStatus::Success || warmText.size() != pageCount) {
+            CloseHandle(worker);
+            client.Shutdown();
+            return false;
+        }
+        std::wcout << L"PDF resource churn warmed pages=" << warmPages << L"\n";
+    }
+    std::vector<fasticc::ipc::UniqueWinHandle> injectedMappings;
     DWORD firstHostHandles = 0u;
     DWORD firstWorkerHandles = 0u;
     DWORD lastHostHandles = 0u;
     DWORD lastWorkerHandles = 0u;
     bool passed = true;
+    PdfHandleSnapshot firstHostSnapshot, firstWorkerSnapshot;
     for (unsigned int cycle = 0u; cycle <= 100u; ++cycle) {
-        // Cycle zero warms the decoder and the text path. Every following
+        // Cycle zero samples the already warmed paths. Every following
         // request creates and releases both image and text mapping leases.
+        if (injectMappingLeak && cycle > 0u && cycle <= 3u) {
+            injectedMappings.emplace_back(CreateFileMappingW(INVALID_HANDLE_VALUE,
+                nullptr, PAGE_READWRITE, 0u, 4096u, nullptr));
+            if (!injectedMappings.back()) { passed = false; break; }
+        }
         std::shared_ptr<fasticc::DecodedImage> image;
         std::vector<std::wstring> pages;
         if (client.RenderPreview(path.wstring(), cycle % pageCount, 192u,
@@ -416,12 +501,27 @@ bool TestWorkerSharedResourceChurn(const std::filesystem::path& path) {
         if (cycle == 0u) {
             firstHostHandles = lastHostHandles;
             firstWorkerHandles = lastWorkerHandles;
+            if (!CapturePdfHandleSnapshot(GetCurrentProcess(), firstHostSnapshot) ||
+                !CapturePdfHandleSnapshot(worker, firstWorkerSnapshot)) {
+                passed = false;
+                break;
+            }
         } else if (lastHostHandles > firstHostHandles + 2u ||
                    lastWorkerHandles > firstWorkerHandles + 2u) {
+            if (exceededAllowance) *exceededAllowance = true;
             std::wcout << L"FAIL: PDF resource churn exceeded handle allowance at cycle "
                 << cycle << L"\n";
+            PdfHandleSnapshot hostSnapshot, workerSnapshot;
+            if (CapturePdfHandleSnapshot(GetCurrentProcess(), hostSnapshot))
+                PrintPdfHandleDelta(L"host", firstHostSnapshot, hostSnapshot);
+            if (CapturePdfHandleSnapshot(worker, workerSnapshot))
+                PrintPdfHandleDelta(L"worker", firstWorkerSnapshot, workerSnapshot);
             passed = false;
-            break;
+            if (!diagnose) break;
+        }
+        if (diagnose && cycle % 25u == 0u) {
+            std::wcout << L"PDF churn diagnostic cycle=" << cycle
+                << L" host=" << lastHostHandles << L" worker=" << lastWorkerHandles << L"\n";
         }
     }
     CloseHandle(worker);
@@ -452,13 +552,22 @@ bool TestWorkerUnadoptedResourceCancellation(const std::filesystem::path& path) 
         std::wstring error;
         std::uint32_t pageCount = 0u;
         std::shared_ptr<fasticc::DecodedImage> image;
+        const auto transfersBeforeWarm = client.ResourceTransferAttemptsForTest();
         if (client.Open(path.wstring(), pageCount, error, nullptr, 1u) != CallStatus::Success ||
             client.RenderPreview(path.wstring(), 0u, 192u, image, error, nullptr, 1u) !=
                 CallStatus::Success) return false;
+        if (client.ResourceTransferAttemptsForTest() <= transfersBeforeWarm) {
+            std::wcerr << L"FAIL: successful PDF warm render did not exercise transfer observation\n";
+            return false;
+        }
         image.reset();
         DWORD hostHandles = 0u;
+        DWORD probeHostHandles = 0u;
         bool observedResource = false;
         bool hostStayedBounded = true;
+        bool probeMeasured = false;
+        fasticc::ipc::UniqueWinHandle callerEvent;
+        const auto transfersBefore = client.ResourceTransferAttemptsForTest();
         const bool measured = ResetEvent(resourceOwned.Get()) &&
             GetProcessHandleCount(GetCurrentProcess(), &hostHandles);
         // The worker signals only after inserting its mapping lease. The
@@ -468,22 +577,43 @@ bool TestWorkerUnadoptedResourceCancellation(const std::filesystem::path& path) 
             if (WaitForSingleObject(resourceOwned.Get(), 0u) != WAIT_OBJECT_0) return false;
             DWORD currentHost = 0u;
             observedResource = true;
-            hostStayedBounded = GetProcessHandleCount(GetCurrentProcess(), &currentHost) &&
-                currentHost <= hostHandles;
+            // A caller-owned handle is legal inside a cancellation probe.
+            // Cycle zero deterministically exercises why process-wide growth
+            // cannot identify a PDF resource transfer. Keep the real transfer
+            // assertion below, and retain the final process leak allowance.
+            if (cycle == 0u && !callerEvent)
+                callerEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            probeMeasured = GetProcessHandleCount(GetCurrentProcess(), &currentHost) != FALSE;
+            probeHostHandles = currentHost;
+            hostStayedBounded = probeMeasured && currentHost <= hostHandles;
             return true;
         });
         const auto status = measured ? client.RenderPreview(path.wstring(), 0u,
             192u, image, error, probe, 1u) : CallStatus::OperationFailed;
+        // Read after RenderPreview releases ioMutex_, never from its probe.
+        const auto transfersAfter = client.ResourceTransferAttemptsForTest();
+        const bool callerEventCreated = cycle != 0u || static_cast<bool>(callerEvent);
+        callerEvent.Reset();
         client.Shutdown();
+        const bool finalMeasured = GetProcessHandleCount(GetCurrentProcess(), &finalHandles) != FALSE;
         if (!measured || status != CallStatus::Cancelled || image ||
-            !observedResource || !hostStayedBounded ||
-            !GetProcessHandleCount(GetCurrentProcess(), &finalHandles) ||
+            !observedResource || !probeMeasured || !callerEventCreated ||
+            transfersAfter != transfersBefore || !finalMeasured ||
             finalHandles > initialHandles + 2u) {
             std::wcerr << L"Unadopted cancellation cycle=" << cycle
                 << L" status=" << static_cast<int>(status)
                 << L" resource=" << observedResource
-                << L" hostBounded=" << hostStayedBounded << L"\n";
+                << L" hostBounded=" << hostStayedBounded
+                << L" host=" << hostHandles << L"->" << probeHostHandles
+                << L" transfers=" << transfersBefore << L"->" << transfersAfter
+                << L" final=" << initialHandles << L"->" << finalHandles << L"\n";
             return false;
+        }
+        if (cycle == 0u) {
+            std::wcout << L"PASS: caller-owned event during cancellation; host="
+                << hostHandles << L"->" << probeHostHandles
+                << L", PDF transfer attempts=" << transfersBefore << L"->" << transfersAfter
+                << L", original process leak allowance retained\n";
         }
     }
     std::wcout << L"PASS: PDF 100 cancellations with a worker-owned unadopted mapping; host handles="
@@ -1113,11 +1243,28 @@ bool TestRealPdfPngExport(const std::filesystem::path& path, const std::filesyst
     return true;
 }
 
+namespace fasticc {
+bool TestPdfNativeRetirement(const std::wstring& path, DWORD tailDelay = 150u);
+bool TestPdfNativeRetirementBeyondGrace(const std::wstring& path);
+bool TestPdfPendingNativeCompletion(const std::wstring& path);
+bool TestPdfNonCooperativeOperation();
+}
+
 int wmain(int argc, wchar_t** argv) {
     const auto artifacts=std::filesystem::current_path()/L"test_artifacts"/L"pdf_facade";
     std::filesystem::create_directories(artifacts);
     const auto fixture = artifacts / L"qiewer_pdf_facade_fixture.pdf";
     if (!WriteFixture(fixture)) return Fail(L"could not write fixture");
+    if (argc >= 3 && std::wstring(argv[1]) == L"--resource-churn-diagnose") {
+        return TestWorkerSharedResourceChurn(argv[2], true) ? 0 : Fail(L"PDF shared resource handle churn failed");
+    }
+    if (argc >= 3 && std::wstring(argv[1]) == L"--resource-churn-only") {
+        return TestWorkerSharedResourceChurn(argv[2]) ? 0 : Fail(L"PDF shared resource handle churn failed");
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--native-retirement-only") {
+        return fasticc::TestPdfNativeRetirement(argc >= 3 ? argv[2] : fixture.wstring())
+            ? 0 : Fail(L"PDF native completion-tail retirement failed");
+    }
     if (!SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", L"0")) return Fail(L"could not disable worker for fallback test");
     std::wstring error; auto fallback = fasticc::PdfDocumentSession::Open(fixture.wstring(), error, nullptr); std::shared_ptr<fasticc::DecodedImage> fallbackImage;
     if (!fallback || fallback->PageCount() != 1u || !fallback->RenderPreview(0u, 192u, fallbackImage, error, nullptr, true) || !fallbackImage) return Fail(L"in-process facade fallback failed", error);
@@ -1129,6 +1276,12 @@ int wmain(int argc, wchar_t** argv) {
     // cases must observe their own last-wrapper release and worker teardown.
     remote.reset();
     fallback.reset();
+    if (!fasticc::TestPdfNativeRetirement(fixture.wstring()))
+        return Fail(L"PDF native completion-tail retirement failed");
+    if (!fasticc::TestPdfNonCooperativeOperation() ||
+        !fasticc::TestPdfNativeRetirementBeyondGrace(fixture.wstring()) ||
+        !fasticc::TestPdfPendingNativeCompletion(fixture.wstring()))
+        return Fail(L"PDF native operation beyond-grace retention failed");
     const auto navigation=artifacts/L"qiewer_pdf_navigation_40.pdf";
     if (!WriteFixture(navigation,40u) || !TestPageCacheNavigation(navigation)) return Fail(L"real PDF LRU navigation failed");
     std::wstring suppliedPdf = argc > 1 ? argv[1] : L"";
@@ -1157,6 +1310,11 @@ int wmain(int argc, wchar_t** argv) {
     if (!TestWorkerSharedResourceChurn(suppliedPdf.empty() ? fixture :
             std::filesystem::path(suppliedPdf)))
         return Fail(L"PDF shared resource handle churn failed");
+    std::wcout << L"PDF mapping-leak negative control (expected rejection):\n";
+    bool mappingLeakDetected = false;
+    if (TestWorkerSharedResourceChurn(fixture, false, true, &mappingLeakDetected) || !mappingLeakDetected)
+        return Fail(L"PDF resource churn did not detect an injected mapping leak");
+    std::wcout << L"PASS: PDF +2 handle allowance rejected three retained mapping handles\n";
     if (!TestWorkerUnadoptedResourceCancellation(fixture))
         return Fail(L"PDF unadopted resource cancellation failed");
     if (!TestPdfFallbackWaitingCancellation(navigation))

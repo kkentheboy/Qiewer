@@ -1,4 +1,5 @@
 #include "ai_document_source.h"
+#include "ai_element_edit.h"
 #include "ai_element_document.h"
 #include "ai_element_model.h"
 #include "ai_neutral_document_adapter.h"
@@ -6,6 +7,7 @@
 #include "ai_pdfium_runtime.h"
 
 #include <windows.h>
+#include <commctrl.h>
 #include <objbase.h>
 
 #include <array>
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -452,6 +455,333 @@ bool CheckPdfiumExecutionLock() {
     return !overlap.load(std::memory_order_acquire);
 }
 
+constexpr int kAiTreeControlId = 1101;
+constexpr int kAiUndoControlId = 1105;
+constexpr int kAiColorFormatControlId = 1126;
+constexpr int kAiColorValueControlId = 1127;
+constexpr UINT_PTR kAiCloseProbeSubclassId = 0x51A1;
+
+struct AiKeyboardHostProbe {
+    bool closed = false;
+    std::uint64_t closedGeneration = 0;
+};
+
+LRESULT CALLBACK AiKeyboardHostWindowProc(HWND hwnd, UINT message,
+    WPARAM wParam, LPARAM lParam) {
+    auto* probe = reinterpret_cast<AiKeyboardHostProbe*>(
+        GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        probe = create ? reinterpret_cast<AiKeyboardHostProbe*>(create->lpCreateParams) : nullptr;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(probe));
+    }
+    if (probe && message == qiewer::aiedit::kMessageAiEditClosed) {
+        probe->closed = true;
+        probe->closedGeneration = static_cast<std::uint64_t>(wParam);
+        return 0;
+    }
+    if (message == WM_NCDESTROY) SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+struct AiCloseRouteProbe {
+    unsigned int closeCount = 0;
+};
+
+LRESULT CALLBACK AiCloseRouteSubclassProc(HWND hwnd, UINT message,
+    WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    auto* probe = reinterpret_cast<AiCloseRouteProbe*>(refData);
+    if (message == WM_CLOSE && probe) {
+        ++probe->closeCount;
+        // The committed-color case normally opens the existing unsaved-edit
+        // warning. Intercept only the close request so this self-test can
+        // assert the keyboard route without a user-facing modal dialog.
+        return 0;
+    }
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(hwnd, AiCloseRouteSubclassProc, subclassId);
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+std::wstring AiControlText(HWND control) {
+    if (!control) return {};
+    const int length = GetWindowTextLengthW(control);
+    if (length <= 0) return {};
+    std::wstring text(static_cast<std::size_t>(length) + 1u, L'\0');
+    GetWindowTextW(control, text.data(), length + 1);
+    text.resize(static_cast<std::size_t>(length));
+    return text;
+}
+
+bool PumpAiKeyboardMessages(DWORD milliseconds) {
+    const ULONGLONG deadline = GetTickCount64() + milliseconds;
+    for (;;) {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) return false;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (GetTickCount64() >= deadline) return true;
+        Sleep(1);
+    }
+}
+
+bool PumpAiKeyboardUntil(const std::function<bool()>& predicate, DWORD timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        if (predicate()) return true;
+        if (!PumpAiKeyboardMessages(1)) return false;
+        if (GetTickCount64() >= deadline) return predicate();
+    }
+}
+
+void CollectAiTreeItems(HWND tree, HTREEITEM parent, std::vector<HTREEITEM>& items) {
+    HTREEITEM item = parent ? TreeView_GetChild(tree, parent) : TreeView_GetRoot(tree);
+    for (; item; item = TreeView_GetNextSibling(tree, item)) {
+        items.push_back(item);
+        CollectAiTreeItems(tree, item, items);
+    }
+}
+
+bool SelectAiColorElement(HWND tree, HWND colorEdit) {
+    if (!tree || !colorEdit) return false;
+    for (unsigned int pass = 0; pass != 20u; ++pass) {
+        std::vector<HTREEITEM> items;
+        CollectAiTreeItems(tree, nullptr, items);
+        for (const auto item : items) {
+            TreeView_SelectItem(tree, item);
+            if (!PumpAiKeyboardMessages(4)) return false;
+            if (IsWindowEnabled(colorEdit) && !AiControlText(colorEdit).empty()) return true;
+        }
+        if (!PumpAiKeyboardMessages(20)) return false;
+    }
+    return false;
+}
+
+bool ReplaceAiColorEditByKeyboard(HWND colorEdit, const std::wstring& text) {
+    if (!colorEdit || text.empty()) return false;
+    SetFocus(colorEdit);
+    SendMessageW(colorEdit, EM_SETSEL, 0, static_cast<LPARAM>(-1));
+    // WM_CHAR is the character stream delivered by the native Edit control;
+    // unlike WM_SETTEXT this exercises its EN_CHANGE notification to the
+    // actual AI workspace parent and arms the production debounce timer.
+    for (const wchar_t character : text)
+        SendMessageW(colorEdit, WM_CHAR, static_cast<WPARAM>(character), 1);
+    return AiControlText(colorEdit) == text;
+}
+
+bool CheckAiEscKeyboardBehavior() {
+    const auto sample = WriteSyntheticAiSample();
+    if (sample.empty()) {
+        std::wcerr << L"QiewerAiElementEdit Esc behavior: fixture write failed\n";
+        return false;
+    }
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool uninitialize = SUCCEEDED(com);
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    INITCOMMONCONTROLSEX commonControls{sizeof(commonControls),
+        ICC_STANDARD_CLASSES | ICC_TREEVIEW_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&commonControls);
+
+    constexpr wchar_t kHostClass[] = L"QiewerAiEscKeyboardTestHost";
+    WNDCLASSEXW hostClass{sizeof(hostClass)};
+    hostClass.lpfnWndProc = AiKeyboardHostWindowProc;
+    hostClass.hInstance = instance;
+    hostClass.lpszClassName = kHostClass;
+    hostClass.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    if (!RegisterClassExW(&hostClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        if (uninitialize) CoUninitialize();
+        return false;
+    }
+
+    AiKeyboardHostProbe hostProbe;
+    HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"AI Esc behavior host",
+        WS_OVERLAPPEDWINDOW, 0, 0, 1100, 800, nullptr, nullptr, instance, &hostProbe);
+    if (!parent) {
+        if (uninitialize) CoUninitialize();
+        return false;
+    }
+
+    qiewer::aiedit::OpenOptions options;
+    options.parent = parent;
+    options.instance = instance;
+    options.path = sample.wstring();
+    options.generation = 73u;
+    options.animateEntry = false;
+    options.hostImageRectValid = false;
+    HWND workspace = nullptr;
+    HWND tree = nullptr;
+    HWND undo = nullptr;
+    HWND colorEdit = nullptr;
+    HWND colorCombo = nullptr;
+    auto cleanup = [&] {
+        if (workspace && qiewer::aiedit::IsWorkspace(workspace))
+            qiewer::aiedit::ForceClose(workspace);
+        PumpAiKeyboardMessages(100);
+        qiewer::aiedit::ShutdownNativeExecution();
+        if (parent && IsWindow(parent)) DestroyWindow(parent);
+        if (uninitialize) CoUninitialize();
+    };
+    auto openWorkspace = [&] {
+        workspace = qiewer::aiedit::Open(options);
+        if (!workspace) return false;
+        tree = GetDlgItem(workspace, kAiTreeControlId);
+        undo = GetDlgItem(workspace, kAiUndoControlId);
+        colorEdit = GetDlgItem(workspace, kAiColorValueControlId);
+        colorCombo = GetDlgItem(workspace, kAiColorFormatControlId);
+        return PumpAiKeyboardUntil([&] {
+            return qiewer::aiedit::IsWorkspace(workspace) && tree &&
+                TreeView_GetRoot(tree) != nullptr;
+        }, 12000u);
+    };
+    bool ok = openWorkspace();
+    if (ok) {
+        SendMessageW(workspace, WM_KEYDOWN, static_cast<WPARAM>('C'), 0);
+        ok = SelectAiColorElement(tree, colorEdit) && IsWindowEnabled(colorCombo);
+    }
+    std::wstring original = ok ? AiControlText(colorEdit) : std::wstring{};
+    std::wstring changed = original == L"#112233" ? L"#445566" : L"#112233";
+
+    // Parent route: pending color input is cancelled in place, controls are
+    // restored, the queued timer is harmless, and the workspace stays open.
+    if (ok) ok = ReplaceAiColorEditByKeyboard(colorEdit, changed);
+    if (ok) {
+        SendMessageW(workspace, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == original && !IsWindowEnabled(undo);
+    }
+    if (ok) {
+        PumpAiKeyboardMessages(350);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == original && !IsWindowEnabled(undo);
+    }
+
+    // A second Escape, now with no pending transaction and no history, takes
+    // the normal close path. The entry options disable the reverse animation,
+    // so this is a real workspace destruction and parent close notification.
+    if (ok) {
+        SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        PumpAiKeyboardMessages(100);
+        ok = !qiewer::aiedit::IsWorkspace(workspace) && hostProbe.closed;
+    }
+
+    // Reopen the same synthetic document for the child, native-combo,
+    // transform-priority and committed-close cases below.
+    if (ok) {
+        hostProbe.closed = false;
+        ok = openWorkspace();
+        if (ok) {
+            SendMessageW(workspace, WM_KEYDOWN, static_cast<WPARAM>('C'), 0);
+            ok = SelectAiColorElement(tree, colorEdit) && IsWindowEnabled(colorCombo);
+            original = ok ? AiControlText(colorEdit) : std::wstring{};
+            changed = original == L"#112233" ? L"#445566" : L"#112233";
+        }
+    }
+
+    // Native Edit route: the same pending transaction is cancelled through
+    // the child subclass, not by relying on focus to reach the parent.
+    if (ok) ok = ReplaceAiColorEditByKeyboard(colorEdit, changed);
+    if (ok) {
+        // Synthetic native composition boundaries verify input ownership;
+        // this does not claim a real IME candidate-window acceptance test.
+        SendMessageW(colorEdit, WM_IME_STARTCOMPOSITION, 0, 0);
+        SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == changed && !IsWindowEnabled(undo);
+        SendMessageW(colorEdit, WM_IME_ENDCOMPOSITION, 0, 0);
+    }
+    if (ok) {
+        SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == original && !IsWindowEnabled(undo);
+    }
+    if (ok) {
+        PumpAiKeyboardMessages(350);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == original && !IsWindowEnabled(undo);
+    }
+
+    // The native format combo owns the first Escape while its list is open;
+    // the second Escape reaches the pending-color cancellation path.
+    if (ok) ok = ReplaceAiColorEditByKeyboard(colorEdit, changed);
+    if (ok) {
+        SetFocus(colorCombo);
+        SendMessageW(colorCombo, CB_SHOWDROPDOWN, TRUE, 0);
+        ok = SendMessageW(colorCombo, CB_GETDROPPEDSTATE, 0, 0) != FALSE;
+    }
+    if (ok) {
+        SendMessageW(colorCombo, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = SendMessageW(colorCombo, CB_GETDROPPEDSTATE, 0, 0) == FALSE &&
+            qiewer::aiedit::IsWorkspace(workspace) && AiControlText(colorEdit) == changed;
+    }
+    if (ok) {
+        SendMessageW(colorCombo, WM_KEYDOWN, VK_ESCAPE, 0);
+        ok = qiewer::aiedit::IsWorkspace(workspace) &&
+            AiControlText(colorEdit) == original && !IsWindowEnabled(undo);
+    }
+
+    // Transform capture remains higher priority than color cancellation. A
+    // non-identity live move is cancelled by Escape sent to the Edit child;
+    // it must release capture without closing the workspace.
+    if (ok) {
+        SendMessageW(workspace, WM_KEYDOWN, static_cast<WPARAM>('T'), 0);
+        SetFocus(colorEdit);
+        RECT client{};
+        GetClientRect(workspace, &client);
+        POINT dragPoint{};
+        bool captured = false;
+        for (int y = client.top; y < client.bottom && !captured; y += 8) {
+            for (int x = client.left; x < client.right; x += 8) {
+                SendMessageW(workspace, WM_LBUTTONDOWN, 0,
+                    MAKELPARAM(static_cast<short>(x), static_cast<short>(y)));
+                if (GetCapture() == workspace) {
+                    dragPoint = POINT{x, y};
+                    captured = true;
+                    break;
+                }
+            }
+        }
+        if (captured) {
+            SendMessageW(workspace, WM_MOUSEMOVE, 0,
+                MAKELPARAM(static_cast<short>(dragPoint.x + 24),
+                    static_cast<short>(dragPoint.y + 16)));
+            SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+        ok = captured && GetCapture() != workspace &&
+            qiewer::aiedit::IsWorkspace(workspace) && !IsWindowEnabled(undo);
+    }
+
+    // After debounce has committed, Escape must take the existing close route
+    // instead of undoing or silently cancelling the committed history step.
+    if (ok) {
+        SendMessageW(workspace, WM_KEYDOWN, static_cast<WPARAM>('C'), 0);
+        if (ReplaceAiColorEditByKeyboard(colorEdit, changed))
+            PumpAiKeyboardMessages(400);
+        ok = AiControlText(colorEdit) == changed && IsWindowEnabled(undo);
+    }
+    AiCloseRouteProbe closeProbe;
+    if (ok) {
+        ok = SetWindowSubclass(workspace, AiCloseRouteSubclassProc,
+            kAiCloseProbeSubclassId, reinterpret_cast<DWORD_PTR>(&closeProbe)) != FALSE;
+        if (ok) {
+            SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE, 0);
+            ok = closeProbe.closeCount == 1u &&
+                qiewer::aiedit::IsWorkspace(workspace);
+            RemoveWindowSubclass(workspace, AiCloseRouteSubclassProc,
+                kAiCloseProbeSubclassId);
+        }
+    }
+
+    if (ok)
+        std::wcout << L"QiewerAiElementEdit Esc behavior: OK\n";
+    else
+        std::wcerr << L"QiewerAiElementEdit Esc behavior: FAILED\n";
+    cleanup();
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -473,6 +803,7 @@ int main() {
     ok = ok && CheckPdfiumExecutionLock();
     ok = ok && CheckNeutralModel();
     ok = ok && CheckAiExportSafety();
+    ok = ok && CheckAiEscKeyboardBehavior();
 
     std::error_code ec;
     std::filesystem::remove(pdf, ec);

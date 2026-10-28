@@ -136,6 +136,8 @@ class FolderBrowseRuntime {
 public:
     enum class ScanKind { Ordinary, ThumbnailDirectory, ThumbnailRecursive };
     ~FolderBrowseRuntime() {
+        RequestInitialPathWorkerStop(); JoinInitialPathWorker();
+        RequestScanWorkerStop(); JoinScanWorker();
         RequestOrderWorkerStop(); JoinOrderWorker();
         RequestSimilarityWorkersStop(); JoinSimilarityWorkers();
     }
@@ -493,6 +495,11 @@ public:
         stopInitialPathResolveWorker_ = false;
     }
     void RequestInitialPathWorkerStop() {
+        // A running resolver may be inside synchronous probing/decoding and
+        // only observe its request ticket.  Retire the owner's authority
+        // before waking the queue and joining so direct runtime destruction
+        // cannot leave that worker waiting on an uncancelled ticket.
+        initialPathGate_.Cancel();
         {
             std::lock_guard<std::mutex> lock(initialPathResolveMutex_);
             stopInitialPathResolveWorker_ = true;
@@ -533,6 +540,11 @@ public:
         stopScanWorker_ = false;
     }
     void RequestScanWorkerStop() {
+        // The active scan worker checks the FolderBrowseRuntime ticket between
+        // filesystem operations.  Cancellation is part of this owner-level
+        // stop transition, not a responsibility that callers must remember
+        // before joining (including the destructor path).
+        scanGate_.Cancel();
         {
             std::lock_guard<std::mutex> lock(scanMutex_);
             stopScanWorker_ = true;

@@ -1,14 +1,135 @@
 // DEV Shell transport: a local COM server, never an Explorer-loaded DLL.
 #include "qiewer_shell_selection.h"
 #include <shellapi.h>
+#include <algorithm>
 #include <atomic>
+#include <cwchar>
 #include <new>
+#include <string>
 
 namespace {
 using namespace qiewer::shell_integration;
 std::atomic_ulong objects{0}, locks{0};
-bool delivered = false;
+bool requestHandled = false;
 ULONGLONG lastActivity = 0;
+
+constexpr wchar_t kSelectionErrorPromptClass[] = L"QiewerShellSelectionErrorPrompt";
+constexpr UINT_PTR kSelectionErrorPromptTimerId = 1u;
+constexpr UINT kSelectionErrorPromptTimeoutMs = 15000u;
+
+struct SelectionErrorPromptState {
+    std::wstring text;
+    HWND label = nullptr;
+    HWND close = nullptr;
+};
+
+bool ParseSelectionErrorCode(const wchar_t* value, HRESULT& code) noexcept {
+    if (!value || !*value || value[0] == L'-' || value[0] == L'+') return false;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = wcstoul(value, &end, 0);
+    if (end == value || !end || *end != L'\0') return false;
+    code = static_cast<HRESULT>(parsed);
+    return FAILED(code);
+}
+
+LRESULT CALLBACK SelectionErrorPromptWndProc(HWND window, UINT message,
+    WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<SelectionErrorPromptState*>(
+        GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        state = create ? reinterpret_cast<SelectionErrorPromptState*>(create->lpCreateParams) : nullptr;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+    }
+    switch (message) {
+        case WM_CREATE:
+            if (!state) return -1;
+            state->label = CreateWindowExW(0, L"STATIC", state->text.c_str(),
+                WS_CHILD | WS_VISIBLE | SS_LEFT, 16, 16, 500, 110,
+                window, nullptr, GetModuleHandleW(nullptr), nullptr);
+            state->close = CreateWindowExW(0, L"BUTTON", L"关闭",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                220, 145, 100, 30, window, reinterpret_cast<HMENU>(1),
+                GetModuleHandleW(nullptr), nullptr);
+            if (!state->label || !state->close ||
+                !SetTimer(window, kSelectionErrorPromptTimerId,
+                    kSelectionErrorPromptTimeoutMs, nullptr)) return -1;
+            return 0;
+        case WM_SIZE:
+            if (state && state->label && state->close) {
+                const int width = LOWORD(lParam);
+                const int height = HIWORD(lParam);
+                MoveWindow(state->label, 16, 16, std::max(0, width - 32),
+                    std::max(0, height - 68), TRUE);
+                MoveWindow(state->close, std::max(16, (width - 100) / 2),
+                    std::max(20, height - 45), 100, 30, TRUE);
+            }
+            return 0;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == 1u && HIWORD(wParam) == BN_CLICKED) {
+                DestroyWindow(window);
+                return 0;
+            }
+            break;
+        case WM_TIMER:
+            if (wParam == kSelectionErrorPromptTimerId) {
+                DestroyWindow(window);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            KillTimer(window, kSelectionErrorPromptTimerId);
+            PostQuitMessage(0);
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            break;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+int RunSelectionErrorPrompt(HINSTANCE instance, HRESULT code) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW windowClass{};
+        windowClass.lpfnWndProc = &SelectionErrorPromptWndProc;
+        windowClass.hInstance = instance;
+        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        windowClass.lpszClassName = kSelectionErrorPromptClass;
+        const ATOM atom = RegisterClassW(&windowClass);
+        if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 2;
+        registered = true;
+    }
+
+    SelectionErrorPromptState state;
+    state.text = std::wstring(ShellSelectionErrorText(code)) +
+        L"\n\n所选操作未启动。此提示将在 15 秒后自动关闭。";
+    const int width = 560;
+    const int height = 220;
+    const int x = std::max(0, (GetSystemMetrics(SM_CXSCREEN) - width) / 2);
+    const int y = std::max(0, (GetSystemMetrics(SM_CYSCREEN) - height) / 2);
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        kSelectionErrorPromptClass, L"Qiewer", WS_CAPTION | WS_SYSMENU,
+        x, y, width, height, nullptr, nullptr, instance, &state);
+    if (!window) return 3;
+    ShowWindow(window, SW_SHOWNORMAL);
+    UpdateWindow(window);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
+            DestroyWindow(window);
+            continue;
+        }
+        if (IsDialogMessageW(window, &message)) continue;
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return 0;
+}
 
 class DropTarget final : public IDropTarget {
     std::atomic_ulong references_{1};
@@ -40,10 +161,17 @@ public:
         if (!effect) return E_POINTER;
         *effect = DROPEFFECT_NONE;
         std::vector<std::wstring> paths;
-        HRESULT hr = ExtractShellSelection(data, paths, 0u, false);
+        ShellSelectionError error;
+        HRESULT hr = ExtractShellSelection(data, paths, 0u, false, &error);
         if (hr == S_OK) hr = LaunchQiewerForShellSelection(SiblingQiewerExecutable(nullptr),
-            paths, ShellSelectionLaunchMode::QuickCompression);
-        if (hr == S_OK) { *effect = DROPEFFECT_COPY; delivered = true; }
+            paths, ShellSelectionLaunchMode::QuickCompression, &error);
+        if (FAILED(hr)) {
+            // The notification is a separate short-lived process. Its failure
+            // must never replace the original COM Drop HRESULT.
+            (void)NotifyShellSelectionError(nullptr, hr);
+        }
+        if (hr == S_OK) *effect = DROPEFFECT_COPY;
+        requestHandled = true;
         lastActivity = GetTickCount64(); return hr;
     }
 };
@@ -76,10 +204,16 @@ public:
 };
 }
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 2;
+    if (argc == 3 && wcscmp(argv[1], L"--selection-error") == 0) {
+        HRESULT code = E_FAIL;
+        const bool parsed = ParseSelectionErrorCode(argv[2], code);
+        LocalFree(argv);
+        return parsed ? RunSelectionErrorPrompt(instance, code) : 2;
+    }
     CLSID clsid = kDevShellDropHostClsid;
     HANDLE ready = nullptr;
     bool allowed = argc == 2 && (_wcsicmp(argv[1], L"-Embedding") == 0 ||
@@ -114,7 +248,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 else { TranslateMessage(&message); DispatchMessageW(&message); }
             }
             if (objects == 0 && locks == 0 && GetTickCount64() - lastActivity >
-                (delivered ? 500u : 30000u)) running = false;
+                (requestHandled ? 500u : 30000u)) running = false;
         }
         CoRevokeClassObject(cookie);
     }

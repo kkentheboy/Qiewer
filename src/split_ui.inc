@@ -885,10 +885,6 @@
         splitHoverBoundary_.reset();
         splitControlEditPending_ = false;
         SyncSplitControlsAfterSessionChange(true);
-        const auto& detection = splitSession_.Detection();
-        const std::wstring detectedLabel = detection.kind == fasticc::SplitLayoutKind::Grid
-            ? std::to_wstring(detection.rows) + L" × " + std::to_wstring(detection.cols) + L" 宫格"
-            : (detection.kind == fasticc::SplitLayoutKind::WideImage ? L"横图" : L"长图");
         ActivateModeGuidance();
         LayoutToolbarButtons();
         UpdateToolbarState();

@@ -163,7 +163,7 @@ This table is part of the same ownership Authority. It expands executor/request 
 | Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
 | PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |
 | PDF text/search/gallery/export | `PdfSessionRuntime` | corresponding PdfSession generation/token | matching PdfSession generation and UI state | PDF worker/backend async | PdfSessionRuntime + worker client |
-| raster edit preview | `EditWorkspaceRuntime` | workspace runtime | workspace/session current revision/request | recipe preview workers | `EditWorkspaceRuntime` |
+| raster edit preview | `EditWorkspaceRuntime` | workspace runtime | exact settled request/state or same-gesture intermediate epoch and monotonic presentation request; source/document/context always match | one serial preview executor plus one latest pending; exact-request cancellation; one retained gesture/view Working input; recipe-upgrade workers remain separate | `EditWorkspaceRuntime`, then Viewer retires mailbox payloads after join |
 | recipe save | `RecipeSaveRuntime` | save runtime | save generation/request bookkeeping | save worker | `RecipeSaveRuntime` |
 | folder scan | `FolderBrowseRuntime` | folder owner | folder generation/fingerprint | scan worker | `FolderBrowseRuntime` |
 | temporary group thumbnails | `TemporaryGroupRuntime` | temporary-group owner | group generation/current item | thumbnail/decode worker | `TemporaryGroupRuntime` |
@@ -188,6 +188,10 @@ Ordinary-image async clarification:
 - `ViewerPipelineRuntime` remains the only request-eligibility/commit gate for foreground, upgrade and prefetch tickets.
 - `ImageLoadRuntime` may retain the exact active foreground ticket generation only as load-lifecycle busy/retirement bookkeeping. That bookkeeping does not mint a generation and cannot make a stale result committable.
 - Cooperative D2D upload remains `ViewerApp` presentation work. When it keeps foreground work busy, `ImageLoadRuntime` may mirror its exact ticket for busy retirement only; the visible bitmap/presentation serial remains owned by `ViewerApp`.
+  Large same-source quality replacements reuse that same cooperative slot with
+  their original foreground/upgrade ticket and epoch; they acquire no new
+  foreground busy lease or generation. The complete previous frame stays visible
+  until all rows and the existing stable-view qualification are ready.
 - A terminal/success callback may retire busy state only for the exact still-current ticket. Image generation equality alone is insufficient when a later ticket exists in the same image generation.
 - Edit entry is gated by the proven presented-source identity, not by a blanket “any foreground work exists” rule. Once the current presented bitmap is proven to belong to the logical source, `ViewerApp` may retire same-source browse/detail promotion before entering `EditWorkspaceRuntime`; this cancellation does not transfer generation authority.
 - Lifecycle/resource counters and presentation/navigation serials are diagnostics only. They observe existing owners and may not participate in commit eligibility or cache eviction policy.
@@ -209,6 +213,14 @@ Restore-specific lifecycle clarification:
   A cache miss may fall back to a fresh Restore computation, which may receive
   a new runtime artifact id without changing semantic history or render
   identity.
+
+A cancelled/timed-out in-process PDF native operation remains owned by its
+existing self-retaining document executor after the facade closes. Its retirement
+state retains only native operation/page/stream/document/input/MTA resources,
+rejects further work and cannot commit caller results. Queued callers settle
+before their borrowed outputs are released. Final MTA retirement stays on that
+same executor; details and the non-cooperative case are in the resource/async
+rules. PdfSessionRuntime still owns all page/generation/cancellation decisions.
 
 PDF short-return CPU pages and bookmarks remain `PdfSessionRuntime` state and share
 its active-page byte budget. The opened file identity is immutable for those pages;

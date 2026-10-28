@@ -1,7 +1,14 @@
 #include "edit_workspace_runtime.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <future>
+#include <functional>
 #include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <thread>
 
 namespace {
 
@@ -12,9 +19,296 @@ void Check(bool value, const char* message) {
     }
 }
 
+bool WaitFor(const std::function<bool()>& predicate,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void TestLatestPreviewWorkerReplacesPendingMoveOnlyTask() {
+    fasticc::EditWorkspaceRuntime runtime;
+    std::promise<void> firstStarted;
+    std::promise<void> releaseFirst;
+    auto firstStartedFuture = firstStarted.get_future();
+    auto releaseFirstFuture = releaseFirst.get_future();
+    std::atomic<int> firstRan{0};
+    std::atomic<int> replacedRan{0};
+    std::atomic<int> latestRan{0};
+
+    runtime.StartLatestPreviewWorker([
+        started = std::move(firstStarted), releaseFuture = std::move(releaseFirstFuture),
+        &firstRan]() mutable {
+        started.set_value();
+        releaseFuture.wait();
+        ++firstRan;
+    });
+    Check(firstStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "latest worker should start the first move-only task");
+
+    auto moveOnlyMarker = std::make_unique<int>(7);
+    runtime.StartLatestPreviewWorker([
+        marker = std::move(moveOnlyMarker), &replacedRan]() mutable {
+        ++replacedRan;
+        (void)marker;
+    });
+    runtime.StartLatestPreviewWorker([&latestRan]() { ++latestRan; });
+    releaseFirst.set_value();
+    Check(WaitFor([&] { return latestRan.load() == 1; }),
+        "latest worker should run the replacement task");
+    Check(firstRan.load() == 1 && replacedRan.load() == 0 && latestRan.load() == 1,
+        "pending preview work should be latest-only while the first task runs");
+    runtime.JoinRecipePreviewWorkers();
+}
+
+void TestLatestPreviewWorkerReplacesTwoHundredPendingTasks() {
+    fasticc::EditWorkspaceRuntime runtime;
+    std::promise<void> firstStarted;
+    std::promise<void> releaseFirst;
+    auto firstStartedFuture = firstStarted.get_future();
+    auto releaseFirstFuture = releaseFirst.get_future();
+    std::atomic<int> olderRan{0};
+    std::atomic<int> latestRan{0};
+
+    runtime.StartLatestPreviewWorker([
+        started = std::move(firstStarted), releaseFuture = std::move(releaseFirstFuture)]() mutable {
+        started.set_value();
+        releaseFuture.wait();
+    });
+    Check(firstStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "latest worker should start before the 200-task replacement burst");
+
+    for (int index = 0; index < 200; ++index) {
+        runtime.StartLatestPreviewWorker([index, &olderRan, &latestRan]() {
+            if (index == 199) ++latestRan;
+            else ++olderRan;
+        });
+    }
+    releaseFirst.set_value();
+    Check(WaitFor([&] { return latestRan.load() == 1; }),
+        "latest worker should retain the final task from a 200-task burst");
+    Check(olderRan.load() == 0 && latestRan.load() == 1,
+        "latest worker should drop every superseded pending closure");
+    runtime.JoinRecipePreviewWorkers();
+}
+
+void TestLatestPreviewWorkerCancelClearsPending() {
+    fasticc::EditWorkspaceRuntime runtime;
+    std::promise<void> firstStarted;
+    std::promise<void> releaseFirst;
+    auto firstStartedFuture = firstStarted.get_future();
+    auto releaseFirstFuture = releaseFirst.get_future();
+    std::atomic<int> firstRan{0};
+    std::atomic<int> cancelledPendingRan{0};
+
+    runtime.StartLatestPreviewWorker([
+        started = std::move(firstStarted), releaseFuture = std::move(releaseFirstFuture),
+        &firstRan]() mutable {
+        started.set_value();
+        releaseFuture.wait();
+        ++firstRan;
+    });
+    Check(firstStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "latest worker should start before pending cancellation");
+    runtime.StartLatestPreviewWorker([&cancelledPendingRan]() { ++cancelledPendingRan; });
+    runtime.CancelRestoreRequest();
+    releaseFirst.set_value();
+    Check(WaitFor([&] { return firstRan.load() == 1; }),
+        "running preview task should finish after cancellation is observed by its owner");
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    Check(cancelledPendingRan.load() == 0,
+        "CancelRestoreRequest should clear a not-yet-started preview closure");
+    runtime.JoinRecipePreviewWorkers();
+}
+
+void TestLatestPreviewWorkerSetClosingAndResetClearPending() {
+    auto run = [](bool reset) {
+        fasticc::EditWorkspaceRuntime runtime;
+        std::promise<void> firstStarted;
+        std::promise<void> releaseFirst;
+        auto firstStartedFuture = firstStarted.get_future();
+        auto releaseFirstFuture = releaseFirst.get_future();
+        std::atomic<int> pendingRan{0};
+        runtime.StartLatestPreviewWorker([
+            started = std::move(firstStarted), releaseFuture = std::move(releaseFirstFuture)]() mutable {
+            started.set_value();
+            releaseFuture.wait();
+        });
+        Check(firstStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+            "latest worker should start before lifecycle cancellation");
+        runtime.StartLatestPreviewWorker([&pendingRan]() { ++pendingRan; });
+        if (reset) {
+            (void)runtime.ResetWorkspace();
+        } else {
+            runtime.SetClosing(true);
+        }
+        releaseFirst.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        Check(pendingRan.load() == 0,
+            reset ? "ResetWorkspace should clear pending preview work"
+                  : "SetClosing should clear pending preview work");
+        runtime.JoinRecipePreviewWorkers();
+    };
+    run(false);
+    run(true);
+}
+
+void TestLatestPreviewWorkerSurvivesUnexpectedException() {
+    fasticc::EditWorkspaceRuntime runtime;
+    std::promise<void> throwingStarted;
+    auto throwingStartedFuture = throwingStarted.get_future();
+    runtime.StartLatestPreviewWorker([
+        started = std::move(throwingStarted)]() mutable {
+        started.set_value();
+        throw std::runtime_error("preview task failure");
+    });
+    Check(throwingStartedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "latest worker should enter the exception test task");
+    std::promise<void> completed;
+    auto completedFuture = completed.get_future();
+    runtime.StartLatestPreviewWorker([completed = std::move(completed)]() mutable {
+        completed.set_value();
+    });
+    Check(completedFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "latest worker should remain usable after an unexpected task exception");
+    runtime.JoinRecipePreviewWorkers();
+}
+
+void TestPreviewJoinRetainsOpenAdmissionAndRespectsClose() {
+    fasticc::EditWorkspaceRuntime runtime;
+    std::atomic<int> completed{0};
+    runtime.StartLatestPreviewWorker([&] { ++completed; });
+    Check(WaitFor([&] { return completed.load() == 1; }),
+        "first preview should finish before joining its executor");
+    runtime.JoinRecipePreviewWorkers();
+    runtime.StartLatestPreviewWorker([&] { ++completed; });
+    runtime.StartRecipePreviewWorker([&] { ++completed; });
+    Check(WaitFor([&] { return completed.load() == 3; }),
+        "joining an open owner must permit later latest and recipe work");
+    runtime.SetClosing(true);
+    runtime.JoinRecipePreviewWorkers();
+    runtime.StartLatestPreviewWorker([&] { completed += 100; });
+    runtime.StartRecipePreviewWorker([&] { completed += 100; });
+    runtime.JoinRecipePreviewWorkers();
+    Check(completed.load() == 3,
+        "joining a closed owner must never reopen either executor admission");
+}
+
+void TestRunningPreviewYieldsToNewerRequestInSameGesture() {
+    fasticc::EditWorkspaceRuntime runtime;
+    const auto epoch = runtime.BeginPreviewInteraction();
+    const auto old = runtime.BeginRestoreRequest();
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::atomic<bool> cancelled{false}, newestRan{false};
+    runtime.StartLatestPreviewWorker([&] {
+        entered.set_value();
+        while (runtime.IsPreviewWorkCurrent(old, epoch)) std::this_thread::yield();
+        cancelled.store(true);
+    });
+    Check(enteredFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+        "running preview must enter before replacement");
+    const auto newest = runtime.BeginRestoreRequest();
+    Check(runtime.IsPreviewInteractionCurrent(epoch) && !runtime.IsPreviewWorkCurrent(old, epoch),
+        "new request cancels running pixels without ending gesture");
+    runtime.StartLatestPreviewWorker([&] { newestRan.store(runtime.IsPreviewWorkCurrent(newest, epoch)); });
+    Check(WaitFor([&] { return cancelled.load() && newestRan.load(); }),
+        "serial worker must yield to the newest request without a manual release");
+    runtime.EndPreviewInteraction();
+    Check(!runtime.IsPreviewWorkCurrent(newest, epoch), "mouse-up cancels final interactive work");
+    runtime.JoinRecipePreviewWorkers();
+}
+
+void TestPreviewInteractionEpochAndCacheBarrier() {
+    fasticc::EditWorkspaceRuntime runtime;
+    auto original = std::make_shared<fasticc::DecodedImage>();
+    original->width = original->height = 1u;
+    original->srgbPixels = {1u, 2u, 3u, 255u};
+    Check(runtime.BeginWorkspace(original, L"interactive.png", {}),
+        "interaction test should own an edit workspace");
+
+    const auto contextEpoch = runtime.ContextEpoch();
+    const auto documentId = runtime.Document().Id();
+    const auto sourceIdentity = runtime.SourceIdentity();
+    const auto firstInteraction = runtime.BeginPreviewInteraction();
+    Check(firstInteraction != 0u &&
+              runtime.IsPreviewInteractionCurrent(firstInteraction),
+        "BeginPreviewInteraction should publish an active epoch");
+
+    const auto first = runtime.BeginRestoreRequest(contextEpoch);
+    Check(runtime.IsPreviewInteractionCurrent(firstInteraction),
+        "BeginRestoreRequest must not end an active interaction");
+    Check(runtime.CanCommitInteractivePreview(first, firstInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "first interactive request should be committable");
+    runtime.MarkPreviewPresented(first);
+
+    const auto second = runtime.BeginRestoreRequest(contextEpoch);
+    // The first request is a real historical snapshot from this gesture; it
+    // remains admissible until a newer snapshot has actually been presented.
+    Check(runtime.CanCommitInteractivePreview(first, firstInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "same-epoch historical state should remain admissible before newer presentation");
+    Check(runtime.CanCommitInteractivePreview(second, firstInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "newer same-epoch request should be committable");
+    runtime.MarkPreviewPresented(second);
+    Check(!runtime.CanCommitInteractivePreview(first, firstInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "a request older than the latest presented frame must be rejected");
+
+    runtime.EndPreviewInteraction();
+    Check(runtime.CurrentPreviewInteraction() == 0u &&
+              !runtime.IsPreviewInteractionCurrent(firstInteraction),
+        "EndPreviewInteraction should invalidate the old gesture epoch");
+    const auto secondInteraction = runtime.BeginPreviewInteraction();
+    Check(secondInteraction != firstInteraction &&
+              runtime.IsPreviewInteractionCurrent(secondInteraction),
+        "a new gesture should receive a distinct active epoch");
+
+    const auto cacheRequest = runtime.BeginRestoreRequest(contextEpoch);
+    Check(runtime.CanCommitInteractivePreview(cacheRequest, secondInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "cache-barrier request should initially be committable");
+    runtime.CancelPreviewRequest();
+    Check(runtime.IsPreviewInteractionCurrent(secondInteraction),
+        "CancelPreviewRequest must not end an active gesture");
+    Check(!runtime.CanCommitInteractivePreview(cacheRequest, secondInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "cache cancellation must reject a late frame from the retired request");
+
+    const auto afterCache = runtime.BeginRestoreRequest(contextEpoch);
+    Check(afterCache.requestId == cacheRequest.requestId + 1u,
+        "the next request should exactly cross the cache cancellation barrier");
+    Check(runtime.CanCommitInteractivePreview(afterCache, secondInteraction,
+              L"interactive.png", sourceIdentity, documentId, contextEpoch),
+        "the request after a cache barrier should be committable");
+    runtime.EndPreviewInteraction();
+    Check(runtime.CurrentPreviewInteraction() == 0u &&
+              !runtime.IsPreviewInteractionCurrent(secondInteraction),
+        "the second gesture should end independently");
+    const auto lifecycleInteraction = runtime.BeginPreviewInteraction();
+    (void)runtime.BeginRestoreRequest(contextEpoch);
+    runtime.CancelRestoreRequest();
+    Check(!runtime.IsPreviewInteractionCurrent(lifecycleInteraction),
+        "lifecycle CancelRestoreRequest should end the active interaction");
+}
+
 }  // namespace
 
 int main() {
+    TestLatestPreviewWorkerReplacesPendingMoveOnlyTask();
+    TestLatestPreviewWorkerReplacesTwoHundredPendingTasks();
+    TestLatestPreviewWorkerCancelClearsPending();
+    TestLatestPreviewWorkerSetClosingAndResetClearPending();
+    TestLatestPreviewWorkerSurvivesUnexpectedException();
+    TestPreviewJoinRetainsOpenAdmissionAndRespectsClose();
+    TestRunningPreviewYieldsToNewerRequestInSameGesture();
+    TestPreviewInteractionEpochAndCacheBarrier();
+
     fasticc::EditWorkspaceRuntime runtime;
 
     // A file path is not sufficient provenance for promoting an existing edit

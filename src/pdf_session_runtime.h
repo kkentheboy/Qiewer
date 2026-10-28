@@ -89,14 +89,18 @@ inline PdfScrollIndicatorMetrics ComputePdfScrollIndicatorMetrics(
     const float indicatorWidth = indicatorRight - indicatorLeft;
     if (indicatorWidth <= 8.0f * uiScale) return m;
 
-    const float availableRailWidth = std::max(80.0f * uiScale, clientWidth - 24.0f * uiScale);
+    const float availableRailWidth = std::max(0.0f, clientWidth - 24.0f * uiScale);
     m.railWidth = std::min(availableRailWidth, std::max(320.0f * uiScale, clientWidth * 0.50f));
     m.railLeft = clientLeft + (clientWidth - m.railWidth) * 0.5f;
     m.railRight = m.railLeft + m.railWidth;
 
+    // A very narrow client can leave a rail smaller than the normal minimum
+    // thumb width. Keep clamp's lower bound ordered before its upper bound;
+    // the rail itself is the effective minimum in that case.
+    const float minimumThumbWidth = std::min(18.0f * uiScale, m.railWidth);
     const float originalThumbWidth = pageCount <= 1u
         ? m.railWidth
-        : std::clamp(m.railWidth / static_cast<float>(pageCount), 18.0f * uiScale, m.railWidth);
+        : std::clamp(m.railWidth / static_cast<float>(pageCount), minimumThumbWidth, m.railWidth);
     m.thumbWidth = std::min(originalThumbWidth, m.railWidth);
     m.travel = m.railWidth - m.thumbWidth;
     m.canScrub = (pageCount > 1u && m.travel > 0.001f);

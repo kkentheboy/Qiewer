@@ -2,7 +2,9 @@
 #include "../../src/ui_payload_mailbox.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -118,6 +120,45 @@ struct DraftPayload {
 };
 
 using DraftMailbox = fasticc::UiPayloadMailbox<DraftPayload>;
+
+// This payload models a result that may carry a local, disk-backed obligation.
+// The test deliberately tracks that obligation in memory only; it never creates
+// or publishes an external file.
+struct RetainedPayload {
+    RetainedPayload(
+        std::atomic<int>& createdCount,
+        std::atomic<int>& destroyedCount,
+        std::atomic<int>& diskCreatedCount,
+        std::atomic<int>& diskOutstandingCount,
+        std::atomic<int>& diskReleasedCount,
+        bool diskBearingValue)
+        : created(createdCount), destroyed(destroyedCount),
+          diskCreated(diskCreatedCount), diskOutstanding(diskOutstandingCount),
+          diskReleased(diskReleasedCount), diskBearing(diskBearingValue) {
+        ++created;
+        if (diskBearing) {
+            ++diskCreated;
+            ++diskOutstanding;
+        }
+    }
+
+    ~RetainedPayload() {
+        ++destroyed;
+        if (diskBearing) {
+            --diskOutstanding;
+            ++diskReleased;
+        }
+    }
+
+    std::atomic<int>& created;
+    std::atomic<int>& destroyed;
+    std::atomic<int>& diskCreated;
+    std::atomic<int>& diskOutstanding;
+    std::atomic<int>& diskReleased;
+    bool diskBearing = false;
+};
+
+using RetainedMailbox = fasticc::UiPayloadMailbox<RetainedPayload>;
 
 void TestRejectedTicketNeverPublishes() {
     std::atomic<int> destroyed{0};
@@ -279,6 +320,92 @@ void TestReceiverRacesSuccessfulPost() {
     CHECK(destroyed == 1);
 }
 
+void TestConcurrentPublishRetainedAndCloseAndTake() {
+    constexpr int producerCount = 4;
+    constexpr int itemsPerProducer = 96;
+    constexpr int totalItems = producerCount * itemsPerProducer;
+
+    std::atomic<int> created{0};
+    std::atomic<int> destroyed{0};
+    std::atomic<int> diskCreated{0};
+    std::atomic<int> diskOutstanding{0};
+    std::atomic<int> diskReleased{0};
+    RetainedMailbox mailbox;
+    std::atomic<bool> start{false};
+    std::atomic<int> ready{0};
+    std::atomic<bool> firstPostEntered{false};
+    std::atomic<bool> releaseFirstPost{false};
+    std::atomic<int> successfulPosts{0};
+    auto post = [&](RetainedMailbox::Id) {
+        if (!firstPostEntered.exchange(true, std::memory_order_acq_rel)) {
+            while (!releaseFirstPost.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }
+        successfulPosts.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+
+    std::vector<std::thread> producers;
+    producers.reserve(producerCount);
+    for (int worker = 0; worker < producerCount; ++worker) {
+        producers.emplace_back([&, worker] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int item = 0; item < itemsPerProducer; ++item) {
+                auto payload = std::make_unique<RetainedPayload>(
+                    created, destroyed, diskCreated, diskOutstanding, diskReleased,
+                    ((worker + item) % 5) == 0);
+                mailbox.PublishRetained(std::move(payload), post);
+            }
+        });
+    }
+
+    const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (ready.load(std::memory_order_acquire) != producerCount &&
+           std::chrono::steady_clock::now() < readyDeadline) {
+        std::this_thread::yield();
+    }
+    CHECK(ready.load(std::memory_order_acquire) == producerCount);
+    start.store(true, std::memory_order_release);
+
+    const auto firstPostDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!firstPostEntered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < firstPostDeadline) {
+        std::this_thread::yield();
+    }
+    CHECK(firstPostEntered.load(std::memory_order_acquire));
+
+    // CloseAndTake runs concurrently while the first successful post still
+    // owns the mailbox lock. The producer must be joined before the owner
+    // touches the returned map.
+    RetainedMailbox::PendingMap retained;
+    std::thread closer([&] { retained = mailbox.CloseAndTake(); });
+    releaseFirstPost.store(true, std::memory_order_release);
+    for (auto& producer : producers) producer.join();
+    closer.join();
+
+    CHECK(successfulPosts.load(std::memory_order_relaxed) ==
+          static_cast<int>(retained.size()));
+    CHECK(mailbox.PendingCount() == 0);
+    CHECK(created.load(std::memory_order_acquire) == totalItems);
+    CHECK(destroyed.load(std::memory_order_acquire) + static_cast<int>(retained.size()) ==
+          created.load(std::memory_order_acquire));
+
+    int retainedDiskCount = 0;
+    for (auto& entry : retained) {
+        CHECK(entry.second != nullptr);
+        if (entry.second && entry.second->diskBearing) ++retainedDiskCount;
+    }
+    CHECK(diskOutstanding.load(std::memory_order_acquire) == retainedDiskCount);
+    for (auto& entry : retained) entry.second.reset();
+    retained.clear();
+    CHECK(destroyed.load(std::memory_order_acquire) == created.load(std::memory_order_acquire));
+    CHECK(diskCreated.load(std::memory_order_acquire) ==
+          diskReleased.load(std::memory_order_acquire));
+    CHECK(diskOutstanding.load(std::memory_order_acquire) == 0);
+}
+
 #ifdef _WIN32
 void TestWin32QueuedTransport() {
     // A message-only window uses the real nonblocking transport without showing
@@ -314,6 +441,40 @@ void TestWin32QueuedTransport() {
     CHECK(invalidWindowMailbox.PendingCount() == 0);
     CHECK(destroyed == 3);
 }
+
+void TestPostedMessageWindowDestroyedBeforeOwnerRecycle() {
+    const HWND hwnd = CreateWindowExW(0, L"STATIC", L"destroyed mailbox test", 0,
+        0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(hwnd != nullptr);
+    if (!hwnd) return;
+
+    constexpr UINT message = WM_APP + 73;
+    std::atomic<int> destroyed{0};
+    DraftMailbox mailbox;
+    DraftMailbox::Id postedId = 0;
+    const auto result = mailbox.PublishRetained(
+        std::make_unique<DraftPayload>(destroyed),
+        [hwnd, message, &postedId](DraftMailbox::Id id) {
+            postedId = id;
+            return PostMessageW(hwnd, message, 0, static_cast<LPARAM>(id)) != FALSE;
+        });
+    CHECK(result.id != 0 && result.posted);
+    CHECK(postedId == result.id);
+    CHECK(mailbox.PendingCount() == 1);
+
+    // The post succeeded, but the message-only HWND is gone before the owner
+    // recycles the retained payload. No external file or shell state is used.
+    CHECK(DestroyWindow(hwnd));
+    CHECK(!IsWindow(hwnd));
+    auto retained = mailbox.CloseAndTake();
+    CHECK(retained.size() == 1);
+    const auto entry = retained.find(result.id);
+    CHECK(entry != retained.end() && entry->second != nullptr);
+    if (entry != retained.end()) entry->second.reset();
+    retained.clear();
+    CHECK(destroyed == 1);
+    CHECK(mailbox.CloseAndTake().empty());
+}
 #endif
 
 }  // namespace
@@ -331,8 +492,10 @@ int main() {
     TestConcurrentPublishAndClose();
     TestPostedTicketStillNeedsReceiverGate();
     TestReceiverRacesSuccessfulPost();
+    TestConcurrentPublishRetainedAndCloseAndTake();
 #ifdef _WIN32
     TestWin32QueuedTransport();
+    TestPostedMessageWindowDestroyedBeforeOwnerRecycle();
 #endif
     if (g_failures == 0) std::puts("PASS: UI async gate and progressive draft transport lifecycle");
     return g_failures == 0 ? 0 : 1;

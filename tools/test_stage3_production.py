@@ -64,14 +64,15 @@ def write_pdf_fixture(path: Path, page_count: int = 8) -> None:
 
 def main() -> int:
     pdf_mode = len(sys.argv) in (5, 6)
-    shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--shutdown"
+    queued_open_close = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--queued-open-close"
+    shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] in ("--shutdown", "--queued-open-close")
     pdf_start = len(sys.argv) == 4 and sys.argv[3] == "--pdf-start"
     pdf_caller = pdf_start or pdf_mode
     if len(sys.argv) not in (3, 4, 5, 6) or (len(sys.argv) == 4 and not pdf_start) or (
             pdf_mode and (not Path(sys.argv[3]).is_file() or sys.argv[4] not in ("worker", "in-process") or
                           (len(sys.argv) == 6 and not shutdown_mode))):
         print("usage: test_stage3_production.py <Qiewer.exe> <project-artifact-directory> "
-              "[--pdf-start | <PDF> <worker|in-process> [--shutdown]]")
+              "[--pdf-start | <PDF> <worker|in-process> [--shutdown|--queued-open-close]]")
         return 2
     exe = Path(sys.argv[1]).resolve()
     root = Path(sys.argv[2]).resolve()
@@ -115,7 +116,8 @@ def main() -> int:
         render_event = gui.kernel32.CreateEventW(None, True, False, render_event_name)
         if not render_event:
             raise ctypes.WinError(ctypes.get_last_error())
-        os.environ["QIEWER_PDF_TEST_RENDER_STARTED_EVENT"] = render_event_name
+        os.environ["QIEWER_PDF_TEST_OPEN_POSTED_EVENT" if queued_open_close else
+                   "QIEWER_PDF_TEST_RENDER_STARTED_EVENT"] = render_event_name
     log = root / "Logs" / "Qiewer.log"
     try:
         with viewer(exe, source) as (process, hwnd):
@@ -140,7 +142,8 @@ def main() -> int:
             invalid_result = ctypes.c_size_t(-1).value
             while True:
                 if not gui.user32.SendMessageTimeoutW(
-                    hwnd, 0x8000 + 77, request, 0, gui.SMTO_ABORTIFHUNG, 20000,
+                    hwnd, 0x8000 + 77, request, 1 if queued_open_close else 0,
+                    gui.SMTO_ABORTIFHUNG, 20000,
                     ctypes.byref(result)
                 ):
                     raise AssertionError("stage3 production caller suite timed out")
@@ -154,12 +157,25 @@ def main() -> int:
                     raise AssertionError(f"PDF shutdown probe failed result={result.value}")
                 if not render_event or gui.kernel32.WaitForSingleObject(render_event, 10000) != 0:
                     raise AssertionError("PDF shutdown probe never entered the backend")
-                if not gui.user32.PostMessageW(hwnd, gui.WM_CLOSE, 0, 0):
+                if not queued_open_close and not gui.user32.PostMessageW(hwnd, gui.WM_CLOSE, 0, 0):
                     raise AssertionError("WM_CLOSE failed for active PDF shutdown probe")
                 process.wait(timeout=22)
                 if process.returncode != 0:
                     raise AssertionError(f"Qiewer exit code after PDF shutdown: {process.returncode:#x}")
                 text = log.read_text(encoding="utf-8", errors="replace")
+                if queued_open_close:
+                    lines = text.splitlines()
+                    queued_index = next((index for index, line in enumerate(lines)
+                                         if "[PDF_OPEN_CLOSE_TEST]" in line and
+                                         "posted=1 pending=1" in line), None)
+                    if queued_index is None:
+                        raise AssertionError("queued OpenDocument result was not owned by the existing mailbox")
+                    if sys.argv[4] == "in-process" and not any(
+                            "[PDF_NATIVE_RETIRE]" in line and "moduleLoaded=0 otherOwners=0" in line
+                            for line in lines[queued_index + 1:]):
+                        raise AssertionError("queued PDF backend did not retire before process exit")
+                    print("PASS queued OpenDocument result retained through WM_CLOSE; backend retired; Viewer exited")
+                    return 0
                 if not any("[PDF_SHUTDOWN_TEST]" in line and " queued=1" in line
                            for line in text.splitlines()):
                     raise AssertionError("PDF shutdown probe did not queue the production request")
@@ -194,6 +210,7 @@ def main() -> int:
         if render_event:
             gui.kernel32.CloseHandle(render_event)
         os.environ.pop("QIEWER_PDF_TEST_RENDER_STARTED_EVENT", None)
+        os.environ.pop("QIEWER_PDF_TEST_OPEN_POSTED_EVENT", None)
 
 
 if __name__ == "__main__":

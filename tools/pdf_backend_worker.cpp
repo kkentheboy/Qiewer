@@ -1,6 +1,7 @@
 #include "pdf_document.h"
 #include "pdf_text_search.h"
 #include "file_commit_transaction.h"
+#include "diagnostics.h"
 #include "ipc/pdf_worker_protocol.h"
 #include "ipc/shared_surface_win.h"
 
@@ -33,6 +34,21 @@ bool ControlledPdfTestHooksEnabled() noexcept {
     const DWORD length = GetEnvironmentVariableW(
         L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
     return length == 1u && value[0] == L'1';
+}
+
+std::int64_t PdfWorkerPhaseQueryPerformanceTicks() noexcept {
+    LARGE_INTEGER value{};
+    return QueryPerformanceCounter(&value) ? value.QuadPart : 0;
+}
+
+double PdfWorkerPhaseMilliseconds(std::int64_t started, std::int64_t finished) noexcept {
+    if (started == 0 || finished == 0 || finished < started) return 0.0;
+    static const double frequency = []() noexcept {
+        LARGE_INTEGER value{};
+        return QueryPerformanceFrequency(&value) && value.QuadPart > 0
+            ? static_cast<double>(value.QuadPart) : 1.0;
+    }();
+    return static_cast<double>(finished - started) * 1000.0 / frequency;
 }
 
 void SignalTestResourceOwned() noexcept {
@@ -354,7 +370,7 @@ private:
             }
             CacheRender(payload.pageIndex, payload.value, image);
         }
-        return SendImageSurface(header, image);
+        return SendImageSurface(header, payload.pageIndex, image);
     }
 
     bool HandleRenderPng(const MessageHeader& header) {
@@ -618,18 +634,46 @@ private:
     }
 
     bool SendImageSurface(
-        const MessageHeader& request, const std::shared_ptr<DecodedImage>& image) {
+        const MessageHeader& request, std::uint32_t pageIndex,
+        const std::shared_ptr<DecodedImage>& image) {
         if (!image || image->width == 0u || image->height == 0u ||
             image->srgbPixels.size() !=
                 static_cast<std::size_t>(image->width) * image->height * 4u) {
             return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: invalid render pixels.");
         }
+        const bool trace = fasticc::VerboseDiagnosticsEnabled();
+        const std::int64_t allocationStarted = trace ? PdfWorkerPhaseQueryPerformanceTicks() : 0;
         CpuSharedSurface surface =
             CpuSharedSurface::Create(static_cast<std::uint64_t>(image->srgbPixels.size()), false);
+        const std::int64_t allocationDone = trace ? PdfWorkerPhaseQueryPerformanceTicks() : 0;
         if (!surface.IsValid()) {
+            if (trace) {
+                const double allocationMs = PdfWorkerPhaseMilliseconds(allocationStarted, allocationDone);
+                fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                    L"phase=worker_surface pageZero=" + std::to_wstring(pageIndex) +
+                    L" width=" + std::to_wstring(image->width) +
+                    L" height=" + std::to_wstring(image->height) +
+                    L" bytes=" + std::to_wstring(image->srgbPixels.size()) +
+                    L" allocMs=" + std::to_wstring(allocationMs) +
+                    L" copyMs=0 ok=0");
+            }
             return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: shared surface allocation failed.");
         }
+        const std::int64_t copyStarted = trace ? PdfWorkerPhaseQueryPerformanceTicks() : 0;
         std::memcpy(surface.Data(), image->srgbPixels.data(), image->srgbPixels.size());
+        const std::int64_t copyDone = trace ? PdfWorkerPhaseQueryPerformanceTicks() : 0;
+        if (trace) {
+            const double allocationMs = PdfWorkerPhaseMilliseconds(allocationStarted, allocationDone);
+            const double copyMs = PdfWorkerPhaseMilliseconds(copyStarted, copyDone);
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=worker_surface pageZero=" + std::to_wstring(pageIndex) +
+                L" width=" + std::to_wstring(image->width) +
+                L" height=" + std::to_wstring(image->height) +
+                L" bytes=" + std::to_wstring(image->srgbPixels.size()) +
+                L" allocMs=" + std::to_wstring(allocationMs) +
+                L" copyMs=" + std::to_wstring(copyMs) +
+                L" ok=1");
+        }
 
         ResourceId resourceId = 0u;
         LeaseId leaseId = 0u;

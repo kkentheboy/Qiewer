@@ -125,8 +125,8 @@ public:
 
 private:
     struct Impl;
-    explicit PdfDocumentSession(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    explicit PdfDocumentSession(std::shared_ptr<Impl> impl);
+    std::shared_ptr<Impl> impl_;
 };
 
 // Convenience one-shot helpers used by normal folder thumbnails and callers

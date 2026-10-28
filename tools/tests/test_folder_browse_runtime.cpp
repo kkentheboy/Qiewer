@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 
 namespace qiewer::integration {
 bool ShouldIncludeInBrowse(const std::wstring& path) {
@@ -54,6 +55,130 @@ bool WaitForSimilarity(
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     return false;
+}
+
+void TestFolderWorkerStopAndDestructionLifecycle() {
+    const auto waitUntil = [](auto&& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+
+    // Stopping an owner that never started a worker is idempotent.  This is
+    // the no-task/repeated-shutdown case used by the direct-destructor path.
+    {
+        fasticc::FolderBrowseRuntime runtime;
+        runtime.RequestInitialPathWorkerStop();
+        runtime.RequestInitialPathWorkerStop();
+        runtime.JoinInitialPathWorker();
+        runtime.RequestScanWorkerStop();
+        runtime.RequestScanWorkerStop();
+        runtime.JoinScanWorker();
+        runtime.RequestOrderWorkerStop();
+        runtime.RequestOrderWorkerStop();
+        runtime.JoinOrderWorker();
+    }
+
+    // A pending request is dropped before a worker is allowed to consume it.
+    // The worker then observes the stop flag and exits through the existing
+    // queue condition-variable path.
+    {
+        fasticc::FolderBrowseRuntime runtime;
+        fasticc::FolderScanRequest scan;
+        scan.generation = 1u;
+        scan.path = L"pending-scan";
+        runtime.QueueLatestScan(std::move(scan));
+        runtime.RequestScanWorkerStop();
+        std::atomic<bool> consumed{false};
+        runtime.StartScanWorker([&runtime, &consumed]() {
+            fasticc::FolderScanRequest request;
+            consumed.store(runtime.WaitTakeLatestScan(request), std::memory_order_release);
+        });
+        runtime.JoinScanWorker();
+        Check(!consumed.load(std::memory_order_acquire),
+            "stopped scan worker must not consume a pending request");
+        runtime.RequestScanWorkerStop();
+        runtime.JoinScanWorker();
+    }
+    {
+        fasticc::FolderBrowseRuntime runtime;
+        fasticc::InitialPathResolveRequest request;
+        request.generation = 1u;
+        request.requestedPath = L"pending-initial-path";
+        runtime.QueueInitialPathRequest(std::move(request));
+        runtime.RequestInitialPathWorkerStop();
+        std::atomic<bool> consumed{false};
+        runtime.StartInitialPathWorker([&runtime, &consumed]() {
+            fasticc::InitialPathResolveRequest request;
+            consumed.store(runtime.WaitTakeInitialPathRequest(request), std::memory_order_release);
+        });
+        runtime.JoinInitialPathWorker();
+        Check(!consumed.load(std::memory_order_acquire),
+            "stopped initial-path worker must not consume a pending request");
+        runtime.RequestInitialPathWorkerStop();
+        runtime.JoinInitialPathWorker();
+    }
+
+    // The production workers may be active while destruction starts.  These
+    // test workers intentionally wait only on their ticket cancellation, so a
+    // direct FolderBrowseRuntime destructor proves the required
+    // cancellation -> notification -> join ordering without detach/kill.
+    {
+        auto runtime = std::make_unique<fasticc::FolderBrowseRuntime>();
+        fasticc::FolderBrowseRuntime* owner = runtime.get();
+        const auto ticket = owner->BeginScanAuthority(L"active-scan");
+        fasticc::FolderScanRequest request;
+        request.generation = owner->NextScanGeneration();
+        request.ticket = ticket;
+        request.path = L"active-scan";
+        std::atomic<bool> active{false};
+        owner->StartScanWorker([owner, &active]() {
+            fasticc::FolderScanRequest taken;
+            if (!owner->WaitTakeLatestScan(taken)) return;
+            active.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!taken.ticket.cancellation.IsCancelled() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+        });
+        owner->QueueLatestScan(std::move(request));
+        Check(waitUntil([&]() { return active.load(std::memory_order_acquire); }),
+            "active scan worker should take its request before direct destruction");
+        const auto started = std::chrono::steady_clock::now();
+        runtime.reset();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        Check(elapsed < 1000, "direct destruction must cancel and join an active scan worker promptly");
+    }
+    {
+        auto runtime = std::make_unique<fasticc::FolderBrowseRuntime>();
+        fasticc::FolderBrowseRuntime* owner = runtime.get();
+        const auto ticket = owner->BeginInitialPathAuthority(L"active-initial-path");
+        fasticc::InitialPathResolveRequest request;
+        request.generation = owner->NextInitialPathGeneration();
+        request.ticket = ticket;
+        request.requestedPath = L"active-initial-path";
+        std::atomic<bool> active{false};
+        owner->StartInitialPathWorker([owner, &active]() {
+            fasticc::InitialPathResolveRequest taken;
+            if (!owner->WaitTakeInitialPathRequest(taken)) return;
+            active.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!taken.ticket.cancellation.IsCancelled() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+        });
+        owner->QueueInitialPathRequest(std::move(request));
+        Check(waitUntil([&]() { return active.load(std::memory_order_acquire); }),
+            "active initial-path worker should take its request before direct destruction");
+        const auto started = std::chrono::steady_clock::now();
+        runtime.reset();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        Check(elapsed < 1000,
+            "direct destruction must cancel and join an active initial-path worker promptly");
+    }
 }
 
 void TestSimilarityGenerationAndStopLifecycle() {
@@ -149,6 +274,7 @@ void TestSimilarityGenerationAndStopLifecycle() {
 }  // namespace
 
 int main(){
+    TestFolderWorkerStopAndDestructionLifecycle();
     TestSimilarityGenerationAndStopLifecycle();
     // Deletion projects the scan's exact directory policy, even when the
     // other case-distinct JPG/RAW record appears first in scan order.

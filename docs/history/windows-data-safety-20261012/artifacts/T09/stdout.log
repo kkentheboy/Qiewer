@@ -1,9 +1,0 @@
-=== T09: PDF Document Session Fallback Concurrency Test ===
-[T09] Session opened. Initial PageCount: 5
-[T09] Injecting worker crash/reset to force EnsureFallback() under concurrent load...
-[T09] Completed 8000 operations across 8 threads in 144702 ms.
-[T09] Errors during transport/fallback transition: 0
-[T09] Page count mismatches observed: 0
-[T09] Final PageCount: 5
-[T09] Execution finished successfully without crash or hang.
-Process exit code: 0

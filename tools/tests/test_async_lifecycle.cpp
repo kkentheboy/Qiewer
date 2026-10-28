@@ -374,6 +374,55 @@ void RunCpuCrashRound() {
     Check(WaitChild(child) == kWorkerCrashExitCode, "worker crash cleanup proof exit code mismatch");
 }
 
+void TestOpenInheritedOwnership() {
+    using fasticc::ipc::CpuSharedSurface;
+    using fasticc::ipc::UniqueWinHandle;
+    const DWORD handlesBefore = CurrentProcessHandleCount();
+    {
+        auto original = CpuSharedSurface::Create(4096u, false);
+        Check(original.IsValid(), "ownership source mapping creation failed");
+        HANDLE duplicate = nullptr;
+        Check(DuplicateHandle(GetCurrentProcess(), original.MappingHandle(),
+            GetCurrentProcess(), &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS) != FALSE,
+            "ownership mapping duplication failed");
+        UniqueWinHandle caller(duplicate);
+        {
+            auto opened = CpuSharedSurface::OpenInherited(caller.Get(), 4096u);
+            Check(opened.IsValid(), "successful inherited mapping must open");
+            Check(opened.MappingHandle() == caller.Get(), "success must adopt the supplied handle");
+            caller.Release(); // Production PdfWorkerClient transfers only after success.
+            *static_cast<unsigned char*>(opened.Data()) = 0x5a;
+            Check(*static_cast<const unsigned char*>(original.Data()) == 0x5a,
+                "adopted mapping must retain shared contents");
+            auto moved = std::move(opened);
+            Check(!opened.IsValid() && moved.IsValid(), "move must transfer sole mapping ownership");
+            moved.Reset();
+            moved.Reset();
+            DWORD flags = 0;
+            Check(!GetHandleInformation(duplicate, &flags) && GetLastError() == ERROR_INVALID_HANDLE,
+                "adopted handle must close exactly at owner reset");
+        }
+        Check(original.IsValid(), "closing duplicate must retain original mapping");
+        {
+            UniqueWinHandle event(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            Check(static_cast<bool>(event), "failure ownership event creation failed");
+            const DWORD withEvent = CurrentProcessHandleCount();
+            auto invalid = CpuSharedSurface::OpenInherited(event.Get(), 4096u);
+            Check(!invalid.IsValid(), "non-mapping handle must fail MapViewOfFile");
+            DWORD flags = 0;
+            Check(GetHandleInformation(event.Get(), &flags) != FALSE && SetEvent(event.Get()),
+                "mapping failure must leave caller's handle usable");
+            Check(CurrentProcessHandleCount() == withEvent, "failed mapping must not leak handles");
+        }
+        auto invalidSize = CpuSharedSurface::OpenInherited(original.MappingHandle(), 0u);
+        Check(!invalidSize.IsValid(), "zero-sized inherited mapping must fail");
+        DWORD flags = 0;
+        Check(GetHandleInformation(original.MappingHandle(), &flags) != FALSE,
+            "argument rejection must not consume caller's mapping");
+    }
+    Check(CurrentProcessHandleCount() == handlesBefore, "ownership success/failure paths leaked handles");
+}
+
 void TestCpuCrossProcessAndCrashCleanup() {
     const DWORD surfaceHandlesBefore = CurrentProcessHandleCount();
     {
@@ -454,6 +503,7 @@ int main(int argc, char** argv) {
     TestResourceBudgetRegistrationProof();
 
 #ifdef _WIN32
+    TestOpenInheritedOwnership();
     TestCpuCrossProcessAndCrashCleanup();
     TestHostCrashCleanup();
     TestDxgiSharedHandleProof();

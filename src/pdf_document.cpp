@@ -2,6 +2,7 @@
 
 #include "file_commit_transaction.h"
 #include "file_identity.h"
+#include "diagnostics.h"
 
 #include <windows.h>
 #include <shcore.h>
@@ -40,6 +41,32 @@ constexpr std::uint32_t kPdfExportMaxEdge = 12288u;
 constexpr wchar_t kPdfWorkerExportEnvelopeMarker[] = L".qiewer-pdf-worker-tmp-";
 constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
 std::atomic<std::uint64_t> gPdfExportTempSerial{0u};
+// Execution lifetime only; document/page/generation authority stays with the
+// existing sessions. A closing owner must not wait for another live session.
+std::atomic<std::uint32_t> gPdfApartmentOwners{0u};
+
+bool PdfPhaseVerboseDiagnosticsEnabled() noexcept {
+    return VerboseDiagnosticsEnabled();
+}
+
+std::int64_t PdfPhaseQueryPerformanceTicks() noexcept {
+    LARGE_INTEGER value{};
+    return QueryPerformanceCounter(&value) ? value.QuadPart : 0;
+}
+
+double PdfPhaseMilliseconds(std::int64_t started, std::int64_t finished) noexcept {
+    if (started == 0 || finished == 0 || finished < started) return 0.0;
+    static const double frequency = []() noexcept {
+        LARGE_INTEGER value{};
+        return QueryPerformanceFrequency(&value) && value.QuadPart > 0
+            ? static_cast<double>(value.QuadPart) : 1.0;
+    }();
+    return static_cast<double>(finished - started) * 1000.0 / frequency;
+}
+
+void EmitPdfPhaseDiagnostic(const std::wstring& message) noexcept {
+    AppendDiagnosticLogVerbose(L"PDF_PHASE", message);
+}
 
 bool ControlledPdfTestHooksEnabled() noexcept {
     wchar_t value[8]{};
@@ -101,12 +128,52 @@ DWORD TestPdfRenderTimeoutMilliseconds() noexcept {
 }
 
 struct RoScope {
-    HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
+    std::function<void()> onDeferred;
+    explicit RoScope(std::function<void()> deferred = {}) : onDeferred(std::move(deferred)) {
+        result = RoInitialize(RO_INIT_MULTITHREADED);
+        if (usable()) gPdfApartmentOwners.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    HRESULT result = E_FAIL;
     ~RoScope() {
+        const bool lastOwner = usable() && gPdfApartmentOwners.fetch_sub(
+            1u, std::memory_order_acq_rel) == 1u;
         if (result == S_OK || result == S_FALSE) {
-            // Retire unused COM/WinRT server DLLs while the owning apartment
-            // still exists, rather than leaving PDF/DXGI teardown to ExitProcess.
+            // A terminal WinRT operation can still have native completion-tail
+            // references. One reclaim attempt can therefore see S_FALSE even
+            // after every caller-owned page/document/factory was released.
+            // Let COM retry its own unload protocol before this final MTA ends;
+            // DLL presence is observed without acquiring/pinning a module or
+            // calling its exports. Active references always retain the veto.
+            const ULONGLONG started = GetTickCount64();
             CoFreeUnusedLibrariesEx(0u, 0u);
+            unsigned retries = 0u;
+            while (lastOwner && gPdfApartmentOwners.load(std::memory_order_acquire) == 0u &&
+                GetModuleHandleW(L"Windows.Data.Pdf.dll") &&
+                GetTickCount64() - started < kPdfOperationCancelDrainGraceMs) {
+                Sleep(10u);
+                CoFreeUnusedLibrariesEx(0u, 0u);
+                ++retries;
+            }
+            if (lastOwner && (retries != 0u || ControlledPdfTestHooksEnabled())) {
+                AppendDiagnosticLog(L"PDF_NATIVE_RETIRE", L"retries=" +
+                    std::to_wstring(retries) + L" elapsedMs=" +
+                    std::to_wstring(GetTickCount64() - started) + L" moduleLoaded=" +
+                    std::to_wstring(GetModuleHandleW(L"Windows.Data.Pdf.dll") ? 1 : 0) +
+                    L" otherOwners=" + std::to_wstring(
+                        gPdfApartmentOwners.load(std::memory_order_acquire)));
+            }
+            // A deadline limits the caller's wait, not the native lifetime.
+            // Keep this existing executor/MTA alive until COM can retire the
+            // server, or another initialized PDF owner takes over that duty.
+            if (lastOwner && gPdfApartmentOwners.load(std::memory_order_acquire) == 0u &&
+                GetModuleHandleW(L"Windows.Data.Pdf.dll")) {
+                if (onDeferred) onDeferred();
+                while (gPdfApartmentOwners.load(std::memory_order_acquire) == 0u &&
+                    GetModuleHandleW(L"Windows.Data.Pdf.dll")) {
+                    Sleep(50u);
+                    CoFreeUnusedLibrariesEx(0u, 0u);
+                }
+            }
             RoUninitialize();
         }
     }
@@ -115,22 +182,81 @@ struct RoScope {
 
 struct WaitEventState {
     HANDLE handle = nullptr;
+    bool registered = false;
     WaitEventState() : handle(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
     ~WaitEventState() { if (handle) CloseHandle(handle); }
 };
 
+// One native operation at a time belongs to the existing document executor.
+// Its retirement closure owns only native resources, never caller references,
+// output paths, session decisions or generation authority.
+struct PdfNativeRetirement {
+    std::atomic<bool> pending{false};
+    std::function<void()> drain;
+    std::function<void()> onDeferred;
+
+    template <typename TAsync>
+    static bool Finished(const TAsync& operation,
+        const std::shared_ptr<WaitEventState>& event) noexcept {
+        try {
+            // A terminal status cannot replace missing notification proof when
+            // event creation or completion registration failed. Retain native
+            // resources on that unobservable path, just as for unknown status.
+            return event->registered && event->handle &&
+                operation.Status() != winrt::Windows::Foundation::AsyncStatus::Started &&
+                WaitForSingleObject(event->handle, 0u) == WAIT_OBJECT_0;
+        } catch (...) { return false; }
+    }
+
+    template <typename TAsync>
+    void Retain(const TAsync& operation, std::shared_ptr<WaitEventState> event,
+        std::function<void()> releaseResources) {
+        drain = [operation, event = std::move(event),
+            releaseResources = std::move(releaseResources)]() mutable {
+            // Unknown status is not proof of completion. Do not close a page,
+            // stream or apartment while native execution can still use it.
+            while (!Finished(operation, event)) Sleep(50u);
+            try { operation.Close(); } catch (...) {}
+            if (releaseResources) releaseResources();
+        };
+        pending.store(true, std::memory_order_release);
+        if (onDeferred) onDeferred();
+    }
+
+    void Drain() {
+        if (drain) {
+            auto retained = std::move(drain);
+            retained();
+        }
+    }
+};
+
 template <typename TAsync>
-HRESULT WaitForOperation(const TAsync& operation, DWORD timeoutMilliseconds,
-    const std::atomic<bool>* cancel) {
+HRESULT WaitForOperationUntilReturn(const TAsync& operation, DWORD timeoutMilliseconds,
+    const std::atomic<bool>* cancel, const std::shared_ptr<WaitEventState>& event) {
     // The completion delegate may run after a timeout/cancel return. Keep the
     // event alive through the delegate capture instead of closing a raw HANDLE
     // while WinRT can still call SetEvent on it.
-    auto event = std::make_shared<WaitEventState>();
     if (!event->handle) return HRESULT_FROM_WIN32(GetLastError());
     try {
-        operation.Completed([event](auto const&, auto const&) noexcept {
+        const DWORD completionHold = timeoutMilliseconds == kPdfRenderTimeoutMs
+            ? TestEnvironmentMilliseconds(L"QIEWER_PDF_TEST_COMPLETION_HOLD_MS", 10000u) : 0u;
+        operation.Completed([event, completionHold](auto const&, auto const&) noexcept {
+            if (completionHold != 0u) {
+                // Controlled regression models a native completion delegate
+                // that does not return/notify within the drain grace. Avoid
+                // blocking registration when WinRT invokes Completed inline.
+                try {
+                    std::thread([event, completionHold]() {
+                        Sleep(completionHold);
+                        SetEvent(event->handle);
+                    }).detach();
+                    return;
+                } catch (...) {}
+            }
             if (event && event->handle) SetEvent(event->handle);
         });
+        event->registered = true;
     } catch (const winrt::hresult_error& e) {
         return e.code();
     }
@@ -222,10 +348,23 @@ HRESULT WaitForOperation(const TAsync& operation, DWORD timeoutMilliseconds,
     }
 }
 
+
+template <typename TAsync>
+HRESULT WaitForOperation(const TAsync& operation, DWORD timeoutMilliseconds,
+    const std::atomic<bool>* cancel, PdfNativeRetirement& retirement,
+    std::function<void()> releaseResources = {}) {
+    auto event = std::make_shared<WaitEventState>();
+    const HRESULT hr = WaitForOperationUntilReturn(operation, timeoutMilliseconds, cancel, event);
+    if (FAILED(hr) && !PdfNativeRetirement::Finished(operation, event)) {
+        retirement.Retain(operation, std::move(event), std::move(releaseResources));
+    }
+    return hr;
+}
+
 bool OpenPdf(const std::wstring& path,
     winrt::Windows::Storage::Streams::IRandomAccessStream& input,
     winrt::Windows::Data::Pdf::PdfDocument& document,
-    std::wstring& error, const std::atomic<bool>* cancel) {
+    std::wstring& error, const std::atomic<bool>* cancel, PdfNativeRetirement& retirement) {
     HRESULT hr = CreateRandomAccessStreamOnFile(path.c_str(), 0u,
         winrt::guid_of<winrt::Windows::Storage::Streams::IRandomAccessStream>(),
         winrt::put_abi(input));
@@ -235,7 +374,7 @@ bool OpenPdf(const std::wstring& path,
     }
     try {
         auto load = winrt::Windows::Data::Pdf::PdfDocument::LoadFromStreamAsync(input);
-        hr = WaitForOperation(load, kPdfLoadTimeoutMs, cancel);
+        hr = WaitForOperation(load, kPdfLoadTimeoutMs, cancel, retirement);
         if (FAILED(hr)) {
             error = hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? L"已取消" : L"PDF 文档加载失败";
             return false;
@@ -280,20 +419,46 @@ bool ReadPageDescriptor(const winrt::Windows::Data::Pdf::PdfDocument& document,
 bool RenderPageToMemory(const winrt::Windows::Data::Pdf::PdfDocument& document,
     std::uint32_t pageIndex, std::uint32_t width, std::uint32_t height,
     winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
-    std::wstring& error, const std::atomic<bool>* cancel) {
+    std::wstring& error, const std::atomic<bool>* cancel, PdfNativeRetirement& retirement) {
     if (!document || pageIndex >= document.PageCount() || width == 0u || height == 0u) return false;
+    const bool trace = PdfPhaseVerboseDiagnosticsEnabled();
+    std::int64_t renderStarted = 0;
     try {
         auto page = document.GetPage(pageIndex);
         winrt::Windows::Data::Pdf::PdfPageRenderOptions options;
         options.DestinationWidth(width);
         options.DestinationHeight(height);
+        renderStarted = trace ? PdfPhaseQueryPerformanceTicks() : 0;
         auto operation = page.RenderToStreamAsync(rendered, options);
-        const HRESULT hr = WaitForOperation(operation, kPdfRenderTimeoutMs, cancel);
+        const HRESULT hr = WaitForOperation(operation, kPdfRenderTimeoutMs, cancel, retirement,
+            [page, rendered]() mutable {
+                try { page.Close(); } catch (...) {}
+                // The stream remains owned by this closure until native completion.
+                rendered = nullptr;
+            });
+        const std::int64_t renderDone = trace ? PdfPhaseQueryPerformanceTicks() : 0;
+        std::uint64_t renderedBytes = 0u;
+        if (trace && SUCCEEDED(hr)) {
+            try { renderedBytes = rendered.Size(); } catch (...) {}
+        }
+        if (trace) {
+            const double renderMs = PdfPhaseMilliseconds(renderStarted, renderDone);
+            EmitPdfPhaseDiagnostic(
+                L"phase=render pageZero=" + std::to_wstring(pageIndex) +
+                L" width=" + std::to_wstring(width) +
+                L" height=" + std::to_wstring(height) +
+                L" bytes=" + std::to_wstring(renderedBytes) +
+                L" renderMs=" + std::to_wstring(renderMs) +
+                L" completed=" + std::to_wstring(SUCCEEDED(hr) ? 1 : 0) +
+                L" hr=" + std::to_wstring(static_cast<long>(hr)));
+        }
         if (FAILED(hr)) {
             error = hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? L"已取消" :
                 (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ? L"PDF 页面渲染超时" : L"PDF 页面渲染失败");
-            operation.Close();
-            page.Close();
+            if (!retirement.pending.load(std::memory_order_acquire)) {
+                operation.Close();
+                page.Close();
+            }
             return false;
         }
         operation.GetResults();
@@ -308,7 +473,9 @@ bool RenderPageToMemory(const winrt::Windows::Data::Pdf::PdfDocument& document,
 }
 
 bool DecodeRenderedPng(const winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
-    std::shared_ptr<DecodedImage>& out, std::wstring& error) {
+    std::uint32_t pageIndex, std::shared_ptr<DecodedImage>& out, std::wstring& error) {
+    const bool trace = PdfPhaseVerboseDiagnosticsEnabled();
+    const std::int64_t decodeStarted = trace ? PdfPhaseQueryPerformanceTicks() : 0;
     IStream* stream = nullptr;
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
@@ -339,12 +506,26 @@ bool DecodeRenderedPng(const winrt::Windows::Storage::Streams::InMemoryRandomAcc
         out = std::move(image);
         ok = true;
     } while (false);
+    const std::int64_t decodeDone = trace ? PdfPhaseQueryPerformanceTicks() : 0;
     if (converter) converter->Release();
     if (frame) frame->Release();
     if (decoder) decoder->Release();
     if (factory) factory->Release();
     if (stream) stream->Release();
     if (!ok && error.empty()) error = L"PDF 预览解码失败";
+    if (trace) {
+        const std::uint32_t width = out ? out->width : 0u;
+        const std::uint32_t height = out ? out->height : 0u;
+        const std::uint64_t bytes = out ? static_cast<std::uint64_t>(out->srgbPixels.size()) : 0u;
+        const double decodeMs = PdfPhaseMilliseconds(decodeStarted, decodeDone);
+        EmitPdfPhaseDiagnostic(
+            L"phase=wic_decode pageZero=" + std::to_wstring(pageIndex) +
+            L" width=" + std::to_wstring(width) +
+            L" height=" + std::to_wstring(height) +
+            L" bytes=" + std::to_wstring(bytes) +
+            L" wicMs=" + std::to_wstring(decodeMs) +
+            L" ok=" + std::to_wstring(ok ? 1 : 0));
+    }
     return ok;
 }
 
@@ -506,6 +687,8 @@ struct PdfDocumentSession::Impl {
     std::condition_variable condition;
     std::deque<std::function<void()>> tasks;
     bool stopping = false;
+    bool exited = false;
+    PdfNativeRetirement retirement;
     bool ready = false;
     bool openOk = false;
     std::wstring openError;
@@ -517,7 +700,7 @@ struct PdfDocumentSession::Impl {
     bool Enqueue(std::function<void()> task, bool highPriority = false) {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (stopping) return false;
+            if (stopping || retirement.pending.load(std::memory_order_acquire)) return false;
             if (highPriority) tasks.push_front(std::move(task));
             else tasks.push_back(std::move(task));
         }
@@ -533,13 +716,14 @@ struct PdfDocumentSession::Impl {
         auto localCancel = std::make_shared<std::atomic<bool>>(false);
         auto promise = std::make_shared<std::promise<bool>>();
         auto future = promise->get_future();
-        if (!Enqueue([localCancel, promise, work = std::move(work)]() mutable {
+        if (!Enqueue([this, localCancel, promise, work = std::move(work)]() mutable {
                 bool value = false;
                 // A request can be cancelled while it waits behind another
                 // document operation.  Do not start backend work after that
                 // terminal decision; the caller still waits for this small
                 // task to retire so captured result references remain valid.
-                if (!localCancel->load(std::memory_order_relaxed)) {
+                if (!localCancel->load(std::memory_order_relaxed) &&
+                    !retirement.pending.load(std::memory_order_acquire)) {
                     try { value = work(localCancel.get()); } catch (...) { value = false; }
                 }
                 try { promise->set_value(value); } catch (...) {}
@@ -565,12 +749,23 @@ struct PdfDocumentSession::Impl {
         condition.notify_all();
         if (worker.joinable()) {
             if (worker.get_id() == std::this_thread::get_id()) worker.detach();
-            else worker.join();
+            else {
+                std::unique_lock<std::mutex> lock(mutex);
+                condition.wait(lock, [this] {
+                    return exited || retirement.pending.load(std::memory_order_acquire);
+                });
+                const bool deferred = retirement.pending.load(std::memory_order_acquire);
+                lock.unlock();
+                // The thread's shared Impl keeps document/input/MTA and native
+                // retirement alive. It cannot publish any more caller work.
+                if (deferred) worker.detach();
+                else worker.join();
+            }
         }
     }
 };
 
-PdfDocumentSession::PdfDocumentSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+PdfDocumentSession::PdfDocumentSession(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PdfDocumentSession::~PdfDocumentSession() { if (impl_) impl_->Stop(); }
 
 std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
@@ -580,11 +775,28 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
         error = L"不是 PDF 文件";
         return {};
     }
-    auto impl = std::make_unique<Impl>(path);
+    auto impl = std::make_shared<Impl>(path);
     Impl* raw = impl.get();
     try {
-        raw->worker = std::thread([raw]() {
-            RoScope ro;
+        raw->retirement.onDeferred = [raw]() {
+            {
+                std::lock_guard<std::mutex> lock(raw->mutex);
+                raw->retirement.pending.store(true, std::memory_order_release);
+            }
+            raw->condition.notify_all();
+        };
+        raw->worker = std::thread([owner = impl, raw]() {
+            struct NotifyExit {
+                Impl* state;
+                ~NotifyExit() {
+                    {
+                        std::lock_guard<std::mutex> lock(state->mutex);
+                        state->exited = true;
+                    }
+                    state->condition.notify_all();
+                }
+            } notifyExit{raw};
+            RoScope ro(raw->retirement.onDeferred);
             // Windows.Data.Pdf caches its activation factory in the
             // process-wide C++/WinRT factory cache.  Release the document
             // objects and flush that cache while this worker still owns
@@ -602,7 +814,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
             if (!ro.usable()) {
                 localError = L"Windows PDF 运行时不可用";
             } else {
-                ok = OpenPdf(raw->path, raw->input, raw->document, localError, &raw->openCancel);
+                ok = OpenPdf(raw->path, raw->input, raw->document, localError, &raw->openCancel, raw->retirement);
             }
             {
                 std::lock_guard<std::mutex> lock(raw->mutex);
@@ -613,6 +825,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
             }
             raw->condition.notify_all();
             if (!ok) {
+                raw->retirement.Drain();
                 releasePdfWinRt();
                 return;
             }
@@ -621,13 +834,18 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
                 std::function<void()> task;
                 {
                     std::unique_lock<std::mutex> lock(raw->mutex);
-                    raw->condition.wait(lock, [raw] { return raw->stopping || !raw->tasks.empty(); });
-                    if (raw->stopping && raw->tasks.empty()) break;
+                    raw->condition.wait(lock, [raw] {
+                        return raw->stopping || !raw->tasks.empty() ||
+                            raw->retirement.pending.load(std::memory_order_acquire);
+                    });
+                    if ((raw->stopping || raw->retirement.pending.load(std::memory_order_acquire)) &&
+                        raw->tasks.empty()) break;
                     task = std::move(raw->tasks.front());
                     raw->tasks.pop_front();
                 }
                 if (task) task();
             }
+            raw->retirement.Drain();
             releasePdfWinRt();
         });
     } catch (...) {
@@ -696,8 +914,8 @@ bool PdfDocumentSession::RenderPreview(std::uint32_t pageIndex, std::uint32_t ma
         std::uint32_t w = 0u, h = 0u;
         FitLongestEdge(descriptor.widthDip, descriptor.heightDip, maximumEdge, w, h);
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
-        if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
-        return DecodeRenderedPng(rendered, out, error);
+        if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel, impl_->retirement)) return false;
+        return DecodeRenderedPng(rendered, pageIndex, out, error);
     }, highPriority);
 }
 
@@ -730,9 +948,9 @@ bool PdfDocumentSession::RenderPreviewBatch(const std::vector<std::uint32_t>& pa
             std::uint32_t w = 0u, h = 0u;
             FitLongestEdge(descriptor.widthDip, descriptor.heightDip, maximumEdge, w, h);
             winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
-            if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
+            if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel, impl_->retirement)) return false;
             std::shared_ptr<DecodedImage> image;
-            if (!DecodeRenderedPng(rendered, image, error)) return false;
+            if (!DecodeRenderedPng(rendered, pageIndex, image, error)) return false;
             if (descriptors) descriptors->emplace_back(pageIndex, descriptor);
             out.emplace_back(pageIndex, std::move(image));
         }
@@ -761,7 +979,7 @@ bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& 
         std::uint32_t w = 0u, h = 0u;
         FitDpi(descriptor.widthDip, descriptor.heightDip, targetDpi, w, h);
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
-        if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
+        if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel, impl_->retirement)) return false;
         return CopyRandomAccessStreamToFile(
             rendered, outputPath, error, localCancel, committedIdentity);
     });
@@ -792,7 +1010,7 @@ bool PdfDocumentSession::RenderPagesPng(
             std::uint32_t w = 0u, h = 0u;
             FitDpi(descriptor.widthDip, descriptor.heightDip, targetDpi, w, h);
             winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
-            if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
+            if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel, impl_->retirement)) return false;
             if (!CopyRandomAccessStreamToFile(rendered, pagesAndOutputs[i].second, error, localCancel)) return false;
             if (progress) progress(i + 1u, pagesAndOutputs.size());
         }

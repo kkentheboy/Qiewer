@@ -2578,9 +2578,24 @@
         const auto beforeChromaState = editWorkspaceRuntime_.Session().State();
         const auto beforeChromaNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         std::shared_ptr<DecodedImage> expectedChroma;
+        const auto beforeChromaPresentation = currentImage_;
+        controlledRestoreDelayMs_.store(220u);
         EnterChromaMode();
         check(IsChromaMode() && chromaSessionUsesDocument_,
             L"quick chroma enters shared DocumentSession");
+        const auto cancelledChromaToken = pendingRestorePreviewToken_;
+        check(editWorkspaceRuntime_.RestoreRequestActive() && !chromaWorkingImage_ &&
+            chromaBusy_ && currentImage_ == beforeChromaPresentation,
+            L"pending quick chroma preparation keeps LastGood and blocks stale sampling");
+        ExitChromaModeDiscard();
+        check(!IsChromaMode() && !chromaWorkingImage_ &&
+            !editWorkspaceRuntime_.IsRestoreRequestCurrent(cancelledChromaToken),
+            L"quick chroma exit retires its pending input before re-entry");
+        EnterChromaMode();
+        controlledRestoreDelayMs_.store(0u);
+        check(waitRestoreIdleForEditTest(10000u) && chromaSessionBaseline_ &&
+            chromaWorkingImage_ && !chromaBusy_,
+            L"quick chroma accepts current Session pixels through the async preview owner before sampling");
         UndoChromaSessionStep();
         check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeChromaNode &&
             HistoryEquivalent(beforeChromaState, editWorkspaceRuntime_.Session().State()),
@@ -3303,6 +3318,8 @@
         EnterChromaMode();
         check(IsChromaMode() && chromaSessionUsesDocument_,
             L"clipboard chroma enters the shared transient DocumentSession");
+        check(waitRestoreIdleForEditTest(10000u) && chromaWorkingImage_ && !chromaBusy_,
+            L"clipboard chroma waits for its exact transient Session input");
         if (IsChromaMode() && chromaWorkingImage_) {
             auto resultImage = std::make_shared<DecodedImage>(*chromaWorkingImage_);
             const std::size_t pixelCount = static_cast<std::size_t>(resultImage->width) * resultImage->height;
@@ -3470,6 +3487,676 @@
         return failures;
     }
 
+    int RunControlledRasterPreviewTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            files_.empty() || currentIndex_ >= files_.size() ||
+            workspaceMode_ != WorkspaceMode::Normal) return -1;
+
+        int failures = 0;
+        int checks = 0;
+        const auto check = [&](bool value, const wchar_t* label) {
+            ++checks;
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(
+                L"RASTER_PREVIEW_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto sourcePath = CurrentSourcePath();
+        const auto sourceImage = currentImage_;
+        const bool sourceWasDirty = dirty_;
+        const bool sourceHadSession = editWorkspaceRuntime_.Session().Active();
+        if (sourcePath.empty() || sourceWasDirty || sourceHadSession) {
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"FAIL precondition-clean-browse");
+            return -1;
+        }
+
+        // This is deliberately a normal UI pump.  Restore artifact hits and
+        // ordinary edit renders both use the asynchronous owner-qualified lane;
+        // the test must never call a renderer or a completion handler directly.
+        const auto pumpEditorMessages = [&]() {
+            DrainRestorePreviewCompletions();
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (message.message == WM_QUIT) {
+                    PostQuitMessage(static_cast<int>(message.wParam));
+                    break;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            UpdateWindow(hwnd_);
+            DrainRestorePreviewCompletions();
+        };
+        const auto waitRestoreIdle = [&](ULONGLONG timeoutMs) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (GetTickCount64() < deadline) {
+                pumpEditorMessages();
+                if (!editWorkspaceRuntime_.RestoreRequestActive() &&
+                    restorePreviewMailbox_.PendingCount() == 0u &&
+                    !editWorkspaceRuntime_.PrepareBusy() &&
+                    !editorParameterPreviewTimerArmed_) {
+                    return true;
+                }
+                Sleep(5u);
+            }
+            pumpEditorMessages();
+            return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                restorePreviewMailbox_.PendingCount() == 0u &&
+                !editWorkspaceRuntime_.PrepareBusy() &&
+                !editorParameterPreviewTimerArmed_;
+        };
+        const auto waitBrowseSource = [&](const std::wstring& expectedPath,
+            const std::shared_ptr<DecodedImage>& expectedSource, ULONGLONG timeoutMs) {
+            const FileIdentityRecord expectedIdentity = QueryFileIdentity(expectedPath);
+            const auto pixelBuffer = [](const std::shared_ptr<DecodedImage>& image)
+                -> const std::vector<BYTE>* {
+                if (!image) return static_cast<const std::vector<BYTE>*>(nullptr);
+                if (!image->srgbPixels.empty()) return &image->srgbPixels;
+                if (!image->displayPixels.empty()) return &image->displayPixels;
+                return static_cast<const std::vector<BYTE>*>(nullptr);
+            };
+            const auto accepted = [&]() {
+                if (!expectedSource || !expectedIdentity.valid ||
+                    !SamePath(CurrentSourcePath(), expectedPath) ||
+                    workspaceMode_ != WorkspaceMode::Normal ||
+                    editorPresentation_ != EditorPresentation::Browse ||
+                    editWorkspaceRuntime_.Active() || !currentImage_ ||
+                    !currentImageMatchesSource_ || imageLoad_.IsForegroundActive() ||
+                    currentImage_->editPreview || !displayedSourceIdentity_.valid ||
+                    !SamePath(displayedSourceIdentityPath_, expectedPath) ||
+                    !SameFileIdentity(displayedSourceIdentity_, expectedIdentity)) {
+                    return false;
+                }
+                const UINT expectedWidth = expectedSource->sourceWidth != 0u
+                    ? expectedSource->sourceWidth : expectedSource->width;
+                const UINT expectedHeight = expectedSource->sourceHeight != 0u
+                    ? expectedSource->sourceHeight : expectedSource->height;
+                const UINT actualWidth = currentImage_->sourceWidth != 0u
+                    ? currentImage_->sourceWidth : currentImage_->width;
+                const UINT actualHeight = currentImage_->sourceHeight != 0u
+                    ? currentImage_->sourceHeight : currentImage_->height;
+                if (expectedWidth == 0u || expectedHeight == 0u ||
+                    actualWidth != expectedWidth || actualHeight != expectedHeight ||
+                    !pixelBuffer(currentImage_)) {
+                    return false;
+                }
+                // A native re-decode is allowed to produce a different
+                // rendition size. Compare bytes only when the displayed
+                // dimensions are the same, while the source dimensions and
+                // physical file identity remain mandatory above.
+                if (currentImage_->width == expectedSource->width &&
+                    currentImage_->height == expectedSource->height) {
+                    const auto* expectedPixels = pixelBuffer(expectedSource);
+                    const auto* actualPixels = pixelBuffer(currentImage_);
+                    if (!expectedPixels || !actualPixels || *expectedPixels != *actualPixels) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (GetTickCount64() < deadline) {
+                pumpEditorMessages();
+                if (accepted()) return true;
+                Sleep(5u);
+            }
+            pumpEditorMessages();
+            return accepted();
+        };
+        const auto clearPreviewAndStartDelayed = [&](const wchar_t* label) {
+            editWorkspaceRuntime_.ClearRenderedPreviewCache();
+            controlledRestoreDelayMs_.store(220u);
+            const bool started = RefreshEditSessionPreview();
+            const auto token = pendingRestorePreviewToken_;
+            check(started && token.Valid() && editWorkspaceRuntime_.RestoreRequestActive(), label);
+            return token;
+        };
+
+        check(EnterEditWorkspace() && FullEditorVisible() &&
+            editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.Session().Active(),
+            L"real raster enters the normal Full editor workspace");
+        HWND exposure = EditorControlForParameter(EditorParameterKind::Exposure);
+        check(exposure && IsWindow(exposure) && IsWindowVisible(exposure) &&
+            EditorParameterForControl(exposure) == EditorParameterKind::Exposure,
+            L"Exposure uses the production control and inverse parameter mapping");
+        check(waitRestoreIdle(20000u),
+            L"Full editor entry settles its asynchronous preview before scrub input");
+        check(!editWorkspaceRuntime_.PrepareBusy(),
+            L"Full editor entry has no pending preparation owner after settling");
+        if (!exposure || !IsWindow(exposure)) {
+            if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"COMPLETE failures=" + std::to_wstring(failures) +
+                L" checks=" + std::to_wstring(checks));
+            return failures;
+        }
+
+        const auto original = editWorkspaceRuntime_.OriginalPreview();
+        if (original) {
+            const bool sourceLarge = original->sourceWidth > 2048u || original->sourceHeight > 2048u;
+            const bool sourceProxy = original->maximumDecodedEdge != 0u &&
+                (original->width < original->sourceWidth || original->height < original->sourceHeight);
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"SOURCE sourceWidth=" + std::to_wstring(original->sourceWidth) +
+                L" sourceHeight=" + std::to_wstring(original->sourceHeight) +
+                L" decodedWidth=" + std::to_wstring(original->width) +
+                L" decodedHeight=" + std::to_wstring(original->height) +
+                L" large=" + std::to_wstring(sourceLarge ? 1 : 0) +
+                L" proxy=" + std::to_wstring(sourceProxy ? 1 : 0));
+            check(original->sourceWidth != 0u && original->sourceHeight != 0u,
+                L"Full editor retains immutable source dimensions for proxy-quality samples");
+            if (sourceLarge) {
+                const bool enteredWithLargePixels =
+                    std::max(sourceImage->width, sourceImage->height) > 2048u;
+                check((!enteredWithLargePixels || original != sourceImage) && original->displayProxy &&
+                    original->maximumDecodedEdge != 0u &&
+                    original->maximumDecodedEdge <= 2048u &&
+                    original->sourceWidth == (sourceImage->sourceWidth != 0u
+                        ? sourceImage->sourceWidth : sourceImage->width) &&
+                    original->sourceHeight == (sourceImage->sourceHeight != 0u
+                        ? sourceImage->sourceHeight : sourceImage->height) &&
+                    !original->editPreview &&
+                    editActiveTool_ == fasticc::EditTool::ColorAdjustment,
+                    L"large source retains or adopts a bounded <=2048 working proxy with source dimensions and default Color tool");
+            }
+        }
+
+        // Feed a prepared result through the production handler with an old
+        // monitor profile.  It must be rejected without replacing the sole
+        // workspace owner or its current presentation.
+        {
+            const auto ownerSource = editWorkspaceRuntime_.OriginalPreview();
+            const auto ownerImage = currentImage_;
+            if (ownerSource) {
+                const std::wstring wrongMonitorProfile = monitorProfilePath_.empty()
+                    ? L"qiewer-controlled-wrong-monitor-profile"
+                    : monitorProfilePath_ + L".qiewer-controlled-wrong";
+                const auto wrongTicket = editWorkspaceRuntime_.BeginPrepare(sourcePath);
+                auto wrongResult = std::make_unique<EditWorkspacePreparedResult>();
+                wrongResult->ticket = wrongTicket;
+                wrongResult->path = sourcePath;
+                wrongResult->monitorProfile = wrongMonitorProfile;
+                wrongResult->identity = editWorkspaceRuntime_.SourceIdentity();
+                wrongResult->preview = ownerSource;
+                wrongResult->sourceWidth = ownerSource->sourceWidth;
+                wrongResult->sourceHeight = ownerSource->sourceHeight;
+                HandleEditWorkspacePrepared(wrongResult.release());
+                check(!editWorkspaceRuntime_.PrepareBusy() &&
+                    editWorkspaceRuntime_.OriginalPreview() == ownerSource &&
+                    currentImage_ == ownerImage && editWorkspaceRuntime_.Active() &&
+                    !dirty_,
+                    L"wrong monitor profile is rejected without replacing the edit workspace owner source");
+            } else {
+                check(false, L"wrong monitor profile test has an owned source preview");
+            }
+        }
+
+        const auto baselineState = CurrentEditSessionState();
+        const auto baselineRevision = editWorkspaceRuntime_.Session().Revision();
+        const auto baselineHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto baselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const bool baselineDirty = dirty_;
+        std::size_t totalInputCount = 0u;
+        std::size_t totalChangedInputCount = 0u;
+
+        const auto runExposureGesture = [&](int gesture) {
+            const auto beforeState = CurrentEditSessionState();
+            const auto beforeRevision = editWorkspaceRuntime_.Session().Revision();
+            const auto beforeHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+            const auto beforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            const bool beforeDirty = dirty_;
+            const float startValue = beforeState.color.exposureEv;
+            // Move toward zero so a source whose saved exposure is already near
+            // a clamp edge still gives at least thirty real value changes.
+            const int direction = startValue > 0.0f ? -1 : 1;
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_BEGIN id=" + std::to_wstring(gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) +
+                L" exposure=" + std::to_wstring(startValue));
+
+            SetFocus(exposure);
+            SendMessageW(exposure, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 1));
+            const bool handlerStarted = editorParameterScrubKind_ == EditorParameterKind::Exposure;
+            std::size_t inputCount = 0u;
+            std::size_t changedInputCount = 0u;
+            std::size_t acceptedFrameCount = 0u;
+            std::shared_ptr<DecodedImage> lastPresentedImage = currentImage_;
+            const auto capturePresentedFrame = [&]() {
+                pumpEditorMessages();
+                if (currentImage_ && currentImage_ != lastPresentedImage) {
+                    ++acceptedFrameCount;
+                    lastPresentedImage = currentImage_;
+                }
+            };
+            bool duplicateValueStable = true;
+            std::uint64_t firstValueStateVersion = 0u;
+            float previousValue = EditorParameterValue(EditorParameterKind::Exposure);
+            for (int i = 1; i <= 100; ++i) {
+                // Keep one repeated coordinate inside the exact 100-message
+                // budget. SetEditorParameterValue must reject it before the
+                // mutable Session::State() accessor increments StateVersion.
+                const int x = direction * (i == 2 ? 1 : i);
+                SendMessageW(exposure, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, 1));
+                ++inputCount;
+                const float value = EditorParameterValue(EditorParameterKind::Exposure);
+                if (std::fabs(value - previousValue) > 0.000001f) ++changedInputCount;
+                previousValue = value;
+                if (i == 1) firstValueStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+                if (i == 2) duplicateValueStable =
+                    editWorkspaceRuntime_.Session().StateVersion() == firstValueStateVersion;
+                capturePresentedFrame();
+                Sleep(5u);
+                capturePresentedFrame();
+            }
+            // A large/proxy source can take longer than one timer period. Keep
+            // the scrub held while allowing the existing timer/worker to
+            // deliver at least one accepted frame before mouse-up.
+            const ULONGLONG frameDeadline = GetTickCount64() + 2000u;
+            while (acceptedFrameCount == 0u && GetTickCount64() < frameDeadline) {
+                capturePresentedFrame();
+                if (acceptedFrameCount != 0u) break;
+                Sleep(8u);
+            }
+            check(acceptedFrameCount != 0u,
+                gesture == 1 ? L"first gesture presents at least one accepted frame before mouse-up" :
+                    L"second gesture presents at least one accepted frame before mouse-up");
+            SendMessageW(exposure, WM_LBUTTONUP, 0, MAKELPARAM(direction * 100, 1));
+            totalInputCount += inputCount;
+            totalChangedInputCount += changedInputCount;
+            const auto afterGestureState = CurrentEditSessionState();
+            const bool oneCheckpoint = editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory + 1u &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != beforeNode &&
+                editWorkspaceRuntime_.Session().Revision() != beforeRevision;
+            check(handlerStarted && editorParameterScrubKind_ == EditorParameterKind::None &&
+                inputCount == 100u && changedInputCount >= 30u,
+                gesture == 1 ? L"first gesture routes 100 WM_MOUSEMOVE messages through Exposure with >=30 changes" :
+                    L"second gesture routes 100 WM_MOUSEMOVE messages through Exposure with >=30 changes");
+            check(oneCheckpoint &&
+                afterGestureState.color.exposureEv != beforeState.color.exposureEv && dirty_ &&
+                editWorkspaceRuntime_.Session().HasUnsavedChanges(),
+                gesture == 1 ? L"first mouse-up creates exactly one Exposure checkpoint" :
+                    L"second mouse-up creates exactly one Exposure checkpoint");
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_AFTER_UP id=" + std::to_wstring(gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) +
+                L" input=" + std::to_wstring(inputCount) +
+                L" changed=" + std::to_wstring(changedInputCount) +
+                L" accepted=" + std::to_wstring(acceptedFrameCount) +
+                L" history=" + std::to_wstring(editWorkspaceRuntime_.Session().CurrentHistoryIndex()));
+            check(duplicateValueStable,
+                gesture == 1 ? L"first repeated scrub coordinate does not advance StateVersion" :
+                    L"second repeated scrub coordinate does not advance StateVersion");
+
+            // No pump is allowed between mouse-up and this production Undo.
+            // EndEditorParameterScrub has already queued the normal async
+            // preview; Undo must retire that request before any result is read.
+            UndoEditSessionState();
+            check(HistoryEquivalent(beforeState, CurrentEditSessionState()) &&
+                editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNode &&
+                dirty_ == beforeDirty &&
+                editWorkspaceRuntime_.Session().HasUnsavedChanges() == beforeDirty,
+                gesture == 1 ? L"immediate Undo restores the first gesture state and dirty boundary" :
+                    L"immediate Undo restores the second gesture state and dirty boundary");
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_AFTER_UNDO id=" + std::to_wstring(gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()));
+            check(waitRestoreIdle(20000u),
+                gesture == 1 ? L"first gesture Restore result settles through the UI mailbox" :
+                    L"second gesture Restore result settles through the UI mailbox");
+            check(HistoryEquivalent(beforeState, CurrentEditSessionState()) &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNode &&
+                dirty_ == beforeDirty,
+                gesture == 1 ? L"late first gesture result cannot change the undone Session" :
+                    L"late second gesture result cannot change the undone Session");
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_SETTLED id=" + std::to_wstring(gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()));
+        };
+
+        if (editWorkspaceRuntime_.Active() && FullEditorVisible()) {
+            runExposureGesture(1);
+            runExposureGesture(2);
+        }
+        check(totalInputCount == 200u && totalChangedInputCount >= 60u,
+            L"two production gestures deliver exactly 200 updates and at least 30 valid changes each");
+        check(HistoryEquivalent(baselineState, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().Revision() >= baselineRevision &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == baselineHistory &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == baselineNode &&
+            dirty_ == baselineDirty,
+            L"two immediate Undo operations restore the original state/history/dirty boundary");
+
+        // Thirty short real-control gestures exercise the timer admission and
+        // paint path independently of the two 100-message bursts. Each one
+        // waits for its accepted preview before Undo, and each has its own
+        // qpc-bounded BEGIN/AFTER_UP/SETTLED evidence for the harness.
+        std::size_t shortGestureCount = 0u;
+        std::size_t shortGestureFrameCount = 0u;
+        const auto runShortExposureGesture = [&](int gesture) {
+            const auto beforeState = CurrentEditSessionState();
+            const auto beforeHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+            const auto beforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            const bool beforeDirty = dirty_;
+            const int direction = beforeState.color.exposureEv > 0.0f ? -1 : 1;
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_BEGIN id=" + std::to_wstring(100 + gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()));
+            SetFocus(exposure);
+            SendMessageW(exposure, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 1));
+            const bool handlerStarted = editorParameterScrubKind_ == EditorParameterKind::Exposure;
+            std::size_t inputCount = 0u;
+            std::size_t changedInputCount = 0u;
+            std::size_t acceptedFrameCount = 0u;
+            std::shared_ptr<DecodedImage> lastPresentedImage = currentImage_;
+            const auto capturePresentedFrame = [&]() {
+                pumpEditorMessages();
+                if (currentImage_ && currentImage_ != lastPresentedImage) {
+                    ++acceptedFrameCount;
+                    lastPresentedImage = currentImage_;
+                }
+            };
+            float previousValue = EditorParameterValue(EditorParameterKind::Exposure);
+            for (int i = 1; i <= 6; ++i) {
+                const int x = direction * (i == 2 ? 1 : i);
+                SendMessageW(exposure, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x, 1));
+                ++inputCount;
+                const float value = EditorParameterValue(EditorParameterKind::Exposure);
+                if (std::fabs(value - previousValue) > 0.000001f) ++changedInputCount;
+                previousValue = value;
+                capturePresentedFrame();
+                Sleep(5u);
+                capturePresentedFrame();
+            }
+            const ULONGLONG frameDeadline = GetTickCount64() + 1500u;
+            while (acceptedFrameCount == 0u && GetTickCount64() < frameDeadline) {
+                capturePresentedFrame();
+                if (acceptedFrameCount != 0u) break;
+                Sleep(8u);
+            }
+            SendMessageW(exposure, WM_LBUTTONUP, 0, MAKELPARAM(direction * 6, 1));
+            const auto afterState = CurrentEditSessionState();
+            const bool oneCheckpoint = editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory + 1u &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != beforeNode;
+            check(handlerStarted && editorParameterScrubKind_ == EditorParameterKind::None &&
+                inputCount == 6u && changedInputCount >= 4u && acceptedFrameCount != 0u,
+                L"short real Exposure gesture reaches input/timer/accepted-frame path");
+            check(oneCheckpoint && afterState.color.exposureEv != beforeState.color.exposureEv && dirty_,
+                L"short real Exposure gesture creates one checkpoint");
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_AFTER_UP id=" + std::to_wstring(100 + gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) +
+                L" input=" + std::to_wstring(inputCount) +
+                L" changed=" + std::to_wstring(changedInputCount) +
+                L" accepted=" + std::to_wstring(acceptedFrameCount));
+            check(waitRestoreIdle(5000u), L"short gesture preview settles before its Undo");
+            UndoEditSessionState();
+            check(HistoryEquivalent(beforeState, CurrentEditSessionState()) &&
+                editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNode &&
+                dirty_ == beforeDirty,
+                L"short gesture Undo restores its prior Session state");
+            check(waitRestoreIdle(5000u), L"short gesture Undo result settles through the mailbox");
+            ++shortGestureCount;
+            shortGestureFrameCount += acceptedFrameCount;
+            fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+                L"GESTURE_SETTLED id=" + std::to_wstring(100 + gesture) +
+                L" qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()));
+        };
+        if (editWorkspaceRuntime_.Active() && FullEditorVisible()) {
+            for (int gesture = 1; gesture <= 30; ++gesture) runShortExposureGesture(gesture);
+        }
+        check(shortGestureCount == 30u && shortGestureFrameCount >= 30u,
+            L"thirty short real gestures each produce an accepted preview frame");
+        check(HistoryEquivalent(baselineState, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == baselineHistory &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == baselineNode &&
+            dirty_ == baselineDirty,
+            L"thirty short gesture Undo operations restore the original state/history/dirty boundary");
+
+        // Non-Fit colour scrubbing must crop, upload and position only the
+        // visible source region while preserving the complete base geometry.
+        {
+            const bool oldFit = fitMode_;
+            const float oldZoom = actualZoom_, oldPanX = panX_, oldPanY = panY_;
+            fitMode_ = false;
+            actualZoom_ = 8.0f;
+            panX_ = UiF(37.0f);
+            panY_ = -UiF(23.0f);
+            const auto baseImage = currentImage_;
+            const auto baseBitmap = bitmap_;
+            const auto baseDestination = DestinationRect();
+            SendMessageW(exposure, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 1));
+            const auto retainedInput = editWorkspaceRuntime_.InteractionInput();
+            check(retainedInput && retainedInput->region.width * retainedInput->region.height <
+                retainedInput->source->width * retainedInput->source->height,
+                L"non-Fit scrub prepares a visible ROI instead of full source pixels");
+            for (int sample = 1; sample <= 2; ++sample) {
+                const auto previousRegion = editRegionImage_;
+                SendMessageW(exposure, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(sample * 6, 1));
+                SendMessageW(hwnd_, WM_TIMER, kEditorParameterPreviewTimerId, 0);
+                const ULONGLONG roiDeadline = GetTickCount64() + 5000u;
+                while (GetTickCount64() < roiDeadline &&
+                    (editWorkspaceRuntime_.RestoreRequestActive() || editRegionImage_ == previousRegion)) {
+                    pumpEditorMessages();
+                    Sleep(5u);
+                }
+                check(!editWorkspaceRuntime_.RestoreRequestActive() && editRegionImage_ != previousRegion,
+                    L"non-Fit ROI render reaches its current UI delivery while scrub timer stays armed");
+                check(editWorkspaceRuntime_.InteractionInput() == retainedInput && editRegionImage_ &&
+                    currentImage_ == baseImage && bitmap_ == baseBitmap &&
+                    SamePreviewDestination(baseDestination, DestinationRect()),
+                    L"non-Fit samples reuse gesture input and preserve full-frame geometry");
+                if (retainedInput && editRegionImage_) {
+                    const auto input = retainedInput->Resolve({});
+                    const auto expected = input ? fasticc::RenderEditSession(*input,
+                        CurrentEditSessionState(), fasticc::EditSessionRenderOptions{}) : nullptr;
+                    check(expected && expected->srgbPixels == editRegionImage_->srgbPixels,
+                        L"ROI upload uses exactly the current colour state and retained Working pixels");
+                    check(editRegionBitmap_ && editRegionBitmap_->GetPixelSize().width == editRegionImage_->width &&
+                        editRegionBitmap_->GetPixelSize().height == editRegionImage_->height,
+                        L"ROI GPU upload dimensions match the bounded colour result");
+                }
+            }
+            SendMessageW(exposure, WM_LBUTTONUP, 0, MAKELPARAM(12, 1));
+            check(!editWorkspaceRuntime_.InteractionInput() && waitRestoreIdle(10000u) && !editRegionBitmap_ &&
+                currentImage_ && currentImage_->width == editWorkspaceRuntime_.OriginalPreview()->width &&
+                currentImage_->height == editWorkspaceRuntime_.OriginalPreview()->height,
+                L"mouse-up retires gesture input and ROI before complete settled presentation");
+            UndoEditSessionState();
+            check(waitRestoreIdle(10000u) && HistoryEquivalent(baselineState, CurrentEditSessionState()),
+                L"ROI gesture Undo preserves the single Session history authority");
+            fitMode_ = oldFit;
+            actualZoom_ = oldZoom;
+            panX_ = oldPanX;
+            panY_ = oldPanY;
+        }
+
+        // Tool invalidation: an old delayed result must not survive the real
+        // SelectEditTool owner transition. Complete the gesture first so this
+        // case does not depend on the unrelated held-scrub cancellation path.
+        SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        const auto staleToolToken = clearPreviewAndStartDelayed(
+            L"tool invalidation starts an owner-qualified delayed preview");
+        controlledRestoreDelayMs_.store(0u);
+        SelectEditTool(fasticc::EditTool::Annotation);
+        check(!staleToolToken.Valid() || !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleToolToken),
+            L"switching tools retires the prior delayed preview token");
+        check(editActiveTool_ == fasticc::EditTool::Annotation,
+            L"tool invalidation leaves the requested Annotation owner active");
+        check(waitRestoreIdle(20000u),
+            L"late tool result is drained without bypassing the Restore mailbox");
+
+        // Source invalidation uses the existing OpenResolvedPath handoff and a
+        // byte-identical project-local copy. No source fixture outside the run
+        // root is touched, and a clean session means no save/discard dialog.
+        const std::filesystem::path sourceFile(sourcePath);
+        const std::filesystem::path switchedPath = sourceFile.parent_path() /
+            (L"raster-preview-source-switch-" + std::to_wstring(GetCurrentProcessId()) +
+             sourceFile.extension().wstring());
+        const bool copiedSwitchSource = CopyFileW(
+            sourcePath.c_str(), switchedPath.c_str(), TRUE) != FALSE;
+        check(copiedSwitchSource, L"source invalidation creates an isolated byte-identical fixture");
+        if (copiedSwitchSource) {
+            SelectEditTool(fasticc::EditTool::ColorAdjustment);
+            const auto staleSourceToken = clearPreviewAndStartDelayed(
+                L"source invalidation starts a delayed preview before handoff");
+            controlledRestoreDelayMs_.store(0u);
+            OpenResolvedPath(switchedPath.wstring(), std::wstring{}, sourceImage);
+            check(!staleSourceToken.Valid() || !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleSourceToken),
+                L"OpenResolvedPath retires the old source preview token");
+            check(waitBrowseSource(switchedPath.wstring(), sourceImage, 20000u),
+                L"source handoff accepts the new physical source without stale edit pixels");
+            check(waitRestoreIdle(20000u),
+                L"late source result is drained after the source handoff");
+            OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+            check(waitBrowseSource(sourcePath, sourceImage, 20000u),
+                L"source handoff returns to the original accepted physical source");
+        }
+
+        // Context invalidation: explicit workspace exit increments the runtime
+        // context and must reject a result already in flight.
+        check(EnterEditWorkspace() && FullEditorVisible(),
+            L"context invalidation re-enters the normal Full workspace");
+        const auto staleContextToken = clearPreviewAndStartDelayed(
+            L"context invalidation starts a delayed preview");
+        controlledRestoreDelayMs_.store(0u);
+        LeaveEditWorkspaceNow();
+        check(!staleContextToken.Valid() || !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleContextToken),
+            L"workspace exit retires the prior context preview token");
+        check(!editWorkspaceRuntime_.Active() && editorPresentation_ == EditorPresentation::Browse && !dirty_,
+            L"context invalidation leaves a clean browse presentation");
+        check(waitRestoreIdle(20000u),
+            L"late context result is drained after workspace exit");
+        check(waitBrowseSource(sourcePath, sourceImage, 20000u),
+            L"context exit accepts the real browse source before re-entry");
+
+        // Re-enter once more for the LastGood upload boundary and the native
+        // SaveCopy path. Both are real production owners; the malformed image
+        // is only a test payload passed to the existing presentation helper.
+        check(EnterEditWorkspace() && FullEditorVisible(),
+            L"LastGood test re-enters the normal Full workspace");
+        check(waitRestoreIdle(20000u),
+            L"final Full entry settles its asynchronous preview before LastGood capture");
+        const auto lastGoodImage = currentImage_;
+        ID2D1Bitmap* lastGoodBitmap = bitmap_;
+        const auto lastGoodPixels = lastGoodImage ? lastGoodImage->srgbPixels : std::vector<BYTE>{};
+        const std::size_t lastGoodCacheBytes = editWorkspaceRuntime_.RenderedPreviewCacheBytes();
+        check(lastGoodImage && lastGoodBitmap && lastGoodImage->width != 0u &&
+            lastGoodImage->height != 0u && !lastGoodPixels.empty(),
+            L"LastGood captures a complete CPU/GPU presentation pair");
+        if (lastGoodImage && lastGoodBitmap) {
+            auto invalidUpload = std::make_shared<DecodedImage>();
+            invalidUpload->width = lastGoodImage->width;
+            invalidUpload->height = lastGoodImage->height;
+            invalidUpload->sourceWidth = lastGoodImage->sourceWidth;
+            invalidUpload->sourceHeight = lastGoodImage->sourceHeight;
+            const bool presented = PresentEditSessionPreview(
+                invalidUpload, L"controlled-invalid-upload", false);
+            check(!presented && currentImage_ == lastGoodImage && bitmap_ == lastGoodBitmap &&
+                currentImage_->srgbPixels == lastGoodPixels &&
+                editWorkspaceRuntime_.RenderedPreviewCacheBytes() == lastGoodCacheBytes,
+                L"invalid nonempty-size/empty-pixel upload preserves LastGood CPU/GPU/cache state");
+        }
+
+        // QueueEditCommit intentionally requires a real edit obligation in some
+        // production routes. Create that obligation through the actual Exposure
+        // control before SaveCopy; do not manufacture a Session checkpoint.
+        const auto saveBaselineState = CurrentEditSessionState();
+        const auto saveBaselineHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto saveBaselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const float saveStartExposure = saveBaselineState.color.exposureEv;
+        const int saveDirection = saveStartExposure > 0.0f ? -1 : 1;
+        fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+            L"GESTURE_BEGIN id=500 qpc=" +
+            std::to_wstring(fasticc::QueryPerformanceTicks()));
+        SetFocus(exposure);
+        SendMessageW(exposure, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(0, 1));
+        SendMessageW(exposure, WM_MOUSEMOVE, MK_LBUTTON,
+            MAKELPARAM(saveDirection * 8, 1));
+        SendMessageW(exposure, WM_LBUTTONUP, 0,
+            MAKELPARAM(saveDirection * 8, 1));
+        const bool saveSetupCheckpoint =
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == saveBaselineHistory + 1u &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != saveBaselineNode && dirty_ &&
+            CurrentEditSessionState().color.exposureEv != saveBaselineState.color.exposureEv;
+        check(saveSetupCheckpoint,
+            L"actual Exposure control creates the SaveCopy checkpoint");
+        fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+            L"GESTURE_AFTER_UP id=500 qpc=" +
+            std::to_wstring(fasticc::QueryPerformanceTicks()));
+        check(waitRestoreIdle(20000u),
+            L"SaveCopy setup preview settles through the normal async owner");
+
+        // Reuse the production QueueEditCommit/RecipeSave completion path used
+        // by the existing full-quality save test. SaveCopy is non-destructive,
+        // and the worker must reopen the source dimensions rather than writing
+        // the bounded viewport proxy.
+        controlledRestoreSaveResult_.reset();
+        controlledRestoreCaptureSave_ = true;
+        auto saveRequest = fasticc::EditCommitRequest::SaveCopy();
+        saveRequest.notifyUser = false;
+        const bool saveQueued = QueueEditCommit(saveRequest);
+        check(saveQueued, L"raster preview test queues the production full-quality SaveCopy");
+        std::unique_ptr<RecipeSaveAsyncResult> saveCompletion;
+        const ULONGLONG saveDeadline = GetTickCount64() + 30000u;
+        while (!saveCompletion && GetTickCount64() < saveDeadline) {
+            if (controlledRestoreSaveResult_) {
+                saveCompletion = std::move(controlledRestoreSaveResult_);
+            } else {
+                saveCompletion = recipeSaveMailbox_.TakeOldest();
+            }
+            if (saveCompletion) break;
+            pumpEditorMessages();
+            Sleep(5u);
+        }
+        controlledRestoreCaptureSave_ = false;
+        check(saveCompletion != nullptr, L"full-quality SaveCopy delivers a terminal result");
+        bool saveCommitted = false;
+        if (saveCompletion) {
+            const auto outputPath = saveCompletion->outputPath;
+            saveCommitted = saveCompletion->diskSaved && saveCompletion->diskSaveAttempted;
+            const bool fullResolution = saveCompletion->rendered && original &&
+                saveCompletion->rendered->width == original->sourceWidth &&
+                saveCompletion->rendered->height == original->sourceHeight;
+            const bool verified = saveCompletion->diskSaved && saveCompletion->diskSaveAttempted &&
+                !outputPath.empty() && saveCompletion->rendered &&
+                VerifySavedImageFile(outputPath, saveCompletion->rendered->width,
+                    saveCompletion->rendered->height,
+                    HasMeaningfulAlpha(*saveCompletion->rendered), nullptr, wicFactory_);
+            check(verified && fullResolution,
+                L"production SaveCopy publishes a verified full-resolution sample result");
+            HandleRecipeSaveReady(saveCompletion.release());
+        }
+
+        // SaveCopy marks the submitted snapshot as saved but intentionally
+        // retains the edit history. Undo must therefore restore the state that
+        // existed before the save setup; a successful copy leaves that restored
+        // state dirty relative to the saved-copy snapshot, while a failed copy
+        // leaves the original clean boundary intact.
+        UndoEditSessionState();
+        check(HistoryEquivalent(saveBaselineState, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == saveBaselineHistory &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == saveBaselineNode &&
+            dirty_ == saveCommitted &&
+            editWorkspaceRuntime_.Session().HasUnsavedChanges() == saveCommitted,
+            L"final SaveCopy Undo restores the prior state and its actual dirty boundary");
+        check(waitRestoreIdle(20000u),
+            L"final SaveCopy Undo result settles through the normal async owner");
+        fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+            L"GESTURE_SETTLED id=500 qpc=" +
+            std::to_wstring(fasticc::QueryPerformanceTicks()));
+        controlledRestoreDelayMs_.store(0u);
+        if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+        OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+        check(waitBrowseSource(sourcePath, sourceImage, 20000u),
+            L"raster preview test restores the original accepted clean browse source");
+        fasticc::AppendDiagnosticLog(L"RASTER_PREVIEW_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures) +
+            L" checks=" + std::to_wstring(checks));
+        return failures;
+    }
+
     int RunControlledRestoreProductionTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
         int failures = 0;
@@ -3611,14 +4298,15 @@
         SetEditorParameterValue(EditorParameterKind::AutoStrength, 40.0f);
         check(editWorkspaceRuntime_.Session().Checkpoint(L"Restore strength 40"),
             L"slider change creates one semantic history entry");
-        check(restorePreviewMisses_ == missesBeforeSlider && !editWorkspaceRuntime_.RestoreRequestActive() &&
+        check(RefreshEditSessionPreview() && waitRestore() &&
+            restorePreviewMisses_ == missesBeforeSlider && !editWorkspaceRuntime_.RestoreRequestActive() &&
             currentImage_ && currentImage_->srgbPixels != successPixels,
             L"slider revisit composes canonical artifact without another SDK miss");
         check(editWorkspaceRuntime_.Session().Undo(), L"production session Undo restores previous intent");
         // Keep the old GPU resident under the same semantic key while a new
         // CPU payload is composed, exercising the exact payload binding.
         editWorkspaceRuntime_.ClearRenderedPreviewCache();
-        check(RefreshEditSessionPreview() && restorePreviewMisses_ == missesBeforeSlider &&
+        check(RefreshEditSessionPreview() && waitRestore() && restorePreviewMisses_ == missesBeforeSlider &&
             currentImage_ && currentImage_->srgbPixels == successPixels,
             L"Undo artifact revisit is pixel-stable without SDK analysis");
         fasticc::GpuFrameEntry rebound{};
@@ -3628,7 +4316,7 @@
             L"same-key GPU revisit replaces the stale resident with the new exact CPU payload");
         check(editWorkspaceRuntime_.Session().Redo(), L"production session Redo restores slider intent");
         dropPreview();
-        check(RefreshEditSessionPreview() && restorePreviewMisses_ == missesBeforeSlider,
+        check(RefreshEditSessionPreview() && waitRestore() && restorePreviewMisses_ == missesBeforeSlider,
             L"Redo artifact revisit stays on the production compose path");
 
         // Byte-pressure trimming intentionally retains the most recent entry.
@@ -4260,7 +4948,6 @@
         const auto nextIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(nextPath));
         const auto lastIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(lastPath));
         const auto sequence001Index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(sequence001Path));
-        const auto sequence002Index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(sequence002Path));
         const auto indexMatches = [&](const std::optional<std::size_t>& index,
                                       const std::wstring& path) {
             return index && *index < files_.size() && SamePath(files_[*index], path);

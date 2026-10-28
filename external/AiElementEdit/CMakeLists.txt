@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerAiElementEdit STATIC
+    ../../src/diagnostics.cpp
     ../../src/file_commit_transaction.cpp
     ../../src/file_identity.cpp
     ../../src/path_utils.cpp
@@ -40,7 +41,7 @@ endif()
 target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32 advapi32)
 
 if(WIN32)
-    add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp
+    add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp ../../src/diagnostics.cpp
         ../../src/file_commit_transaction.cpp ../../src/file_identity.cpp ../../src/path_utils.cpp)
     target_compile_features(QiewerPdfWorker PRIVATE cxx_std_20)
     target_include_directories(QiewerPdfWorker PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -57,7 +58,7 @@ if(WIN32)
     endif()
     add_dependencies(QiewerAiElementEdit QiewerPdfWorker)
 
-    add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp
+    add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp ../../src/diagnostics.cpp
         ../../src/file_commit_transaction.cpp ../../src/file_identity.cpp ../../src/path_utils.cpp)
     target_compile_features(QiewerPdfWorkerSmokeTests PRIVATE cxx_std_20)
     target_include_directories(QiewerPdfWorkerSmokeTests PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")

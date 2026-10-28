@@ -1,5 +1,6 @@
 #include "pdf_worker_client_win.h"
 #include "../file_identity.h"
+#include "../diagnostics.h"
 
 #ifdef _WIN32
 
@@ -20,6 +21,21 @@ namespace {
 constexpr DWORD kPollMilliseconds = 15u;
 constexpr ULONGLONG kResponseTimeoutMilliseconds = 30000u;
 constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
+
+std::int64_t PdfClientPhaseQueryPerformanceTicks() noexcept {
+    LARGE_INTEGER value{};
+    return QueryPerformanceCounter(&value) ? value.QuadPart : 0;
+}
+
+double PdfClientPhaseMilliseconds(std::int64_t started, std::int64_t finished) noexcept {
+    if (started == 0 || finished == 0 || finished < started) return 0.0;
+    static const double frequency = []() noexcept {
+        LARGE_INTEGER value{};
+        return QueryPerformanceFrequency(&value) && value.QuadPart > 0
+            ? static_cast<double>(value.QuadPart) : 1.0;
+    }();
+    return static_cast<double>(finished - started) * 1000.0 / frequency;
+}
 
 bool DecodeExportIdentity(
     const ExportIdentityPayload& wire, FileIdentityRecord& identity) noexcept {
@@ -445,6 +461,7 @@ bool PdfWorkerClient::AdoptResourceLocked(
 
     const HANDLE source = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(lease.handleValue));
     HANDLE localRaw = nullptr;
+    resourceTransferAttempts_.fetch_add(1u, std::memory_order_relaxed);
     if (!DuplicateHandle(
             process_.Get(), source, GetCurrentProcess(), &localRaw,
             0u, FALSE, DUPLICATE_SAME_ACCESS) || localRaw == nullptr) {
@@ -662,13 +679,34 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     payload.value = maximumEdge;
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::RenderPreview, generation, payload, path, id, error, probe)) {
+    const bool trace = fasticc::VerboseDiagnosticsEnabled();
+    const std::int64_t requestStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    const bool requestSent = SendPathLocked(
+        MessageType::RenderPreview, generation, payload, path, id, error, probe);
+    const std::int64_t requestDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (!requestSent) {
+        if (trace) {
+            const double requestRoundtripMs = PdfClientPhaseMilliseconds(requestStarted, requestDone);
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=client_roundtrip pageZero=" + std::to_wstring(pageIndex) +
+                L" width=0 height=0 bytes=0 requestRoundtripMs=" +
+                std::to_wstring(requestRoundtripMs) + L" ok=0");
+        }
         const bool cancelled = error == L"已取消";
         ResetWorkerLocked();
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    const bool headerRead = ReadHeader(responseRead_.Get(), header, generation, probe, error);
+    const std::int64_t headerDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (!headerRead) {
+        if (trace) {
+            const double requestRoundtripMs = PdfClientPhaseMilliseconds(requestStarted, headerDone);
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=client_roundtrip pageZero=" + std::to_wstring(pageIndex) +
+                L" width=0 height=0 bytes=0 requestRoundtripMs=" +
+                std::to_wstring(requestRoundtripMs) + L" ok=0");
+        }
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
@@ -679,8 +717,27 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
         return CallStatus::TransportFailed;
     }
     SurfaceReadyPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    const bool payloadRead = ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error);
+    const std::int64_t responseDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (!payloadRead) {
+        if (trace) {
+            const double requestRoundtripMs = PdfClientPhaseMilliseconds(requestStarted, responseDone);
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=client_roundtrip pageZero=" + std::to_wstring(pageIndex) +
+                L" width=0 height=0 bytes=0 requestRoundtripMs=" +
+                std::to_wstring(requestRoundtripMs) + L" ok=0");
+        }
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    if (trace) {
+        const double requestRoundtripMs = PdfClientPhaseMilliseconds(requestStarted, responseDone);
+        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+            L"phase=client_roundtrip pageZero=" + std::to_wstring(pageIndex) +
+            L" width=" + std::to_wstring(result.width) +
+            L" height=" + std::to_wstring(result.height) +
+            L" bytes=" + std::to_wstring(result.lease.byteSize) +
+            L" requestRoundtripMs=" +
+                std::to_wstring(requestRoundtripMs) + L" ok=1");
     }
     const std::uint64_t expectedStride = static_cast<std::uint64_t>(result.width) * 4u;
     const std::uint64_t expectedBytes = static_cast<std::uint64_t>(result.rowStrideBytes) * result.height;
@@ -704,10 +761,31 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
         return CallStatus::TransportFailed;
     }
     CpuSharedSurface shared;
-    if (!AdoptResourceLocked(header, result.lease, shared, error)) {
+    const std::int64_t mappingStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    const bool resourceAdopted = AdoptResourceLocked(header, result.lease, shared, error);
+    const std::int64_t mappingDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (!resourceAdopted) {
+        if (trace) {
+            const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, mappingDone);
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
+                L" width=" + std::to_wstring(result.width) +
+                L" height=" + std::to_wstring(result.height) +
+                L" bytes=" + std::to_wstring(result.lease.byteSize) +
+                L" mappingMs=" + std::to_wstring(mappingMs) + L" ok=0");
+        }
         std::wstring releaseError;
         if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
         return CallStatus::TransportFailed;
+    }
+    if (trace) {
+        const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, mappingDone);
+        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+            L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
+            L" width=" + std::to_wstring(result.width) +
+            L" height=" + std::to_wstring(result.height) +
+            L" bytes=" + std::to_wstring(result.lease.byteSize) +
+            L" mappingMs=" + std::to_wstring(mappingMs) + L" ok=1");
     }
     auto decoded = std::make_shared<DecodedImage>();
     decoded->width = result.width;
@@ -716,8 +794,19 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     decoded->sourceHeight = result.height;
     decoded->maximumDecodedEdge = std::max(result.width, result.height);
     decoded->displayProxy = true;
+    const std::int64_t hostCopyStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
     decoded->srgbPixels.resize(static_cast<std::size_t>(result.lease.byteSize));
     std::memcpy(decoded->srgbPixels.data(), shared.Data(), decoded->srgbPixels.size());
+    const std::int64_t hostCopyDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (trace) {
+        const double hostCopyMs = PdfClientPhaseMilliseconds(hostCopyStarted, hostCopyDone);
+        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+            L"phase=client_hostcopy pageZero=" + std::to_wstring(pageIndex) +
+            L" width=" + std::to_wstring(result.width) +
+            L" height=" + std::to_wstring(result.height) +
+            L" bytes=" + std::to_wstring(result.lease.byteSize) +
+            L" hostCopyMs=" + std::to_wstring(hostCopyMs) + L" ok=1");
+    }
     std::wstring releaseError;
     if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
     image = std::move(decoded);
@@ -1219,6 +1308,10 @@ std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept {
     return static_cast<std::uint32_t>(processId_);
 }
 
+std::uint64_t PdfWorkerClient::ResourceTransferAttemptsForTest() const noexcept {
+    return resourceTransferAttempts_.load(std::memory_order_relaxed);
+}
+
 void PdfWorkerClient::Shutdown() noexcept {
     std::lock_guard<std::mutex> lock(ioMutex_);
     if (WorkerAliveLocked() && commandWrite_) {
@@ -1243,5 +1336,6 @@ PdfWorkerClient& PdfWorkerClient::Shared() noexcept {
 }
 PdfWorkerClient::~PdfWorkerClient() = default;
 std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept { return 0u; }
+std::uint64_t PdfWorkerClient::ResourceTransferAttemptsForTest() const noexcept { return 0u; }
 }
 #endif

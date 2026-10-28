@@ -1252,6 +1252,34 @@ void TestThreadPoolPriority() {
     CHECK(CurrentTaskPriority() == TaskPriority::Normal);
 }
 
+void TestThreadPoolExceptionPropagation() {
+    using namespace fasticc;
+    ThreadPool pool(1u);
+    auto throwing = pool.Submit([]() -> int {
+        throw std::runtime_error("thread-pool callable failure");
+    });
+
+    bool observed = false;
+    try {
+        (void)throwing.get();
+    } catch (const std::runtime_error& error) {
+        observed = std::string(error.what()) == "thread-pool callable failure";
+    } catch (...) {
+        observed = false;
+    }
+    CHECK(observed);
+
+    // packaged_task captures the callable exception in the first future; the
+    // worker itself must remain usable for a later task.
+    std::atomic<bool> nextRan{false};
+    auto next = pool.Submit([&]() {
+        nextRan.store(true, std::memory_order_release);
+        return 17;
+    });
+    CHECK(next.get() == 17);
+    CHECK(nextRan.load(std::memory_order_acquire));
+}
+
 
 void TestParallelForNestedStarvation() {
     using namespace fasticc;
@@ -1930,6 +1958,33 @@ void TestRequestedSplitImage() {
 }
 
 
+void TestGestureProxyReuseAndVisibleRegion() {
+    using namespace fasticc;
+    auto source = std::make_shared<DecodedImage>();
+    source->width = source->sourceWidth = 1024u;
+    source->height = source->sourceHeight = 768u;
+    source->srgbPixels.resize(1024u * 768u * 4u);
+    for (std::size_t i = 0u; i < source->srgbPixels.size(); ++i)
+        source->srgbPixels[i] = static_cast<BYTE>((i * 37u + i / 1024u) % 256u);
+    const PreviewRegion roi{213u, 147u, 319u, 203u};
+    InteractionPreviewInput input(source, roi, 319u);
+    CHECK(!input.Resolve([] { return true; }));
+    const auto first = input.Resolve({});
+    CHECK(first && first->width == roi.width && first->height == roi.height);
+    CHECK(first->displayPixels.empty() && first->sourceWidth == source->sourceWidth);
+    for (std::uint32_t y = 0; y < roi.height; ++y) {
+        const auto begin = source->srgbPixels.begin() + ((roi.y + y) * source->width + roi.x) * 4u;
+        CHECK(std::equal(begin, begin + roi.width * 4u, first->srgbPixels.begin() + y * roi.width * 4u));
+    }
+    for (unsigned request = 0u; request < 200u; ++request) CHECK(input.Resolve({}) == first);
+    CHECK(!input.Resolve([] { return true; }));
+    CHECK(input.Resolve({}) == first);
+    CHECK(!BuildPreviewRegionProxy(*source, {1000u, 0u, 100u, 100u}, 100u));
+    const auto small = BuildPreviewRegionProxy(*source, roi, 160u);
+    CHECK(small && small->width == 160u && small->height < roi.height);
+    CHECK(source->width == 1024u && source->height == 768u && source->displayPixels.empty());
+}
+
 void TestPreviewProxyAndRecipe() {
     using namespace fasticc;
     CHECK(ResolvePreviewProxyEdge(8000u, 6000u, 1800u, 1200u) == 1800u);
@@ -1962,6 +2017,78 @@ void TestPreviewProxyAndRecipe() {
     CHECK(proxyWithDisplay != nullptr);
     CHECK(proxyWithDisplay->displayPixels == proxyWithDisplay->srgbPixels);
     CHECK(BuildPreviewProxy(source, 100u, []() { return true; }) == nullptr);
+
+    // A monitor/display-only payload is a presentation fallback, never an
+    // editing Working source. Explicit display production may retain it, but
+    // it must not be promoted into srgbPixels or relabelled as Working.
+    DecodedImage displayOnly;
+    displayOnly.width = 2u;
+    displayOnly.height = 1u;
+    displayOnly.sourceWidth = 8u;
+    displayOnly.sourceHeight = 4u;
+    displayOnly.displayPixels = {11u, 22u, 33u, 44u, 55u, 66u, 77u, 88u};
+    displayOnly.displayColor = {ColorState::DisplayPrepared, ColorEncoding::DisplayEncoded,
+        {ColorProfileKind::Monitor, "test-monitor"}};
+    CHECK(BuildPreviewProxy(displayOnly, 2u) == nullptr);
+    auto displayOnlyProxy = BuildPreviewProxy(displayOnly, 2u, {}, true);
+    CHECK(displayOnlyProxy != nullptr && displayOnlyProxy->srgbPixels.empty());
+    CHECK(displayOnlyProxy->displayPixels == displayOnly.displayPixels);
+    CHECK(displayOnlyProxy->displayColor.state == ColorState::DisplayPrepared);
+    CHECK(displayOnlyProxy->displayColor.encoding == ColorEncoding::DisplayEncoded);
+    CHECK(displayOnlyProxy->displayColor.profile.kind == ColorProfileKind::Monitor);
+    CHECK(displayOnlyProxy->displayColor.profile.identity == "test-monitor");
+    CHECK(displayOnlyProxy->sourceWidth == 8u && displayOnlyProxy->sourceHeight == 4u);
+
+    // Working and display streams are independently resized; a prepared
+    // display fallback must not overwrite the sRGB/Working edit stream.
+    DecodedImage dual = source;
+    dual.displayPixels.assign(dual.srgbPixels.size(), 7u);
+    dual.displayColor = {ColorState::DisplayPrepared, ColorEncoding::DisplayEncoded,
+        {ColorProfileKind::Monitor, "dual-monitor"}};
+    auto dualProxy = BuildPreviewProxy(dual, 100u, {}, true);
+    CHECK(dualProxy != nullptr && !dualProxy->srgbPixels.empty() &&
+        dualProxy->displayPixels != dualProxy->srgbPixels);
+    CHECK(dualProxy->displayColor.state == ColorState::DisplayPrepared);
+    CHECK(dualProxy->displayColor.profile.identity == "dual-monitor");
+
+    // Preserve source/proxy provenance and premultiplied BGRA invariants while
+    // downscaling an alpha-bearing Working payload.
+    DecodedImage provenance = source;
+    provenance.sourceCmyk = true;
+    provenance.fromRawPreview = true;
+    provenance.fromPsdPreview = true;
+    provenance.sequenceProxy = true;
+    provenance.progressiveDraft = true;
+    provenance.firstFrameOnly = true;
+    provenance.animationSource = true;
+    provenance.usedEmbeddedIcc = true;
+    provenance.ignoredBrokenIcc = true;
+    provenance.outputWidth = 123u;
+    provenance.outputHeight = 77u;
+    provenance.editPreview = true;
+    provenance.recipeRevision = 19u;
+    provenance.srgbPixels.resize(static_cast<std::size_t>(provenance.width) * provenance.height * 4u);
+    for (std::size_t offset = 0u; offset < provenance.srgbPixels.size(); offset += 4u) {
+        const BYTE alpha = static_cast<BYTE>(64u + ((offset / 4u) % 4u) * 48u);
+        provenance.srgbPixels[offset + 0u] = static_cast<BYTE>(alpha / 2u);
+        provenance.srgbPixels[offset + 1u] = static_cast<BYTE>(alpha / 3u);
+        provenance.srgbPixels[offset + 2u] = static_cast<BYTE>(alpha / 4u);
+        provenance.srgbPixels[offset + 3u] = alpha;
+    }
+    auto provenanceProxy = BuildPreviewProxy(provenance, 100u);
+    CHECK(provenanceProxy != nullptr && provenanceProxy->sourceCmyk &&
+        provenanceProxy->fromRawPreview && provenanceProxy->fromPsdPreview &&
+        provenanceProxy->sequenceProxy && provenanceProxy->progressiveDraft &&
+        provenanceProxy->firstFrameOnly && provenanceProxy->animationSource &&
+        provenanceProxy->usedEmbeddedIcc && provenanceProxy->ignoredBrokenIcc &&
+        provenanceProxy->outputWidth == 123u && provenanceProxy->outputHeight == 77u &&
+        provenanceProxy->editPreview && provenanceProxy->recipeRevision == 19u);
+    for (std::size_t offset = 0u; offset + 3u < provenanceProxy->srgbPixels.size(); offset += 4u) {
+        const BYTE alpha = provenanceProxy->srgbPixels[offset + 3u];
+        CHECK(provenanceProxy->srgbPixels[offset + 0u] <= alpha &&
+            provenanceProxy->srgbPixels[offset + 1u] <= alpha &&
+            provenanceProxy->srgbPixels[offset + 2u] <= alpha);
+    }
 
     DecodedImage small = MakeGradientImage(32u, 24u);
     small.animationSrgbFrames = {small.srgbPixels, small.srgbPixels};
@@ -3111,10 +3238,12 @@ int main() {
     TestFastJpegDecoder();
     TestRequestedSplitImage();
     TestThreadPoolPriority();
+    TestThreadPoolExceptionPropagation();
     TestParallelForNestedStarvation();
     TestParallelForFailureInjection();
     TestStage4ParallelAlgorithmEvidence();
     TestStage4ParallelSizingEvidence();
+    TestGestureProxyReuseAndVisibleRegion();
     TestPreviewProxyAndRecipe();
     TestSplitRuntime();
     TestOklchBlackWhitePreview();

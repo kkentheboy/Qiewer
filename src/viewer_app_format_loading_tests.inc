@@ -989,6 +989,136 @@ int RunControlledNativeNavigationTests() {
             L"real RAW upgrades from embedded viewport to full developed pixels");
     }
     CancelPendingFullUpgrade();
+    if (GetEnvironmentVariableW(L"QIEWER_TEST_QUALITY_UPLOAD", nullptr, 0u) != 0u) {
+        std::shared_ptr<DecodedImage> native;
+        check(SUCCEEDED(DecodePath(wicFactory_, path, monitorProfilePath_, native)) && native &&
+            static_cast<std::uint64_t>(native->width) * native->height * 4ull >= 32ull * 1024ull * 1024ull,
+            L"real source provides an oversized native payload");
+        if (!native) return failures + 1;
+        const auto oldImage = currentImage_;
+        const auto oldBitmap = bitmap_;
+        const auto generation = imageLoad_.CurrentGeneration();
+        const auto foregroundOwner = imageLoad_.ForegroundPresentationOwnerTicket();
+        fitMode_ = false; actualZoom_ = 1.0f; zoomTarget_ = actualZoom_;
+        const auto makeQuality = [&]() {
+            auto result = std::make_unique<AsyncLoadResult>();
+            result->path = path; result->generation = generation;
+            result->contentRevision = contentMutationRevision_;
+            result->backgroundUpgrade = true;
+            result->upgradeEpoch = imageLoad_.CurrentUpgradeEpoch();
+            result->identity = displayedSourceIdentity_;
+            result->image = native; result->result = S_OK;
+            result->stableCommitApproved = true;
+            result->ticket = viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Upgrade,
+                ToLower(std::filesystem::path(path).lexically_normal().wstring()));
+            return result;
+        };
+        const auto beginQuality = [&]() {
+            const bool started = CommitZoomDetailUpgradeAtomic(makeQuality());
+            KillTimer(hwnd_, kCooperativePresentationTimerId);
+            check(started && pendingForeground_.qualityResult && pendingForeground_.stagingBitmap,
+                L"quality enters the existing cooperative presentation slot");
+            check(bitmap_ == oldBitmap && currentImage_ == oldImage &&
+                imageLoad_.CurrentGeneration() == generation &&
+                imageLoad_.ForegroundPresentationOwnerTicket() == foregroundOwner,
+                L"partial upload retains complete frame and original generation/foreground lease");
+            return started && pendingForeground_.qualityResult;
+        };
+        if (!beginQuality()) return failures + 1;
+        const auto row = pendingForeground_.uploadedRows;
+        StepCooperativeForegroundPresentation();
+        check(pendingForeground_.uploadedRows > row && bitmap_ == oldBitmap,
+            L"a real GPU slice advances without publishing a partial frame");
+        CancelPendingFullResolutionCommit();
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"cancellation releases staging and retains the complete frame");
+
+        if (!beginQuality()) return failures + 1;
+        controlledCooperativeUploadFailure_ = true;
+        StepCooperativeForegroundPresentation();
+        controlledCooperativeUploadFailure_ = false;
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"copy failure retains LastGood without a blocking whole-image retry");
+
+        if (!beginQuality()) return failures + 1;
+        imageLoad_.AdvanceUpgradeEpoch();
+        StepCooperativeForegroundPresentation();
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"an obsolete upgrade epoch cannot publish staged pixels");
+
+        if (!beginQuality()) return failures + 1;
+        pendingForeground_.qualityResult->contentRevision += 1u;
+        StepCooperativeForegroundPresentation();
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"a mismatched content revision cannot publish staged pixels");
+
+        if (!beginQuality()) return failures + 1;
+        pendingForeground_.monitorProfile += L".obsolete-test-context";
+        StepCooperativeForegroundPresentation();
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"a stale display context releases its partial GPU resource");
+
+        if (!beginQuality()) return failures + 1;
+        const auto originalMode = workspaceMode_;
+        workspaceMode_ = WorkspaceMode::CompressionCompare;
+        StepCooperativeForegroundPresentation();
+        workspaceMode_ = originalMode;
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"leaving ordinary browse retires the partial quality presentation");
+
+        if (!beginQuality()) return failures + 1;
+        SafeRelease(pendingForeground_.stagingBitmap);
+        StepCooperativeForegroundPresentation();
+        check(!pendingForeground_.active && bitmap_ == oldBitmap,
+            L"a lost staging resource cannot replace the complete frame");
+
+        if (!beginQuality()) return failures + 1;
+        RECT client{}; GetClientRect(hwnd_, &client);
+        POINT anchor{client.right / 2, client.bottom / 2}; ClientToScreen(hwnd_, &anchor);
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA),
+            MAKELPARAM(anchor.x, anchor.y));
+        check(zoomAnimating_ && pendingForeground_.qualityResult && bitmap_ == oldBitmap,
+            L"real wheel input is admitted while quality pixels are being uploaded");
+        for (unsigned turn = 0; pendingForeground_.active &&
+            pendingForeground_.uploadedRows < pendingForeground_.totalRows && turn < 128u; ++turn)
+            StepCooperativeForegroundPresentation();
+        check(pendingForeground_.qualityResult &&
+            pendingForeground_.uploadedRows == pendingForeground_.totalRows && bitmap_ == oldBitmap,
+            L"a complete upload still waits while the view is moving");
+        check(waitFor([&]() { return !zoomAnimating_; }, 3000u),
+            L"the production wheel animation completes");
+        const auto beforeCommit = DestinationRect();
+        const auto beforeAnchor = zoomAnchorImage_;
+        const auto beforeScale = actualZoom_;
+        const float resolutionRatio = oldImage->displayProxy
+            ? static_cast<float>(oldImage->width) / native->width : 1.0f;
+        const auto settled = GetTickCount64();
+        MarkFullResolutionViewInteraction();
+        TryCommitPendingFullResolutionIfStable();
+        check(bitmap_ == oldBitmap && pendingForeground_.qualityResult,
+            L"the full 200ms stable window is retained after the last interaction");
+        check(waitFor([&]() { return !pendingForeground_.qualityResult; }, 3000u) &&
+            currentImage_ == native && bitmap_ != oldBitmap && GetTickCount64() - settled >= 200u,
+            L"only the complete current bitmap is published after stable view qualification");
+        const auto afterCommit = DestinationRect();
+        // A bounded proxy rounds its integer height. Preserve width and centre
+        // while the completed native frame supplies its exact source aspect.
+        const float expectedHeight = (beforeCommit.right - beforeCommit.left) * native->height / native->width;
+        check(std::fabs((beforeCommit.left + beforeCommit.right) - (afterCommit.left + afterCommit.right)) < 0.1f &&
+            std::fabs((beforeCommit.top + beforeCommit.bottom) - (afterCommit.top + afterCommit.bottom)) < 0.1f &&
+            std::fabs((beforeCommit.right - beforeCommit.left) - (afterCommit.right - afterCommit.left)) < 0.1f &&
+            std::fabs((afterCommit.bottom - afterCommit.top) - expectedHeight) < 0.1f &&
+            std::fabs(actualZoom_ - beforeScale * resolutionRatio) < 0.0001f &&
+            std::fabs(zoomAnchorImage_.x - beforeAnchor.x / resolutionRatio) < 0.01f &&
+            std::fabs(zoomAnchorImage_.y - beforeAnchor.y / resolutionRatio) < 0.01f,
+            L"final replacement preserves scale, center and anchor");
+        check(imageLoad_.CurrentGeneration() == generation &&
+            imageLoad_.ForegroundPresentationOwnerTicket() == foregroundOwner,
+            L"quality completion never acquires another generation or foreground lease");
+        fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST", L"COMPLETE quality-upload failures=" +
+            std::to_wstring(failures));
+        return failures;
+    }
     const auto payload=currentImage_;const auto bitmap=bitmap_;
     const auto generation=imageLoad_.CurrentGeneration();
     const auto ticket=viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Upgrade,

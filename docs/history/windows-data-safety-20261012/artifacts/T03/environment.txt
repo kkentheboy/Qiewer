@@ -1,9 +1,0 @@
-OS: Windows 11 Version 10.0.26200.0 (x64)
-Compiler: Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35228 for x64 (MSVC 2022 v17.14.37)
-Filesystem: NTFS (C:\Users\Ken\AppData\Local\Temp\)
-Volume Serial: 6A9F268A
-Git Branch: codex/navigation-150ms
-Git HEAD: 6b704edba4982076745faf8ae723a4e6681b637e
-Baseline SHA: ea1d322584ff3cbe82599bb4e8dfc22a1509f56f
-Execution Level: Win32 native test harness linking production build/external/PsdQuickEdit/QiewerPsdQuickEdit.lib
-Privilege: Non-elevated standard user

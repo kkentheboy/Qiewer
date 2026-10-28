@@ -43,9 +43,10 @@ bool IsChineseClosingPunctuation(wchar_t character) noexcept {
 
 
 winrt::Windows::Media::Ocr::OcrEngine CachedWindowsOcrEngine() {
-    // Every local OCR worker joins COM's MTA.  Keeping one engine in the MTA
-    // avoids paying language/profile discovery on every request while preserving
-    // the OcrController as the single lifecycle authority.
+    // Every local OCR worker joins COM's MTA before reaching this cache.
+    // OcrEngine is an agile Windows Runtime object, so the process-local cache
+    // may be copied between worker apartments.  The per-call local copy still
+    // has to die before its ApartmentScope releases that worker's MTA.
     static std::mutex mutex;
     static winrt::Windows::Media::Ocr::OcrEngine engine{nullptr};
     std::lock_guard<std::mutex> lock(mutex);
@@ -56,35 +57,46 @@ winrt::Windows::Media::Ocr::OcrEngine CachedWindowsOcrEngine() {
 OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::atomic<bool>& cancelled) {
     OcrResult result;
     if (cancelled.load(std::memory_order_acquire)) { result.errorKind = OcrErrorKind::Cancelled; return result; }
-    bool apartmentInitialized = false;
+    struct ApartmentScope {
+        bool initialized = false;
+        ~ApartmentScope() {
+            if (initialized) winrt::uninit_apartment();
+        }
+    } scope;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        apartmentInitialized = true;
+        scope.initialized = true;
         const auto engine = CachedWindowsOcrEngine();
         if (!engine) {
             result.errorKind = OcrErrorKind::LocalLanguageUnavailable;
             result.errorMessage = L"Windows OCR 没有可用的识别语言，请在 Windows 语言设置中安装 OCR 语言组件。";
-            winrt::uninit_apartment();
             return result;
         }
         const auto file = winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(imagePath).get();
-        if (cancelled.load(std::memory_order_acquire)) { result.errorKind = OcrErrorKind::Cancelled; winrt::uninit_apartment(); return result; }
+        if (cancelled.load(std::memory_order_acquire)) { result.errorKind = OcrErrorKind::Cancelled; return result; }
         const auto stream = file.OpenAsync(winrt::Windows::Storage::FileAccessMode::Read).get();
         const auto decoder = winrt::Windows::Graphics::Imaging::BitmapDecoder::CreateAsync(stream).get();
         const auto bitmap = decoder.GetSoftwareBitmapAsync(
             winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8,
             winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Ignore).get();
-        if (cancelled.load(std::memory_order_acquire)) { result.errorKind = OcrErrorKind::Cancelled; winrt::uninit_apartment(); return result; }
+        if (cancelled.load(std::memory_order_acquire)) { result.errorKind = OcrErrorKind::Cancelled; return result; }
 
         auto recognition = engine.RecognizeAsync(bitmap);
         while (recognition.Status() == winrt::Windows::Foundation::AsyncStatus::Started) {
             if (cancelled.load(std::memory_order_acquire)) {
                 recognition.Cancel();
+                // Cancel() is cooperative and does not promise a bounded
+                // terminal transition. Do not add another wait here. Local
+                // WinRT wrappers are released
+                // by normal scope unwinding before the apartment is uninitialized.
                 result.errorKind = OcrErrorKind::Cancelled;
-                winrt::uninit_apartment();
                 return result;
             }
             Sleep(8u);
+        }
+        if (cancelled.load(std::memory_order_acquire)) {
+            result.errorKind = OcrErrorKind::Cancelled;
+            return result;
         }
         const auto recognized = recognition.GetResults();
         std::wstringstream joined;
@@ -98,7 +110,6 @@ OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::at
         result.text = NormalizeOcrLineBreaks(joined.str());
         result.success = true;
         result.errorKind = OcrErrorKind::None;
-        winrt::uninit_apartment();
         return result;
     } catch (const winrt::hresult_canceled&) {
         result.errorKind = OcrErrorKind::Cancelled;
@@ -110,7 +121,6 @@ OcrResult RecognizeWindowsLocalSync(const std::wstring& imagePath, const std::at
         result.errorKind = OcrErrorKind::Internal;
         result.errorMessage = L"Windows 本地 OCR 初始化或识别失败。";
     }
-    if (apartmentInitialized) winrt::uninit_apartment();
     return result;
 }
 

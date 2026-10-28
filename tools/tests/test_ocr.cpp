@@ -19,8 +19,28 @@ namespace {
 
     using fasticc::ocr::OcrErrorKind;
     using fasticc::ocr::OcrConfigState;
+    using fasticc::ocr::OcrRequestStart;
     using fasticc::ocr::OcrResult;
 using fasticc::ocr::TencentOcrClient;
+
+struct LocalCompletion {
+    std::uint64_t requestId = 0u;
+    fasticc::ocr::OcrRequestContext context;
+    OcrResult result;
+};
+
+std::filesystem::path FindProjectImage() {
+    std::filesystem::path directory = std::filesystem::current_path();
+    for (int level = 0; level < 8; ++level) {
+        const auto candidate = directory / L"tools/test_assets/jpeg_exif/left01.jpg";
+        std::error_code error;
+        if (std::filesystem::is_regular_file(candidate, error)) return candidate;
+        const auto parent = directory.parent_path();
+        if (parent == directory) break;
+        directory = parent;
+    }
+    return {};
+}
 
 bool Check(bool condition, const char* message) {
     if (condition) return true;
@@ -67,11 +87,237 @@ OcrResult CancelAwareLocalResult(
     return result;
 }
 
+const wchar_t* OcrErrorKindName(OcrErrorKind kind) noexcept {
+    switch (kind) {
+    case OcrErrorKind::None: return L"None";
+    case OcrErrorKind::CredentialsMissing: return L"CredentialsMissing";
+    case OcrErrorKind::UnsupportedFormat: return L"UnsupportedFormat";
+    case OcrErrorKind::ImageTooLarge: return L"ImageTooLarge";
+    case OcrErrorKind::Network: return L"Network";
+    case OcrErrorKind::Timeout: return L"Timeout";
+    case OcrErrorKind::Http: return L"Http";
+    case OcrErrorKind::Signature: return L"Signature";
+    case OcrErrorKind::QuotaExceeded: return L"QuotaExceeded";
+    case OcrErrorKind::Api: return L"Api";
+    case OcrErrorKind::Cancelled: return L"Cancelled";
+    case OcrErrorKind::InvalidResponse: return L"InvalidResponse";
+    case OcrErrorKind::LocalLanguageUnavailable: return L"LocalLanguageUnavailable";
+    case OcrErrorKind::Internal: return L"Internal";
+    }
+    return L"Unknown";
+}
+
+const wchar_t* OcrRequestStartName(OcrRequestStart start) noexcept {
+    switch (start) {
+    case OcrRequestStart::Started: return L"Started";
+    case OcrRequestStart::Busy: return L"Busy";
+    case OcrRequestStart::InvalidImage: return L"InvalidImage";
+    case OcrRequestStart::UnsupportedImage: return L"UnsupportedImage";
+    case OcrRequestStart::NotConfigured: return L"NotConfigured";
+    case OcrRequestStart::Failed: return L"Failed";
+    }
+    return L"Unknown";
+}
+
+void PrintLocalCompletion(const wchar_t* label, const LocalCompletion& completion) {
+    std::wcout << L"[windows-local] " << label
+        << L" callback request=" << completion.requestId
+        << L" success=" << (completion.result.success ? L"true" : L"false")
+        << L" error=" << OcrErrorKindName(completion.result.errorKind)
+        << L" lines=" << completion.result.lines.size()
+        << L" textLength=" << completion.result.text.size();
+    if (!completion.result.errorCode.empty()) {
+        std::wcout << L" code=" << completion.result.errorCode;
+    }
+    std::wcout << L" messageLength=" << completion.result.errorMessage.size();
+    std::wcout << L"\n";
+}
+
+bool WaitForLocalCompletion(
+    std::future<LocalCompletion>& future,
+    const wchar_t* label,
+    LocalCompletion& completion,
+    std::chrono::milliseconds timeout) {
+    if (future.wait_for(timeout) != std::future_status::ready) {
+        std::wcerr << L"[windows-local] " << label << L" timeout after "
+            << timeout.count() << L"ms\n";
+        return false;
+    }
+    completion = future.get();
+    PrintLocalCompletion(label, completion);
+    return true;
+}
+
+bool CheckWindowsLocal(bool condition, const wchar_t* message) {
+    if (condition) return true;
+    std::wcerr << L"[windows-local][FAIL] " << message << L"\n";
+    return false;
+}
+
+int RunWindowsLocalMode(const std::filesystem::path& imagePath) {
+    using namespace fasticc::ocr;
+    constexpr auto kWait = std::chrono::seconds(15);
+    constexpr auto kCancelGrace = std::chrono::seconds(3);
+
+    std::error_code imageError;
+    if (imagePath.empty() || !std::filesystem::is_regular_file(imagePath, imageError)) {
+        std::wcerr << L"[windows-local] input must be an existing project-local image: "
+            << imagePath.wstring() << L"\n";
+        return 2;
+    }
+    std::wcout << L"[windows-local] image=" << imagePath.wstring() << L"\n";
+    std::wcout << L"[windows-local] engine=WindowsLocal network=false credentials=unused\n";
+
+    const OcrConfiguration configuration{OcrEngine::WindowsLocal, {}};
+    OcrController controller;
+    bool ok = true;
+    bool environmentUnavailable = false;
+
+    auto runRequest = [&](const wchar_t* label, const OcrRequestContext& context,
+        LocalCompletion& completion, std::uint64_t* requestId) {
+        auto promise = std::make_shared<std::promise<LocalCompletion>>();
+        std::future<LocalCompletion> future = promise->get_future();
+        const OcrRequestStart start = controller.Start(
+            context, configuration,
+            [promise](std::uint64_t id, OcrRequestContext callbackContext, OcrResult result) {
+                promise->set_value(LocalCompletion{
+                    id, std::move(callbackContext), std::move(result)});
+            },
+            requestId);
+        std::wcout << L"[windows-local] " << label << L" start="
+            << OcrRequestStartName(start);
+        if (requestId != nullptr) std::wcout << L" request=" << *requestId;
+        std::wcout << L"\n";
+        if (start != OcrRequestStart::Started) return false;
+        if (!WaitForLocalCompletion(future, label, completion, kWait)) {
+            controller.Cancel();
+            return WaitForLocalCompletion(future, L"cancel-after-timeout", completion, kCancelGrace);
+        }
+        return true;
+    };
+
+    LocalCompletion first;
+    std::uint64_t firstRequestId = 0u;
+    const bool firstCompleted = runRequest(
+        L"success", OcrRequestContext{imagePath.wstring(), imagePath.wstring(), 1u, false},
+        first, &firstRequestId);
+    ok &= CheckWindowsLocal(firstCompleted, L"production local OCR success request completed");
+    if (firstCompleted) {
+        const bool localUnavailable =
+            first.result.errorKind == OcrErrorKind::LocalLanguageUnavailable;
+        environmentUnavailable |= localUnavailable;
+        if (!localUnavailable) {
+            ok &= CheckWindowsLocal(
+                first.result.success && first.result.errorKind == OcrErrorKind::None,
+                L"production local OCR success request returned recognized data");
+        }
+    }
+
+    LocalCompletion repeat;
+    std::uint64_t repeatRequestId = 0u;
+    const bool repeatCompleted = runRequest(
+        L"repeat", OcrRequestContext{imagePath.wstring(), imagePath.wstring(), 2u, false},
+        repeat, &repeatRequestId);
+    ok &= CheckWindowsLocal(repeatCompleted, L"production local OCR repeat request completed");
+    if (repeatCompleted) {
+        const bool localUnavailable =
+            repeat.result.errorKind == OcrErrorKind::LocalLanguageUnavailable;
+        environmentUnavailable |= localUnavailable;
+        ok &= CheckWindowsLocal(
+            repeatRequestId != 0u && repeatRequestId != firstRequestId,
+            L"repeat request uses a new local worker/request id");
+        if (!localUnavailable) {
+            ok &= CheckWindowsLocal(
+                repeat.result.success && repeat.result.errorKind == OcrErrorKind::None,
+                L"production local OCR repeat request returned recognized data");
+        }
+    }
+
+    std::uint64_t invalidRequestId = 999u;
+    const OcrRequestStart emptyInput = controller.Start(
+        OcrRequestContext{L"", imagePath.wstring(), 3u, false}, configuration, {}, &invalidRequestId);
+    std::wcout << L"[windows-local] invalid-input start="
+        << OcrRequestStartName(emptyInput) << L" request=" << invalidRequestId << L"\n";
+    ok &= CheckWindowsLocal(
+        emptyInput == OcrRequestStart::InvalidImage && invalidRequestId == 999u,
+        L"empty input is rejected before a production worker starts");
+
+    const auto missingPath = imagePath.parent_path() /
+        (L"qiewer_missing_ocr_input_" +
+            std::to_wstring(static_cast<unsigned long>(GetCurrentProcessId())) + imagePath.extension().wstring());
+    LocalCompletion invalidPath;
+    std::uint64_t invalidPathRequestId = 0u;
+    const bool invalidPathCompleted = runRequest(
+        L"invalid-path",
+        OcrRequestContext{missingPath.wstring(), imagePath.wstring(), 4u, false},
+        invalidPath, &invalidPathRequestId);
+    ok &= CheckWindowsLocal(invalidPathCompleted, L"invalid path request completed");
+    if (invalidPathCompleted) {
+        const bool localUnavailable =
+            invalidPath.result.errorKind == OcrErrorKind::LocalLanguageUnavailable;
+        environmentUnavailable |= localUnavailable;
+        ok &= CheckWindowsLocal(
+            !invalidPath.result.success && invalidPath.result.errorKind != OcrErrorKind::None,
+            L"invalid path never reports OCR success");
+    }
+
+    LocalCompletion cancelled;
+    std::uint64_t cancelledRequestId = 0u;
+    auto cancelPromise = std::make_shared<std::promise<LocalCompletion>>();
+    std::future<LocalCompletion> cancelFuture = cancelPromise->get_future();
+    const OcrRequestStart cancelStart = controller.Start(
+        OcrRequestContext{imagePath.wstring(), imagePath.wstring(), 5u, false}, configuration,
+        [cancelPromise](std::uint64_t id, OcrRequestContext callbackContext, OcrResult result) {
+            cancelPromise->set_value(LocalCompletion{
+                id, std::move(callbackContext), std::move(result)});
+        }, &cancelledRequestId);
+    if (cancelStart == OcrRequestStart::Started) {
+        // Signal cancellation before diagnostic I/O can give a tiny image time
+        // to finish, while still using the production WinRT recognizer.
+        controller.Cancel();
+    }
+    std::wcout << L"[windows-local] cancel start=" << OcrRequestStartName(cancelStart)
+        << L" request=" << cancelledRequestId << L"\n";
+    ok &= CheckWindowsLocal(
+        cancelStart == OcrRequestStart::Started,
+        L"production local OCR cancellation request starts");
+    if (cancelStart == OcrRequestStart::Started) {
+        const bool cancelCompleted = WaitForLocalCompletion(
+            cancelFuture, L"cancel", cancelled, kWait);
+        ok &= CheckWindowsLocal(cancelCompleted, L"production local OCR cancellation completes");
+        if (cancelCompleted) {
+            const bool localUnavailable =
+                cancelled.result.errorKind == OcrErrorKind::LocalLanguageUnavailable;
+            environmentUnavailable |= localUnavailable;
+            if (!localUnavailable) {
+                ok &= CheckWindowsLocal(
+                    !cancelled.result.success && cancelled.result.errorKind == OcrErrorKind::Cancelled,
+                    L"production local OCR cancellation returns explicit cancellation");
+            }
+        }
+    }
+
+    if (environmentUnavailable) {
+        std::wcerr << L"[windows-local] SKIP: Windows OCR language component is unavailable; "
+            L"no local recognition result was counted as success\n";
+        return 77;
+    }
+    std::wcout << L"[windows-local] " << (ok ? L"PASS" : L"FAIL") << L"\n";
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool ok = true;
     using namespace fasticc::ocr;
+    if (argc > 1 && std::string(argv[1]) == "--windows-local") {
+        if (argc != 3) {
+            std::wcerr << L"usage: QiewerOcrTests --windows-local <project-image>\n";
+            return 2;
+        }
+        return RunWindowsLocalMode(std::filesystem::absolute(argv[2]).make_preferred());
+    }
     ok &= Check(NormalizeWindowsOcrSpacing(L"文 字 识 别") == L"文字识别",
         "Windows OCR compacts single separators between Han characters");
     ok &= Check(NormalizeWindowsOcrSpacing(L"中 文 ， 标 点 。 （ 测 试 ）") ==
@@ -118,7 +364,106 @@ int main(int argc, char** argv) {
         "settings reports complete OCR credentials");
 
     const OcrConfiguration localConfiguration{OcrEngine::WindowsLocal, {}};
-    const OcrRequestContext localContext{L"finite-local.jpg", L"source.jpg", 1u, false};
+    const auto projectImage = FindProjectImage();
+    ok &= Check(!projectImage.empty(),
+        "local OCR regression uses a project image fixture");
+    const std::wstring projectImagePath = projectImage.wstring();
+    const OcrRequestContext localContext{projectImagePath, L"source.jpg", 1u, false};
+    {
+        // Exercise the public controller path with a project-local image and a
+        // finite recognizer.  This is injection evidence, not Windows OCR
+        // engine evidence.
+        auto completionPromise = std::make_shared<std::promise<LocalCompletion>>();
+        auto completionFuture = completionPromise->get_future();
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = FiniteLocalResult;
+        OcrController controller(std::move(hooks));
+        const OcrRequestStart start = controller.Start(
+            localContext, localConfiguration,
+            [completionPromise](std::uint64_t requestId, OcrRequestContext context,
+                OcrResult result) {
+                completionPromise->set_value(LocalCompletion{
+                    requestId, std::move(context), std::move(result)});
+            });
+        ok &= Check(start == OcrRequestStart::Started,
+            "public local OCR success request starts");
+        const bool completed = completionFuture.wait_for(std::chrono::seconds(2)) ==
+            std::future_status::ready;
+        ok &= Check(completed, "public local OCR success request completes");
+        if (completed) {
+            const LocalCompletion completion = completionFuture.get();
+            ok &= Check(completion.requestId != 0u &&
+                    completion.context.imagePath == projectImagePath &&
+                    completion.result.success &&
+                    completion.result.errorKind == OcrErrorKind::None &&
+                    completion.result.text == L"finite local worker",
+                "public local OCR success publishes result and request context");
+        }
+    }
+    {
+        // Cancellation uses the controller's public Cancel() and waits for the
+        // injected worker's terminal callback; no WinRT or network call runs.
+        auto completionPromise = std::make_shared<std::promise<LocalCompletion>>();
+        auto completionFuture = completionPromise->get_future();
+        std::atomic<bool> recognizerEntered{false};
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = [&recognizerEntered](
+            const std::wstring& imagePath, const std::atomic<bool>& cancelled) {
+            recognizerEntered.store(true, std::memory_order_release);
+            return CancelAwareLocalResult(imagePath, cancelled);
+        };
+        OcrController controller(std::move(hooks));
+        const OcrRequestStart start = controller.Start(
+            OcrRequestContext{projectImagePath, L"source.jpg", 2u, false},
+            localConfiguration,
+            [completionPromise](std::uint64_t requestId, OcrRequestContext context,
+                OcrResult result) {
+                completionPromise->set_value(LocalCompletion{
+                    requestId, std::move(context), std::move(result)});
+            });
+        ok &= Check(start == OcrRequestStart::Started,
+            "public local OCR cancellation request starts");
+        for (int attempt = 0; attempt < 200 &&
+                !recognizerEntered.load(std::memory_order_acquire); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ok &= Check(recognizerEntered.load(std::memory_order_acquire),
+            "public local OCR cancellation reaches the worker");
+        controller.Cancel();
+        const bool completed = completionFuture.wait_for(std::chrono::seconds(2)) ==
+            std::future_status::ready;
+        ok &= Check(completed, "public local OCR cancellation completes");
+        if (completed) {
+            const LocalCompletion completion = completionFuture.get();
+            ok &= Check(completion.context.imagePath == projectImagePath &&
+                    !completion.result.success &&
+                    completion.result.errorKind == OcrErrorKind::Cancelled,
+                "public local OCR cancellation publishes terminal cancellation");
+        }
+    }
+    {
+        // Empty image input is rejected before worker registration and can be
+        // followed by a valid request on the same controller.
+        std::atomic<bool> recognizerCalled{false};
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = [&recognizerCalled](
+            const std::wstring& imagePath, const std::atomic<bool>& cancelled) {
+            recognizerCalled.store(true, std::memory_order_release);
+            return FiniteLocalResult(imagePath, cancelled);
+        };
+        OcrController controller(std::move(hooks));
+        std::atomic<bool> callbackCalled{false};
+        const OcrRequestStart invalid = controller.Start(
+            OcrRequestContext{L"", L"source.jpg", 3u, false},
+            localConfiguration,
+            [&callbackCalled](std::uint64_t, OcrRequestContext, OcrResult) {
+                callbackCalled.store(true, std::memory_order_release);
+            });
+        ok &= Check(invalid == OcrRequestStart::InvalidImage &&
+                !recognizerCalled.load(std::memory_order_acquire) &&
+                !callbackCalled.load(std::memory_order_acquire),
+            "public local OCR rejects an empty image before worker launch");
+    }
     {
         OcrController::TestingHooks hooks;
         hooks.localRecognize = FiniteLocalResult;
