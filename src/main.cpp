@@ -280,7 +280,7 @@ constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
 // Local ViewerApp transport maintenance only. This timer drains the existing
-// Split/editor mailboxes while their result owners are active; it is not a
+// owner mailboxes (including PDF pages) while requests are active; it is not a
 // scheduler or a second request owner.
 constexpr UINT_PTR kOwnerCompletionTimerId = 137;
 constexpr UINT kOwnerCompletionTimerMs = 100u;
@@ -1128,6 +1128,12 @@ struct ClipboardAsyncResult {
     std::uint64_t generation = 0u;
     std::uint64_t loadGeneration = 0u;
     std::uint64_t recipeRevision = 0u;
+    bool sessionBacked = false;
+    fasticc::DocumentId documentId{};
+    std::uint64_t contextEpoch = 0u;
+    std::uint64_t previewGeneration = 0u;
+    std::uint64_t sessionStateVersion = 0u;
+    FileIdentityRecord sourceIdentity{};
     std::wstring path;
     HRESULT result = E_FAIL;
     std::shared_ptr<DecodedImage> image;
@@ -39809,6 +39815,40 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    void RecordPdfPageTerminalFailure(std::uint64_t generation) noexcept {
+        auto recorded = pdfPageTerminalFailure_.load(std::memory_order_acquire);
+        while (recorded < generation && !pdfPageTerminalFailure_.compare_exchange_weak(
+                recorded, generation, std::memory_order_acq_rel)) {}
+    }
+
+    bool PublishPdfPageResult(std::unique_ptr<PdfAsyncResult> result,
+        const std::function<bool(std::uintptr_t)>& postOverride = {}) {
+        if (!result || shuttingDown_.load(std::memory_order_acquire) ||
+            !pdfRuntime_.Async().CanCommit(fasticc::PdfAsyncKind::PagePreview, result->ticket)) return false;
+        const auto operationGeneration = result->operationGeneration;
+        const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
+            [this, &postOverride](std::uintptr_t id) {
+                if (postOverride) return postOverride(id);
+                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                    hwnd_, kMessagePdfReady, 2u, static_cast<LPARAM>(id)) != FALSE;
+            });
+        if (publication.id == 0u) RecordPdfPageTerminalFailure(operationGeneration);
+        return publication.posted;
+    }
+
+    void HandlePdfPageTerminal(std::uint64_t operationGeneration) {
+        if (operationGeneration == 0u || !pdfRuntime_.DocumentActive() || !pdfRuntime_.PageBusy() ||
+            operationGeneration != pdfRuntime_.PageRequestGeneration()) return;
+        const auto completion = pdfRuntime_.FinishPageRequest(pdfRuntime_.PageIndex());
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::PdfAction, operationGeneration);
+        if (completion.queued) {
+            const auto request = *completion.queued;
+            RequestPdfPage(request.pageIndex, request.previewEdge, request.preserveView);
+        }
+        UpdateToolbarState();
+        InvalidateImageViewport();
+    }
+
     void RequestPdfPage(std::uint32_t pageIndex, std::uint32_t previewEdge = 2200u,
         bool preserveView = false) {
         if (!pdfRuntime_.DocumentActive() || pageIndex >= pdfRuntime_.Document().PageCount() || !pdfRuntime_.Session() || shuttingDown_.load()) return;
@@ -39845,6 +39885,7 @@ void RefreshUiFeedbackTicker() {
                 fasticc::PdfSessionRuntime::PageImageMeetsPreview(*currentImage_, previewEdge,
                     pdfRuntime_.Document().pages[pageIndex])) return;
         if (knownCurrent && pageIndex == pdfRuntime_.PageIndex() && preserveView && previewEdge <= pdfRuntime_.DisplayedPreviewEdge()) return;
+        if (!ArmOwnerCompletionTimer()) return;
         // Adjacent-page prefetch shares the previous page token. Cancel it before
         // foreground navigation so a speculative render cannot block the requested page.
         const auto pageWork = pdfRuntime_.BeginPageRequest(pageIndex);
@@ -39860,6 +39901,7 @@ void RefreshUiFeedbackTicker() {
         try {
             auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, pageIndex,
                     previewEdge, preserveView, session, cancel, openedIdentity]() {
+                try {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 auto result = std::make_unique<PdfAsyncResult>();
                 result->kind = fasticc::PdfAsyncKind::PagePreview;
@@ -39894,11 +39936,10 @@ void RefreshUiFeedbackTicker() {
                     result->identity = identityAfter;
                 }
                 if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0,
-                                reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                PublishPdfPageResult(std::move(result));
+                } catch (...) {
+                    RecordPdfPageTerminalFailure(operationGeneration);
+                }
             });
         } catch (...) {
             pdfRuntime_.AbortPageRequestStart(); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
@@ -49217,6 +49258,7 @@ void RefreshUiFeedbackTicker() {
         }
         FileCommitActivity commitActivity(activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
         if (!commitActivity.Allowed()) {
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, *expectedStaged);
             if (errorMessage) *errorMessage = L"关闭中，禁止开始新的原件提交。";
             return false;
         }
@@ -52548,6 +52590,7 @@ void RefreshUiFeedbackTicker() {
         }
         FileCommitActivity commitActivity(activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
         if (!commitActivity.Allowed()) {
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"关闭中，禁止新写盘提交。";
             return false;
         }
@@ -56229,7 +56272,11 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t estimatedPeak = nativeBytes * multiplier;
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof(memory);
-        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys == 0u) return true;
+        if (ControlledGuiValidationMode() && controlledTotalPhysBytes_ != 0u &&
+            controlledAvailablePhysBytes_ != 0u) {
+            memory.ullTotalPhys = controlledTotalPhysBytes_;
+            memory.ullAvailPhys = controlledAvailablePhysBytes_;
+        } else if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys == 0u) return true;
         const std::uint64_t reserve = std::max<std::uint64_t>(
             256ull * 1024ull * 1024ull, memory.ullTotalPhys / 16ull);
         return memory.ullAvailPhys > reserve && estimatedPeak <= memory.ullAvailPhys - reserve;
@@ -59566,7 +59613,8 @@ void StartCustomCompression() {
 
     bool OwnerCompletionTransportActive() const noexcept {
         return temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
-            pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() || pdfExportMailbox_.PendingCount() != 0u ||
+            pdfRuntime_.PageBusy() || pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() ||
+            pdfPageTerminalFailure_.load(std::memory_order_acquire) != 0u || pdfExportMailbox_.PendingCount() != 0u ||
             pdfFileActionsInFlight_.load(std::memory_order_acquire) != 0u ||
             aiPhotoshopMailbox_.PendingCount() != 0u || aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
             deletePhotoBusy_ || deletedAssetUndoBusy_ ||
@@ -59618,6 +59666,7 @@ void StartCustomCompression() {
             ShowToast(L"收藏夹导出结果无法投递；已完成文件保留，请检查目标文件夹", 3600u);
         }
         while (auto result = pdfExportMailbox_.TakeOldest()) HandlePdfReady(result.release());
+        HandlePdfPageTerminal(pdfPageTerminalFailure_.exchange(0u, std::memory_order_acq_rel));
         const auto failedPdfExport = pdfExportTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
         if (failedPdfExport != 0u && failedPdfExport == pdfRuntime_.ExportGeneration()) {
             pdfRuntime_.SetExportBusy(false);
@@ -63616,16 +63665,17 @@ void StartCustomCompression() {
         if (imageLoad_.HasPendingFullUpgrade()) {
             imageLoad_.ClearPendingFullUpgrade();
         }
-        if (!EnsureUpgradeWorkerStarted()) return;
         if (zoomDetailUpgradeInFlight_ && zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration() &&
             SamePath(zoomDetailUpgradePath_, files_[currentIndex_])) return;
 
+        // Admission may reject this demand without queueing any work. Only an
+        // accepted request owns in-flight state, so the same view can retry.
+        if (!QueueFullUpgrade(files_[currentIndex_], imageLoad_.CurrentGeneration(), 0u)) return;
         zoomDetailUpgradeInFlight_ = true;
         zoomDetailUpgradeGeneration_ = imageLoad_.CurrentGeneration();
         zoomDetailUpgradePath_ = files_[currentIndex_];
         fasticc::AppendDiagnosticLogVerbose(
             L"NATIVE_ARM", L"reason=zoom delayMs=0 path=" + zoomDetailUpgradePath_);
-        QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);
     }
 
     void CancelPendingFullUpgrade() {
@@ -63684,18 +63734,18 @@ void StartCustomCompression() {
         }
     }
 
-    void QueueFullUpgrade(const std::wstring& path, uint64_t generation, UINT maximumEdge = 0u,
+    bool QueueFullUpgrade(const std::wstring& path, uint64_t generation, UINT maximumEdge = 0u,
         bool idleDetailCache = false) {
-        if (path.empty() || generation == 0u || generation != imageLoad_.CurrentGeneration()) return;
+        if (path.empty() || generation == 0u || generation != imageLoad_.CurrentGeneration()) return false;
         if (maximumEdge == 0u && currentImage_ && SamePath(path, CurrentSourcePath()) &&
             !NativeDecodeAdmissionAvailable(path, currentImage_)) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"UPGRADE_ADMISSION", L"native decode deferred by peak-memory budget path=" + path);
-            return;
+            return false;
         }
         if (!EnsureUpgradeWorkerStarted()) {
             fasticc::AppendDiagnosticLog(L"STARTUP", L"unable to start full-resolution upgrade worker");
-            return;
+            return false;
         }
         // Every dispatched viewport upgrade supersedes the previous one even when
         // both belong to the same image/loadGeneration. This is the missing
@@ -63718,6 +63768,7 @@ void StartCustomCompression() {
         // Cancel an old synchronous read immediately; cooperative checks cover
         // JPEG scanlines/ICC/orientation and the epoch rejects any late result.
         if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
+        return true;
     }
 
     void QueueRecipePreviewUpgrade(
@@ -65840,6 +65891,8 @@ private:
 
 
     std::function<void(const std::wstring&)> controlledPreparedFileHook_;
+    std::function<void()> controlledClipboardReadyBeforePublish_;
+    std::function<bool()> controlledClipboardPublish_;
     std::vector<fasticc::FileCommitRecoveryRecord> discoveredRecoveryRecords_;
     std::mutex checkpointIdentityMutex_;
     std::unordered_map<std::wstring, UndoCheckpointOwnership> checkpointIdentities_;
@@ -65852,6 +65905,7 @@ private:
     fasticc::UiPayloadMailbox<EditorDetectionAsyncResult> editorDetectionMailbox_;
     fasticc::UiPayloadMailbox<TemporaryGroupExportAsyncResult> temporaryGroupExportMailbox_;
     fasticc::UiPayloadMailbox<PdfAsyncResult> pdfExportMailbox_;
+    std::atomic<std::uint64_t> pdfPageTerminalFailure_{0u};
     std::atomic<std::uint64_t> pdfExportTerminalFailure_{0u};
     std::atomic<std::uint64_t> pdfPhotoshopTerminalFailure_{0u};
     std::atomic<unsigned> pdfFileActionsInFlight_{0u};

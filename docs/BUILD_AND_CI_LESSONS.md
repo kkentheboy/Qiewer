@@ -176,8 +176,9 @@
 
 ## 已踩坑 17：全新 CMake cache 未登记条件测试
 
-- 当前顶层使用 `enable_testing()`，部分既有 Python 契约另以 `BUILD_TESTING AND Python3_Interpreter_FOUND` 登记；`enable_testing()` 不会定义 `BUILD_TESTING`。本地 cache 中该值为 ON，而全新 Runner configure 未传该值，导致同一候选本地 Full 156 项、CI 仅 149 项，且 CI 仍为成功。
+- 当时顶层仅使用 `enable_testing()`，部分既有 Python 契约另以 `BUILD_TESTING AND Python3_Interpreter_FOUND` 登记；`enable_testing()` 不会定义 `BUILD_TESTING`。本地 cache 中该值为 ON，而全新 Runner configure 未传该值，导致同一候选本地 Full 156 项、CI 仅 149 项，且 CI 仍为成功。
 - CI 的 Release configure 显式传入 `-DBUILD_TESTING=ON`，与本地完整验证配置一致。比较实际 CTest 名称和日志确认全部既有测试登记；不能只凭 Job 绿色推定条件测试已执行。
+- 本地干净配置随后同样复现 161/168 项差异，因此顶层现已声明默认 ON 的 `BUILD_TESTING` option，保留显式 OFF。只修 workflow 参数不能覆盖其他配置入口；修复须用新 cache 验证默认登记及显式 OFF，而非仅重用已有 ON 的 cache。
 
 ## 已踩坑 18：在服务 Runner 执行 OpenCV 图形自解包入口
 

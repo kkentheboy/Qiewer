@@ -172,6 +172,11 @@ FileCommitActivity count and its per-Viewer admission revision, also at UI deliv
 
 `DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
 
+Full-size clipboard preparation consumes that same immutable Session snapshot;
+its source and currentness rules remain in the document/resource contracts.
+PDF page completion also uses the existing Viewer completion transport, without
+moving page busy/generation authority out of PdfSessionRuntime.
+
 Unsaved quick raster edits use that same session without requiring a visible
 workspace transition. Promotion to the edit workspace preserves source, action
 history and saved-state comparison. Ordinary browse transactions that write the

@@ -239,26 +239,9 @@ exit /b 0
 :do_tests
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
-  echo [INFO] Building target %%T...
-  "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
-  if errorlevel 1 exit /b 1
-)
-for %%F in (QiewerCoreTests.exe QiewerPathUtilsTests.exe QiewerSettingsPersistenceTests.exe QiewerFileAssociationTests.exe QiewerImageDecodeTests.exe QiewerIccColorTests.exe QiewerAnimatedImageDecodeTests.exe QiewerEmbeddedPreviewDecodeTests.exe QiewerUiAsyncGateTests.exe QiewerContextPopupLayoutTests.exe QiewerToolbarLayoutTests.exe QiewerViewportGeometryTests.exe QiewerViewportInteractionRouteTests.exe QiewerSplitGeometryTests.exe QiewerOcrTests.exe QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerThumbnailRegistrationProbe.exe QiewerThumbnailProviderProbe.exe external\QiewerAdvancedPreview\QiewerPreviewPbrTests.exe external\PsdQuickEdit\QiewerPsdQuickEditTests.exe external\AiElementEdit\QiewerAiElementEditTests.exe QiewerPdfWorkerSmokeTests.exe QiewerPdfWorkerFacadeTests.exe) do (
-  if not exist "%BUILD_DIR%\%%F" (
-    echo [ERROR] Missing test/build artifact: %BUILD_DIR%\%%F
-    exit /b 1
-  )
-)
-for %%I in ("%CMAKE_EXE%") do set "CTEST_EXE=%%~dpIctest.exe"
-if not exist "%CTEST_EXE%" set "CTEST_EXE=ctest.exe"
-pushd "%BUILD_DIR%"
-"%CTEST_EXE%" --output-on-failure
-set "TEST_EXIT=!ERRORLEVEL!"
-popd
-if not "!TEST_EXIT!"=="0" exit /b !TEST_EXIT!
-echo [OK] CTest passed.
-exit /b 0
+echo [INFO] Running the unified Full validation entry...
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tools\run_validation.ps1" -Mode Full -BuildDir "%BUILD_DIR%" -Configuration "%CONFIG%"
+exit /b !ERRORLEVEL!
 
 :do_icon
 call :configure_if_needed

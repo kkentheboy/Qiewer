@@ -10,6 +10,10 @@ location and synchronization owner.
 
 Status: **Current**. Process isolation changes execution location, never business authority by itself.
 
+PDF page failed-post recovery follows the existing host mailbox/timer path
+specified in the resource/async contract. Backend workers do not clear Host
+PageBusy or launch the next page themselves.
+
 Running-image preview query/response tags extend the existing Compare worker
 window transport without changing Compare state/transfer message layouts.
 The response carries the original state identity plus a bounded sRGB rendition;

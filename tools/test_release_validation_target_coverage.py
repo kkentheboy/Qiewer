@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the Release aggregate aligned with CTest native executable tests."""
+"""Check fresh test registration, Release target coverage, and VS Code routing."""
 
 from __future__ import annotations
 
@@ -12,6 +12,21 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 CMAKE = ROOT / "CMakeLists.txt"
+VSCODE_BUILD = ROOT / "tools/vscode_build.bat"
+
+DEFAULT_TESTING_OPTION = re.compile(
+    r'\boption\s*\(\s*BUILD_TESTING\s+"[^"\r\n]*"\s+ON\s*\)',
+    re.IGNORECASE,
+)
+BUILD_TESTING_TESTS = {
+    "QiewerComparePdfSessionOwnershipContract",
+    "QiewerReleaseValidationTargetCoverageContract",
+    "QiewerPr07QiewerDocumentContract",
+    "QiewerPr08DocumentCoreContract",
+    "QiewerSequenceEditSessionOwnershipContract",
+    "QiewerModularizationV3Phase7PrefetchSchedulerContract",
+    "QiewerPackSourceContentContract",
+}
 
 
 def cmake_set_block(source: str, variable: str) -> str:
@@ -45,8 +60,62 @@ def native_ctest_targets(source: str) -> set[str]:
     }
 
 
+def guarded_test_names(source: str) -> set[str]:
+    condition = r"BUILD_TESTING\s+AND\s+Python3_Interpreter_FOUND"
+    start_pattern = re.compile(
+        rf"(?im)^\s*if\s*\(\s*{condition}\s*\)\s*$"
+    )
+    names: set[str] = set()
+    for start in start_pattern.finditer(source):
+        end = re.search(r"(?im)^\s*endif\s*\(\s*\)\s*$", source[start.end():])
+        if not end:
+            raise AssertionError("BUILD_TESTING CMake guard has no matching endif()")
+        body = source[start.end():start.end() + end.start()]
+        names.update(re.findall(r"(?im)^\s*add_test\s*\(\s*NAME\s+([A-Za-z0-9_]+)", body))
+    return names
+
+
+def check_fresh_testing_configuration(source: str) -> None:
+    if not DEFAULT_TESTING_OPTION.search(source):
+        raise AssertionError(
+            "BUILD_TESTING must default ON so a fresh CMake cache registers its guarded tests"
+        )
+    missing = sorted(BUILD_TESTING_TESTS - guarded_test_names(source))
+    if missing:
+        raise AssertionError(
+            "Fresh BUILD_TESTING configuration would omit guarded CTest registrations: "
+            + ", ".join(missing)
+        )
+
+
+def check_vscode_tests_route() -> None:
+    script = VSCODE_BUILD.read_text(encoding="utf-8-sig")
+    match = re.search(r"(?im)^:do_tests\s*$([\s\S]*?)(?=^:[A-Za-z0-9_]+\s*$|\Z)", script)
+    if not match:
+        raise AssertionError("tools/vscode_build.bat has no :do_tests route")
+    body = match.group(1)
+    configure = re.search(r"(?im)^\s*call\s+:configure_if_needed\s*$", body)
+    configure_failure = (
+        re.search(r"(?im)^\s*if\s+errorlevel\s+1\s+exit\s+/b\s+1\s*$", body[configure.end():])
+        if configure
+        else None
+    )
+    validation = re.search(
+        r'(?im)^\s*powershell\.exe\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+'
+        r'-File\s+"tools[\\/]run_validation\.ps1"\s+-Mode\s+Full\s+'
+        r'-BuildDir\s+"%BUILD_DIR%"\s+-Configuration\s+"%CONFIG%"\s*$',
+        body,
+    )
+    if not configure or not configure_failure or not validation or configure.start() > validation.start():
+        raise AssertionError(
+            "VS Code tests route must configure first, stop on configure failure, and delegate to unified Full validation"
+        )
+
+
 def main() -> int:
     source = CMAKE.read_text(encoding="utf-8-sig")
+    check_fresh_testing_configuration(source)
+    check_vscode_tests_route()
     cpp_targets = targets_in(cmake_set_block(source, "QIEWER_CPP_TEST_TARGETS"))
     candidate_block = cmake_set_block(source, "QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES")
     release_targets = targets_in(candidate_block.replace("${QIEWER_CPP_TEST_TARGETS}", " ")) | cpp_targets

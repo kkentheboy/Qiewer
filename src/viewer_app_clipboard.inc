@@ -7,7 +7,20 @@
             currentImage_->width == 0u || currentImage_->height == 0u) {
             return false;
         }
-        if (currentImage_->displayProxy || !editWorkspaceRuntime_.Recipe().Empty()) return !CurrentSourcePath().empty();
+        const bool sessionBacked = editWorkspaceRuntime_.Session().Active();
+        if (ShouldQueueClipboardCopy(currentImage_.get(), sessionBacked, editWorkspaceRuntime_.Recipe())) {
+            const std::wstring path = CurrentSourcePath();
+            if (!path.empty()) {
+                // A Session is bound to its captured file object, not just the
+                // path. Without that identity, a full-size decode could apply
+                // edits to a replacement file that the Session never saw.
+                return ClipboardCopySourceIdentity(path, sessionBacked).valid;
+            }
+            const auto transientSource = sessionBacked
+                ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
+            return (transientSource && !transientSource->displayProxy) ||
+                (currentClipboardEncodedBytes_ && !currentClipboardEncodedBytes_->empty());
+        }
         const auto& pixels = currentImage_->srgbPixels.empty()
             ? currentImage_->displayPixels : currentImage_->srgbPixels;
         const std::uint64_t pixelBytes = static_cast<std::uint64_t>(currentImage_->width) *
@@ -19,9 +32,155 @@
             currentImage_->height <= static_cast<UINT>(std::numeric_limits<LONG>::max());
     }
 
+    bool ShouldQueueClipboardCopy(
+        const DecodedImage* image,
+        bool sessionBacked,
+        const fasticc::EditRecipe& recipe) const noexcept {
+        return image && (image->displayProxy || sessionBacked || !recipe.Empty());
+    }
+
+    FileIdentityRecord ClipboardCopySourceIdentity(
+        const std::wstring& path,
+        bool sessionBacked) const {
+        if (sessionBacked) return editWorkspaceRuntime_.SourceIdentity();
+        if (path.empty()) return {};
+        if (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, path)) {
+            return displayedSourceIdentity_;
+        }
+        return CachedFolderIdentity(path);
+    }
+
+    void CaptureClipboardCopyCurrentness(
+        ClipboardAsyncResult& result,
+        const std::wstring& path) const {
+        result.loadGeneration = imageLoad_.CurrentGeneration();
+        result.recipeRevision = editWorkspaceRuntime_.Recipe().revision;
+        result.path = path;
+        result.sessionBacked = editWorkspaceRuntime_.Session().Active();
+        result.sourceIdentity = ClipboardCopySourceIdentity(path, result.sessionBacked);
+        if (result.sessionBacked) {
+            result.documentId = editWorkspaceRuntime_.Document().Id();
+            result.contextEpoch = editWorkspaceRuntime_.ContextEpoch();
+            result.previewGeneration = editWorkspaceRuntime_.CurrentPreviewGeneration();
+            result.sessionStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+        } else {
+            result.documentId = {};
+            result.contextEpoch = 0u;
+            result.previewGeneration = 0u;
+            result.sessionStateVersion = 0u;
+        }
+    }
+
+    HRESULT LoadClipboardCopySource(
+        IWICImagingFactory* factory,
+        const std::wstring& path,
+        const std::shared_ptr<const std::vector<BYTE>>& transientBytes,
+        const std::shared_ptr<DecodedImage>& transientImage,
+        const FileIdentityRecord& expectedIdentity,
+        const std::function<bool()>& shouldCancel,
+        std::shared_ptr<DecodedImage>& output,
+        std::wstring* error) {
+        output.reset();
+        if (!factory) return E_FAIL;
+        if (!path.empty()) {
+            const FileIdentityRecord before = QueryFileIdentity(
+                path, fasticc::FileIdentityQuerySite::DecodeBefore);
+            if (!expectedIdentity.valid || !before.valid ||
+                !SameFileIdentity(expectedIdentity, before)) {
+                if (error) *error = L"原始文件已变化，无法安全准备复制图片。";
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+            HRESULT hr = DecodePath(factory, path, L"", output, 0u, false, false, shouldCancel);
+            if (FAILED(hr) || !output || (shouldCancel && shouldCancel())) return FAILED(hr) ? hr : E_ABORT;
+            const FileIdentityRecord after = QueryFileIdentity(
+                path, fasticc::FileIdentityQuerySite::DecodeAfter);
+            if (!after.valid || !SameFileIdentity(before, after) ||
+                (expectedIdentity.valid && !SameFileIdentity(expectedIdentity, after))) {
+                output.reset();
+                if (error) *error = L"原始文件在解码期间已变化，复制已取消。";
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
+        } else if (transientImage && !transientImage->displayProxy) {
+            // Clipboard-backed sources have no filesystem identity. Reuse the
+            // retained immutable source when it already contains full pixels.
+            output = transientImage;
+        } else if (transientBytes && !transientBytes->empty()) {
+            const HRESULT hr = DecodeWithWicMemory(
+                factory, *transientBytes, L"", false, output, 0u, false, shouldCancel);
+            if (FAILED(hr) || !output) return FAILED(hr) ? hr : E_FAIL;
+        } else {
+            if (error) *error = L"无法取得剪贴板图片的完整分辨率源数据。";
+            return E_INVALIDARG;
+        }
+        if (shouldCancel && shouldCancel()) {
+            output.reset();
+            return E_ABORT;
+        }
+        if (output && output->displayProxy) {
+            output.reset();
+            if (error) *error = L"当前格式只能提供预览分辨率，无法复制原始尺寸。";
+            return E_FAIL;
+        }
+        return output ? S_OK : E_FAIL;
+    }
+
+    std::shared_ptr<DecodedImage> PrepareClipboardCopyImage(
+        const std::shared_ptr<DecodedImage>& fullSource,
+        bool sessionBacked,
+        const fasticc::EditSessionState& sessionSnapshot,
+        const fasticc::EditRecipe& recipe,
+        const std::function<bool()>& shouldCancel,
+        std::wstring* error) {
+        if (!fullSource || fullSource->displayProxy) {
+            if (error) *error = L"当前格式只能提供预览分辨率，无法复制原始尺寸。";
+            return {};
+        }
+        std::shared_ptr<DecodedImage> recipeSource = fullSource;
+        if (!recipe.Empty()) {
+            recipeSource = fasticc::ApplyEditRecipe(
+                *fullSource, recipe, shouldCancel, error, &restoreExecutionService_);
+            if (!recipeSource || (shouldCancel && shouldCancel())) return {};
+        }
+        if (!sessionBacked) return recipeSource;
+        fasticc::EditSessionRenderResult execution{};
+        auto rendered = fasticc::RenderEditSession(*recipeSource, sessionSnapshot, {}, shouldCancel,
+            error, &restoreExecutionService_, &execution);
+        if (execution.restoreDegraded || (execution.restoreRequested &&
+            execution.restoreStatus != fasticc::RestoreSdkRunStatus::Success)) {
+            if (error && error->empty()) *error = L"Restore SDK 不可用，无法确认自动优化结果。";
+            return {};
+        }
+        return rendered;
+    }
+
+    bool IsClipboardCopyResultCurrent(const ClipboardAsyncResult& result) const {
+        if (result.generation != clipboardGeneration_.load(std::memory_order_acquire) ||
+            result.loadGeneration != imageLoad_.CurrentGeneration() ||
+            result.sessionBacked != editWorkspaceRuntime_.Session().Active() ||
+            result.recipeRevision != editWorkspaceRuntime_.Recipe().revision ||
+            !SamePath(result.path, CurrentSourcePath())) {
+            return false;
+        }
+        if (result.sessionBacked) {
+            if (!SamePath(result.path, editWorkspaceRuntime_.SourcePath())) return false;
+            return editWorkspaceRuntime_.IsPreviewCurrent(
+                result.previewGeneration, result.contextEpoch, result.sourceIdentity,
+                result.documentId, result.sessionStateVersion);
+        }
+        if (result.sourceIdentity.valid && !result.path.empty()) {
+            const FileIdentityRecord currentIdentity =
+                displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, result.path)
+                    ? displayedSourceIdentity_ : CachedFolderIdentity(result.path);
+            if (currentIdentity.valid && !SameFileIdentity(result.sourceIdentity, currentIdentity)) return false;
+        }
+        return true;
+    }
+
 // PR01_MOVED: CopyImagePixelsToClipboard
     bool CopyImagePixelsToClipboard(const std::shared_ptr<DecodedImage>& image) {
         if (!image || image->width == 0u || image->height == 0u) return false;
+        if (ControlledGuiValidationMode() && controlledClipboardPublish_)
+            return controlledClipboardPublish_();
         const auto& sourcePixels = image->srgbPixels.empty() ? image->displayPixels : image->srgbPixels;
         const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(image->width) * image->height;
         const std::uint64_t pixelBytes64 = pixelCount64 * 4ull;
@@ -209,28 +368,66 @@
             return;
         }
         const std::wstring path = CurrentSourcePath();
-        if (path.empty() || !currentImage_) return;
+        if (!currentImage_) return;
+        const bool sessionBacked = editWorkspaceRuntime_.Session().Active();
+        const auto transientSource = sessionBacked
+            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
+        const auto transientBytes = currentClipboardEncodedBytes_;
+        if (path.empty() &&
+            ((!transientSource || transientSource->displayProxy) &&
+                (!transientBytes || transientBytes->empty()))) return;
+        const FileIdentityRecord sourceIdentity = ClipboardCopySourceIdentity(path, sessionBacked);
+        if (!path.empty() && !sourceIdentity.valid) return;
         if (clipboardCopyBusy_) return;
         clipboardCopyBusy_ = true;
         const std::uint64_t generation = ++clipboardGeneration_;
-        const std::uint64_t loadGeneration = imageLoad_.CurrentGeneration();
-        const std::uint64_t recipeRevision = editWorkspaceRuntime_.Recipe().revision;
-        const fasticc::EditRecipe recipe = editWorkspaceRuntime_.Recipe();
-        BeginOverlayLease(fasticc::OverlayLeaseKind::ClipboardPaste, generation, L"正在准备原始尺寸…");
-        UpdateTitle();
-        InvalidateImageViewport();
-        ReapAuxiliaryThreads();
+        bool overlayAttempted = false;
+        const auto retireStartRequest = [this, generation](bool updateUi) {
+            if (generation != clipboardGeneration_.load(std::memory_order_acquire)) return;
+            ++clipboardGeneration_;
+            clipboardCopyBusy_ = false;
+            if (updateUi) {
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
+                UpdateTitle();
+                InvalidateImageViewport();
+            }
+        };
         try {
             auto pending = std::make_unique<ClipboardAsyncResult>();
+            pending->generation = generation;
+            CaptureClipboardCopyCurrentness(*pending, path);
+            // Retain the exact source proof captured for this request, rather
+            // than observing the mutable workspace again in the worker.
+            pending->sourceIdentity = sourceIdentity;
+            const std::uint64_t loadGeneration = pending->loadGeneration;
+            fasticc::EditSessionState sessionSnapshot{};
+            if (sessionBacked) sessionSnapshot =
+                static_cast<const fasticc::EditWorkspaceRuntime&>(editWorkspaceRuntime_).Session().State();
+            const fasticc::EditRecipe recipe = editWorkspaceRuntime_.Recipe();
+
+            // Overlay/title/viewport calls may synchronously dispatch window
+            // messages. Capture the payload first, then reject it if those
+            // calls changed the source or Session before worker admission.
+            overlayAttempted = true;
+            BeginOverlayLease(fasticc::OverlayLeaseKind::ClipboardPaste, generation, L"正在准备完整尺寸…");
+            UpdateTitle();
+            InvalidateImageViewport();
+            if (!IsClipboardCopyResultCurrent(*pending)) {
+                retireStartRequest(true);
+                return;
+            }
+            ReapAuxiliaryThreads();
+            if (!IsClipboardCopyResultCurrent(*pending)) {
+                retireStartRequest(true);
+                return;
+            }
             auxiliaryThreads_.emplace_back(
-                [this, generation, loadGeneration, recipeRevision, recipe, path,
+                [this, generation, loadGeneration, recipe,
+                 sessionBacked, sessionSnapshot = std::move(sessionSnapshot), path,
+                 sourceIdentity, transientSource, transientBytes,
                  result = std::move(pending)]() mutable {
                     try {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
-                    result->generation = generation;
-                    result->loadGeneration = loadGeneration;
-                    result->recipeRevision = recipeRevision;
-                    result->path = path;
                     const auto cancelled = [this, generation, loadGeneration]() {
                         return shuttingDown_.load() || generation != clipboardGeneration_.load() ||
                             loadGeneration != imageLoad_.CurrentGeneration();
@@ -248,19 +445,14 @@
                             IID_PPV_ARGS(&factory));
                         if (SUCCEEDED(result->result) && factory && !cancelled()) {
                             std::shared_ptr<DecodedImage> fullSource;
-                            result->result = DecodePath(
-                                factory, path, L"", fullSource, 0u, false, false, cancelled);
+                            result->result = LoadClipboardCopySource(
+                                factory, path, transientBytes, transientSource, sourceIdentity,
+                                cancelled, fullSource, &result->error);
                             if (SUCCEEDED(result->result) && fullSource && !cancelled()) {
-                                if (fullSource->displayProxy) {
-                                    result->error = L"当前格式只能提供预览分辨率，无法复制原始尺寸。";
-                                    result->result = E_FAIL;
-                                } else if (!recipe.Empty()) {
-                                    result->image = fasticc::ApplyEditRecipe(
-                                        *fullSource, recipe, cancelled, &result->error,
-                                        &restoreExecutionService_);
-                                } else {
-                                    result->image = std::move(fullSource);
-                                }
+                                result->image = PrepareClipboardCopyImage(
+                                    fullSource, sessionBacked, sessionSnapshot, recipe,
+                                    cancelled, &result->error);
+                                if (!result->image && SUCCEEDED(result->result)) result->result = E_FAIL;
                             }
                         }
                     } catch (...) {
@@ -308,11 +500,7 @@
                     }
                 });
         } catch (...) {
-            ++clipboardGeneration_;
-            clipboardCopyBusy_ = false;
-            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
-            UpdateTitle();
-            InvalidateImageViewport();
+            retireStartRequest(overlayAttempted);
         }
     }
 
@@ -320,7 +508,8 @@
     bool CopyCurrentImageToClipboard() {
         if (CaptureControlledInputAction(L"Copy")) return true;
         if (!CanCopyCurrentImage()) return false;
-        if (currentImage_->displayProxy || !editWorkspaceRuntime_.Recipe().Empty()) {
+        if (ShouldQueueClipboardCopy(currentImage_.get(), editWorkspaceRuntime_.Session().Active(),
+                editWorkspaceRuntime_.Recipe())) {
             QueueClipboardCopy();
             return true;
         }
@@ -333,10 +522,7 @@
         if (!result) return;
         const bool currentGeneration = result->generation == clipboardGeneration_.load();
         if (currentGeneration) clipboardCopyBusy_ = false;
-        if (!currentGeneration ||
-            result->loadGeneration != imageLoad_.CurrentGeneration() ||
-            result->recipeRevision != editWorkspaceRuntime_.Recipe().revision ||
-            !SamePath(result->path, CurrentSourcePath())) {
+        if (!currentGeneration || !IsClipboardCopyResultCurrent(*result)) {
             if (currentGeneration) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
                 UpdateTitle();
@@ -345,6 +531,11 @@
             return;
         }
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
+        if (ControlledGuiValidationMode() && controlledClipboardReadyBeforePublish_)
+            controlledClipboardReadyBeforePublish_();
+        // Presentation can synchronously re-enter the Viewer and change the
+        // Session or start another copy. Recheck at clipboard publication.
+        if (!IsClipboardCopyResultCurrent(*result)) return;
         if (!result->image || FAILED(result->result)) {
             const std::wstring message = result->error.empty()
                 ? L"无法准备完整分辨率图片，复制已取消。" : result->error;

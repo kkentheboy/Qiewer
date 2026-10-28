@@ -2534,8 +2534,80 @@
         check(stateAfterFirstInvert.color.invert && dirty_ &&
             editWorkspaceRuntime_.Session().HasUnsavedChanges(),
             L"quick invert writes Session color state");
+        // Reproduce the full-size path from a real file while a proxy is the
+        // visible image. The production loader must decode the captured file
+        // object, then preparation must replay the legacy adapter and the
+        // captured DocumentSession state.
+        auto clipboardProxy = fasticc::BuildPreviewProxy(*sourceImage, 1u, {}, false);
+        ClipboardAsyncResult clipboardCopyAtFirstInvert{};
+        clipboardCopyAtFirstInvert.generation = clipboardGeneration_.load();
+        CaptureClipboardCopyCurrentness(clipboardCopyAtFirstInvert, sourcePath);
+        const auto clipboardRecipeSnapshot = editWorkspaceRuntime_.Recipe();
+        std::shared_ptr<DecodedImage> clipboardFullSource;
+        std::wstring clipboardCopyError;
+        const HRESULT clipboardSourceHr = LoadClipboardCopySource(
+            wicFactory_, sourcePath, {}, {}, clipboardCopyAtFirstInvert.sourceIdentity,
+            [] { return false; }, clipboardFullSource, &clipboardCopyError);
+        const fasticc::EditRecipe noClipboardRecipe{};
+        const auto sessionClipboardCopy = clipboardSourceHr == S_OK && clipboardFullSource
+            ? PrepareClipboardCopyImage(clipboardFullSource, true, stateAfterFirstInvert,
+                clipboardRecipeSnapshot, [] { return false; }, &clipboardCopyError)
+            : std::shared_ptr<DecodedImage>{};
+        const auto expectedRecipeSource = clipboardFullSource && !clipboardRecipeSnapshot.Empty()
+            ? fasticc::ApplyEditRecipe(*clipboardFullSource, clipboardRecipeSnapshot,
+                [] { return false; }, &clipboardCopyError, &restoreExecutionService_)
+            : clipboardFullSource;
+        fasticc::EditSessionRenderResult clipboardRenderExecution{};
+        const auto expectedSessionClipboardCopy = expectedRecipeSource
+            ? fasticc::RenderEditSession(*expectedRecipeSource, stateAfterFirstInvert, {}, {},
+                &clipboardCopyError, &restoreExecutionService_, &clipboardRenderExecution)
+            : std::shared_ptr<DecodedImage>{};
+        const auto legacyOnlyClipboardCopy = clipboardFullSource
+            ? fasticc::ApplyEditRecipe(*clipboardFullSource, clipboardRecipeSnapshot,
+                [] { return false; }, &clipboardCopyError, &restoreExecutionService_)
+            : std::shared_ptr<DecodedImage>{};
+        check(clipboardProxy && clipboardProxy->displayProxy &&
+            ShouldQueueClipboardCopy(clipboardProxy.get(), false, noClipboardRecipe) &&
+            ShouldQueueClipboardCopy(clipboardProxy.get(), true, clipboardRecipeSnapshot) &&
+            clipboardSourceHr == S_OK && clipboardFullSource && !clipboardFullSource->displayProxy &&
+            clipboardFullSource->width >= clipboardProxy->width &&
+            clipboardFullSource->height >= clipboardProxy->height,
+            L"proxy copy routes through a stable full-resolution file decode");
+        check(sessionClipboardCopy && expectedSessionClipboardCopy && legacyOnlyClipboardCopy &&
+            sessionClipboardCopy->srgbPixels == expectedSessionClipboardCopy->srgbPixels &&
+            sessionClipboardCopy->width == expectedSessionClipboardCopy->width &&
+            sessionClipboardCopy->height == expectedSessionClipboardCopy->height &&
+            !clipboardRenderExecution.restoreDegraded &&
+            (!clipboardRenderExecution.restoreRequested ||
+                clipboardRenderExecution.restoreStatus == fasticc::RestoreSdkRunStatus::Success) &&
+            sessionClipboardCopy->srgbPixels != legacyOnlyClipboardCopy->srgbPixels,
+            L"full-size clipboard preparation preserves edits owned by DocumentSession");
+        check(IsClipboardCopyResultCurrent(clipboardCopyAtFirstInvert),
+            L"clipboard result is current for its captured Session source and state version");
+        auto preSessionClipboardCopy = clipboardCopyAtFirstInvert;
+        preSessionClipboardCopy.sessionBacked = false;
+        preSessionClipboardCopy.documentId = {};
+        preSessionClipboardCopy.contextEpoch = preSessionClipboardCopy.previewGeneration =
+            preSessionClipboardCopy.sessionStateVersion = 0u;
+        check(!IsClipboardCopyResultCurrent(preSessionClipboardCopy),
+            L"a pre-Session clipboard result cannot publish after Session editing begins");
+        auto replacedClipboardIdentity = clipboardCopyAtFirstInvert.sourceIdentity;
+        ++replacedClipboardIdentity.fileSize;
+        std::shared_ptr<DecodedImage> rejectedClipboardSource;
+        std::wstring replacedClipboardError;
+        check(FAILED(LoadClipboardCopySource(wicFactory_, sourcePath, {}, {}, replacedClipboardIdentity,
+                [] { return false; }, rejectedClipboardSource, &replacedClipboardError)) &&
+            !rejectedClipboardSource,
+            L"clipboard source decode refuses a different captured file version");
+        check(FAILED(LoadClipboardCopySource(wicFactory_, sourcePath, {}, {}, {},
+                [] { return false; }, rejectedClipboardSource, &replacedClipboardError)) &&
+            !rejectedClipboardSource,
+            L"file-backed clipboard decode requires captured source identity even without a Session");
+
         InvertCurrentImage();
         const auto stateAfterSecondInvert = editWorkspaceRuntime_.Session().State();
+        check(!IsClipboardCopyResultCurrent(clipboardCopyAtFirstInvert),
+            L"clipboard result is rejected after the captured Session state changes");
         check(!stateAfterSecondInvert.color.invert &&
             editWorkspaceRuntime_.Session().HasUnsavedChanges() && dirty_,
             L"two quick inverts restore color while retaining crop edits");
@@ -3351,6 +3423,77 @@
             !editWorkspaceRuntime_.Session().State().mask.chromaOperations.empty() && dirty_,
             L"clipboard chroma finish retains the shared transient Session state");
 
+        // The memory-only source has neither a path nor a file identity. It
+        // still uses the same Session snapshot renderer and currentness check,
+        // entirely from the controlled fixture (no system clipboard access).
+        ClipboardAsyncResult transientClipboardCopy{};
+        transientClipboardCopy.generation = clipboardGeneration_.load();
+        CaptureClipboardCopyCurrentness(transientClipboardCopy, CurrentSourcePath());
+        const auto transientSnapshot =
+            static_cast<const fasticc::EditWorkspaceRuntime&>(editWorkspaceRuntime_).Session().State();
+        const auto transientSource = editWorkspaceRuntime_.OriginalPreview();
+        std::shared_ptr<DecodedImage> transientFullSource;
+        std::wstring transientCopyError;
+        const HRESULT transientSourceHr = LoadClipboardCopySource(
+            wicFactory_, {}, currentClipboardEncodedBytes_, transientSource, {},
+            [] { return false; }, transientFullSource, &transientCopyError);
+        const auto transientCopy = transientSourceHr == S_OK && transientFullSource
+            ? PrepareClipboardCopyImage(transientFullSource, true, transientSnapshot,
+                editWorkspaceRuntime_.Recipe(), [] { return false; }, &transientCopyError)
+            : std::shared_ptr<DecodedImage>{};
+        const auto expectedTransientRecipeSource = transientSource &&
+            !editWorkspaceRuntime_.Recipe().Empty()
+                ? fasticc::ApplyEditRecipe(*transientSource, editWorkspaceRuntime_.Recipe(),
+                    [] { return false; }, &transientCopyError, &restoreExecutionService_)
+                : transientSource;
+        fasticc::EditSessionRenderResult transientRenderExecution{};
+        const auto expectedTransientCopy = expectedTransientRecipeSource
+            ? fasticc::RenderEditSession(*expectedTransientRecipeSource, transientSnapshot, {}, {},
+                &transientCopyError, &restoreExecutionService_, &transientRenderExecution)
+            : std::shared_ptr<DecodedImage>{};
+        check(transientClipboardCopy.path.empty() && !transientClipboardCopy.sourceIdentity.valid &&
+            transientClipboardCopy.sessionBacked && transientSourceHr == S_OK &&
+            transientCopy && expectedTransientCopy &&
+            transientCopy->srgbPixels == expectedTransientCopy->srgbPixels &&
+            transientCopy->width == expectedTransientCopy->width &&
+            transientCopy->height == expectedTransientCopy->height &&
+            !transientRenderExecution.restoreDegraded &&
+            (!transientRenderExecution.restoreRequested ||
+                transientRenderExecution.restoreStatus == fasticc::RestoreSdkRunStatus::Success) &&
+            IsClipboardCopyResultCurrent(transientClipboardCopy),
+            L"transient clipboard source copies its current DocumentSession without a file identity");
+
+        // Exercise the real queue admission too. Consume the retained result
+        // inside this controlled handler before normal message dispatch, so
+        // these tests never replace the system clipboard.
+        const auto beforeCopyStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+        QueueClipboardCopy();
+        const auto queuedClipboardGeneration = clipboardGeneration_.load();
+        check(clipboardCopyBusy_ && editWorkspaceRuntime_.Session().StateVersion() == beforeCopyStateVersion,
+            L"clipboard queue captures a read-only Session snapshot without invalidating its proof");
+        std::unique_ptr<ClipboardAsyncResult> queuedClipboardResult;
+        const auto clipboardDeadline = GetTickCount64() + 5000u;
+        while (!queuedClipboardResult && GetTickCount64() < clipboardDeadline) {
+            queuedClipboardResult = clipboardMailbox_.TakeOldest();
+            if (!queuedClipboardResult) Sleep(2u);
+        }
+        check(queuedClipboardResult && queuedClipboardResult->image &&
+            IsClipboardCopyResultCurrent(*queuedClipboardResult),
+            L"production clipboard worker delivers the current Session rendition through its mailbox");
+        unsigned clipboardPublications = 0u;
+        controlledClipboardPublish_ = [&]() { ++clipboardPublications; return true; };
+        controlledClipboardReadyBeforePublish_ = [&]() {
+            ++clipboardGeneration_;
+            clipboardCopyBusy_ = true;
+        };
+        HandleClipboardReady(queuedClipboardResult.release());
+        controlledClipboardReadyBeforePublish_ = {};
+        controlledClipboardPublish_ = {};
+        check(clipboardPublications == 0u && clipboardCopyBusy_ &&
+            clipboardGeneration_.load() != queuedClipboardGeneration,
+            L"reentrant clipboard completion refuses old publication and preserves the replacement request");
+        HandleClipboardTerminal(clipboardGeneration_.load());
+
         // Restore the original file-backed fixture before leaving this
         // controlled suite so later handlers observe the same source contract.
         ResetEditSession();
@@ -3360,6 +3503,21 @@
             SamePath(CurrentSourcePath(), sourcePath) && currentImage_ == sourceImage &&
             transientSourceDisplayName_.empty() && !currentClipboardEncodedBytes_,
             L"controlled clipboard regression restores the file-backed fixture");
+        const bool reopenedSession = editWorkspaceRuntime_.EnsureRasterEditSession(
+            sourceImage, sourcePath, QueryFileIdentity(sourcePath));
+        ClipboardAsyncResult sourceReplacementProbe = clipboardCopyAtFirstInvert;
+        sourceReplacementProbe.generation = clipboardGeneration_.load();
+        sourceReplacementProbe.loadGeneration = imageLoad_.CurrentGeneration();
+        sourceReplacementProbe.recipeRevision = editWorkspaceRuntime_.Recipe().revision;
+        sourceReplacementProbe.path = CurrentSourcePath();
+        sourceReplacementProbe.previewGeneration = editWorkspaceRuntime_.CurrentPreviewGeneration();
+        sourceReplacementProbe.sessionStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+        sourceReplacementProbe.sourceIdentity = editWorkspaceRuntime_.SourceIdentity();
+        check(reopenedSession && sourceReplacementProbe.sessionBacked &&
+            sourceReplacementProbe.documentId.value != editWorkspaceRuntime_.Document().Id().value &&
+            sourceReplacementProbe.contextEpoch != editWorkspaceRuntime_.ContextEpoch() &&
+            !IsClipboardCopyResultCurrent(sourceReplacementProbe),
+            L"clipboard result is rejected after replacing its source Session even at the same path");
 
         // P1 regression: an older ordinary/disk history entry must remain
         // reachable after a quick Session exhausts its own Undo history.

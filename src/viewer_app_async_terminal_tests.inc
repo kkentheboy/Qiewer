@@ -109,6 +109,84 @@
                 L"ASYNC_TERMINAL_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
         };
 
+        // Exercise rejected publication after encoding, at the real commit
+        // boundary. The hook only affects this controlled Viewer and its files.
+        const auto saveSource = CurrentSourcePath();
+        const auto saveImage = currentImage_;
+        const auto sourceBefore = QueryFileIdentity(saveSource);
+        std::wstring encodedStage;
+        auto oldPreparedHook = std::move(controlledPreparedFileHook_);
+        controlledPreparedFileHook_ = [&](const std::wstring& stage) { encodedStage = stage; };
+        const auto denyCommit = [&]() {
+            std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_);
+            shuttingDown_.store(true, std::memory_order_release);
+            return true;
+        };
+        const auto output = BuildSiblingTemporaryPath(saveSource, L".png");
+        std::wstring saveError;
+        const bool deniedCopy = saveImage && SaveImageToChosenPath(*saveImage, output,
+            GUID_ContainerFormatPng, saveSource, &saveError, nullptr, nullptr, {},
+            nullptr, -1, false, 0u, denyCommit);
+        shuttingDown_.store(false, std::memory_order_release);
+        check(!deniedCopy && !encodedStage.empty() &&
+            GetFileAttributesW(encodedStage.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(output.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"shutdown admission denial retires the encoded save-copy stage");
+        fasticc::FileCommitTransaction::DeleteOwnedFile(encodedStage, QueryFileIdentity(encodedStage));
+        encodedStage.clear();
+        const bool deniedOverwrite = saveImage && SaveImageOverPath(*saveImage, saveSource,
+            false, &saveError, nullptr, nullptr, {}, &sourceBefore, denyCommit);
+        shuttingDown_.store(false, std::memory_order_release);
+        check(!deniedOverwrite && !encodedStage.empty() &&
+            GetFileAttributesW(encodedStage.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            SameFileIdentity(sourceBefore, QueryFileIdentity(saveSource)),
+            L"shutdown admission denial retires overwrite stage and preserves source");
+        fasticc::FileCommitTransaction::DeleteOwnedFile(encodedStage, QueryFileIdentity(encodedStage));
+        std::wstring movedStage;
+        FileIdentityRecord movedIdentity{};
+        controlledPreparedFileHook_ = [&](const std::wstring& stage) {
+            encodedStage = stage;
+            movedIdentity = QueryFileIdentity(stage);
+            movedStage = stage + L".creator";
+            if (MoveFileW(stage.c_str(), movedStage.c_str())) {
+                std::ofstream foreign(std::filesystem::path(stage), std::ios::binary);
+                foreign << "foreign replacement";
+            }
+        };
+        const bool deniedForeign = saveImage && SaveImageToChosenPath(*saveImage, output,
+            GUID_ContainerFormatPng, saveSource, &saveError, nullptr, nullptr, {},
+            nullptr, -1, false, 0u, denyCommit);
+        shuttingDown_.store(false, std::memory_order_release);
+        check(!deniedForeign && !movedStage.empty() &&
+            GetFileAttributesW(movedStage.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(encodedStage.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            !SameFileIdentity(movedIdentity, QueryFileIdentity(encodedStage)),
+            L"shutdown stage cleanup preserves an unrelated replacement object");
+        fasticc::FileCommitTransaction::DeleteOwnedFile(movedStage, movedIdentity);
+        fasticc::FileCommitTransaction::DeleteOwnedFile(encodedStage, QueryFileIdentity(encodedStage));
+        controlledPreparedFileHook_ = std::move(oldPreparedHook);
+
+        CancelPendingFullUpgrade();
+        const auto browseImage = currentImage_;
+        const auto totalBefore = controlledTotalPhysBytes_;
+        const auto availableBefore = controlledAvailablePhysBytes_;
+        if (browseImage) currentImage_ = fasticc::BuildPreviewProxy(*browseImage,
+            std::max<UINT>(1u, std::max(browseImage->width, browseImage->height) / 2u));
+        controlledTotalPhysBytes_ = 16ull * 1024ull * 1024ull * 1024ull;
+        controlledAvailablePhysBytes_ = 128ull * 1024ull * 1024ull;
+        RequestZoomDetailForTarget(1.0f);
+        check(!zoomDetailUpgradeInFlight_ && imageLoad_.PendingUpgradeQueueCount() == 0u,
+            L"native memory admission denial does not claim zoom work in flight");
+        controlledAvailablePhysBytes_ = 8ull * 1024ull * 1024ull * 1024ull;
+        RequestZoomDetailForTarget(1.0f);
+        check(zoomDetailUpgradeInFlight_ &&
+            zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration(),
+            L"same image zoom detail retries after memory availability recovers");
+        CancelPendingFullUpgrade();
+        currentImage_ = browseImage;
+        controlledTotalPhysBytes_ = totalBefore;
+        controlledAvailablePhysBytes_ = availableBefore;
+
         struct MarkerPayload {
             explicit MarkerPayload(int value) : value(value) {}
             int value = 0;

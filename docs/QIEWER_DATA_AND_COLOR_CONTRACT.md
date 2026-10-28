@@ -38,6 +38,10 @@ bypasses an existing higher-resolution Shell cache result.
 
 ## 1. ImageSurface
 
+Clipboard Session replay consumes the full Working/sRGB source through the
+existing Session renderer. Monitor-prepared preview bytes cannot replace that
+input, and full-size copy must retain the Session's mask/annotation semantics.
+
 `ImageSurface` is immutable storage + description. It describes:
 
 - sample type: `UNorm8`, `UNorm16`, `Float16`, `Float32`;
