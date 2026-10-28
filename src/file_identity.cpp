@@ -89,7 +89,9 @@ void RecordIdentityTicks(
 
 } // namespace
 
-std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
+std::wstring NormalizeFallbackPath(
+    const std::wstring& path,
+    PathCasePolicy casePolicy) noexcept {
     const std::uint64_t perfStarted = IdentityPerfEnabled() ? IdentityPerfTick() : 0u;
     struct FallbackPerfScope {
         std::uint64_t started = 0u;
@@ -103,33 +105,46 @@ std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
     try {
         std::wstring normalized = std::filesystem::weakly_canonical(
             std::filesystem::path(path)).wstring();
-        std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-            [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
-        return normalized;
+        const auto key = MakeLogicalPathKey(normalized, L"", casePolicy);
+        return key.empty() ? normalized : key.Value();
     } catch (...) {
         try {
             std::wstring normalized = std::filesystem::absolute(
                 std::filesystem::path(path)).lexically_normal().wstring();
-            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
-            return normalized;
+            const auto key = MakeLogicalPathKey(normalized, L"", casePolicy);
+            return key.empty() ? normalized : key.Value();
         } catch (...) {
-            std::wstring normalized = path;
-            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
-            return normalized;
+            try {
+                const auto key = MakeLogicalPathKey(path, L"", casePolicy);
+                return key.empty() ? path : key.Value();
+            } catch (...) {
+                return path;
+            }
         }
     }
 }
 
+std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
+    return NormalizeFallbackPath(path, PathCasePolicy::Unknown);
+}
+
 namespace {
 
-std::wstring ReliableFallbackPath(const FileIdentityRecord& identity) noexcept {
+std::wstring FallbackComparisonPath(
+    const FileIdentityRecord& identity,
+    PathCasePolicy casePolicy) noexcept {
     try {
-        if (identity.normalizedPathCanonical) return identity.normalizedPath;
-        const std::wstring source = !identity.logicalPathKey.empty()
-            ? identity.logicalPathKey.DisplayPath() : identity.normalizedPath;
-        return NormalizeFallbackPath(source);
+        if (!identity.logicalPathKey.empty()) {
+            return casePolicy == PathCasePolicy::Insensitive
+                ? identity.logicalPathKey.Value() : identity.logicalPathKey.DisplayPath();
+        }
+        if (identity.normalizedPath.empty()) return {};
+        if (casePolicy == PathCasePolicy::Insensitive) {
+            const auto key = MakeLogicalPathKey(
+                identity.normalizedPath, L"", PathCasePolicy::Insensitive);
+            return key.empty() ? identity.normalizedPath : key.Value();
+        }
+        return identity.normalizedPath;
     } catch (...) {
         return {};
     }
@@ -138,11 +153,48 @@ std::wstring ReliableFallbackPath(const FileIdentityRecord& identity) noexcept {
 bool SameFallbackPath(
     const FileIdentityRecord& left,
     const FileIdentityRecord& right) noexcept {
-    const std::wstring leftPath = ReliableFallbackPath(left);
-    const std::wstring rightPath = ReliableFallbackPath(right);
-    return !leftPath.empty() && leftPath == rightPath;
+    try {
+        const bool leftHasKey = !left.logicalPathKey.empty();
+        const bool rightHasKey = !right.logicalPathKey.empty();
+        if (leftHasKey && rightHasKey) {
+            if (left.logicalPathKey.CasePolicy() != right.logicalPathKey.CasePolicy()) return false;
+            // An insensitive key is authoritative only when both snapshots were
+            // captured under the same insensitive directory policy. Sensitive or
+            // unknown policy remains exact and must never alias by case folding.
+            const PathCasePolicy casePolicy =
+                left.logicalPathKey.CasePolicy() == PathCasePolicy::Insensitive &&
+                        right.logicalPathKey.CasePolicy() == PathCasePolicy::Insensitive
+                    ? PathCasePolicy::Insensitive : PathCasePolicy::Unknown;
+            const std::wstring leftPath = FallbackComparisonPath(left, casePolicy);
+            const std::wstring rightPath = FallbackComparisonPath(right, casePolicy);
+            return !leftPath.empty() && leftPath == rightPath;
+        }
+        // A legacy/unknown snapshot cannot borrow another snapshot's proof of
+        // insensitive semantics. Compare its retained spelling exactly.
+        const PathCasePolicy casePolicy = PathCasePolicy::Unknown;
+        const std::wstring leftPath = FallbackComparisonPath(left, casePolicy);
+        const std::wstring rightPath = FallbackComparisonPath(right, casePolicy);
+        return !leftPath.empty() && leftPath == rightPath;
+    } catch (...) {
+        return false;
+    }
 }
-FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
+
+LogicalPathKey CaptureLogicalPathKey(
+    const std::wstring& path,
+    const LogicalPathKey* knownLogicalKey) noexcept {
+    if (knownLogicalKey && !knownLogicalKey->empty()) return *knownLogicalKey;
+    try {
+        const auto parent = std::filesystem::path(path).parent_path().wstring();
+        return MakeLogicalPathKey(path, L"", QueryFolderPathCasePolicy(parent));
+    } catch (...) {
+        return {};
+    }
+}
+
+FileIdentityRecord QueryAttributeFallback(
+    const std::wstring& path,
+    const LogicalPathKey& logicalPathKey) noexcept {
     FileIdentityRecord record;
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
@@ -154,7 +206,8 @@ FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
     size.LowPart = data.nFileSizeLow;
     record.fileSize = size.QuadPart;
     record.lastWrite = data.ftLastWriteTime;
-    record.normalizedPath = NormalizeFallbackPath(path);
+    record.normalizedPath = NormalizeFallbackPath(
+        path, logicalPathKey.empty() ? PathCasePolicy::Unknown : logicalPathKey.CasePolicy());
     record.normalizedPathCanonical = true;
     record.valid = true;
     return record;
@@ -219,17 +272,6 @@ FileIdentityRecord QueryFileIdentity(
                 (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) |
                 static_cast<std::uint64_t>(info.nFileIndexLow);
             record.hasStableFileId = record.fileIndex != 0u;
-            if (record.hasStableFileId) {
-                // Preserve the historical non-empty field contract for any
-                // direct consumer, but avoid filesystem canonicalization on the
-                // common stable-ID path. Mixed fallback comparison canonicalizes
-                // this lexical value lazily when it actually needs path authority.
-                record.normalizedPath = ToLower(openPath);
-                record.normalizedPathCanonical = false;
-            } else {
-                record.normalizedPath = NormalizeFallbackPath(openPath);
-                record.normalizedPathCanonical = true;
-            }
             FILE_BASIC_INFO basic{};
             if (GetFileInformationByHandleEx(
                     file, FileBasicInfo, &basic, static_cast<DWORD>(sizeof(basic)))) {
@@ -240,15 +282,27 @@ FileIdentityRecord QueryFileIdentity(
         }
         CloseHandle(file);
         if (record.valid) {
-            record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty()) ? *knownLogicalKey : MakeLogicalPathKey(
-                openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
+            record.logicalPathKey = CaptureLogicalPathKey(openPath, knownLogicalKey);
+            const PathCasePolicy casePolicy = record.logicalPathKey.empty()
+                ? PathCasePolicy::Unknown : record.logicalPathKey.CasePolicy();
+            if (record.hasStableFileId) {
+                // Preserve a non-empty cheap lexical field without applying a
+                // process-locale case fold. The captured logical key carries
+                // the only authoritative case policy for mixed comparison.
+                record.normalizedPath = record.logicalPathKey.empty()
+                    ? openPath : record.logicalPathKey.DisplayPath();
+                record.normalizedPathCanonical = false;
+            } else {
+                record.normalizedPath = NormalizeFallbackPath(openPath, casePolicy);
+                record.normalizedPathCanonical = true;
+            }
             return record;
         }
     }
     if (allowAttributeFallback) {
-        record = QueryAttributeFallback(openPath);
-        if (record.valid) record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty()) ? *knownLogicalKey : MakeLogicalPathKey(
-            openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
+        const auto logicalPathKey = CaptureLogicalPathKey(openPath, knownLogicalKey);
+        record = QueryAttributeFallback(openPath, logicalPathKey);
+        if (record.valid) record.logicalPathKey = logicalPathKey;
     }
     return record;
 }

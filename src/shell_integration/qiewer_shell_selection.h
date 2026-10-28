@@ -22,21 +22,53 @@ enum class ShellSelectionLaunchMode {
     QuickCompression,
 };
 
+struct ShellSelectionError {
+    HRESULT code = S_OK;
+    std::wstring text;
+};
+
 // Returns the Qiewer.exe next to module. Passing nullptr resolves the current
 // process executable; a DLL should pass its own HMODULE. No registry lookup or
 // process/session state is involved.
 std::wstring SiblingQiewerExecutable(HMODULE module) noexcept;
 
+// Returns the sibling DEV drop host used for isolated error notifications.
+// This is a path calculation only; it does not register or start anything.
+std::wstring SiblingQiewerShellDropHostExecutable(HMODULE module) noexcept;
+
+// Starts only the sibling host's bounded error prompt, never a Viewer task.
+// Does not wait for dismissal. Callers must preserve the original operation
+// HRESULT even if this best-effort notification cannot be started.
+HRESULT NotifyShellSelectionError(HMODULE module, HRESULT code) noexcept;
+
+// Quotes one Windows command-line argument using CommandLineToArgvW rules.
+// The helper is shared by the isolated host so paths are never interpolated
+// into an unquoted notification command.
+std::wstring QuoteShellArgument(const std::wstring& value);
+
+// Returns a stable, user-displayable description for a helper HRESULT. The
+// HRESULT itself remains the authoritative error returned to the caller.
+const wchar_t* ShellSelectionErrorText(HRESULT code) noexcept;
+
 // Reads the complete CF_HDROP payload. A zero maximum means all paths. The
 // conversion path deliberately keeps every path and returns an error when an
 // individual path is too long rather than silently dropping it.
 HRESULT ExtractShellSelection(IDataObject* dataObject, std::vector<std::wstring>& paths,
-    std::size_t maximumPaths, bool filterUnsupportedPaths) noexcept;
+    std::size_t maximumPaths, bool filterUnsupportedPaths,
+    ShellSelectionError* error = nullptr) noexcept;
+
+// Builds the exact command that LaunchQiewerForShellSelection would submit.
+// It is an explicit validation boundary: failures leave command empty and no
+// process is started.
+HRESULT BuildQiewerShellSelectionCommand(const std::wstring& executable,
+    const std::vector<std::wstring>& paths, ShellSelectionLaunchMode mode,
+    std::wstring& command, ShellSelectionError* error = nullptr) noexcept;
 
 // Starts one sibling Qiewer process with the complete selection. The caller
 // owns the process/session decision; this helper only validates and executes
 // the command. CreateProcessW's 32767-character limit is reported as an error.
 HRESULT LaunchQiewerForShellSelection(const std::wstring& executable,
-    const std::vector<std::wstring>& paths, ShellSelectionLaunchMode mode) noexcept;
+    const std::vector<std::wstring>& paths, ShellSelectionLaunchMode mode,
+    ShellSelectionError* error = nullptr) noexcept;
 
 }  // namespace qiewer::shell_integration

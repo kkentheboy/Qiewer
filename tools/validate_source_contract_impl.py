@@ -1470,7 +1470,10 @@ def main() -> int:
     preview_proxy = (SRC / "preview_proxy.cpp").read_text(encoding="utf-8")
     if "std::make_shared<DecodedImage>(source)" in preview_proxy:
         failures.append("small preview proxy still deep-copies the whole DecodedImage")
-    if "if (produceDisplayPixels) result->displayPixels = result->srgbPixels;" not in preview_proxy:
+    proxy_body = extract_function(preview_proxy, "std::shared_ptr<DecodedImage> BuildPreviewProxy(")
+    display_opt_in = extract_function(proxy_body, "if (produceDisplayPixels)")
+    if (not display_opt_in or "result->displayPixels" not in display_opt_in or
+            "result->displayPixels" in proxy_body.replace(display_opt_in, "")):
         failures.append("preview proxy display plane is not explicitly opt-in")
 
     for token in (

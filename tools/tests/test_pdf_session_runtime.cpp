@@ -535,6 +535,44 @@ void TestPdfScrollIndicatorMetricsAndScrubbing() {
             CHECK(fasticc::MapPdfScrubRatioToPage(ratio, 2u) == 1u);
         }
     }
+    // Narrow windows must keep ordered clamp bounds and stay inside the
+    // client even when the rail is smaller than the normal 18-DIP thumb.
+    // Use DIP-equivalent widths at several scales because the production
+    // caller passes physical pixels as clientWidth and UiF(1) as uiScale.
+    for (const float scale : {1.0f, 1.5f, 2.0f}) {
+        for (const float dipWidth : {32.0f, 33.0f, 40.0f, 41.0f, 42.0f,
+                                     50.0f, 70.0f, 100.0f}) {
+            const float clientLeft = 10.0f * scale;
+            const float clientWidth = dipWidth * scale;
+            const auto mNarrow = fasticc::ComputePdfScrollIndicatorMetrics(
+                clientLeft, 0.0f, clientWidth, 5u, 0.5f, scale);
+            if (dipWidth <= 32.0f) {
+                CHECK(mNarrow.railWidth == 0.0f);
+                CHECK(mNarrow.thumbWidth == 0.0f);
+                CHECK(mNarrow.travel == 0.0f);
+                CHECK(!mNarrow.canScrub);
+                continue;
+            }
+            CHECK(mNarrow.railWidth >= 0.0f);
+            CHECK(mNarrow.railLeft >= clientLeft - 0.01f);
+            CHECK(mNarrow.railRight <= clientLeft + clientWidth + 0.01f);
+            CHECK(mNarrow.railLeft <= mNarrow.railRight + 0.01f);
+            CHECK(mNarrow.thumbWidth >= 0.0f);
+            CHECK(mNarrow.thumbWidth <= mNarrow.railWidth + 0.01f);
+            CHECK(mNarrow.travel >= -0.01f);
+            CHECK(mNarrow.thumbLeft >= mNarrow.railLeft - 0.01f);
+            CHECK(mNarrow.thumbLeft + mNarrow.thumbWidth <= mNarrow.railRight + 0.01f);
+            if (dipWidth <= 42.0f) {
+                CHECK(mNarrow.railWidth > 0.0f);
+                CHECK(!mNarrow.canScrub);
+                CHECK(mNarrow.travel <= 0.01f);
+            } else {
+                CHECK(mNarrow.canScrub);
+                CHECK(mNarrow.travel > 0.0f);
+            }
+        }
+    }
+
     // Zero or single page documents cannot scrub
     {
         const auto m0 = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, 1000.0f, 0u, 0.0f, 1.0f);

@@ -1,2 +1,0 @@
-cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /permissive- /DNOMINMAX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /I src test_artifacts\t10_fingerprint_boundary.cpp src\file_identity.cpp src\path_utils.cpp /Fe:test_artifacts\t10_fingerprint_boundary.exe /link shell32.lib shlwapi.lib ole32.lib bcrypt.lib advapi32.lib
-.\test_artifacts\t10_fingerprint_boundary.exe

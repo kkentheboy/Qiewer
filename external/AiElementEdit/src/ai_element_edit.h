@@ -41,6 +41,12 @@ void Resize(HWND workspace, const RECT& parentClientRect);
 void SetHostImageRect(HWND workspace, const RECT& imageRect);
 bool RequestClose(HWND workspace, bool animate = true);
 void ForceClose(HWND workspace);
+
+// Final native execution shutdown. The Viewer calls this after ForceClose()
+// for all AI workspaces and before shared worker/PDFium/COM teardown; it joins
+// tracked native producers, then closes/drains their export transports.
+void ShutdownNativeExecution() noexcept;
+
 bool IsWorkspace(HWND hwnd) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 

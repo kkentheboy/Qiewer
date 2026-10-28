@@ -1,5 +1,6 @@
 #include "psd_quick_edit.h"
 #include "psd_text_core.h"
+#include "../../../src/performance_metrics.h"
 
 #include <algorithm>
 #include <cassert>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,8 +38,13 @@ void block(std::vector<uint8_t>& o, const char* key, const std::vector<uint8_t>&
     const std::size_t pad = alignment <= 1 ? 0 : (alignment - (d.size() % alignment)) % alignment;
     for(std::size_t i=0;i<pad;++i) o.push_back(0);
 }
-std::vector<uint8_t> makeTySh(const std::u16string& text, const std::u16string& primaryFont, uint32_t textIndex){
+std::vector<uint8_t> makeTySh(const std::u16string& text, const std::u16string& primaryFont, uint32_t textIndex, bool identityTransform = false){
     std::vector<uint8_t> t(56,0);
+    if(identityTransform){
+        // Big-endian doubles xx=yy=1. A zero scale is deliberately rejected
+        // by the production text rasterizer as a degenerate transform.
+        t[2]=t[26]=0x3f; t[3]=t[27]=0xf0;
+    }
     str(t,"Txt TEXT"); a32(t,static_cast<uint32_t>(text.size()+1)); u16be(t,text); a16(t,0);
     std::vector<uint8_t> e;
     str(e,"/EngineDict << /Editor << /Text ("); auto et=engineLiteral(text + u"\r"); e.insert(e.end(),et.begin(),et.end());
@@ -140,14 +147,18 @@ std::vector<uint8_t> makeRasterLayerRecord(const char* name, const std::vector<u
     a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
     return rec;
 }
-std::vector<uint8_t> makeRasterPsd(){
+std::vector<uint8_t> makeRasterPsd(bool twoTextLayers = false){
     constexpr int w=8,h=4;
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
     a32(b,0); a32(b,0);
-    auto rec=makeRasterLayerRecord("RasterText",makeTySh(u"Hello",u"ArialMT",0),w,h);
-    std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
-    for(int c=0;c<4;++c){
+    auto rec=makeRasterLayerRecord("RasterText",makeTySh(u"Hello",u"ArialMT",0,twoTextLayers),w,h);
+    std::vector<uint8_t> li; a16(li,twoTextLayers ? 2 : 1); li.insert(li.end(),rec.begin(),rec.end());
+    if(twoTextLayers){
+        const auto second=makeRasterLayerRecord("OtherText",makeTySh(u"Other",u"TimesNewRomanPSMT",1,true),w,h);
+        li.insert(li.end(),second.begin(),second.end());
+    }
+    for(int layer=0;layer<(twoTextLayers ? 2 : 1);++layer) for(int c=0;c<4;++c){
         a16(li,0);
         for(int y=0;y<h;++y){
             for(int x=0;x<w;++x){
@@ -328,12 +339,14 @@ void sendCommand(HWND workspace, int controlId, int code, HWND control) {
                  reinterpret_cast<LPARAM>(control));
 }
 
-void setTextThroughProductionCommand(HWND workspace, HWND edit, const std::wstring& value) {
-    SetWindowTextW(edit, value.c_str());
-    // WM_SETTEXT is not a user edit notification. Send the same EN_CHANGE
-    // notification that the real edit control sends so the production WndProc
-    // owns pending-state and dirty-state transitions in this test.
-    sendCommand(workspace, kTextEditControlId, EN_CHANGE, edit);
+void setTextThroughProductionCommand(HWND, HWND edit, const std::wstring& value) {
+    // WM_SETTEXT is not a user edit notification for this multiline control.
+    // Replace the selected range through the native Edit control instead; it
+    // emits the real EN_CHANGE to the workspace, so pending-state, dirty-state
+    // and the debounce timer all remain owned by the production WndProc.
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    SendMessageW(edit, EM_REPLACESEL, TRUE,
+                reinterpret_cast<LPARAM>(value.c_str()));
 }
 
 template <typename Predicate>
@@ -359,12 +372,46 @@ struct PsdQuickEditUiSession {
     HWND workspace = nullptr;
 
     ~PsdQuickEditUiSession() {
+        // Never leave the exact-preview producer parked in the controlled
+        // pre-post seam while the process-lifetime worker is being finalized.
+        qiewer::psdedit::SetControlledPreviewPostPause(false);
         if (workspace && qiewer::psdedit::IsWorkspace(workspace)) {
             qiewer::psdedit::ForceClose(workspace);
         }
         workspace = nullptr;
         if (parent && IsWindow(parent)) DestroyWindow(parent);
         parent = nullptr;
+        qiewer::psdedit::ShutdownNativeExecution();
+    }
+};
+
+struct ControlledPsdGuiEnvironment {
+    bool hadValue = false;
+    std::wstring previous;
+
+    ControlledPsdGuiEnvironment() {
+        wchar_t value[64]{};
+        const DWORD length = GetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST", value,
+            static_cast<DWORD>(std::size(value)));
+        if (length > 0u && length < std::size(value)) {
+            hadValue = true;
+            previous.assign(value, length);
+        }
+        if (!SetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", L"1"))
+            throw std::runtime_error("could not enable controlled PSD GUI mode");
+        fasticc::PerformanceMetrics::Global().SetEventSink(
+            [](const wchar_t* tag, const std::wstring& text) noexcept {
+                try { std::wcerr << L"[" << tag << L"] " << text << L'\n'; }
+                catch (...) {}
+            });
+    }
+
+    ~ControlledPsdGuiEnvironment() {
+        fasticc::PerformanceMetrics::Global().SetEventSink(nullptr);
+        SetEnvironmentVariableW(
+            L"QIEWER_CONTROLLED_GUI_TEST",
+            hadValue ? previous.c_str() : nullptr);
     }
 };
 
@@ -392,7 +439,10 @@ bool runPsdQuickEditUiHistoryRegression() {
         std::error_code ec;
         std::filesystem::create_directories(fixture.parent_path(), ec);
         if (ec) throw std::runtime_error("cannot create test_artifacts directory");
-        write(fixture, makePsd());
+        // The close race needs a renderable exact-preview result. The
+        // structure-only makePsd fixture has no merged pixels or text rasters
+        // and correctly exits the producer before its final post boundary.
+        write(fixture, makeRasterPsd(true));
         if (!std::filesystem::exists(fixture))
             throw std::runtime_error("PSD UI fixture was not written");
 
@@ -421,6 +471,69 @@ bool runPsdQuickEditUiHistoryRegression() {
                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
         }, std::chrono::seconds(5));
         if (!listReady) throw std::runtime_error("PSD layer list was not ready within 5 seconds");
+
+        // Select a real text-layer row before arming the close-race seam. The
+        // production EN_CHANGE path only admits exact preview work when the
+        // document has an active text layer; the initial workspace may still
+        // have no selection even though its layer list is ready.
+        int previewTextRow = -1;
+        const int initialRowCount = static_cast<int>(
+            SendMessageW(layerList, LB_GETCOUNT, 0, 0));
+        for (int row = 0; row < initialRowCount; ++row) {
+            if (listBoxText(layerList, row).find(L"[文字]") != std::wstring::npos) {
+                previewTextRow = row;
+                break;
+            }
+        }
+        if (previewTextRow < 0)
+            throw std::runtime_error("PSD layer list has no text row for exact-preview race");
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(previewTextRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        if (windowText(textEdit).empty())
+            throw std::runtime_error("PSD exact-preview race text layer was not loaded");
+
+        // Pause the real exact-preview producer immediately before its final
+        // stale check/PostMessage, close the workspace, and release it only
+        // after StopPreviewWorker has invalidated the generation and drained
+        // the HWND queue. This is the concrete producer-paused-before-post
+        // regression for the close linearization.
+        ControlledPsdGuiEnvironment controlledGui;
+        if (!qiewer::psdedit::SetControlledPreviewPostPause(true))
+            throw std::runtime_error("PSD controlled preview pause could not be armed");
+        const std::wstring closeDraft = windowText(textEdit) + L" close-race";
+        setTextThroughProductionCommand(session.workspace, textEdit, closeDraft);
+        if (windowText(textEdit) != closeDraft || !qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("PSD exact-preview race EN_CHANGE did not become pending/dirty");
+        if (!pumpUntil([] {
+                return qiewer::psdedit::ControlledPreviewPostPaused();
+            }, std::chrono::seconds(5))) {
+            throw std::runtime_error("PSD exact-preview producer did not reach its pre-post pause");
+        }
+        qiewer::psdedit::ForceClose(session.workspace);
+        if (IsWindow(session.workspace))
+            throw std::runtime_error("PSD ForceClose did not destroy the paused workspace");
+        session.workspace = nullptr;
+        if (!qiewer::psdedit::SetControlledPreviewPostPause(false) ||
+            !pumpUntil([] {
+                return !qiewer::psdedit::ControlledPreviewPostPaused();
+            }, std::chrono::seconds(2))) {
+            throw std::runtime_error("PSD exact-preview producer did not leave its pre-post pause");
+        }
+        if (qiewer::psdedit::ConsumeControlledPreviewPostAccepted())
+            throw std::runtime_error("stale PSD exact-preview producer posted after close invalidation");
+
+        // Reopen through the same production entry before continuing the
+        // history/layout assertions below.
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("PSD workspace reopen after close race failed");
+        if (!pumpUntil([&]() {
+                layerList = GetDlgItem(session.workspace, kLayerListControlId);
+                textEdit = GetDlgItem(session.workspace, kTextEditControlId);
+                return layerList && textEdit &&
+                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+            }, std::chrono::seconds(5))) {
+            throw std::runtime_error("PSD workspace reopen after close race was not ready");
+        }
 
         HWND more = GetDlgItem(session.workspace,1491);
         RECT moreRect{};

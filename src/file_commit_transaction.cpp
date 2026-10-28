@@ -52,6 +52,24 @@ struct ScopedFileHandle {
     }
 };
 
+// Checkpoint/restore copies start with the source protection, before any data
+// is written. Never enable privileges or alter the source descriptor. Windows
+// may reject a foreign owner or merge an unprotected DACL with the destination;
+// the existing handle comparison below must still refuse a different result.
+struct CopySecurityDescriptor {
+    PSECURITY_DESCRIPTOR value = nullptr;
+    ~CopySecurityDescriptor() { if (value) LocalFree(value); }
+
+    DWORD Read(HANDLE source) noexcept {
+        const DWORD status = GetSecurityInfo(source, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr, &value);
+        if (status != ERROR_SUCCESS) return status;
+        if (!value || !IsValidSecurityDescriptor(value)) return ERROR_INVALID_SECURITY_DESCR;
+        return ERROR_SUCCESS;
+    }
+};
+
 bool QueryHandleFileInfo(
     HANDLE file,
     BY_HANDLE_FILE_INFORMATION& info) noexcept {
@@ -808,10 +826,11 @@ bool SameOwnerAndDacl(
     (void)leftDaclDefaulted;
     (void)rightDaclDefaulted;
 
+    const DWORD descriptorError = descriptorShapeValid ? ERROR_SUCCESS : GetLastError();
     (void)LocalFree(leftDescriptor);
     (void)LocalFree(rightDescriptor);
     if (!descriptorShapeValid || !ownersEqual || !daclEqual) {
-        error = descriptorShapeValid ? ERROR_INVALID_DATA : GetLastError();
+        error = descriptorShapeValid ? ERROR_INVALID_DATA : descriptorError;
         if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
     }
@@ -997,8 +1016,13 @@ FileCommitPublishResult CopyHandleToNewSibling(
     HANDLE sourceHandle,
     const FileIdentityRecord& expectedSource,
     const std::wstring& destination,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    std::wstring* failureStage = nullptr) {
     FileCommitPublishResult result;
+    const auto stageAt = [&](const wchar_t* name) {
+        if (failureStage) *failureStage = name;
+    };
+    stageAt(L"source-identity");
     if (sourceHandle == INVALID_HANDLE_VALUE || destination.empty() ||
         !HasStableIdentity(expectedSource)) {
         result.errorCode = ERROR_INVALID_PARAMETER;
@@ -1012,6 +1036,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
         result.error = L"撤销备份源对象身份或版本已变化。";
         return result;
     }
+    stageAt(L"source-seek");
     LARGE_INTEGER offset{};
     if (!SetFilePointerEx(sourceHandle, offset, nullptr, FILE_BEGIN)) {
         result.errorCode = GetLastError();
@@ -1019,6 +1044,16 @@ FileCommitPublishResult CopyHandleToNewSibling(
         return result;
     }
 
+    stageAt(L"source-security");
+    CopySecurityDescriptor security;
+    const DWORD securityError = security.Read(sourceHandle);
+    if (securityError != ERROR_SUCCESS) {
+        result.errorCode = securityError;
+        result.error = Win32ErrorText(L"无法读取独立副本的源保护信息。Windows 错误代码：", securityError);
+        return result;
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.value, FALSE};
+    stageAt(L"stage-create");
     static std::atomic<std::uint64_t> restoreSequence{0u};
     const std::filesystem::path parent = std::filesystem::path(destination).parent_path();
     ScopedFileHandle stage;
@@ -1032,7 +1067,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
             L".staging")).wstring();
         stage.reset(CreateFileW(
             stagingPath.c_str(), GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
-            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_SHARE_READ, &attributes, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
         if (stage.value != INVALID_HANDLE_VALUE) break;
         openError = GetLastError();
@@ -1052,12 +1087,20 @@ FileCommitPublishResult CopyHandleToNewSibling(
 
     DWORD metadataError = ERROR_SUCCESS;
     ScopedFileHandle sourceZone, stageZone;
-    if (!PinZoneIdentifier(sourceHandle, sourceZone, GENERIC_READ, metadataError) ||
-        !ValidateReplaceMetadataBase(sourceHandle, stage.value, metadataError) ||
-        !PreserveZoneIdentifier(sourceHandle, stage.value, metadataError) ||
-        !PinZoneIdentifier(stage.value, stageZone, GENERIC_READ | GENERIC_WRITE, metadataError) ||
-        (stageZone.value != INVALID_HANDLE_VALUE && !FlushFileBuffers(stageZone.value)) ||
-        !ValidateReplaceMetadata(sourceHandle, stage.value, metadataError)) {
+    const auto metadataStep = [&](const wchar_t* name, const auto& operation) {
+        stageAt(name);
+        return operation();
+    };
+    if (!metadataStep(L"source-streams", [&] { return PinZoneIdentifier(sourceHandle, sourceZone, GENERIC_READ, metadataError); }) ||
+        !metadataStep(L"stage-metadata", [&] { return ValidateReplaceMetadataBase(sourceHandle, stage.value, metadataError); }) ||
+        !metadataStep(L"zone-copy", [&] { return PreserveZoneIdentifier(sourceHandle, stage.value, metadataError); }) ||
+        !metadataStep(L"zone-pin", [&] { return PinZoneIdentifier(stage.value, stageZone, GENERIC_READ | GENERIC_WRITE, metadataError); }) ||
+        !metadataStep(L"zone-flush", [&] {
+            if (stageZone.value == INVALID_HANDLE_VALUE || FlushFileBuffers(stageZone.value)) return true;
+            metadataError = GetLastError();
+            return false;
+        }) ||
+        !metadataStep(L"metadata-verify", [&] { return ValidateReplaceMetadata(sourceHandle, stage.value, metadataError); })) {
         discardOwnedStage();
         result.errorCode = metadataError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : metadataError;
         result.error = L"源文件与独立副本暂存对象的元数据不支持安全复制（只读、加密、硬链接、附加数据流或所有者/DACL 不匹配）。";
@@ -1065,10 +1108,11 @@ FileCommitPublishResult CopyHandleToNewSibling(
     }
 
     // BackupRead may have advanced the default stream while locating the ADS.
+    stageAt(L"copy-seek");
     if (!SetFilePointerEx(sourceHandle, offset, nullptr, FILE_BEGIN) ||
         !SetFilePointerEx(stage.value, offset, nullptr, FILE_BEGIN)) {
-        discardOwnedStage();
         result.errorCode = GetLastError();
+        discardOwnedStage();
         result.error = L"无法复位独立副本的数据流。";
         return result;
     }
@@ -1086,11 +1130,13 @@ FileCommitPublishResult CopyHandleToNewSibling(
             cancellationRequested = true;
         }
         if (cancellationRequested) {
+            stageAt(L"cancel");
             failure = ERROR_CANCELLED;
             ok = false;
             break;
         }
         DWORD read = 0u;
+        stageAt(L"source-read");
         if (!ReadFile(sourceHandle, buffer.data(), kChunk, &read, nullptr)) {
             failure = GetLastError();
             ok = false;
@@ -1099,6 +1145,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
         if (read == 0u) break;
         DWORD writtenOffset = 0u;
         while (writtenOffset < read) {
+            stageAt(L"stage-write");
             DWORD written = 0u;
             if (!WriteFile(stage.value, buffer.data() + writtenOffset,
                     read - writtenOffset, &written, nullptr) || written == 0u) {
@@ -1112,12 +1159,21 @@ FileCommitPublishResult CopyHandleToNewSibling(
         if (!ok) break;
         copied += read;
     }
+    if (ok) {
+        stageAt(L"metadata-preserve");
+        if (!PreserveReplacementMetadata(sourceHandle, stage.value, true, metadataError)) {
+            failure = metadataError;
+            ok = false;
+        }
+    }
+    if (ok) stageAt(L"stage-flush");
     if (ok && !FlushFileBuffers(stage.value)) {
         failure = GetLastError();
         ok = false;
     }
     const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle);
     const FileIdentityRecord stageIdentity = QueryFileHandleIdentity(stage.value);
+    if (ok) stageAt(L"copy-identity");
     if (ok && (copied != before.fileSize ||
         !MatchesStableIdentity(before, sourceAfter) ||
         !HasStableIdentity(stageIdentity) || stageIdentity.fileSize != copied ||
@@ -1132,6 +1188,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
         return result;
     }
 
+    stageAt(L"publish");
     DWORD renameError = ERROR_SUCCESS;
     if (!RenameFileHandleWithoutReplacement(stage.value, destination, renameError)) {
         discardOwnedStage();
@@ -1139,6 +1196,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
         result.error = Win32ErrorText(L"目标已被占用或无法无覆盖恢复。Windows 错误代码：", renameError);
         return result;
     }
+    stageAt(L"published-identity");
     const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
     if (!SameStableFileObject(stageIdentity, committed)) {
         // Rename may already have committed. Do not delete by either name.
@@ -1339,20 +1397,29 @@ bool CreateFlushedTextFile(
     const std::wstring& path,
     const std::wstring& text,
     FileIdentityRecord& identity,
-    DWORD& error) noexcept {
+    DWORD& error,
+    HANDLE protectionSource = INVALID_HANDLE_VALUE) noexcept {
     identity = FileIdentityRecord{};
     if (path.empty() || path.size() > kMaxRecoveryPathChars) {
         error = ERROR_FILENAME_EXCED_RANGE;
         return false;
     }
+    CopySecurityDescriptor security;
+    if (protectionSource != INVALID_HANDLE_VALUE) {
+        error = security.Read(protectionSource);
+        if (error != ERROR_SUCCESS) return false;
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.value, FALSE};
     ScopedFileHandle file(CreateFileW(
-        path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-        FILE_SHARE_READ, nullptr, CREATE_NEW,
+        path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+        FILE_SHARE_READ, security.value ? &attributes : nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_WRITE_THROUGH, nullptr));
     if (file.value == INVALID_HANDLE_VALUE) {
         error = GetLastError();
         return false;
     }
+    if (protectionSource != INVALID_HANDLE_VALUE &&
+        !SameOwnerAndDacl(protectionSource, file.value, error)) return false;
     if (!WriteFlushedText(file.value, text, error)) return false;
     const FileIdentityRecord beforeClose = QueryFileHandleIdentity(file.value);
     if (!HasStableIdentity(beforeClose)) {
@@ -2122,8 +2189,19 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     const FileIdentityRecord* expectedIdentity,
     const std::function<bool()>& shouldCancel) {
     FileCommitBackupResult result;
+    bool fallbackAttempt = false;
+    const auto fail = [&](const wchar_t* stage, DWORD code, std::wstring error) {
+        result.stage = stage;
+        result.errorCode = code == ERROR_SUCCESS ? ERROR_INVALID_DATA : code;
+        result.error = std::move(error);
+        result.attempts.push_back({fallbackAttempt, result.stage, result.errorCode, result.error});
+    };
     if (source.empty()) {
-        result.error = L"源文件路径无效，未建立撤销备份。";
+        fail(L"source-path", ERROR_INVALID_PARAMETER, L"源文件路径无效，未建立撤销备份。");
+        return result;
+    }
+    if (CancellationRequested(shouldCancel)) {
+        fail(L"cancel", ERROR_CANCELLED, L"撤销备份已取消。");
         return result;
     }
 
@@ -2136,20 +2214,22 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT,
         nullptr));
     if (sourceHandle.value == INVALID_HANDLE_VALUE) {
-        result.error = Win32ErrorText(
+        const DWORD error = GetLastError();
+        fail(L"source-open", error, Win32ErrorText(
             L"无法独占读取源文件（可能正在被其他程序编辑），未建立撤销备份。Windows 错误代码：",
-            GetLastError());
+            error));
         return result;
     }
     if (!IsRegularFileHandle(sourceHandle.value)) {
-        result.error = L"撤销备份源不是普通文件或是 reparse 对象，未建立撤销备份。";
+        const DWORD error = GetLastError();
+        fail(L"source-type", error, L"撤销备份源不是普通文件或是 reparse 对象，未建立撤销备份。");
         return result;
     }
     const FileIdentityRecord identity = QueryFileHandleIdentity(sourceHandle.value);
     if (!identity.valid || !identity.hasStableFileId ||
         (expectedIdentity && expectedIdentity->valid &&
          !SameFileIdentity(*expectedIdentity, identity))) {
-        result.error = L"无法确认未变化的源文件身份，未建立撤销备份。";
+        fail(L"source-identity", ERROR_INVALID_DATA, L"无法确认未变化的源文件身份，未建立撤销备份。");
         return result;
     }
 
@@ -2159,21 +2239,26 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
         // a preflight reserve, not a substitute for handling ERROR_DISK_FULL.
         constexpr std::uint64_t kFreeSpaceReserve = 128ull * 1024ull * 1024ull;
         ULARGE_INTEGER freeBytes{};
-        if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr) ||
-            identity.fileSize > (std::numeric_limits<std::uint64_t>::max)() - kFreeSpaceReserve ||
+        if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr)) {
+            const DWORD error = GetLastError();
+            fail(L"space-query", error, Win32ErrorText(L"无法查询撤销目录可用空间：", error));
+            return false;
+        }
+        if (identity.fileSize > (std::numeric_limits<std::uint64_t>::max)() - kFreeSpaceReserve ||
             freeBytes.QuadPart < identity.fileSize + kFreeSpaceReserve) {
-            result.error = L"磁盘可用空间不足以安全创建独立撤销副本（需为其他写入预留空间）。";
+            fail(L"space-reserve", ERROR_DISK_FULL, L"磁盘可用空间不足以安全创建独立撤销副本（需为其他写入预留空间）。");
             return false;
         }
         const std::wstring ready = (directory / UniqueBackupLeaf()).wstring();
         // Reuse the protected source handle held by CreateUndoCheckpoint.  The
         // copy must not reopen `source` by pathname after this identity check.
+        std::wstring copyStage;
         const FileCommitPublishResult published = CopyHandleToNewSibling(
-            sourceHandle.value, identity, ready, shouldCancel);
+            sourceHandle.value, identity, ready, shouldCancel, &copyStage);
         if (!published.committed) {
             cancellationRequested = published.errorCode == ERROR_CANCELLED;
-            result.error = published.error.empty()
-                ? L"无法创建独立撤销副本。" : published.error;
+            fail(copyStage.c_str(), published.errorCode, published.error.empty()
+                ? L"无法创建独立撤销副本。" : published.error);
             return false;
         }
         const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle.value);
@@ -2188,7 +2273,7 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             // Only delete the actual checkpoint we just created, never a
             // third-party object that may occupy its pathname.
             DeleteOwnedFile(ready, copyIdentity);
-            result.error = L"复制期间源文件或撤销副本身份无法验证，未建立撤销备份。";
+            fail(L"checkpoint-identity", ERROR_INVALID_DATA, L"复制期间源文件或撤销副本身份无法验证，未建立撤销备份。");
             return false;
         }
         const std::wstring mappingPath = ready + L".map";
@@ -2199,7 +2284,7 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
         FileIdentityRecord mappingIdentity;
         DWORD mappingError = ERROR_SUCCESS;
         if (!CreateFlushedTextFile(
-                mappingPath, mapping, mappingIdentity, mappingError)) {
+                mappingPath, mapping, mappingIdentity, mappingError, sourceHandle.value)) {
             // The mapping is part of the durable checkpoint contract.  Keep
             // both objects for read-only discovery when its write/flush is
             // uncertain; a caller must not treat this failed result as an
@@ -2209,8 +2294,8 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             result.sourceIdentity = sourceAfter;
             result.checkpointIdentity = copyIdentity;
             result.mappingIdentity = mappingIdentity;
-            result.error = Win32ErrorText(
-                L"撤销备份映射未能持久化，checkpoint 与映射已保留供只读发现：", mappingError);
+            fail(L"mapping", mappingError, Win32ErrorText(
+                L"撤销备份映射未能持久化，checkpoint 与映射已保留供只读发现：", mappingError));
             return false;
         }
         result.backupPath = ready;
@@ -2218,6 +2303,8 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
         result.sourceIdentity = sourceAfter;
         result.checkpointIdentity = copyIdentity;
         result.mappingIdentity = mappingIdentity;
+        result.stage.clear();
+        result.errorCode = ERROR_SUCCESS;
         result.error.clear();
         return true;
     };
@@ -2226,6 +2313,9 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     const std::filesystem::path siblingRoot = sourceFolder / L".qiewer_undo";
     std::error_code directoryError;
     const bool createdSiblingRoot = std::filesystem::create_directory(siblingRoot, directoryError);
+    if (directoryError) {
+        fail(L"sibling-directory", static_cast<DWORD>(directoryError.value()), L"无法创建源目录内的撤销目录。");
+    }
     directoryError.clear();
     if (std::filesystem::is_directory(siblingRoot, directoryError) && !directoryError) {
         if (createdSiblingRoot) {
@@ -2241,15 +2331,22 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             std::error_code emptyError;
             std::filesystem::remove(siblingRoot, emptyError);
         }
-        if (cancellationRequested) return result;
+        // A failed durable mapping already owns recovery evidence. Do not
+        // overwrite its receipt with another attempt or report fallback success.
+        if (cancellationRequested || !result.backupPath.empty()) return result;
+    } else if (result.error.empty()) {
+        fail(L"sibling-directory", directoryError ? static_cast<DWORD>(directoryError.value()) : ERROR_DIRECTORY,
+            L"源目录内的撤销路径不是可用目录。");
     }
 
     // A fallback root may be on another volume. Its backup is still a real
     // copy, never a hard link. The exclusive source lease remains held.
     if (!fallbackUndoRoot.empty()) {
+        fallbackAttempt = true;
         const std::filesystem::path fallbackRoot(fallbackUndoRoot);
         std::error_code fallbackError;
         std::filesystem::create_directories(fallbackRoot, fallbackError);
+        if (fallbackError) fail(L"fallback-directory", static_cast<DWORD>(fallbackError.value()), L"无法创建备用撤销目录。");
         if (!fallbackError && tryIndependentCopy(fallbackRoot)) return result;
         if (cancellationRequested) return result;
     }

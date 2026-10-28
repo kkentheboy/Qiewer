@@ -63,6 +63,20 @@ bool RequestClose(HWND workspace, bool animate = true);
 // Host shutdown path: closes without showing a dirty prompt.
 void ForceClose(HWND workspace);
 
+// Final native execution shutdown. The Viewer calls this after ForceClose()
+// and before shared pool/PDFium/COM teardown; it joins the existing PSD open,
+// layer-thumbnail, and exact-preview workers. The process-lifetime finalizer
+// calls the same idempotent API as a last-resort fallback.
+void ShutdownNativeExecution() noexcept;
+
+// Controlled GUI self-test seam. It is inert unless the controlled test
+// environment is enabled; the test pauses the exact-preview producer just
+// before its final currentness check, closes the workspace, then verifies that
+// the stale producer never posts to the destroyed HWND.
+bool SetControlledPreviewPostPause(bool enabled) noexcept;
+bool ControlledPreviewPostPaused() noexcept;
+bool ConsumeControlledPreviewPostAccepted() noexcept;
+
 bool IsWorkspace(HWND hwnd) noexcept;
 // Accepted close owns presentation until the retained workspace is destroyed.
 bool IsClosing(HWND workspace) noexcept;

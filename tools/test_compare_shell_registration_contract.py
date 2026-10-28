@@ -1,6 +1,6 @@
 from pathlib import Path
 import re, sys
-from contract_effective_sources import read_effective_installer
+from contract_effective_sources import read_effective_installer, read_effective_release
 
 root=Path(__file__).resolve().parents[1]
 text=read_effective_installer(root)
@@ -37,7 +37,7 @@ provider=(root / 'thumbnail' / 'QiewerThumbnail.cpp').read_text(encoding='utf-8'
 transport=(root / 'src' / 'shell_integration' / 'qiewer_shell_selection.cpp').read_text(encoding='utf-8')
 implementation=provider + transport
 provider_probe=(root / 'tools' / 'thumbnail_provider_probe.cpp').read_text(encoding='utf-8')
-if 'bool LaunchQiewerForShellSelection' not in implementation or \
+if 'HRESULT LaunchQiewerForShellSelection' not in implementation or \
    'ShellSelectionLaunchMode::Open' not in implementation or \
    'else if (paths.size() > 1u)' not in implementation:
     print('FAIL: QiewerOpen DropTarget does not route one file to normal open')
@@ -147,7 +147,8 @@ for needle in (
     'LaunchQiewerForQuickCompressionSelection',
     'ExtractShellSelection(dataObject, paths, 0u, false)',
     'command.size() >= kMaxCreateProcessCommand',
-    '所选文件过多，无法一次性启动格式转换',
+    'HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW)',
+    'NotifyShellSelectionError',
     'QiewerComClass::FormatConversionDropTarget',
     'Qiewer Format Conversion Drop Target',
     'QiewerFormatConversionDropVersion',
@@ -177,6 +178,20 @@ if 'function VerifyFormatConversionDropTargetClass: Boolean;' not in text or \
    'function VerifyFormatConversionVerbBindings: Boolean;' not in text:
     print('FAIL: installer conversion DropTarget verification is missing')
     sys.exit(1)
+prompt_exe = 'QiewerShellDropHost.exe'
+if f'Source: "{{#PackageStageDir}}\\{prompt_exe}"' not in text:
+    raise AssertionError('installed Shell error prompt must be shipped with the adapter')
+close_filter = re.search(r'^CloseApplicationsFilter=(.*)$', text, re.M)
+assert close_filter and prompt_exe in close_filter.group(1).split(','), \
+    'installer must handle a running prompt through its existing close/lock policy'
+release = read_effective_release(root)
+assert f'"build\\{prompt_exe}" "dist\\{prompt_exe}"' in release and \
+    f'"build\\{prompt_exe}" "%PACKAGE_STAGE%\\{prompt_exe}"' in release, \
+    'release must stage the built prompt for standalone and installer packages'
+vscode_build = (root / 'tools/vscode_build.bat').read_text(encoding='utf-8-sig')
+for package_loop in re.findall(r'for %%F in \((Qiewer\.exe [^\r\n]+)\) do', vscode_build):
+    assert prompt_exe in package_loop.split(), \
+        'package/dist/conflict handling must include the installed prompt dependency'
 cleanup = (root / 'installer' / 'qiewer-shell-user-cleanup.ps1').read_text(encoding='utf-8')
 for needle in (
     "Id = '{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'; Legacy = $false",

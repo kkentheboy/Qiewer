@@ -85,6 +85,10 @@ distinct from human visual acceptance.
   image. Compare thumbnail input closes only its current pane wall.
   Embedded PSD/AI child Esc also leaves an expanded native ComboBox (including
   its inner Edit) to native dropdown cancellation before workspace close routing.
+  After native IME/dropdown cancellation, AI color inputs cancel an uncommitted debounced color edit in the existing
+  workspace: restore its controls, add no history, and keep it open. A retired
+  timer cannot commit that input. Transform capture cancellation retains priority;
+  a subsequent Esc without pending color uses the existing close/unsaved policy.
 - Thumbnail Esc closes the current popup first. A pending recursive search is
   cancelled by `FolderBrowseRuntime` while retaining its applied query and partial
   results; the next Esc clears that query, and a subsequent Esc closes the wall.

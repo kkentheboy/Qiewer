@@ -1,17 +1,21 @@
 #pragma once
 
+#include "preview_proxy.h"
+
 #include "edit_session.h"
 #include "file_identity.h"
 #include "qiewer_document.h"
 #include "ui_async_gate.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <utility>
@@ -60,6 +64,8 @@ struct RenderedPreviewCacheEntry {
 // DocumentSession. PSD/AI editor internals remain separate until their own PRs.
 class EditWorkspaceRuntime {
 public:
+    ~EditWorkspaceRuntime() noexcept;
+
     struct RestoreRequestToken {
         std::uint64_t requestId = 0u;
         std::uint64_t generation = 0u;
@@ -128,8 +134,26 @@ public:
     std::uint64_t CurrentRecipePreviewGeneration() const noexcept {
         return recipePreviewGeneration_.load(std::memory_order_acquire);
     }
+
+    // Keeps one serial worker alive and replaces only the not-yet-started
+    // preview closure. The shared_ptr wrapper makes the internal std::function
+    // copyable without requiring callers' lambdas to be copyable.
+    template <typename Function>
+    void StartLatestPreviewWorker(Function&& function) {
+        using Task = std::decay_t<Function>;
+        auto task = std::make_shared<Task>(std::forward<Function>(function));
+        StartLatestPreviewWorkerTask([task = std::move(task)]() mutable {
+            (*task)();
+        });
+    }
+
+    // Compatibility for the existing caller while the UI call site migrates
+    // recipe-upgrade work. Recipe upgrades retain their independent worker
+    // vector and are not part of the latest interactive preview queue.
     template <typename Function>
     void StartRecipePreviewWorker(Function&& function) {
+        std::lock_guard<std::mutex> lock(recipePreviewMutex_);
+        if (recipePreviewStop_ || closing_.load(std::memory_order_acquire)) return;
         recipePreviewThreads_.emplace_back(std::forward<Function>(function));
     }
     void ReapFinishedRecipePreviewWorkers();
@@ -143,6 +167,27 @@ public:
     // The source revision is the original-preview ContextEpoch carried by the
     // caller, never the editable recipe revision.
     RestoreRequestToken BeginRestoreRequest(std::uint64_t sourceRevision) noexcept;
+    // Interactive preview requests share one epoch for the duration of a
+    // scrub. A new request may replace the exact restore token without
+    // invalidating that epoch, so historical snapshots from the same gesture
+    // can still be presented in serial order.
+    std::uint64_t BeginPreviewInteraction() noexcept;
+    void EndPreviewInteraction() noexcept;
+    std::uint64_t CurrentPreviewInteraction() const noexcept {
+        if (!previewInteractionActive_.load(std::memory_order_acquire)) return 0u;
+        return previewInteractionEpoch_.load(std::memory_order_acquire);
+    }
+    bool IsPreviewInteractionCurrent(std::uint64_t epoch) const noexcept;
+    bool IsPreviewWorkCurrent(const RestoreRequestToken& token, std::uint64_t epoch) const noexcept {
+        return IsRestoreRequestCurrent(token) && (epoch == 0u || IsPreviewInteractionCurrent(epoch));
+    }
+    // UI-owner access; workers capture the retained input before dispatch.
+    const std::shared_ptr<InteractionPreviewInput>& InteractionInput() const noexcept { return interactionInput_; }
+    void SetInteractionInput(std::shared_ptr<InteractionPreviewInput> input) noexcept { interactionInput_ = std::move(input); }
+
+    // Invalidates only the current preview request. Lifecycle cancellation
+    // additionally ends any active interaction through CancelRestoreRequest.
+    void CancelPreviewRequest() noexcept;
     void CancelRestoreRequest() noexcept;
     bool CompleteRestoreRequest(const RestoreRequestToken& token) noexcept;
     bool RestoreRequestActive() const noexcept {
@@ -152,6 +197,18 @@ public:
     bool CanCommitRestore(
         const RestoreRequestToken& token,
         const std::wstring& sourcePath) const noexcept;
+    // Interactive snapshots are allowed to lag the latest mutable state, but
+    // must remain within the same active gesture and immutable source context.
+    // The request id barrier prevents a cache-hit cancellation from admitting
+    // a late frame from the retired request.
+    bool CanCommitInteractivePreview(
+        const RestoreRequestToken& token,
+        std::uint64_t interactionEpoch,
+        const std::wstring& sourcePath,
+        const FileIdentityRecord& sourceIdentity,
+        DocumentId docId,
+        std::uint64_t contextEpoch) const noexcept;
+    void MarkPreviewPresented(const RestoreRequestToken& token) noexcept;
 
     static std::size_t ImageByteSize(const std::shared_ptr<DecodedImage>& image) noexcept {
         if (!image) return 0u;
@@ -193,6 +250,8 @@ public:
     static bool IsGpuPreviewKey(const std::wstring& key) noexcept;
 
 private:
+    void StartLatestPreviewWorkerTask(std::function<void()> task);
+    void RunLatestPreviewWorker() noexcept;
     void RecalculateRenderedPreviewCacheBytesLocked() noexcept;
 
     UiAsyncGate prepareGate_;
@@ -203,6 +262,7 @@ private:
     DocumentSession session_{};
     std::uint64_t nextDocumentId_ = 1u;
     std::shared_ptr<DecodedImage> originalPreview_;
+    std::shared_ptr<InteractionPreviewInput> interactionInput_;
     FileIdentityRecord sourceIdentity_{};
     std::wstring sourcePath_;
     std::wstring originalDiskPath_;
@@ -210,7 +270,14 @@ private:
     std::shared_ptr<DecodedImage> recipeSourceImage_;
     EditRecipe recipe_{};
     std::atomic<std::uint64_t> recipePreviewGeneration_{0u};
+    mutable std::mutex latestPreviewMutex_;
+    std::condition_variable latestPreviewCondition_;
+    std::function<void()> latestPreviewPending_;
+    std::thread latestPreviewWorker_;
+    bool latestPreviewStop_ = false;
+    mutable std::mutex recipePreviewMutex_;
     std::vector<std::thread> recipePreviewThreads_;
+    bool recipePreviewStop_ = false;
 
     mutable std::mutex previewCacheMutex_;
     std::unordered_map<RenderedPreviewCacheKey, RenderedPreviewCacheEntry, RenderedPreviewCacheKeyHash> previewCache_;
@@ -222,7 +289,10 @@ private:
     std::atomic<std::uint64_t> restoreGeneration_{0u};
     std::atomic<std::uint64_t> activeRestoreRequestId_{0u};
     std::atomic<std::uint64_t> activeRestoreSourceRevision_{0u};
+    std::atomic<std::uint64_t> lastPresentedPreviewRequestId_{0u};
+    std::atomic<std::uint64_t> previewInteractionEpoch_{0u};
     std::atomic_bool restoreRequestActive_{false};
+    std::atomic_bool previewInteractionActive_{false};
     std::atomic_bool closing_{false};
 };
 

@@ -1,6 +1,7 @@
 #include "edit_workspace_runtime.h"
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 #include <windows.h>
 
@@ -36,6 +37,12 @@ bool SameFilePathNeedsIdentityProof(
 }
 
 }  // namespace
+
+EditWorkspaceRuntime::~EditWorkspaceRuntime() noexcept {
+    closing_.store(true, std::memory_order_release);
+    CancelRestoreRequest();
+    JoinRecipePreviewWorkers();
+}
 
 bool EditWorkspaceRuntime::EnsureRasterEditSession(
     std::shared_ptr<DecodedImage> sourceImage,
@@ -105,8 +112,8 @@ bool EditWorkspaceRuntime::BeginWorkspace(
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
     CancelPrepare();
-    CancelRestoreRequest();
     closing_.store(true, std::memory_order_release);
+    CancelRestoreRequest();
     ClearRenderedPreviewCache();
     contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
     active_ = false;
@@ -181,29 +188,124 @@ void EditWorkspaceRuntime::TruncateRecipe(std::size_t operationCount) {
 }
 
 void EditWorkspaceRuntime::ReapFinishedRecipePreviewWorkers() {
-    auto iterator = recipePreviewThreads_.begin();
-    while (iterator != recipePreviewThreads_.end()) {
-        if (iterator->joinable() && WaitForSingleObject(iterator->native_handle(), 0) == WAIT_OBJECT_0) {
-            iterator->join();
-            iterator = recipePreviewThreads_.erase(iterator);
-        } else {
-            ++iterator;
+    // The latest-preview worker is intentionally persistent. It owns no UI
+    // state and waits on latestPreviewCondition_ between serial tasks, so there
+    // is no finished per-request thread to reap there. Recipe-upgrade workers
+    // remain an independent vector and share this lifecycle mutex with the
+    // watchdog/caller that starts or cancels them.
+    std::vector<std::thread> finished;
+    {
+        std::lock_guard<std::mutex> lock(recipePreviewMutex_);
+        auto iterator = recipePreviewThreads_.begin();
+        while (iterator != recipePreviewThreads_.end()) {
+            if (iterator->joinable() &&
+                WaitForSingleObject(iterator->native_handle(), 0) == WAIT_OBJECT_0) {
+                finished.emplace_back(std::move(*iterator));
+                iterator = recipePreviewThreads_.erase(iterator);
+            } else {
+                ++iterator;
+            }
         }
+    }
+    for (auto& worker : finished) {
+        if (worker.joinable()) worker.join();
     }
 }
 
 void EditWorkspaceRuntime::CancelRecipePreviewSynchronousIo() {
-    for (std::thread& worker : recipePreviewThreads_) {
-        if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+    {
+        std::lock_guard<std::mutex> lock(latestPreviewMutex_);
+        if (latestPreviewWorker_.joinable()) {
+            CancelSynchronousIo(latestPreviewWorker_.native_handle());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(recipePreviewMutex_);
+        for (std::thread& worker : recipePreviewThreads_) {
+            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+        }
     }
     ReapFinishedRecipePreviewWorkers();
 }
 
 void EditWorkspaceRuntime::JoinRecipePreviewWorkers() {
-    for (std::thread& worker : recipePreviewThreads_) {
+    std::function<void()> pending;
+    std::thread latestWorker;
+    {
+        std::lock_guard<std::mutex> lock(latestPreviewMutex_);
+        latestPreviewStop_ = true;
+        pending = std::move(latestPreviewPending_);
+        latestWorker = std::move(latestPreviewWorker_);
+    }
+    std::vector<std::thread> recipeWorkers;
+    {
+        std::lock_guard<std::mutex> lock(recipePreviewMutex_);
+        recipePreviewStop_ = true;
+        recipeWorkers.swap(recipePreviewThreads_);
+    }
+    // Release arbitrary closure captures outside the lifecycle mutex. A
+    // pending result may own substantial state and must never run a destructor
+    // that can re-enter this runtime while the mutex is held.
+    pending = {};
+    latestPreviewCondition_.notify_all();
+    if (latestWorker.joinable()) latestWorker.join();
+    for (auto& worker : recipeWorkers) {
         if (worker.joinable()) worker.join();
     }
-    recipePreviewThreads_.clear();
+    // Joining an open owner's current producers is not a permanent close.
+    // Re-arm only after every old executor has retired; shutdown admission
+    // remains closed through the existing closing authority.
+    std::scoped_lock lock(latestPreviewMutex_, recipePreviewMutex_);
+    if (!closing_.load(std::memory_order_acquire)) {
+        latestPreviewStop_ = false;
+        recipePreviewStop_ = false;
+    }
+}
+
+void EditWorkspaceRuntime::StartLatestPreviewWorkerTask(std::function<void()> task) {
+    if (!task) return;
+    std::function<void()> replaced;
+    {
+        std::lock_guard<std::mutex> lock(latestPreviewMutex_);
+        if (latestPreviewStop_ || closing_.load(std::memory_order_acquire)) return;
+        // Replacing a pending closure releases the previous shared_ptr wrapper
+        // after leaving the lifecycle mutex; only the task already taken by the
+        // worker may continue running.
+        replaced = std::move(latestPreviewPending_);
+        latestPreviewPending_ = std::move(task);
+        if (!latestPreviewWorker_.joinable()) {
+            try {
+                latestPreviewWorker_ = std::thread(
+                    &EditWorkspaceRuntime::RunLatestPreviewWorker, this);
+            } catch (...) {
+                task = std::move(latestPreviewPending_);
+                throw;
+            }
+        }
+    }
+    replaced = {};
+    latestPreviewCondition_.notify_one();
+}
+
+void EditWorkspaceRuntime::RunLatestPreviewWorker() noexcept {
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(latestPreviewMutex_);
+            latestPreviewCondition_.wait(lock, [this] {
+                return latestPreviewStop_ || static_cast<bool>(latestPreviewPending_);
+            });
+            if (latestPreviewStop_ && !latestPreviewPending_) return;
+            task = std::move(latestPreviewPending_);
+        }
+        try {
+            if (task) task();
+        } catch (...) {
+            // The UI-owned closure is responsible for publishing a terminal
+            // failure. The persistent transport must survive an unexpected
+            // exception so a later latest request can still execute.
+        }
+    }
 }
 
 void EditWorkspaceRuntime::SetWindowAlive(bool alive) {
@@ -232,11 +334,55 @@ EditWorkspaceRuntime::RestoreRequestToken EditWorkspaceRuntime::BeginRestoreRequ
     return RestoreRequestToken{requestId, generation, sourceRevision};
 }
 
-void EditWorkspaceRuntime::CancelRestoreRequest() noexcept {
+std::uint64_t EditWorkspaceRuntime::BeginPreviewInteraction() noexcept {
+    interactionInput_.reset();
+    const std::uint64_t epoch =
+        previewInteractionEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    previewInteractionActive_.store(true, std::memory_order_release);
+    return epoch;
+}
+
+void EditWorkspaceRuntime::EndPreviewInteraction() noexcept {
+    interactionInput_.reset();
+    previewInteractionActive_.store(false, std::memory_order_release);
+    previewInteractionEpoch_.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+bool EditWorkspaceRuntime::IsPreviewInteractionCurrent(std::uint64_t epoch) const noexcept {
+    return epoch != 0u &&
+        previewInteractionActive_.load(std::memory_order_acquire) &&
+        epoch == previewInteractionEpoch_.load(std::memory_order_acquire);
+}
+
+void EditWorkspaceRuntime::CancelPreviewRequest() noexcept {
+    // Keep request ids monotonic even though there is no active request after
+    // cancellation. The next BeginRestoreRequest receives exactly this
+    // barrier value, while every late result from the retired request is
+    // strictly below it.
+    const std::uint64_t activeRequestId =
+        activeRestoreRequestId_.load(std::memory_order_acquire);
+    const std::uint64_t barrier = activeRequestId ==
+            (std::numeric_limits<std::uint64_t>::max)()
+        ? activeRequestId : activeRequestId + 1u;
+    auto lastPresented = lastPresentedPreviewRequestId_.load(std::memory_order_acquire);
+    while (lastPresented < barrier &&
+           !lastPresentedPreviewRequestId_.compare_exchange_weak(
+               lastPresented, barrier, std::memory_order_acq_rel,
+               std::memory_order_acquire)) {}
+
     restoreRequestActive_.store(false, std::memory_order_release);
     restoreGeneration_.fetch_add(1u, std::memory_order_acq_rel);
-    activeRestoreRequestId_.store(0u, std::memory_order_release);
     activeRestoreSourceRevision_.store(0u, std::memory_order_release);
+    std::function<void()> pending;
+    {
+        std::lock_guard<std::mutex> lock(latestPreviewMutex_);
+        pending = std::move(latestPreviewPending_);
+    }
+}
+
+void EditWorkspaceRuntime::CancelRestoreRequest() noexcept {
+    CancelPreviewRequest();
+    EndPreviewInteraction();
 }
 
 bool EditWorkspaceRuntime::CompleteRestoreRequest(
@@ -246,7 +392,6 @@ bool EditWorkspaceRuntime::CompleteRestoreRequest(
     // are serialized by the existing workspace owner.
     if (!IsRestoreRequestCurrent(token)) return false;
     restoreRequestActive_.store(false, std::memory_order_release);
-    activeRestoreRequestId_.store(0u, std::memory_order_release);
     activeRestoreSourceRevision_.store(0u, std::memory_order_release);
     return true;
 }
@@ -268,9 +413,39 @@ bool EditWorkspaceRuntime::CanCommitRestore(
     if (!IsRestoreRequestCurrent(token)) return false;
     // This is the UI-owner boundary. Revalidate the mutable session/workspace
     // identity and the original-preview lifetime before accepting worker data.
-    return active_ && session_.Active() && !closing_.load(std::memory_order_acquire) &&
+    return session_.Active() && !closing_.load(std::memory_order_acquire) &&
         sourcePath_ == sourcePath &&
         token.sourceRevision == contextEpoch_.load(std::memory_order_acquire);
+}
+
+bool EditWorkspaceRuntime::CanCommitInteractivePreview(
+    const RestoreRequestToken& token,
+    std::uint64_t interactionEpoch,
+    const std::wstring& sourcePath,
+    const FileIdentityRecord& sourceIdentity,
+    DocumentId docId,
+    std::uint64_t contextEpoch) const noexcept {
+    if (!IsPreviewInteractionCurrent(interactionEpoch) || !token.Valid()) return false;
+    if (token.requestId < lastPresentedPreviewRequestId_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!active_ || !session_.Active() || closing_.load(std::memory_order_acquire)) return false;
+    if (contextEpoch == 0u || contextEpoch != contextEpoch_.load(std::memory_order_acquire) ||
+        token.sourceRevision != contextEpoch) {
+        return false;
+    }
+    if (sourcePath_ != sourcePath || docId != document_.Id()) return false;
+    if (sourceIdentity.valid != sourceIdentity_.valid) return false;
+    return !sourceIdentity.valid || SameFileIdentity(sourceIdentity, sourceIdentity_);
+}
+
+void EditWorkspaceRuntime::MarkPreviewPresented(const RestoreRequestToken& token) noexcept {
+    if (!token.Valid()) return;
+    auto lastPresented = lastPresentedPreviewRequestId_.load(std::memory_order_acquire);
+    while (lastPresented < token.requestId &&
+           !lastPresentedPreviewRequestId_.compare_exchange_weak(
+               lastPresented, token.requestId, std::memory_order_acq_rel,
+               std::memory_order_acquire)) {}
 }
 
 RenderedPreviewCacheKey EditWorkspaceRuntime::MakePreviewKey(std::uint32_t stageOrVariant) const {
@@ -383,7 +558,7 @@ bool EditWorkspaceRuntime::IsPreviewCurrent(
     const FileIdentityRecord& sourceIdentity,
     DocumentId docId,
     std::uint64_t stateVersion) const noexcept {
-    if (!active_) return false;
+    if (!session_.Active()) return false;
     if (generation != previewGeneration_.load(std::memory_order_acquire)) return false;
     if (contextEpoch != contextEpoch_.load(std::memory_order_acquire)) return false;
     if (sourceIdentity.valid != sourceIdentity_.valid) return false;

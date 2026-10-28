@@ -179,7 +179,7 @@ struct PdfDocumentSession::Impl {
     }
 };
 
-PdfDocumentSession::PdfDocumentSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+PdfDocumentSession::PdfDocumentSession(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 PdfDocumentSession::~PdfDocumentSession() {
     if (impl_) PdfWorkerClient::Shared().ReleaseSession(impl_->sessionLease);
 }
@@ -205,7 +205,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
     const CallStatus remote =
         PdfWorkerClient::Shared().Open(path, pageCount, error, probe, 0u, &sessionLease);
     if (remote == CallStatus::Success) {
-        auto impl = std::make_unique<Impl>();
+        auto impl = std::make_shared<Impl>();
         impl->path = path;
         impl->pageCount = pageCount;
         impl->sessionLease = sessionLease;
@@ -219,7 +219,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
         if (!fallbackError.empty()) error = std::move(fallbackError);
         return {};
     }
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
     impl->path = path;
     impl->pageCount = fallback->PageCount();
     impl->fallback = std::move(fallback);

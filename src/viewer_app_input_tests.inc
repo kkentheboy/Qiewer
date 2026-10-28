@@ -510,11 +510,12 @@
         const auto sourceBIdentityBeforeDelete = QueryFileIdentity(b);
         const auto sourceCIdentityBeforeDelete = QueryFileIdentity(c);
         key(hwnd_, VK_DELETE);
-        check(controlledInputDeleteTarget_.empty() && controlledInputActions_.empty() &&
+        check(controlledInputDeleteTarget_ == b &&
+            controlledInputActions_ == std::vector<std::wstring>{L"Delete"} &&
             sameInputIdentity(sourceAIdentityBeforeDelete, QueryFileIdentity(a)) &&
             sameInputIdentity(sourceBIdentityBeforeDelete, QueryFileIdentity(b)) &&
             sameInputIdentity(sourceCIdentityBeforeDelete, QueryFileIdentity(c)),
-            L"unavailable Delete capability rejects explicit B before the input sink and preserves source identities");
+            L"enabled Delete capability reaches the controlled sink for explicit B and preserves source identities");
         for (const auto& selection : std::vector<std::vector<std::wstring>>{{}, {a,b}, {(root/L"stale.png").wstring()}}) {
             controlledInputActions_.clear(); normalThumbnailSelection_ = selection;
             key(openButton_, VK_DELETE);
@@ -606,14 +607,16 @@
         settings_.autoSaveEdits = true; dirty_ = true;
         const auto dirtyDeleteIdentity = QueryFileIdentity(a);
         key(hwnd_, VK_DELETE);
-        check(controlledInputActions_.empty() && !pendingThumbnailDeletePresentation_ && dirty_ &&
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Save"} &&
+            pendingThumbnailDeletePresentation_.has_value() && dirty_ &&
             sameInputIdentity(dirtyDeleteIdentity, QueryFileIdentity(a)),
-            L"unavailable dirty Delete capability rejects before the save actor and preserves source A");
+            L"enabled dirty Delete capability reaches the controlled save sink and preserves source A");
         ExecutePostCommitAction(MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, a), a, {});
-        check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty() &&
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Save"} &&
+            controlledInputDeleteTarget_.empty() &&
             !pendingThumbnailDeletePresentation_ && dirty_ &&
             sameInputIdentity(dirtyDeleteIdentity, QueryFileIdentity(a)),
-            L"unavailable save continuation remains before the delete sink and preserves dirty source A");
+            L"save continuation without a committed source token remains before the delete sink and preserves dirty source A");
         dirty_ = false;
         settings_.autoSaveEdits = false;
         normal();
@@ -758,6 +761,49 @@
         settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
         key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
+        // Exercise the production rail hit-test and pointer teardown with a
+        // multi-page descriptor. No backend is installed: this is an input
+        // lifecycle test, not PDF rendering or visual acceptance.
+        for (int finish = 0; finish < 4; ++finish) {
+            normal(); normalThumbnailBrowserState_.Reset(true);
+            const auto path = (root / L"scrub-input.pdf").wstring();
+            pdfRuntime_.BeginDocumentOpen(path, 0u);
+            fasticc::PdfDocumentDescriptor document;
+            document.path = path;
+            document.pages.assign(5u, fasticc::PdfPageDescriptor{600.0f, 800.0f});
+            pdfRuntime_.CompleteDocumentOpen(nullptr, std::move(document), 0u);
+            RECT client{}; GetClientRect(hwnd_, &client);
+            const auto metrics = fasticc::ComputePdfScrollIndicatorMetrics(
+                static_cast<float>(client.left), static_cast<float>(client.top),
+                static_cast<float>(client.right - client.left), 5u, 0.0f, UiF(1.0f));
+            const int x = static_cast<int>(metrics.thumbLeft + metrics.thumbWidth * 0.5f);
+            const int y = static_cast<int>(metrics.top);
+            check(HandlePdfScrollIndicatorLeftButtonDown(x, y) && pdfPageScrubbing_ &&
+                  pointerInteractionOwner_ == fasticc::PointerInteractionOwner::PdfPageScrub &&
+                  GetCapture() == hwnd_, L"PDF rail production press owns capture and scrub");
+            if (finish == 0) EndPdfPageScrub(true);
+            else if (finish == 1) ExitPdfDocument(false);
+            else if (finish == 2) {
+                HWND other = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,
+                    0, 0, 1, 1, hwnd_, nullptr, instance_, nullptr);
+                check(other != nullptr, L"PDF capture-loss test child exists");
+                if (other) { SetCapture(other); ReleaseCapture(); DestroyWindow(other); }
+            } else {
+                ReleaseCapture(); // Win32 normally cancels synchronously.
+                // Also cover defensive teardown after physical capture has
+                // already gone but its logical owner still needs retirement.
+                pdfPageScrubbing_ = true;
+                pointerInteractionOwner_ = fasticc::PointerInteractionOwner::PdfPageScrub;
+                EndPdfPageScrub(false);
+            }
+            check(!pdfPageScrubbing_ && GetCapture() != hwnd_ &&
+                  pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+                  L"PDF finish/exit/capture loss retires logical and physical owner");
+            const auto target = pdfPageScrubTargetPage_;
+            UpdatePdfPageScrub(client.right, y);
+            check(pdfPageScrubTargetPage_ == target,
+                  L"PDF movement after teardown cannot continue page scrub");
+        }
         // F0 production lifecycle: capture/focus loss must cancel the
         // authoritative PDF page-scrub owner instead of leaving a stuck drag.
         normal(); normalThumbnailBrowserState_.Reset(true);

@@ -1934,6 +1934,12 @@ std::condition_variable g_previewWorkerCv;
 std::optional<PreviewAsyncJob> g_previewPendingJob;
 bool g_previewWorkerStop = false;
 std::thread g_previewWorker;
+// Controlled GUI self-test hooks. The pause is deliberately outside
+// g_previewWorkerMutex so the close path can invalidate the generation while
+// a producer is stopped immediately before the final stale check/post.
+std::atomic_bool g_controlledPreviewPostPause{false};
+std::atomic_bool g_controlledPreviewPostPaused{false};
+std::atomic_bool g_controlledPreviewPostAccepted{false};
 
 std::wstring PsdMetricsContext(
     std::uint64_t sessionGeneration,
@@ -3144,13 +3150,20 @@ void LayerThumbWorkerMain() {
         try {
             ready->bitmap = BuildLayerThumb(*job.document, job.ref);
         } catch (...) {}
-        if (stale()) {
-            std::lock_guard lock(g_layerThumbMutex);
-            g_layerThumbPending.erase(job.key);
-            continue;
+        bool posted = false;
+        {
+            // CancelLayerThumbWork()/ShutdownLayerThumbWorkers use this same
+            // queue mutex while invalidating the epoch. Holding it across the
+            // final stale check and PostMessage makes the HWND transport
+            // linearizable with close/drain; no raw result can be queued after
+            // WM_DESTROY has drained the window.
+            std::lock_guard<std::mutex> postLock(g_layerThumbQueueMutex);
+            if (!g_layerThumbWorkersStop && !stale() && IsWindow(job.notify)) {
+                posted = PostMessageW(job.notify, WM_APP_LAYER_THUMB_READY, 0,
+                                      reinterpret_cast<LPARAM>(ready.get())) != FALSE;
+            }
         }
-        if (IsWindow(job.notify) && PostMessageW(job.notify, WM_APP_LAYER_THUMB_READY, 0,
-                                                reinterpret_cast<LPARAM>(ready.get()))) {
+        if (posted) {
             ready.release();
         } else {
             std::lock_guard lock(g_layerThumbMutex);
@@ -3170,10 +3183,10 @@ void EnsureLayerThumbWorkers() {
 }
 
 void CancelLayerThumbWork() {
-    g_layerThumbEpoch.fetch_add(1, std::memory_order_relaxed);
     std::vector<uint64_t> cancelledKeys;
     {
         std::lock_guard<std::mutex> lock(g_layerThumbQueueMutex);
+        g_layerThumbEpoch.fetch_add(1, std::memory_order_relaxed);
         cancelledKeys.reserve(g_layerThumbQueue.size());
         for (const auto& job : g_layerThumbQueue) cancelledKeys.push_back(job.key);
         g_layerThumbQueue.clear();
@@ -3187,6 +3200,7 @@ void CancelLayerThumbWork() {
 void ShutdownLayerThumbWorkers() {
     {
         std::lock_guard<std::mutex> lock(g_layerThumbQueueMutex);
+        g_layerThumbEpoch.fetch_add(1, std::memory_order_relaxed);
         g_layerThumbWorkersStop = true;
         g_layerThumbQueue.clear();
     }
@@ -4638,6 +4652,13 @@ void RestorePreviewScratchRois(
 }
 
 void PreviewWorkerMain() {
+    // Text rasterization creates a WIC factory on this executor. COM
+    // apartments are thread-local; the UI apartment cannot initialize it.
+    const HRESULT apartmentResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct ApartmentScope {
+        HRESULT result;
+        ~ApartmentScope() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment{apartmentResult};
     // Exact preview is quality refinement, never more important than input.
     // Keep it at the lowest normal scheduling priority so a 13MP native pass
     // cannot steal responsiveness from Direct2D/UI input.
@@ -4690,6 +4711,12 @@ void PreviewWorkerMain() {
                     native = std::move(decoded);
             }
             if (!native || stale()) {
+                if (!native && fasticc::PerformanceMetrics::Global().EventSinkEnabled()) {
+                    try {
+                        EmitPsdMetricsOutcome(fasticc::PerformanceStage::PsdExactPreview,
+                            metricsContext + L" phase=base reason=" + Utf8ToWide(baseNote), L"failed");
+                    } catch (...) {}
+                }
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview,
                     metricsContext,
@@ -4706,6 +4733,12 @@ void PreviewWorkerMain() {
             std::string textNote;
             auto textPreview = job.document->editedTextPreview(0, textNote);
             if (!textPreview || stale()) {
+                if (!textPreview && fasticc::PerformanceMetrics::Global().EventSinkEnabled()) {
+                    try {
+                        EmitPsdMetricsOutcome(fasticc::PerformanceStage::PsdExactPreview,
+                            metricsContext + L" phase=text reason=" + Utf8ToWide(textNote), L"failed");
+                    } catch (...) {}
+                }
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview,
                     metricsContext,
@@ -4770,7 +4803,25 @@ void PreviewWorkerMain() {
         ConvertRasterToBgra(exactResult->exactPreview, exactResult->exactBgra);
         exactResult->exactNote = std::move(exactNote);
         if (!job.nativeBase) exactResult->nativeBase = std::move(hydratedNativeBase);
-        if (!stale()) {
+        if (!stale() &&
+            g_controlledPreviewPostPause.load(std::memory_order_acquire) &&
+            PsdControlledGuiValidationMode()) {
+            g_controlledPreviewPostPaused.store(true, std::memory_order_release);
+            while (g_controlledPreviewPostPause.load(std::memory_order_acquire) &&
+                   PsdControlledGuiValidationMode()) {
+                Sleep(1);
+            }
+            g_controlledPreviewPostPaused.store(false, std::memory_order_release);
+        }
+
+        // StopPreviewWorker() takes this same mutex while invalidating the
+        // generation and clearing the pending job. Holding it across the
+        // final check and PostMessage makes close/drain and producer posting a
+        // single ordered event. PostPreviewAsyncResult does not take this
+        // mutex, so this is intentionally not recursive locking.
+        std::lock_guard<std::mutex> postLock(g_previewWorkerMutex);
+        if (g_previewGeneration.load(std::memory_order_relaxed) == job.generation) {
+            g_controlledPreviewPostAccepted.store(true, std::memory_order_release);
             PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));
         } else {
             EmitPsdMetricsOutcome(
@@ -4793,8 +4844,8 @@ void EnsurePreviewWorkerStarted() {
 
 void CancelExactPreviewWork() {
     if (g_hwnd) KillTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
-    g_previewGeneration.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+    g_previewGeneration.fetch_add(1, std::memory_order_relaxed);
     g_previewPendingJob.reset();
 }
 
@@ -4840,9 +4891,9 @@ void StopPreviewWorker() {
     // worker alive; an in-flight pass sees the stale generation at its existing
     // cancellation checkpoints and retires without touching the closed workspace.
     if (g_hwnd) KillTimer(g_hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
-    g_previewGeneration.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+        g_previewGeneration.fetch_add(1, std::memory_order_relaxed);
         g_previewPendingJob.reset();
     }
     EmitPsdMetricsOutcome(
@@ -4855,6 +4906,7 @@ void StopPreviewWorker() {
 void ShutdownPreviewWorker() {
     {
         std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
+        g_previewGeneration.fetch_add(1, std::memory_order_relaxed);
         g_previewWorkerStop = true;
         g_previewPendingJob.reset();
     }
@@ -6636,6 +6688,26 @@ void PostPsdInitialPreviewAsyncResult(
     }
 }
 
+bool PostPsdOpenResultIfCurrent(
+    const PsdOpenAsyncJob& job,
+    std::unique_ptr<PsdOpenAsyncResult> result) {
+    std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+    if (g_psdOpenGeneration.load(std::memory_order_relaxed) != job.requestGeneration)
+        return false;
+    PostPsdOpenAsyncResult(job.notify, std::move(result));
+    return true;
+}
+
+bool PostPsdInitialPreviewIfCurrent(
+    const PsdOpenAsyncJob& job,
+    std::unique_ptr<PsdInitialPreviewAsyncResult> result) {
+    std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+    if (g_psdOpenGeneration.load(std::memory_order_relaxed) != job.requestGeneration)
+        return false;
+    PostPsdInitialPreviewAsyncResult(job.notify, std::move(result));
+    return true;
+}
+
 void NotifyHostPsdReady(bool success) {
     if (g_readyNotified) return;
     g_readyNotified = true;
@@ -6751,8 +6823,7 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
 
         const std::shared_ptr<ITextDocument> document = result->document;
         auto openResult = std::move(result);
-        PostPsdOpenAsyncResult(job.notify, std::move(openResult));
-        if (stale()) {
+        if (!PostPsdOpenResultIfCurrent(job, std::move(openResult))) {
             markStale();
             return;
         }
@@ -6803,7 +6874,10 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
             markStale();
             return;
         }
-        PostPsdInitialPreviewAsyncResult(job.notify, std::move(previewResult));
+        if (!PostPsdInitialPreviewIfCurrent(job, std::move(previewResult))) {
+            markStale();
+            return;
+        }
         return;
     } catch (const std::exception& e) {
         if (result) result->error = Utf8ToWide(e.what());
@@ -6816,7 +6890,7 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     }
     EmitPsdMetricsOutcome(
         fasticc::PerformanceStage::PsdOpen, metricsContext, L"failed");
-    if (result) PostPsdOpenAsyncResult(job.notify, std::move(result));
+    if (result && !PostPsdOpenResultIfCurrent(job, std::move(result))) markStale();
 }
 
 void PsdOpenWorkerMain() {
@@ -6868,6 +6942,7 @@ void CancelQueuedPsdOpenWork() {
 void ShutdownPsdOpenWorker() {
     {
         std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+        g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed);
         g_psdOpenWorkerStop = true;
         g_psdOpenPendingJob.reset();
     }
@@ -6886,8 +6961,12 @@ void OpenPsd(const std::wstring& path) {
     // producing the observed half-empty workspace and apparent lock-up. Invalidate
     // the previous document immediately, paint the complete editor shell, then do
     // parsing + bounded preview hydration on a low-priority worker.
-    const std::uint64_t requestGeneration =
-        g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed) + 1u;
+    std::uint64_t requestGeneration = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+        requestGeneration =
+            g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed) + 1u;
+    }
     CancelLayerThumbWork();
     ++g_documentGeneration;
     if (g_documentGeneration == 0) ++g_documentGeneration;
@@ -9350,11 +9429,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const std::uint64_t closingGeneration = g_sessionGeneration;
             const auto closeContext = CurrentPsdMetricsContext(
                 g_psdOpenGeneration.load(std::memory_order_relaxed));
-            g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+                g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed);
+                g_psdOpenPendingJob.reset();
+            }
             EmitPsdMetricsOutcome(
                 fasticc::PerformanceStage::PsdOpen, closeContext, L"close");
             g_psdOpenBusy = false;
-            CancelQueuedPsdOpenWork();
             CancelLayerThumbWork();
             KillTimer(hwnd, IDT_IMAGE_PREVIEW_SETTLE);
             if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_ENTRY_ANIMATION);
@@ -9399,13 +9481,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 // Heavy PSD workers are process-lifetime services. Workspace close only cancels
-// generations/queues and therefore never blocks the UI on join(). The finalizer
-// performs the actual joins after the Qiewer message loop has already ended.
+// generations/queues and therefore never blocks the UI on join(). The same
+// public shutdown API is used by Viewer teardown and this finalizer fallback.
 struct PsdBackgroundWorkerFinalizer {
     ~PsdBackgroundWorkerFinalizer() {
-        ShutdownLayerThumbWorkers();
-        ShutdownPreviewWorker();
-        ShutdownPsdOpenWorker();
+        qiewer::psdedit::ShutdownNativeExecution();
     }
 };
 PsdBackgroundWorkerFinalizer g_psdBackgroundWorkerFinalizer;
@@ -9532,6 +9612,30 @@ void ForceClose(HWND workspace) {
     if (!workspace || workspace != g_hwnd || !IsWindow(workspace)) return;
     g_forceClose = true;
     SendMessageW(workspace, WM_CLOSE, 0, 0);
+}
+
+void ShutdownNativeExecution() noexcept {
+    ShutdownLayerThumbWorkers();
+    ShutdownPreviewWorker();
+    ShutdownPsdOpenWorker();
+}
+
+bool SetControlledPreviewPostPause(bool enabled) noexcept {
+    if (enabled && !PsdControlledGuiValidationMode()) return false;
+    if (enabled) {
+        g_controlledPreviewPostAccepted.store(false, std::memory_order_release);
+        g_controlledPreviewPostPaused.store(false, std::memory_order_release);
+    }
+    g_controlledPreviewPostPause.store(enabled, std::memory_order_release);
+    return true;
+}
+
+bool ControlledPreviewPostPaused() noexcept {
+    return g_controlledPreviewPostPaused.load(std::memory_order_acquire);
+}
+
+bool ConsumeControlledPreviewPostAccepted() noexcept {
+    return g_controlledPreviewPostAccepted.exchange(false, std::memory_order_acq_rel);
 }
 
 bool IsWorkspace(HWND hwnd) noexcept {

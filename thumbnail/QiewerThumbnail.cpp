@@ -140,7 +140,16 @@ void AppendAiDiagnostic(const wchar_t* stage, const std::wstring& message) noexc
     try {
         PWSTR rawFolder = nullptr;
         std::wstring folder;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr,
+        // Independent hosts may explicitly keep diagnostics with their owned
+        // artifacts. The default installed-provider destination is unchanged.
+        std::array<wchar_t, 32768> diagnosticDirectory{};
+        const DWORD diagnosticLength = GetEnvironmentVariableW(
+            L"QIEWER_THUMBNAIL_DIAGNOSTIC_DIR", diagnosticDirectory.data(),
+            static_cast<DWORD>(diagnosticDirectory.size()));
+        if (diagnosticLength >= diagnosticDirectory.size()) return;
+        if (diagnosticLength != 0u) {
+            folder.assign(diagnosticDirectory.data(), diagnosticLength);
+        } else if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr,
             &rawFolder)) && rawFolder) {
             folder = std::wstring(rawFolder) + L"\\Qiewer\\Logs";
         }
@@ -2919,21 +2928,21 @@ private:
 using qiewer::shell_integration::ExtractShellSelection;
 using qiewer::shell_integration::ShellSelectionLaunchMode;
 
-bool LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths,
+HRESULT LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths,
     ShellSelectionLaunchMode mode) noexcept {
-    return SUCCEEDED(qiewer::shell_integration::LaunchQiewerForShellSelection(
+    return qiewer::shell_integration::LaunchQiewerForShellSelection(
         qiewer::shell_integration::SiblingQiewerExecutable(reinterpret_cast<HMODULE>(&__ImageBase)),
-        paths, mode));
+        paths, mode);
 }
 
 // The static "Open with Qiewer" verb sends its whole Explorer selection here.
 // A single selected path retains ordinary browsing semantics; only an actual
 // multi-selection opts into the existing Compare startup contract.
-bool LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths) noexcept {
+HRESULT LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths) noexcept {
     return LaunchQiewerForShellSelection(paths, ShellSelectionLaunchMode::Open);
 }
 
-bool LaunchQiewerForQuickCompressionSelection(const std::vector<std::wstring>& paths) noexcept {
+HRESULT LaunchQiewerForQuickCompressionSelection(const std::vector<std::wstring>& paths) noexcept {
     return LaunchQiewerForShellSelection(paths, ShellSelectionLaunchMode::QuickCompression);
 }
 
@@ -2966,9 +2975,13 @@ public:
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) noexcept override {
         if (effect) *effect = DROPEFFECT_NONE;
         std::vector<std::wstring> paths;
-        const HRESULT selectionHr = ExtractShellSelection(dataObject, paths, 4u, true);
-        if (FAILED(selectionHr) || selectionHr == S_FALSE) return selectionHr;
-        if (!LaunchQiewerForShellSelection(paths)) return E_FAIL;
+        HRESULT hr = ExtractShellSelection(dataObject, paths, 4u, true);
+        if (hr == S_OK) hr = LaunchQiewerForShellSelection(paths);
+        if (hr != S_OK) {
+            if (FAILED(hr)) (void)qiewer::shell_integration::NotifyShellSelectionError(
+                reinterpret_cast<HMODULE>(&__ImageBase), hr);
+            return hr;
+        }
         if (effect) *effect = DROPEFFECT_COPY;
         return S_OK;
     }
@@ -3008,9 +3021,13 @@ public:
         std::vector<std::wstring> paths;
         // A zero maximum means all paths in the CF_HDROP payload. This keeps
         // the batch panel's input identical to Explorer's complete selection.
-        const HRESULT selectionHr = ExtractShellSelection(dataObject, paths, 0u, false);
-        if (FAILED(selectionHr) || selectionHr == S_FALSE) return selectionHr;
-        if (!LaunchQiewerForQuickCompressionSelection(paths)) return E_FAIL;
+        HRESULT hr = ExtractShellSelection(dataObject, paths, 0u, false);
+        if (hr == S_OK) hr = LaunchQiewerForQuickCompressionSelection(paths);
+        if (hr != S_OK) {
+            if (FAILED(hr)) (void)qiewer::shell_integration::NotifyShellSelectionError(
+                reinterpret_cast<HMODULE>(&__ImageBase), hr);
+            return hr;
+        }
         if (effect) *effect = DROPEFFECT_COPY;
         return S_OK;
     }

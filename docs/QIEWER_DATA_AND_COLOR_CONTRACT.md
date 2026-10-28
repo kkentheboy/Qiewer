@@ -182,6 +182,11 @@ buffer only. An absent working buffer is a render failure; monitor-prepared
 `displayPixels` cannot be promoted into editing data. Render clones retain
 source CMYK, draft and first-frame provenance. A requested display copy remains
 labelled Working/sRGB until the existing display preparation applies its transform.
+BuildPreviewProxy follows the same boundary: an editor proxy requires Working
+pixels. An explicitly requested display-only fallback remains display-only;
+working and prepared display buffers are resampled independently with their
+descriptors and alpha/provenance intact. Failed monitor conversion explicitly
+labels its identity sRGB display fallback rather than leaving unknown colour.
 
 Within the existing Session renderer, exposure uses linear-light EV; temperature
 and tint are bounded sRGB channel gains. Tone, saturation, vibrance and HSL are
@@ -197,6 +202,30 @@ Spatial effects run after ordinary colour adjustment and before vignette,
 grain and inversion, on premultiplied working BGRA with straight-colour math
 and unchanged alpha. Their temporary fields belong to the render invocation,
 check its cancellation callback, and create no cache or Session authority.
+Exactly neutral exposure and HSL stages are bypassed; a neutral global-colour
+stage is skipped for spatial/grain/vignette/invert-only replay. Nonzero values
+retain the same shared preview/save algorithm, order and premultiplied alpha.
+Nonzero exposure reuses its exact floating-point result for equal working
+channel/alpha byte pairs within one render invocation. Only encountered alpha
+rows are evaluated; values stay float until the existing final pack. This
+bounded, temporary lookup is neither a rendition cache nor a second algorithm
+and is released with the render, including cancellation or failure.
+During parameter scrubbing, global-colour-only requests reuse one read-only
+Working input per gesture/view geometry on that same executor. Fit downsamples
+the whole input to the central viewport demand; non-Fit copies only visible
+source rows and bounds the ROI to that demand. The transient rendition carries
+source dimensions and a separate source rectangle; it never enters history or
+settled caches. ROI presentation retains the full-frame transform and replaces
+alpha rather than compositing it twice. Mask, crop, annotations, Restore, spatial
+effects, grain and vignette retain their required canonical input.
+Global colour and final vignette/grain/invert passes use at most sixteen row
+slices through the existing ParallelFor pool, with a small-image serial fallback.
+Each slice owns its lazy exposure table and disjoint output rows. Cancellation
+is checked within rows; all slices join before cancellation/failure returns.
+Spatial filter ordering, float formulae and premultiplied alpha are unchanged.
+Viewport/profile changes invalidate that result's presentation qualification;
+mouse-up always requests the canonical settled working quality. Save replay
+continues to reopen and render the source resolution.
 Vignette uses pixel-centre normalized coordinates. Grain interpolates the existing
 procedural field on a fixed 1024-cell long-edge image grid, so proxy and native
 replay use the same field at the same normalized location. Local filter radii
@@ -321,6 +350,13 @@ Large uploads keep the previous complete presentation until the existing coopera
 foreground staging is complete; they must not introduce a low-quality first frame
 solely because the cached pixels are Native. Cold or insufficient cache entries and
 specialized format/detail policies retain their existing feedback routes.
+
+Large same-source quality replacement copies the already display-prepared
+PBGRA rows through the same cooperative presentation slot. It applies no
+additional color or alpha transform. The captured monitor profile and color
+refresh generation qualify every slice and final swap; partial rows never
+become visible. The existing proxy-to-native scale/center/anchor conversion
+occurs once, only when the complete current bitmap is accepted.
 
 Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
 percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure

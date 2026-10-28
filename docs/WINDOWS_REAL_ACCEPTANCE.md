@@ -65,6 +65,7 @@ This document is the current real-machine acceptance contract for host-state, in
 - PDF text search/OCR integration.
 - Export selected/all pages and Photoshop send paths.
 - Rapid page changes/search close/gallery close while background work is active; verify stale results are ignored.
+- Finish a page-rail scrub, lose capture/focus, and leave PDF while scrubbing; verify the pointer owner retires and subsequent mouse movement cannot continue the old scrub. Keep the normal minimum-window constraint when testing narrow/DPI layouts.
 
 ## F. Normal raster edit workspace
 
@@ -95,6 +96,7 @@ This document is the current real-machine acceptance contract for host-state, in
 - Verify the fixed left icon rail and right Inspector leave a full-height central opening, with no bottom footer; grouped native menus retain file/edit/view commands.
 - Verify history is initially present at the Inspector bottom, divider dragging changes its height, and header collapse preserves document/history state.
 - With committed edits and with focus inside native fields/buttons, verify Esc/close warns about unsaved work and Cancel retains the workspace; IME composition retains its own Esc handling.
+- Exercise AI's pending-color Esc sequence from `QIEWER_DEVELOPMENT_RULES.md` through the parent, color Edit and native Combo dropdown/list. Verify restoration without a history step or workspace close, including after the debounce interval; then verify subsequent Esc uses the existing close policy. Test a real IME candidate window separately from synthetic composition messages.
 - Verify PSD Layers/properties upper/lower Inspector, pending text confirmation, image name/instance information and property scrolling. Compact menus must retain render-as-image-and-edit and container actions alongside original/copy save and export.
 - Verify AI page navigation, Single Color/Color Cluster, scrollable properties and 1x/2x/4x export scale remain reachable. Indexing/count text observes the current page's adopted snapshot and cannot claim complete indexing from selection count.
 - Repeat enter/exit and resize/DPI changes; check for blank canvas, stale child windows, residual controls or crashes.
@@ -134,6 +136,7 @@ Only after installation through the intended package/integration path:
 - Change the PSB real default, disable thumbnail takeover, upgrade, and uninstall. Verify the derived value is restored only while it still equals Qiewer's saved `DerivedValue`, with the original value and registry type restored otherwise; a later external replacement remains untouched.
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
+- Through the installed selection verbs, verify an oversized complete selection returns promptly with the independent bounded error prompt and starts no partial Viewer/conversion task. Verify normal multi-selection still arrives intact; an isolated DropTarget probe alone does not satisfy this installed-Explorer check.
 
 ## L. 4K / DPI / multi-display
 

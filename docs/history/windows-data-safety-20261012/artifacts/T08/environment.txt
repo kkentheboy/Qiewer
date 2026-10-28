@@ -1,5 +1,0 @@
-OS: Windows 11 Version 10.0.26200.0 (x64)
-Windows Sandbox: Not available (WindowsSandbox.exe not present)
-Hyper-V / VMMS: Not installed
-Privilege: Non-elevated standard user
-Host Protection: Strict compliance with AGENTS.md (no HKLM/HKCR writes, no real Explorer registry pollution)

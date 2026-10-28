@@ -366,6 +366,9 @@
         const auto pendingWebpPath = createTempFile();
         auto pendingCompression = std::make_unique<CompressionAsyncResult>();
         pendingCompression->temporaryPath = pendingCompressionPath;
+        pendingCompression->stagedIdentity = QueryFileIdentity(pendingCompressionPath);
+        check(pendingCompression->stagedIdentity.valid,
+            L"posted compression fixture carries its completed stage identity");
         compressionMailbox_.PublishRetained(std::move(pendingCompression), [](std::uintptr_t) { return true; });
         auto pendingWebp = std::make_unique<ExternalEditPrepareAsyncResult>();
         pendingWebp->outputPath = pendingWebpPath;
@@ -467,6 +470,43 @@
                 source.wstring(), undoRoot.wstring(), &sourceIdentity);
             return checkpoint.Succeeded() && DeleteFileW(source.c_str()) != FALSE;
         };
+
+        // Prepare the real production Undo record for two members. The first
+        // checkpoint is durable, while the second member's unsupported ADS
+        // fails at the transaction source-streams stage. No source is
+        // recycled here; the already-prepared checkpoint remains recoverable
+        // with its normal recovery note.
+        const auto prepareFirst = fixture / L"prepare-first.jpg";
+        const auto prepareSecond = fixture / L"prepare-second.jpg";
+        check(writeText(prepareFirst, "prepare-first-original") &&
+                writeText(prepareSecond, "prepare-second-original") &&
+                writeText(prepareSecond.wstring() + L":unknown", "opaque-ads"),
+            L"two-member preparation fixtures are created");
+        DeletedAssetUndoRecord prepareRecord{};
+        std::wstring prepareFailure;
+        const bool prepared = PrepareDeletedAssetUndoRecord(
+            {prepareFirst.wstring(), prepareSecond.wstring()}, prepareFirst.wstring(), false,
+            prepareRecord, nullptr, nullptr, {}, nullptr, &prepareFailure);
+        check(!prepared && prepareFailure.find(L"成员 2") != std::wstring::npos &&
+                prepareFailure.find(L"stage=source-streams") != std::wstring::npos &&
+                prepareFailure.find(L"Windows=13") != std::wstring::npos,
+            L"second member preparation reports its source-streams failure and error code");
+        check(exists(prepareFirst) && readText(prepareFirst) == "prepare-first-original" &&
+                exists(prepareSecond) && readText(prepareSecond) == "prepare-second-original" &&
+                readText(prepareSecond.wstring() + L":unknown") == "opaque-ads",
+            L"failed preparation leaves both source members and ADS untouched");
+        const auto retainedPrepareRecords =
+            fasticc::FileCommitTransaction::DiscoverRecovery(fixture.wstring());
+        const auto retainedPrepare = std::find_if(
+            retainedPrepareRecords.begin(), retainedPrepareRecords.end(),
+            [&](const fasticc::FileCommitRecoveryRecord& record) {
+                return record.originalPath == prepareFirst.wstring() &&
+                    record.hasMapping && !record.recoveryPath.empty();
+            });
+        check(retainedPrepare != retainedPrepareRecords.end() &&
+                exists(retainedPrepare->recoveryPath) && exists(retainedPrepare->mappingPath) &&
+                exists(retainedPrepare->recoveryPath + L".recovery.txt"),
+            L"first member checkpoint remains discoverable with its recovery note");
 
         DeletePhotoAsyncResult warnedRecycle{};
         fasticc::FileCommitRecycleResult committedWithWarning{};

@@ -1,4 +1,5 @@
 #include "edit_session.h"
+#include "thread_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -473,6 +474,13 @@ bool ApplySpatialColorEffects(DecodedImage& image, const ColorAdjustmentState& s
             const auto off = i * 4u;
             const float a = image.srgbPixels[off + 3u] / 255.0f;
             field[i] = 1.0f;
+            if (a <= 0.0f) {
+                image.srgbPixels[off + 0u] = 0u;
+                image.srgbPixels[off + 1u] = 0u;
+                image.srgbPixels[off + 2u] = 0u;
+                image.srgbPixels[off + 3u] = 0u;
+                continue;
+            }
             if (a > 0.0f) for (unsigned c = 0; c < 3u; ++c)
                 field[i] = std::min(field[i], image.srgbPixels[off + c] / (255.0f * a * air[c]));
         }
@@ -498,6 +506,14 @@ bool ApplySpatialColorEffects(DecodedImage& image, const ColorAdjustmentState& s
         if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
         const auto off = i * 4u;
         const float a = image.srgbPixels[off + 3u] / 255.0f;
+        if (a <= 0.0f) {
+            image.srgbPixels[off + 0u] = 0u;
+            image.srgbPixels[off + 1u] = 0u;
+            image.srgbPixels[off + 2u] = 0u;
+            image.srgbPixels[off + 3u] = 0u;
+            field[i] = 0.0f;
+            continue;
+        }
         field[i] = a > 0.0f ? (0.0722f * image.srgbPixels[off] +
             0.7152f * image.srgbPixels[off + 1u] + 0.2126f * image.srgbPixels[off + 2u]) / (255.0f * a) : 0.0f;
     }
@@ -542,6 +558,7 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     const DecodedImage& source,
     const ColorAdjustmentState& state,
     const std::function<bool()>& shouldCancel) {
+    if (shouldCancel && shouldCancel()) return {};
     if (state.IsIdentity()) return CloneImage(source);
     const auto& pixels = source.srgbPixels;
     const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
@@ -550,7 +567,15 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     auto output = CloneImage(source);
     if (!output || output->srgbPixels.size() < count * 4u) return {};
 
-    const float exposure = std::pow(2.0f, std::clamp(state.exposureEv, -5.0f, 5.0f));
+    const bool exposureNeutral = state.exposureEv == 0.0f;
+    const bool hslNeutral = state.hslHueDegrees == 0.0f &&
+        state.hslSaturation == 0.0f && state.hslLightness == 0.0f;
+    const bool globalColorNeutral = exposureNeutral && state.contrast == 0.0f &&
+        state.highlights == 0.0f && state.shadows == 0.0f &&
+        state.temperature == 0.0f && state.tint == 0.0f &&
+        state.vibrance == 0.0f && state.saturation == 0.0f && hslNeutral;
+    const float exposure = exposureNeutral
+        ? 1.0f : std::pow(2.0f, std::clamp(state.exposureEv, -5.0f, 5.0f));
     const float contrast = ClampSigned100(state.contrast) / 100.0f;
     const float contrastSlope = contrast >= 0.0f ? (1.0f + 1.7f * contrast) : (1.0f + 0.75f * contrast);
     const float shadowAmount = ClampSigned100(state.shadows) / 100.0f;
@@ -569,133 +594,175 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     if (hueShift > 180.0f) hueShift -= 360.0f;
     if (hueShift < -180.0f) hueShift += 360.0f;
 
-    for (std::size_t i = 0; i < count; ++i) {
-        if ((i & 0x7FFFu) == 0u && shouldCancel && shouldCancel()) return {};
-        const std::size_t off = i * 4u;
-        const float a = pixels[off + 3u] / 255.0f;
-        if (a <= 0.0f) {
-            output->srgbPixels[off + 0u] = 0u;
-            output->srgbPixels[off + 1u] = 0u;
-            output->srgbPixels[off + 2u] = 0u;
-            output->srgbPixels[off + 3u] = 0u;
-            continue;
-        }
-        float b = Clamp01((pixels[off + 0u] / 255.0f) / a);
-        float g = Clamp01((pixels[off + 1u] / 255.0f) / a);
-        float r = Clamp01((pixels[off + 2u] / 255.0f) / a);
+    // The working buffer has a finite byte/alpha domain. Reuse the exact
+    // floating-point exposure equations within this render invocation, lazily
+    // evaluating only alpha rows actually present. Values stay float until the
+    // original final pack; no intermediate 8-bit quantization is introduced.
+    const std::size_t rowsPerSlice = std::max<std::size_t>(
+        (source.height + 15u) / 16u, (65536u + source.width - 1u) / source.width);
+    if (!globalColorNeutral) {
+        const auto processRows = [&](std::size_t firstRow, std::size_t lastRow) {
+            // Each slice owns its lazy alpha/exposure table. No worker writes
+            // another slice's table or pixels; the original float math is kept.
+            std::vector<float> exposureValues;
+            std::array<bool, 256> exposureRows{};
+            if (!exposureNeutral) exposureValues.resize(256u * 256u);
+            for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
+                if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) return;
+                const std::size_t off = i * 4u;
+                const float a = pixels[off + 3u] / 255.0f;
+                if (a <= 0.0f) {
+                    output->srgbPixels[off + 0u] = 0u;
+                    output->srgbPixels[off + 1u] = 0u;
+                    output->srgbPixels[off + 2u] = 0u;
+                    output->srgbPixels[off + 3u] = 0u;
+                    continue;
+                }
+                float b = Clamp01((pixels[off + 0u] / 255.0f) / a);
+                float g = Clamp01((pixels[off + 1u] / 255.0f) / a);
+                float r = Clamp01((pixels[off + 2u] / 255.0f) / a);
 
-        // Exposure in linear light.
-        r = LinearToSrgb(SrgbToLinear(r) * exposure);
-        g = LinearToSrgb(SrgbToLinear(g) * exposure);
-        b = LinearToSrgb(SrgbToLinear(b) * exposure);
+                // Exposure in linear light. Keep the exact neutral path in its
+                // original sRGB bytes; the round trip is not an identity for all
+                // 8-bit values.
+                if (!exposureNeutral) {
+                    const BYTE alphaByte = pixels[off + 3u];
+                    float* row = exposureValues.data() + static_cast<std::size_t>(alphaByte) * 256u;
+                    if (!exposureRows[alphaByte]) {
+                        for (unsigned value = 0u; value < 256u; ++value) {
+                            const float channel = Clamp01((value / 255.0f) / a);
+                            row[value] = LinearToSrgb(SrgbToLinear(channel) * exposure);
+                        }
+                        exposureRows[alphaByte] = true;
+                    }
+                    r = row[pixels[off + 2u]];
+                    g = row[pixels[off + 1u]];
+                    b = row[pixels[off + 0u]];
+                }
 
-        // Temperature/tint are intentionally conservative global white-balance
-        // nudges. They preserve neutral density better than a raw channel offset.
-        const float tempGain = 0.12f * temperature;
-        const float tintGain = 0.10f * tint;
-        r = Clamp01(r * (1.0f + tempGain + 0.35f * tintGain));
-        g = Clamp01(g * (1.0f - 0.55f * tintGain));
-        b = Clamp01(b * (1.0f - tempGain + 0.35f * tintGain));
+                // Temperature/tint are intentionally conservative global white-balance
+                // nudges. They preserve neutral density better than a raw channel offset.
+                const float tempGain = 0.12f * temperature;
+                const float tintGain = 0.10f * tint;
+                r = Clamp01(r * (1.0f + tempGain + 0.35f * tintGain));
+                g = Clamp01(g * (1.0f - 0.55f * tintGain));
+                b = Clamp01(b * (1.0f - tempGain + 0.35f * tintGain));
 
-        float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
-        const float shadowWeight = (1.0f - luma) * (1.0f - luma);
-        const float highlightWeight = luma * luma;
-        const float toneLift = 0.32f * shadowAmount * shadowWeight +
-            0.32f * highlightAmount * highlightWeight;
-        r = Clamp01(r + toneLift);
-        g = Clamp01(g + toneLift);
-        b = Clamp01(b + toneLift);
+                float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+                const float shadowWeight = (1.0f - luma) * (1.0f - luma);
+                const float highlightWeight = luma * luma;
+                const float toneLift = 0.32f * shadowAmount * shadowWeight +
+                    0.32f * highlightAmount * highlightWeight;
+                r = Clamp01(r + toneLift);
+                g = Clamp01(g + toneLift);
+                b = Clamp01(b + toneLift);
 
-        r = Clamp01((r - 0.5f) * contrastSlope + 0.5f);
-        g = Clamp01((g - 0.5f) * contrastSlope + 0.5f);
-        b = Clamp01((b - 0.5f) * contrastSlope + 0.5f);
+                r = Clamp01((r - 0.5f) * contrastSlope + 0.5f);
+                g = Clamp01((g - 0.5f) * contrastSlope + 0.5f);
+                b = Clamp01((b - 0.5f) * contrastSlope + 0.5f);
 
-        luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
-        r = Clamp01(luma + (r - luma) * saturationFactor);
-        g = Clamp01(luma + (g - luma) * saturationFactor);
-        b = Clamp01(luma + (b - luma) * saturationFactor);
+                luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+                r = Clamp01(luma + (r - luma) * saturationFactor);
+                g = Clamp01(luma + (g - luma) * saturationFactor);
+                b = Clamp01(luma + (b - luma) * saturationFactor);
 
-        if (std::abs(vibrance) > 0.001f) {
-            luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
-            const float maxC = std::max({r, g, b});
-            const float minC = std::min({r, g, b});
-            const float chroma = maxC - minC;
-            float vWeight = 1.0f - chroma;
-            if (r > g && g >= b && chroma > 0.05f) {
-                vWeight *= 0.5f;
+                if (vibrance != 0.0f) {
+                    luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+                    const float maxC = std::max({r, g, b});
+                    const float minC = std::min({r, g, b});
+                    const float chroma = maxC - minC;
+                    float vWeight = 1.0f - chroma;
+                    if (r > g && g >= b && chroma > 0.05f) {
+                        vWeight *= 0.5f;
+                    }
+                    const float vFactor = 1.0f + vibrance * vWeight * (vibrance < 0.0f ? 1.0f : 1.5f);
+                    r = Clamp01(luma + (r - luma) * vFactor);
+                    g = Clamp01(luma + (g - luma) * vFactor);
+                    b = Clamp01(luma + (b - luma) * vFactor);
+                }
+
+                if (!hslNeutral) {
+                    Hsl hsl = RgbToHsl(r, g, b);
+                    hsl.h = std::fmod(hsl.h + hueShift + 360.0f, 360.0f);
+                    hsl.s = Clamp01(hsl.s * hslSaturationFactor);
+                    if (lightnessAmount >= 0.0f) hsl.l += (1.0f - hsl.l) * lightnessAmount;
+                    else hsl.l += hsl.l * lightnessAmount;
+                    hsl.l = Clamp01(hsl.l);
+                    HslToRgb(hsl, r, g, b);
+                }
+
+                const auto pack = [a](float c) -> BYTE {
+                    return static_cast<BYTE>(std::lround(Clamp01(c) * a * 255.0f));
+                };
+                output->srgbPixels[off] = pack(b);
+                output->srgbPixels[off + 1u] = pack(g);
+                output->srgbPixels[off + 2u] = pack(r);
             }
-            const float vFactor = 1.0f + vibrance * vWeight * (vibrance < 0.0f ? 1.0f : 1.5f);
-            r = Clamp01(luma + (r - luma) * vFactor);
-            g = Clamp01(luma + (g - luma) * vFactor);
-            b = Clamp01(luma + (b - luma) * vFactor);
-        }
-
-        Hsl hsl = RgbToHsl(r, g, b);
-        hsl.h = std::fmod(hsl.h + hueShift + 360.0f, 360.0f);
-        hsl.s = Clamp01(hsl.s * hslSaturationFactor);
-        if (lightnessAmount >= 0.0f) hsl.l += (1.0f - hsl.l) * lightnessAmount;
-        else hsl.l += hsl.l * lightnessAmount;
-        hsl.l = Clamp01(hsl.l);
-        HslToRgb(hsl, r, g, b);
-
-        const auto pack = [a](float c) -> BYTE {
-            return static_cast<BYTE>(std::lround(Clamp01(c) * a * 255.0f));
         };
-        output->srgbPixels[off] = pack(b);
-        output->srgbPixels[off + 1u] = pack(g);
-        output->srgbPixels[off + 2u] = pack(r);
+        if (!ParallelFor(0u, source.height, rowsPerSlice, processRows, shouldCancel,
+                TaskPriority::Interactive)) return {};
     }
 
     if (!ApplySpatialColorEffects(*output, state, shouldCancel)) return {};
     if (vignette == 0.0f && grain == 0.0f && !state.invert) return output;
     const float grainScale = 1024.0f / static_cast<float>(std::max(source.width, source.height));
-    for (std::size_t i = 0; i < count; ++i) {
-        if ((i & 0x7FFFu) == 0u && shouldCancel && shouldCancel()) return {};
-        const auto off = i * 4u;
-        const float a = output->srgbPixels[off + 3u] / 255.0f;
-        if (a <= 0.0f) continue;
-        float b = Clamp01(output->srgbPixels[off] / (255.0f * a));
-        float g = Clamp01(output->srgbPixels[off + 1u] / (255.0f * a));
-        float r = Clamp01(output->srgbPixels[off + 2u] / (255.0f * a));
-
-        if (std::abs(vignette) > 0.001f) {
-            const float nx = ((static_cast<float>(i % source.width) + 0.5f) * invW - 0.5f) * 2.0f;
-            const float ny = ((static_cast<float>(i / source.width) + 0.5f) * invH - 0.5f) * 2.0f;
-            const float distSq = nx * nx + ny * ny;
-            if (distSq > 0.20f) {
-                const float vFalloff = std::clamp((distSq - 0.20f) / 1.5f, 0.0f, 1.0f);
-                const float vGain = 1.0f + vignette * 0.75f * vFalloff;
-                r = Clamp01(r * vGain);
-                g = Clamp01(g * vGain);
-                b = Clamp01(b * vGain);
+    const auto finishRows = [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
+            if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) return;
+            const auto off = i * 4u;
+            const float a = output->srgbPixels[off + 3u] / 255.0f;
+            if (a <= 0.0f) {
+                output->srgbPixels[off + 0u] = 0u;
+                output->srgbPixels[off + 1u] = 0u;
+                output->srgbPixels[off + 2u] = 0u;
+                output->srgbPixels[off + 3u] = 0u;
+                continue;
             }
-        }
+            float b = Clamp01(output->srgbPixels[off] / (255.0f * a));
+            float g = Clamp01(output->srgbPixels[off + 1u] / (255.0f * a));
+            float r = Clamp01(output->srgbPixels[off + 2u] / (255.0f * a));
 
-        if (grain > 0.001f) {
-            const float n = GrainSample((static_cast<float>(i % source.width) + 0.5f) * grainScale,
-                (static_cast<float>(i / source.width) + 0.5f) * grainScale);
-            const float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
-            const float gMid = 1.0f - 2.0f * std::abs(luma - 0.5f);
-            const float gNoise = n * grain * 0.18f * std::max(0.2f, gMid);
-            r = Clamp01(r + gNoise);
-            g = Clamp01(g + gNoise);
-            b = Clamp01(b + gNoise);
-        }
+            if (vignette != 0.0f) {
+                const float nx = ((static_cast<float>(i % source.width) + 0.5f) * invW - 0.5f) * 2.0f;
+                const float ny = ((static_cast<float>(i / source.width) + 0.5f) * invH - 0.5f) * 2.0f;
+                const float distSq = nx * nx + ny * ny;
+                if (distSq > 0.20f) {
+                    const float vFalloff = std::clamp((distSq - 0.20f) / 1.5f, 0.0f, 1.0f);
+                    const float vGain = 1.0f + vignette * 0.75f * vFalloff;
+                    r = Clamp01(r * vGain);
+                    g = Clamp01(g * vGain);
+                    b = Clamp01(b * vGain);
+                }
+            }
 
-        if (state.invert) {
-            r = 1.0f - r;
-            g = 1.0f - g;
-            b = 1.0f - b;
-        }
+            if (grain != 0.0f) {
+                const float n = GrainSample((static_cast<float>(i % source.width) + 0.5f) * grainScale,
+                    (static_cast<float>(i / source.width) + 0.5f) * grainScale);
+                const float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+                const float gMid = 1.0f - 2.0f * std::abs(luma - 0.5f);
+                const float gNoise = n * grain * 0.18f * std::max(0.2f, gMid);
+                r = Clamp01(r + gNoise);
+                g = Clamp01(g + gNoise);
+                b = Clamp01(b + gNoise);
+            }
 
-        const auto premultiply = [a](float c) -> std::uint8_t {
-            return static_cast<std::uint8_t>(std::clamp<long>(std::lround(Clamp01(c) * a * 255.0f), 0, 255));
-        };
-        output->srgbPixels[off + 0u] = premultiply(b);
-        output->srgbPixels[off + 1u] = premultiply(g);
-        output->srgbPixels[off + 2u] = premultiply(r);
-        output->srgbPixels[off + 3u] = static_cast<std::uint8_t>(std::clamp<long>(std::lround(a * 255.0f), 0, 255));
-    }
+            if (state.invert) {
+                r = 1.0f - r;
+                g = 1.0f - g;
+                b = 1.0f - b;
+            }
+
+            const auto premultiply = [a](float c) -> std::uint8_t {
+                return static_cast<std::uint8_t>(std::clamp<long>(std::lround(Clamp01(c) * a * 255.0f), 0, 255));
+            };
+            output->srgbPixels[off + 0u] = premultiply(b);
+            output->srgbPixels[off + 1u] = premultiply(g);
+            output->srgbPixels[off + 2u] = premultiply(r);
+            output->srgbPixels[off + 3u] = static_cast<std::uint8_t>(std::clamp<long>(std::lround(a * 255.0f), 0, 255));
+        }
+    };
+    if (!ParallelFor(0u, source.height, rowsPerSlice, finishRows, shouldCancel,
+            TaskPriority::Interactive)) return {};
     output->displayPixels.clear();
     return output;
 }
@@ -829,15 +896,13 @@ AutoOptimizeRenderKey BuildAutoOptimizeRenderKey(
 }
 
 bool ColorAdjustmentState::IsIdentity() const noexcept {
-    return NearlyEqual(exposureEv, 0.0f) && NearlyEqual(contrast, 0.0f) &&
-        NearlyEqual(highlights, 0.0f) && NearlyEqual(shadows, 0.0f) &&
-        NearlyEqual(temperature, 0.0f) && NearlyEqual(tint, 0.0f) &&
-        NearlyEqual(vibrance, 0.0f) &&
-        NearlyEqual(saturation, 0.0f) && NearlyEqual(hslHueDegrees, 0.0f) &&
-        NearlyEqual(hslSaturation, 0.0f) && NearlyEqual(hslLightness, 0.0f) &&
-        NearlyEqual(texture, 0.0f) && NearlyEqual(clarity, 0.0f) &&
-        NearlyEqual(dehaze, 0.0f) && NearlyEqual(vignette, 0.0f) &&
-        NearlyEqual(grain, 0.0f) && !invert;
+    return exposureEv == 0.0f && contrast == 0.0f &&
+        highlights == 0.0f && shadows == 0.0f &&
+        temperature == 0.0f && tint == 0.0f &&
+        vibrance == 0.0f && saturation == 0.0f &&
+        hslHueDegrees == 0.0f && hslSaturation == 0.0f &&
+        hslLightness == 0.0f && texture == 0.0f && clarity == 0.0f &&
+        dehaze == 0.0f && vignette == 0.0f && grain == 0.0f && !invert;
 }
 
 void ColorAdjustmentState::Reset() noexcept { *this = {}; }

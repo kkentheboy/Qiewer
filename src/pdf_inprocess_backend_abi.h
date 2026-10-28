@@ -40,8 +40,8 @@ public:
         const std::atomic<bool>* = nullptr, const std::function<void(std::size_t, std::size_t)>& = {});
 private:
     struct Impl;
-    explicit PdfDocumentSessionInProcess(std::unique_ptr<Impl>);
-    std::unique_ptr<Impl> impl_;
+    explicit PdfDocumentSessionInProcess(std::shared_ptr<Impl>);
+    std::shared_ptr<Impl> impl_;
 };
 
 bool IsPdfDocumentPathInProcess(const std::wstring&) noexcept;

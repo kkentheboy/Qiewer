@@ -119,6 +119,20 @@ check('VisibleSubtreeBounds(s, id)' in selection_union,
 
 check('SendMessageW(hwnd,WM_CLOSE,0,0)' in ui and 'case WM_KILLFOCUS:' in ui and 's->spaceDown = false;' in ui,
       'AI Esc/focus-loss shortcut state cleanup is incomplete')
+check('bool CancelPendingColorEdit(WorkspaceState& s)' in ui and
+      'SetWindowSubclass(s.colorValueEdit, ColorInputSubclassProc' in ui and
+      'SetWindowSubclass(s.colorFormatCombo, ColorInputSubclassProc' in ui and
+      'CB_GETDROPPEDSTATE' in ui and
+      'if (CancelPendingColorEdit(*s)) return 0;' in ui,
+      'AI color Edit/Combo Escape routing does not cancel pending input before close')
+check('if (!s->colorApplyPending) return 0;' in ui and
+      's.colorApplyPending = false;' in ui and
+      'SyncColorControls(s);' in ui,
+      'AI cancelled color debounce can still commit a queued timer result')
+check('void RestoreTransformBounds(WorkspaceState& s,' in ui and
+      'RestoreTransformBounds(s, changes);' in ui and
+      'RestoreTransformBounds(s, s.pendingTransformTransaction->changes);' in ui,
+      'AI Escape transform cancellation must restore the captured live bounds')
 check('for (const auto& row : properties)' in ui and
       'RedrawWindow(row.first, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE)' in ui,
       'AI moved property controls can retain pixels from the previous tool')
@@ -130,6 +144,25 @@ check('thread_.joinable()' in stop_body and 'indexThread_.joinable()' in stop_bo
       stop_body.index('thread_.join()') > stop_body.index('stopIndex_.store') and
       stop_body.index('indexThread_.join()') > stop_body.index('stopIndex_.store'),
       'AI worker joins can still wait for PDFium while holding the queue lock')
+close_body = ui[ui.index('void StopWorkerForClose'):ui.index('void HandleAiExportPayload', ui.index('void StopWorkerForClose'))]
+check('struct AiTrackedStopper' in ui and
+      'worker->DetachTarget();' in close_body and
+      'std::thread([tracked]' in close_body and
+      '.detach()' not in close_body and
+      'finished.store(true, std::memory_order_release);' in close_body and
+      'CloseAiExportTransport(s.exportMailbox)' in close_body,
+      'AI close still detaches an untracked producer or closes export transport before Stop')
+check('void ShutdownNativeExecution() noexcept' in ui and
+      'entry->stopper.join()' in ui and
+      'entry->worker.reset();' in ui and
+      'CloseAiExportTransport(entry->exportMailbox);' in ui and
+      'ShutdownNativeExecution();' in core_selftest,
+      'AI native shutdown has no final join-then-mailbox-drain owner path')
+check('void ReapFinishedNativeExecution() noexcept' in ui and
+      'entry->finished.load(std::memory_order_acquire)' in ui and
+      'iterator = g_aiTrackedStoppers.erase(iterator);' in ui and
+      'ReapFinishedNativeExecution();' in ui[ui.index('HWND Open('):],
+      'AI completed native stoppers are not reaped before a later workspace open')
 thread_main = worker[worker.index('void AiElementWorker::ThreadMain'):worker.index('void AiElementWorker::Open')]
 check('job.fn()' in thread_main and 'std::unique_lock<std::mutex> lock(mutex_)' in thread_main,
       'AI worker still executes document work under its queue lock')
@@ -199,6 +232,13 @@ check('BuildSyntheticAiPdf' in core_selftest and
       'FindExplicitRealAiSample' in core_selftest and
       'real sample' in core_selftest,
       'AI export behavior coverage must execute a synthetic fixture and report optional real-sample status')
+check('CheckAiEscKeyboardBehavior' in core_selftest and
+      'ReplaceAiColorEditByKeyboard' in core_selftest and
+      'SendMessageW(workspace, WM_KEYDOWN, VK_ESCAPE' in core_selftest and
+      'SendMessageW(colorEdit, WM_KEYDOWN, VK_ESCAPE' in core_selftest and
+      'CB_SHOWDROPDOWN' in core_selftest and
+      'AiCloseRouteSubclassProc' in core_selftest,
+      'AI Escape behavior must be exercised through the parent/Edit/Combo Win32 message routes')
 if errors:
     print('AiElementEdit static P0 contract: FAILED')
     for e in errors:

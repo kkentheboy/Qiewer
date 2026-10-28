@@ -26,6 +26,13 @@ does not read another Explorer window's selection. Oversized command lines are
 explicitly rejected rather than silently truncated. Arguments use the Windows
 quoting rules, including trailing backslashes. The visible conversion-window
 probes are manual-only; CTest does not open them.
+Selection helpers return the original HRESULT and a displayable error without
+opening modal UI. Both installed and DEV adapters may launch only the sibling
+QiewerShellDropHost error prompt on failure, then return immediately; they never
+launch a partial Viewer/conversion task. This independent prompt has no COM or
+Session authority and exits on close/Escape or after 15 seconds. A failed prompt
+launch cannot replace the original error. Non-GUI extraction/command/quoting
+regressions run through the independent host in CTest.
 The probes use an independent host; building it never authorizes registration or
 loading a development DLL into the real Explorer.
 
@@ -170,6 +177,13 @@ Worker side:
 
 The ordinary backend is **WinRT `Windows.Data.Pdf`** (`src/pdf_document.cpp`) behind the worker façade; that execution boundary does not replace the backend with PDFium.
 
+Optional verbose `PDF_PHASE` records reuse the existing diagnostics sink for
+WinRT render completion, WIC decode, shared-surface allocation/copy and client
+roundtrip/mapping/copy. Roundtrip includes worker work and is not additive with
+its internal phases. Viewer page acceptance and successful `EndDraw` records
+observe the existing owner; they do not certify GPU completion or compositor
+visibility and do not change request eligibility or the wire protocol.
+
 Cancellation is an owning request capability. `PdfCancellationProbe` is copied
 into the call rather than mirrored by a helper thread or borrowed from a stack
 capture. The worker client checks it before launch, quota setup, payload writes
@@ -181,13 +195,25 @@ transport-failed calls retain the existing in-process fallback; `Cancelled` is
 terminal for that request and is never silently rerouted as a new generation.
 
 For the in-process WinRT path, cancellation requests native cancellation and
-waits for both terminal status and completion notification, within the normal
-operation deadline plus a bounded grace, before releasing the page. Completed
-operations and input streams are explicitly closed. The local owner releases
-its PDF objects and C++/WinRT factory cache before its MTA ends, then asks COM
-to reclaim unused servers while that apartment remains initialized. Active
-server references continue to govern unload eligibility; no DLL is manually
-freed and no process or system COM configuration is changed.
+waits for terminal status and completion notification within the operation
+deadline plus grace. A pending operation at that deadline moves into retirement
+on the same self-owned document executor. Closing the facade can return while
+that executor retains the operation/page/stream/document/input and initialized
+MTA; it rejects new work and cannot publish a late result. Close is deferred until
+native completion. The final local owner also retains its MTA if COM server
+reclamation exceeds the two-second grace, rather than ending the apartment with
+native references still alive. Other initialized PDF owners may take over that
+MTA lifetime. No helper becomes a Session/generation authority, and no DLL is
+manually freed or system COM configuration changed. Detailed ownership and
+permanent-native-hang behavior are specified in the resource/async rules.
+ViewerApp still cancels and joins its PDF callers before its D2D/COM teardown;
+the retained backend executor has no references to those caller/UI resources.
+OpenDocument results also retain their backend in the existing PDF completion
+mailbox until UI consumption. Posted messages carry a mailbox id; destroying the
+HWND cannot orphan a raw result/session. A failed post releases the unpublished
+result, and shutdown closes the mailbox after producers join and before COM
+teardown. The normal PdfSessionRuntime ticket/generation checks still decide
+whether a delivered result can commit.
 
 The production `QueuePdfThumbnailBatch` and PDF-page OCR paths both enter the
 facade through the same caller seams. Thumbnails carry the owning
@@ -296,6 +322,19 @@ the active backend session is
 released before the Viewer releases its UI COM/D3D lifetime. A proxy may retain
 an in-process fallback, so deferring backend destruction to Viewer member
 destruction is unsafe even when all request threads have returned.
+
+Native AI close detaches its target before draining posted HWND results. Its
+existing native execution owner tracks joinable stoppers; completed entries are
+reaped before reopening, and the Viewer calls ShutdownNativeExecution after
+ForceClose and before shared pool/PDFium/COM teardown. Export transport stays
+open through producer Stop/join, then CloseAndTake processes retained results
+without deleting published outputs. Native PSD's exact-preview executor owns a
+thread-local COM apartment for WIC text rasterization, released after its native
+render resources retire. Failed base/text preparation emits the existing phase
+diagnostics and cannot become a successful result. Native PSD uses its original posting mutex
+to order final generation validation/post against stop/drain. Its explicit
+ShutdownNativeExecution joins the existing preview/open/layer workers before
+the Viewer releases shared dependencies; window close itself remains nonblocking.
 
 Window close while worker work is active remains a required stress Gate. The
 owner shutdown path must cancel or invalidate pending calls, send best-effort

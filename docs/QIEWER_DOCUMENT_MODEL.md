@@ -82,13 +82,25 @@ id is excluded from semantic equality. `RestoreArtifactCache` canonicalizes
 strength inputs before storing component images, so a history revisit can reuse
 the same artifact without treating a new SDK analysis as the authority.
 
-Production Restore preview misses execute off the UI thread with a captured
+Production raster preview misses execute off the UI thread with a captured
 immutable source and Session state. The existing `EditWorkspaceRuntime` owns
 request/generation retirement and validates the document id, source preview
 `ContextEpoch`, file identity, preview generation and state version on UI
 delivery. Replacing the original preview retires work and clears its runtime
 artifact metadata across Session history; recipe edits do not define the
 original source epoch. Render-only reads use the const Session interface.
+During a parameter gesture, the same Runtime may accept an intermediate
+snapshot under its active interaction epoch and monotonic request order;
+these pixels do not establish history or settled cache authority. Mouse-up
+ends that epoch, checkpoints the actual mutation once, then requests the exact
+settled state. Selecting the already active parameter value does not manufacture
+a Session mutation. A prepared same-source work proxy is eligible while the
+default colour tool is selected and the Session is still unchanged; tool
+selection alone is not an edit. Preparation cannot adopt a different source
+version or rewrite source identity.
+An accepted Open handoff explicitly leaves the prior Full workspace through
+that same owner before installing the new source. Legacy quick-state reset
+cannot leave an old active Session behind a newly accepted browse image.
 
 After a successful canonical-source render, `ViewerApp` stores immutable SDK
 components and attaches the resulting reference through
@@ -97,6 +109,14 @@ updated together without changing state version, revision, history length or
 dirty status. Strength changes compose those components, and the ordinary
 color, mask, annotation and crop pipeline still runs. Baseline/chroma replay
 inputs cannot reuse an artifact for the unmodified source.
+
+Quick Chroma entry also prepares its exact current Session snapshot on that
+preview executor; the retained displayed LastGood cannot authorize its sampling
+input. The existing Chroma tool keeps sampling unavailable until the normal
+request/source/context/state checks accept and present the bounded Working
+result. This tool rendition is excluded from canonical rendered-preview caches;
+save still replays the source and semantic operations. Failure and exit leave
+no sampling input and retain the previous complete presentation.
 
 Entering workspace Mask prepares its pre-crop/pre-annotation baseline and working
 input through the same owner-qualified preview worker when Restore is requested.

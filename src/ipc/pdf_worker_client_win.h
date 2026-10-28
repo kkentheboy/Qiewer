@@ -73,6 +73,9 @@ public:
     bool SetCacheQuota(std::uint64_t bytes, std::wstring& error);
     bool CrashProbeForTest(std::wstring& error);
     std::uint32_t WorkerProcessIdForTest() const noexcept;
+    // Observation only: attempts to acquire a worker resource in this process.
+    // Survives transport resets; never request, generation or lease authority.
+    std::uint64_t ResourceTransferAttemptsForTest() const noexcept;
     void Shutdown() noexcept;
 
 private:
@@ -115,6 +118,7 @@ private:
     UniqueWinHandle job_{};
     DWORD processId_ = 0u;
     std::uint64_t requestId_ = 0u;
+    std::atomic<std::uint64_t> resourceTransferAttempts_{0u};
     // Transport lifetime only; never a Viewer/PDF generation authority.
     std::uint64_t sessionLeaseSerial_ = 0u;
     std::unordered_set<std::uint64_t> activeSessionLeases_;

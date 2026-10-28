@@ -69,6 +69,7 @@ copy /y "%QIEWER_RESTORE_CASCADE_ROOT%\haarcascade_eye.xml" "dist\haarcascades\h
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed
+if not exist "dist\QiewerShellDropHost.exe" goto :failed
 if not exist "dist\libraw.dll" goto :failed
 if not exist "dist\pdfium.dll" goto :failed
 if not exist "dist\libzstd.dll" goto :failed

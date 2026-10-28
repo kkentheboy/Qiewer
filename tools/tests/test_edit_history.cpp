@@ -1,4 +1,5 @@
 #include "edit_session.h"
+#include "thread_pool.h"
 #include "restore_artifact_cache.h"
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,15 @@ static std::uint8_t PremultiplyByte(float value, std::uint8_t alpha = 255u) {
     const float clamped = std::clamp(value, 0.0f, 1.0f);
     return static_cast<std::uint8_t>(std::clamp<long>(
         std::lround(clamped * static_cast<float>(alpha)), 0l, 255l));
+}
+
+static std::uint8_t ContrastOnlyByte(std::uint8_t value, float contrast) {
+    const float amount = std::clamp(contrast, -100.0f, 100.0f) / 100.0f;
+    const float slope = amount >= 0.0f ? 1.0f + 1.7f * amount : 1.0f + 0.75f * amount;
+    const float normalized = static_cast<float>(value) / 255.0f;
+    return static_cast<std::uint8_t>(std::clamp<long>(
+        std::lround(std::clamp((normalized - 0.5f) * slope + 0.5f, 0.0f, 1.0f) * 255.0f),
+        0l, 255l));
 }
 
 static void SetPbgraPixel(
@@ -132,6 +142,51 @@ static float StraightLuma(const DecodedImage& image, std::size_t pixel) {
         0.2126f * StraightChannel(image, pixel, 2u);
 }
 
+static bool TestExposureByteAlphaDomain() {
+    DecodedImage source;
+    source.width = source.sourceWidth = 256u;
+    source.height = source.sourceHeight = 256u;
+    source.srgbPixels.resize(256u * 256u * 4u);
+    for (unsigned alpha = 0u; alpha < 256u; ++alpha) {
+        for (unsigned value = 0u; value < 256u; ++value) {
+            const std::size_t offset = (alpha * 256u + value) * 4u;
+            source.srgbPixels[offset] = static_cast<BYTE>(value);
+            source.srgbPixels[offset + 1u] = static_cast<BYTE>((value * 13u + 7u) & 255u);
+            source.srgbPixels[offset + 2u] = static_cast<BYTE>((value * 97u + 3u) & 255u);
+            source.srgbPixels[offset + 3u] = static_cast<BYTE>(alpha);
+        }
+    }
+    for (float ev : {-5.0f, -1.5f, -0.0001f, 0.0001f, 1.5f, 5.0f}) {
+        EditSessionState state;
+        state.color.exposureEv = ev;
+        const auto rendered = RenderEditSession(source, state);
+        if (!rendered) return false;
+        const float gain = std::pow(2.0f, ev);
+        for (std::size_t offset = 0u; offset < source.srgbPixels.size(); offset += 4u) {
+            const BYTE alphaByte = source.srgbPixels[offset + 3u];
+            if (rendered->srgbPixels[offset + 3u] != alphaByte) return false;
+            const float alpha = alphaByte / 255.0f;
+            for (std::size_t channel = 0u; channel < 3u; ++channel) {
+                BYTE expected = 0u;
+                if (alphaByte != 0u) {
+                    const float encoded = std::clamp((source.srgbPixels[offset + channel] / 255.0f) / alpha, 0.0f, 1.0f);
+                    const float linear = encoded <= 0.04045f ? encoded / 12.92f :
+                        std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+                    const float exposed = std::clamp(linear * gain, 0.0f, 1.0f);
+                    const float result = exposed <= 0.0031308f ? exposed * 12.92f :
+                        1.055f * std::pow(exposed, 1.0f / 2.4f) - 0.055f;
+                    expected = static_cast<BYTE>(std::lround(std::clamp(result, 0.0f, 1.0f) * alpha * 255.0f));
+                }
+                if (std::abs(static_cast<int>(rendered->srgbPixels[offset + channel]) - expected) > 1) {
+                    std::cerr << "Exposure byte/alpha domain mismatch: ev=" << ev << " offset=" << offset << '\n';
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 static bool TestColorRenderSessionSemantics() {
     bool ok = true;
     const DecodedImage colorSource = MakeColorFixture();
@@ -206,6 +261,42 @@ static bool TestColorRenderSessionSemantics() {
     const auto require = [&](bool passed, const char* name) {
         if (!passed) { ok = false; std::cerr << "Color direction failed: " << name << '\n'; }
     };
+
+    // Exact-neutral exposure must not make the global pass perform an sRGB ->
+    // linear -> sRGB round trip. Exact-neutral HSL must likewise bypass its
+    // RGB/HSL conversion. The remaining contrast operation has a small CPU
+    // reference here so this checks the byte-level difference, not only shape.
+    DecodedImage directBypass = MakeUniformFixture(1u, 1u, 0u);
+    directBypass.srgbPixels = {31u, 127u, 219u, 255u};
+    EditSessionState contrastState;
+    contrastState.color.contrast = 50.0f;
+    const auto directContrast = RenderEditSession(directBypass, contrastState);
+    require(directContrast &&
+        directContrast->srgbPixels[0u] == ContrastOnlyByte(31u, 50.0f) &&
+        directContrast->srgbPixels[1u] == ContrastOnlyByte(127u, 50.0f) &&
+        directContrast->srgbPixels[2u] == ContrastOnlyByte(219u, 50.0f) &&
+        directContrast->srgbPixels[3u] == 255u, "neutral exposure/HSL byte path");
+
+    EditSessionState tinyAdjustment;
+    tinyAdjustment.color.hslHueDegrees = 1.0e-7f;
+    require(!tinyAdjustment.color.IsIdentity() &&
+        RenderEditSession(directBypass, tinyAdjustment), "small non-zero HSL is not identity");
+
+    // Spatial-only work takes the direct path while retaining the existing
+    // transparent-PBGRA canonicalization and alpha contract.
+    DecodedImage spatialAlpha = MakeUniformFixture(3u, 1u, 96u);
+    spatialAlpha.srgbPixels[0u] = 220u;
+    spatialAlpha.srgbPixels[1u] = 40u;
+    spatialAlpha.srgbPixels[2u] = 10u;
+    spatialAlpha.srgbPixels[3u] = 0u;
+    EditSessionState spatialOnly;
+    spatialOnly.color.texture = 100.0f;
+    const auto spatialAlphaResult = RenderEditSession(spatialAlpha, spatialOnly);
+    require(spatialAlphaResult && PremultipliedAndAlphaStable(spatialAlpha, *spatialAlphaResult) &&
+        spatialAlphaResult->srgbPixels[0u] == 0u && spatialAlphaResult->srgbPixels[1u] == 0u &&
+        spatialAlphaResult->srgbPixels[2u] == 0u && spatialAlphaResult->srgbPixels[3u] == 0u,
+        "spatial-only transparent PBGRA");
+
     auto gray = MakeUniformFixture(2u, 1u, 64u);
     SetPbgraPixel(gray, 1u, 0u, 0.75f, 0.75f, 0.75f);
     for (const auto member : {&ColorAdjustmentState::exposureEv, &ColorAdjustmentState::highlights,
@@ -330,7 +421,7 @@ static bool TestColorRenderSessionSemantics() {
     cancelledEffects.color.texture = cancelledEffects.color.clarity = cancelledEffects.color.dehaze = 100;
     int cancellationChecks = 0;
     require(!RenderEditSession(colorSource, cancelledEffects, {}, [&] { return ++cancellationChecks > 5; }) &&
-        cancellationChecks == 6, "cancellation during spatial filtering");
+        cancellationChecks == 6, "cancellation during direct spatial filtering");
 
     // Pixel-center coordinates keep a 1x1 vignette unchanged and make all
     // four samples of a 2x2 image geometrically symmetric.
@@ -569,8 +660,43 @@ static bool TestChromaSessionReplay() {
     std::cout << "PASS Chroma RGB/crop/annotation replay, manual mask, Add/Subtract and saved Undo/Redo\n";
     return true;
 }
+static bool TestParallelColourMatchesSerialAndCancels() {
+    auto source = MakeColorFixture(1024u, 513u);
+    // Exercise all alpha rows, including zero and premultiplied partial alpha.
+    for (std::size_t i = 0u; i < source.srgbPixels.size(); i += 4u) {
+        const auto alpha = static_cast<std::uint8_t>((i / 4u) % 256u);
+        for (std::size_t c = 0u; c < 3u; ++c) source.srgbPixels[i+c] =
+            static_cast<std::uint8_t>(source.srgbPixels[i+c] * alpha / 255u);
+        source.srgbPixels[i+3u] = alpha;
+    }
+    EditSessionState state;
+    state.color.exposureEv = 0.75f;
+    state.color.contrast = 13.0f;
+    state.color.hslHueDegrees = 23.0f;
+    state.color.vibrance = 18.0f;
+    state.color.grain = 11.0f;
+    state.color.vignette = -8.0f;
+    state.color.invert = true;
+    EditSessionRenderOptions options;
+    options.produceDisplayPixels = false;
+    const auto parallel = RenderEditSession(source, state, options);
+    // The production pool's nested-work fallback executes the same kernels
+    // serially, so this also checks the no-starvation path and exact bytes.
+    const auto serial = GlobalThreadPool().Submit([&] { return RenderEditSession(source, state, options); }).get();
+    if (!parallel || !serial || parallel->srgbPixels != serial->srgbPixels) return false;
+    for (std::size_t i = 3u; i < source.srgbPixels.size(); i += 4u)
+        if (parallel->srgbPixels[i] != source.srgbPixels[i]) return false;
+    std::atomic<unsigned> checks{0u};
+    const auto cancelled = RenderEditSession(source, state, options, [&] { return ++checks >= 25u; });
+    return !cancelled && checks >= 25u;
+}
+
 int main(){
+    if (!TestParallelColourMatchesSerialAndCancels()) {
+        std::cerr << "parallel colour regression FAILED\n"; return 1;
+    }
     bool ok=TestColorRenderSessionSemantics();
+    ok &= TestExposureByteAlphaDomain();
     ok &= TestChromaSessionReplay(); EditSession s; s.Begin(4000,3000);
     ok &= s.CurrentHistoryNodeId() == 1u && s.StateVersion() >= 1u;
     auto h=s.History(); ok &= h.size()==1 && h[0].label==L"原始状态" && h[0].historyNodeId == 1u && s.CurrentHistoryIndex()==0 && !s.CanUndo();

@@ -100,6 +100,8 @@ void ThreadPool::WorkerLoop() {
             tasks_.pop();
             task = std::move(queued.task);
         }
+        // Submit wraps every callable in packaged_task: user exceptions are
+        // delivered through its future, rather than escaping the worker.
         task();
     }
 }

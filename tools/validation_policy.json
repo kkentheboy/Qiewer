@@ -33,6 +33,10 @@
   },
   "tooling_tests": [
     {
+      "paths": ["tools/test_architecture_documentation_contract.py"],
+      "tests": ["tools/test_architecture_documentation_contract.py"]
+    },
+    {
       "paths": ["tools/test_file_commit_authority_contract.py"],
       "tests": ["tools/test_file_commit_authority_contract.py"]
     },
@@ -164,6 +168,11 @@
       "tests": [{"path": "tools/test_pr66_settings_gui.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "--scroll-cycles", "3"]}]
     },
     {
+      "paths": ["tools/test_stage3_production.py"],
+      "reason": "Controlled Viewer production and PDF cancellation/shutdown tests require an interactive desktop and an explicit PDF corpus; Auto checks syntax only. Run PDF caller, active shutdown and queued-open-close modes with the task corpus for behavior evidence.",
+      "tests": []
+    },
+    {
       "paths": ["tools/test_other_path_production.py"],
       "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}]
     },
@@ -172,7 +181,7 @@
       "tests": ["tools/tests/test_validation_policy.ps1"]
     },
     {
-      "paths": ["build_release.bat", "build_release_core.bat", "tools/run_windows_validation.bat", "tools/test_release_validation_target_coverage.py", "tools/test_release_cleanup_safety_contract.py"],
+      "paths": ["build_release.bat", "build_release_core.bat", "tools/vscode_build.bat", "tools/run_windows_validation.bat", "tools/test_release_validation_target_coverage.py", "tools/test_release_cleanup_safety_contract.py"],
       "tests": ["tools/test_release_validation_target_coverage.py"]
     },
     {

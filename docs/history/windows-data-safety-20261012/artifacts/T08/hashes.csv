@@ -1,4 +1,0 @@
-registry_key,action,status,reason
-HKLM\Software\Classes\.pxr,takeover,BLOCKED,Requires_VM_Sandbox_isolation
-HKLM\Software\Classes\.iff,takeover,BLOCKED,Requires_VM_Sandbox_isolation
-HKLM\Software\Classes\.eps,takeover,BLOCKED,Requires_VM_Sandbox_isolation

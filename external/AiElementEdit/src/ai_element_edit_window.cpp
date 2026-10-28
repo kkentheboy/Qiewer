@@ -15,6 +15,7 @@
 #include "../../../src/performance_metrics.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <iterator>
 #include <iomanip>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -56,7 +58,6 @@ constexpr int kIdStatus = 1116;
 constexpr int kIdPage = 1117;
 constexpr int kIdAdjustmentTitle = 1118;
 constexpr int kIdSelectTool = 1119;
-constexpr int kIdAdjustTool = 1120;
 constexpr int kIdElementsTitle = 1121;
 constexpr int kIdColorTool = 1122;
 constexpr int kIdClusterTool = 1123;
@@ -83,6 +84,7 @@ constexpr UINT_PTR kTimerTreeFilter = 2103;
 constexpr UINT_PTR kTimerLogoLoading = 2104;
 constexpr UINT_PTR kTimerExportCompletion = 2107;
 constexpr UINT kExportCompletionTimerMs = 100;
+constexpr UINT_PTR kColorInputSubclassId = 3;
 
 // Keep Win32 RECT/LONG arithmetic out of STL template deduction. MSVC treats
 // RECT members as LONG while most UI dimensions are int; mixing them in
@@ -387,6 +389,42 @@ struct WorkspaceState {
         std::make_shared<detail::AiExportMailbox>();
     std::unique_ptr<detail::AiElementWorker> worker;
 };
+
+// Native AI execution owns the worker thread and its export mailbox after a
+// workspace detaches. This registry tracks only those in-process resources;
+// it is not a session, history, generation, or UI-state owner.
+struct AiTrackedStopper {
+    std::unique_ptr<detail::AiElementWorker> worker;
+    std::shared_ptr<detail::AiExportMailbox> exportMailbox;
+    std::thread stopper;
+    std::atomic_bool finished{false};
+};
+
+std::mutex g_aiTrackedStopperMutex;
+std::vector<std::shared_ptr<AiTrackedStopper>> g_aiTrackedStoppers;
+
+void CloseAiExportTransport(
+    const std::shared_ptr<detail::AiExportMailbox>& exportMailbox) noexcept;
+
+void ReapFinishedNativeExecution() noexcept {
+    // Reap only workers whose native Stop() has already returned. Holding the
+    // registry lock here is bounded to completed resources; an in-flight
+    // stopper is never joined from Open()/UI work.
+    std::lock_guard<std::mutex> lock(g_aiTrackedStopperMutex);
+    for (auto iterator = g_aiTrackedStoppers.begin();
+         iterator != g_aiTrackedStoppers.end();) {
+        const auto& entry = *iterator;
+        if (!entry || !entry->finished.load(std::memory_order_acquire)) {
+            ++iterator;
+            continue;
+        }
+        if (entry->stopper.joinable()) entry->stopper.join();
+        entry->worker.reset();
+        CloseAiExportTransport(entry->exportMailbox);
+        entry->exportMailbox.reset();
+        iterator = g_aiTrackedStoppers.erase(iterator);
+    }
+}
 
 WorkspaceState* State(HWND hwnd) {
     return reinterpret_cast<WorkspaceState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -1661,17 +1699,6 @@ void Layout(WorkspaceState& s) {
         InvalidateRect(s.hwnd, panel, FALSE);
 }
 
-void DrawRoundedPanel(const WorkspaceState& s, HDC dc, const RECT& r, COLORREF fill) {
-    HBRUSH brush = CreateSolidBrush(fill);
-    HPEN pen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 1)), editorshell::kPanelBorderColor);
-    const HGDIOBJ oldBrush = SelectObject(dc, brush);
-    const HGDIOBJ oldPen = SelectObject(dc, pen);
-    const int radius = std::max(4, UiPx(s.hwnd, editorshell::kPanelRadius));
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
-    DeleteObject(brush); DeleteObject(pen);
-}
-
 RECT BaseBitmapRect(const WorkspaceState& s) {
     // Host geometry is only an entry-transition hint. Once the AI document is
     // parsed, the real visible artwork envelope owns the aspect ratio. The
@@ -1885,8 +1912,9 @@ void ApplyLiveTransformBounds(WorkspaceState& s, const AffineTransform& transfor
     }
 }
 
-void RestoreTransformBounds(WorkspaceState& s) {
-    for (const auto& change : s.transformBoundsChanges) {
+void RestoreTransformBounds(WorkspaceState& s,
+    const std::vector<TransformBoundsChange>& changes) {
+    for (const auto& change : changes) {
         if (auto* element = FindElement(s, change.id)) element->bounds = change.before;
     }
 }
@@ -1970,7 +1998,10 @@ void EndTransformDrag(WorkspaceState& s, bool commit) {
     s.liveTransform = {};
 
     if (!commit || IsIdentityTransform(transform)) {
-        RestoreTransformBounds(s);
+        // The live preview is held in the element model while the pointer is
+        // captured. Replay the saved changes after clearing the live drag
+        // state; that state no longer contains the original bounds.
+        RestoreTransformBounds(s, changes);
         InvalidateCanvasOnly(s);
         return;
     }
@@ -1989,7 +2020,7 @@ void EndTransformDrag(WorkspaceState& s, bool commit) {
         s.worker->TransformElements(tx, s.pageIndex, roots,
             transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
     } else {
-        RestoreTransformBounds(s);
+        RestoreTransformBounds(s, s.pendingTransformTransaction->changes);
         s.pendingTransformTransaction.reset();
         SetStatus(s, L"工作线程不可用");
     }
@@ -2023,7 +2054,7 @@ void NudgeSelection(WorkspaceState& s, double dx, double dy) {
     if (s.worker) {
         s.worker->TransformElements(tx, s.pageIndex, roots, 1.0, 0.0, 0.0, 1.0, dx, dy);
     } else {
-        RestoreTransformBounds(s);
+        RestoreTransformBounds(s, s.pendingTransformTransaction->changes);
         s.pendingTransformTransaction.reset();
         SetStatus(s, L"工作线程不可用");
     }
@@ -2959,28 +2990,50 @@ void DrainPostedWorkerResults(HWND hwnd) {
     }
 }
 
-void CloseAiExportTransport(WorkspaceState& s) noexcept {
-    StopExportCompletionTimer(s);
-    if (!s.exportMailbox) return;
+void CloseAiExportTransport(
+    const std::shared_ptr<detail::AiExportMailbox>& exportMailbox) noexcept {
+    if (!exportMailbox) return;
     try {
-        auto retained = s.exportMailbox->CloseAndTake();
+        auto retained = exportMailbox->CloseAndTake();
         for (auto& entry : retained) DiscardClosedExportResult(std::move(entry.second));
     } catch (...) {
     }
 }
 
 void StopWorkerForClose(WorkspaceState& s) {
+    StopExportCompletionTimer(s);
     auto worker = std::move(s.worker);
-    if (worker) {
-        // Detach under the worker's post mutex before draining the UI queue. This
-        // makes the scalar transport ownership boundary explicit: after this
-        // point no result can target the closing HWND, while already-posted
-        // results are reclaimed from the mailbox on the UI thread.
-        worker->DetachTarget();
-    }
+    if (worker) worker->DetachTarget();
     if (s.hwnd) DrainPostedWorkerResults(s.hwnd);
-    CloseAiExportTransport(s);
-    if (worker) std::thread([worker = std::move(worker)]() mutable { worker->Stop(); }).detach();
+    if (!worker) return;
+
+    // DetachTarget and the HWND drain are intentionally before the stopper is
+    // registered. Producers may still finish native work, but they cannot
+    // publish a new HWND result; export payloads remain in the open mailbox
+    // until the stopper has joined.
+    auto tracked = std::shared_ptr<AiTrackedStopper>();
+    const auto closeSynchronously = [&]() noexcept {
+        if (tracked && tracked->stopper.joinable()) tracked->stopper.join();
+        if (tracked && tracked->worker) tracked->worker->Stop();
+        if (!tracked && worker) worker->Stop();
+        CloseAiExportTransport(s.exportMailbox);
+    };
+    try {
+        tracked = std::make_shared<AiTrackedStopper>();
+        tracked->worker = std::move(worker);
+        tracked->exportMailbox = s.exportMailbox;
+        tracked->stopper = std::thread([tracked] {
+            if (tracked->worker) tracked->worker->Stop();
+            tracked->finished.store(true, std::memory_order_release);
+        });
+        std::lock_guard<std::mutex> lock(g_aiTrackedStopperMutex);
+        g_aiTrackedStoppers.push_back(std::move(tracked));
+    } catch (...) {
+        // Allocation/thread creation failure is rare, but it must not leave a
+        // joinable worker or an open transport behind. The normal close path
+        // remains non-blocking; this is the bounded ownership fallback.
+        closeSynchronously();
+    }
 }
 
 void HandleAiExportPayload(
@@ -3143,6 +3196,43 @@ void TrackOwnerDrawButton(WorkspaceState&, HWND button) noexcept {
                                   kOwnerDrawButtonHoverSubclassId, 0);
 }
 
+LRESULT CALLBACK ColorInputSubclassProc(
+    HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+    UINT_PTR subclassId, DWORD_PTR) {
+    auto* s = State(GetParent(hwnd));
+    // Use the same native-control marker observed by ViewerApp's message
+    // loop, so its IME bypass cannot be intercepted again by this subclass.
+    if (message == WM_IME_STARTCOMPOSITION)
+        SetPropW(hwnd, L"QiewerImeComposing", reinterpret_cast<HANDLE>(1));
+    if (message == WM_IME_ENDCOMPOSITION || message == WM_NCDESTROY)
+        RemovePropW(hwnd, L"QiewerImeComposing");
+    if (message == WM_KEYDOWN && wParam == VK_ESCAPE && s) {
+        if (GetPropW(hwnd, L"QiewerImeComposing"))
+            return DefSubclassProc(hwnd, message, wParam, lParam);
+        // A native combo owns Escape while its list is open. Let the control
+        // close that list first; the next Escape reaches the editor action.
+        if (hwnd == s->colorFormatCombo &&
+            SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != FALSE) {
+            return DefSubclassProc(hwnd, message, wParam, lParam);
+        }
+        if (s->transformDragKind != TransformDragKind::None) {
+            // Transformation capture remains higher priority than the color
+            // editor, even if focus was moved to a native child.
+            SendMessageW(s->hwnd, WM_KEYDOWN, wParam, lParam);
+            return 0;
+        }
+        if (CancelPendingColorEdit(*s)) return 0;
+        // Preserve the parent route (including transform-drag priority) for a
+        // second Escape after the pending color transaction was cancelled.
+        SendMessageW(s->hwnd, WM_KEYDOWN, wParam, lParam);
+        return 0;
+    }
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ColorInputSubclassProc, subclassId);
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
 void CreateControls(WorkspaceState& s) {
     const HFONT font = UiFont(s);
     auto button = [&](int id, const wchar_t* text) {
@@ -3188,6 +3278,8 @@ void CreateControls(WorkspaceState& s) {
     s.colorValueEdit = edit(kIdColorValue);
     s.colorFormatCombo = CreateWindowExW(0, WC_COMBOBOXW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
         0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdColorFormat)), s.instance, nullptr); SetFont(s.colorFormatCombo, font);
+    SetWindowSubclass(s.colorValueEdit, ColorInputSubclassProc, kColorInputSubclassId, 0);
+    SetWindowSubclass(s.colorFormatCombo, ColorInputSubclassProc, kColorInputSubclassId, 0);
     for (const wchar_t* text : {L"HEX", L"RGB", L"HSL", L"HSV", L"CMYK*", L"Lab D65", L"OKLCH"})
         SendMessageW(s.colorFormatCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
     SendMessageW(s.colorFormatCombo, CB_SETCURSEL, 0, 0);
@@ -3431,6 +3523,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             if (wParam == kTimerColorApply) {
                 KillTimer(hwnd, kTimerColorApply);
+                if (!s->colorApplyPending) return 0;
                 s->colorApplyPending = false;
                 ApplyColorFromControls(*s, true);
                 return 0;
@@ -4075,6 +4168,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (!ctrl && wParam == 'T') { SwitchToolMode(*s, ToolMode::Transform); return 0; }
             if (wParam == VK_ESCAPE) {
                 if (s->transformDragKind != TransformDragKind::None) { EndTransformDrag(*s,false); return 0; }
+                if (CancelPendingColorEdit(*s)) return 0;
                 SendMessageW(hwnd,WM_CLOSE,0,0); return 0;
             }
             break;
@@ -4142,7 +4236,27 @@ bool EnsureClass(HINSTANCE instance) {
 
 } // namespace
 
+void ShutdownNativeExecution() noexcept {
+    std::vector<std::shared_ptr<AiTrackedStopper>> tracked;
+    {
+        std::lock_guard<std::mutex> lock(g_aiTrackedStopperMutex);
+        tracked.swap(g_aiTrackedStoppers);
+    }
+
+    // The host calls this after every AI workspace has been ForceClose()'d and
+    // before the shared pool/PDFium/COM teardown. Join native producers first;
+    // only then close each export mailbox and release retained artifacts.
+    for (const auto& entry : tracked) {
+        if (!entry) continue;
+        if (entry->stopper.joinable()) entry->stopper.join();
+        entry->worker.reset();
+        CloseAiExportTransport(entry->exportMailbox);
+        entry->exportMailbox.reset();
+    }
+}
+
 HWND Open(const OpenOptions& options) {
+    ReapFinishedNativeExecution();
     if (!options.parent || !IsWindow(options.parent) || options.path.empty()) return nullptr;
     if (g_workspaceHwnd && IsWindow(g_workspaceHwnd)) {
         if (!RequestClose(g_workspaceHwnd, true)) return nullptr;

@@ -801,69 +801,6 @@ bool ExtractEmbeddedJpegToBytes(
 }
 
 
-bool EncodeHBitmapPngToBytes(HBITMAP bitmap, std::vector<BYTE>& output) {
-    output.clear();
-    IWICImagingFactory* factory = nullptr;
-    IWICBitmap* wicBitmap = nullptr;
-    IWICStream* stream = nullptr;
-    IWICBitmapEncoder* encoder = nullptr;
-    IWICBitmapFrameEncode* frame = nullptr;
-    IStream* memoryStream = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
-    if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, TRUE, &memoryStream);
-    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-    if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(memoryStream);
-    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
-    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
-    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-    UINT width = 0;
-    UINT height = 0;
-    if (SUCCEEDED(hr)) hr = wicBitmap->GetSize(&width, &height);
-    if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
-    if (SUCCEEDED(hr)) hr = frame->WriteSource(wicBitmap, nullptr);
-    if (SUCCEEDED(hr)) hr = frame->Commit();
-    if (SUCCEEDED(hr)) hr = encoder->Commit();
-    if (SUCCEEDED(hr) && memoryStream) {
-        STATSTG stat{};
-        hr = memoryStream->Stat(&stat, STATFLAG_NONAME);
-        if (SUCCEEDED(hr) && stat.cbSize.QuadPart > 0 &&
-            static_cast<unsigned long long>(stat.cbSize.QuadPart) <= kMaximumPreviewBytes) {
-            try {
-                output.resize(static_cast<std::size_t>(stat.cbSize.QuadPart));
-            } catch (...) {
-                hr = E_OUTOFMEMORY;
-            }
-            if (SUCCEEDED(hr)) {
-                LARGE_INTEGER zero{};
-                hr = memoryStream->Seek(zero, STREAM_SEEK_SET, nullptr);
-                std::size_t offset = 0;
-                while (SUCCEEDED(hr) && offset < output.size()) {
-                    ULONG read = 0;
-                    const ULONG chunk = static_cast<ULONG>(std::min<std::size_t>(
-                        output.size() - offset, 16u * 1024u * 1024u));
-                    hr = memoryStream->Read(output.data() + offset, chunk, &read);
-                    if (FAILED(hr) || read == 0) { hr = E_FAIL; break; }
-                    offset += read;
-                }
-            }
-        } else if (SUCCEEDED(hr)) {
-            hr = E_FAIL;
-        }
-    }
-    if (frame) frame->Release();
-    if (encoder) encoder->Release();
-    if (stream) stream->Release();
-    if (memoryStream) memoryStream->Release();
-    if (wicBitmap) wicBitmap->Release();
-    if (factory) factory->Release();
-    if (FAILED(hr)) output.clear();
-    return SUCCEEDED(hr) && !output.empty();
-}
-
 UINT ReadRawExifOrientation(IWICBitmapFrameDecode* frame) {
     if (!frame) return 1u;
     IWICMetadataQueryReader* reader = nullptr;

@@ -36,8 +36,9 @@ struct FileIdentityRecord {
     // part of the fallback identity together with size and last-write time.
     std::wstring normalizedPath;
     // Attribute-fallback records keep their canonical path here. Stable-ID
-    // records keep a cheap lexical/lowercase path for compatibility; expensive
-    // canonicalization is deferred until a mixed stable/fallback comparison.
+    // records keep a cheap lexical path for compatibility; expensive
+    // canonicalization is never needed for mixed stable/fallback comparison
+    // when the captured logical key is available.
     bool normalizedPathCanonical = false;
     bool hasStableFileId = false;
     bool hasChangeTime = false;
@@ -59,6 +60,13 @@ FileIdentityRecord QueryFileIdentity(
     bool allowAttributeFallback = true,
     const LogicalPathKey* knownLogicalKey = nullptr) noexcept;
 
+// Normalize a fallback path with the case policy captured by background
+// ingest. Unknown and Sensitive deliberately preserve component case; only an
+// explicitly Insensitive policy folds it. The one-argument form is
+// conservative and uses Unknown when no captured policy is available.
+std::wstring NormalizeFallbackPath(
+    const std::wstring& path,
+    PathCasePolicy casePolicy) noexcept;
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept;
 #ifdef _WIN32
 // Strong identity of an already-owned file object. Never reopens a path or

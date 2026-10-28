@@ -246,6 +246,13 @@ Process isolation is an execution boundary, not a business-state boundary.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; the PDF worker executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work.
 - AI: AiElementEdit's PDFium/native recovery remains its object import/edit backend. It is not the ordinary PDF backend.
 
+The ordinary PDF in-process fallback extends its existing document executor's
+native lifetime when cancellation exceeds its drain grace. Facade shutdown can
+return while that executor retains and retires unfinished native resources and
+its MTA; retirement cannot execute new work or publish caller results. It does
+not introduce another Session, scheduler or generation authority. The precise
+retirement and permanent-native-hang rules live in the resource/async document.
+
 IPC uses versioned headers, RequestId, carried generation, resource ids and `ResourceLease`. Worker crash/reset invalidates transport state; a worker result still requires host-authority currentness before presentation.
 
 Rapid discrete raster taps dispatch a missing target's foreground first-frame
