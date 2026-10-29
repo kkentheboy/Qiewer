@@ -36,7 +36,7 @@ std::wstring SiblingQiewerExecutable(HMODULE module) noexcept;
 // This is a path calculation only; it does not register or start anything.
 std::wstring SiblingQiewerShellDropHostExecutable(HMODULE module) noexcept;
 
-// Starts only the sibling host's bounded error prompt, never a Viewer task.
+// Starts only the sibling host's brief non-activating toast, never a Viewer task.
 // Does not wait for dismissal. Callers must preserve the original operation
 // HRESULT even if this best-effort notification cannot be started.
 HRESULT NotifyShellSelectionError(HMODULE module, HRESULT code) noexcept;

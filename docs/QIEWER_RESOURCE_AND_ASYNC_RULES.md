@@ -143,8 +143,8 @@ fixture complements the real source sample; the test does not assert monitor
 visibility or reference colour acceptance.
 
 Background thumbnail trimming reads current/retained-presentation protection
-from `ImageCacheRuntime::IsPresentationProtectedLocked` while holding the
-existing cache mutex. UI setters publish those keys through the same mutex;
+through `ImageCacheRuntime::ThumbnailSyncLease::IsPresentationProtected` while
+holding the existing cache synchronization domain. UI setters publish those keys through the same mutex;
 trim never reads ViewerApp's mutable displayed-source string or reacquires the
 nonrecursive cache mutex. Navigation, clearing and shutdown keep their existing
 UI and cache ownership and generation rules.
@@ -191,6 +191,39 @@ Opt-in `QIEWER_PROFILE_UI_RESOURCES` plus verbose UI timings observe brush acqui
 shared Lucide draw call. These diagnostic scopes are absent when verbose logging
 is disabled. They identify candidates for measurement and do not themselves
 establish user-visible frame improvement or change resource ownership.
+
+Thumbnail owner operations centralize the existing shared cache synchronization.
+Lookup returns a shared payload/identity/provenance snapshot; identity mismatch
+remains a miss. Production call sites acquire folder keys/identities before lookup.
+Invalidation, replacement, trim and clear retain removed pixel references until
+after unlocking. Identity snapshots are processed outside the cache lock; UI
+bitmap/COM disposal also stays outside it. Asset-wide invalidation and guarded
+fingerprint publication retain cache -> folder lock order. Thumbnail trim still
+reads `ThumbnailSyncLease::IsPresentationProtected` under that same mutex, and
+the independent thumbnail CPU/bitmap accounting and pressure callback remain
+unchanged. The noncopyable, nonmovable lease holds that domain until scope exit
+and exposes only presentation protection and prefetch epoch/stop currentness;
+there is no public mutex handle, manual unlock or generic locked callback API.
+UI protection setters still use the same private mutex, so protection publication
+and thumbnail reclaim linearize together. Public `CacheMutex()` is removed from
+production and controlled-test callers; C2 does not migrate thumbnail residency.
+
+The seven ViewerApp heavy-operation consumers use `AcquireCancellableLock` over
+the same local mutex. It checks cancellation before attempts, during contention
+and immediately after grant; a cancelled grant releases its RAII lease. It keeps
+the existing bounded 8 ms polling and makes no FIFO or performance claim. Callers
+retain running cancellation, final currentness, submitted file-transaction
+responsibility, mailbox/terminal cleanup and shutdown join. Compression does not
+initialize COM/WIC after failed admission. WebP external-editor preparation still
+decodes before admission; OCR serializes only regional full-source replay. The
+controlled UI-message wait is separate and is not routed through this primitive.
+Controlled production measurements may attach a request-scoped admission
+observation (lane, thread id, wait duration, CPU time and cycle endpoints). The
+ViewerApp adapter delegates directly to the same primitive when no observation
+is installed. These records cannot cancel, grant, schedule, publish or retire
+work; each original Runtime/Session remains the sole decision owner. OS context
+switch samples, when available, are scheduling observations rather than exact
+mutex wakeup counts.
 
 ## 1. ResourceBudgetCoordinator is a coordinator, not a cache
 

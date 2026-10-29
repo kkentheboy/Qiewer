@@ -4,12 +4,23 @@
 #undef NDEBUG
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cassert>
 #include <cwctype>
 #include <string>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+
+using ThumbnailSyncLease = fasticc::ImageCacheRuntime::ThumbnailSyncLease;
+static_assert(!std::is_copy_constructible_v<ThumbnailSyncLease>);
+static_assert(!std::is_copy_assignable_v<ThumbnailSyncLease>);
+static_assert(!std::is_move_constructible_v<ThumbnailSyncLease>);
+static_assert(!std::is_move_assignable_v<ThumbnailSyncLease>);
 
 namespace {
 fasticc::LogicalPathKey K(const std::wstring& path) {
@@ -963,10 +974,10 @@ int main() {
             cache.SetActivePresentationPath(K(L"old-visible"));
             cache.StoreCpuImage(K(L"new-target"), MakeImage(100u, true), identity, true);
             {
-                std::lock_guard<std::mutex> lock(cache.CacheMutex());
-                assert(cache.IsPresentationProtectedLocked(K(L"old-visible")));
-                assert(cache.IsPresentationProtectedLocked(K(L"new-target")));
-                assert(!cache.IsPresentationProtectedLocked(K(L"other")));
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(lease.IsPresentationProtected(K(L"old-visible")));
+                assert(lease.IsPresentationProtected(K(L"new-target")));
+                assert(!lease.IsPresentationProtected(K(L"other")));
             }
             const auto protectedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
             assert(cache.PeekCpuImage(K(L"old-visible")) != nullptr);
@@ -974,13 +985,80 @@ int main() {
             assert(protectedOutcome.stillOverBytes == 100u);
             cache.ClearActivePresentationPath();
             {
-                std::lock_guard<std::mutex> lock(cache.CacheMutex());
-                assert(!cache.IsPresentationProtectedLocked(K(L"old-visible")));
-                assert(cache.IsPresentationProtectedLocked(K(L"new-target")));
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(!lease.IsPresentationProtected(K(L"old-visible")));
+                assert(lease.IsPresentationProtected(K(L"new-target")));
             }
             const auto releasedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
             assert(cache.PeekCpuImage(K(L"old-visible")) == nullptr);
             assert(releasedOutcome.afterBytes <= 100u);
+        }
+
+        // A UI publication of the retained presentation path and a background
+        // reclaim decision linearize on CacheMutex. While reclaim holds that
+        // mutex, the writer cannot publish a different protected path; after
+        // release, the new path is visible to the same locked projection.
+        {
+            fasticc::ImageCacheRuntime cache;
+            const auto oldVisible = K(L"old-visible");
+            const auto newVisible = K(L"new-visible");
+            const auto unrelated = K(L"unrelated");
+            cache.SetActivePresentationPath(oldVisible);
+
+            std::promise<void> writerStarted;
+            std::promise<void> writerFinished;
+            auto started = writerStarted.get_future();
+            auto finished = writerFinished.get_future();
+            std::thread writer;
+
+            {
+                const auto reclaimLease = cache.AcquireThumbnailSyncLease();
+                writer = std::thread([&]() {
+                    writerStarted.set_value();
+                    cache.SetActivePresentationPath(newVisible);
+                    writerFinished.set_value();
+                });
+                started.wait();
+                // Give the writer a bounded opportunity to reach the setter.
+                // It must remain blocked until this reclaim snapshot releases
+                // the runtime-owned thumbnail synchronization lease.
+                assert(finished.wait_for(std::chrono::milliseconds(10)) ==
+                    std::future_status::timeout);
+                assert(reclaimLease.IsPresentationProtected(oldVisible));
+                assert(!reclaimLease.IsPresentationProtected(newVisible));
+                assert(!reclaimLease.IsPresentationProtected(unrelated));
+            }
+
+            assert(finished.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+            writer.join();
+            {
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(!lease.IsPresentationProtected(oldVisible));
+                assert(lease.IsPresentationProtected(newVisible));
+                assert(!lease.IsPresentationProtected(unrelated));
+            }
+        }
+
+        // The typed lease observes epoch retirement and stop admission under
+        // the same mutex used by AdvancePrefetchEpoch and worker shutdown.
+        {
+            fasticc::ImageCacheRuntime cache;
+            const auto initialEpoch = cache.CurrentPrefetchEpoch();
+            {
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(lease.IsPrefetchEpochCurrent(initialEpoch));
+            }
+            const auto nextEpoch = cache.AdvancePrefetchEpoch();
+            {
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(!lease.IsPrefetchEpochCurrent(initialEpoch));
+                assert(lease.IsPrefetchEpochCurrent(nextEpoch));
+            }
+            cache.RequestPrefetchWorkersStop();
+            {
+                const auto lease = cache.AcquireThumbnailSyncLease();
+                assert(!lease.IsPrefetchEpochCurrent(nextEpoch));
+            }
         }
 
         // 8. Admission follows the effective CPU-owner quota rather than the
@@ -1043,6 +1121,30 @@ int main() {
             fasticc::RawPreviewAuthority::ValidatedEmbedded));
         assert(cache.PeekCpuImage(rawKey) == oldRaw);
 
+        // Pause a real producer thread before its commit attempt. The owner
+        // retires the epoch and invalidates both aliases, then releases the old
+        // producer; its old ticket must be rejected at the cache-mutex commit.
+        std::promise<void> oldProducerReady;
+        std::promise<void> resumeOldProducer;
+        auto oldProducerReadyEvent = oldProducerReady.get_future();
+        auto resumeOldProducerEvent = resumeOldProducer.get_future();
+        bool oldRawAccepted = true;
+        bool oldJpgAccepted = true;
+        std::thread oldProducer([&]() {
+            oldProducerReady.set_value();
+            resumeOldProducerEvent.wait();
+            oldRawAccepted = cache.StoreCpuImageIfPrefetchCurrent(
+                rawKey, MakeRawPreview(20u, 10u), rawA, oldEpoch, false,
+                fasticc::RawPreviewAuthority::ValidatedEmbedded);
+            auto resumedOldJpg = std::make_shared<fasticc::DecodedImage>();
+            resumedOldJpg->width = 20u;
+            resumedOldJpg->height = 10u;
+            resumedOldJpg->srgbPixels.resize(20u * 10u * 4u, 3u);
+            oldJpgAccepted = cache.StoreCpuImageIfPrefetchCurrent(
+                jpgKey, resumedOldJpg, jpgA, oldEpoch, false);
+        });
+        oldProducerReadyEvent.wait();
+
         // This is the main-thread invalidation order: retire the existing
         // epoch, then erase the complete RAW/JPG alias closure.
         const std::uint64_t newEpoch = cache.AdvancePrefetchEpoch();
@@ -1050,20 +1152,10 @@ int main() {
         cache.InvalidateCpuPaths([&](const fasticc::LogicalPathKey& candidate) {
             return candidate == rawKey || candidate == jpgKey;
         });
-
-        // The paused old producer resumes only after invalidation. Its payload
-        // cannot be admitted, even though its file identity is still valid.
-        const auto resumedOldRaw = MakeRawPreview(20u, 10u);
-        assert(!cache.StoreCpuImageIfPrefetchCurrent(
-            rawKey, resumedOldRaw, rawA, oldEpoch, false,
-            fasticc::RawPreviewAuthority::ValidatedEmbedded));
+        resumeOldProducer.set_value();
+        oldProducer.join();
+        assert(!oldRawAccepted && !oldJpgAccepted);
         assert(cache.PeekCpuImage(rawKey) == nullptr);
-        auto resumedOldJpg = std::make_shared<fasticc::DecodedImage>();
-        resumedOldJpg->width = 20u;
-        resumedOldJpg->height = 10u;
-        resumedOldJpg->srgbPixels.resize(20u * 10u * 4u, 3u);
-        assert(!cache.StoreCpuImageIfPrefetchCurrent(
-            jpgKey, resumedOldJpg, jpgA, oldEpoch, false));
         assert(cache.PeekCpuImage(jpgKey) == nullptr);
 
         // A -> B -> A on the same logical path is allowed after the new epoch;

@@ -1,6 +1,5 @@
 #include "image_format_policy.h"
 
-#include "path_utils.h"
 #include <qiewer_preview/format_catalogue.h>
 
 namespace qiewer::integration {
@@ -34,15 +33,16 @@ bool IsAiExtension(std::wstring_view path) {
     return HasImageFeature(path, qiewer::preview::FormatFeature::Ai);
 }
 
+bool IsJpegFamilyExtension(std::wstring_view path) {
+    return HasImageFeature(path, qiewer::preview::FormatFeature::JpegFamily);
+}
+
 bool IsEditableExtension(std::wstring_view path) {
-    return HasExtension(path, {
-        L".bmp", L".dib", L".rle", L".jpg", L".jpeg", L".jpe", L".jfif",
-        L".png", L".tif", L".tiff", L".wdp", L".jxr", L".hdp"
-    });
+    return HasImageFeature(path, qiewer::preview::FormatFeature::Editable);
 }
 
 bool IsAlphaCapableEditableExtension(std::wstring_view path) {
-    return HasExtension(path, {L".png", L".tif", L".tiff", L".wdp", L".jxr", L".hdp"});
+    return HasImageFeature(path, qiewer::preview::FormatFeature::AlphaCapableEditable);
 }
 
 bool IsImageExtension(std::wstring_view path) {

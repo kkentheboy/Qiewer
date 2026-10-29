@@ -33,7 +33,8 @@ eligibility_start = MAIN.find("bool IsBenchmarkDirectNativeRasterPath")
 eligibility_end = MAIN.find("bool IsRawExtension", eligibility_start)
 eligibility = MAIN[eligibility_start:eligibility_end] if eligibility_start >= 0 else ""
 require(bool(eligibility), "Direct-Native ordinary-raster eligibility function is missing")
-for extension in (".jpg", ".png", ".webp", ".tif", ".heic", ".avif", ".bmp"):
+require("IsJpegFamilyExtension(path)" in eligibility, "ordinary raster eligibility lost the shared JPEG family query")
+for extension in (".png", ".webp", ".tif", ".heic", ".avif", ".bmp"):
     require(extension in eligibility, f"ordinary raster eligibility lost {extension}")
 for extension in (".gif", ".psd", ".raw", ".exr", ".hdr", ".pic"):
     require(extension not in eligibility,

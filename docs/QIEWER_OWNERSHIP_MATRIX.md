@@ -157,6 +157,31 @@ choice and reuses the same one-to-one projection; complete scan acceptance
 reconciles the choice without replacing dirty edits. Navigation/source
 generation, file-operation identity and save/recovery ownership stay unchanged.
 
+Thumbnail synchronization clarification:
+
+- ViewerApp owns `thumbnailImageCache_` and its typed operations. UI bitmap
+  ownership and `viewer.thumbnail-cache` CPU/bitmap accounting stay independent
+  of ImageCacheRuntime's ordinary quality residency. A returned shared snapshot
+  retains pixels only; it cannot authorize later publication.
+- `StoreThumbnailImageIfCurrent` rechecks the original prefetch epoch, ticket
+  cancellation, shutdown and captured monitor profile under the shared cache
+  mutex before thumbnail/fingerprint publication and trim. FolderBrowseRuntime
+  still writes its own fingerprint through `UpsertFolderFingerprint`.
+- Invalidation advances the existing epoch before erasing folder identities and
+  thumbnails. Thus a previously admitted writer is erased, or a later old-epoch
+  writer is rejected; it cannot restore the invalidated thumbnail fingerprint.
+- The retained lock order is cache mutex -> folder fingerprint mutex; folder
+  methods do not call back into the cache. No generic locked callback is exposed.
+  The same-lock active/current protection check is carried by ImageCacheRuntime's
+  noncopyable `ThumbnailSyncLease`; it exposes presentation protection and prefetch
+  epoch/stop predicates, without a mutex handle or generic callback API. All
+  production and controlled-test callers use it; public `CacheMutex()` is removed.
+  CPU thumbnail residency has not migrated to another owner.
+- Seven heavy-operation lanes share only cancellable RAII acquisition. OCR,
+  RecipeSaveRuntime, Compare, compression, external-editor preparation and recipe
+  preview retain their original cancellation, currentness, terminal and join
+  responsibilities. The helper neither schedules work nor creates generations.
+
 ## Async lifecycle execution detail
 
 This table is part of the same ownership Authority. It expands executor/request lifecycle details without creating a second ownership matrix.

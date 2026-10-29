@@ -67,7 +67,7 @@ assert 'struct ThumbnailBitmapCacheEntry' in MAIN
 for old in ('thumbnailImageIdentity_', 'thumbnailImageLastUse_',
             'thumbnailBitmapIdentity_', 'thumbnailBitmapLastUse_'):
     assert old not in MAIN
-thumb_trim = section(MAIN, 'void TrimThumbnailImageCacheLocked()', 'void ClearThumbnailBitmaps()')
+thumb_trim = section(MAIN, 'void TrimThumbnailImageCacheUnderSync(', 'void ClearThumbnailBitmaps()')
 assert 'byteLimit' in thumb_trim
 assert 'DecodedImageByteSize' in thumb_trim
 

@@ -27,6 +27,11 @@ STRUCTURED_EXTENSIONS = {
 STRUCTURED_OBSERVE_SECONDS = 15.0
 STRUCTURED_CLOSE_OBSERVE_SECONDS = 5.0
 ENTRY_TIMEOUT_MS = 30_000
+HEAVY_ADMISSION_PHASE0_LANES = {
+    "RecipePreview", "RecipeSave", "CompareDetail", "CustomCompression",
+    "Compression", "OcrRegional",
+}
+HEAVY_ADMISSION_PHASE1_LANES = {"WebpPrepare"}
 
 
 @contextmanager
@@ -127,6 +132,20 @@ def _read_log(log: Path) -> str:
         return log.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return ""
+
+
+def _wait_for_log_line(process, log: Path, description: str, predicate, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(
+                f"unexpected exit {process.returncode} waiting for {description}; "
+                f"log={_read_log(log)[-5000:]}")
+        text = _read_log(log)
+        if any(predicate(line) for line in text.splitlines()):
+            return text
+        time.sleep(0.05)
+    raise AssertionError(f"timeout waiting for {description}; log={_read_log(log)[-5000:]}")
 
 
 def _phase_records(text: str) -> list[dict[str, object]]:
@@ -507,6 +526,18 @@ def _field_float(fields: dict[str, str], name: str) -> float | None:
         return float(value)
     except ValueError:
         return None
+
+
+def _heavy_admission_measure_rows(text: str) -> list[dict[str, object]]:
+    rows = []
+    for line in text.splitlines():
+        if "HEAVY_ADMISSION_MEASURE" not in line:
+            continue
+        fields = _profile_fields(line)
+        if fields.get("event", "").casefold() not in ("begin", "end", "settled"):
+            continue
+        rows.append({"line": line, "fields": fields})
+    return rows
 
 
 def _raster_profile_events(text: str) -> list[dict[str, object]]:
@@ -926,6 +957,454 @@ def _wait_raw_group_scan_idle(process, hwnd: int, timeout: float = 30.0, case: i
     raise AssertionError("RAW/JPEG FolderBrowseRuntime scan did not become idle")
 
 
+class _HeavyAdmissionPdhSampler:
+    """Tail case40 worker begin/end rows and sample only their child PID/TIDs."""
+
+    def __init__(self, process, log: Path, interval_seconds: float = 0.05):
+        self.process = process
+        self.log = log
+        self.interval_seconds = interval_seconds
+        self.pid = int(process.pid)
+        self.stop_event = threading.Event()
+        self.ready_event = threading.Event()
+        self.samples: list[dict[str, object]] = []
+        self.lanes: list[dict[str, object]] = []
+        self.events: list[dict[str, object]] = []
+        self.errors: list[str] = []
+        self.source = None
+        self.started_ns = time.perf_counter_ns()
+        self.log_offset = 0
+        self.pending_text = ""
+        self.active: dict[tuple[str, int], list[dict[str, object]]] = {}
+        self.thread = threading.Thread(
+            target=self._sample_loop, name="heavy-admission-pdh", daemon=True)
+
+    def _load_probe_type(self):
+        from thread_context_switch_pdh import SOURCE, ThreadContextSwitchPdh
+        self.source = SOURCE
+        return ThreadContextSwitchPdh
+
+    def _read_log_lines(self) -> list[str]:
+        try:
+            with self.log.open("r", encoding="utf-8", errors="replace") as handle:
+                handle.seek(self.log_offset)
+                chunk = handle.read()
+                self.log_offset = handle.tell()
+        except FileNotFoundError:
+            return []
+        text = self.pending_text + chunk
+        parts = text.splitlines(keepends=True)
+        complete = []
+        self.pending_text = ""
+        for part in parts:
+            if part.endswith(("\n", "\r")):
+                complete.append(part.rstrip("\r\n"))
+            else:
+                self.pending_text = part
+        return complete
+
+    def _read_counter(self, probe, tid: int, lane: str, boundary: str) -> dict[str, object]:
+        sampled_ns = time.perf_counter_ns()
+        try:
+            record = probe.read(self.pid, tid)
+        except Exception as error:  # pragma: no cover - defensive PDH failure
+            record = {
+                "pid": self.pid, "tid": tid, "counter": None,
+                "available": False, "error": str(error),
+                "source": self.source,
+            }
+        record.update({
+            "lane": lane,
+            "boundary": boundary,
+            "monotonic_ns": sampled_ns,
+            "elapsed_ms": round((sampled_ns - self.started_ns) / 1_000_000.0, 3),
+        })
+        self.samples.append(record)
+        return record
+
+    def _handle_line(self, probe, line: str) -> None:
+        if "HEAVY_ADMISSION_MEASURE" not in line:
+            return
+        fields = _profile_fields(line)
+        event = fields.get("event", "").casefold()
+        if event not in ("begin", "end", "settled"):
+            return
+        lane = fields.get("lane")
+        tid = _field_int(fields, "tid")
+        logged_pid = _field_int(fields, "pid")
+        if not lane or tid is None or tid <= 0:
+            self.errors.append(f"ignored incomplete worker boundary row: {line}")
+            return
+        if logged_pid is not None and logged_pid != self.pid:
+            self.errors.append(
+                f"ignored worker row with non-child pid={logged_pid}: lane={lane} tid={tid}")
+            return
+
+        key = (lane, tid)
+        if event == "begin":
+            record: dict[str, object] = {
+                "lane": lane,
+                "pid": self.pid,
+                "tid": tid,
+                "pid_evidence": "logged" if logged_pid is not None else "owned-viewer-log",
+                "begin_line": line,
+                "begin_monotonic_ns": time.perf_counter_ns(),
+                "end_line": None,
+                "begin_sample": None,
+                "end_sample": None,
+                "samples": [],
+            }
+            # Drain boundary logs first. PDH collection can take a second on
+            # this host; querying already-ended short tasks would delay every
+            # still-live waiter and lose its useful sampling window.
+            record["begin_sample"] = {"available": False, "counter": None,
+                                      "error": "no live sample yet"}
+            self.lanes.append(record)
+            self.active.setdefault(key, []).append(record)
+            return
+
+        active_rows = self.active.get(key)
+        if not active_rows:
+            if event == "settled":
+                return
+            self.errors.append(f"worker end row had no observed begin: {line}")
+            return
+        record = active_rows.pop()
+        if not active_rows:
+            self.active.pop(key, None)
+        record["end_line"] = line
+        record["end_monotonic_ns"] = time.perf_counter_ns()
+        record["end_fields"] = fields
+        record["end_sample"] = record["samples"][-1] if record["samples"] else {
+            "available": False, "counter": None, "error": "thread ended before a live sample"}
+        record["counter_window"] = "samples taken while the worker was observed active; not exact admission endpoints"
+
+    def _sample_loop(self) -> None:
+        probe = None
+        try:
+            probe_type = self._load_probe_type()
+            probe = probe_type()
+        except Exception as error:
+            self.errors.append(f"PDH unavailable: {error}")
+            self.ready_event.set()
+            return
+
+        self.ready_event.set()
+        try:
+            while not self.stop_event.wait(self.interval_seconds):
+                for line in self._read_log_lines():
+                    self._handle_line(probe, line)
+                for (lane, tid), records in tuple(self.active.items()):
+                    sample = self._read_counter(probe, tid, lane, "active")
+                    for record in records:
+                        if not record["samples"]:
+                            record["begin_sample"] = sample
+                        record["samples"].append(sample)
+            # Drain complete end rows that were flushed just before Viewer exit.
+            for line in self._read_log_lines():
+                self._handle_line(probe, line)
+        finally:
+            probe.close()
+
+    def start(self) -> None:
+        self.thread.start()
+        if not self.ready_event.wait(5.0):
+            self.errors.append("PDH sampler did not initialize within 5 seconds")
+
+    def stop(self) -> None:
+        if not self.thread.is_alive():
+            return
+        self.stop_event.set()
+        self.thread.join(timeout=10.0)
+        if self.thread.is_alive():
+            self.errors.append("PDH sampler did not stop within 10 seconds")
+            self.thread.join()
+
+    def mark_event(self, label: str) -> dict[str, object]:
+        monotonic_ns = time.perf_counter_ns()
+        previous = next((sample for sample in reversed(self.samples)
+                         if sample.get("available")), None)
+        event = {
+            "label": label,
+            "monotonic_ns": monotonic_ns,
+            "elapsed_ms": round((monotonic_ns - self.started_ns) / 1_000_000.0, 3),
+            "last_valid_sample": previous,
+            "last_valid_sample_age_ms": (
+                round((monotonic_ns - int(previous["monotonic_ns"])) / 1_000_000.0, 3)
+                if previous else None),
+        }
+        self.events.append(event)
+        return event
+
+    def summary(self) -> dict[str, object]:
+        boundary_pairs = [lane for lane in self.lanes
+                          if lane.get("begin_sample") and lane.get("end_sample")]
+        measured_pairs = [lane for lane in boundary_pairs
+                          if lane["begin_sample"].get("available") and
+                          lane["end_sample"].get("available")]
+        usable = sum(1 for sample in self.samples if sample.get("available"))
+        if boundary_pairs and len(measured_pairs) == len(boundary_pairs):
+            status = "MEASURED"
+        elif usable:
+            status = "PARTIAL"
+        else:
+            status = "UNAVAILABLE"
+        for lane in self.lanes:
+            valid = [sample for sample in lane["samples"] if sample.get("available")]
+            begin = valid[0] if len(valid) >= 2 else None
+            end = valid[-1] if len(valid) >= 2 else None
+            lane["covered_sample_count"] = len(valid)
+            lane["covered_window_ms"] = (
+                (int(end["monotonic_ns"]) - int(begin["monotonic_ns"])) / 1_000_000.0
+                if begin and end else None)
+            lane["context_switch_proxy_delta"] = (
+                int(end["counter"]) - int(begin["counter"])
+                if begin and end and begin.get("available") and end.get("available")
+                else None)
+        return {
+            "measurement_status": status,
+            "pid": self.pid,
+            "counter_source": self.source,
+            "counter_path": r"\Thread(*)\Context Switches/sec",
+            "first_value_field": "PDH_RAW_COUNTER.FirstValue",
+            "interval_ms": round(self.interval_seconds * 1000.0, 3),
+            "lanes": self.lanes,
+            "samples": self.samples,
+            "events": self.events,
+            "errors": self.errors,
+            "interpretation": (
+                "Context switches are a scheduling proxy, not an exact mutex wakeup count. "
+                "Each sample is filtered to the worker TID recorded in this Viewer process log. "
+                "Counter deltas cover only live samples, not exact admission endpoints. "
+                "Collection cost is recorded; short-lived lanes can be unavailable."
+            ),
+        }
+
+
+def _write_heavy_admission_pdh_evidence(
+        run: Path, sampler: _HeavyAdmissionPdhSampler) -> tuple[Path, dict[str, object]]:
+    summary = sampler.summary()
+    path = run / "heavy_admission_pdh.json"
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    log_path = run / "heavy_admission_pdh.log"
+    lines = [
+        "# Read-only PDH Context Switches/sec raw FirstValue; thread scheduling proxy, not exact wake count.",
+        f"# child_pid={summary['pid']} status={summary['measurement_status']}",
+    ]
+    for event in summary["events"]:
+        last = event.get("last_valid_sample") or {}
+        lines.append(
+            f"event=boundary label={event['label']} monotonic_ns={event['monotonic_ns']} "
+            f"elapsed_ms={event['elapsed_ms']} "
+            f"last_valid_sample_monotonic_ns={last.get('monotonic_ns')} "
+            f"last_valid_sample_counter={last.get('counter') if last.get('available') else 'unavailable'} "
+            f"last_valid_sample_age_ms={event['last_valid_sample_age_ms']}"
+        )
+    for sample in summary["samples"]:
+        counter = sample.get("counter") if sample.get("available") else "unavailable"
+        boundary = sample.get("boundary", "interval")
+        error = sample.get("error") or "none"
+        lines.append(
+            f"event=sample lane={sample.get('lane')} pid={sample.get('pid')} "
+            f"tid={sample.get('tid')} boundary={boundary} "
+            f"monotonic_ns={sample.get('monotonic_ns')} "
+            f"elapsed_ms={sample.get('elapsed_ms')} counter={counter} "
+            f"available={int(bool(sample.get('available')))} error={error}"
+        )
+    for lane in summary["lanes"]:
+        lines.append(
+            f"event=worker_begin lane={lane['lane']} pid={lane['pid']} tid={lane['tid']} "
+            f"monotonic_ns={lane['begin_monotonic_ns']} "
+            f"counter={lane['begin_sample'].get('counter') if lane['begin_sample'].get('available') else 'unavailable'}"
+        )
+        if lane.get("end_monotonic_ns") is not None:
+            end_fields = lane.get("end_fields", {})
+            lines.append(
+                f"event=worker_end lane={lane['lane']} pid={lane['pid']} tid={lane['tid']} "
+                f"monotonic_ns={lane['end_monotonic_ns']} "
+                f"counter={lane['end_sample'].get('counter') if lane['end_sample'].get('available') else 'unavailable'} "
+                f"context_switch_proxy_delta={lane.get('context_switch_proxy_delta')} "
+                f"wait_ns={end_fields.get('wait_ns')} wait_available={end_fields.get('wait_available')} "
+                f"checks={end_fields.get('checks')} acquired={end_fields.get('acquired')} "
+                f"business={end_fields.get('business')}"
+            )
+        else:
+            lines.append(
+                f"event=worker_end lane={lane['lane']} pid={lane['pid']} tid={lane['tid']} "
+                "monotonic_ns=unavailable counter=unavailable"
+            )
+    for error in summary["errors"]:
+        lines.append(f"event=unavailable reason={error}")
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, summary
+
+
+def _run_heavy_admission_case40(exe: Path, run: Path, source: Path, samples: Path,
+                               log: Path) -> None:
+    """Run case40 through the existing owned Viewer startup and WM_CLOSE cleanup."""
+    pdh = None
+    process = None
+    pdh_evidence = None
+    pdh_status = "UNAVAILABLE"
+    initial_images = {
+        path.resolve() for path in run.rglob("*")
+        if path.is_file() and path.suffix.casefold() in (".jpg", ".jpeg", ".webp")
+    }
+    try:
+        with viewer(exe, source) as (process, hwnd):
+            wait_for(process, log, "[VIEWPORT_READY]", timeout=30)
+            webp = run / "admission.webp"
+            compare_source = run / "compare-source.jpg"
+            if not webp.is_file() or not compare_source.is_file():
+                raise AssertionError("generated WebP or real Compare pane input is missing")
+            original_bytes = (samples / "fruits.jpg").read_bytes()
+            if source.read_bytes() != original_bytes:
+                raise AssertionError("case40 source is not the byte-identical default fruits.jpg copy")
+
+            pdh = _HeavyAdmissionPdhSampler(process, log)
+            pdh.start()
+            result = gui.ULONG_PTR()
+            phase0_started = time.monotonic()
+            sent = gui.user32.SendMessageTimeoutW(
+                hwnd, CONTROLLED_TEST_MESSAGE, 40, 0,
+                gui.SMTO_ABORTIFHUNG, 180000, ctypes.byref(result))
+            phase0_text = _wait_for_log_line(
+                process, log, "HEAVY_ADMISSION_TEST phase=0 PASS",
+                lambda line: "[HEAVY_ADMISSION_TEST]" in line and
+                "phase=0" in line and "PASS" in line, timeout=5)
+            phase0_pass = [line for line in phase0_text.splitlines()
+                           if "[HEAVY_ADMISSION_TEST]" in line and
+                           "PASS" in line and "phase=0" in line]
+            if not sent or result.value != 0 or not phase0_pass:
+                raise AssertionError(
+                    f"case40 phase0 production admission test failed result={result.value}: "
+                    + _read_log(log)[-6000:])
+            phase0_rows = _heavy_admission_measure_rows(phase0_text)
+            phase0_begins = {
+                str(row["fields"].get("lane")) for row in phase0_rows
+                if row["fields"].get("event", "").casefold() == "begin"
+            }
+            phase0_ends = {
+                str(row["fields"].get("lane")) for row in phase0_rows
+                if row["fields"].get("event", "").casefold() in ("end", "settled")
+            }
+            if phase0_begins != HEAVY_ADMISSION_PHASE0_LANES or \
+                    phase0_ends != HEAVY_ADMISSION_PHASE0_LANES:
+                raise AssertionError(
+                    "case40 phase0 must complete all six cancellable production callers; "
+                    f"begin={sorted(phase0_begins)} end={sorted(phase0_ends)}\n"
+                    + "\n".join(row["line"] for row in phase0_rows[-24:]))
+            phase0_end_fields = [row["fields"] for row in phase0_rows
+                                 if row["fields"].get("event", "").casefold() in ("end", "settled")]
+            for lane_name in HEAVY_ADMISSION_PHASE0_LANES:
+                lane_rows = [fields for fields in phase0_end_fields
+                             if fields.get("lane") == lane_name]
+                if not any(fields.get("wait_available") == "1" for fields in lane_rows):
+                    raise AssertionError(
+                        f"case40 phase0 lane {lane_name} has no wait measurement evidence")
+            for contended_lane in ("RecipePreview", "RecipeSave"):
+                if not any(
+                        fields.get("wait_available") == "1" and
+                        (_field_int(fields, "wait_ns") or 0) >= 300_000_000
+                        for fields in phase0_end_fields
+                        if fields.get("lane") == contended_lane):
+                    raise AssertionError(
+                        f"case40 phase0 {contended_lane} did not sustain the expected 300ms admission wait")
+            print(
+                f"PASS case=40 phase=0 six production callers; "
+                f"lanes={','.join(sorted(phase0_ends))} "
+                f"elapsed={time.monotonic()-phase0_started:.3f}s")
+
+            phase1_result = gui.ULONG_PTR()
+            if not gui.user32.SendMessageTimeoutW(
+                    hwnd, CONTROLLED_TEST_MESSAGE, 40, 1,
+                    gui.SMTO_ABORTIFHUNG, 30000, ctypes.byref(phase1_result)):
+                raise AssertionError("case40 phase1 WebP cancellation arm timed out")
+            if phase1_result.value != 0:
+                raise AssertionError(f"case40 phase1 arm failed result={phase1_result.value}")
+            armed_text = _wait_for_log_line(
+                process, log, "WebP phase=1 armed=1",
+                lambda line: "[HEAVY_ADMISSION_TEST]" in line and
+                "phase=1 armed=1" in line, timeout=15)
+            print("PASS case=40 phase=1 armed WebP admission wait; allowing normal Viewer WM_CLOSE")
+    finally:
+        # viewer.__exit__ performs the ordinary WM_CLOSE and waits for this
+        # process. This boundary is captured only after that owned cleanup.
+        if pdh is not None:
+            pdh.mark_event("phase1_wm_close_end")
+            pdh.stop()
+            pdh_evidence, pdh_summary = _write_heavy_admission_pdh_evidence(run, pdh)
+            pdh_status = str(pdh_summary["measurement_status"])
+            print(
+                f"INFO case=40 pdh={pdh_status} "
+                f"evidence={pdh_evidence}")
+
+    if process is None:
+        raise AssertionError("case40 controlled Viewer was not created")
+    text = _read_log(log)
+    if process.returncode != 0:
+        raise AssertionError(f"case40 Viewer normal close returned {process.returncode}: {text[-6000:]}")
+    final_lines = [line for line in text.splitlines()
+                   if "[HEAVY_ADMISSION_TEST]" in line and
+                   "phase=1" in line and
+                   ("cancelled=1" in line or "canceled=1" in line)]
+    if not final_lines or "output_created=0" not in final_lines[-1]:
+        raise AssertionError(
+            "case40 phase1 did not report final cancellation with no output: "
+            + "\n".join(line for line in text.splitlines()
+                       if "HEAVY_ADMISSION_TEST" in line)[-20:])
+    webp = run / "admission.webp"
+    if (not webp.is_file() or source.read_bytes() != (samples / "fruits.jpg").read_bytes() or
+            (run / "compare-source.jpg").read_bytes() !=
+            (samples / "aloeL.jpg").read_bytes()):
+        raise AssertionError("case40 close changed an input or removed the generated WebP")
+    final_images = {
+        path.resolve() for path in run.rglob("*")
+        if path.is_file() and path.suffix.casefold() in (".jpg", ".jpeg", ".webp")
+    }
+    new_jpeg_outputs = {
+        path for path in final_images - initial_images
+        if path.suffix.casefold() in (".jpg", ".jpeg")
+    }
+    if new_jpeg_outputs:
+        raise AssertionError(
+            "case40 produced JPEG output despite cancellation/no-output assertion: "
+            + ", ".join(str(path.relative_to(run.resolve())) for path in sorted(new_jpeg_outputs)))
+    rows = _heavy_admission_measure_rows(text)
+    phase1_begins = {
+        str(row["fields"].get("lane")) for row in rows
+        if row["fields"].get("event", "").casefold() == "begin"
+    }
+    phase1_ends = {
+        str(row["fields"].get("lane")) for row in rows
+        if row["fields"].get("event", "").casefold() in ("end", "settled")
+    }
+    if not HEAVY_ADMISSION_PHASE1_LANES.issubset(phase1_begins) or \
+            not HEAVY_ADMISSION_PHASE1_LANES.issubset(phase1_ends):
+        raise AssertionError(
+            "case40 phase1 did not record WebpPrepare begin/end worker evidence: "
+            f"begin={sorted(phase1_begins)} end={sorted(phase1_ends)}")
+    webp_end_rows = [row["fields"] for row in rows
+                     if row["fields"].get("lane") == "WebpPrepare" and
+                     row["fields"].get("event", "").casefold() == "end"]
+    if not webp_end_rows or not any(
+            fields.get("wait_available") == "1" and
+            fields.get("acquired") == "0" and
+            fields.get("business") == "0"
+            for fields in webp_end_rows):
+        raise AssertionError(
+            "case40 WebpPrepare did not end from an observed wait before acquisition/business: "
+            + "\n".join(row["line"] for row in rows
+                       if row["fields"].get("lane") == "WebpPrepare"))
+    if pdh_evidence is None:
+        raise AssertionError("case40 PDH evidence was not written")
+    print(
+        f"PASS case=40 phase=1 normal WM_CLOSE cancelled WebP admission; exit=0 "
+        f"output_created=0 lanes={','.join(sorted(phase1_ends))} "
+        f"pdh={pdh_status} evidence={pdh_evidence}")
+    print(f"PASS test-created Viewer exited; artifacts={run}")
+
+
 def _write_structured_summary(run: Path, summary: dict[str, object]) -> Path:
     path = run / "structured_edit_summary.json"
     path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -985,10 +1464,11 @@ def main() -> int:
         35: "DELETE_RECOVERY_TEST",
         38: "SPLIT_CLOSE_TEST",
         39: "RASTER_PREVIEW_TEST",
+        40: "HEAVY_ADMISSION_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-38")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-40")
         return 2
     if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
@@ -1015,6 +1495,12 @@ def main() -> int:
     if structured_case:
         fixture_sources = {}
         fixtures = ("structured_input",)
+    elif case == 40:
+        fixture_sources = {
+            "fruits.jpg": "fruits.jpg",
+            "compare-source.jpg": "aloeL.jpg",
+        }
+        fixtures = ("fruits.jpg",)
     elif case == 8:
         fixture_sources = {"fruits.jpg": "fruits.jpg", "basketball1.png": "basketball1.png"}
         fixtures = tuple(fixture_sources)
@@ -1095,6 +1581,13 @@ def main() -> int:
             if raw_source:
                 shutil.copyfile(raw_source, run / "alias.ARW")
             source = run / name
+            if case == 40:
+                from PIL import Image
+
+                admission = run / "admission.webp"
+                with Image.open(source) as image:
+                    image.load()
+                    image.save(admission, format="WEBP", quality=90, method=4)
             if case == 29:
                 # Real large-folder failure: unrelated entries used to consume
                 # the recovery limit on both ordinary and thumbnail entry.
@@ -1105,6 +1598,8 @@ def main() -> int:
                 for output_name, sample_name in fixture_sources.items()
                 if not (case == 28 and index == 0 and output_name in sequence_fixture_names)
             ]
+            if case == 40:
+                provenance_lines.append(f"admission.webp <- generated from {source}")
             if raw_source:
                 provenance_lines.append(f"alias.ARW <- {raw_source}")
             if handoff_sample:
@@ -1137,9 +1632,18 @@ def main() -> int:
             os.environ["QIEWER_BENCHMARK_DIRECT_NATIVE"] = "1"
         if case in (12, 13):
             os.environ["QIEWER_TEST_SKIP_STARTUP_PREDECODE"] = "1"
-        os.environ["TEMP"] = str(run)
-        os.environ["TMP"] = str(run)
+        if case == 40:
+            temp_root = run / "temp"
+            temp_root.mkdir()
+            os.environ["TEMP"] = str(temp_root)
+            os.environ["TMP"] = str(temp_root)
+        else:
+            os.environ["TEMP"] = str(run)
+            os.environ["TMP"] = str(run)
         log = run / "Logs/Qiewer.log"
+        if case == 40:
+            _run_heavy_admission_case40(exe, run, source, samples, log)
+            continue
         commit_event = None
         if case == 24:
             gui.kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]

@@ -32,11 +32,20 @@ quoting rules, including trailing backslashes. The visible conversion-window
 probes are manual-only; CTest does not open them.
 Selection helpers return the original HRESULT and a displayable error without
 opening modal UI. Both installed and DEV adapters may launch only the sibling
-QiewerShellDropHost error prompt on failure, then return immediately; they never
-launch a partial Viewer/conversion task. This independent prompt has no COM or
-Session authority and exits on close/Escape or after 15 seconds. A failed prompt
+QiewerShellDropHost toast on a failed user selection, then return immediately;
+they never launch a partial Viewer/conversion task. Null COM data arguments
+return E_INVALIDARG without starting a notification process. The independent
+presentation has no COM or Session authority. It shares the Viewer's stateless
+UiToastStyle and ToastFrame in ui_theme.h: dark translucent rounded card, white
+13-DIP text, bottom-center placement, 1.6-second lifetime and brief fades. It has
+no caption, buttons, activation or input capture; without a Viewer it uses the
+invoking foreground window clipped to its monitor work area. Its lifetime and
+rendering resources belong only to the bounded helper process. A failed toast
 launch cannot replace the original error. Non-GUI extraction/command/quoting
-regressions run through the independent host in CTest.
+regressions and null-Drop/no-notification behavior run in the independent CTest
+hosts. The explicit host --toast-only probe checks actual window styles, unchanged
+foreground focus and automatic process exit, and captures the desktop rendering;
+it remains separate from non-GUI CTest and installed-Explorer acceptance.
 The probes use an independent host; building it never authorizes registration or
 loading a development DLL into the real Explorer.
 

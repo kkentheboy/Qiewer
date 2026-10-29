@@ -249,6 +249,13 @@ Shared HDR/2D loaders remain covered because the 3D worker also uses them for
 textures and environments; a filename cannot prove a change is 2D-only.
 The existing 15-minute duration and resource-growth assertions are unchanged.
 
+Shared execution helpers such as `AcquireCancellableLock` carry no business
+state. A cancelled acquisition skips new business work but must not bypass the
+caller's terminal, lease, mailbox or file-transaction cleanup. Bounded retry
+centralization does not establish a scheduler or demonstrate reduced CPU wakeups.
+Thumbnail synchronization remains a typed ViewerApp owner boundary with the
+transitional same-lock protection rules in the resource/ownership authorities.
+
 ## Dependency status
 
 PDFium preparation and local-cache import validate the upstream archive digest

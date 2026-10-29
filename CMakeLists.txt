@@ -195,7 +195,8 @@ if(WIN32)
     target_compile_features(QiewerShellDropHost PRIVATE cxx_std_17)
     target_compile_definitions(QiewerShellDropHost PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_link_libraries(QiewerShellDropHost PRIVATE ole32 shell32 user32 uuid)
+    target_link_libraries(QiewerShellDropHost PRIVATE ole32 shell32 user32 uuid
+        d2d1 dwrite windowscodecs gdi32)
     # The installed DropTarget reports failures through this sibling process.
     add_dependencies(QiewerThumbnail QiewerShellDropHost)
     if(MSVC)

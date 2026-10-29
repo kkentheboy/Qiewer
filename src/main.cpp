@@ -2286,8 +2286,7 @@ std::wstring ToLower(std::wstring value) {
 std::wstring DetectDecodedContainerIntegrityWarning(const std::wstring& path) {
     const std::wstring extension = ToLower(std::filesystem::path(path).extension().wstring());
     if (extension != L".png" && extension != L".apng" &&
-        extension != L".jpg" && extension != L".jpeg" &&
-        extension != L".jpe" && extension != L".jfif") {
+        !fasticc::IsJpegFamilyExtension(extension)) {
         return {};
     }
     std::ifstream stream(std::filesystem::path(path), std::ios::binary | std::ios::ate);
@@ -2700,8 +2699,8 @@ bool BenchmarkDirectNativeEnabled() noexcept {
 }
 
 bool IsBenchmarkDirectNativeRasterPath(const std::wstring& path) {
-    return HasExtension(path, {
-        L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
+    return fasticc::IsJpegFamilyExtension(path) || HasExtension(path, {
+        L".png", L".webp",
         L".tif", L".tiff", L".mpo", L".heic", L".heif", L".avif",
         L".bmp", L".dib"});
 }
@@ -3465,7 +3464,7 @@ HRESULT DecodeEmbeddedThumbnailForFastBrowse(
     // original WIC source, and monitor preparation remains with the caller.
     std::vector<BYTE> cropPixels;
     if (SUCCEEDED(hr) && oriented && sourceWidth && sourceHeight &&
-        HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
+        fasticc::IsJpegFamilyExtension(path) &&
         static_cast<std::uint64_t>(thumbWidth) * thumbHeight <= 4u * 1024u * 1024u) {
         IWICBitmapSource* inspection = nullptr;
         if (SUCCEEDED(CreatePbgraConverter(factory, oriented, &inspection))) {
@@ -6063,7 +6062,7 @@ bool TryRepairExplorerCachedJpegPreviewPixels(
     UINT& height,
     const std::function<bool()>& shouldCancel = {}) {
     if (!factory || path.empty() ||
-        !HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) ||
+        !fasticc::IsJpegFamilyExtension(path) ||
         width == 0u || height == 0u || pixels.empty()) {
         return false;
     }
@@ -6913,7 +6912,7 @@ HRESULT DecodeImageFileLegacy(
         if (svgHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return svgHr;
     }
 
-    if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
+    if (fasticc::IsJpegFamilyExtension(path) &&
         fasticc::FastJpegDecoderAvailable()) {
         fasticc::FastJpegDecodeResult fastJpeg;
         std::wstring fastJpegError;
@@ -7183,7 +7182,7 @@ HRESULT DecodeImageFileLegacy(
     // Only after WIC fails do we pay the cost of rebuilding a JPEG without ICC
     // APP2 blocks. This preserves the broken-profile fallback without doubling
     // disk I/O for every normal JPEG.
-    if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"})) {
+    if (fasticc::IsJpegFamilyExtension(path)) {
         std::wstring jpegWithoutIccPath;
         if (BuildJpegWithoutIccFile(path, jpegWithoutIccPath) &&
             !jpegWithoutIccPath.empty()) {
@@ -8932,6 +8931,7 @@ private:
                         ? qiewer::psdedit::RunControlledExportFeedback(psdQuickEditWindow_) : -1;
                     if (wParam == 38u) return RunControlledSplitCloseTests();
                     if (wParam == 39u) return RunControlledRasterPreviewTests();
+                    if (wParam == 40u) return RunControlledHeavyAdmissionTests(static_cast<unsigned>(lParam));
                     if (wParam == 22u) return RunControlledSplitTests();
                     if (wParam == 23u) return RunControlledFileSafetyTests();
                     if (wParam == 26u) return RunControlledPairedDeleteSafetyTests();
@@ -9001,10 +9001,7 @@ private:
                 return 0;
             case kMessageThumbnailReclaimIntent:
                 if (!shuttingDown_.load(std::memory_order_acquire)) {
-                    {
-                        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                        TrimThumbnailImageCacheLocked();
-                    }
+                    TrimThumbnailImageCache();
                     TrimThumbnailBitmaps();
                 }
                 return 0;
@@ -9740,13 +9737,12 @@ private:
                     !folderBrowse_.CanCommitInitialPath(result->ticket)) return 0;
                 CancelInitialPathResolveFeedback(result->generation);
                 if (!result->monitorProfilePath.empty() || monitorProfilePath_.empty()) {
-                    std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
                     if (monitorProfilePath_ != result->monitorProfilePath)
                         for (auto& item : runningImagePanelWindows_) {
                             item.preview.reset();
                             item.previewBitmap.reset();
                         }
-                    monitorProfilePath_ = result->monitorProfilePath;
+                    SetThumbnailMonitorProfile(result->monitorProfilePath);
                 }
                 if (!result->error.empty() || result->path.empty()) {
                     if (result->inputCount) ShowToast(result->error.empty() ? L"未接纳拖入集合" : result->error, 6500u);
@@ -13374,15 +13370,9 @@ private:
         const std::size_t inflightThumbnail = imageCache_.InFlightThumbnailPrefetchCount();
         const std::size_t decoderContextsLive = imageLoad_.ForegroundInFlightCount() +
             imageLoad_.UpgradeInFlightCount() + inflightPrefetch;
-        std::size_t thumbnailBytes = 0u;
-        std::size_t thumbnailCount = 0u;
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            thumbnailCount = thumbnailImageCache_.size();
-            for (const auto& item : thumbnailImageCache_) {
-                thumbnailBytes += DecodedImageByteSize(item.second.image);
-            }
-        }
+        const auto thumbnailUsage = ThumbnailImageUsageSnapshot();
+        const std::size_t thumbnailCount = thumbnailUsage.first;
+        const std::size_t thumbnailBytes = thumbnailUsage.second;
         PROCESS_MEMORY_COUNTERS_EX memory{};
         memory.cb = sizeof(memory);
         const bool haveMemory = GetProcessMemoryInfo(
@@ -15046,20 +15036,10 @@ void RefreshUiFeedbackTicker() {
             bitmapFound->second.lastUse = ++thumbnailUseCounter_;
             return bitmapFound->second.bitmap;
         }
-        std::shared_ptr<DecodedImage> image;
-        FileIdentityRecord imageIdentity{};
-        bool imageAlreadyBadged = false;
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            const auto found = thumbnailImageCache_.find(LogicalCacheKey(path));
-            if (found != thumbnailImageCache_.end() && found->second.image &&
-                SameFileIdentity(CachedFolderIdentity(path), found->second.identity)) {
-                image = found->second.image;
-                imageIdentity = found->second.identity;
-                imageAlreadyBadged = found->second.alreadyBadged;
-                found->second.lastUse = ++thumbnailUseCounter_;
-            }
-        }
+        const auto thumbnail = LookupThumbnailImage(LogicalCacheKey(path), CachedFolderIdentity(path), true);
+        const auto& image = thumbnail.image;
+        const FileIdentityRecord imageIdentity = thumbnail.identity;
+        const bool imageAlreadyBadged = thumbnail.alreadyBadged;
         if (image) {
             if (windowMinimized_ || imageCache_.IsViewportPrefetchPaused() || zoomAnimating_ || panning_) {
                 return nullptr;
@@ -15190,14 +15170,8 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            const auto thumb = thumbnailImageCache_.find(LogicalCacheKey(path));
-            if (thumb != thumbnailImageCache_.end() && SameFileIdentity(CachedFolderIdentity(path), thumb->second.identity) && thumb->second.image &&
-                !thumb->second.image->srgbPixels.empty()) {
-                return thumb->second.image;
-            }
-        }
+        const auto thumb = LookupThumbnailImage(LogicalCacheKey(path), CachedFolderIdentity(path));
+        if (thumb.image && !thumb.image->srgbPixels.empty()) return thumb.image;
         const auto decoded = imageCache_.LookupCpuImage(LogicalCacheKey(path), CachedFolderIdentity(path)).image;
         return decoded && !decoded->srgbPixels.empty() ? decoded : std::shared_ptr<DecodedImage>{};
     }
@@ -17577,7 +17551,121 @@ void RefreshUiFeedbackTicker() {
         thumbnailCacheItemTarget_.store(std::clamp<std::size_t>(desired, 96u, 512u));
     }
 
-    void TrimThumbnailImageCacheLocked() {
+    // ViewerApp remains the thumbnail owner. These typed operations retain the
+    // opaque synchronization lease: protection publication and trim stay atomic.
+    ThumbnailImageCacheEntry LookupThumbnailImage(
+        const LogicalPathKey& key, const FileIdentityRecord& identity,
+        bool touch = false, bool discardMismatch = false) {
+        std::shared_ptr<DecodedImage> retired;
+        ThumbnailImageCacheEntry snapshot;
+        {
+            const auto sync = imageCache_.AcquireThumbnailSyncLease();
+            const auto found = thumbnailImageCache_.find(key);
+            if (found != thumbnailImageCache_.end()) {
+                if (SameFileIdentity(identity, found->second.identity)) {
+                    if (touch && found->second.image) found->second.lastUse = ++thumbnailUseCounter_;
+                    snapshot = found->second;
+                } else if (discardMismatch) {
+                    retired = std::move(found->second.image);
+                    thumbnailImageCache_.erase(found);
+                }
+            }
+        }
+        return snapshot;
+    }
+
+    std::pair<std::size_t, std::size_t> ThumbnailImageUsageSnapshot() {
+        const auto sync = imageCache_.AcquireThumbnailSyncLease();
+        std::size_t bytes = 0u;
+        for (const auto& item : thumbnailImageCache_) bytes += DecodedImageByteSize(item.second.image);
+        return {thumbnailImageCache_.size(), bytes};
+    }
+
+    std::vector<std::pair<LogicalPathKey, FileIdentityRecord>> ThumbnailIdentitySnapshot() {
+        std::vector<std::pair<LogicalPathKey, FileIdentityRecord>> snapshot;
+        const auto sync = imageCache_.AcquireThumbnailSyncLease();
+        snapshot.reserve(thumbnailImageCache_.size());
+        for (const auto& item : thumbnailImageCache_) snapshot.emplace_back(item.first, item.second.identity);
+        return snapshot;
+    }
+
+    std::wstring ThumbnailMonitorProfileSnapshot() {
+        const auto sync = imageCache_.AcquireThumbnailSyncLease();
+        return monitorProfilePath_;
+    }
+
+    void SetThumbnailMonitorProfile(const std::wstring& profile) {
+        const auto sync = imageCache_.AcquireThumbnailSyncLease();
+        monitorProfilePath_ = profile;
+    }
+
+    bool SnapshotThumbnailPrefetchContext(
+        const LogicalPathKey& key, const FileIdentityRecord& identity, std::wstring& profile) {
+        const auto sync = imageCache_.AcquireThumbnailSyncLease();
+        profile = monitorProfilePath_;
+        const auto found = thumbnailImageCache_.find(key);
+        return found != thumbnailImageCache_.end() && found->second.image &&
+            SameFileIdentity(identity, found->second.identity);
+    }
+
+    bool StoreThumbnailImageIfCurrent(
+        const LogicalPathKey& key, ThumbnailImageCacheEntry entry,
+        std::uint64_t epoch, const fasticc::UiAsyncTicket& ticket, const std::wstring& profile) {
+        std::vector<std::shared_ptr<DecodedImage>> retired;
+        {
+            const auto sync = imageCache_.AcquireThumbnailSyncLease();
+            // No API that reacquires the cache mutex or reentrant callback is called here.
+            // The original ticket/epoch remain the currentness authority.
+            if (shuttingDown_.load() || ticket.cancellation.IsCancelled() ||
+                !sync.IsPrefetchEpochCurrent(epoch) || profile != monitorProfilePath_) return false;
+            if (entry.identity.valid && !entry.identity.logicalPathKey.empty()) {
+                fasticc::FolderFileFingerprint fingerprint;
+                fingerprint.path = key.DisplayPath();
+                fingerprint.logicalPathKey = entry.identity.logicalPathKey;
+                fingerprint.identity = entry.identity;
+                fingerprint.fileSize = entry.identity.fileSize;
+                fingerprint.modified = (static_cast<std::uint64_t>(entry.identity.lastWrite.dwHighDateTime) << 32u) |
+                    entry.identity.lastWrite.dwLowDateTime;
+                // Existing lock order is cache -> folder; folder methods never
+                // call back into this cache. Invalidation retires epoch first.
+                folderBrowse_.UpsertFolderFingerprint(entry.identity.logicalPathKey, std::move(fingerprint));
+            }
+            entry.lastUse = ++thumbnailUseCounter_;
+            auto& slot = thumbnailImageCache_[key];
+            retired.push_back(std::move(slot.image));
+            slot = std::move(entry);
+            TrimThumbnailImageCacheUnderSync(sync, retired);
+        }
+        return true;
+    }
+
+    void TrimThumbnailImageCache() {
+        std::vector<std::shared_ptr<DecodedImage>> retired;
+        {
+            const auto sync = imageCache_.AcquireThumbnailSyncLease();
+            TrimThumbnailImageCacheUnderSync(sync, retired);
+        }
+    }
+
+    void InvalidateThumbnailImages(
+        const std::unordered_set<LogicalPathKey>& pathKeys,
+        const std::unordered_set<LogicalPathKey>& assetKeys) {
+        std::vector<std::shared_ptr<DecodedImage>> retired;
+        {
+            const auto sync = imageCache_.AcquireThumbnailSyncLease();
+            for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end();) {
+                if (pathKeys.find(it->first) != pathKeys.end() ||
+                    assetKeys.find(ThumbnailAssetKey(it->first.DisplayPath())) != assetKeys.end()) {
+                    retired.push_back(std::move(it->second.image));
+                    it = thumbnailImageCache_.erase(it);
+                } else ++it;
+            }
+        }
+    }
+
+    void TrimThumbnailImageCacheUnderSync(
+        const fasticc::ImageCacheRuntime::ThumbnailSyncLease& sync,
+        std::vector<std::shared_ptr<DecodedImage>>& retired) {
         const std::size_t target = ThumbnailCacheTarget();
         const std::size_t totalBudget = MaximumCacheBytes();
         const std::size_t byteLimit = std::clamp<std::size_t>(
@@ -17588,7 +17676,7 @@ void RefreshUiFeedbackTicker() {
             auto victim = thumbnailImageCache_.end();
             std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
             for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end(); ++it) {
-                if (imageCache_.IsPresentationProtectedLocked(it->first)) continue;
+                if (sync.IsPresentationProtected(it->first)) continue;
                 const std::uint64_t use = it->second.lastUse;
                 if (victim == thumbnailImageCache_.end() || use < oldest) {
                     victim = it;
@@ -17598,6 +17686,7 @@ void RefreshUiFeedbackTicker() {
             if (victim == thumbnailImageCache_.end()) break;
             const std::size_t victimBytes = DecodedImageByteSize(victim->second.image);
             bytes = bytes > victimBytes ? bytes - victimBytes : 0u;
+            retired.push_back(std::move(victim->second.image));
             thumbnailImageCache_.erase(victim);
         }
     }
@@ -17619,15 +17708,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::size_t ThumbnailCacheBytesSnapshot() {
-        std::size_t bytes = 0u;
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            for (const auto& item : thumbnailImageCache_) {
-                bytes += DecodedImageByteSize(item.second.image);
-            }
-        }
-        bytes += thumbnailBitmapBytes_.load(std::memory_order_relaxed);
-        return bytes;
+        return ThumbnailImageUsageSnapshot().second +
+            thumbnailBitmapBytes_.load(std::memory_order_relaxed);
     }
 
     void TrimThumbnailBitmaps() {
@@ -17670,8 +17752,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ClearThumbnailImageCache() {
-        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-        thumbnailImageCache_.clear();
+        std::unordered_map<LogicalPathKey, ThumbnailImageCacheEntry> retired;
+        {
+            const auto sync = imageCache_.AcquireThumbnailSyncLease();
+            retired.swap(thumbnailImageCache_);
+        }
     }
 
     std::wstring RawViewportJpegCompanionPath(const std::wstring& rawPath) const {
@@ -17747,22 +17832,9 @@ void RefreshUiFeedbackTicker() {
             UpdateThumbnailBitmapBytesFromList();
         }
 
-        std::shared_ptr<DecodedImage> thumb;
-        bool thumbAlreadyBadged = false;
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            const auto cached = thumbnailImageCache_.find(LogicalCacheKey(sourcePath));
-            if (cached != thumbnailImageCache_.end()) {
-                const bool identityMatches = SameFileIdentity(cached->second.identity, currentIdentity);
-                if (identityMatches) {
-                    thumb = cached->second.image;
-                    thumbAlreadyBadged = cached->second.alreadyBadged;
-                    cached->second.lastUse = ++thumbnailUseCounter_;
-                } else {
-                    thumbnailImageCache_.erase(cached);
-                }
-            }
-        }
+        const auto thumbnail = LookupThumbnailImage(LogicalCacheKey(sourcePath), currentIdentity, true, true);
+        const auto& thumb = thumbnail.image;
+        const bool thumbAlreadyBadged = thumbnail.alreadyBadged;
         if (!thumb || thumb->width == 0u || thumb->height == 0u) return nullptr;
         if (windowMinimized_ || imageCache_.IsViewportPrefetchPaused() || zoomAnimating_ || panning_) {
             return nullptr;
@@ -20183,12 +20255,9 @@ void RefreshUiFeedbackTicker() {
                                     // then crop by normalized gesture coordinates. Clipboard images are
                                     // already decoded in memory at their source resolution.
                                     if (!sourceIsPdfPage && !sourcePath.empty() && !cancelled()) {
-                                        std::unique_lock<std::mutex> heavyLock(
-                                            heavyOperationMutex_, std::defer_lock);
-                                        while (!heavyLock.try_lock() && !cancelled()) {
-                                            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                                        }
-                                        if (!cancelled()) {
+                                        auto heavyLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::OcrRegional, cancelled);
+                                        if (heavyLock.owns_lock() && !cancelled()) {
+                                            MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::OcrRegional, false);
                                             std::shared_ptr<DecodedImage> fullSource;
                                             const HRESULT decodeHr = DecodePath(
                                                 factory, sourcePath, L"", fullSource,
@@ -26763,11 +26832,7 @@ void RefreshUiFeedbackTicker() {
         if (currentImage_ && currentImageMatchesSource_ && SamePath(logicalPath, CurrentSourcePath())) {
             return currentImage_;
         }
-        const std::wstring sourcePath = logicalPath;
-        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-        const auto found = thumbnailImageCache_.find(LogicalCacheKey(sourcePath));
-        return found == thumbnailImageCache_.end() || !SameFileIdentity(CachedFolderIdentity(sourcePath), found->second.identity)
-            ? std::shared_ptr<DecodedImage>{} : found->second.image;
+        return LookupThumbnailImage(LogicalCacheKey(logicalPath), CachedFolderIdentity(logicalPath)).image;
     }
 
     bool RefreshThumbnailMetadataFromDecodedImage(const std::wstring& path,
@@ -28367,13 +28432,8 @@ void RefreshUiFeedbackTicker() {
         if (paths.empty()) return false;
         const std::uint64_t epoch = imageCache_.CurrentPrefetchEpoch();
         for (const auto& path : paths) {
-            bool hasCachedThumbnail = false;
-            {
-                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                const auto cached = thumbnailImageCache_.find(LogicalCacheKey(path));
-                hasCachedThumbnail = cached != thumbnailImageCache_.end() && cached->second.image &&
-                    SameFileIdentity(CachedFolderIdentity(path), cached->second.identity);
-            }
+            const bool hasCachedThumbnail =
+                LookupThumbnailImage(LogicalCacheKey(path), CachedFolderIdentity(path)).image != nullptr;
             if (hasCachedThumbnail) continue;
             // A real decode failure is terminal for this view epoch. Missing items
             // without a failure marker remain pending so a transient identity/stat
@@ -28555,11 +28615,7 @@ void RefreshUiFeedbackTicker() {
             SameFileIdentity(CachedFolderIdentity(path), bitmap->second.identity)) {
             return bitmap->second.alreadyBadged;
         }
-        const std::wstring sourcePath = path;
-        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-        const auto cached = thumbnailImageCache_.find(LogicalCacheKey(sourcePath));
-        return cached != thumbnailImageCache_.end() &&
-            SameFileIdentity(CachedFolderIdentity(sourcePath), cached->second.identity) && cached->second.alreadyBadged;
+        return LookupThumbnailImage(LogicalCacheKey(path), CachedFolderIdentity(path)).alreadyBadged;
     }
 
     void DrawThumbnailCellFormatBadge(const D2D1_RECT_F& cell, const std::wstring& path, float opacity = 1.0f) {
@@ -30570,7 +30626,7 @@ void RefreshUiFeedbackTicker() {
 
     static std::wstring DisplayFormatName(const std::wstring& path) {
         const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
-        if (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe" || ext == L".jfif") return L"JPEG";
+        if (fasticc::IsJpegFamilyExtension(ext)) return L"JPEG";
         if (ext == L".png") return L"PNG";
         if (ext == L".tif" || ext == L".tiff") return L"TIFF";
         if (ext == L".bmp" || ext == L".dib" || ext == L".rle") return L"BMP";
@@ -31844,7 +31900,7 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void ShowToast(const std::wstring& text, UINT durationMs = 1600u) {
+    void ShowToast(const std::wstring& text, UINT durationMs = fasticc::UiToastStyle::durationMs) {
         toastText_ = text;
         KillTimer(hwnd_, kToastTimerId);
         if (!toastText_.empty()) {
@@ -31873,25 +31929,26 @@ void RefreshUiFeedbackTicker() {
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_ || toastText_.empty()) return;
         std::optional<fasticc::ScopedPerformanceStage> toastTiming;
         if (UiResourceProfilingEnabled()) toastTiming.emplace(fasticc::PerformanceStage::UiToast);
+        using Style = fasticc::UiToastStyle;
         const RECT viewport = OverlaySafeViewportRect();
-        const float maximumWidth = std::min(UiF(460.0f),
+        const float maximumWidth = std::min(UiF(Style::maximumWidth),
             std::max(UiF(120.0f), static_cast<float>(viewport.right - viewport.left) - UiF(32.0f)));
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 toastText_.c_str(), static_cast<UINT32>(toastText_.size()), timelineTextFormat_,
-                maximumWidth - UiF(20.0f), UiF(120.0f), &layout)) || !layout) return;
+                maximumWidth - UiF(2.0f * Style::horizontalPadding), UiF(120.0f), &layout)) || !layout) return;
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         DWRITE_TEXT_METRICS metrics{};
         layout->GetMetrics(&metrics);
         const float width = std::clamp(
-            std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(20.0f),
-            UiF(88.0f), maximumWidth);
-        const float height = std::max(UiF(34.0f), metrics.height + UiF(12.0f));
-        layout->SetMaxWidth(std::max(UiF(1.0f), width - UiF(20.0f)));
+            std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + UiF(2.0f * Style::horizontalPadding),
+            UiF(Style::minimumWidth), maximumWidth);
+        const float height = std::max(UiF(Style::minimumHeight), metrics.height + UiF(2.0f * Style::verticalPadding));
+        layout->SetMaxWidth(std::max(UiF(1.0f), width - UiF(2.0f * Style::horizontalPadding)));
         layout->SetMaxHeight(std::max(UiF(1.0f), metrics.height));
         const float centerX = static_cast<float>(viewport.left + viewport.right) * 0.5f;
-        float bottom = static_cast<float>(viewport.bottom) - UiF(18.0f);
+        float bottom = static_cast<float>(viewport.bottom) - UiF(Style::bottomMargin);
         // Keep bottom toast placement stable. The version display is top-anchored
         // and therefore does not participate in this bottom stacking lane.
         bottom = std::max(
@@ -31899,35 +31956,23 @@ void RefreshUiFeedbackTicker() {
 
         // Toast lifetime is independent from motion. With UI animations disabled,
         // render the stable final card and let the expiry timer remove it.
-        const ULONGLONG elapsed = GetTickCount64() - toastStartedAt_;
-        float slideOffset = 0.0f;
-        float opacity = 0.82f;
-        if (settings_.uiAnimations) {
-            const float enterProgress = std::clamp(static_cast<float>(elapsed) / 120.0f, 0.0f, 1.0f);
-            const float enterInv = 1.0f - enterProgress;
-            const float enterEase = 1.0f - enterInv * enterInv * enterInv;
-            slideOffset = UiF(4.0f) * (1.0f - enterEase);
-            opacity = 0.82f * enterEase;
-            if (toastDurationMs_ > 180u && elapsed > toastDurationMs_ - 180u) {
-                const float exitProgress = std::clamp(
-                    static_cast<float>(toastDurationMs_ - elapsed) / 180.0f, 0.0f, 1.0f);
-                opacity *= exitProgress;
-            }
-        }
-        bottom -= slideOffset;
+        const auto frame = fasticc::ToastFrame(GetTickCount64() - toastStartedAt_,
+            toastDurationMs_, settings_.uiAnimations);
+        const float opacity = Style::backgroundAlpha * frame.opacity;
+        bottom -= UiF(frame.slideDip);
 
         const D2D1_RECT_F rect = D2D1::RectF(
             centerX - width * 0.5f, bottom - height,
             centerX + width * 0.5f, bottom);
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.10f, 0.10f, 0.10f, 1.0f), opacity);
+            D2D1::ColorF(Style::backgroundGray, Style::backgroundGray, Style::backgroundGray, 1.0f), opacity);
         ID2D1SolidColorBrush* text = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), opacity / 0.82f * 0.98f);
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), frame.opacity * Style::textAlpha);
         if (background) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f)), background);
+            D2D1::RoundedRect(rect, UiF(Style::radius), UiF(Style::radius)), background);
         if (text) {
             renderTarget_->DrawTextLayout(
-                D2D1::Point2F(rect.left + UiF(10.0f),
+                D2D1::Point2F(rect.left + UiF(Style::horizontalPadding),
                     rect.top + std::max(0.0f, (height - metrics.height) * 0.5f)),
                 layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -33079,7 +33124,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     static bool PathologicalProgressiveCmykJpeg(const std::wstring& path) {
-        if (!HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) ||
+        if (!fasticc::IsJpegFamilyExtension(path) ||
             !fasticc::FastJpegDecoderAvailable()) return false;
         fasticc::JpegDecodeTraits traits{};
         if (!fasticc::ProbeJpegDecodeTraits(path, traits)) return false;
@@ -34721,14 +34766,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         UpdateThumbnailBitmapBytesFromList();
-        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-        for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end();) {
-            if (it->first == LogicalCacheKey(path) || ThumbnailAssetKey(it->first.DisplayPath()) == assetKey) {
-                it = thumbnailImageCache_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        InvalidateThumbnailImages({LogicalCacheKey(path)}, {assetKey});
     }
 
     void InvalidateCachedPaths(const std::vector<std::wstring>& paths) {
@@ -34753,6 +34791,7 @@ void RefreshUiFeedbackTicker() {
             const std::wstring jpegSource = RawViewportJpegCompanionPath(path);
             if (!jpegSource.empty()) cachePathKeys.insert(LogicalCacheKey(jpegSource));
         }
+        imageCache_.AdvancePrefetchEpoch();
         for (const auto& key : pathKeys) folderBrowse_.InvalidateFolderIdentity(key);
         const auto pathMatches = [&](const LogicalPathKey& candidate) {
             return cachePathKeys.find(candidate) != cachePathKeys.end();
@@ -34781,15 +34820,9 @@ void RefreshUiFeedbackTicker() {
             sequenceSession_.RemoveGpuReadyFrames(removedGpuFrames.removedReadySequenceFrames);
         }
 
-        {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end();) {
-                it = thumbnailMatches(it->first) ? thumbnailImageCache_.erase(it) : std::next(it);
-            }
-        }
-        // Retire producers before erasing both physical and logical aliases.
-        // The existing epoch and guarded CPU Store share the cache mutex.
-        imageCache_.AdvancePrefetchEpoch();
+        InvalidateThumbnailImages(cachePathKeys, assetKeys);
+        // Epoch retirement precedes erasure; guarded CPU/thumbnail stores
+        // cannot republish an old producer after invalidation.
         imageCache_.InvalidateCpuPaths(pathMatches);
         for (const auto& path : paths) {
             pdfRuntime_.InvalidateInactiveRecord(path);
@@ -35635,11 +35668,8 @@ void RefreshUiFeedbackTicker() {
             for (const auto& item : imageCache_.CacheIdentitySnapshot()) {
                 remember(item.first, item.second);
             }
-            {
-                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                for (const auto& item : thumbnailImageCache_) {
-                    remember(item.first.DisplayPath(), item.second.identity);
-                }
+            for (const auto& item : ThumbnailIdentitySnapshot()) {
+                remember(item.first.DisplayPath(), item.second);
             }
             for (const auto& item : thumbnailBitmaps_) {
                 remember(item.first.DisplayPath(), item.second.identity);
@@ -47793,8 +47823,7 @@ void RefreshUiFeedbackTicker() {
         std::wstring extension;
         try { extension = ToLower(std::filesystem::path(source).extension().wstring()); }
         catch (...) { return reject(L"自动优化仅支持 JPG/PNG 图片"); }
-        const bool jpeg = extension == L".jpg" || extension == L".jpeg" ||
-            extension == L".jpe" || extension == L".jfif";
+        const bool jpeg = fasticc::IsJpegFamilyExtension(extension);
         const bool png = extension == L".png";
         if (!jpeg && !png) return reject(L"自动优化仅支持 JPG/PNG 图片");
 
@@ -48901,7 +48930,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         const std::wstring extension = ToLower(std::filesystem::path(path).extension().wstring());
-        if (extension == L".jpg" || extension == L".jpeg" || extension == L".jpe" || extension == L".jfif") {
+        if (fasticc::IsJpegFamilyExtension(extension)) {
             container = GUID_ContainerFormatJpeg;
         } else if (extension == L".png") {
             container = GUID_ContainerFormatPng;
@@ -49394,7 +49423,7 @@ void RefreshUiFeedbackTicker() {
         bool clockwise,
         const FileIdentityRecord* expectedIdentity = nullptr) {
         if (files_.empty() || currentIndex_ >= files_.size() ||
-            !HasExtension(files_[currentIndex_], {L".jpg", L".jpeg", L".jpe", L".jfif"})) {
+            !fasticc::IsJpegFamilyExtension(files_[currentIndex_])) {
             return false;
         }
         const std::wstring original = files_[currentIndex_];
@@ -49626,7 +49655,7 @@ void RefreshUiFeedbackTicker() {
         if (currentImage_ && !editWorkspaceRuntime_.RecipeSourceImage()) {
             const std::wstring original = CurrentSourcePath();
             if (rotateCanOverwrite && rotateSourceUnchanged && mayUseLosslessSource &&
-                HasExtension(original, {L".jpg", L".jpeg", L".jpe", L".jfif"})) {
+                fasticc::IsJpegFamilyExtension(original)) {
                 const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;
                 FileIdentityRecord commitIdentity{};
                 const std::wstring backup = CreateUndoBackup(
@@ -52667,13 +52696,10 @@ void RefreshUiFeedbackTicker() {
                 // mutex wait. During close, a worker waiting behind compression
                 // must be able to abandon the queue instead of making the UI wait
                 // forever in join().
-                std::unique_lock<std::mutex> heavyOperationLock(
-                    heavyOperationMutex_, std::defer_lock);
-                while (!heavyOperationLock.try_lock() && !cancelled()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                }
+                auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::RecipeSave, cancelled);
                 try {
-                    if (!cancelled()) {
+                    if (heavyOperationLock.owns_lock() && !cancelled()) {
+                        MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::RecipeSave, false);
                         std::shared_ptr<DecodedImage> renderSource = result->recipeSource;
                         // Interactive edits keep only a bounded proxy. Re-open the
                         // immutable source with monitor conversion disabled so the
@@ -56765,12 +56791,9 @@ void RefreshUiFeedbackTicker() {
                         result->source.path = path;
                         result->source.encodedBytes = clipboardBytes;
                         result->ticket = ticket;
-                        std::unique_lock<std::mutex> heavyOperationLock(
-                            heavyOperationMutex_, std::defer_lock);
-                        while (!heavyOperationLock.try_lock() && !cancelled()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                        }
-                        if (cancelled()) return;
+                        auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::CompareDetail, cancelled);
+                        if (!heavyOperationLock.owns_lock() || cancelled()) return;
+                        MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::CompareDetail, true);
                         com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                         result->result = CoCreateInstance(
                             CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -57802,7 +57825,7 @@ void RefreshUiFeedbackTicker() {
         std::filesystem::path path(source);
         const std::wstring wanted = png ? L".png" : L".jpg";
         const std::wstring current = ToLower(path.extension().wstring());
-        if ((png && current == L".png") || (!png && (current == L".jpg" || current == L".jpeg" || current == L".jpe" || current == L".jfif"))) {
+        if ((png && current == L".png") || (!png && fasticc::IsJpegFamilyExtension(current))) {
             return source;
         }
         path.replace_extension(wanted);
@@ -58058,7 +58081,7 @@ void StartCustomCompression() {
         // the left pane before the user confirms output settings.
         BeginCompressionCompareTransition(sourcePath, currentImage_, sourceIdentity.fileSize, true);
         compressionComparePreparationActive_ = true;
-        if (extension != L".png" && extension != L".jpg" && extension != L".jpeg" && extension != L".jpe" && extension != L".jfif") {
+        if (extension != L".png" && !fasticc::IsJpegFamilyExtension(extension)) {
             const bool png = HasMeaningfulAlpha(*currentImage_);
             const std::wstring target = png ? L"PNG" : L"JPEG";
             const std::wstring prompt = L"当前格式为 " + DisplayFormatName(sourcePath) +
@@ -58166,7 +58189,7 @@ void StartCustomCompression() {
             }
         }
         const bool sourceIsPng = extension == L".png";
-        const bool sourceIsJpeg = extension == L".jpg" || extension == L".jpeg" || extension == L".jpe" || extension == L".jfif";
+        const bool sourceIsJpeg = fasticc::IsJpegFamilyExtension(extension);
         const bool png = sourceIsPng || (!sourceIsJpeg && HasMeaningfulAlpha(*currentImage_));
         const std::wstring finalPath = CompressionFinalPath(sourcePath, png);
         if (!SamePath(finalPath, sourcePath) && GetFileAttributesW(finalPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -58235,15 +58258,18 @@ void StartCustomCompression() {
                 const auto cancelled = [this, generation]() {
                     return shuttingDown_.load() || compressionGeneration_.load() != generation;
                 };
-                std::unique_lock<std::mutex> heavyOperationLock(heavyOperationMutex_, std::defer_lock);
-                while (!heavyOperationLock.try_lock() && !cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::CustomCompression, cancelled);
+                if (heavyOperationLock.owns_lock() && !cancelled()) MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::CustomCompression, true);
+                const HRESULT com = heavyOperationLock.owns_lock() && !cancelled()
+                        ? CoInitializeEx(nullptr, COINIT_MULTITHREADED) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 IWICImagingFactory* factory = nullptr;
-                HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+                HRESULT hr = heavyOperationLock.owns_lock() && !cancelled() ? CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 std::wstring rawPath;
                 try {
                     std::shared_ptr<DecodedImage> fullSource;
-                    if (FAILED(hr) || !factory) {
+                    if (!heavyOperationLock.owns_lock() || cancelled()) {
+                        result->error = L"操作已取消。";
+                    } else if (FAILED(hr) || !factory) {
                         result->error = L"无法初始化自定义压缩解码器。";
                     } else {
                         const HRESULT decodeHr = DecodePath(factory, sourcePath, L"", fullSource, 0u, false, false, cancelled);
@@ -58780,7 +58806,7 @@ void StartCustomCompression() {
         const std::uint64_t sourceBytes = identity.fileSize;
         const std::wstring sourceExtension = ToLower(std::filesystem::path(sourcePath).extension().wstring());
         const bool sourceIsPng = sourceExtension == L".png";
-        const bool sourceIsJpeg = sourceExtension == L".jpg" || sourceExtension == L".jpeg" || sourceExtension == L".jpe" || sourceExtension == L".jfif";
+        const bool sourceIsJpeg = fasticc::IsJpegFamilyExtension(sourceExtension);
         const int quickJpegQuality = std::clamp(settings_.quickJpegQuality, 1, 100);
         const int quickPngQuality = std::clamp(settings_.quickPngQuality, 1, 100);
         PngLosslessInfo sourcePngInfo;
@@ -58881,15 +58907,13 @@ void StartCustomCompression() {
                     const auto cancelled = [this, generation]() {
                         return shuttingDown_.load() || compressionGeneration_.load() != generation;
                     };
-                    std::unique_lock<std::mutex> heavyOperationLock(
-                        heavyOperationMutex_, std::defer_lock);
-                    while (!heavyOperationLock.try_lock() && !cancelled()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                    }
-                    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::Compression, cancelled);
+                    if (heavyOperationLock.owns_lock() && !cancelled()) MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::Compression, true);
+                    const HRESULT com = heavyOperationLock.owns_lock() && !cancelled()
+                        ? CoInitializeEx(nullptr, COINIT_MULTITHREADED) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
                     IWICImagingFactory* factory = nullptr;
-                    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                        IID_PPV_ARGS(&factory));
+                    HRESULT hr = heavyOperationLock.owns_lock() && !cancelled() ? CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                        IID_PPV_ARGS(&factory)) : HRESULT_FROM_WIN32(ERROR_CANCELLED);
                     try {
                         std::shared_ptr<DecodedImage> encodeSource = sourceProxy;
                         const bool needsFullSource = sourceProxy &&
@@ -59923,13 +59947,13 @@ void StartCustomCompression() {
                         if (SUCCEEDED(hr) && factory && !image && !cancelled()) {
                             hr = DecodeImageFile(factory, path, profile, image, 0u, false, false, cancelled);
                         }
-                        std::unique_lock<std::mutex> heavyLock(heavyOperationMutex_, std::defer_lock);
-                        while (SUCCEEDED(hr) && image && !heavyLock.try_lock() && !cancelled()) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                        }
+                        auto heavyLock = SUCCEEDED(hr) && image
+                            ? AcquireHeavyOperation(fasticc::HeavyAdmissionLane::WebpPrepare, cancelled)
+                            : std::unique_lock<std::mutex>{};
                         if (cancelled()) {
                             hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                         } else if (SUCCEEDED(hr) && image) {
+                            MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::WebpPrepare, false);
                             if (!SaveImageToChosenPath(
                                     *image, outputPath, GUID_ContainerFormatJpeg, path,
                                     &result->error, factory, &saveSettings, cancelled,
@@ -61563,13 +61587,7 @@ void StartCustomCompression() {
         animationDisplayCacheOwner_.reset();
         animationDisplayFrameCache_.clear();
         animationDisplayFrameLru_.clear();
-        {
-            // Prefetch workers snapshot this profile under the same lock before
-            // decode. Keep that narrow synchronization while scheduler storage
-            // itself remains private to ImageCacheRuntime.
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            monitorProfilePath_ = newProfilePath;
-        }
+        SetThumbnailMonitorProfile(newProfilePath);
         for (auto& item : runningImagePanelWindows_) {
             item.preview.reset();
             item.previewBitmap.reset();
@@ -62615,17 +62633,14 @@ void StartCustomCompression() {
                     // cache entry is the next cheap source, but remains transient fast
                     // feedback and never becomes the final-quality current image.
                     if (!rawFastTarget) {
-                        std::lock_guard<std::mutex> cacheLock(imageCache_.CacheMutex());
-                        const auto cached = thumbnailImageCache_.find(LogicalCacheKey(request.path));
-                        if (cached != thumbnailImageCache_.end() && cached->second.image &&
-                            SameFileIdentity(identityBefore, cached->second.identity) &&
-                            cached->second.provenance == ThumbnailPixelProvenance::QiewerClean &&
-                            !cached->second.alreadyBadged) {
-                            result->image = cached->second.image;
+                        const auto cached = LookupThumbnailImage(LogicalCacheKey(request.path), identityBefore);
+                        if (cached.image && cached.provenance == ThumbnailPixelProvenance::QiewerClean &&
+                            !cached.alreadyBadged) {
+                            result->image = cached.image;
                             result->result = S_OK;
                             result->decodeSource = L"qiewer-thumbnail-cache";
-                            result->pixelProvenance = cached->second.provenance;
-                            result->mayContainBakedBadge = cached->second.alreadyBadged;
+                            result->pixelProvenance = cached.provenance;
+                            result->mayContainBakedBadge = cached.alreadyBadged;
                         }
                     }
 
@@ -63772,9 +63787,11 @@ void StartCustomCompression() {
     }
 
     void QueueRecipePreviewUpgrade(
-        const std::wstring& path, std::uint64_t loadGeneration, UINT maximumEdge) {
+        const std::wstring& path, std::uint64_t loadGeneration, UINT maximumEdge,
+        std::shared_ptr<std::atomic<unsigned>> controlledAdmissionChecks = {}) {
         if (path.empty() || loadGeneration == 0u || loadGeneration != imageLoad_.CurrentGeneration() ||
             !editWorkspaceRuntime_.RecipeSourceImage() || editWorkspaceRuntime_.Recipe().Empty()) return;
+        if (!ControlledGuiValidationMode()) controlledAdmissionChecks.reset();
         const std::uint64_t generation = AdvanceRecipePreviewGeneration();
         const std::uint64_t recipeRevision = editWorkspaceRuntime_.Recipe().revision;
         const fasticc::EditRecipe recipe = editWorkspaceRuntime_.Recipe();
@@ -63790,23 +63807,21 @@ void StartCustomCompression() {
             pending->lease = lease;
             editWorkspaceRuntime_.StartRecipePreviewWorker(
                 [this, generation, loadGeneration, recipeRevision, recipe, path, profile, maximumEdge,
-                 result = std::move(pending)]() mutable {
+                 controlledAdmissionChecks, result = std::move(pending)]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Interactive);
                     result->generation = generation;
                     result->loadGeneration = loadGeneration;
                     result->recipeRevision = recipeRevision;
                     result->path = path;
-                    const auto cancelled = [this, generation, loadGeneration]() {
+                    const auto cancelled = [this, generation, loadGeneration, controlledAdmissionChecks]() {
+                        if (controlledAdmissionChecks) controlledAdmissionChecks->fetch_add(1u, std::memory_order_relaxed);
                         return shuttingDown_.load() || generation != editWorkspaceRuntime_.CurrentRecipePreviewGeneration() ||
                             loadGeneration != imageLoad_.CurrentGeneration();
                     };
-                    std::unique_lock<std::mutex> heavyOperationLock(
-                        heavyOperationMutex_, std::defer_lock);
-                    while (!heavyOperationLock.try_lock() && !cancelled()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
-                    }
-                    if (!cancelled()) {
+                    auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::RecipePreview, cancelled);
+                    if (heavyOperationLock.owns_lock() && !cancelled()) {
+                        MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::RecipePreview, true);
                         const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                         IWICImagingFactory* factory = nullptr;
                         HRESULT hr = CoCreateInstance(
@@ -64504,19 +64519,8 @@ void StartCustomCompression() {
                                 !proxy.image->sequenceProxy && !proxy.image->editPreview) cachedRequest = proxy.image;
                         }
                         bool cacheSatisfiesRequest = false;
-                        {
-                            // monitorProfilePath_ and thumbnailImageCache_ historically
-                            // share this synchronization boundary. Keep it while the
-                            // prefetch scheduler's own storage remains private.
-                            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                            profile = monitorProfilePath_;
-                            if (thumbnailRequest) {
-                                const auto thumbnailCached = thumbnailImageCache_.find(LogicalCacheKey(request.path));
-                                cacheSatisfiesRequest = thumbnailCached != thumbnailImageCache_.end() &&
-                                    thumbnailCached->second.image != nullptr &&
-                                    SameFileIdentity(expectedIdentity, thumbnailCached->second.identity);
-                            }
-                        }
+                        cacheSatisfiesRequest = SnapshotThumbnailPrefetchContext(
+                            LogicalCacheKey(request.path), expectedIdentity, profile);
                         if (thumbnailRequest) {
                             if (!cacheSatisfiesRequest && cachedRequest) thumbnailSource = cachedRequest;
                         } else {
@@ -64716,11 +64720,7 @@ void StartCustomCompression() {
 
                         const FileIdentityRecord decodedIdentity = QueryFileIdentity(
                             request.path, fasticc::FileIdentityQuerySite::DecodeAfter);
-                        std::wstring currentProfile;
-                        {
-                            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                            currentProfile = monitorProfilePath_;
-                        }
+                        const std::wstring currentProfile = ThumbnailMonitorProfileSnapshot();
                         const bool requestEpochCurrent = !imageCache_.IsPrefetchStopping() &&
                             request.epoch == imageCache_.CurrentPrefetchEpoch() &&
                             viewerPipeline_.CanCommit(fasticc::ViewerPipelineLane::Prefetch, request.ticket) &&
@@ -64747,7 +64747,7 @@ void StartCustomCompression() {
                                 request.key, request.epoch, request.sequenceProxy,
                                 thumbnailRequest, GetTickCount64());
                         } else if (requestCurrent && decoded) {
-                            if (decodedIdentity.valid && !decodedIdentity.logicalPathKey.empty()) {
+                            if (!thumbnailRequest && decodedIdentity.valid && !decodedIdentity.logicalPathKey.empty()) {
                                 fasticc::FolderFileFingerprint fingerprint;
                                 fingerprint.path = request.path;
                                 fingerprint.logicalPathKey = decodedIdentity.logicalPathKey;
@@ -64757,14 +64757,15 @@ void StartCustomCompression() {
                                 folderBrowse_.UpsertFolderFingerprint(decodedIdentity.logicalPathKey, std::move(fingerprint));
                             }
                             if (thumbnailRequest) {
-                                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                                thumbnailImageCache_[LogicalCacheKey(request.path)] = ThumbnailImageCacheEntry{
-                                    std::move(image), decodedIdentity, ++thumbnailUseCounter_,
-                                    explorerCachePixels && ExplorerCachedThumbnailMayAlreadyContainBadge(request.path),
+                                const auto key = decodedIdentity.logicalPathKey.empty()
+                                    ? LogicalCacheKey(request.path) : decodedIdentity.logicalPathKey;
+                                const bool alreadyBadged = explorerCachePixels &&
+                                    ExplorerCachedThumbnailMayAlreadyContainBadge(request.path);
+                                reportReady = StoreThumbnailImageIfCurrent(key, ThumbnailImageCacheEntry{
+                                    std::move(image), decodedIdentity, 0u, alreadyBadged,
                                     explorerCachePixels ? ThumbnailPixelProvenance::ExplorerCache
-                                                        : ThumbnailPixelProvenance::QiewerClean};
-                                TrimThumbnailImageCacheLocked();
-                                reportReady = true;
+                                                        : ThumbnailPixelProvenance::QiewerClean},
+                                    request.epoch, request.ticket, profile);
                             } else {
                                 // A speculative decode must not become the logical
                                 // current cache path merely because it finished first.
@@ -65218,11 +65219,8 @@ void StartCustomCompression() {
             bool firstFrameRequest = false;
             bool cachedSatisfies = false;
             if (thumbnailRequest) {
-                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-                const auto thumbnailCached = thumbnailImageCache_.find(LogicalCacheKey(candidate));
-                cachedSatisfies = thumbnailCached != thumbnailImageCache_.end() &&
-                    thumbnailCached->second.image &&
-                    SameFileIdentity(CachedFolderIdentity(candidate), thumbnailCached->second.identity);
+                cachedSatisfies =
+                    LookupThumbnailImage(LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image != nullptr;
             } else if (viewportRequest) {
                 // ViewportReady has one authority. An oversized Native payload
                 // must not suppress the bounded neighbour decode merely because
@@ -66689,6 +66687,8 @@ private:
     float compareCurtainPosition_ = 0.5f;
     std::vector<std::thread> auxiliaryThreads_;
     std::mutex heavyOperationMutex_;
+    // Null outside explicit controlled tests; these observations never grant work.
+    std::array<std::shared_ptr<fasticc::ControlledAdmissionObservation>, 7> controlledHeavyObservations_{};
     bool compareDifferencePreviewActive_ = false;
     bool compareDifferenceKeyDown_ = false;
     std::array<std::shared_ptr<DecodedImage>, 4> compareDifferenceImage_{};
@@ -66879,7 +66879,7 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
     std::filesystem::path src(sourcePath);
     std::wstring ext = ToLower(src.extension().wstring());
     bool isPng = (ext == L".png");
-    const bool isJpeg = (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe" || ext == L".jfif");
+    const bool isJpeg = fasticc::IsJpegFamilyExtension(ext);
     if (!isPng && !isJpeg) {
         isPng = HasMeaningfulAlpha(*image);
     }

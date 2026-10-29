@@ -4,6 +4,7 @@
 #include <tlhelp32.h>
 #include <commctrl.h>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -25,6 +26,7 @@ BOOL WINAPI TrackSelectionCreateProcessW(LPCWSTR application, LPWSTR command,
 #define CreateProcessW TrackSelectionCreateProcessW
 #include "../../src/shell_integration/qiewer_shell_selection.cpp"
 #undef CreateProcessW
+#include "../../src/ui_theme.h"
 
 namespace {
 constexpr CLSID kConversionClass = {0x4b109c7b, 0xe95f, 0x4c82,
@@ -219,7 +221,100 @@ int RunSelectionErrorTests() {
 }
 }
 
+// Explicit interactive probe, separate from the non-GUI CTest modes.
+int RunToastTest(const wchar_t* executable, const wchar_t* screenshot) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HWND foreground = GetForegroundWindow();
+    std::wstring command = qiewer::shell_integration::QuoteShellArgument(executable) +
+        L" --selection-error 0x80070057";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const auto started = GetTickCount64();
+    if (!CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0,
+            nullptr, nullptr, &startup, &process)) return 1;
+    WindowSearch search{process.dwProcessId};
+    search.className = L"QiewerShellSelectionToast";
+    while (GetTickCount64() - started < 4000u) {
+        search.window = nullptr;
+        search.count = 0;
+        EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
+        if (search.window || WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) break;
+        Sleep(10);
+    }
+    bool passed = search.window && search.count == 1;
+    if (passed) {
+        const LONG_PTR style = GetWindowLongPtrW(search.window, GWL_STYLE);
+        const LONG_PTR extended = GetWindowLongPtrW(search.window, GWL_EXSTYLE);
+        const LONG_PTR required = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        RECT rect{};
+        GetWindowRect(search.window, &rect);
+        const float scale = static_cast<float>(GetDpiForWindow(search.window)) / 96.0f;
+        passed = (style & WS_POPUP) && !(style & (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME)) &&
+            (extended & required) == required && GetWindow(search.window, GW_CHILD) == nullptr &&
+            GetWindowTextLengthW(search.window) == 0 && GetForegroundWindow() == foreground &&
+            rect.right - rect.left <= static_cast<LONG>(fasticc::UiToastStyle::maximumWidth * scale + 1.0f) &&
+            rect.bottom - rect.top < static_cast<LONG>(150.0f * scale);
+        // Capture the real desktop composition after the shared entrance fade.
+        Sleep(200);
+        const int width = rect.right - rect.left + 32;
+        const int height = rect.bottom - rect.top + 32;
+        HDC screen = GetDC(nullptr);
+        HDC capture = CreateCompatibleDC(screen);
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* data = nullptr;
+        HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &data, nullptr, 0);
+        HGDIOBJ old = bitmap && capture ? SelectObject(capture, bitmap) : nullptr;
+        bool captured = old && data && BitBlt(capture, 0, 0, width, height, screen,
+            rect.left - 16, rect.top - 16, SRCCOPY | CAPTUREBLT);
+        if (captured) {
+            GdiFlush();
+            BITMAPFILEHEADER header{};
+            header.bfType = 0x4d42;
+            header.bfOffBits = sizeof(header) + sizeof(BITMAPINFOHEADER);
+            const DWORD bytes = static_cast<DWORD>(width * height * 4);
+            header.bfSize = header.bfOffBits + bytes;
+            std::ofstream output(std::filesystem::path(screenshot), std::ios::binary);
+            output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            output.write(reinterpret_cast<const char*>(&info.bmiHeader), sizeof(info.bmiHeader));
+            output.write(static_cast<const char*>(data), bytes);
+            captured = output.good();
+        }
+        passed = passed && captured;
+        if (old) SelectObject(capture, old);
+        if (bitmap) DeleteObject(bitmap);
+        if (capture) DeleteDC(capture);
+        if (screen) ReleaseDC(nullptr, screen);
+    }
+    const DWORD completion = WaitForSingleObject(process.hProcess, 5000);
+    const auto elapsed = GetTickCount64() - started;
+    if (completion != WAIT_OBJECT_0) {
+        // Retained handle belongs only to the child started by this probe.
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, 1000);
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    passed = passed && completion == WAIT_OBJECT_0 && code == 0 &&
+        elapsed >= fasticc::UiToastStyle::durationMs && elapsed < 4000u &&
+        GetForegroundWindow() == foreground;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    std::cout << (passed ? "PASS" : "FAIL")
+        << ": real Shell toast; no caption/buttons/focus change; automatic expiry ms=" << elapsed << "\n";
+    return passed ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 4 && wcscmp(argv[1], L"--toast-only") == 0) {
+        return RunToastTest(argv[2], argv[3]);
+    }
     if (argc == 2 && wcscmp(argv[1], L"--selection-errors") == 0) {
         return RunSelectionErrorTests();
     }
@@ -243,7 +338,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool localServer = argc == 5;
     const bool rejectPath = wcscmp(argv[2], L"--reject-path") == 0;
     const bool rejectCommand = wcscmp(argv[2], L"--reject-command") == 0;
-    const bool rejection = rejectPath || rejectCommand;
+    const bool rejectNull = wcscmp(argv[2], L"--reject-null") == 0;
+    const bool rejection = rejectPath || rejectCommand || rejectNull;
     const std::filesystem::path dll = std::filesystem::absolute(argv[1]);
     const std::filesystem::path source = std::filesystem::absolute(argv[2]);
     const std::filesystem::path root = std::filesystem::absolute(argv[3]) /
@@ -294,7 +390,9 @@ int wmain(int argc, wchar_t** argv) {
         if (SUCCEEDED(hr)) hr = factory->CreateInstance(nullptr, IID_PPV_ARGS(&target));
     }
     if (SUCCEEDED(hr)) {
-        if (rejection) {
+        if (rejectNull) {
+            data = nullptr;
+        } else if (rejection) {
             std::vector<std::wstring> paths;
             if (rejectPath) paths.push_back(L"C:\\" + std::wstring(32767u, L'x') + L".jpg");
             else for (unsigned index = 0u; index < 700u; ++index)
@@ -307,11 +405,40 @@ int wmain(int argc, wchar_t** argv) {
     }
     DWORD effect = DROPEFFECT_COPY;
     POINTL point{};
-    if (SUCCEEDED(hr)) hr = target->DragEnter(data, 0, point, &effect);
+    if (SUCCEEDED(hr) && !rejectNull) hr = target->DragEnter(data, 0, point, &effect);
     passed = SUCCEEDED(hr) && effect == DROPEFFECT_COPY;
     const auto dropStarted = GetTickCount64();
     if (passed) hr = target->Drop(data, 0, point, &effect);
     const auto dropMs = GetTickCount64() - dropStarted;
+    if (rejectNull) {
+        passed = passed && hr == E_INVALIDARG && effect == DROPEFFECT_NONE && dropMs < 2000u;
+        for (const auto* name : {L"QiewerShellDropHost.exe", L"Qiewer.exe"}) {
+            DWORD childPid = 0;
+            HANDLE child = FindOwnedChild((dll.parent_path() / name).wstring(), childPid,
+                localServer ? server.dwProcessId : GetCurrentProcessId());
+            passed = passed && !child;
+            if (child) CloseHandle(child);
+        }
+        if (target) target->Release();
+        if (factory) factory->Release();
+        CoTaskMemFree(secondId);
+        CoTaskMemFree(firstId);
+        CoTaskMemFree(folder);
+        if (module) FreeLibrary(module);
+        if (server.hProcess) {
+            const DWORD completed = WaitForSingleObject(server.hProcess, 2500u);
+            if (completed != WAIT_OBJECT_0) { TerminateProcess(server.hProcess, 1); passed = false; }
+            DWORD code = 1;
+            GetExitCodeProcess(server.hProcess, &code);
+            passed = passed && code == 0;
+            CloseHandle(server.hProcess);
+            CloseHandle(server.hThread);
+        }
+        if (ready) CloseHandle(ready);
+        CoUninitialize();
+        std::cout << (passed ? "PASS" : "FAIL") << ": null Drop; no notification/Viewer; bounded host exit\n";
+        return passed ? 0 : 1;
+    }
     passed = passed && (rejection
         ? hr == HRESULT_FROM_WIN32(rejectPath ? ERROR_FILENAME_EXCED_RANGE : ERROR_BUFFER_OVERFLOW) &&
             effect == DROPEFFECT_NONE && dropMs < 2000u
@@ -326,7 +453,7 @@ int wmain(int argc, wchar_t** argv) {
             localServer ? server.dwProcessId : GetCurrentProcessId());
         if (process) {
             search = {pid};
-            if (rejection) search.className = L"QiewerShellSelectionErrorPrompt";
+            if (rejection) search.className = L"QiewerShellSelectionToast";
             EnumWindows(FindBatchWindow, reinterpret_cast<LPARAM>(&search));
             if (search.window) break;
             if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) break;
@@ -367,7 +494,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     // The process is our direct child launched by this Drop call. Request normal
     // cancellation/close and wait for its executor; never terminate a user viewer.
-    // Command-overflow mode also proves the prompt's automatic 15-second exit.
+    // Command-overflow mode also proves the toast's automatic brief expiry.
     if (search.window && !rejectCommand) PostMessageW(search.window, WM_CLOSE, 0, 0);
     if (process) {
         const DWORD completion = WaitForSingleObject(process, 30000);
@@ -398,7 +525,7 @@ int wmain(int argc, wchar_t** argv) {
     CoUninitialize();
     std::cout << (passed ? "PASS" : "FAIL")
         << (localServer ? ": isolated out-of-process RPC" : ": isolated in-process factory")
-        << (rejection ? " complete selection rejected; bounded independent prompt; no Viewer\n"
+        << (rejection ? " complete selection rejected; bounded independent toast; no Viewer\n"
                       : " conversion COM factory + CF_HDROP -> one two-row batch window\n");
     return passed ? 0 : 1;
 }

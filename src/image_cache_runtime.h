@@ -284,6 +284,28 @@ enum class TrimPressureMode {
 // storage, worker resources and cancellation epoch no longer belong to ViewerApp.
 class ImageCacheRuntime {
 public:
+    // A deliberately narrow cross-owner synchronization capability for the
+    // ViewerApp thumbnail sidecar. It keeps the runtime's existing cache
+    // mutex locked but exposes only the two predicates needed by that owner;
+    // the API exposes neither the mutex nor a generic callback operation.
+    class ThumbnailSyncLease {
+    public:
+        ThumbnailSyncLease(const ThumbnailSyncLease&) = delete;
+        ThumbnailSyncLease& operator=(const ThumbnailSyncLease&) = delete;
+        ThumbnailSyncLease(ThumbnailSyncLease&&) = delete;
+        ThumbnailSyncLease& operator=(ThumbnailSyncLease&&) = delete;
+
+        bool IsPresentationProtected(const LogicalPathKey& path) const noexcept;
+        bool IsPrefetchEpochCurrent(std::uint64_t epoch) const noexcept;
+
+    private:
+        friend class ImageCacheRuntime;
+        explicit ThumbnailSyncLease(ImageCacheRuntime& owner);
+
+        ImageCacheRuntime* owner_;
+        std::unique_lock<std::mutex> lock_;
+    };
+
     static std::size_t ImageByteSize(const std::shared_ptr<DecodedImage>& image) noexcept {
         if (!image) return 0u;
         std::size_t total = image->srgbPixels.size() + image->displayPixels.size();
@@ -878,11 +900,6 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return currentCachePath_;
     }
-    // Caller holds CacheMutex(). Worker reclaim must use these synchronized
-    // owner projections, never a mutable ViewerApp presentation string.
-    bool IsPresentationProtectedLocked(const LogicalPathKey& path) const noexcept {
-        return !path.empty() && (path == currentCachePath_ || path == activePresentationPath_);
-    }
     std::size_t CpuCacheBytesSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return cacheBytes_;
@@ -901,6 +918,9 @@ public:
     }
     std::uint64_t CurrentPrefetchEpoch() const noexcept {
         return prefetchEpoch_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] ThumbnailSyncLease AcquireThumbnailSyncLease() {
+        return ThumbnailSyncLease(*this);
     }
     std::uint64_t AdvancePrefetchEpoch() noexcept {
         // Epoch retirement is serialized with StoreCpuImageIfPrefetchCurrent.
@@ -1603,10 +1623,6 @@ public:
         sequenceFailedCount_.store(0u, std::memory_order_relaxed);
     }
 
-    // CacheMutex remains temporarily shared with the legacy thumbnail-image/ICC
-    // synchronization boundary. CPU/GPU cache containers themselves are private.
-    std::mutex& CacheMutex() noexcept { return cacheMutex_; }
-
     std::atomic<std::size_t>& MaximumCacheBytes() noexcept { return maximumCacheBytes_; }
     const std::atomic<std::size_t>& MaximumCacheBytes() const noexcept { return maximumCacheBytes_; }
     void SetCpuAdmissionBytes(std::size_t bytes) noexcept {
@@ -1633,6 +1649,13 @@ public:
 
 
 private:
+    // The caller must hold ThumbnailSyncLease. The synchronized presentation
+    // projections remain owned here; the lease only permits the thumbnail
+    // owner to consult them atomically with its own map operation.
+    bool IsPresentationProtectedLocked(const LogicalPathKey& path) const noexcept {
+        return !path.empty() && (path == currentCachePath_ || path == activePresentationPath_);
+    }
+
     std::size_t CalculateCpuBytesLocked() const {
         std::unordered_set<const DecodedImage*> seen;
         std::size_t total = 0u;
@@ -1696,5 +1719,20 @@ private:
     std::atomic<std::size_t> cpuAdmissionBytes_{0u};
     std::atomic<bool> sequenceBudgetMode_{false};
 };
+
+inline ImageCacheRuntime::ThumbnailSyncLease::ThumbnailSyncLease(
+    ImageCacheRuntime& owner)
+    : owner_(&owner), lock_(owner.cacheMutex_) {}
+
+inline bool ImageCacheRuntime::ThumbnailSyncLease::IsPresentationProtected(
+    const LogicalPathKey& path) const noexcept {
+    return owner_->IsPresentationProtectedLocked(path);
+}
+
+inline bool ImageCacheRuntime::ThumbnailSyncLease::IsPrefetchEpochCurrent(
+    std::uint64_t epoch) const noexcept {
+    return !owner_->stopPrefetch_ &&
+        owner_->prefetchEpoch_.load(std::memory_order_acquire) == epoch;
+}
 
 }  // namespace fasticc

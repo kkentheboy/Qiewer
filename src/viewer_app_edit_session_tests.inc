@@ -5748,7 +5748,7 @@
             ClearThumbnailBitmaps();
             ClearThumbnailImageCache();
             {
-                std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+                const auto sync = imageCache_.AcquireThumbnailSyncLease();
                 thumbnailImageCache_[LogicalCacheKey(rawPath)] = ThumbnailImageCacheEntry{
                     injectedPixels, rawIdentity, ++thumbnailUseCounter_, alreadyBadged,
                     alreadyBadged ? ThumbnailPixelProvenance::ExplorerCache
@@ -5765,12 +5765,9 @@
         };
         const auto cachedEntryMatches = [&](bool alreadyBadged,
                                              ThumbnailPixelProvenance provenance) {
-            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
-            const auto found = thumbnailImageCache_.find(LogicalCacheKey(rawPath));
-            return found != thumbnailImageCache_.end() && found->second.image == injectedPixels &&
-                found->second.alreadyBadged == alreadyBadged &&
-                found->second.provenance == provenance &&
-                SameFileIdentity(found->second.identity, rawIdentity);
+            const auto found = LookupThumbnailImage(LogicalCacheKey(rawPath), rawIdentity);
+            return found.image == injectedPixels && found.alreadyBadged == alreadyBadged &&
+                found.provenance == provenance && SameFileIdentity(found.identity, rawIdentity);
         };
 
         injectThumbnailCache(cleanMode ? false : true);
