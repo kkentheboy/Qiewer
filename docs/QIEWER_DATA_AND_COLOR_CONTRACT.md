@@ -76,6 +76,11 @@ Empty profile identity is allowed for legacy adapters that cannot reconstruct an
 - optional Working and DisplayPrepared surfaces.
 
 A rendition is result data. It does not own the generation or request lifecycle.
+
+Parallel ICC execution preserves that same color conversion contract on failure:
+all submitted chunks retire before their transform objects and captured buffers
+can be released. Exception cleanup does not publish partial output or substitute
+untransformed pixels as a successful color result.
 Thumbnail dimension filters consume real sourceWidth/sourceHeight (or a proven
 non-proxy native decode), never the reduced payload axes. OCR presentation
 normalizes CR, LF and CRLF to Win32 CRLF without changing line content; search

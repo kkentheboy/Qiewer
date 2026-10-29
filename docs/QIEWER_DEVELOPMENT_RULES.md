@@ -50,6 +50,12 @@ new copies without overwrite. Shell selection transport is not task ownership.
 
 Raster QuickOverlay retains the active Edit input context even though its Full
 panels and toolbar are absent. Browser/global commands cannot fall through.
+Full Editor and QuickOverlay also retain source ownership at the shared
+OperationGate: wheel navigation, direct jumps and source replacement cannot
+detach the live Session. Only the existing accepted workspace exit returns
+these capabilities to ordinary browse.
+The editor canvas keeps wheel zoom; ordinary browse wheel navigation/scroll
+preferences do not redirect an active editor's wheel to another source.
 C still uses the configured shortcut policy and original operation admission.
 Saving consumes mutation commands and Escape without cancelling a commit;
 transaction-owned Ctrl+Z keeps its existing deferred disk Undo semantics.

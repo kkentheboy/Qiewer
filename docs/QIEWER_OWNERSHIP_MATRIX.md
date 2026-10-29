@@ -65,6 +65,12 @@ its copy request/mailbox. PDF page failed-post results and scalar terminals are
 consumed by ViewerApp's existing completion timer; only its UI thread invokes
 PdfSessionRuntime page completion and queued-page continuation.
 
+Full Editor and QuickOverlay keep the same EditWorkspaceRuntime source and
+DocumentSession until the existing workspace exit completes. OperationGate
+refuses browse navigation and source replacement while that workspace is active,
+including clean, saving and exiting states. It does not reset or discard history
+as a side effect of a wheel, direct jump, Open, drop or paste request.
+
 The running-image panel's existing row projection owns its small peer rendition
 and active D2D bitmap as presentation resources only. Queries carry the existing
 request id, source HWND/PID and file identity; panel generation/current-self
@@ -213,6 +219,7 @@ Async lifecycle invariants:
 - Shutdown invalidates/cancels before resources/threads/processes disappear.
 - Shared `GenerationTag` and IPC `RequestId` are transported metadata, not new state owners.
 - `ResourceBudgetCoordinator` reclaim callbacks may cause an owner to evict resources, but the coordinator does not become that async/cache owner.
+- Synchronous submitted batches, including shared-pool ICC row conversion, join every accepted future before releasing callback captures or backing resources. Submission and task failures are rethrown only after the accepted work drains.
 
 Ordinary-image async clarification:
 

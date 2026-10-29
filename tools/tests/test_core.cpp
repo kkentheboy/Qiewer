@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1278,6 +1279,129 @@ void TestThreadPoolExceptionPropagation() {
     });
     CHECK(next.get() == 17);
     CHECK(nextRan.load(std::memory_order_acquire));
+}
+
+void TestSubmitBatchAndJoinFailureInjection() {
+    using namespace fasticc;
+    const auto waitFor = [](auto&& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+
+    // A later Submit failure must not release the indexed work callable while
+    // its first accepted task is still running.
+    {
+        ThreadPool pool(2u);
+        std::atomic<bool> taskStarted{false};
+        std::atomic<bool> releaseTask{false};
+        std::atomic<bool> taskFinished{false};
+        std::atomic<bool> ownerActive{true};
+        std::atomic<bool> taskObservedOwnerExit{false};
+        std::promise<bool> ownerPromise;
+        std::future<bool> ownerFuture = ownerPromise.get_future();
+        std::function<void(std::size_t)> work = [&](std::size_t) {
+            taskStarted.store(true, std::memory_order_release);
+            while (!releaseTask.load(std::memory_order_acquire)) std::this_thread::yield();
+            taskObservedOwnerExit.store(!ownerActive.load(std::memory_order_acquire),
+                std::memory_order_release);
+            taskFinished.store(true, std::memory_order_release);
+        };
+        std::thread owner([&]() {
+            std::size_t submitCount = 0u;
+            try {
+                SubmitBatchAndJoin(2u, [&](auto&& task) -> std::future<void> {
+                    if (submitCount++ != 0u) throw std::runtime_error("injected later submit failure");
+                    return pool.Submit(std::forward<decltype(task)>(task));
+                }, work);
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(false);
+            } catch (const std::runtime_error& error) {
+                const bool expected = std::string(error.what()) == "injected later submit failure";
+                const bool joined = taskFinished.load(std::memory_order_acquire);
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(expected && joined);
+            } catch (...) {
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(false);
+            }
+        });
+
+        bool orchestrationFailed = !waitFor([&]() { return taskStarted.load(std::memory_order_acquire); });
+        const bool ownerWaitedForTask = !orchestrationFailed &&
+            ownerFuture.wait_for(std::chrono::milliseconds(40)) == std::future_status::timeout;
+        releaseTask.store(true, std::memory_order_release);
+        if (owner.joinable()) owner.join();
+        bool ownerReportedExpectedFailure = false;
+        try {
+            ownerReportedExpectedFailure = ownerFuture.get();
+        } catch (...) {
+            orchestrationFailed = true;
+        }
+        CHECK(!orchestrationFailed);
+        CHECK(ownerWaitedForTask);
+        CHECK(ownerReportedExpectedFailure);
+        CHECK(taskFinished.load(std::memory_order_acquire));
+        CHECK(!taskObservedOwnerExit.load(std::memory_order_acquire));
+    }
+
+    // A task exception is rethrown only after every accepted sibling has
+    // finished, so ICC-owned transform pointers remain valid during the drain.
+    {
+        ThreadPool pool(2u);
+        std::atomic<bool> siblingStarted{false};
+        std::atomic<bool> releaseSibling{false};
+        std::atomic<bool> siblingFinished{false};
+        std::atomic<bool> ownerActive{true};
+        std::atomic<bool> siblingObservedOwnerExit{false};
+        std::promise<bool> ownerPromise;
+        std::future<bool> ownerFuture = ownerPromise.get_future();
+        std::function<void(std::size_t)> work = [&](std::size_t index) {
+            if (index == 0u) throw std::runtime_error("injected task failure");
+            siblingStarted.store(true, std::memory_order_release);
+            while (!releaseSibling.load(std::memory_order_acquire)) std::this_thread::yield();
+            siblingObservedOwnerExit.store(!ownerActive.load(std::memory_order_acquire),
+                std::memory_order_release);
+            siblingFinished.store(true, std::memory_order_release);
+        };
+        std::thread owner([&]() {
+            try {
+                SubmitBatchAndJoin(2u, [&](auto&& task) {
+                    return pool.Submit(std::forward<decltype(task)>(task));
+                }, work);
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(false);
+            } catch (const std::runtime_error& error) {
+                const bool expected = std::string(error.what()) == "injected task failure";
+                const bool joined = siblingFinished.load(std::memory_order_acquire);
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(expected && joined);
+            } catch (...) {
+                ownerActive.store(false, std::memory_order_release);
+                ownerPromise.set_value(false);
+            }
+        });
+
+        bool orchestrationFailed = !waitFor([&]() { return siblingStarted.load(std::memory_order_acquire); });
+        const bool ownerWaitedForSibling = !orchestrationFailed &&
+            ownerFuture.wait_for(std::chrono::milliseconds(40)) == std::future_status::timeout;
+        releaseSibling.store(true, std::memory_order_release);
+        if (owner.joinable()) owner.join();
+        bool ownerReportedExpectedFailure = false;
+        try {
+            ownerReportedExpectedFailure = ownerFuture.get();
+        } catch (...) {
+            orchestrationFailed = true;
+        }
+        CHECK(!orchestrationFailed);
+        CHECK(ownerWaitedForSibling);
+        CHECK(ownerReportedExpectedFailure);
+        CHECK(siblingFinished.load(std::memory_order_acquire));
+        CHECK(!siblingObservedOwnerExit.load(std::memory_order_acquire));
+    }
 }
 
 
@@ -3239,6 +3363,7 @@ int main() {
     TestRequestedSplitImage();
     TestThreadPoolPriority();
     TestThreadPoolExceptionPropagation();
+    TestSubmitBatchAndJoinFailureInjection();
     TestParallelForNestedStarvation();
     TestParallelForFailureInjection();
     TestStage4ParallelAlgorithmEvidence();

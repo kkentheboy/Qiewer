@@ -95,6 +95,41 @@ private:
 
 ThreadPool& GlobalThreadPool();
 
+// Keep the submitted callable and every reference it captures alive until all
+// accepted tasks have completed, even if submission or a task fails.
+inline void JoinSubmittedTasks(
+    std::vector<std::future<void>>& futures,
+    std::exception_ptr submitException = nullptr) {
+    std::exception_ptr taskException;
+    for (auto& future : futures) {
+        try {
+            future.get();
+        } catch (...) {
+            if (!taskException) taskException = std::current_exception();
+        }
+    }
+    if (submitException) std::rethrow_exception(submitException);
+    if (taskException) std::rethrow_exception(taskException);
+}
+
+// Synchronously submits indexed work through a caller-supplied execution
+// adapter. The adapter keeps this helper usable by existing bounded executors
+// without introducing another scheduler or owner.
+template <typename SubmitFn, typename Fn>
+void SubmitBatchAndJoin(std::size_t taskCount, SubmitFn&& submit, Fn&& fn) {
+    std::vector<std::future<void>> futures;
+    futures.reserve(taskCount);
+    std::exception_ptr submitException;
+    try {
+        for (std::size_t index = 0; index < taskCount; ++index) {
+            futures.emplace_back(submit([index, &fn]() { fn(index); }));
+        }
+    } catch (...) {
+        submitException = std::current_exception();
+    }
+    JoinSubmittedTasks(futures, submitException);
+}
+
 // Synchronous bounded parallel-for built on the shared process-wide pool.
 // The caller normally runs on a module worker, not a pool thread; nested image
 // kernels therefore reuse a bounded native-thread set instead of oversubscribing.
@@ -154,16 +189,7 @@ bool ParallelFor(
 
     // Every submitted task is joined before a captured reference can leave scope,
     // even when submit/task execution throws.
-    std::exception_ptr taskException;
-    for (auto& future : futures) {
-        try {
-            future.get();
-        } catch (...) {
-            if (!taskException) taskException = std::current_exception();
-        }
-    }
-    if (submitException) std::rethrow_exception(submitException);
-    if (taskException) std::rethrow_exception(taskException);
+    JoinSubmittedTasks(futures, submitException);
     return !(shouldCancel && shouldCancel());
 }
 

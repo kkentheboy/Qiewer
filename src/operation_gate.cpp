@@ -8,6 +8,9 @@ OperationGateDecision OperationGate::CanNavigate() const noexcept {
     if (state_.closeDrainPending) return Block(OperationGateBlock::CloseDrainPending);
     if (state_.compareTransferLeaseActive) return Block(OperationGateBlock::CompareTransferLease);
     if (!state_.normalWorkspace && !state_.sequenceWorkspace) return Block(OperationGateBlock::WorkspaceMode);
+    // Raster editor presentations keep WorkspaceMode::Normal. Only the
+    // workspace owner may release their source/session before browse resumes.
+    if (state_.editWorkspaceActive) return Block(OperationGateBlock::WorkspaceMode);
     if (state_.compareMode || state_.compareVisualMode) return Block(OperationGateBlock::CompareMode);
     if (state_.cropMode) return Block(OperationGateBlock::CropMode);
     if (state_.chromaMode) return Block(OperationGateBlock::ChromaMode);
@@ -74,6 +77,7 @@ OperationGateDecision OperationGate::CanReplaceSource() const noexcept {
     if (!state_.windowEnabled) return Block(OperationGateBlock::WindowDisabled);
     if (state_.closeDrainPending) return Block(OperationGateBlock::CloseDrainPending);
     if (state_.compareTransferLeaseActive) return Block(OperationGateBlock::CompareTransferLease);
+    if (state_.editWorkspaceActive) return Block(OperationGateBlock::WorkspaceMode);
     if (state_.clipboardPasteBusy) return Block(OperationGateBlock::ClipboardPasteBusy);
     if (state_.ocrSplitWorkspace) return Block(OperationGateBlock::OcrSplitWorkspace);
     if (state_.splitWorkspace) return Block(OperationGateBlock::SplitWorkspace);
