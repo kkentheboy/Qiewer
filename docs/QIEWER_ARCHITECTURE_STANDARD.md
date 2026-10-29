@@ -87,6 +87,11 @@ Forbidden architecture shapes include:
 
 `ViewerApp` remains one class and one composition root. Its private implementation is physically split into fragments such as `viewer_app_chrome.inc`, `viewer_app_edit.inc`, `viewer_app_pdf.inc`, and `viewer_app_sequence.inc`. Those files are not independent controllers and must not acquire duplicated state.
 
+Raster Full Editor and QuickOverlay retain their source through the active
+EditWorkspaceRuntime. The existing OperationGate rejects ordinary navigation
+and source replacement until that owner completes its exit; sharing the Normal
+workspace presentation enum does not authorize a different browse source.
+
 Physical file size is not the architecture metric. Ownership and dependency direction are.
 
 Two-dimensional browser chrome reserves the existing floating toolbar's base
@@ -133,6 +138,11 @@ See `docs/QIEWER_DATA_AND_COLOR_CONTRACT.md`.
 `ResourceBudgetCoordinator` coordinates owner registration, soft quota, observed pressure and owner reclaim callbacks. It does **not** own PDF pages, Sequence frames, RAW workspaces, PSD resources, AI retained data or 3D textures, and it does not decide their eviction policy.
 
 Async paths must have an explicit owner, RequestId/ticket where applicable, cancel authority, generation authority, commit check and shutdown owner. Only the owning Runtime/Session may increment or invalidate its generation. Surfaces, IPC headers, render nodes and workers may only carry `GenerationTag`/the supplied generation value.
+
+Bounded parallel execution drains every accepted future before captured local
+state leaves scope, including submission and execution exceptions. ICC conversion
+retains its WIC transformers until that drain finishes; the execution helper
+owns neither color policy nor request state.
 
 Loading/status text is a ViewerApp presentation projection of local request
 leases. Cache pressure observation refreshes effective quotas before sampling;

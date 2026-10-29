@@ -2624,6 +2624,53 @@
         // returns to the exact history node captured on mode entry.
         const auto redactBaselineState = editWorkspaceRuntime_.Session().State();
         const auto redactBaselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        OcrEditInputSnapshot ocrBeforeRedact{};
+        const std::uint64_t ocrBeforeStateVersion =
+            editWorkspaceRuntime_.Session().StateVersion();
+        const bool ocrBeforeRedactCaptured =
+            CaptureOcrEditInputSnapshot(sourcePath, ocrBeforeRedact);
+        const auto ocrBeforeRedactSnapshot = CurrentEditSessionState();
+        const std::uint64_t ocrImageGeneration = ocrImageGeneration_.load(std::memory_order_acquire);
+        const std::wstring ocrCacheKeyBeforeRedact = BuildOcrImageCacheKey(
+            sourcePath, ocrImageGeneration, false, 0u, ocrBeforeRedact);
+        const std::uint64_t ocrBeforeRevision = editWorkspaceRuntime_.Session().Revision();
+        std::wstring ocrReplayError;
+        const auto ocrBeforeRedactImage = clipboardFullSource
+            ? RenderOcrSessionInput(*clipboardFullSource, editWorkspaceRuntime_.Recipe(),
+                ocrBeforeRedactSnapshot, [] { return false; }, &ocrReplayError)
+            : std::shared_ptr<DecodedImage>{};
+        check(ocrBeforeRedactCaptured &&
+            IsOcrEditInputSnapshotCurrent(ocrBeforeRedact, sourcePath) && ocrBeforeRedactImage &&
+            editWorkspaceRuntime_.Session().StateVersion() == ocrBeforeStateVersion &&
+            editWorkspaceRuntime_.Session().Revision() == ocrBeforeRevision &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == redactBaselineNode,
+            L"OCR renders the captured DocumentSession input without changing history or dirty revision");
+        DecodedImage missingOcrSource{};
+        std::wstring failedOcrReplayError;
+        check(!RenderOcrSessionInput(missingOcrSource, editWorkspaceRuntime_.Recipe(),
+                redactBaselineState, [] { return false; }, &failedOcrReplayError) &&
+            !failedOcrReplayError.empty(),
+            L"failed Session replay cannot fall through to original pixels as OCR input");
+        OcrEditInputSnapshot legacyRecipeOcrV1{};
+        legacyRecipeOcrV1.recipeBacked = true;
+        legacyRecipeOcrV1.recipeRevision = 1u;
+        OcrEditInputSnapshot legacyRecipeOcrV2 = legacyRecipeOcrV1;
+        legacyRecipeOcrV2.recipeRevision = 2u;
+        std::error_code ocrTestImageSizeError;
+        const std::uintmax_t ocrTestImageBytes =
+            std::filesystem::file_size(sourcePath, ocrTestImageSizeError);
+        const bool ocrTestImageSupported =
+            fasticc::ocr::TencentOcrClient::isSupportedImagePath(sourcePath);
+        check(!ocrTestImageSizeError && ocrTestImageSupported &&
+            !CanUseOriginalOcrSourcePath(true, false, false, false,
+                ocrTestImageSupported, true, ocrTestImageBytes) &&
+            !CanUseOriginalOcrSourcePath(false, true, false, false,
+                ocrTestImageSupported, true, ocrTestImageBytes) &&
+            CanUseOriginalOcrSourcePath(false, false, false, false,
+                ocrTestImageSupported, true, ocrTestImageBytes) &&
+            BuildOcrImageCacheKey(sourcePath, ocrImageGeneration, false, 0u, legacyRecipeOcrV1) !=
+                BuildOcrImageCacheKey(sourcePath, ocrImageGeneration, false, 0u, legacyRecipeOcrV2),
+            L"real small supported raster bypasses edits only when neither Session nor Recipe is active");
         EnterRedactMode();
         check(IsRedactMode() && redactSessionUsesDocument_,
             L"quick redact enters shared DocumentSession");
@@ -2643,6 +2690,295 @@
         check(!IsRedactMode() &&
             HistoryEquivalent(redactBaselineState, editWorkspaceRuntime_.Session().State()) && dirty_,
             L"quick redact cancel restores session checkpoint");
+
+        EnterRedactMode();
+        SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
+        redactGesturePoints_ = {{0.20f, 0.20f}};
+        ApplyCurrentRedactGesture();
+        const auto confirmedRedactState = CurrentEditSessionState();
+        const auto confirmedRedactVersion = editWorkspaceRuntime_.Session().StateVersion();
+        const auto confirmedRedactRevision = editWorkspaceRuntime_.Session().Revision();
+        const auto confirmedRedactNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        OcrEditInputSnapshot ocrAfterRedact{};
+        const bool ocrAfterRedactCaptured =
+            CaptureOcrEditInputSnapshot(sourcePath, ocrAfterRedact);
+        const auto ocrAfterRedactSnapshot = CurrentEditSessionState();
+        const auto ocrAfterRedactImage = clipboardFullSource
+            ? RenderOcrSessionInput(*clipboardFullSource, editWorkspaceRuntime_.Recipe(),
+                ocrAfterRedactSnapshot, [] { return false; }, &ocrReplayError)
+            : std::shared_ptr<DecodedImage>{};
+        const auto sessionAfterOcrRender = CurrentEditSessionState();
+        const std::wstring ocrCacheKeyAfterRedact = BuildOcrImageCacheKey(
+            sourcePath, ocrImageGeneration, false, 0u, ocrAfterRedact);
+        const auto imagePixels = [](const std::shared_ptr<DecodedImage>& image)
+            -> const std::vector<BYTE>& {
+            return image->srgbPixels.empty() ? image->displayPixels : image->srgbPixels;
+        };
+        check(ocrAfterRedactCaptured && ocrAfterRedact.sessionStateVersion !=
+                ocrBeforeRedact.sessionStateVersion &&
+            !IsOcrEditInputSnapshotCurrent(ocrBeforeRedact, sourcePath) &&
+            IsOcrEditInputSnapshotCurrent(ocrAfterRedact, sourcePath) &&
+            editWorkspaceRuntime_.Session().StateVersion() == confirmedRedactVersion &&
+            HistoryEquivalent(confirmedRedactState, sessionAfterOcrRender) &&
+            editWorkspaceRuntime_.Session().Revision() == confirmedRedactRevision &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == confirmedRedactNode,
+            L"OCR rejects stale Session input and renders the current version without changing Session history");
+        check(ocrBeforeRedactImage && ocrAfterRedactImage &&
+            imagePixels(ocrBeforeRedactImage) != imagePixels(ocrAfterRedactImage),
+            L"OCR Session replay includes the pending redaction pixels before network preparation");
+        check(ocrCacheKeyBeforeRedact != ocrCacheKeyAfterRedact &&
+            ocrImageGeneration_.load(std::memory_order_acquire) == ocrImageGeneration,
+            L"full-image OCR cache identity follows Session revision even when image generation is unchanged");
+        ConfirmRedactMode();
+        check(!IsRedactMode() && !CurrentEditSessionState().annotation.Empty() && dirty_ &&
+            IsOcrEditInputSnapshotCurrent(ocrAfterRedact, sourcePath),
+            L"confirmed redaction remains the current OCR input without saving the Session");
+
+        // Drive the real OCR preparation path for the just-confirmed Session,
+        // but take its prepared message before HandleOcrPrepared can start the
+        // recognizer. This covers capture -> worker replay -> JPEG encoding ->
+        // message delivery without invoking Windows OCR or cloud OCR.
+        {
+            struct OcrEngineRestore final {
+                int& setting;
+                int saved;
+                ~OcrEngineRestore() { setting = saved; }
+            } restoreOcrEngine{settings_.ocrEngine, settings_.ocrEngine};
+            CancelOcr();
+            MSG priorPreparedMessage{};
+            while (PeekMessageW(&priorPreparedMessage, hwnd_, kMessageOcrPrepared,
+                    kMessageOcrPrepared, PM_REMOVE)) {
+                HandleOcrPrepared(reinterpret_cast<OcrPrepareAsyncResult*>(priorPreparedMessage.lParam));
+            }
+            settings_.ocrEngine = 0;
+            {
+                std::lock_guard<std::mutex> cacheLock(fullImageOcrCacheMutex_);
+                fullImageOcrCache_.erase(ocrCacheKeyAfterRedact);
+            }
+
+            std::vector<std::thread::id> previousAuxiliaryWorkers;
+            previousAuxiliaryWorkers.reserve(auxiliaryThreads_.size());
+            for (const std::thread& worker : auxiliaryThreads_) {
+                if (worker.joinable()) previousAuxiliaryWorkers.push_back(worker.get_id());
+            }
+
+            RequestOcrForRegion({});
+            const std::uint64_t productionOcrGeneration =
+                ocrGeneration_.load(std::memory_order_acquire);
+            std::thread::id ocrPreparationWorkerId{};
+            for (const std::thread& worker : auxiliaryThreads_) {
+                if (worker.joinable() && std::find(previousAuxiliaryWorkers.begin(),
+                        previousAuxiliaryWorkers.end(), worker.get_id()) == previousAuxiliaryWorkers.end()) {
+                    ocrPreparationWorkerId = worker.get_id();
+                    break;
+                }
+            }
+
+            OcrPrepareAsyncResult* preparedResult = nullptr;
+            std::vector<OcrPrepareAsyncResult*> duplicatePreparedResults;
+            std::vector<std::wstring> preparedRequestPathsToVerify;
+            const ULONGLONG preparedDeadline = GetTickCount64() + 10000u;
+            while (!preparedResult && GetTickCount64() < preparedDeadline) {
+                MSG preparedMessage{};
+                while (PeekMessageW(&preparedMessage, hwnd_, kMessageOcrPrepared,
+                        kMessageOcrPrepared, PM_REMOVE)) {
+                    auto* payload = reinterpret_cast<OcrPrepareAsyncResult*>(preparedMessage.lParam);
+                    if (!payload) continue;
+                    if (payload->generation == productionOcrGeneration) {
+                        if (!preparedResult) preparedResult = payload;
+                        else duplicatePreparedResults.push_back(payload);
+                    } else {
+                        // A prior preparation was invalidated when the real
+                        // request began. Retire it through the real stale path.
+                        HandleOcrPrepared(payload);
+                    }
+                }
+                if (!preparedResult) Sleep(5u);
+            }
+
+            std::wstring preparedRequestPath;
+            bool encodedJpegContainsRedaction = false;
+            if (preparedResult) {
+                preparedRequestPath = preparedResult->requestImagePath;
+                if (!preparedRequestPath.empty())
+                    preparedRequestPathsToVerify.push_back(preparedRequestPath);
+                const bool preparedCurrent = preparedResult->error.empty() &&
+                    preparedResult->generation == productionOcrGeneration &&
+                    preparedResult->imageGeneration == ocrImageGeneration &&
+                    SamePath(preparedResult->sourcePath, sourcePath) &&
+                    preparedResult->editInput.sessionBacked &&
+                    preparedResult->editInput.sessionStateVersion ==
+                        ocrAfterRedact.sessionStateVersion &&
+                    IsOcrEditInputSnapshotCurrent(preparedResult->editInput, sourcePath);
+                const DWORD preparedAttributes = preparedRequestPath.empty()
+                    ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(preparedRequestPath.c_str());
+                check(preparedCurrent && preparedResult->requestImagePath.size() != 0u &&
+                    !SamePath(preparedResult->requestImagePath, sourcePath) &&
+                    preparedResult->deleteRequestImage &&
+                    std::filesystem::path(preparedResult->requestImagePath).extension().wstring() == L".jpg" &&
+                    preparedAttributes != INVALID_FILE_ATTRIBUTES &&
+                    (preparedAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u && ocrBusy_,
+                    L"RequestOcrForRegion delivers a current Session-backed temporary image before recognition");
+
+                std::shared_ptr<DecodedImage> encodedOcrImage;
+                const HRESULT decodedPreparedImage = preparedCurrent &&
+                    preparedResult->deleteRequestImage &&
+                    !SamePath(preparedRequestPath, sourcePath) &&
+                    preparedAttributes != INVALID_FILE_ATTRIBUTES
+                    ? DecodeImageFile(wicFactory_, preparedRequestPath, L"", encodedOcrImage)
+                    : E_FAIL;
+                if (SUCCEEDED(decodedPreparedImage) && encodedOcrImage && ocrAfterRedactImage &&
+                    !confirmedRedactState.annotation.objects.empty()) {
+                    const auto& expectedPixels = imagePixels(ocrAfterRedactImage);
+                    const auto& encodedPixels = imagePixels(encodedOcrImage);
+                    const auto& redaction = confirmedRedactState.annotation.objects.back();
+                    if (!redaction.points.empty() && ocrAfterRedactImage->width != 0u &&
+                        ocrAfterRedactImage->height != 0u && encodedOcrImage->width != 0u &&
+                        encodedOcrImage->height != 0u) {
+                        const fasticc::RedactPoint outputPoint = fasticc::MapOriginalPointToRendered(
+                            redaction.points.front().u, redaction.points.front().v,
+                            confirmedRedactState.crop);
+                        const auto sample = [](const std::vector<BYTE>& pixels, UINT width,
+                                UINT height, const fasticc::RedactPoint& point,
+                                BYTE* blue, BYTE* green, BYTE* red) {
+                            const UINT x = static_cast<UINT>(std::clamp<long long>(
+                                std::llround(std::clamp(point.u, 0.0f, 1.0f) *
+                                    static_cast<float>(width - 1u)), 0ll,
+                                static_cast<long long>(width - 1u)));
+                            const UINT y = static_cast<UINT>(std::clamp<long long>(
+                                std::llround(std::clamp(point.v, 0.0f, 1.0f) *
+                                    static_cast<float>(height - 1u)), 0ll,
+                                static_cast<long long>(height - 1u)));
+                            const std::uint64_t offset =
+                                (static_cast<std::uint64_t>(y) * width + x) * 4u;
+                            if (offset + 4u > pixels.size()) return false;
+                            *blue = pixels[static_cast<std::size_t>(offset)];
+                            *green = pixels[static_cast<std::size_t>(offset + 1u)];
+                            *red = pixels[static_cast<std::size_t>(offset + 2u)];
+                            return true;
+                        };
+                        BYTE expectedBlue = 0u, expectedGreen = 0u, expectedRed = 0u;
+                        BYTE encodedBlue = 0u, encodedGreen = 0u, encodedRed = 0u;
+                        const bool expectedSampled = sample(expectedPixels,
+                            ocrAfterRedactImage->width, ocrAfterRedactImage->height,
+                            outputPoint, &expectedBlue, &expectedGreen, &expectedRed);
+                        const bool encodedSampled = sample(encodedPixels,
+                            encodedOcrImage->width, encodedOcrImage->height,
+                            outputPoint, &encodedBlue, &encodedGreen, &encodedRed);
+                        const auto withinJpegTolerance = [](BYTE expected, BYTE encoded) {
+                            const int difference = static_cast<int>(expected) -
+                                static_cast<int>(encoded);
+                            return difference >= -60 && difference <= 60;
+                        };
+                        encodedJpegContainsRedaction = expectedSampled && encodedSampled &&
+                            expectedRed > 220u && expectedGreen < 35u && expectedBlue < 35u &&
+                            withinJpegTolerance(expectedRed, encodedRed) &&
+                            withinJpegTolerance(expectedGreen, encodedGreen) &&
+                            withinJpegTolerance(expectedBlue, encodedBlue) &&
+                            encodedRed > encodedGreen + 80u && encodedRed > encodedBlue + 80u;
+                    }
+                }
+            } else {
+                check(false,
+                    L"RequestOcrForRegion delivers a current Session-backed temporary image before recognition");
+            }
+            check(encodedJpegContainsRedaction,
+                L"the production OCR JPEG retains the confirmed redaction at its rendered Session position");
+
+            CancelOcr();
+            const auto preparedWorker = std::find_if(auxiliaryThreads_.begin(), auxiliaryThreads_.end(),
+                [ocrPreparationWorkerId](const std::thread& worker) {
+                    return ocrPreparationWorkerId != std::thread::id{} && worker.joinable() &&
+                        worker.get_id() == ocrPreparationWorkerId;
+                });
+            if (preparedWorker != auxiliaryThreads_.end()) {
+                preparedWorker->join();
+                auxiliaryThreads_.erase(preparedWorker);
+            }
+            if (preparedResult) {
+                HandleOcrPrepared(preparedResult);
+                preparedResult = nullptr;
+            }
+            for (OcrPrepareAsyncResult* duplicate : duplicatePreparedResults) {
+                if (duplicate && duplicate->generation == productionOcrGeneration &&
+                    !duplicate->requestImagePath.empty()) {
+                    preparedRequestPathsToVerify.push_back(duplicate->requestImagePath);
+                }
+                if (duplicate && preparedRequestPath.empty())
+                    preparedRequestPath = duplicate->requestImagePath;
+                HandleOcrPrepared(duplicate);
+            }
+            MSG latePreparedMessage{};
+            while (PeekMessageW(&latePreparedMessage, hwnd_, kMessageOcrPrepared,
+                    kMessageOcrPrepared, PM_REMOVE)) {
+                auto* payload = reinterpret_cast<OcrPrepareAsyncResult*>(latePreparedMessage.lParam);
+                if (payload && payload->generation == productionOcrGeneration &&
+                    !payload->requestImagePath.empty()) {
+                    if (preparedRequestPath.empty()) preparedRequestPath = payload->requestImagePath;
+                    preparedRequestPathsToVerify.push_back(payload->requestImagePath);
+                }
+                HandleOcrPrepared(payload);
+            }
+            const bool preparedPathsRetired = std::all_of(
+                preparedRequestPathsToVerify.begin(), preparedRequestPathsToVerify.end(),
+                [](const std::wstring& path) {
+                    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+                });
+            const auto activeOverlayLeases = overlayLeaseManager_.ActiveEntries();
+            const bool ocrLeaseActive = std::any_of(activeOverlayLeases.begin(),
+                activeOverlayLeases.end(), [](const auto& entry) {
+                    return entry.lease.kind == fasticc::OverlayLeaseKind::OcrProcessing;
+                });
+            check(!ocrBusy_ && !ocrOverlay_.IsVisible() &&
+                !ocrLeaseActive && preparedPathsRetired,
+                L"cancelled OCR preparation is retired by the stale handler and deletes its temporary JPEG");
+        }
+
+        const std::uint64_t stalePreparedGeneration = ++ocrGeneration_;
+        const auto stalePreparedTicket = ocrAsyncGate_.Begin(sourcePath);
+        ocrBusy_ = true;
+        ocrRequestId_ = 0u;
+        const bool stalePreparedWorkspaceStarted = StartOcrWorkspace(L"正在准备图片…");
+        if (stalePreparedWorkspaceStarted) {
+            BeginOverlayLease(fasticc::OverlayLeaseKind::OcrProcessing,
+                stalePreparedGeneration, L"正在准备 OCR 图片…");
+            auto stalePrepared = std::make_unique<OcrPrepareAsyncResult>();
+            stalePrepared->generation = stalePreparedGeneration;
+            stalePrepared->ticket = stalePreparedTicket;
+            stalePrepared->imageGeneration = ocrImageGeneration;
+            stalePrepared->editInput = ocrBeforeRedact;
+            stalePrepared->sourcePath = sourcePath;
+            HandleOcrPrepared(stalePrepared.release());
+        }
+        check(stalePreparedWorkspaceStarted && !ocrBusy_ && !ocrOverlay_.IsVisible() &&
+            !ocrAsyncGate_.CanCommit(stalePreparedTicket),
+            L"prepared OCR from before redaction is retired by the real handler without leaving busy state");
+        UndoEditSessionState();
+        check(HistoryEquivalent(redactBaselineState, editWorkspaceRuntime_.Session().State()) &&
+            !IsOcrEditInputSnapshotCurrent(ocrAfterRedact, sourcePath),
+            L"OCR result from a later redaction is stale after Session Undo");
+        const std::uint64_t staleResultGeneration = ++ocrGeneration_;
+        const auto staleResultTicket = ocrAsyncGate_.Begin(sourcePath);
+        ocrBusy_ = true;
+        ocrRequestId_ = 7123u;
+        const bool staleResultWorkspaceStarted = StartOcrWorkspace(L"正在识别文字…");
+        if (staleResultWorkspaceStarted) {
+            BeginOverlayLease(fasticc::OverlayLeaseKind::OcrProcessing,
+                staleResultGeneration, L"正在识别文字…");
+            auto staleResult = std::make_unique<OcrAsyncResult>();
+            staleResult->generation = staleResultGeneration;
+            staleResult->ticket = staleResultTicket;
+            staleResult->requestId = ocrRequestId_;
+            staleResult->imageGeneration = ocrImageGeneration;
+            staleResult->editInput = ocrAfterRedact;
+            staleResult->sourcePath = sourcePath;
+            staleResult->result.success = true;
+            staleResult->result.text = L"stale redaction text";
+            HandleOcrReady(staleResult.release());
+        }
+        check(staleResultWorkspaceStarted && !ocrBusy_ && !ocrOverlay_.IsVisible() &&
+            !ocrAsyncGate_.CanCommit(staleResultTicket),
+            L"stale OCR completion is discarded and settles the exact current request");
 
         // Run the real Chroma algorithm on the tool's input, then deliver its
         // actual output through the production commit handler. Pixel equality

@@ -87,6 +87,28 @@ int main() {
         assert(!decision.allowed);
         assert(decision.block == OperationGateBlock::EditSaveBusy);
         assert(!gate.CanMutateImage().allowed);
+        assert(!gate.CanNavigate().allowed);
+    }
+
+    // Full Editor and QuickOverlay both retain the Normal workspace enum.
+    // Browsing must not detach the displayed source from their live Session,
+    // including during a save or accepted exit animation.
+    for (int phase = 0; phase != 4; ++phase) {
+        auto state = NormalState();
+        state.editWorkspaceActive = true;
+        state.dirty = phase != 0;
+        state.editSaveBusy = phase == 2;
+        state.editExitVisualActive = phase == 3;
+        const OperationGate gate(state);
+        assert(!gate.CanNavigate().allowed);
+        assert(gate.CanNavigate().block == OperationGateBlock::WorkspaceMode);
+        assert(!gate.CanReplaceSource().allowed);
+        assert(gate.CanReplaceSource().block == OperationGateBlock::WorkspaceMode);
+        state.editWorkspaceActive = false;
+        state.editSaveBusy = false;
+        state.editExitVisualActive = false;
+        assert(OperationGate(state).CanNavigate().allowed);
+        assert(OperationGate(state).CanReplaceSource().allowed);
     }
 
     {

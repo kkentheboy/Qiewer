@@ -69,14 +69,17 @@ def main() -> int:
         raise ValueError("raster fixture must be an existing real image")
     pdf_mode = len(sys.argv) in (5, 6) and not raster_mode
     queued_open_close = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--queued-open-close"
-    shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] in ("--shutdown", "--queued-open-close")
+    queued_result_close = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--queued-result-close"
+    shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] in (
+        "--shutdown", "--queued-open-close", "--queued-result-close")
     pdf_start = len(sys.argv) == 4 and sys.argv[3] == "--pdf-start"
     pdf_caller = pdf_start or pdf_mode
     if len(sys.argv) not in (3, 4, 5, 6) or (len(sys.argv) == 4 and not pdf_start) or (
             pdf_mode and (not Path(sys.argv[3]).is_file() or sys.argv[4] not in ("worker", "in-process") or
                           (len(sys.argv) == 6 and not shutdown_mode))):
         print("usage: test_stage3_production.py <Qiewer.exe> <project-artifact-directory> "
-              "[--raster-fixture <image> | --pdf-start | <PDF> <worker|in-process> [--shutdown|--queued-open-close]]")
+              "[--raster-fixture <image> | --pdf-start | <PDF> <worker|in-process> "
+              "[--shutdown|--queued-open-close|--queued-result-close]]")
         return 2
     exe = Path(sys.argv[1]).resolve()
     root = Path(sys.argv[2]).resolve()
@@ -149,7 +152,8 @@ def main() -> int:
             invalid_result = ctypes.c_size_t(-1).value
             while True:
                 if not gui.user32.SendMessageTimeoutW(
-                    hwnd, 0x8000 + 77, request, 1 if queued_open_close else 0,
+                    hwnd, 0x8000 + 77, request,
+                    1 if queued_open_close else (2 if queued_result_close else 0),
                     gui.SMTO_ABORTIFHUNG, 20000,
                     ctypes.byref(result)
                 ):
@@ -188,6 +192,14 @@ def main() -> int:
                     raise AssertionError("PDF shutdown probe did not queue the production request")
                 if "cancel-before-join gallery=1" not in text:
                     raise AssertionError("PDF shutdown did not cancel producer token before joining")
+                if queued_result_close:
+                    queued_line = next(line for line in text.splitlines()
+                                       if "[PDF_SHUTDOWN_TEST]" in line and " queued=1" in line)
+                    pending = int(queued_line.split(" pending=", 1)[1].split()[0])
+                    if pending <= 0 or " phase=2" not in queued_line:
+                        raise AssertionError("PDF queued-result close had no retained completion")
+                    print("PASS undispatched PDF result retained through WM_CLOSE; Viewer exited")
+                    return 0
                 print("PASS active PDF request entered backend; token cancelled before join; Viewer exited")
                 return 0
             text = log.read_text(encoding="utf-8", errors="replace")

@@ -14,6 +14,14 @@ PDF page failed-post recovery follows the existing host mailbox/timer path
 specified in the resource/async contract. Backend workers do not clear Host
 PageBusy or launch the next page themselves.
 
+Text extraction, text search, gallery thumbnails and progress also use the
+existing host completion mailbox. Scalar message ids transport results without
+transferring their lifetime to the HWND queue. The host's completion timer
+consumes retained failed-post results, and the original PdfSessionRuntime
+ticket, document and operation generations still decide admission and terminal
+state. Shutdown joins producers before taking and disposing their retained
+payloads; a backend worker cannot settle UI state directly.
+
 Running-image preview query/response tags extend the existing Compare worker
 window transport without changing Compare state/transfer message layouts.
 The response carries the original state identity plus a bounded sRGB rendition;

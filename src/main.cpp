@@ -1447,10 +1447,22 @@ struct AiPhotoshopAsyncResult {
 
 
 
+struct OcrEditInputSnapshot {
+    bool sessionBacked = false;
+    bool recipeBacked = false;
+    fasticc::DocumentId documentId{};
+    std::uint64_t contextEpoch = 0u;
+    std::uint64_t previewGeneration = 0u;
+    std::uint64_t sessionStateVersion = 0u;
+    std::uint64_t recipeRevision = 0u;
+    FileIdentityRecord sourceIdentity{};
+};
+
 struct OcrPrepareAsyncResult {
     std::uint64_t generation = 0u;
     fasticc::UiAsyncTicket ticket;
     std::uint64_t imageGeneration = 0u;
+    OcrEditInputSnapshot editInput{};
     std::wstring sourcePath;
     std::wstring requestImagePath;
     std::wstring error;
@@ -1466,6 +1478,7 @@ struct OcrAsyncResult {
     fasticc::UiAsyncTicket ticket;
     std::uint64_t requestId = 0u;
     std::uint64_t imageGeneration = 0u;
+    OcrEditInputSnapshot editInput{};
     std::wstring sourcePath;
     fasticc::ocr::OcrResult result;
     bool sourceIsPdfPage = false;
@@ -1891,6 +1904,7 @@ struct EditWorkspacePreparedResult {
 
 struct PdfAsyncResult {
     fasticc::PdfAsyncKind kind = fasticc::PdfAsyncKind::FolderPreview;
+    bool progressOnly = false;
     bool reusedFromInactive = false;
     bool restoreViewFromInactive = false;
     bool sourceIdentityChanged = false;
@@ -1923,6 +1937,21 @@ struct PdfAsyncResult {
     bool hasText = false;
     bool cancelled = false;
     std::wstring error;
+};
+
+// Tracks only producer execution lifetime so the owner timer remains armed
+// while a canceled PDF worker is still publishing its terminal result.
+struct PdfCompletionProducerGuard final {
+    explicit PdfCompletionProducerGuard(std::atomic<unsigned>& inFlight) noexcept
+        : inFlight_(inFlight) {}
+    PdfCompletionProducerGuard(const PdfCompletionProducerGuard&) = delete;
+    PdfCompletionProducerGuard& operator=(const PdfCompletionProducerGuard&) = delete;
+    ~PdfCompletionProducerGuard() {
+        inFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<unsigned>& inFlight_;
 };
 
 
@@ -3706,51 +3735,61 @@ HRESULT ConvertColorContextParallel(
         return hr;
     }
 
+    struct ScopedTransformerRelease {
+        std::vector<IWICColorTransform*>& transformers;
+        ~ScopedTransformerRelease() {
+            for (auto*& transformer : transformers) SafeRelease(transformer);
+        }
+    } transformerRelease{transformers};
+
     std::atomic<bool> cancelledOrFailed{false};
     std::atomic<HRESULT> firstError{S_OK};
-    std::vector<std::future<void>> futures;
-    futures.reserve(taskCount);
+    try {
+        fasticc::SubmitBatchAndJoin(
+            taskCount,
+            [](auto&& task) {
+                return fasticc::GlobalThreadPool().Submit(
+                    std::forward<decltype(task)>(task), fasticc::TaskPriority::Interactive);
+            },
+            [&](std::size_t i) {
+                const UINT yStart = static_cast<UINT>(i * chunkRows);
+                const UINT yEnd = std::min<UINT>(height, static_cast<UINT>((i + 1u) * chunkRows));
+                if (yStart >= yEnd) return;
+                IWICColorTransform* tr = transformers[i];
+                ScopedIccCpuMeasurement cpuMeasurement;
+                struct ScopedComMta {
+                    HRESULT hr = E_FAIL;
+                    ScopedComMta() { hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
+                    ~ScopedComMta() { if (SUCCEEDED(hr)) CoUninitialize(); }
+                } mta;
 
-    for (std::size_t i = 0u; i < taskCount; ++i) {
-        const UINT yStart = static_cast<UINT>(i * chunkRows);
-        const UINT yEnd = std::min<UINT>(height, static_cast<UINT>((i + 1u) * chunkRows));
-        if (yStart >= yEnd) continue;
-        IWICColorTransform* tr = transformers[i];
-        futures.emplace_back(fasticc::GlobalThreadPool().Submit([=, &output, &shouldCancel, &cancelledOrFailed, &firstError]() {
-            ScopedIccCpuMeasurement cpuMeasurement;
-            struct ScopedComMta {
-                HRESULT hr = E_FAIL;
-                ScopedComMta() { hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
-                ~ScopedComMta() { if (SUCCEEDED(hr)) CoUninitialize(); }
-            } mta;
-
-            constexpr UINT kRowsPerChunk = 128u;
-            for (UINT y = yStart; y < yEnd; y += kRowsPerChunk) {
-                if (cancelledOrFailed.load(std::memory_order_relaxed)) break;
-                if (shouldCancel && shouldCancel()) {
-                    cancelledOrFailed.store(true, std::memory_order_relaxed);
-                    firstError.store(HRESULT_FROM_WIN32(ERROR_CANCELLED), std::memory_order_relaxed);
-                    break;
+                constexpr UINT kRowsPerChunk = 128u;
+                for (UINT y = yStart; y < yEnd; y += kRowsPerChunk) {
+                    if (cancelledOrFailed.load(std::memory_order_relaxed)) break;
+                    if (shouldCancel && shouldCancel()) {
+                        cancelledOrFailed.store(true, std::memory_order_relaxed);
+                        firstError.store(HRESULT_FROM_WIN32(ERROR_CANCELLED), std::memory_order_relaxed);
+                        break;
+                    }
+                    const UINT rows = std::min<UINT>(kRowsPerChunk, yEnd - y);
+                    WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), static_cast<INT>(rows)};
+                    const uint64_t chunkBytes64 = stride64 * rows;
+                    const HRESULT hr = tr->CopyPixels(
+                        &rect,
+                        static_cast<UINT>(stride64),
+                        static_cast<UINT>(chunkBytes64),
+                        output.data() + static_cast<std::size_t>(stride64) * y);
+                    if (FAILED(hr)) {
+                        cancelledOrFailed.store(true, std::memory_order_relaxed);
+                        firstError.store(hr, std::memory_order_relaxed);
+                        break;
+                    }
                 }
-                const UINT rows = std::min<UINT>(kRowsPerChunk, yEnd - y);
-                WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), static_cast<INT>(rows)};
-                const uint64_t chunkBytes64 = stride64 * rows;
-                const HRESULT hr = tr->CopyPixels(
-                    &rect,
-                    static_cast<UINT>(stride64),
-                    static_cast<UINT>(chunkBytes64),
-                    output.data() + static_cast<std::size_t>(stride64) * y);
-                if (FAILED(hr)) {
-                    cancelledOrFailed.store(true, std::memory_order_relaxed);
-                    firstError.store(hr, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        }, fasticc::TaskPriority::Interactive));
+            });
+    } catch (...) {
+        output.clear();
+        throw;
     }
-
-    for (auto& fut : futures) fut.get();
-    for (auto* t : transformers) SafeRelease(t);
 
     if (cancelledOrFailed.load(std::memory_order_relaxed)) {
         output.clear();
@@ -7476,7 +7515,10 @@ public:
         splitDetectionMailbox_.Close();
         splitExportMailbox_.Close();
         temporaryGroupExportMailbox_.Close();
-        pdfExportMailbox_.Close();
+        auto pendingPdfResults = pdfExportMailbox_.CloseAndTake();
+        for (auto& entry : pendingPdfResults) HandlePdfReady(entry.second.release());
+        for (auto& result : TakePdfMailboxAdmissionFallbacks())
+            if (result) HandlePdfReady(result.release());
         aiPhotoshopMailbox_.Close();
         if (!compressionPendingTemporaryPath_.empty()) {
             compressionPendingTemporaryPath_.clear();
@@ -8907,7 +8949,7 @@ private:
                 if (ControlledGuiValidationMode()) {
                     if (wParam == 3u || wParam == 4u) return RunControlledResourceObservation(wParam == 4u);
                     if (wParam == 6u) return RunControlledPdfCallerTests();
-                    if (wParam == 7u) return RunControlledPdfShutdownProbe(lParam == 1);
+                    if (wParam == 7u) return RunControlledPdfShutdownProbe(static_cast<unsigned>(lParam));
                     if (wParam == 8u) return RunControlledPublicationTests();
                     if (wParam == 9u) return RunControlledEditorDetectionTests();
                     if (wParam == 10u) return RunControlledAsyncTerminalTests();
@@ -9146,9 +9188,9 @@ private:
                     reinterpret_cast<fasticc::AdvancedPreviewHost::Completion*>(lParam));
                 return 0;
             case kMessagePdfReady:
-                if (wParam == 2u) {
+                if (wParam == 2u || wParam == 3u) {
                     if (auto result = pdfExportMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
-                        HandlePdfReady(result.release());
+                        HandlePdfReady(result.release(), wParam == 3u);
                 } else HandlePdfReady(reinterpret_cast<PdfAsyncResult*>(lParam), wParam != 0u);
                 return 0;
             case kMessageEditWorkspacePrepared:
@@ -10635,7 +10677,8 @@ private:
                 const bool ctrlDown =
                     (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 ||
                     (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                if (!IsCompareVisualMode() && !ctrlDown && settings_.wheelBehavior == 1) {
+                const bool browseWheel = !IsCompareVisualMode() && !editWorkspaceRuntime_.Active();
+                if (browseWheel && !ctrlDown && settings_.wheelBehavior == 1) {
                     ResetBrowseWheelZoomGroup();
                     normalWheelRemainder_ += wheelDelta;
                     int steps = 0;
@@ -10647,7 +10690,7 @@ private:
                     }
                     return 0;
                 }
-                if (!IsCompareVisualMode() && !ctrlDown && settings_.wheelBehavior == 2 &&
+                if (browseWheel && !ctrlDown && settings_.wheelBehavior == 2 &&
                     currentImage_ && bitmap_ && !fitMode_) {
                     const RECT viewport = ImageCanvasRect();
                     const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
@@ -19960,10 +20003,12 @@ void RefreshUiFeedbackTicker() {
         if (prepared.generation != ocrGeneration_.load(std::memory_order_acquire) ||
             !ocrAsyncGate_.CanCommit(prepared.ticket) ||
             prepared.imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire) ||
-            !SamePath(prepared.sourcePath, CurrentSourcePath())) {
+            !SamePath(prepared.sourcePath, CurrentSourcePath()) ||
+            !IsOcrEditInputSnapshotCurrent(prepared.editInput, prepared.sourcePath)) {
             if (prepared.deleteRequestImage && !prepared.requestImagePath.empty()) {
                 DeleteFileW(prepared.requestImagePath.c_str());
             }
+            RetireCurrentOcrRequestIfCurrent(prepared.generation, prepared.ticket);
             return;
         }
 
@@ -19972,6 +20017,7 @@ void RefreshUiFeedbackTicker() {
         const bool sourceIsPdfPage = prepared.sourceIsPdfPage;
         const std::uint32_t pdfPageIndex = prepared.pdfPageIndex;
         const bool regional = prepared.regional;
+        const OcrEditInputSnapshot editInput = prepared.editInput;
         const fasticc::ocr::OcrRequestStart requestStart = ocrController_.Start(
             fasticc::ocr::OcrRequestContext{
                 prepared.requestImagePath,
@@ -19979,7 +20025,8 @@ void RefreshUiFeedbackTicker() {
                 prepared.imageGeneration,
                 prepared.deleteRequestImage},
             prepared.configuration,
-            [this, requestGeneration, ticket = prepared.ticket, sourceIsPdfPage, pdfPageIndex, regional](std::uint64_t completedRequestId,
+            [this, requestGeneration, ticket = prepared.ticket, sourceIsPdfPage, pdfPageIndex, regional,
+             editInput](std::uint64_t completedRequestId,
                 fasticc::ocr::OcrRequestContext context,
                 fasticc::ocr::OcrResult result) {
                 if (context.deleteImageAfterRequest && !context.imagePath.empty()) {
@@ -19992,6 +20039,7 @@ void RefreshUiFeedbackTicker() {
                     message->ticket = ticket;
                     message->requestId = completedRequestId;
                     message->imageGeneration = context.imageGeneration;
+                    message->editInput = editInput;
                     message->sourcePath = std::move(context.sourcePath);
                     message->result = std::move(result);
                     message->sourceIsPdfPage = sourceIsPdfPage;
@@ -20041,11 +20089,13 @@ void RefreshUiFeedbackTicker() {
         const bool current = result->generation == ocrGeneration_.load(std::memory_order_acquire) &&
             ocrAsyncGate_.CanCommit(result->ticket) &&
             result->imageGeneration == ocrImageGeneration_.load(std::memory_order_acquire) &&
-            SamePath(result->sourcePath, CurrentSourcePath());
+            SamePath(result->sourcePath, CurrentSourcePath()) &&
+            IsOcrEditInputSnapshotCurrent(result->editInput, result->sourcePath);
         if (!current) {
             if (result->deleteRequestImage && !result->requestImagePath.empty()) {
                 DeleteFileW(result->requestImagePath.c_str());
             }
+            RetireCurrentOcrRequestIfCurrent(result->generation, result->ticket);
             return;
         }
         if (!result->error.empty() || result->requestImagePath.empty()) {
@@ -20065,6 +20115,150 @@ void RefreshUiFeedbackTicker() {
         }
         ocrOverlay_.UpdateStatus(L"正在识别文字…");
         StartPreparedOcrRequest(std::move(*result));
+    }
+
+    bool CaptureOcrEditInputSnapshot(
+        const std::wstring& sourcePath,
+        OcrEditInputSnapshot& snapshot) const {
+        const auto& runtime = editWorkspaceRuntime_;
+        snapshot.recipeRevision = runtime.Recipe().revision;
+        snapshot.recipeBacked = !runtime.Recipe().Empty();
+        snapshot.sessionBacked = runtime.Session().Active();
+        if (!snapshot.sessionBacked) {
+            if (!sourcePath.empty()) {
+                snapshot.sourceIdentity = ClipboardCopySourceIdentity(sourcePath, false);
+                if (snapshot.recipeBacked && !snapshot.sourceIdentity.valid) return false;
+            }
+            return true;
+        }
+
+        snapshot.documentId = runtime.Document().Id();
+        snapshot.contextEpoch = runtime.ContextEpoch();
+        snapshot.previewGeneration = runtime.CurrentPreviewGeneration();
+        snapshot.sessionStateVersion = runtime.Session().StateVersion();
+        snapshot.sourceIdentity = runtime.SourceIdentity();
+        if (!runtime.OriginalPreview() || !SamePath(sourcePath, runtime.SourcePath()) ||
+            (!sourcePath.empty() && !snapshot.sourceIdentity.valid)) {
+            return false;
+        }
+        return runtime.IsPreviewCurrent(
+            snapshot.previewGeneration, snapshot.contextEpoch, snapshot.sourceIdentity,
+            snapshot.documentId, snapshot.sessionStateVersion);
+    }
+
+    bool IsOcrEditInputSnapshotCurrent(
+        const OcrEditInputSnapshot& snapshot,
+        const std::wstring& sourcePath) const {
+        const auto& runtime = editWorkspaceRuntime_;
+        if (snapshot.recipeRevision != runtime.Recipe().revision ||
+            snapshot.recipeBacked != !runtime.Recipe().Empty() ||
+            snapshot.sessionBacked != runtime.Session().Active()) {
+            return false;
+        }
+        if (!snapshot.sessionBacked) {
+            if (sourcePath.empty() || !snapshot.sourceIdentity.valid) return true;
+            const FileIdentityRecord currentIdentity = ClipboardCopySourceIdentity(sourcePath, false);
+            return currentIdentity.valid && SameFileIdentity(snapshot.sourceIdentity, currentIdentity);
+        }
+        if (!SamePath(sourcePath, runtime.SourcePath())) return false;
+        return runtime.IsPreviewCurrent(
+            snapshot.previewGeneration, snapshot.contextEpoch, snapshot.sourceIdentity,
+            snapshot.documentId, snapshot.sessionStateVersion);
+    }
+
+    std::wstring BuildOcrImageCacheKey(
+        const std::wstring& sourcePath,
+        std::uint64_t imageGeneration,
+        bool sourceIsPdfPage,
+        std::uint32_t pdfPageIndex,
+        const OcrEditInputSnapshot& editInput) const {
+        std::wstring key = sourcePath.empty()
+            ? L"#memory:" + std::to_wstring(imageGeneration)
+            : ToLower(std::filesystem::path(sourcePath).lexically_normal().wstring());
+        if (sourceIsPdfPage) key += L"#page:" + std::to_wstring(pdfPageIndex);
+        if (editInput.sessionBacked) {
+            key += L"#document:" + std::to_wstring(editInput.documentId.value) +
+                L"#context:" + std::to_wstring(editInput.contextEpoch) +
+                L"#state:" + std::to_wstring(editInput.sessionStateVersion) +
+                L"#recipe:" + std::to_wstring(editInput.recipeRevision);
+        } else if (editInput.recipeBacked) {
+            key += L"#recipe:" + std::to_wstring(editInput.recipeRevision);
+        }
+        return key;
+    }
+
+    static constexpr std::uintmax_t kMaximumOcrRawBytes =
+        (10u * 1024u * 1024u / 4u) * 3u;
+
+    static bool CanUseOriginalOcrSourcePath(
+        bool sessionBacked,
+        bool recipeBacked,
+        bool sourceIsPdfPage,
+        bool regional,
+        bool supportedPath,
+        bool sizeKnown,
+        std::uintmax_t sourceBytes) noexcept {
+        return !sessionBacked && !recipeBacked && !sourceIsPdfPage && !regional && supportedPath &&
+            sizeKnown && sourceBytes > 0u && sourceBytes <= kMaximumOcrRawBytes;
+    }
+
+    std::shared_ptr<DecodedImage> RenderOcrSessionInput(
+        const DecodedImage& fullSource,
+        const fasticc::EditRecipe& recipe,
+        const fasticc::EditSessionState& sessionSnapshot,
+        const std::function<bool()>& shouldCancel,
+        std::wstring* error) {
+        const DecodedImage* sessionSource = &fullSource;
+        std::shared_ptr<DecodedImage> recipeSource;
+        if (!recipe.Empty()) {
+            recipeSource = fasticc::ApplyEditRecipe(
+                fullSource, recipe, shouldCancel, error, &restoreExecutionService_);
+            if (!recipeSource || (shouldCancel && shouldCancel())) return {};
+            sessionSource = recipeSource.get();
+        }
+
+        fasticc::EditSessionRenderResult execution{};
+        auto rendered = fasticc::RenderEditSession(
+            *sessionSource, sessionSnapshot, {}, shouldCancel, error,
+            &restoreExecutionService_, &execution);
+        if (execution.restoreDegraded || (execution.restoreRequested &&
+            execution.restoreStatus != fasticc::RestoreSdkRunStatus::Success)) {
+            if (error && error->empty()) {
+                *error = L"Restore SDK 不可用，无法确认当前编辑结果用于 OCR。";
+            }
+            return {};
+        }
+        if (!rendered && error && error->empty() && !(shouldCancel && shouldCancel())) {
+            *error = L"无法重放当前编辑会话用于 OCR。";
+        }
+        if (rendered) {
+            const std::uint64_t pixelCount =
+                static_cast<std::uint64_t>(rendered->width) * rendered->height;
+            const auto& pixels = rendered->srgbPixels.empty()
+                ? rendered->displayPixels : rendered->srgbPixels;
+            if (rendered->width == 0u || rendered->height == 0u ||
+                pixelCount > SIZE_MAX / 4u || pixels.size() < pixelCount * 4u) {
+                if (error && error->empty()) *error = L"编辑会话没有可用于 OCR 的像素。";
+                return {};
+            }
+        }
+        return rendered;
+    }
+
+    void RetireCurrentOcrRequestIfCurrent(
+        std::uint64_t generation,
+        const fasticc::UiAsyncTicket& ticket) {
+        if (generation != ocrGeneration_.load(std::memory_order_acquire) ||
+            !ocrAsyncGate_.CanCommit(ticket)) {
+            return;
+        }
+        ocrAsyncGate_.Cancel();
+        ocrRequestId_ = 0u;
+        ocrBusy_ = false;
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
+        CloseOcrWorkspace();
+        UpdateTitle();
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     static std::shared_ptr<DecodedImage> BuildOcrGestureRegionImage(
@@ -20145,11 +20339,22 @@ void RefreshUiFeedbackTicker() {
         }
 
         const std::wstring sourcePath = CurrentSourcePath();
-        const std::shared_ptr<DecodedImage> sourceImage = currentImage_;
         const bool sourceIsPdfPage = pdfRuntime_.DocumentActive() && fasticc::IsPdfDocumentPath(sourcePath);
         const auto pdfOcrSession = sourceIsPdfPage ? pdfRuntime_.Session() : std::shared_ptr<fasticc::PdfDocumentSession>{};
         const std::uint32_t pdfOcrPageIndex = pdfRuntime_.PageIndex();
+        OcrEditInputSnapshot editInput{};
+        if (!CaptureOcrEditInputSnapshot(sourcePath, editInput)) {
+            CloseOcrWorkspace();
+            ShowCenteredMessageBox(hwnd_, L"当前编辑会话或源文件已变化，无法准备 OCR 图片。",
+                L"腾讯云 OCR", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        const std::shared_ptr<DecodedImage> sourceImage = editInput.sessionBacked
+            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
         const fasticc::EditRecipe recipeSnapshot = editWorkspaceRuntime_.Recipe();
+        const fasticc::EditSessionState sessionSnapshot = editInput.sessionBacked
+            ? CurrentEditSessionState() : fasticc::EditSessionState{};
+        const auto transientBytes = currentClipboardEncodedBytes_;
         if (!sourceImage) {
             CloseOcrWorkspace();
             ShowCenteredMessageBox(hwnd_, L"无法准备当前图片用于 OCR。",
@@ -20159,12 +20364,9 @@ void RefreshUiFeedbackTicker() {
 
         const bool regional = regionPoints.size() >= 3u;
         const std::uint64_t imageGeneration = ocrImageGeneration_.load(std::memory_order_acquire);
-        const std::wstring ocrSourceIdentity = sourcePath.empty()
-            ? L"#memory:" + std::to_wstring(imageGeneration)
-            : ToLower(std::filesystem::path(sourcePath).lexically_normal().wstring());
-        const std::wstring cacheKey = sourceIsPdfPage
-            ? (ocrSourceIdentity + L"#page:" + std::to_wstring(pdfOcrPageIndex))
-            : ocrSourceIdentity;
+        const std::wstring cacheKey = BuildOcrImageCacheKey(
+            sourcePath, imageGeneration, sourceIsPdfPage, pdfOcrPageIndex, editInput);
+        const std::wstring ocrSourceIdentity = cacheKey;
         if (!regional) {
             std::lock_guard<std::mutex> lock(fullImageOcrCacheMutex_);
             auto it = fullImageOcrCache_.find(cacheKey);
@@ -20186,7 +20388,8 @@ void RefreshUiFeedbackTicker() {
         try {
             auxiliaryThreads_.emplace_back(
                 [this, requestGeneration, imageGeneration, ocrTicket, sourcePath, sourceImage, sourceIsPdfPage,
-                 pdfOcrSession, pdfOcrPageIndex, recipeSnapshot, regionPoints = std::move(regionPoints),
+                 pdfOcrSession, pdfOcrPageIndex, recipeSnapshot, sessionSnapshot, editInput, transientBytes,
+                 regionPoints = std::move(regionPoints),
                  configuration = std::move(configuration), regional]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
@@ -20194,6 +20397,7 @@ void RefreshUiFeedbackTicker() {
                     prepared->generation = requestGeneration;
                     prepared->ticket = ocrTicket;
                     prepared->imageGeneration = imageGeneration;
+                    prepared->editInput = editInput;
                     prepared->sourcePath = sourcePath;
                     prepared->configuration = std::move(configuration);
                     prepared->sourceIsPdfPage = sourceIsPdfPage;
@@ -20206,17 +20410,20 @@ void RefreshUiFeedbackTicker() {
                             requestGeneration != ocrGeneration_.load(std::memory_order_acquire) ||
                             imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire);
                     };
-                    constexpr std::uintmax_t kMaximumOcrRawBytes =
-                        (10u * 1024u * 1024u / 4u) * 3u;
                     constexpr UINT kOcrPrimaryEdge = 2600u;
                     constexpr UINT kPdfOcrPrimaryEdge = 3200u;
                     constexpr UINT kOcrFallbackEdge = 2200u;
 
                     bool useOriginal = false;
-                    if (!sourceIsPdfPage && !regional && fasticc::ocr::TencentOcrClient::isSupportedImagePath(sourcePath)) {
+                    if (!editInput.sessionBacked && !editInput.recipeBacked &&
+                        !sourceIsPdfPage && !regional &&
+                        fasticc::ocr::TencentOcrClient::isSupportedImagePath(sourcePath)) {
                         std::error_code sizeError;
                         const std::uintmax_t sourceBytes = std::filesystem::file_size(sourcePath, sizeError);
-                        useOriginal = !sizeError && sourceBytes > 0u && sourceBytes <= kMaximumOcrRawBytes;
+                        useOriginal = CanUseOriginalOcrSourcePath(
+                            editInput.sessionBacked, editInput.recipeBacked,
+                            sourceIsPdfPage, regional, true,
+                            !sizeError, sourceBytes);
                     }
                     if (useOriginal && !cancelled()) {
                         prepared->requestImagePath = sourcePath;
@@ -20241,6 +20448,54 @@ void RefreshUiFeedbackTicker() {
                                 prepared->error = L"无法创建 OCR 图片编码器。";
                             } else {
                                 std::shared_ptr<DecodedImage> ocrSource = sourceImage;
+                                if (editInput.sessionBacked && !cancelled()) {
+                                    auto heavyLock = AcquireHeavyOperation(
+                                        fasticc::HeavyAdmissionLane::OcrRegional, cancelled);
+                                    if (heavyLock.owns_lock() && !cancelled()) {
+                                        MarkControlledHeavyBusiness(
+                                            fasticc::HeavyAdmissionLane::OcrRegional, false);
+                                        std::shared_ptr<DecodedImage> fullSource;
+                                        const HRESULT sourceHr = LoadClipboardCopySource(
+                                            factory, sourcePath, transientBytes, sourceImage,
+                                            editInput.sourceIdentity, cancelled, fullSource,
+                                            &prepared->error);
+                                        if (SUCCEEDED(sourceHr) && fullSource && !cancelled()) {
+                                            ocrSource = RenderOcrSessionInput(
+                                                *fullSource, recipeSnapshot, sessionSnapshot,
+                                                cancelled, &prepared->error);
+                                        } else if (prepared->error.empty() && !cancelled()) {
+                                            prepared->error = L"无法安全取得当前编辑会话的源图片用于 OCR。";
+                                        }
+                                    } else if (!cancelled()) {
+                                        prepared->error = L"无法取得 OCR 图片准备资源。";
+                                    }
+                                }
+                                if (!editInput.sessionBacked && editInput.recipeBacked &&
+                                    !sourceIsPdfPage && !regional && !cancelled()) {
+                                    auto heavyLock = AcquireHeavyOperation(
+                                        fasticc::HeavyAdmissionLane::OcrRegional, cancelled);
+                                    if (heavyLock.owns_lock() && !cancelled()) {
+                                        MarkControlledHeavyBusiness(
+                                            fasticc::HeavyAdmissionLane::OcrRegional, false);
+                                        std::shared_ptr<DecodedImage> fullSource;
+                                        const HRESULT sourceHr = LoadClipboardCopySource(
+                                            factory, sourcePath, transientBytes, sourceImage,
+                                            editInput.sourceIdentity, cancelled, fullSource,
+                                            &prepared->error);
+                                        if (SUCCEEDED(sourceHr) && fullSource && !cancelled()) {
+                                            ocrSource = fasticc::ApplyEditRecipe(
+                                                *fullSource, recipeSnapshot, cancelled,
+                                                &prepared->error, &restoreExecutionService_);
+                                            if (!ocrSource && prepared->error.empty() && !cancelled()) {
+                                                prepared->error = L"无法重放当前编辑配方用于 OCR。";
+                                            }
+                                        } else if (prepared->error.empty() && !cancelled()) {
+                                            prepared->error = L"无法安全取得当前编辑配方的源图片用于 OCR。";
+                                        }
+                                    } else if (!cancelled()) {
+                                        prepared->error = L"无法取得 OCR 图片准备资源。";
+                                    }
+                                }
                                 if (sourceIsPdfPage && !regional && pdfOcrSession && !cancelled()) {
                                     std::shared_ptr<DecodedImage> sharperPage;
                                     std::wstring pdfOcrError;
@@ -20249,7 +20504,7 @@ void RefreshUiFeedbackTicker() {
                                         sharperPage, pdfOcrError, cancelled);
                                     if (sharperPage && !cancelled()) ocrSource = std::move(sharperPage);
                                 }
-                                if (regional) {
+                                if (regional && !editInput.sessionBacked) {
                                     // A fitted browsing image may be only a proxy. For a disk source,
                                     // re-open the full image off the UI thread, replay geometric edits,
                                     // then crop by normalized gesture coordinates. Clipboard images are
@@ -20259,9 +20514,11 @@ void RefreshUiFeedbackTicker() {
                                         if (heavyLock.owns_lock() && !cancelled()) {
                                             MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::OcrRegional, false);
                                             std::shared_ptr<DecodedImage> fullSource;
-                                            const HRESULT decodeHr = DecodePath(
-                                                factory, sourcePath, L"", fullSource,
-                                                0u, false, false, cancelled);
+                                            std::wstring sourceError;
+                                            const HRESULT decodeHr = LoadClipboardCopySource(
+                                                factory, sourcePath, transientBytes, sourceImage,
+                                                editInput.sourceIdentity, cancelled, fullSource,
+                                                &sourceError);
                                             if (SUCCEEDED(decodeHr) && fullSource) {
                                                 if (!recipeSnapshot.Empty()) {
                                                     std::wstring recipeError;
@@ -20282,10 +20539,10 @@ void RefreshUiFeedbackTicker() {
                                             }
                                         }
                                     }
-                                    if (!cancelled() && prepared->error.empty()) {
-                                        ocrSource = BuildOcrGestureRegionImage(*ocrSource, regionPoints);
-                                        if (!ocrSource) prepared->error = L"圈选区域太小，无法进行文字识别。";
-                                    }
+                                }
+                                if (regional && !cancelled() && prepared->error.empty()) {
+                                    ocrSource = BuildOcrGestureRegionImage(*ocrSource, regionPoints);
+                                    if (!ocrSource) prepared->error = L"圈选区域太小，无法进行文字识别。";
                                 }
                                 std::shared_ptr<DecodedImage> proxy;
                                 if (ocrSource && prepared->error.empty()) {
@@ -20370,24 +20627,24 @@ void RefreshUiFeedbackTicker() {
         if (!result || result->generation != ocrGeneration_.load(std::memory_order_acquire) ||
             !ocrAsyncGate_.CanCommit(result->ticket) ||
             result->requestId != ocrRequestId_) return;
+        if (result->imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire) ||
+            !SamePath(result->sourcePath, CurrentSourcePath()) ||
+            (!result->entireDocument &&
+                !IsOcrEditInputSnapshotCurrent(result->editInput, result->sourcePath))) {
+            RetireCurrentOcrRequestIfCurrent(result->generation, result->ticket);
+            return;
+        }
         ocrBusy_ = false;
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
-        if (result->imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire) ||
-            !SamePath(result->sourcePath, CurrentSourcePath())) {
-            CloseOcrWorkspace();
-            return;
-        }
         if (result->result.success) {
             const std::wstring content = result->result.text.empty()
                 ? L"未识别到文字。" : result->result.text;
             if (!result->regional && !result->entireDocument) {
-                const std::wstring cacheKey = result->sourceIsPdfPage
-                    ? (ToLower(std::filesystem::path(result->sourcePath).lexically_normal().wstring()) + L"#page:" + std::to_wstring(result->pdfPageIndex))
-                    : (result->sourcePath.empty()
-                        ? L"#memory:" + std::to_wstring(result->imageGeneration)
-                        : ToLower(std::filesystem::path(result->sourcePath).lexically_normal().wstring()));
+                const std::wstring cacheKey = BuildOcrImageCacheKey(
+                    result->sourcePath, result->imageGeneration, result->sourceIsPdfPage,
+                    result->pdfPageIndex, result->editInput);
                 std::lock_guard<std::mutex> lock(fullImageOcrCacheMutex_);
                 fullImageOcrCache_[cacheKey] = FullImageOcrCacheEntry{content, result->imageGeneration};
             }
@@ -34925,6 +35182,10 @@ void RefreshUiFeedbackTicker() {
     void OpenDialog(int compareTargetPane = -1) {
         if (CaptureControlledInputAction(L"Open")) return;
         if (IsChromaMode() || (workspaceMode_ == WorkspaceMode::Normal && clipboardPasteBusy_)) return;
+        if (editWorkspaceRuntime_.Active()) {
+            ShowToast(OperationGateReason(CurrentOperationGate().CanReplaceSource().block));
+            return;
+        }
         std::vector<wchar_t> buffer(32768u, L'\0');
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
@@ -38757,6 +39018,69 @@ void RefreshUiFeedbackTicker() {
         pdfRuntime_.Async().CancelAll();
     }
 
+    bool PublishPdfOwnerResult(std::unique_ptr<PdfAsyncResult> result,
+        bool progressOnly = false,
+        const std::function<bool(std::uintptr_t)>& postOverride = {}) {
+        if (!result || shuttingDown_.load(std::memory_order_acquire)) return false;
+        result->progressOnly = progressOnly;
+        const auto kind = result->kind;
+        const auto operationGeneration = result->operationGeneration;
+        const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
+            [this, progressOnly, &postOverride](std::uintptr_t id) {
+                if (postOverride) return postOverride(id);
+                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                    hwnd_, kMessagePdfReady, progressOnly ? 3u : 2u,
+                    static_cast<LPARAM>(id)) != FALSE;
+            });
+        if (publication.id == 0u && !progressOnly && result &&
+            pdfRuntime_.Async().CanCommit(kind, result->ticket)) {
+            // A false PostMessage return still retains the payload and does not
+            // need a scalar completion. Preserve the full payload in an
+            // allocation-free owner slot if mailbox admission itself fails.
+            if (kind == fasticc::PdfAsyncKind::ThumbnailBatch) {
+                RetainPdfMailboxAdmissionFallback(std::move(result));
+            } else if (kind == fasticc::PdfAsyncKind::TextSearch) {
+                RetainPdfMailboxAdmissionFallback(std::move(result));
+            } else if (kind == fasticc::PdfAsyncKind::PhotoshopSend) {
+                pdfPhotoshopTerminalFailure_.store(operationGeneration, std::memory_order_release);
+            } else if (kind == fasticc::PdfAsyncKind::ExportPages) {
+                pdfExportTerminalFailure_.store(operationGeneration, std::memory_order_release);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    void RetainPdfMailboxAdmissionFallback(std::unique_ptr<PdfAsyncResult> result) {
+        if (!result || (result->kind != fasticc::PdfAsyncKind::ThumbnailBatch &&
+                result->kind != fasticc::PdfAsyncKind::TextSearch)) return;
+        auto& slot = result->kind == fasticc::PdfAsyncKind::ThumbnailBatch
+            ? pdfGalleryMailboxAdmissionFallback_ : pdfTextMailboxAdmissionFallback_;
+        std::unique_ptr<PdfAsyncResult> retired;
+        {
+            std::lock_guard<std::mutex> lock(pdfMailboxAdmissionFallbackMutex_);
+            // Per-operation generation may be shared by several gallery batches.
+            // The gate ticket is unique for each request and carries the path.
+            if (!slot || slot->ticket.generation < result->ticket.generation) {
+                retired = std::move(slot);
+                slot = std::move(result);
+            }
+        }
+    }
+
+    std::array<std::unique_ptr<PdfAsyncResult>, 2> TakePdfMailboxAdmissionFallbacks() {
+        std::array<std::unique_ptr<PdfAsyncResult>, 2> results{};
+        std::lock_guard<std::mutex> lock(pdfMailboxAdmissionFallbackMutex_);
+        results[0] = std::move(pdfGalleryMailboxAdmissionFallback_);
+        results[1] = std::move(pdfTextMailboxAdmissionFallback_);
+        return results;
+    }
+
+    bool PdfMailboxAdmissionFallbackPending() const {
+        std::lock_guard<std::mutex> lock(pdfMailboxAdmissionFallbackMutex_);
+        return pdfGalleryMailboxAdmissionFallback_ || pdfTextMailboxAdmissionFallback_;
+    }
+
     // Keep the owning cancellation adapter at the production caller seam.
     // Thumbnail/OCR workers pass value-owned tokens here; the facade remains
     // responsible only for executing the request and never owns UI state.
@@ -38794,7 +39118,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void QueuePdfThumbnailBatch(const std::vector<std::uint32_t>& requestedPages,
-                                std::uint32_t maximumEdge = 224u) {
+                                std::uint32_t maximumEdge = 224u,
+                                const std::function<bool(std::uintptr_t)>& postOverride = {}) {
         if (!pdfRuntime_.PageSelectionActive() || pdfRuntime_.ThumbnailBatchBusy() || requestedPages.empty() ||
             !pdfRuntime_.Session() || shuttingDown_.load()) return;
         std::vector<std::uint32_t> pages;
@@ -38806,6 +39131,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (pages.empty()) return;
         if (pages.size() > 18u) pages.resize(18u);
+        if (!ArmOwnerCompletionTimer()) return;
         pdfRuntime_.SetThumbnailBatchBusy(true);
         const std::uint64_t generation = pdfRuntime_.Generation();
         const std::uint64_t operationGeneration = pdfRuntime_.GalleryGeneration();
@@ -38815,27 +39141,31 @@ void RefreshUiFeedbackTicker() {
         const auto session = pdfRuntime_.Session();
         const auto cancel = pdfRuntime_.GalleryCancel();
         ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
-            auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, pages,
-                                             session, cancel, maximumEdge]() {
-                fasticc::PrepareCurrentThreadCrashDiagnostics();
-                auto result = std::make_unique<PdfAsyncResult>();
-                result->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
-                result->generation = generation;
-                result->ticket = ticket;
-                result->operationGeneration = operationGeneration;
-                result->path = path;
-                if (!RenderPdfThumbnailBatchForCaller(session, pages, maximumEdge,
-                        result->thumbnails, &result->pageDescriptors, result->error, cancel)) {
-                    if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
+            result->generation = generation;
+            result->ticket = ticket;
+            result->operationGeneration = operationGeneration;
+            result->path = path;
+            auxiliaryThreads_.emplace_back([this, pages, session, cancel, maximumEdge, postOverride,
+                                             result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    if (!RenderPdfThumbnailBatchForCaller(session, pages, maximumEdge,
+                            result->thumbnails, &result->pageDescriptors, result->error, cancel)) {
+                        if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
+                    }
+                } catch (...) {
+                    result->error = L"PDF 缩略图批次执行失败";
+                    result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
                 }
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::ThumbnailBatch, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0,
-                                reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                PublishPdfOwnerResult(std::move(result), false, postOverride);
             });
         } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             if (operationGeneration == pdfRuntime_.GalleryGeneration()) pdfRuntime_.SetThumbnailBatchBusy(false);
         }
     }
@@ -39469,8 +39799,14 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void QueuePdfTextDocumentExtraction() {
+    void QueuePdfTextDocumentExtraction(
+        const std::function<bool(std::uintptr_t)>& postOverride = {}) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().path.empty() || pdfRuntime_.Document().PageCount() == 0u) return;
+        if (!ArmOwnerCompletionTimer()) {
+            pdfRuntime_.FailTextExtraction(L"无法启动文档文字读取结果通知");
+            UpdateToolbarState();
+            return;
+        }
         const auto textWork = pdfRuntime_.BeginTextExtraction();
         const auto cancel = textWork.cancel;
         const std::uint64_t generation = pdfRuntime_.Generation();
@@ -39479,37 +39815,42 @@ void RefreshUiFeedbackTicker() {
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::TextSearch, path, textGeneration);
         ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
-            auxiliaryThreads_.emplace_back([this, generation, textGeneration, ticket, path, cancel]() {
-                fasticc::PrepareCurrentThreadCrashDiagnostics();
-                fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
-                auto result = std::make_unique<PdfAsyncResult>();
-                result->kind = fasticc::PdfAsyncKind::TextSearch;
-                result->generation = generation;
-                result->ticket = ticket;
-                result->searchGeneration = textGeneration;
-                result->path = path;
-                if (!fasticc::ExtractPdfTextPages(
-                        path, result->textPages, result->error, cancel.get())) {
-                    result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
-                } else {
-                    for (const auto& pageText : result->textPages) {
-                        if (std::any_of(pageText.begin(), pageText.end(), [](wchar_t ch) {
-                                return std::iswspace(ch) == 0;
-                            })) {
-                            result->hasText = true;
-                            break;
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::TextSearch;
+            result->generation = generation;
+            result->ticket = ticket;
+            result->searchGeneration = textGeneration;
+            result->path = path;
+            auxiliaryThreads_.emplace_back([this, path, cancel, postOverride,
+                    result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Background);
+                    if (!fasticc::ExtractPdfTextPages(
+                            path, result->textPages, result->error, cancel.get())) {
+                        result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
+                    } else {
+                        for (const auto& pageText : result->textPages) {
+                            if (std::any_of(pageText.begin(), pageText.end(), [](wchar_t ch) {
+                                    return std::iswspace(ch) == 0;
+                                })) {
+                                result->hasText = true;
+                                break;
+                            }
                         }
+                        if (!result->hasText) result->error.clear();
                     }
-                    if (!result->hasText) result->error.clear();
+                } catch (...) {
+                    result->error = L"PDF 文本读取执行失败";
+                    result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
                 }
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::TextSearch, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0,
-                                reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                PublishPdfOwnerResult(std::move(result), false, postOverride);
             });
         } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             pdfRuntime_.FailTextExtraction(L"无法启动文档文字读取任务");
         }
         UpdateToolbarState();
@@ -39561,7 +39902,8 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void SubmitPdfSearch(int repeatDirection = 1) {
+    void SubmitPdfSearch(int repeatDirection = 1,
+        const std::function<bool(std::uintptr_t)>& postOverride = {}) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
             pdfRuntime_.Document().path.empty() || !pdfSearchEdit_) return;
         if (pdfRuntime_.SearchBusy()) return;
@@ -39577,6 +39919,11 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 PDF 搜索结果通知");
+            return;
+        }
+
         const auto searchWork = pdfRuntime_.BeginSearch(query);
         const auto cancel = searchWork.cancel;
         const std::uint64_t generation = pdfRuntime_.Generation();
@@ -39585,27 +39932,33 @@ void RefreshUiFeedbackTicker() {
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::TextSearch, path, searchGeneration);
         ReapAuxiliaryThreads();
+        pdfCompletionProducersInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
-            auxiliaryThreads_.emplace_back([this, generation, searchGeneration, ticket, path, query, cancel]() {
-                fasticc::PrepareCurrentThreadCrashDiagnostics();
-                fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
-                auto result = std::make_unique<PdfAsyncResult>();
-                result->kind = fasticc::PdfAsyncKind::TextSearch;
-                result->generation = generation;
-                result->ticket = ticket;
-                result->searchGeneration = searchGeneration;
-                result->path = path;
-                result->searchQuery = query;
-                if (!fasticc::SearchPdfTextLayer(path, query, result->searchReport, result->error, cancel.get())) {
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::TextSearch;
+            result->generation = generation;
+            result->ticket = ticket;
+            result->searchGeneration = searchGeneration;
+            result->path = path;
+            result->searchQuery = query;
+            auxiliaryThreads_.emplace_back([this, path, query, cancel, postOverride,
+                    result = std::move(result)]() mutable {
+                PdfCompletionProducerGuard producerGuard(pdfCompletionProducersInFlight_);
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
+                    if (!fasticc::SearchPdfTextLayer(
+                            path, query, result->searchReport, result->error, cancel.get())) {
+                        result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
+                    }
+                } catch (...) {
+                    result->error = L"PDF 搜索执行失败";
                     result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
                 }
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(
-                        fasticc::PdfAsyncKind::TextSearch, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0, reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                PublishPdfOwnerResult(std::move(result), false, postOverride);
             });
         } catch (...) {
+            pdfCompletionProducersInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             pdfRuntime_.CompleteSearch(searchGeneration, {}, L"无法启动 PDF 搜索任务", false);
         }
         UpdateToolbarState();
@@ -40182,11 +40535,7 @@ void RefreshUiFeedbackTicker() {
                             progress->operationGeneration = operationGeneration;
                             progress->path = path;
                             progress->completed = completed; progress->total = total;
-                            if (pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::PhotoshopSend, ticket, [this, &progress]() {
-                                        return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                            hwnd_, kMessagePdfReady, 1u,
-                                            reinterpret_cast<LPARAM>(progress.get()));
-                                    })) progress.release();
+                            PublishPdfOwnerResult(std::move(progress), true);
                         });
                     if (!rendered) {
                         result->cancelled = cancel && cancel->load(std::memory_order_relaxed);
@@ -40209,12 +40558,7 @@ void RefreshUiFeedbackTicker() {
                     if (!result->error.empty() || result->cancelled)
                         result->error += L"；暂存保留供检查：" + result->tempDirectory;
                 }
-                const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
-                    [this](std::uintptr_t id) {
-                        return PostMessageW(hwnd_, kMessagePdfReady, 2u, static_cast<LPARAM>(id)) != FALSE;
-                    });
-                if (publication.id == 0u)
-                    pdfPhotoshopTerminalFailure_.store(operationGeneration, std::memory_order_release);
+                PublishPdfOwnerResult(std::move(result));
                 pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
@@ -40345,23 +40689,14 @@ void RefreshUiFeedbackTicker() {
                             progress->path = path;
                             progress->completed = result->completed;
                             progress->total = result->total;
-                            if (pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::ExportPages, ticket, [this, &progress]() {
-                                        return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                            hwnd_, kMessagePdfReady, 1u,
-                                            reinterpret_cast<LPARAM>(progress.get()));
-                                    })) progress.release();
+                            PublishPdfOwnerResult(std::move(progress), true);
                         }
                     }
                 }
                 if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
                 for (const auto& output : result->outputPaths)
                     fasticc::AppendDiagnosticLogVerbose(L"PDF_EXPORT_COMMITTED", output);
-                const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
-                    [this](std::uintptr_t id) {
-                        return PostMessageW(hwnd_, kMessagePdfReady, 2u, static_cast<LPARAM>(id)) != FALSE;
-                    });
-                if (publication.id == 0u)
-                    pdfExportTerminalFailure_.store(operationGeneration, std::memory_order_release);
+                PublishPdfOwnerResult(std::move(result));
                 pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
@@ -40585,6 +40920,7 @@ void RefreshUiFeedbackTicker() {
         };
         std::unique_ptr<PdfAsyncResult, decltype(retireResult)> result(rawResult, retireResult);
         if (!result) return;
+        progressOnly = progressOnly || result->progressOnly;
         if (result->generation != pdfRuntime_.Generation() ||
             !pdfRuntime_.Async().CanCommit(result->kind, result->ticket) ||
             !pdfRuntime_.DocumentActive() ||
@@ -59636,9 +59972,12 @@ void StartCustomCompression() {
     }
 
     bool OwnerCompletionTransportActive() const noexcept {
-        return temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
+        return pdfCompletionProducersInFlight_.load(std::memory_order_acquire) != 0u ||
+            temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
             pdfRuntime_.PageBusy() || pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() ||
-            pdfPageTerminalFailure_.load(std::memory_order_acquire) != 0u || pdfExportMailbox_.PendingCount() != 0u ||
+            pdfRuntime_.ThumbnailBatchBusy() || pdfRuntime_.SearchBusy() ||
+            pdfPageTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+            pdfExportMailbox_.PendingCount() != 0u || PdfMailboxAdmissionFallbackPending() ||
             pdfFileActionsInFlight_.load(std::memory_order_acquire) != 0u ||
             aiPhotoshopMailbox_.PendingCount() != 0u || aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
             deletePhotoBusy_ || deletedAssetUndoBusy_ ||
@@ -59691,6 +60030,8 @@ void StartCustomCompression() {
         }
         while (auto result = pdfExportMailbox_.TakeOldest()) HandlePdfReady(result.release());
         HandlePdfPageTerminal(pdfPageTerminalFailure_.exchange(0u, std::memory_order_acq_rel));
+        for (auto& result : TakePdfMailboxAdmissionFallbacks())
+            if (result) HandlePdfReady(result.release());
         const auto failedPdfExport = pdfExportTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
         if (failedPdfExport != 0u && failedPdfExport == pdfRuntime_.ExportGeneration()) {
             pdfRuntime_.SetExportBusy(false);
@@ -65904,9 +66245,13 @@ private:
     fasticc::UiPayloadMailbox<TemporaryGroupExportAsyncResult> temporaryGroupExportMailbox_;
     fasticc::UiPayloadMailbox<PdfAsyncResult> pdfExportMailbox_;
     std::atomic<std::uint64_t> pdfPageTerminalFailure_{0u};
+    mutable std::mutex pdfMailboxAdmissionFallbackMutex_;
+    std::unique_ptr<PdfAsyncResult> pdfGalleryMailboxAdmissionFallback_;
+    std::unique_ptr<PdfAsyncResult> pdfTextMailboxAdmissionFallback_;
     std::atomic<std::uint64_t> pdfExportTerminalFailure_{0u};
     std::atomic<std::uint64_t> pdfPhotoshopTerminalFailure_{0u};
     std::atomic<unsigned> pdfFileActionsInFlight_{0u};
+    std::atomic<unsigned> pdfCompletionProducersInFlight_{0u};
     fasticc::UiPayloadMailbox<AiPhotoshopAsyncResult> aiPhotoshopMailbox_;
     std::atomic<unsigned> aiPhotoshopInFlight_{0u};
     std::atomic<std::uint64_t> aiPhotoshopTerminalFailure_{0u};

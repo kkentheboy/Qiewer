@@ -91,6 +91,10 @@
                 if (worker.joinable()) worker.join();
             }
             auxiliaryThreads_.clear();
+            while (auto result = pdfExportMailbox_.TakeOldest())
+                HandlePdfReady(result.release());
+            for (auto& result : TakePdfMailboxAdmissionFallbacks())
+                if (result) HandlePdfReady(result.release());
         };
 
         wchar_t renderEventName[512]{};
@@ -108,6 +112,14 @@
             if (!renderStartedEvent) return false;
             return WaitForSingleObject(renderStartedEvent, 5000u) == WAIT_OBJECT_0;
         };
+        const auto waitForPdfMailboxAfter = [&](std::size_t baseline, ULONGLONG timeoutMs = 15000u) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (pdfExportMailbox_.PendingCount() <= baseline && GetTickCount64() < deadline)
+                Sleep(10u);
+            return pdfExportMailbox_.PendingCount() > baseline;
+        };
+        const auto pdfPostFailed = [](std::uintptr_t) { return false; };
+        const auto pdfPostQueuedButNotDispatched = [](std::uintptr_t) { return true; };
 
         // Run the same ViewerApp production caller seam on an auxiliary thread,
         // then cancel its owning token while the backend request is executing.
@@ -195,6 +207,159 @@
                     std::chrono::steady_clock::now() - galleryCancelAt).count()));
         pdfRuntime_.SetPageSelectionActive(galleryBefore);
 
+        // The owner timer, rather than a worker-side terminal scalar, consumes
+        // a retained gallery result after PostMessage reports failure.
+        retireExistingPdfJobs();
+        pdfRuntime_.SetPageSelectionActive(true);
+        pdfRuntime_.SetThumbnailBatchBusy(false);
+        pdfRuntime_.ResetGalleryCancel();
+        ClearPdfThumbnailCache();
+        const auto failedGalleryPage = pdfRuntime_.PageIndex();
+        if (renderStartedEvent) ResetEvent(renderStartedEvent);
+        const auto failedGalleryMailboxBefore = pdfExportMailbox_.PendingCount();
+        QueuePdfThumbnailBatch({failedGalleryPage}, 1920u, pdfPostFailed);
+        const bool failedGalleryEntered = pdfRuntime_.ThumbnailBatchBusy() && waitForRenderStart();
+        const bool failedGalleryRetained = failedGalleryEntered &&
+            waitForPdfMailboxAfter(failedGalleryMailboxBefore);
+        check(failedGalleryRetained && pdfRuntime_.ThumbnailBatchBusy() &&
+                !PdfMailboxAdmissionFallbackPending(),
+            L"gallery failed post retains result without a scalar terminal notification");
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.ThumbnailBatchBusy() &&
+                pdfExportMailbox_.PendingCount() == failedGalleryMailboxBefore,
+            L"owner timer consumes the failed-post gallery result and clears its exact busy state");
+
+        // Cancellation may clear gallery busy state before its producer has
+        // finished the failed-post handoff. Keep the owner timer alive until
+        // that producer has published and the stale result has been consumed.
+        retireExistingPdfJobs();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
+        pdfRuntime_.ResetGalleryCancel();
+        ClearPdfThumbnailCache();
+        HANDLE galleryPostEntered = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE releaseGalleryPost = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const auto canceledGalleryMailboxBefore = pdfExportMailbox_.PendingCount();
+        if (galleryPostEntered && releaseGalleryPost) {
+            QueuePdfThumbnailBatch({failedGalleryPage}, 1920u,
+                [galleryPostEntered, releaseGalleryPost](std::uintptr_t) {
+                    SetEvent(galleryPostEntered);
+                    WaitForSingleObject(releaseGalleryPost, 15000u);
+                    return false;
+                });
+            const bool galleryPostHeld = WaitForSingleObject(galleryPostEntered, 15000u) == WAIT_OBJECT_0;
+            if (galleryPostHeld) {
+                const auto canceledGalleryToken = pdfRuntime_.GalleryCancel();
+                pdfRuntime_.CancelGalleryOperation();
+                pdfRuntime_.AdvanceGalleryGeneration();
+                pdfRuntime_.SetThumbnailBatchBusy(false);
+                const bool producerInFlight =
+                    pdfCompletionProducersInFlight_.load(std::memory_order_acquire) != 0u;
+                const bool timerPredicateActive = producerInFlight &&
+                    ownerCompletionTimerArmed_ && OwnerCompletionTransportActive();
+                check(canceledGalleryToken && canceledGalleryToken->load(std::memory_order_acquire) &&
+                        !pdfRuntime_.ThumbnailBatchBusy() && producerInFlight && timerPredicateActive,
+                    L"canceled gallery keeps the owner timer active while its producer is unfinished");
+            } else {
+                check(false, L"canceled gallery producer reached the held failed-post seam");
+            }
+            SetEvent(releaseGalleryPost);
+            const bool canceledGalleryRetained = galleryPostHeld &&
+                waitForPdfMailboxAfter(canceledGalleryMailboxBefore);
+            for (std::thread& worker : auxiliaryThreads_) {
+                if (worker.joinable()) worker.join();
+            }
+            auxiliaryThreads_.clear();
+            MaintainOwnerCompletions();
+            check(canceledGalleryRetained && !pdfRuntime_.ThumbnailBatchBusy() &&
+                    pdfExportMailbox_.PendingCount() == canceledGalleryMailboxBefore &&
+                    !PdfMailboxAdmissionFallbackPending() &&
+                    pdfCompletionProducersInFlight_.load(std::memory_order_acquire) == 0u,
+                L"owner timer consumes a canceled gallery producer's late failed-post result");
+        } else {
+            check(false, L"canceled gallery timer regression created its handoff events");
+            if (releaseGalleryPost) SetEvent(releaseGalleryPost);
+        }
+        if (galleryPostEntered) CloseHandle(galleryPostEntered);
+        if (releaseGalleryPost) CloseHandle(releaseGalleryPost);
+
+        // The same production entry remains usable after that failed handoff.
+        pdfRuntime_.ResetGalleryCancel();
+        ClearPdfThumbnailCache();
+        if (renderStartedEvent) ResetEvent(renderStartedEvent);
+        const auto retryGalleryMailboxBefore = pdfExportMailbox_.PendingCount();
+        QueuePdfThumbnailBatch({failedGalleryPage}, 1920u, pdfPostQueuedButNotDispatched);
+        // The production backend may reuse a cached page raster without
+        // signaling a new render-start event. Admission and the retained owner
+        // result are the behavior under test for this successful-post retry.
+        const bool retryGalleryQueued = pdfRuntime_.ThumbnailBatchBusy();
+        const bool retryGalleryRetained = retryGalleryQueued &&
+            waitForPdfMailboxAfter(retryGalleryMailboxBefore);
+        MaintainOwnerCompletions();
+        check(retryGalleryRetained && !pdfRuntime_.ThumbnailBatchBusy() &&
+                pdfExportMailbox_.PendingCount() == retryGalleryMailboxBefore,
+            L"gallery retry completes when a successful post is never dispatched");
+
+        // An older gallery ticket and a current ticket with a mismatched path
+        // cannot finish the newer operation. Only the exact current result can.
+        pdfRuntime_.SetThumbnailBatchBusy(true);
+        const auto oldGalleryGeneration = pdfRuntime_.GalleryGeneration();
+        const auto oldGalleryTicket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ThumbnailBatch, pdfRuntime_.Document().path, oldGalleryGeneration);
+        pdfRuntime_.CancelGalleryOperation();
+        pdfRuntime_.AdvanceGalleryGeneration();
+        pdfRuntime_.ResetGalleryCancel();
+        const auto currentGalleryGeneration = pdfRuntime_.GalleryGeneration();
+        const auto currentGalleryTicket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ThumbnailBatch, pdfRuntime_.Document().path, currentGalleryGeneration);
+        auto staleGallery = std::make_unique<PdfAsyncResult>();
+        staleGallery->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
+        staleGallery->generation = pdfRuntime_.Generation();
+        staleGallery->operationGeneration = oldGalleryGeneration;
+        staleGallery->ticket = oldGalleryTicket;
+        staleGallery->path = pdfRuntime_.Document().path;
+        PublishPdfOwnerResult(std::move(staleGallery), false, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.ThumbnailBatchBusy(), L"stale gallery result preserves the newer busy request");
+        auto wrongPathGallery = std::make_unique<PdfAsyncResult>();
+        wrongPathGallery->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
+        wrongPathGallery->generation = pdfRuntime_.Generation();
+        wrongPathGallery->operationGeneration = currentGalleryGeneration;
+        wrongPathGallery->ticket = currentGalleryTicket;
+        wrongPathGallery->path = pdfRuntime_.Document().path + L".stale";
+        PublishPdfOwnerResult(std::move(wrongPathGallery), false, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.ThumbnailBatchBusy(), L"gallery path mismatch preserves the newer busy request");
+        const auto sameGenerationOldTicket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ThumbnailBatch, pdfRuntime_.Document().path,
+            currentGalleryGeneration);
+        check(pdfRuntime_.Async().CanCommit(fasticc::PdfAsyncKind::ThumbnailBatch,
+                sameGenerationOldTicket),
+            L"old gallery admission ticket starts current within its reused operation generation");
+        auto staleAdmissionFallback = std::make_unique<PdfAsyncResult>();
+        staleAdmissionFallback->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
+        staleAdmissionFallback->generation = pdfRuntime_.Generation();
+        staleAdmissionFallback->operationGeneration = currentGalleryGeneration;
+        staleAdmissionFallback->ticket = sameGenerationOldTicket;
+        staleAdmissionFallback->path = pdfRuntime_.Document().path;
+        RetainPdfMailboxAdmissionFallback(std::move(staleAdmissionFallback));
+        const auto sameGenerationCurrentTicket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::ThumbnailBatch, pdfRuntime_.Document().path,
+            currentGalleryGeneration);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.ThumbnailBatchBusy(),
+            L"same gallery operation generation with an older ticket preserves the newer busy request");
+        auto currentGallery = std::make_unique<PdfAsyncResult>();
+        currentGallery->kind = fasticc::PdfAsyncKind::ThumbnailBatch;
+        currentGallery->generation = pdfRuntime_.Generation();
+        currentGallery->operationGeneration = currentGalleryGeneration;
+        currentGallery->ticket = sameGenerationCurrentTicket;
+        currentGallery->path = pdfRuntime_.Document().path;
+        currentGallery->cancelled = true;
+        RetainPdfMailboxAdmissionFallback(std::move(currentGallery));
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.ThumbnailBatchBusy(), L"current gallery result retires the exact request");
+        pdfRuntime_.SetPageSelectionActive(galleryBefore);
+
         retireExistingPdfJobs();
         if (renderStartedEvent) ResetEvent(renderStartedEvent);
         const int engineBefore = settings_.ocrEngine;
@@ -219,6 +384,162 @@
             L"realOcrCancel latencyMs=" + std::to_wstring(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - realOcrCancelAt).count()));
+
+        // Exercise the real extraction and search producers with a failed post.
+        // Their exact results stay in the shared PDF mailbox until the existing
+        // UI owner timer consumes them, with no worker-side terminal message.
+        const auto savedTextPages = pdfRuntime_.TextPages();
+        const bool savedHasText = pdfRuntime_.HasText();
+        const std::wstring savedTextStatusError = pdfRuntime_.TextStatusError();
+        const std::wstring savedSearchQuery = pdfRuntime_.SearchQuery();
+        const auto savedSearchReport = pdfRuntime_.SearchReport();
+        const auto savedSearchMatchIndex = pdfRuntime_.CurrentSearchMatchIndex();
+        const bool savedSearchPanel = pdfRuntime_.SearchPanelActive();
+        const bool savedPageSelection = pdfRuntime_.PageSelectionActive();
+        pdfRuntime_.SetPageSelectionActive(false);
+        if (pdfRuntime_.SearchBusy()) {
+            pdfRuntime_.CancelTextSearch();
+            pdfRuntime_.Async().Cancel(fasticc::PdfAsyncKind::TextSearch);
+        }
+        retireExistingPdfJobs();
+        const auto extractionMailboxBefore = pdfExportMailbox_.PendingCount();
+        QueuePdfTextDocumentExtraction(pdfPostFailed);
+        const bool extractionRetained = pdfRuntime_.SearchBusy() &&
+            waitForPdfMailboxAfter(extractionMailboxBefore);
+        check(extractionRetained && !PdfMailboxAdmissionFallbackPending(),
+            L"PDF text extraction failed post retains the result without a scalar terminal");
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.SearchBusy() &&
+                pdfExportMailbox_.PendingCount() == extractionMailboxBefore,
+            L"owner timer settles the retained PDF text extraction");
+
+        const std::wstring failedSearchQuery = L"QIEWER_DELIVERY_FAILED_POST_QUERY_20261029";
+        const std::wstring retrySearchQuery = L"QIEWER_DELIVERY_RETRY_QUERY_20261029";
+        pdfRuntime_.SetSearchPanelActive(true);
+        const bool searchControlReady = pdfSearchEdit_ && IsWindow(pdfSearchEdit_);
+        check(searchControlReady, L"PDF search control is available for the production caller probe");
+        if (searchControlReady) {
+            SetWindowTextW(pdfSearchEdit_, failedSearchQuery.c_str());
+            const auto failedSearchMailboxBefore = pdfExportMailbox_.PendingCount();
+            SubmitPdfSearch(1, pdfPostFailed);
+            const bool failedSearchRetained = pdfRuntime_.SearchBusy() &&
+                waitForPdfMailboxAfter(failedSearchMailboxBefore);
+            check(failedSearchRetained && !PdfMailboxAdmissionFallbackPending(),
+                L"PDF search failed post retains the result without a scalar terminal");
+            MaintainOwnerCompletions();
+            check(!pdfRuntime_.SearchBusy() && pdfRuntime_.SearchQuery() == failedSearchQuery &&
+                    pdfExportMailbox_.PendingCount() == failedSearchMailboxBefore,
+                L"owner timer settles the failed-post PDF search");
+
+            // A later search can start and finish even if its success message is
+            // accepted by PostMessage but never dispatched before the timer tick.
+            SetWindowTextW(pdfSearchEdit_, retrySearchQuery.c_str());
+            const auto retrySearchMailboxBefore = pdfExportMailbox_.PendingCount();
+            SubmitPdfSearch(1, pdfPostQueuedButNotDispatched);
+            const bool retrySearchRetained = pdfRuntime_.SearchBusy() &&
+                waitForPdfMailboxAfter(retrySearchMailboxBefore);
+            MaintainOwnerCompletions();
+            check(retrySearchRetained && !pdfRuntime_.SearchBusy() &&
+                    pdfRuntime_.SearchQuery() == retrySearchQuery &&
+                    pdfExportMailbox_.PendingCount() == retrySearchMailboxBefore,
+                L"PDF search retry settles a successful but undispatched mailbox result");
+        }
+
+        // Complete a stale result and a wrong-path result while a newer search
+        // is busy. Neither may clear it; the exact current ticket does.
+        const auto staleSearchWork = pdfRuntime_.BeginSearch(L"stale-search");
+        const auto staleSearchTicket = BeginPdfAsyncOperation(fasticc::PdfAsyncKind::TextSearch,
+            pdfRuntime_.Document().path, staleSearchWork.searchGeneration);
+        const auto currentSearchWork = pdfRuntime_.BeginSearch(L"current-search");
+        const auto currentSearchTicket = BeginPdfAsyncOperation(fasticc::PdfAsyncKind::TextSearch,
+            pdfRuntime_.Document().path, currentSearchWork.searchGeneration);
+        const auto currentSearchPath = pdfRuntime_.Document().path;
+        const auto makeSearchResult = [&](const fasticc::UiAsyncTicket& ticket,
+                std::uint64_t searchGeneration, std::wstring path) {
+            auto result = std::make_unique<PdfAsyncResult>();
+            result->kind = fasticc::PdfAsyncKind::TextSearch;
+            result->generation = pdfRuntime_.Generation();
+            result->ticket = ticket;
+            result->searchGeneration = searchGeneration;
+            result->path = std::move(path);
+            result->searchQuery = L"current-search";
+            result->cancelled = true;
+            return result;
+        };
+        PublishPdfOwnerResult(makeSearchResult(staleSearchTicket,
+            staleSearchWork.searchGeneration, currentSearchPath), false, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.SearchBusy(), L"stale PDF search result preserves a newer busy request");
+        PublishPdfOwnerResult(makeSearchResult(currentSearchTicket,
+            currentSearchWork.searchGeneration, currentSearchPath + L".stale"), false, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.SearchBusy(), L"PDF search path mismatch preserves the current request");
+        PublishPdfOwnerResult(makeSearchResult(currentSearchTicket,
+            currentSearchWork.searchGeneration, currentSearchPath), false, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(!pdfRuntime_.SearchBusy(), L"current PDF search ticket retires its exact request");
+
+        // Restore the controlled Viewer’s pre-probe PDF text/search state.
+        const auto restoreTextWork = pdfRuntime_.BeginTextExtraction();
+        pdfRuntime_.CompleteTextExtraction(restoreTextWork.searchGeneration, savedTextPages,
+            savedHasText, savedTextStatusError, false);
+        const auto restoreSearchWork = pdfRuntime_.BeginSearch(savedSearchQuery);
+        pdfRuntime_.CompleteSearch(restoreSearchWork.searchGeneration, savedSearchReport,
+            savedTextStatusError, false);
+        if (savedSearchMatchIndex) {
+            for (std::size_t index = 0u; index < *savedSearchMatchIndex; ++index)
+                pdfRuntime_.MoveSearchMatch(1);
+        }
+        pdfRuntime_.SetSearchPanelActive(savedSearchPanel);
+        pdfRuntime_.SetPageSelectionActive(savedPageSelection);
+        pdfRuntime_.Async().Cancel(fasticc::PdfAsyncKind::TextSearch);
+        if (searchControlReady) SetWindowTextW(pdfSearchEdit_, savedSearchQuery.c_str());
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+
+        // Timer consumption must preserve progress-only semantics stored in
+        // the payload; otherwise it could incorrectly retire a live send/export.
+        const auto photoshopGeneration = pdfRuntime_.AdvancePhotoshopGeneration();
+        const auto photoshopTicket = BeginPdfAsyncOperation(fasticc::PdfAsyncKind::PhotoshopSend,
+            pdfRuntime_.Document().path, photoshopGeneration);
+        pdfRuntime_.SetPhotoshopBusy(true);
+        auto photoshopProgress = std::make_unique<PdfAsyncResult>();
+        photoshopProgress->kind = fasticc::PdfAsyncKind::PhotoshopSend;
+        photoshopProgress->generation = pdfRuntime_.Generation();
+        photoshopProgress->operationGeneration = photoshopGeneration;
+        photoshopProgress->ticket = photoshopTicket;
+        photoshopProgress->path = pdfRuntime_.Document().path;
+        photoshopProgress->completed = 1u;
+        photoshopProgress->total = 2u;
+        PublishPdfOwnerResult(std::move(photoshopProgress), true, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.PhotoshopBusy() && pdfRuntime_.PhotoshopCompleted() == 1u &&
+                pdfRuntime_.PhotoshopTotal() == 2u,
+            L"timer preserves PDF Photoshop progress without ending the live operation");
+        pdfRuntime_.SetPhotoshopBusy(false);
+        pdfRuntime_.Async().Cancel(fasticc::PdfAsyncKind::PhotoshopSend);
+
+        const auto exportGeneration = pdfRuntime_.AdvanceExportGeneration();
+        const auto exportTicket = BeginPdfAsyncOperation(fasticc::PdfAsyncKind::ExportPages,
+            pdfRuntime_.Document().path, exportGeneration);
+        pdfRuntime_.SetExportBusy(true);
+        auto exportProgress = std::make_unique<PdfAsyncResult>();
+        exportProgress->kind = fasticc::PdfAsyncKind::ExportPages;
+        exportProgress->generation = pdfRuntime_.Generation();
+        exportProgress->operationGeneration = exportGeneration;
+        exportProgress->ticket = exportTicket;
+        exportProgress->path = pdfRuntime_.Document().path;
+        exportProgress->completed = 1u;
+        exportProgress->total = 2u;
+        PublishPdfOwnerResult(std::move(exportProgress), true, pdfPostFailed);
+        MaintainOwnerCompletions();
+        check(pdfRuntime_.ExportBusy() && pdfRuntime_.ExportCompleted() == 1u &&
+                pdfRuntime_.ExportTotal() == 2u,
+            L"timer preserves PDF export progress without ending the live operation");
+        pdfRuntime_.SetExportBusy(false);
+        pdfRuntime_.Async().Cancel(fasticc::PdfAsyncKind::ExportPages);
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+
         // Fail the first result post at the production transport boundary. The
         // existing owner timer must consume it and launch the queued real page.
         retireExistingPdfJobs();
@@ -304,9 +625,11 @@
         return failures;
     }
 
-    LRESULT RunControlledPdfShutdownProbe(bool queuedOpen = false) {
+    LRESULT RunControlledPdfShutdownProbe(unsigned mode = 0u) {
         if (!ControlledGuiValidationMode() || !pdfRuntime_.DocumentActive() ||
             !pdfRuntime_.Session() || pdfRuntime_.Document().PageCount() == 0u) return -1;
+        const bool queuedOpen = mode == 1u;
+        const bool queuedResultClose = mode == 2u;
         wchar_t renderEventName[512]{};
         const DWORD renderEventNameLength = GetEnvironmentVariableW(
             queuedOpen ? L"QIEWER_PDF_TEST_OPEN_POSTED_EVENT" :
@@ -343,6 +666,10 @@
                 if (worker.joinable()) worker.join();
             }
             auxiliaryThreads_.clear();
+            while (auto result = pdfExportMailbox_.TakeOldest())
+                HandlePdfReady(result.release());
+            for (auto& result : TakePdfMailboxAdmissionFallbacks())
+                if (result) HandlePdfReady(result.release());
         };
         retireExistingPdfJobs();
         if (!ResetEvent(renderStartedEvent)) {
@@ -379,11 +706,23 @@
         ClearPdfThumbnailCache();
         const std::uint32_t page = std::min<std::uint32_t>(
             pdfRuntime_.PageIndex(), pdfRuntime_.Document().PageCount() - 1u);
+        const auto mailboxBaseline = pdfExportMailbox_.PendingCount();
         QueuePdfThumbnailBatch(std::vector<std::uint32_t>{page}, 2048u);
-        const bool queued = pdfRuntime_.ThumbnailBatchBusy();
+        if (queuedResultClose) {
+            const ULONGLONG completionDeadline = GetTickCount64() + 15000u;
+            while (pdfExportMailbox_.PendingCount() <= mailboxBaseline &&
+                    GetTickCount64() < completionDeadline) {
+                Sleep(10u);
+            }
+        }
+        const auto pending = pdfExportMailbox_.PendingCount();
+        const bool queued = pdfRuntime_.ThumbnailBatchBusy() &&
+            (!queuedResultClose || pending > mailboxBaseline);
         CloseHandle(renderStartedEvent);
         fasticc::AppendDiagnosticLog(L"PDF_SHUTDOWN_TEST",
             L"queued=" + std::to_wstring(queued ? 1 : 0) +
+            L" pending=" + std::to_wstring(pending) +
+            L" phase=" + std::to_wstring(queuedResultClose ? 2u : 0u) +
             L" page=" + std::to_wstring(page) + L" edge=2048");
         return queued ? 0 : 1;
     }

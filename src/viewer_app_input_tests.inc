@@ -1167,6 +1167,92 @@
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupRect_ = D2D1::RectF();
         modeGuidanceTriggerRect_ = D2D1::RectF();
+        // The editor shares WorkspaceMode::Normal with browse. Exercise the
+        // actual wheel and direct-jump paths without the command-entry sink,
+        // and verify they cannot detach its source or consume dirty state.
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            const bool priorCapture = controlledInputCapture_;
+            const auto priorPresentation = editorPresentation_;
+            const int priorWheelBehavior = settings_.wheelBehavior;
+            const bool priorMatchesSource = currentImageMatchesSource_;
+            const bool priorFit = fitMode_;
+            const float priorZoom = actualZoom_;
+            const float priorZoomTarget = zoomTarget_;
+            const float priorPanX = panX_;
+            const float priorPanY = panY_;
+            const auto sourceImage = currentImage_;
+            const auto sourceIdentity = QueryFileIdentity(a, fasticc::FileIdentityQuerySite::Other);
+            check(!editWorkspaceRuntime_.Active() && sourceIdentity.valid,
+                L"editor navigation regression has an inactive owner and real source identity");
+            controlledInputCapture_ = false;
+            settings_.wheelBehavior = 1;
+            for (const auto presentation : {EditorPresentation::FullEditor, EditorPresentation::QuickOverlay}) {
+                const bool began = editWorkspaceRuntime_.BeginWorkspace(sourceImage, a, sourceIdentity);
+                check(began, L"editor navigation regression begins the existing workspace owner");
+                if (!began) continue;
+                editorPresentation_ = presentation;
+                LayoutToolbarButtons();
+                for (const bool edited : {false, true}) {
+                    if (edited) {
+                        editWorkspaceRuntime_.Session().State().color.invert = true;
+                        editWorkspaceRuntime_.Session().Checkpoint(L"navigation regression edit");
+                    }
+                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    const bool beforeDirty = dirty_;
+                    const auto beforeVersion = editWorkspaceRuntime_.Session().StateVersion();
+                    const auto beforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+                    const auto beforeGeneration = imageLoad_.CurrentGeneration();
+                    StopSmoothZoomTicker();
+                    zoomAnimating_ = false;
+                    zoomEaseInOut_ = false;
+                    fitMode_ = false;
+                    actualZoom_ = zoomTarget_ = 1.0f;
+                    panX_ = panY_ = 0.0f;
+                    const RECT canvas = ImageCanvasRect();
+                    POINT point{(canvas.left + canvas.right) / 2, (canvas.top + canvas.bottom) / 2};
+                    ClientToScreen(hwnd_, &point);
+                    normalWheelRemainder_ = 0;
+                    SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                        MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)), MAKELPARAM(point.x, point.y));
+                    check(zoomAnimating_ && std::fabs(zoomTarget_ - 1.0f) > 0.0001f,
+                        L"editor wheel keeps zoom input even when browse wheel preference selects navigation");
+                    FinishSmoothZoomImmediately();
+                    check(!zoomAnimating_ && std::fabs(actualZoom_ - 1.0f) > 0.0001f,
+                        L"editor wheel zoom completes through the existing viewport owner");
+                    NavigateTo(1u);
+                    OpenResolvedPath(b);
+                    check(currentIndex_ == 0u && SamePath(CurrentSourcePath(), a) &&
+                        SamePath(editWorkspaceRuntime_.SourcePath(), a) &&
+                        editWorkspaceRuntime_.Active() && currentImage_ == sourceImage &&
+                        imageLoad_.CurrentGeneration() == beforeGeneration && dirty_ == beforeDirty &&
+                        editWorkspaceRuntime_.Session().StateVersion() == beforeVersion &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNode,
+                        L"editor wheel, direct navigation and Open preserve source, Session, history and dirty state");
+                }
+                editWorkspaceRuntime_.Session().Reset();
+                editWorkspaceRuntime_.ResetWorkspace();
+                check(CurrentOperationGate().CanNavigate().allowed &&
+                    CurrentOperationGate().CanReplaceSource().allowed,
+                    L"workspace owner release restores ordinary browse and source admission");
+            }
+            controlledInputCapture_ = priorCapture;
+            editorPresentation_ = priorPresentation;
+            settings_.wheelBehavior = priorWheelBehavior;
+            currentImageMatchesSource_ = priorMatchesSource;
+            StopSmoothZoomTicker();
+            zoomAnimating_ = false;
+            zoomEaseInOut_ = false;
+            fitMode_ = priorFit;
+            actualZoom_ = priorZoom;
+            zoomTarget_ = priorZoomTarget;
+            panX_ = priorPanX;
+            panY_ = priorPanY;
+            normalWheelRemainder_ = 0;
+            dirty_ = false;
+            LayoutToolbarButtons();
+        }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.
         normal();

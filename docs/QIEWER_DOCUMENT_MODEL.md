@@ -58,6 +58,22 @@ encoded input. Delivery checks the captured document, source context and state
 version before replacing clipboard contents. Copy preparation creates no history
 entry, dirty transition or save authority.
 
+Single-image raster OCR follows the same immutable-input rule when a
+`DocumentSession` is active: it captures the existing recipe and Session state,
+using read-only Session access so capture does not advance the state version,
+verifies a file-backed source identity around full-source decode, then replays
+the recipe and `RenderEditSession` before region cropping or OCR encoding.
+Session-backed OCR cannot use the small-image original-path shortcut or fall
+back to unedited pixels when replay fails. Its completion checks the captured
+document, source context, preview generation, Session state version and recipe
+revision; full-image cache identity includes those Session revisions so a later
+redaction or edit cannot reuse prior text. The OCR owner keeps request,
+cancellation and overlay lifecycle; OCR does not mutate Session history, dirty
+state or revision. When only the legacy recipe adapter is active, OCR replays
+that recipe from the captured source and keys cached text by its recipe
+revision; the original-path shortcut is reserved for inputs with no pending
+Session or recipe edits.
+
 If closing denies file-commit admission after encoding, the save caller retires
 only its identity-proven uncommitted stage. A replacement object at that pathname
 is retained; the closed admission never permits publication or source overwrite.

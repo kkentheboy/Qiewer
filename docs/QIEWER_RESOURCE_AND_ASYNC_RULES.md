@@ -215,7 +215,10 @@ the existing bounded 8 ms polling and makes no FIFO or performance claim. Caller
 retain running cancellation, final currentness, submitted file-transaction
 responsibility, mailbox/terminal cleanup and shutdown join. Compression does not
 initialize COM/WIC after failed admission. WebP external-editor preparation still
-decodes before admission; OCR serializes only regional full-source replay. The
+decodes before admission; OCR uses its existing regional lane for full-source
+replay of either a region or a captured DocumentSession, including whole-image
+recognition after an unsaved edit. Unedited whole-image input keeps its fast
+path. Failed or cancelled Session replay never authorizes unedited pixels. The
 controlled UI-message wait is separate and is not routed through this primitive.
 Controlled production measurements may attach a request-scoped admission
 observation (lane, thread id, wait duration, CPU time and cycle endpoints). The
@@ -738,6 +741,26 @@ failure or worker exception records the exact page-request generation for UI-own
 terminal retirement; a stale terminal cannot clear a newer busy request. Shutdown
 stops the timer, cancels/joins producers and closes this same mailbox.
 
+Gallery batches, PDF text extraction and search results use the same retained
+mailbox and existing owner timer. A failed PostMessage leaves the full
+`PdfAsyncResult` in that mailbox; if a successful notification is never
+dispatched, the timer still takes the mailbox id and runs the normal handler.
+That handler checks the original async ticket, document generation, exact path
+and gallery/search operation generation before changing busy or result state.
+If mailbox admission itself fails, the existing owner keeps the exact result in
+its bounded gallery/text fallback slot; the ticket remains available for the
+same final currentness check. Gallery's operation generation can span multiple
+thumbnail batches, so the fallback retains the unique async ticket as well.
+Gallery, extraction and search producers also hold an execution-only in-flight
+count through result publication, keeping the owner timer active after
+cancellation clears busy state until any late or stale result is consumed; this
+count does not own request identity or generation.
+Photoshop/export progress uses this mailbox too, with progress-only intent stored
+in the result payload so message dispatch, timer draining and close draining all
+preserve the distinction from a terminal result. After auxiliary producers join,
+shutdown closes and drains the PDF mailbox through the UI owner before backend
+and COM teardown. These transports do not own PDF request or generation state.
+
 The in-process document executor checks an owning probe before enqueueing work.
 An already-cancelled caller returns without competing with the document owner or
 waiting for an unrelated queued operation. Once admitted, cancellation continues
@@ -776,12 +799,17 @@ same `ViewerApp` seams used by their asynchronous handlers. Those seams copy
 the `PdfSessionRuntime` tokens into owning probes. The independent controlled
 PDF caller entry (message 6) waits for a render-start event from the real
 in-process or worker backend before cancelling each seam, and records elapsed
-time plus the production caller references. It then delivers a stale-ticket
-page result into the real `HandlePdfReady` handler and checks that the current
-image pointer, page and presentation epoch remain unchanged. The PNG Stage 3
-entry has no PDF branch or PDF skip. A second controlled entry (message 7)
-queues an uncached, large-edge gallery request and leaves it active while the
-real Viewer window receives `WM_CLOSE`; the close path must cancel and join it.
+time plus the production caller references. It then exercises failed posts and
+undispatched results for gallery, text extraction and search through the real
+Viewer handlers and owner timer, including retry and stale ticket/path checks;
+progress-only drain must leave Photoshop/export busy. It also delivers a
+stale-ticket page result and checks that the current image pointer, page and
+presentation epoch remain unchanged. The PNG Stage 3 entry has no PDF branch or
+PDF skip. The existing controlled entry (message 7, mode 0) retains its active
+work-then-close cancellation check. Its mode 2 queues an uncached, large-edge
+gallery request and waits until the result is retained after successful posting
+while the UI dispatcher is occupied, then allows the real Viewer window to
+receive `WM_CLOSE`; the close path must join producers and drain the result.
 
 `tools/pdf_worker_facade_test.cpp` exercises this lifecycle against both the
 worker and in-process backends: thumbnail-batch cancellation, single-page
