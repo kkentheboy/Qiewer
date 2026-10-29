@@ -178,7 +178,9 @@ raster_files = '\n'.join(read(rel) for rel in (
     'src/png_structure.cpp', 'src/png_quantizer.cpp', 'src/png_perceptual.cpp'))
 for token in ('QiewerDocument', 'OpenImageIO', 'PhotoshopAPI', 'model_worker', 'pdf_worker'):
     need(15, token not in raster_files, f'ordinary JPG/PNG raster path depends on {token}')
-need(15, 'DecodeJpegFast' in raster_files and 'L".jpg"' in raster_files and 'L".png"' in raster_files,
+format_catalogue = read('external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h')
+need(15, 'DecodeJpegFast' in raster_files and 'FormatFeature::JpegFamily' in raster_files and
+     'FormatFeature::Editable' in raster_files and 'L".jpg"' in format_catalogue and 'L".png"' in format_catalogue,
      'direct JPG/PNG raster routing evidence missing')
 
 # 16. One Color Contract: source -> working sRGB -> optional display-prepared monitor bytes.

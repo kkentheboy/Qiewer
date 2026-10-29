@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,7 +219,7 @@ assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' not in MAIN
 assert 'kAutoOptimizeMaximumPixels = 30ull * 1000ull * 1000ull' in MAIN
 assert 'bool CurrentAutoOptimizeEligible(std::wstring* reason = nullptr) const' in MAIN
 eligibility = body('bool CurrentAutoOptimizeEligible(', 'void BeginEditWorkspacePresentationBarrier()')
-for token in ('L".jpg"', 'L".jpeg"', 'L".png"', 'kAutoOptimizeMaximumPixels',
+for token in ('fasticc::IsJpegFamilyExtension(extension)', 'L".png"', 'kAutoOptimizeMaximumPixels',
               'L"自动优化仅支持 JPG/PNG 图片"', 'L"自动优化仅支持 30MP 以内的 JPG/PNG 图片（当前 "'):
     assert token in eligibility, token
 select_tool = body('void SelectEditTool(', 'void ClearEditBrowseFrameSnapshot()')

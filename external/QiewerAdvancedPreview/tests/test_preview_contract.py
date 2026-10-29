@@ -49,6 +49,12 @@ for token in ['L".svg"', 'L".exr"', 'L".hdr"',
               'L".stl"', 'L".glb"', 'L".gltf"']:
     check(token in catalogue, f'Format catalogue missing {token}')
 check('L".pdf"' not in catalogue, 'PDF must remain under the document route authority')
+check('L".apng"' not in catalogue, 'APNG must not be added to generic browse support')
+for ext in ['jpg', 'jpeg', 'jpe', 'jfif']:
+    jpeg_entry = re.search(
+        rf'\{{L"\.{ext}",\s*FormatRoute::HostRaster,([^}}]+)\}}', catalogue)
+    check(jpeg_entry is not None and 'FormatFeature::JpegFamily' in jpeg_entry.group(1),
+          f'.{ext} must share the catalogue JPEG-family capability')
 svg_entry=catalogue[catalogue.index('L".svg"'):catalogue.index('L".psd"')]
 check('FormatRoute::HostRaster' in svg_entry and
       'FormatFeature::SequenceCandidate' not in svg_entry and
@@ -62,9 +68,12 @@ for ext in ['L".fbx"', 'L".obj"', 'L".stl"', 'L".glb"', 'L".gltf"']:
     check(re.search(rf'\{{{re.escape(ext)},\s*FormatRoute::Model3D', catalogue) is not None,
           f'{ext} must remain Model3D')
 check('FormatFeature::FastPathPredecode' in catalogue and
-      'L".rle",  FormatRoute::HostRaster, kCommonHostRaster' in catalogue and
-      'L".jxr",  FormatRoute::HostRaster, kCommonHostRaster' in catalogue,
-      'Catalogue changed the existing fast-path boundary for RLE/JXR')
+      'L".rle",  FormatRoute::HostRaster, kCommonHostRaster' in catalogue,
+      'Catalogue changed the existing fast-path boundary for RLE')
+jxr_entry = re.search(r'\{L"\.jxr",\s*FormatRoute::HostRaster,([^}]+)\}', catalogue)
+check(jxr_entry is not None and 'kCommonHostRaster' in jxr_entry.group(1) and
+      'FormatFeature::FastPathPredecode' not in jxr_entry.group(1),
+      'Catalogue changed the existing fast-path boundary for JXR')
 check('kPbrHostRaster' in catalogue, 'Catalogue lost the shared PBR host-raster feature set')
 loaders=text('preview/src/asset_loaders.cpp')
 pbr_extension_filter=loaders[loaders.index('static bool IsImageExt('):loaders.index('bool LoadTexturePreview(')]

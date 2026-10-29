@@ -123,6 +123,34 @@ This document is the current real-machine acceptance contract for host-state, in
 - Its evidence is foreground-window keyboard input where the current desktop permits it, otherwise explicitly labelled controlled key down/up input to the exact Qiewer window. It records a non-ML client-frame timeline, title-to-first-visible-frame latency, settle time, stale-prior-frame duration, client geometry, toolbar-band structure, process memory/handles/OS-thread count, and clean close. It does not claim semantic toolbar correctness, colour correctness, or preview/full-resolution decode-thread roles without an approved UI/runtime trace contract.
 - Validate ordinary startup when another Qiewer instance exists if that path is supported.
 
+## Isolated AI thumbnail evidence before Shell acceptance
+
+Reuse the existing `QiewerThumbnailProviderProbe --isolated-render` host with the
+current sibling `QiewerThumbnail.dll`. It loads `DllGetClassObject` directly and
+must not register the development DLL or load it into Explorer. Build the probe
+and Provider from the same candidate first. Supply a project-local authorized
+real Illustrator sample and an output path inside `test_artifacts/`, for example:
+
+```powershell
+# Caller sets these to its candidate build and authorized local input/output.
+& "$candidateBuild/QiewerThumbnailProviderProbe.exe" --isolated-render $aiSample $thumbnailOutput
+```
+
+Capture stdout with DLL path, stage HRESULTs (stream/class/initializer/thumbnail),
+bitmap dimensions/BPP, WTS_ALPHATYPE and alpha/content statistics, plus the actual
+BMP. Statistics only diagnose output; compare the image with a trusted source
+reference to verify actual content and absence of a baked Ai label. Without a
+trusted reference, record rendering as observed and visual correctness NOT RUN.
+Missing input is NOT RUN, never a synthetic PASS. Record PDF-compatible and
+native/non-PDF Illustrator inputs separately; ordinary PDF success cannot establish
+native AI coverage. A private sample need not be checked in; provenance and local
+use authorization do not imply redistribution permission.
+
+`QIEWER_AI_EXPORT_SAMPLE` (editor selftest) and `QIEWER_AI_EXPORT_FIXTURE` (export
+commit test) exercise separate export paths. Their synthetic/skip/observed results
+are not Provider evidence. Synthetic isolated stress, real-sample isolated
+rendering and the installed-package Explorer check below are distinct results.
+
 ## K. Explorer thumbnail / association integration
 
 Only after installation through the intended package/integration path:
@@ -136,7 +164,7 @@ Only after installation through the intended package/integration path:
 - Change the PSB real default, disable thumbnail takeover, upgrade, and uninstall. Verify the derived value is restored only while it still equals Qiewer's saved `DerivedValue`, with the original value and registry type restored otherwise; a later external replacement remains untouched.
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
-- Through the installed selection verbs, verify an oversized complete selection returns promptly with the independent bounded error prompt and starts no partial Viewer/conversion task. Verify normal multi-selection still arrives intact; an isolated DropTarget probe alone does not satisfy this installed-Explorer check.
+- Through the installed selection verbs, verify an oversized complete selection returns promptly with the independent, non-activating 1.6-second toast (shared Viewer style, no caption or buttons) and starts no partial Viewer/conversion task. Verify normal multi-selection still arrives intact; an isolated DropTarget probe alone does not satisfy this installed-Explorer check.
 
 ## L. 4K / DPI / multi-display
 

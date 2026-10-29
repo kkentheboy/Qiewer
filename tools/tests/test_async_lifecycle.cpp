@@ -5,11 +5,18 @@
 #include "ui_async_gate.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -56,6 +63,243 @@ void TestExistingAsyncLifecycle() {
         Check(lane.closingCalls == 1 && lane.aliveCalls == 1, "array lane called exactly once");
     }
     Check(!realGate.CanCommit(ticket), "real async gate ticket must be invalid after shutdown");
+}
+
+void TestCancellableLockPreCancelled() {
+    std::mutex mutex;
+    auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+        fasticc::HeavyAdmissionLane::RecipePreview);
+    auto lease = fasticc::AcquireCancellableLockObserved(mutex, [observation]() {
+        return true;
+    }, observation);
+
+    Check(!lease.owns_lock(), "pre-cancelled acquisition must not retain the mutex");
+    Check(observation->checks.load(std::memory_order_relaxed) == 1u,
+        "pre-cancelled acquisition must check cancellation before trying the mutex");
+    Check(observation->entered.load(std::memory_order_acquire) &&
+        observation->finished.load(std::memory_order_acquire) &&
+        !observation->acquired.load(std::memory_order_relaxed),
+        "pre-cancelled observation must record entry, completion, and no grant");
+    Check(observation->waitAvailable.load(std::memory_order_relaxed) &&
+        observation->waitNanoseconds.load(std::memory_order_relaxed) >= 0,
+        "pre-cancelled observation must report an available nonnegative wait duration");
+    Check(mutex.try_lock(), "pre-cancelled acquisition must leave the mutex available");
+    mutex.unlock();
+}
+
+void TestObservedMetricAvailability() {
+    std::mutex mutex;
+    auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+        fasticc::HeavyAdmissionLane::RecipeSave);
+    auto lease = fasticc::AcquireCancellableLockObserved(mutex, []() {
+        return false;
+    }, observation);
+    Check(lease.owns_lock(), "available observation must not prevent a successful lock grant");
+    Check(observation->acquired.load(std::memory_order_relaxed) &&
+        observation->finished.load(std::memory_order_acquire),
+        "successful observed acquisition must record grant and completion");
+#ifdef _WIN32
+    Check(observation->threadIdAvailable.load(std::memory_order_relaxed) &&
+        observation->threadId.load(std::memory_order_relaxed) != 0u,
+        "Windows observation must capture the current thread id");
+    if (observation->threadCpuAvailable.load(std::memory_order_relaxed)) {
+        Check(observation->userCpu100nsAfter.load(std::memory_order_relaxed) >=
+                observation->userCpu100nsBefore.load(std::memory_order_relaxed) &&
+            observation->kernelCpu100nsAfter.load(std::memory_order_relaxed) >=
+                observation->kernelCpu100nsBefore.load(std::memory_order_relaxed),
+            "Windows thread CPU endpoints must be monotonic when available");
+    }
+    if (observation->cyclesAvailable.load(std::memory_order_relaxed)) {
+        Check(observation->cyclesAfter.load(std::memory_order_relaxed) >=
+                observation->cyclesBefore.load(std::memory_order_relaxed),
+            "Windows thread cycle endpoints must be monotonic when available");
+    }
+    Check(!observation->contextSwitchesAvailable.load(std::memory_order_relaxed),
+        "context-switch count stays unavailable without a verified public SDK field");
+#else
+    Check(!observation->threadIdAvailable.load(std::memory_order_relaxed) &&
+        !observation->threadCpuAvailable.load(std::memory_order_relaxed) &&
+        !observation->cyclesAvailable.load(std::memory_order_relaxed) &&
+        !observation->contextSwitchesAvailable.load(std::memory_order_relaxed),
+        "non-Windows observation must explicitly mark Windows metrics unavailable");
+#endif
+}
+
+void TestObservedLockNullProbeDelegates() {
+    std::mutex mutex;
+    unsigned checks = 0u;
+    const std::shared_ptr<fasticc::ControlledAdmissionObservation> noObservation;
+    auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&checks]() {
+        return ++checks == 2u;
+    }, noObservation);
+    Check(!lease.owns_lock() && checks == 2u,
+        "null observation must delegate to the original lock helper semantics");
+    Check(mutex.try_lock(), "null observation must preserve grant-race RAII release");
+    mutex.unlock();
+}
+
+void TestCancellableLockWaitCancellationAndMeasurement() {
+    std::mutex mutex;
+    std::unique_lock<std::mutex> holder(mutex);
+    auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+        fasticc::HeavyAdmissionLane::CompareDetail);
+    std::atomic<unsigned> predicateCalls{0u};
+    std::unique_lock<std::mutex> lease;
+
+    std::thread waiter([&]() {
+        lease = fasticc::AcquireCancellableLockObserved(mutex, [&predicateCalls]() {
+            return predicateCalls.fetch_add(1u, std::memory_order_relaxed) + 1u >= 4u;
+        }, observation);
+    });
+    waiter.join();
+
+    const auto checks = observation->checks.load(std::memory_order_relaxed);
+    const auto elapsed = std::chrono::nanoseconds(
+        observation->waitNanoseconds.load(std::memory_order_relaxed));
+    Check(!lease.owns_lock(), "cancelled waiter must not retain the mutex");
+    Check(checks == 4u, "wait cancellation must be observed through bounded predicate polling");
+    Check(observation->finished.load(std::memory_order_acquire) &&
+        !observation->acquired.load(std::memory_order_relaxed),
+        "cancelled wait observation must finish without reporting a grant");
+    Check(observation->waitAvailable.load(std::memory_order_relaxed) &&
+        elapsed >= std::chrono::milliseconds(8),
+        "observed contended wait must retain the existing 8 ms retry interval");
+    std::cout << "AcquireCancellableLock wait sample: elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+              << " cancellation_checks=" << checks
+              << " thread_cpu_available="
+              << (observation->threadCpuAvailable.load(std::memory_order_relaxed) ? 1 : 0)
+              << " cycles_available="
+              << (observation->cyclesAvailable.load(std::memory_order_relaxed) ? 1 : 0)
+              << " context_switches_available="
+              << (observation->contextSwitchesAvailable.load(std::memory_order_relaxed) ? 1 : 0)
+              << '\n';
+}
+
+void TestCancellableLockCancellationAtGrant() {
+    std::mutex mutex;
+    auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+        fasticc::HeavyAdmissionLane::Compression);
+    unsigned predicateCalls = 0u;
+    auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&predicateCalls]() {
+        return ++predicateCalls == 2u;
+    }, observation);
+
+    Check(!lease.owns_lock(), "cancellation immediately after grant must release the mutex");
+    Check(observation->checks.load(std::memory_order_relaxed) == 2u,
+        "grant-boundary cancellation must be checked after locking");
+    Check(observation->finished.load(std::memory_order_acquire) &&
+        !observation->acquired.load(std::memory_order_relaxed),
+        "grant-boundary cancellation must report no retained grant");
+    Check(mutex.try_lock(), "grant-boundary cancellation must make the mutex available again");
+    mutex.unlock();
+}
+
+void TestCancellableLockCompetitionAndShutdown() {
+    {
+        std::mutex mutex;
+        std::unique_lock<std::mutex> holder(mutex);
+        std::mutex signalMutex;
+        std::condition_variable signal;
+        bool observedFailedTry = false;
+        std::atomic<bool> waiterAcquired{false};
+        std::atomic<unsigned> predicateCalls{0u};
+        auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+            fasticc::HeavyAdmissionLane::CustomCompression);
+
+        std::thread waiter([&]() {
+            auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&]() {
+                const unsigned count = predicateCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (count >= 2u) {
+                    {
+                        std::lock_guard<std::mutex> lock(signalMutex);
+                        observedFailedTry = true;
+                    }
+                    signal.notify_one();
+                }
+                return false;
+            }, observation);
+            waiterAcquired.store(lease.owns_lock(), std::memory_order_release);
+        });
+        {
+            std::unique_lock<std::mutex> lock(signalMutex);
+            signal.wait(lock, [&]() { return observedFailedTry; });
+        }
+        holder.unlock();
+        waiter.join();
+        Check(waiterAcquired.load(std::memory_order_acquire),
+            "waiting contender must acquire after the owner releases");
+        Check(observation->acquired.load(std::memory_order_relaxed) &&
+            observation->finished.load(std::memory_order_acquire),
+            "successful contender observation must report an acquired, finished request");
+        Check(mutex.try_lock(), "successful RAII lease must release when its worker scope ends");
+        mutex.unlock();
+    }
+
+    {
+        std::mutex mutex;
+        std::unique_lock<std::mutex> holder(mutex);
+        std::mutex signalMutex;
+        std::condition_variable signal;
+        bool observedFailedTry = false;
+        std::atomic<bool> closing{false};
+        std::atomic<unsigned> predicateCalls{0u};
+        std::unique_lock<std::mutex> waiterLease;
+        auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+            fasticc::HeavyAdmissionLane::WebpPrepare);
+
+        std::thread waiter([&]() {
+            waiterLease = fasticc::AcquireCancellableLockObserved(mutex, [&]() {
+                const unsigned count = predicateCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (count >= 2u) {
+                    {
+                        std::lock_guard<std::mutex> lock(signalMutex);
+                        observedFailedTry = true;
+                    }
+                    signal.notify_one();
+                }
+                return closing.load(std::memory_order_acquire);
+            }, observation);
+        });
+        {
+            std::unique_lock<std::mutex> lock(signalMutex);
+            signal.wait(lock, [&]() { return observedFailedTry; });
+        }
+        closing.store(true, std::memory_order_release);
+        waiter.join();
+        Check(!waiterLease.owns_lock(), "shutdown cancellation must let a waiting acquisition leave");
+        Check(observation->finished.load(std::memory_order_acquire) &&
+            !observation->acquired.load(std::memory_order_relaxed),
+            "shutdown observation must finish without reporting a grant");
+        Check(holder.owns_lock(), "cancelled waiter must not take the shutdown owner's mutex");
+    }
+}
+
+void TestCancellableLockExceptionRelease() {
+    std::mutex mutex;
+    bool threw = false;
+    unsigned predicateCalls = 0u;
+    auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
+        fasticc::HeavyAdmissionLane::OcrRegional);
+    try {
+        auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&predicateCalls]() {
+            if (++predicateCalls == 2u) {
+                throw std::runtime_error("simulated cancellation predicate failure");
+            }
+            return false;
+        }, observation);
+        Check(lease.owns_lock(), "exception proof must acquire before throwing");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+
+    Check(threw, "exception proof must propagate the predicate exception");
+    Check(observation->checks.load(std::memory_order_relaxed) == 2u &&
+        observation->finished.load(std::memory_order_acquire) &&
+        !observation->acquired.load(std::memory_order_relaxed),
+        "exception must finish diagnostics without reporting a returned lock");
+    Check(mutex.try_lock(), "exception after acquisition must release the RAII mutex lease");
+    mutex.unlock();
 }
 
 void TestIpcWireContract() {
@@ -499,6 +743,13 @@ int main(int argc, char** argv) {
 #endif
 
     TestExistingAsyncLifecycle();
+    TestCancellableLockPreCancelled();
+    TestObservedMetricAvailability();
+    TestObservedLockNullProbeDelegates();
+    TestCancellableLockWaitCancellationAndMeasurement();
+    TestCancellableLockCancellationAtGrant();
+    TestCancellableLockCompetitionAndShutdown();
+    TestCancellableLockExceptionRelease();
     TestIpcWireContract();
     TestResourceBudgetRegistrationProof();
 

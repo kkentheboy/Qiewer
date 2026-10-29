@@ -33,6 +33,10 @@
   },
   "tooling_tests": [
     {
+      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py"],
+      "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py"]
+    },
+    {
       "paths": ["tools/test_architecture_documentation_contract.py"],
       "tests": ["tools/test_architecture_documentation_contract.py"]
     },
@@ -173,8 +177,8 @@
       "tests": []
     },
     {
-      "paths": ["tools/test_other_path_production.py"],
-      "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}]
+      "paths": ["tools/test_other_path_production.py", "tools/thread_context_switch_pdh.py"],
+      "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]}]
     },
     {
       "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/validation_scope.py", "tools/tests/test_validation_scope.py", "tools/tests/test_validation_policy.ps1"],

@@ -2012,7 +2012,7 @@ def main() -> int:
         if token not in close_block_4522:
             failures.append(f"4.5.22 close-with-pending-save escape path missing: {token}")
     recipe_worker_4522 = extract_function(main_cpp, "void StartRecipeSaveWorker()")
-    if "std::defer_lock" not in recipe_worker_4522 or "try_lock()" not in recipe_worker_4522 or "shuttingDown_.load()" not in recipe_worker_4522:
+    if "AcquireHeavyOperation(fasticc::HeavyAdmissionLane::RecipeSave, cancelled)" not in recipe_worker_4522 or "shuttingDown_.load()" not in recipe_worker_4522:
         failures.append("4.5.22 recipe worker can still block indefinitely waiting for heavyOperationMutex")
     if "SetCurrentProcessExplicitAppUserModelID(L\"Qiewer.App\")" not in main_cpp:
         failures.append("4.5.22 explicit Qiewer taskbar identity is missing")
@@ -2025,7 +2025,7 @@ def main() -> int:
                   "const double compressionPlanes = (sourceIsPng && png) ? 1.5"):
         if token not in compression_4522:
             failures.append(f"4.5.22 compression memory/decode optimization missing: {token}")
-    if "std::defer_lock" not in compression_4522 or "try_lock()" not in compression_4522:
+    if "AcquireHeavyOperation(fasticc::HeavyAdmissionLane::Compression, cancelled)" not in compression_4522 or "shuttingDown_.load()" not in compression_4522:
         failures.append("4.5.22 compression worker can still block indefinitely waiting for heavyOperationMutex")
 
 
@@ -2196,7 +2196,7 @@ def main() -> int:
             "resolvedMonitorProfile = QueryMonitorProfilePath(hwnd_);" not in startup_worker_4529 or \
             "result->monitorProfilePath = resolvedMonitorProfile;" not in startup_worker_4529 or \
             "wicFactory, path, resolvedMonitorProfile" not in startup_worker_4529 or \
-            "monitorProfilePath_ = result->monitorProfilePath;" not in open_initial_4529:
+            "SetThumbnailMonitorProfile(result->monitorProfilePath);" not in open_initial_4529:
         failures.append("cold direct-image startup monitor profile lookup returned to the UI first-frame critical path")
 
 

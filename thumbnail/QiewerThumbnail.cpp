@@ -2974,6 +2974,8 @@ public:
     HRESULT STDMETHODCALLTYPE DragLeave() noexcept override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) noexcept override {
         if (effect) *effect = DROPEFFECT_NONE;
+        // A null COM argument is not a user selection and must not launch UI.
+        if (!dataObject) return E_INVALIDARG;
         std::vector<std::wstring> paths;
         HRESULT hr = ExtractShellSelection(dataObject, paths, 4u, true);
         if (hr == S_OK) hr = LaunchQiewerForShellSelection(paths);
@@ -3018,6 +3020,8 @@ public:
     HRESULT STDMETHODCALLTYPE DragLeave() noexcept override { return S_OK; }
     HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) noexcept override {
         if (effect) *effect = DROPEFFECT_NONE;
+        // A null COM argument is not a user selection and must not launch UI.
+        if (!dataObject) return E_INVALIDARG;
         std::vector<std::wstring> paths;
         // A zero maximum means all paths in the CF_HDROP payload. This keeps
         // the batch panel's input identical to Explorer's complete selection.

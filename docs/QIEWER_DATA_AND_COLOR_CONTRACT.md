@@ -90,6 +90,15 @@ rendition path; its output cannot invent source-pixel dimensions or satisfy the
 ordinary raster ViewportReady/Native contract. Its browse route does not admit
 sequence detection; the shared catalogue carries that existing boundary.
 
+The same catalogue now carries JPEG-family, editable and alpha-editable features.
+Host policy queries these features for both paths and bare extensions without
+changing supported formats, routes or codec availability. RAW companion membership,
+UI filter/display labels, output suffixes and format-specific animation/HDR rules
+retain their distinct existing semantics; APNG is not admitted to browse merely
+because it appears in an animation exclusion. Thumbnail snapshots carry the exact
+shared payload, source identity, pixel provenance and alreadyBadged flag; taking a
+snapshot never promotes Shell pixels into clean main-view or Native authority.
+
 For Sequence, a request's proxy route is not proof of pixel quality. Decoded
 dimensions and full/native provenance decide whether CPU/GPU pixels satisfy
 the current edge demand. A retained low-quality frame can display as fallback

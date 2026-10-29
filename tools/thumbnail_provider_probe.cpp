@@ -11,6 +11,7 @@
 #include <winioctl.h>
 #include <wincodec.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -64,21 +65,41 @@ std::filesystem::path ProviderDllPath() {
 class DirectProviderHost {
 public:
     bool Load() {
-        if (module_) return true;
-        const std::filesystem::path path = ProviderDllPath();
-        module_ = LoadLibraryW(path.c_str());
-        if (!module_) return false;
+        if (module_) {
+            loadResult_ = S_OK;
+            return true;
+        }
+        dllPath_ = ProviderDllPath();
+        if (dllPath_.empty()) {
+            const DWORD error = GetLastError();
+            loadResult_ = error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
+            return false;
+        }
+        module_ = LoadLibraryW(dllPath_.c_str());
+        if (!module_) {
+            const DWORD error = GetLastError();
+            loadResult_ = error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
+            return false;
+        }
+        SetLastError(ERROR_SUCCESS);
         getClassObject_ = reinterpret_cast<GetClassObjectFunction>(
             GetProcAddress(module_, "DllGetClassObject"));
+        const DWORD classFactoryError = GetLastError();
+        SetLastError(ERROR_SUCCESS);
         canUnload_ = reinterpret_cast<CanUnloadFunction>(
             GetProcAddress(module_, "DllCanUnloadNow"));
+        const DWORD canUnloadError = GetLastError();
         if (!getClassObject_ || !canUnload_) {
+            const DWORD error = !getClassObject_ ? classFactoryError : canUnloadError;
+            loadResult_ = HRESULT_FROM_WIN32(
+                error != ERROR_SUCCESS ? error : ERROR_PROC_NOT_FOUND);
             FreeLibrary(module_);
             module_ = nullptr;
             getClassObject_ = nullptr;
             canUnload_ = nullptr;
             return false;
         }
+        loadResult_ = S_OK;
         return true;
     }
 
@@ -142,24 +163,44 @@ public:
         return canUnload_ ? canUnload_() : E_UNEXPECTED;
     }
 
+    const std::filesystem::path& DllPath() const noexcept { return dllPath_; }
+    HRESULT LoadResult() const noexcept { return loadResult_; }
+    HRESULT UnloadResult() const noexcept { return unloadResult_; }
+
     GetClassObjectFunction GetClassObject() const noexcept { return getClassObject_; }
     CanUnloadFunction CanUnloadFunctionPointer() const noexcept { return canUnload_; }
 
     bool Unload() {
-        if (!module_) return true;
-        if (!canUnload_ || canUnload_() != S_OK) return false;
+        if (!module_) {
+            unloadResult_ = S_OK;
+            return true;
+        }
+        if (!canUnload_) {
+            unloadResult_ = E_NOINTERFACE;
+            return false;
+        }
+        unloadResult_ = canUnload_();
+        if (unloadResult_ != S_OK) return false;
         const BOOL unloaded = FreeLibrary(module_);
-        if (!unloaded) return false;
+        if (!unloaded) {
+            const DWORD error = GetLastError();
+            unloadResult_ = error != ERROR_SUCCESS ? HRESULT_FROM_WIN32(error) : E_FAIL;
+            return false;
+        }
         module_ = nullptr;
         getClassObject_ = nullptr;
         canUnload_ = nullptr;
+        unloadResult_ = S_OK;
         return true;
     }
 
 private:
+    std::filesystem::path dllPath_;
     HMODULE module_ = nullptr;
     GetClassObjectFunction getClassObject_ = nullptr;
     CanUnloadFunction canUnload_ = nullptr;
+    HRESULT loadResult_ = E_UNEXPECTED;
+    HRESULT unloadResult_ = E_UNEXPECTED;
 };
 
 const DirectProviderHost* gDirectProviderHost = nullptr;
@@ -596,24 +637,52 @@ struct ProviderThumbnailCall {
     HRESULT result = E_FAIL;
     HBITMAP bitmap = nullptr;
     WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+    bool streamAttempted = false;
+    HRESULT streamResult = E_UNEXPECTED;
+    bool createAttempted = false;
+    HRESULT createResult = E_UNEXPECTED;
+    bool initializerQueryAttempted = false;
+    HRESULT initializerQueryResult = E_UNEXPECTED;
+    bool initializeAttempted = false;
+    HRESULT initializeResult = E_UNEXPECTED;
+    bool thumbnailAttempted = false;
+    HRESULT thumbnailResult = E_UNEXPECTED;
 };
 
 bool CallProvider(const std::filesystem::path& path, ProviderThumbnailCall& call) {
     IStream* stream = nullptr;
-    if (FAILED(SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_NONE,
-        FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) || !stream) return false;
+    call.streamAttempted = true;
+    call.streamResult = SHCreateStreamOnFileEx(path.c_str(), STGM_READ | STGM_SHARE_DENY_NONE,
+        FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream);
+    if (FAILED(call.streamResult) || !stream) {
+        if (SUCCEEDED(call.streamResult)) call.streamResult = E_FAIL;
+        return false;
+    }
     IThumbnailProvider* provider = nullptr;
     IInitializeWithStream* initializer = nullptr;
     bool invoked = false;
     do {
-        const HRESULT createResult = gDirectProviderHost
+        call.createAttempted = true;
+        call.createResult = gDirectProviderHost
             ? gDirectProviderHost->CreateProvider(&provider)
             : CoCreateInstance(kProbeThumbnailClsid, nullptr, CLSCTX_INPROC_SERVER,
                 IID_PPV_ARGS(&provider));
-        if (FAILED(createResult) || !provider) break;
-        if (FAILED(provider->QueryInterface(IID_PPV_ARGS(&initializer))) || !initializer ||
-            FAILED(initializer->Initialize(stream, 0))) break;
-        call.result = provider->GetThumbnail(256u, &call.bitmap, &call.alpha);
+        if (FAILED(call.createResult) || !provider) {
+            if (SUCCEEDED(call.createResult)) call.createResult = E_FAIL;
+            break;
+        }
+        call.initializerQueryAttempted = true;
+        call.initializerQueryResult = provider->QueryInterface(IID_PPV_ARGS(&initializer));
+        if (FAILED(call.initializerQueryResult) || !initializer) {
+            if (SUCCEEDED(call.initializerQueryResult)) call.initializerQueryResult = E_NOINTERFACE;
+            break;
+        }
+        call.initializeAttempted = true;
+        call.initializeResult = initializer->Initialize(stream, 0);
+        if (FAILED(call.initializeResult)) break;
+        call.thumbnailAttempted = true;
+        call.thumbnailResult = provider->GetThumbnail(256u, &call.bitmap, &call.alpha);
+        call.result = call.thumbnailResult;
         invoked = true;
     } while (false);
     if (call.result == S_OK && !call.bitmap) call.result = E_FAIL;
@@ -782,21 +851,171 @@ bool WriteProviderBitmap(const std::filesystem::path& path, HBITMAP bitmap) {
     return file.good();
 }
 
+const wchar_t* ThumbnailAlphaTypeName(WTS_ALPHATYPE alpha) noexcept {
+    switch (alpha) {
+    case WTSAT_UNKNOWN: return L"UNKNOWN";
+    case WTSAT_RGB: return L"RGB";
+    case WTSAT_ARGB: return L"ARGB";
+    default: return L"OTHER";
+    }
+}
+
+struct ProviderBitmapStats final {
+    LONG width = 0;
+    LONG height = 0;
+    WORD bitsPerPixel = 0;
+    std::uint64_t pixelCount = 0u;
+    std::uint64_t transparentPixels = 0u;
+    std::uint64_t partiallyTransparentPixels = 0u;
+    std::uint64_t opaquePixels = 0u;
+    std::uint64_t visiblePixels = 0u;
+    std::uint64_t visibleNonzeroRgbPixels = 0u;
+    BYTE minimumAlpha = 255u;
+    BYTE maximumAlpha = 0u;
+    BYTE minimumBlue = 255u;
+    BYTE maximumBlue = 0u;
+    BYTE minimumGreen = 255u;
+    BYTE maximumGreen = 0u;
+    BYTE minimumRed = 255u;
+    BYTE maximumRed = 0u;
+    bool hasVisiblePixels = false;
+};
+
+bool AnalyzeProviderBitmap(HBITMAP bitmap, ProviderBitmapStats& stats) noexcept {
+    DIBSECTION section{};
+    if (!bitmap || GetObjectW(bitmap, sizeof(section), &section) != sizeof(section) ||
+        !section.dsBm.bmBits || section.dsBm.bmWidth <= 0 || section.dsBm.bmHeight == 0 ||
+        section.dsBm.bmBitsPixel != 32 || section.dsBm.bmWidthBytes <= 0) return false;
+
+    const LONG height = std::abs(section.dsBm.bmHeight);
+    const std::uint64_t minimumRowBytes = static_cast<std::uint64_t>(section.dsBm.bmWidth) * 4u;
+    const LONG stride = section.dsBm.bmWidthBytes;
+    if (height <= 0 || minimumRowBytes > static_cast<std::uint64_t>(stride)) return false;
+
+    stats.width = section.dsBm.bmWidth;
+    stats.height = height;
+    stats.bitsPerPixel = section.dsBm.bmBitsPixel;
+    stats.pixelCount = static_cast<std::uint64_t>(stats.width) *
+        static_cast<std::uint64_t>(stats.height);
+    const auto* pixels = static_cast<const BYTE*>(section.dsBm.bmBits);
+    for (LONG y = 0; y < height; ++y) {
+        const BYTE* row = pixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
+        for (LONG x = 0; x < stats.width; ++x) {
+            const BYTE* pixel = row + static_cast<std::size_t>(x) * 4u;
+            const BYTE blue = pixel[0];
+            const BYTE green = pixel[1];
+            const BYTE red = pixel[2];
+            const BYTE alpha = pixel[3];
+            stats.minimumAlpha = (std::min)(stats.minimumAlpha, alpha);
+            stats.maximumAlpha = (std::max)(stats.maximumAlpha, alpha);
+            if (alpha == 0u) {
+                ++stats.transparentPixels;
+                continue;
+            }
+            ++stats.visiblePixels;
+            stats.hasVisiblePixels = true;
+            stats.minimumBlue = (std::min)(stats.minimumBlue, blue);
+            stats.maximumBlue = (std::max)(stats.maximumBlue, blue);
+            stats.minimumGreen = (std::min)(stats.minimumGreen, green);
+            stats.maximumGreen = (std::max)(stats.maximumGreen, green);
+            stats.minimumRed = (std::min)(stats.minimumRed, red);
+            stats.maximumRed = (std::max)(stats.maximumRed, red);
+            if (alpha == 255u) ++stats.opaquePixels;
+            else ++stats.partiallyTransparentPixels;
+            if (blue != 0u || green != 0u || red != 0u) ++stats.visibleNonzeroRgbPixels;
+        }
+    }
+    return true;
+}
+
+void PrintStageHRESULT(const wchar_t* name, bool attempted, HRESULT result) {
+    std::wcout << L" " << name << L"=";
+    if (!attempted) {
+        std::wcout << L"not-run";
+        return;
+    }
+    std::wcout << L"0x" << std::hex << static_cast<unsigned long>(result) << std::dec;
+}
+
+void PrintProviderBitmapStats(HBITMAP bitmap) {
+    // Pixel statistics support later reference comparison; they do not prove that
+    // a format badge or other content is absent from the rendered image.
+    ProviderBitmapStats stats;
+    if (!AnalyzeProviderBitmap(bitmap, stats)) {
+        std::wcout << L"bitmap_stats=unavailable\n";
+        return;
+    }
+    std::wcout << L"bitmap_stats=available size=" << stats.width << L"x" << stats.height
+        << L" bpp=" << stats.bitsPerPixel << L" pixels=" << stats.pixelCount
+        << L" alpha_range=" << static_cast<unsigned>(stats.minimumAlpha) << L".."
+        << static_cast<unsigned>(stats.maximumAlpha)
+        << L" transparent=" << stats.transparentPixels
+        << L" partial=" << stats.partiallyTransparentPixels
+        << L" opaque=" << stats.opaquePixels
+        << L" nontransparent=" << stats.visiblePixels
+        << L" visible_rgb_nonzero=" << stats.visibleNonzeroRgbPixels;
+    if (stats.hasVisiblePixels) {
+        std::wcout << L" visible_bgr_range=B:" << static_cast<unsigned>(stats.minimumBlue)
+            << L".." << static_cast<unsigned>(stats.maximumBlue)
+            << L",G:" << static_cast<unsigned>(stats.minimumGreen)
+            << L".." << static_cast<unsigned>(stats.maximumGreen)
+            << L",R:" << static_cast<unsigned>(stats.minimumRed)
+            << L".." << static_cast<unsigned>(stats.maximumRed);
+    } else {
+        std::wcout << L" visible_bgr_range=none";
+    }
+    std::wcout << L"\n";
+}
+
 bool RunIsolatedRender(const std::filesystem::path& input,
     const std::filesystem::path& output) {
+    const std::filesystem::path requestedDllPath = ProviderDllPath();
+    std::wcout << L"isolated-render dll_path="
+        << (requestedDllPath.empty() ? L"<unresolved>" : requestedDllPath.wstring()) << L"\n";
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
+    PrintStageHRESULT(L"com_initialize_hr", true, apartment);
+    std::wcout << L" accepted=" << (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) << L"\n";
+    if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) {
+        std::wcout << L"isolated-render success=0\n";
+        return false;
+    }
     DirectProviderHost host;
     bool ok = host.Load();
+    std::wcout << L"isolated-render loaded_dll="
+        << (host.DllPath().empty() ? L"<unresolved>" : host.DllPath().wstring());
+    PrintStageHRESULT(L"dll_load_hr", true, host.LoadResult());
+    std::wcout << L"\n";
     if (ok) {
         gDirectProviderHost = &host;
         ProviderThumbnailCall call;
-        ok = CallProvider(input, call) && call.result == S_OK && call.bitmap &&
-            WriteProviderBitmap(output, call.bitmap);
+        const bool invoked = CallProvider(input, call);
+        std::wcout << L"isolated-render provider_call invoked=" << invoked;
+        PrintStageHRESULT(L"stream_hr", call.streamAttempted, call.streamResult);
+        PrintStageHRESULT(L"create_provider_hr", call.createAttempted, call.createResult);
+        PrintStageHRESULT(L"query_initializer_hr", call.initializerQueryAttempted,
+            call.initializerQueryResult);
+        PrintStageHRESULT(L"initialize_stream_hr", call.initializeAttempted, call.initializeResult);
+        PrintStageHRESULT(L"get_thumbnail_hr", call.thumbnailAttempted, call.thumbnailResult);
+        std::wcout << L" normalized_result=0x" << std::hex
+            << static_cast<unsigned long>(call.result) << std::dec
+            << L" bitmap_present=" << (call.bitmap != nullptr)
+            << L" WTS_ALPHATYPE=" << static_cast<unsigned>(call.alpha)
+            << L"(" << ThumbnailAlphaTypeName(call.alpha) << L")\n";
+        if (call.bitmap) PrintProviderBitmapStats(call.bitmap);
+        else std::wcout << L"bitmap_stats=not-available\n";
+        const bool providerSucceeded = invoked && call.result == S_OK && call.bitmap;
+        const bool outputWritten = providerSucceeded && WriteProviderBitmap(output, call.bitmap);
+        std::wcout << L"isolated-render output_write="
+            << (providerSucceeded ? (outputWritten ? L"success" : L"failed") : L"not-run")
+            << L" output_format=BMP_V5\n";
+        ok = providerSucceeded && outputWritten;
         if (call.bitmap) DeleteObject(call.bitmap);
         gDirectProviderHost = nullptr;
     }
-    ok = host.Unload() && ok;
+    const bool unloaded = host.Unload();
+    PrintStageHRESULT(L"dll_unload_hr", true, host.UnloadResult());
+    std::wcout << L" success=" << (unloaded && ok) << L"\n";
+    ok = unloaded && ok;
     if (apartment == S_OK || apartment == S_FALSE) CoUninitialize();
     return ok;
 }
@@ -1108,6 +1327,23 @@ bool RunIconHandlerSmoke(const DirectProviderHost& host) {
     return ok;
 }
 
+bool HasShellNotificationChild() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return true;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    bool found = false;
+    if (Process32FirstW(snapshot, &entry)) do {
+        if (entry.th32ParentProcessID == GetCurrentProcessId() &&
+            _wcsicmp(entry.szExeFile, L"QiewerShellDropHost.exe") == 0) {
+            found = true;
+            break;
+        }
+    } while (Process32NextW(snapshot, &entry));
+    CloseHandle(snapshot);
+    return found;
+}
+
 bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
     IDropTarget* target = nullptr;
     const HRESULT createHr = host.CreateFormatConversionDropTarget(&target);
@@ -1120,7 +1356,7 @@ bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
     const HRESULT overHr = target
         ? target->DragOver(0u, point, &overEffect) : E_FAIL;
     const HRESULT leaveHr = target ? target->DragLeave() : E_FAIL;
-    // A null data object deliberately stops before CreateProcessW. This still
+    // A null COM argument deliberately stops before all process launches. This
     // exercises the factory-created IDropTarget vtable and its invalid-input
     // failure path in the isolated host, with no registration or GUI launch.
     const HRESULT dropHr = target
@@ -1128,7 +1364,7 @@ bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
     const bool ok = SUCCEEDED(createHr) && target && SUCCEEDED(enterHr) &&
         enterEffect == DROPEFFECT_COPY && SUCCEEDED(overHr) &&
         overEffect == DROPEFFECT_COPY && SUCCEEDED(leaveHr) &&
-        dropHr == E_INVALIDARG && dropEffect == DROPEFFECT_NONE;
+        dropHr == E_INVALIDARG && dropEffect == DROPEFFECT_NONE && !HasShellNotificationChild();
     std::wcout << L"Format conversion DropTarget factory/invalid Drop: " <<
         (ok ? L"passed" : L"failed") << L" (create=0x" << std::hex <<
         static_cast<unsigned long>(createHr) << L", drop=0x" <<

@@ -913,7 +913,7 @@ else:
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
-jpeg_decode_start = main.find('if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"})')
+jpeg_decode_start = main.find('if (fasticc::IsJpegFamilyExtension(path) &&')
 jpeg_decode_end = main.find('if (fastJpeg.cancelled ||', jpeg_decode_start)
 jpeg_decode_block = main[jpeg_decode_start:jpeg_decode_end] if (
     jpeg_decode_start >= 0 and jpeg_decode_end > jpeg_decode_start) else ''

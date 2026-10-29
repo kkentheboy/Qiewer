@@ -70,9 +70,9 @@
         SafeRelease(imageInfoTextFormat_);
         SafeRelease(timelineTextFormat_);
         const FLOAT dpiScale = static_cast<FLOAT>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
-        const FLOAT size = 13.0f * dpiScale;
+        const FLOAT size = fasticc::UiToastStyle::fontSize * dpiScale;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-                L"Microsoft YaHei UI",
+                fasticc::UiToastStyle::fontFamily,
                 nullptr,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,

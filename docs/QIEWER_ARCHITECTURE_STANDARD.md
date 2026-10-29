@@ -140,6 +140,17 @@ each registered owner performs its own reclaim and reports unavoidable residual
 usage. Neither integration introduces a status controller or a global content
 cache. Detailed lifecycle and accounting rules remain in the resource document.
 
+ViewerApp's thumbnail-image owner exposes typed lookup, usage/identity snapshots,
+profile synchronization, invalidation and current-prefetch store operations.
+Its CPU thumbnails and UI bitmaps retain their separate budget registration;
+ImageCacheRuntime still owns ordinary CPU/GPU residency. Its opaque, noncopyable
+`ThumbnailSyncLease` retains the existing atomic synchronization domain for
+thumbnail trim, active-presentation protection and prefetch currentness. The
+public mutex accessor is removed; the lease exposes only those two predicates,
+without a mutex handle or generic callback API. Heavy execution admission uses the local
+`AcquireCancellableLock` RAII primitive; request/generation/terminal owners stay
+with their original lanes, and the existing 8 ms retry mechanism remains.
+
 See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
 ## 6. Document model

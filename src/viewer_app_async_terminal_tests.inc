@@ -1,6 +1,121 @@
 // Controlled production transport checks. This file is included inside
 // ViewerApp and exercises the same scalar terminal WndProc handlers used when
 // a worker cannot enqueue its pointer-result message.
+    static const wchar_t* ControlledHeavyLaneName(fasticc::HeavyAdmissionLane lane) noexcept {
+        switch (lane) {
+            case fasticc::HeavyAdmissionLane::RecipePreview: return L"RecipePreview";
+            case fasticc::HeavyAdmissionLane::RecipeSave: return L"RecipeSave";
+            case fasticc::HeavyAdmissionLane::CompareDetail: return L"CompareDetail";
+            case fasticc::HeavyAdmissionLane::CustomCompression: return L"CustomCompression";
+            case fasticc::HeavyAdmissionLane::Compression: return L"Compression";
+            case fasticc::HeavyAdmissionLane::WebpPrepare: return L"WebpPrepare";
+            case fasticc::HeavyAdmissionLane::OcrRegional: return L"OcrRegional";
+        }
+        return L"Unknown";
+    }
+
+    static std::size_t ControlledHeavyLaneIndex(fasticc::HeavyAdmissionLane lane) noexcept {
+        return static_cast<std::size_t>(lane);
+    }
+
+    std::shared_ptr<fasticc::ControlledAdmissionObservation> LoadControlledHeavyObservation(
+        fasticc::HeavyAdmissionLane lane) const noexcept {
+        const std::size_t index = ControlledHeavyLaneIndex(lane);
+        if (index >= controlledHeavyObservations_.size()) return {};
+        return std::atomic_load_explicit(
+            &controlledHeavyObservations_[index], std::memory_order_acquire);
+    }
+
+    void StoreControlledHeavyObservation(
+        fasticc::HeavyAdmissionLane lane,
+        std::shared_ptr<fasticc::ControlledAdmissionObservation> observation) noexcept {
+        const std::size_t index = ControlledHeavyLaneIndex(lane);
+        if (index >= controlledHeavyObservations_.size()) return;
+        std::atomic_store_explicit(
+            &controlledHeavyObservations_[index], std::move(observation), std::memory_order_release);
+    }
+
+    void LogControlledHeavyObservation(
+        const wchar_t* event,
+        const fasticc::ControlledAdmissionObservation& observation) const {
+        const std::uint64_t userBefore = observation.userCpu100nsBefore.load(std::memory_order_relaxed);
+        const std::uint64_t userAfter = observation.userCpu100nsAfter.load(std::memory_order_relaxed);
+        const std::uint64_t kernelBefore = observation.kernelCpu100nsBefore.load(std::memory_order_relaxed);
+        const std::uint64_t kernelAfter = observation.kernelCpu100nsAfter.load(std::memory_order_relaxed);
+        const std::uint64_t cyclesBefore = observation.cyclesBefore.load(std::memory_order_relaxed);
+        const std::uint64_t cyclesAfter = observation.cyclesAfter.load(std::memory_order_relaxed);
+        const bool cpuAvailable = observation.threadCpuAvailable.load(std::memory_order_relaxed);
+        const bool cyclesAvailable = observation.cyclesAvailable.load(std::memory_order_relaxed);
+        const DWORD pid = GetCurrentProcessId();
+        const DWORD tid = static_cast<DWORD>(observation.threadId.load(std::memory_order_relaxed));
+        const std::wstring line = L"event=" + std::wstring(event ? event : L"sample") +
+            L" lane=" + ControlledHeavyLaneName(observation.lane) +
+            L" pid=" + std::to_wstring(pid) + L" tid=" + std::to_wstring(tid) +
+            L" checks=" + std::to_wstring(observation.checks.load(std::memory_order_relaxed)) +
+            L" wait_ns=" + std::to_wstring(observation.waitNanoseconds.load(std::memory_order_relaxed)) +
+            L" wait_available=" + std::to_wstring(observation.waitAvailable.load(std::memory_order_relaxed) ? 1 : 0) +
+            L" acquired=" + std::to_wstring(observation.acquired.load(std::memory_order_relaxed) ? 1 : 0) +
+            L" finished=" + std::to_wstring(observation.finished.load(std::memory_order_acquire) ? 1 : 0) +
+            L" cpu_available=" + std::to_wstring(cpuAvailable ? 1 : 0) +
+            L" cpu_user_100ns=" + std::to_wstring(cpuAvailable && userAfter >= userBefore ? userAfter - userBefore : 0u) +
+            L" cpu_kernel_100ns=" + std::to_wstring(cpuAvailable && kernelAfter >= kernelBefore ? kernelAfter - kernelBefore : 0u) +
+            L" cycles_available=" + std::to_wstring(cyclesAvailable ? 1 : 0) +
+            L" cycles=" + std::to_wstring(cyclesAvailable && cyclesAfter >= cyclesBefore ? cyclesAfter - cyclesBefore : 0u) +
+            L" context_switches_available=" + std::to_wstring(
+                observation.contextSwitchesAvailable.load(std::memory_order_relaxed) ? 1 : 0) +
+            L" business=" + std::to_wstring(observation.businessStarted.load(std::memory_order_relaxed) ? 1 : 0) +
+            L" com_init_in_business=" + std::to_wstring(observation.comInitEntered.load(std::memory_order_relaxed) ? 1 : 0);
+        fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_MEASURE", line);
+    }
+
+    template <typename Cancelled>
+    std::unique_lock<std::mutex> AcquireHeavyOperation(
+        fasticc::HeavyAdmissionLane lane, Cancelled&& cancelled) {
+        auto observation = LoadControlledHeavyObservation(lane);
+        if (!observation) {
+            return fasticc::AcquireCancellableLock(
+                heavyOperationMutex_, std::forward<Cancelled>(cancelled));
+        }
+
+        const DWORD pid = GetCurrentProcessId();
+        const DWORD tid = GetCurrentThreadId();
+        fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_MEASURE",
+            L"event=begin lane=" + std::wstring(ControlledHeavyLaneName(lane)) +
+                L" pid=" + std::to_wstring(pid) + L" tid=" + std::to_wstring(tid));
+        std::unique_lock<std::mutex> lock;
+        try {
+            lock = fasticc::AcquireCancellableLockObserved(
+                heavyOperationMutex_, std::forward<Cancelled>(cancelled), observation);
+        } catch (...) {
+            LogControlledHeavyObservation(L"end_exception", *observation);
+            throw;
+        }
+        LogControlledHeavyObservation(L"end", *observation);
+        if (lane == fasticc::HeavyAdmissionLane::WebpPrepare &&
+            shuttingDown_.load(std::memory_order_acquire)) {
+            wchar_t rootText[32768]{};
+            GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+                static_cast<DWORD>(std::size(rootText)));
+            const std::filesystem::path expectedOutput = std::filesystem::path(rootText) / L"admission.jpg";
+            const bool outputCreated = GetFileAttributesW(expectedOutput.c_str()) != INVALID_FILE_ATTRIBUTES;
+            const bool cancelledBeforeBusiness = !lock.owns_lock() &&
+                !observation->businessStarted.load(std::memory_order_acquire);
+            fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                L"phase=1 cancelled=" + std::to_wstring(cancelledBeforeBusiness ? 1 : 0) +
+                    L" output_created=" + std::to_wstring(outputCreated ? 1 : 0) +
+                    L" lane=WebpPrepare");
+        }
+        return lock;
+    }
+
+    void MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane lane, bool comInitInBusiness) {
+        const auto observation = LoadControlledHeavyObservation(lane);
+        if (!observation) return;
+        observation->businessStarted.store(true, std::memory_order_release);
+        if (comInitInBusiness) observation->comInitEntered.store(true, std::memory_order_release);
+        LogControlledHeavyObservation(L"business", *observation);
+    }
+
     int RunControlledPrefetchAliasTests() {
         if (!ControlledGuiValidationMode()) return -1;
         int failures = 0;
@@ -100,7 +215,8 @@
     int RunControlledAsyncTerminalTests() {
         if (!ControlledGuiValidationMode()) return -1;
         if (clipboardCopyBusy_ || clipboardPasteBusy_ || compression_.busy ||
-            externalEditPrepareBusy_ || externalEditWatchProbeBusy_) return -1;
+            externalEditPrepareBusy_ || externalEditWatchProbeBusy_ || dirty_ ||
+            editWorkspaceRuntime_.Session().Active()) return -1;
 
         int failures = 0;
         const auto check = [&](bool ok, const wchar_t* label) {
@@ -108,6 +224,113 @@
             fasticc::AppendDiagnosticLog(
                 L"ASYNC_TERMINAL_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
         };
+
+        // Exercise the actual Viewer thumbnail owner against the real loaded
+        // sample. These are cache operations only; the source is not modified.
+        const auto thumbnailSource = CurrentSourcePath();
+        const auto thumbnailKey = LogicalCacheKey(thumbnailSource);
+        const auto thumbnailIdentity = QueryFileIdentity(thumbnailSource);
+        const auto thumbnailImage = currentImage_;
+        const auto thumbnailProfile = ThumbnailMonitorProfileSnapshot();
+        fasticc::UiAsyncGate thumbnailRequest;
+        const auto thumbnailTicket = thumbnailRequest.Begin(thumbnailSource);
+        const auto thumbnailEpoch = imageCache_.CurrentPrefetchEpoch();
+        check(thumbnailIdentity.valid && thumbnailImage && StoreThumbnailImageIfCurrent(
+            thumbnailKey, ThumbnailImageCacheEntry{thumbnailImage, thumbnailIdentity, 0u, false,
+                ThumbnailPixelProvenance::QiewerClean}, thumbnailEpoch, thumbnailTicket, thumbnailProfile),
+            L"typed thumbnail owner stores a current real sample");
+        const auto retainedThumbnail = LookupThumbnailImage(thumbnailKey, thumbnailIdentity, true);
+        check(retainedThumbnail.image == thumbnailImage && !retainedThumbnail.alreadyBadged &&
+            retainedThumbnail.provenance == ThumbnailPixelProvenance::QiewerClean,
+            L"thumbnail snapshot retains exact pixels identity and clean provenance");
+        auto wrongIdentity = thumbnailIdentity;
+        ++wrongIdentity.fileSize;
+        check(!LookupThumbnailImage(thumbnailKey, wrongIdentity).image,
+            L"thumbnail snapshot rejects a changed source version");
+        const auto thumbnailUsage = ThumbnailImageUsageSnapshot();
+        check(thumbnailUsage.first > 0u && thumbnailUsage.second >= DecodedImageByteSize(thumbnailImage) &&
+            ThumbnailCacheBytesSnapshot() == thumbnailUsage.second + thumbnailBitmapBytes_.load(),
+            L"thumbnail owner preserves separate CPU and bitmap accounting");
+        InvalidateCachedPaths({thumbnailSource});
+        check(retainedThumbnail.image == thumbnailImage && !LookupThumbnailImage(thumbnailKey, thumbnailIdentity).image,
+            L"invalidation erases residency while an old shared snapshot stays alive");
+        check(!StoreThumbnailImageIfCurrent(thumbnailKey, retainedThumbnail, thumbnailEpoch,
+                thumbnailTicket, thumbnailProfile) && !CachedFolderIdentity(thumbnailSource).valid &&
+                !LookupThumbnailImage(thumbnailKey, thumbnailIdentity).image,
+            L"old thumbnail epoch cannot republish pixels or its folder fingerprint");
+        SetThumbnailMonitorProfile(thumbnailProfile + L".controlled-mismatch");
+        check(!StoreThumbnailImageIfCurrent(thumbnailKey, retainedThumbnail, imageCache_.CurrentPrefetchEpoch(),
+                thumbnailTicket, thumbnailProfile),
+            L"thumbnail commit rejects a changed monitor profile");
+        SetThumbnailMonitorProfile(thumbnailProfile);
+        check(StoreThumbnailImageIfCurrent(thumbnailKey, retainedThumbnail, imageCache_.CurrentPrefetchEpoch(),
+                thumbnailTicket, thumbnailProfile),
+            L"fresh thumbnail epoch restores the same real source through its owner");
+        thumbnailRequest.Cancel();
+        check(!StoreThumbnailImageIfCurrent(thumbnailKey, retainedThumbnail, imageCache_.CurrentPrefetchEpoch(),
+                thumbnailTicket, thumbnailProfile),
+            L"cancelled thumbnail ticket cannot publish even in the current epoch");
+
+        // Run the real recipe-preview worker while another operation retains
+        // heavy admission. Supersession must let it join without releasing the
+        // holder, then the normal window message retires its exact result.
+        CancelPendingFullUpgrade();
+        const auto originalRecipeSource = editWorkspaceRuntime_.RecipeSourceImage();
+        const auto originalRecipe = editWorkspaceRuntime_.Recipe();
+        check(editWorkspaceRuntime_.EnsureRasterEditSession(thumbnailImage, thumbnailSource, thumbnailIdentity),
+            L"production workspace owner opens the captured source for preview admission");
+        // A browse-only owner is closed after its previous reset. Open it through
+        // the normal session API and re-arm only after prior workers have joined.
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        fasticc::EditRecipe admissionRecipe;
+        fasticc::EditOperation admissionCrop;
+        admissionCrop.kind = fasticc::EditOperationKind::Crop;
+        admissionCrop.left = 0.1f; admissionCrop.top = 0.1f;
+        admissionCrop.right = 0.9f; admissionCrop.bottom = 0.9f;
+        admissionRecipe.Append(admissionCrop);
+        editWorkspaceRuntime_.SetRecipeSourceImage(thumbnailImage);
+        editWorkspaceRuntime_.ReplaceRecipe(admissionRecipe);
+        auto heavyHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        const auto admissionChecks = std::make_shared<std::atomic<unsigned>>(0u);
+        QueueRecipePreviewUpgrade(thumbnailSource, imageLoad_.CurrentGeneration(), 256u, admissionChecks);
+        const auto queuedPreviewGeneration = editWorkspaceRuntime_.CurrentRecipePreviewGeneration();
+        const auto admissionDeadline = GetTickCount64() + 10000u;
+        while (admissionChecks->load(std::memory_order_relaxed) < 2u && GetTickCount64() < admissionDeadline) Sleep(1u);
+        check(admissionChecks->load(std::memory_order_relaxed) >= 2u,
+            L"production preview observes failed heavy admission before cancellation");
+        AdvanceRecipePreviewGeneration();
+        const auto replacementPreviewLease = BeginOverlayLease(fasticc::OverlayLeaseKind::PreviewQuality,
+            editWorkspaceRuntime_.CurrentRecipePreviewGeneration(), L"controlled replacement");
+        const auto cancelStarted = GetTickCount64();
+        std::thread previewJoin([this]() { editWorkspaceRuntime_.JoinRecipePreviewWorkers(); });
+        const bool retiredWhileHeld = WaitForSingleObject(previewJoin.native_handle(), 10000u) == WAIT_OBJECT_0;
+        if (!retiredWhileHeld) heavyHolder.unlock();
+        previewJoin.join();
+        const auto cancelElapsed = GetTickCount64() - cancelStarted;
+        check(retiredWhileHeld && heavyHolder.owns_lock(),
+            L"production recipe-preview cancellation joins while another heavy operation is held");
+        if (heavyHolder.owns_lock()) heavyHolder.unlock();
+        MSG previewMessage{};
+        bool previewCancellationDelivered = false;
+        while (PeekMessageW(&previewMessage, hwnd_, kMessageRecipePreviewReady, kMessageRecipePreviewReady, PM_REMOVE)) {
+            if (previewMessage.lParam) {
+                const auto* completion = reinterpret_cast<const RecipePreviewAsyncResult*>(previewMessage.lParam);
+                previewCancellationDelivered = previewCancellationDelivered ||
+                    (completion->generation == queuedPreviewGeneration &&
+                     completion->result == HRESULT_FROM_WIN32(ERROR_CANCELLED));
+            }
+            DispatchMessageW(&previewMessage);
+        }
+        check(previewCancellationDelivered, L"actual cancelled preview completion reaches the normal window handler");
+        check(CompleteOverlayLease(replacementPreviewLease) && currentImage_ == thumbnailImage &&
+            editWorkspaceRuntime_.CurrentRecipePreviewGeneration() != queuedPreviewGeneration,
+            L"cancelled production preview preserves replacement lease and cannot publish old pixels");
+        editWorkspaceRuntime_.ResetWorkspace();
+        editWorkspaceRuntime_.SetRecipeSourceImage(originalRecipeSource);
+        editWorkspaceRuntime_.ReplaceRecipe(originalRecipe);
+        fasticc::AppendDiagnosticLog(L"ASYNC_TERMINAL_TEST",
+            L"HEAVY_WAIT_MEASURE cancel_join_ms=" + std::to_wstring(cancelElapsed) +
+            L" holder_retained=" + std::to_wstring(retiredWhileHeld ? 1 : 0));
 
         // Exercise rejected publication after encoding, at the real commit
         // boundary. The hook only affects this controlled Viewer and its files.
@@ -1125,5 +1348,404 @@
         fasticc::AppendDiagnosticLog(
             L"PREFETCH_HANDOFF_TEST",
             L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledHeavyAdmissionTests(unsigned phase) {
+        if (!ControlledGuiValidationMode() || !hwnd_ || !IsWindow(hwnd_)) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto waitFor = [&](const std::function<bool()>& predicate,
+                                 ULONGLONG timeoutMs = 10000u,
+                                 bool pumpMessages = true) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            for (;;) {
+                if (pumpMessages && hwnd_ && IsWindow(hwnd_)) {
+                    constexpr UINT messages[] = {
+                        kMessageRecipePreviewReady, kMessageRecipeSaveReady,
+                        kMessageCompareImageReady, kMessageCompareDetailReady,
+                        kMessageCompareLoadTerminal, kMessageCompressionReady,
+                        kMessageCompressionTerminal, kMessageOcrPrepared};
+                    MSG message{};
+                    for (const UINT id : messages) {
+                        while (PeekMessageW(&message, hwnd_, id, id, PM_REMOVE) != FALSE) {
+                            DispatchMessageW(&message);
+                        }
+                    }
+                }
+                if (predicate()) return true;
+                if (GetTickCount64() >= deadline) return false;
+                Sleep(5u);
+            }
+            return true;
+        };
+        const auto installObservation = [&](fasticc::HeavyAdmissionLane lane) {
+            auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(lane);
+            StoreControlledHeavyObservation(lane, observation);
+            return observation;
+        };
+        const auto clearObservation = [&](fasticc::HeavyAdmissionLane lane) {
+            StoreControlledHeavyObservation(lane, {});
+        };
+        const auto observationEntered = [&](
+            const std::shared_ptr<fasticc::ControlledAdmissionObservation>& observation) {
+            return observation && observation->entered.load(std::memory_order_acquire) &&
+                observation->checks.load(std::memory_order_relaxed) >= 2u;
+        };
+        const auto waitAuxiliaryThreads = [&]() {
+            const bool stopped = waitFor([&]() {
+                for (std::thread& worker : auxiliaryThreads_) {
+                    if (worker.joinable() &&
+                        WaitForSingleObject(worker.native_handle(), 0u) != WAIT_OBJECT_0) return false;
+                }
+                return true;
+            });
+            ReapAuxiliaryThreads();
+            return stopped;
+        };
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        const std::filesystem::path root(rootText);
+
+        if (phase == 1u) {
+            if (root.empty() || externalEditPrepareBusy_ || shuttingDown_.load(std::memory_order_acquire) ||
+                !auxiliaryThreads_.empty()) return -1;
+            const std::wstring source = (root / L"admission.webp").wstring();
+            const std::wstring expectedOutput = BuildUniqueEditedPath(
+                root.wstring(), source, L"", L".jpg");
+            const std::wstring firstOutput = (root / L"admission.jpg").wstring();
+            if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES ||
+                !SamePath(expectedOutput, firstOutput) ||
+                GetFileAttributesW(expectedOutput.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                    L"FAIL phase=1 fixture_or_output_precondition");
+                return -1;
+            }
+            const auto observation = installObservation(fasticc::HeavyAdmissionLane::WebpPrepare);
+            auto holderReady = std::make_shared<std::atomic<bool>>(false);
+            try {
+                auxiliaryThreads_.emplace_back([this, holderReady]() {
+                    auto holder = fasticc::AcquireCancellableLock(
+                        heavyOperationMutex_, [this]() { return shuttingDown_.load(std::memory_order_acquire); });
+                    if (!holder.owns_lock()) return;
+                    holderReady->store(true, std::memory_order_release);
+                    while (!shuttingDown_.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    }
+                });
+            } catch (...) {
+                clearObservation(fasticc::HeavyAdmissionLane::WebpPrepare);
+                fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                    L"FAIL phase=1 holder_thread_start");
+                return -1;
+            }
+            const bool holderAcquired = waitFor([&]() {
+                return holderReady->load(std::memory_order_acquire);
+            }, 2000u, false);
+            if (!holderAcquired) {
+                fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                    L"FAIL phase=1 holder_not_acquired");
+                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                return -1;
+            }
+            StartWebpPhotoshopConversion(source, L"");
+            const bool waiting = waitFor([&]() {
+                return observationEntered(observation) || !externalEditPrepareBusy_;
+            }, 10000u);
+            const bool armed = waiting && observationEntered(observation) &&
+                GetFileAttributesW(expectedOutput.c_str()) == INVALID_FILE_ATTRIBUTES;
+            fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                L"phase=1 armed=" + std::to_wstring(armed ? 1 : 0) +
+                    L" lane=WebpPrepare output=" + expectedOutput);
+            if (!armed) {
+                // The real shutdown path is the only cancellation authority for
+                // this request. Posting ordinary WM_CLOSE lets that owner cancel
+                // the worker and release the controlled mutex holder.
+                PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                return 1;
+            }
+            return 0;
+        }
+        if (phase != 0u) return -1;
+
+        ReapAuxiliaryThreads();
+        const std::wstring sourcePath = CurrentSourcePath();
+        const std::wstring expectedSource = (root / L"fruits.jpg").wstring();
+        const FileIdentityRecord sourceIdentity = QueryFileIdentity(sourcePath);
+        if (root.empty() || workspaceMode_ != WorkspaceMode::Normal || dirty_ || !currentImage_ ||
+            !sourceIdentity.valid || !SamePath(sourcePath, expectedSource) || clipboardCopyBusy_ ||
+            clipboardPasteBusy_ || compression_.busy || ocrBusy_ || externalEditPrepareBusy_ ||
+            externalEditWatchProbeBusy_ || editWorkspaceRuntime_.Session().Active() ||
+            recipeSave_.PendingCount() != 0u || compareSession_.AnyUpgradeInFlight() ||
+            !auxiliaryThreads_.empty()) {
+            fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                L"FAIL phase=0 idle_or_real_source_precondition");
+            return -1;
+        }
+
+        const auto checkObserved = [&](
+            const std::shared_ptr<fasticc::ControlledAdmissionObservation>& observation,
+            bool entered, bool finished, bool acquired, bool business, const wchar_t* label) {
+            if (observation && observation->finished.load(std::memory_order_acquire))
+                LogControlledHeavyObservation(L"settled", *observation);
+            const bool ok = observation && entered && finished &&
+                observation->entered.load(std::memory_order_acquire) &&
+                observation->finished.load(std::memory_order_acquire) &&
+                observation->acquired.load(std::memory_order_relaxed) == acquired &&
+                observation->businessStarted.load(std::memory_order_relaxed) == business;
+            check(ok, label);
+            if (ok) {
+                fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+                    L"PASS lane=" + std::wstring(ControlledHeavyLaneName(observation->lane)) +
+                        L" scenario=" + (acquired ? L"single_or_business" : L"cancelled_wait"));
+            }
+            return ok;
+        };
+
+        // The real recipe-preview worker covers an idle/single acquisition and
+        // the measured 2500 ms competing waiter. Its generation remains the only
+        // cancellation authority; no preview result can become current afterward.
+        const auto originalRecipeSource = editWorkspaceRuntime_.RecipeSourceImage();
+        const auto originalRecipe = editWorkspaceRuntime_.Recipe();
+        if (!editWorkspaceRuntime_.EnsureRasterEditSession(
+                currentImage_, sourcePath, sourceIdentity)) {
+            check(false, L"RecipePreview production session opens for controlled admission");
+            return failures;
+        }
+        const auto restoreRecipeWorkspace = [&]() {
+            editWorkspaceRuntime_.ResetWorkspace();
+            editWorkspaceRuntime_.SetRecipeSourceImage(originalRecipeSource);
+            editWorkspaceRuntime_.ReplaceRecipe(originalRecipe);
+        };
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        fasticc::EditRecipe admissionRecipe;
+        fasticc::EditOperation admissionCrop;
+        admissionCrop.kind = fasticc::EditOperationKind::Crop;
+        admissionCrop.left = 0.1f; admissionCrop.top = 0.1f;
+        admissionCrop.right = 0.9f; admissionCrop.bottom = 0.9f;
+        admissionRecipe.Append(admissionCrop);
+        editWorkspaceRuntime_.SetRecipeSourceImage(currentImage_);
+        editWorkspaceRuntime_.ReplaceRecipe(admissionRecipe);
+
+        auto previewSingle = installObservation(fasticc::HeavyAdmissionLane::RecipePreview);
+        QueueRecipePreviewUpgrade(sourcePath, imageLoad_.CurrentGeneration(), 256u);
+        const bool previewSingleEntered = waitFor([&]() { return observationEntered(previewSingle); });
+        const bool previewSingleBusiness = waitFor([&]() {
+            return previewSingle->businessStarted.load(std::memory_order_acquire) ||
+                previewSingle->finished.load(std::memory_order_acquire);
+        });
+        const bool previewSingleFinished = waitFor([&]() {
+            return previewSingle->finished.load(std::memory_order_acquire);
+        });
+        AdvanceRecipePreviewGeneration();
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        waitFor([&]() { return true; }, 0u);
+        checkObserved(previewSingle, previewSingleEntered, previewSingleFinished,
+            previewSingle->acquired.load(std::memory_order_relaxed),
+            previewSingle->businessStarted.load(std::memory_order_relaxed),
+            L"RecipePreview idle production path reaches real worker business boundary");
+        check(previewSingleBusiness && previewSingle->acquired.load(std::memory_order_relaxed),
+            L"RecipePreview idle path measures a single real admission");
+        clearObservation(fasticc::HeavyAdmissionLane::RecipePreview);
+
+        // Competition and supersession are measured with a real worker holding
+        // the production mutex for 2500 ms. The stale recipe generation is then
+        // retired while still waiting, before the mutex is released.
+        auto previewWait = installObservation(fasticc::HeavyAdmissionLane::RecipePreview);
+        auto previewHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        QueueRecipePreviewUpgrade(sourcePath, imageLoad_.CurrentGeneration(), 256u);
+        const bool previewWaitEntered = waitFor([&]() { return observationEntered(previewWait); }, 3000u, false);
+        if (previewWaitEntered) Sleep(2500u);
+        AdvanceRecipePreviewGeneration();
+        if (previewHolder.owns_lock()) previewHolder.unlock();
+        const bool previewWaitFinished = waitFor([&]() {
+            return previewWait->finished.load(std::memory_order_acquire);
+        });
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        checkObserved(previewWait, previewWaitEntered, previewWaitFinished, false, false,
+            L"RecipePreview supersede cancels the production waiter before decode");
+        check(previewWait->waitNanoseconds.load(std::memory_order_relaxed) >= 2000000000ll,
+            L"RecipePreview competition records the controlled 2500 ms mutex wait");
+        clearObservation(fasticc::HeavyAdmissionLane::RecipePreview);
+        const bool previewMessages = waitFor([&]() { return true; }, 0u);
+        (void)previewMessages;
+        restoreRecipeWorkspace();
+
+        // RecipeSave uses its real queued worker. A newer owner submission
+        // supersedes the waiting request, so no stale failure dialog or output
+        // path is created when its terminal is delivered.
+        auto recipeSaveObservation = installObservation(fasticc::HeavyAdmissionLane::RecipeSave);
+        auto recipeSaveHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        fasticc::RecipeSaveSubmissionAuthority queuedRecipeSave{};
+        const bool recipeSaveQueued = QueueRecipeSaveSnapshot(
+            sourcePath, currentImage_, currentImage_, admissionRecipe, false,
+            false, false, sourceIdentity, &queuedRecipeSave);
+        const bool recipeSaveEntered = recipeSaveQueued && waitFor([&]() {
+            return observationEntered(recipeSaveObservation);
+        }, 5000u, false);
+        if (recipeSaveEntered) Sleep(2500u);
+        const auto supersedingRecipeSave = recipeSave_.BeginSubmission(
+            sourcePath, admissionRecipe.revision + 1u, sourceIdentity.logicalPathKey);
+        const auto cancelledReservation = recipeSave_.CancelSubmission(
+            sourcePath, supersedingRecipeSave.generation, admissionRecipe.revision + 1u);
+        if (recipeSaveHolder.owns_lock()) recipeSaveHolder.unlock();
+        const bool recipeSaveFinished = recipeSaveEntered && waitFor([&]() {
+            return recipeSaveObservation->finished.load(std::memory_order_acquire) &&
+                recipeSave_.PendingCount() == 0u;
+        });
+        checkObserved(recipeSaveObservation, recipeSaveEntered, recipeSaveFinished, false, false,
+            L"RecipeSave newer submission supersedes the production waiter and retires its terminal");
+        check(recipeSaveQueued && (queuedRecipeSave.generation != 0u && queuedRecipeSave.token) &&
+                cancelledReservation == fasticc::RecipeSaveCancellationDecision::Cancelled,
+            L"RecipeSave superseding owner accepts the controlled cancellation");
+        clearObservation(fasticc::HeavyAdmissionLane::RecipeSave);
+
+        const auto finishCompressionWait = [&](fasticc::HeavyAdmissionLane lane,
+                                               const wchar_t* label,
+                                               const std::function<void()>& start) {
+            auto observation = installObservation(lane);
+            auto holder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+            start();
+            const bool entered = waitFor([&]() { return observationEntered(observation); }, 5000u, false);
+            if (compression_.busy) CancelCompression();
+            if (holder.owns_lock()) holder.unlock();
+            const bool finished = entered && waitFor([&]() {
+                return observation->finished.load(std::memory_order_acquire);
+            });
+            const bool workersStopped = waitAuxiliaryThreads();
+            (void)waitFor([&]() { return true; }, 0u);
+            checkObserved(observation, entered, finished && workersStopped, false, false, label);
+            clearObservation(lane);
+            return entered && finished && workersStopped;
+        };
+
+        const std::wstring compressionFinal = CompressionFinalPath(sourcePath, false);
+        const bool compressionTargetAbsent =
+            SamePath(compressionFinal, sourcePath) ||
+            GetFileAttributesW(compressionFinal.c_str()) == INVALID_FILE_ATTRIBUTES;
+        if (!compressionTargetAbsent) {
+            check(false, L"Compression fixture has no pre-existing output target");
+        } else {
+            const bool compressionWait = finishCompressionWait(
+                fasticc::HeavyAdmissionLane::Compression,
+                L"Compression generation cancellation retires its real waiting worker",
+                [this]() { StartCompression(); });
+            check(compressionWait && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal,
+                L"Compression cancel restores the existing workspace owner");
+        }
+
+        if (compressionTargetAbsent && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal) {
+            const bool customWait = finishCompressionWait(
+                fasticc::HeavyAdmissionLane::CustomCompression,
+                L"CustomCompression generation cancellation retires its real waiting worker",
+                [this, admissionCrop]() {
+                    fasticc::CustomCompressionSpec spec{};
+                    spec.width = currentImage_->width; spec.height = currentImage_->height;
+                    StartCustomCompressionFromCrop(spec, admissionCrop);
+                });
+            check(customWait && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal,
+                L"CustomCompression cancel restores the existing workspace owner");
+        } else {
+            check(false, L"CustomCompression fixture retains an idle compression owner");
+        }
+
+        // Compare detail must originate in a real pane request. The harness
+        // supplies a locally copied 1282x1110 photo so the proxy-first Compare
+        // loader schedules the same native-detail worker used by the UI.
+        const std::wstring compareSource = (root / L"compare-source.jpg").wstring();
+        const FileIdentityRecord compareIdentity = QueryFileIdentity(compareSource);
+        bool compareEntered = false;
+        bool compareFinished = false;
+        bool comparePaneReady = false;
+        auto compareObservation = installObservation(fasticc::HeavyAdmissionLane::CompareDetail);
+        auto compareHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        const bool compareEntry = compareIdentity.valid &&
+            EnterCompareWithPastedSource(FileImageLoadSource(compareSource), CompareLoadReason::Paste);
+        if (compareEntry) {
+            const std::size_t roleIndex = CompareRoleIndex(CompareRole::Compare1);
+            comparePaneReady = waitFor([&]() {
+                return compareSession_.PaneImage()[roleIndex] != nullptr;
+            });
+            if (comparePaneReady && !observationEntered(compareObservation) &&
+                compareSession_.PaneImage()[roleIndex]->displayProxy) {
+                for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                    if (CompareStorageIndexForPane(pane) == roleIndex) QueueComparePaneUpgrade(pane, 0u);
+                }
+            }
+            compareEntered = waitFor([&]() {
+                return observationEntered(compareObservation);
+            }, 5000u);
+            if (compareEntered) {
+                compareSession_.InvalidateUpgrade(roleIndex);
+                CancelCompareDetailUpgradeIo(roleIndex);
+            }
+        }
+        if (compareHolder.owns_lock()) compareHolder.unlock();
+        if (compareEntered) {
+            compareFinished = waitFor([&]() {
+                return compareObservation->finished.load(std::memory_order_acquire);
+            });
+            const bool compareThreadsStopped = waitFor([&]() {
+                for (auto& entry : compareSession_.UpgradeThreads()) {
+                    if (entry.worker.joinable() &&
+                        WaitForSingleObject(entry.worker.native_handle(), 0u) != WAIT_OBJECT_0) return false;
+                }
+                return true;
+            });
+            compareFinished = compareFinished && compareThreadsStopped;
+            ReapCompareUpgradeThreads();
+        }
+        if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+        check(comparePaneReady, L"CompareDetail proxy is admitted through the real Compare pane load");
+        checkObserved(compareObservation, compareEntered, compareFinished, false, false,
+            L"CompareDetail InvalidateUpgrade cancels the real pane worker before decode");
+        check(workspaceMode_ == WorkspaceMode::Normal && SamePath(CurrentSourcePath(), sourcePath) &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+            L"CompareDetail exits through its owner while retaining the original source identity");
+        clearObservation(fasticc::HeavyAdmissionLane::CompareDetail);
+
+        // The regional OCR preparation worker is cancelled at its local heavy
+        // source-decode wait. Keep its normal temp path inside the controlled
+        // project root, and never let the OCR controller start recognition.
+        const std::wstring processTemp = []() {
+            wchar_t path[MAX_PATH + 1]{};
+            const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(path)), path);
+            std::wstring result = length > 0u && length < std::size(path) ? std::wstring(path, length) : std::wstring{};
+            while (result.size() > 3u && (result.back() == L'\\' || result.back() == L'/')) result.pop_back();
+            return result;
+        }();
+        const std::wstring controlledTemp = (root / L"temp").wstring();
+        if (settings_.ocrEngine != 0 || processTemp.empty() || !SamePath(processTemp, controlledTemp)) {
+            check(false, L"OcrRegional requires WindowsLocal OCR and project-local process TEMP");
+        } else {
+            auto ocrObservation = installObservation(fasticc::HeavyAdmissionLane::OcrRegional);
+            auto ocrHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+            fasticc::RedactPoint p0{}; p0.u = 0.1f; p0.v = 0.1f;
+            fasticc::RedactPoint p1{}; p1.u = 0.9f; p1.v = 0.1f;
+            fasticc::RedactPoint p2{}; p2.u = 0.5f; p2.v = 0.9f;
+            RequestOcrForRegion({p0, p1, p2});
+            const bool entered = waitFor([&]() { return observationEntered(ocrObservation); }, 5000u);
+            if (ocrBusy_) CancelOcr();
+            if (ocrHolder.owns_lock()) ocrHolder.unlock();
+            const bool finished = entered && waitFor([&]() {
+                return ocrObservation->finished.load(std::memory_order_acquire);
+            });
+            const bool workersStopped = waitAuxiliaryThreads();
+            checkObserved(ocrObservation, entered, finished && workersStopped, false, false,
+                L"OcrRegional CancelOcr retires its real local preparation waiter before recognition");
+            check(!ocrBusy_, L"OcrRegional cancellation closes the existing request owner");
+            clearObservation(fasticc::HeavyAdmissionLane::OcrRegional);
+        }
+
+        const bool phase0Passed = failures == 0;
+        fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_TEST",
+            std::wstring(phase0Passed ? L"PASS phase=0" : L"FAIL phase=0") +
+                L" failures=" + std::to_wstring(failures) +
+                L" production_lanes=6 webp_phase=1");
         return failures;
     }

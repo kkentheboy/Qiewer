@@ -128,9 +128,23 @@ int main() {
     CHECK(fasticc::IsRawExtension(L"capture.CR3"));
     CHECK(fasticc::IsPsdExtension(L"layout.PSB"));
     CHECK(fasticc::IsAiExtension(L"logo.AI"));
-    CHECK(fasticc::IsEditableExtension(L"photo.JFIF"));
+    CHECK(fasticc::IsJpegFamilyExtension(L".jpg"));
+    CHECK(fasticc::IsJpegFamilyExtension(L"C:\\Work\\Photo.JPEG"));
+    CHECK(fasticc::IsJpegFamilyExtension(L"photo.JpE"));
+    CHECK(fasticc::IsJpegFamilyExtension(L"photo.JFIF"));
+    CHECK(!fasticc::IsJpegFamilyExtension(L"notes.txt"));
+    for (const wchar_t* extension : {
+             L".bmp", L".dib", L".rle", L".jpg", L".jpeg", L".jpe", L".jfif",
+             L".png", L".tif", L".tiff", L".wdp", L".jxr", L".hdp"}) {
+        CHECK(fasticc::IsEditableExtension(extension));
+    }
+    CHECK(fasticc::IsEditableExtension(L"C:\\Work\\Photo.TIFF"));
     CHECK(!fasticc::IsEditableExtension(L"capture.raw"));
-    CHECK(fasticc::IsAlphaCapableEditableExtension(L"alpha.PNG"));
+    CHECK(!fasticc::IsEditableExtension(L"image.webp"));
+    for (const wchar_t* extension : {L".png", L".tif", L".tiff", L".wdp", L".jxr", L".hdp"}) {
+        CHECK(fasticc::IsAlphaCapableEditableExtension(extension));
+    }
+    CHECK(fasticc::IsAlphaCapableEditableExtension(L"C:\\Work\\alpha.JXR"));
     CHECK(!fasticc::IsAlphaCapableEditableExtension(L"photo.jpg"));
     CHECK(fasticc::IsImageExtension(L"image.HEIC"));
     CHECK(fasticc::IsImageExtension(L"painting.psd"));
