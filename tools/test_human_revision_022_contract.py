@@ -24,13 +24,20 @@ assert 'sourcePath;' not in rotation_state
 assert 'FileIdentityRecord sourceIdentity{};' not in rotation_state
 
 # Compression final publication and source recycle are identity guarded.
-confirm = MAIN[MAIN.index('void ConfirmCompression()'):MAIN.index('std::shared_ptr<DecodedImage> BuildInvertedImage(')]
-assert 'const FileIdentityRecord expectedSourceIdentity = compression_.sourceIdentity;' in confirm
-assert 'CreateUndoBackup(' in confirm
-assert 'FileCommitTransaction::PublishNew(' in confirm
-assert 'ReplaceOriginalFile(' in confirm
-assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in confirm
-assert 'InstallDiskCommitUndoBoundary(' in confirm
+commit = MAIN[MAIN.index('void CommitCompressionResult(bool createCopy)'):
+              MAIN.index('std::shared_ptr<DecodedImage> BuildInvertedImage(')]
+assert 'const FileIdentityRecord expectedSourceIdentity = compression_.sourceIdentity;' in commit
+assert 'CreateUndoBackup(' in commit
+assert 'FileCommitTransaction::PublishNew(' in commit
+assert 'ReplaceOriginalFile(' in commit
+assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in commit
+assert 'InstallDiskCommitUndoBoundary(' in commit
+assert 'compression_.stagedIdentity' in commit
+assert 'settings_.replaceSourceAfterFormatChange' in commit
+assert 'if (createCopy || !replaceSourceAfterFormatChange)' in commit
+assert 'CompressionCopyFinalPath(source, compression_.finalPath)' in commit
+assert 'CommitCompressionResult(false)' in MAIN[MAIN.index('void ConfirmCompression()'):]
+assert 'CommitCompressionResult(true)' in MAIN[MAIN.index('void CreateCompressionCopy()'):]
 
 # The physical transaction API owns backup/replace/new-path publication.
 for token in ('CreateUndoCheckpoint(', 'ReplaceSource(', 'PublishNew('):

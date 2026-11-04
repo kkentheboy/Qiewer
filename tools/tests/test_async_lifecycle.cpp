@@ -205,7 +205,7 @@ void TestCancellableLockCompetitionAndShutdown() {
         std::atomic<bool> waiterAcquired{false};
         std::atomic<unsigned> predicateCalls{0u};
         auto observation = std::make_shared<fasticc::ControlledAdmissionObservation>(
-            fasticc::HeavyAdmissionLane::CustomCompression);
+            fasticc::HeavyAdmissionLane::Compression);
 
         std::thread waiter([&]() {
             auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&]() {

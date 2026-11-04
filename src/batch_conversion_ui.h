@@ -38,6 +38,7 @@ struct BatchConversionOptions {
     BatchConversionFormat format = BatchConversionFormat::Jpeg;
     int quality = 95; // Used by JPEG; kept in the shared options for callbacks.
     std::uint32_t maxLongEdge = 0u; // Zero preserves the source dimensions.
+    std::uint32_t maxKilobytes = 0u; // Zero means no hard file size limit (KB).
     std::wstring outputDirectory; // Empty means the source file's directory.
 };
 

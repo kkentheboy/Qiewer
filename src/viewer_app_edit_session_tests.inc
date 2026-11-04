@@ -1154,6 +1154,22 @@
             if (!value) ++failures;
             fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + name);
         };
+        EnsureCompressionControls();
+        wchar_t compressionSaveText[32]{};
+        wchar_t compressionCopyText[32]{};
+        wchar_t compressionCancelText[32]{};
+        if (compressionSaveButton_) GetWindowTextW(compressionSaveButton_, compressionSaveText,
+            static_cast<int>(std::size(compressionSaveText)));
+        if (compressionCopyButton_) GetWindowTextW(compressionCopyButton_, compressionCopyText,
+            static_cast<int>(std::size(compressionCopyText)));
+        if (compressionCancelButton_) GetWindowTextW(compressionCancelButton_, compressionCancelText,
+            static_cast<int>(std::size(compressionCancelText)));
+        check(std::wstring(compressionSaveText) == L"保存" &&
+            std::wstring(compressionCopyText) == L"创建副本" &&
+            std::wstring(compressionCancelText) == L"取消" &&
+            GetDlgCtrlID(compressionSaveButton_) == static_cast<int>(kButtonCompressionSave) &&
+            GetDlgCtrlID(compressionCopyButton_) == static_cast<int>(kButtonCompressionCopy),
+            L"compression comparison exposes distinct Save, Create Copy and Cancel commands");
         const auto sentinel = [](const std::wstring& path) {
             HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                 nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1252,6 +1268,8 @@
         check(SUCCEEDED(replacementEncodeHr) && replacementStageIdentity.valid,
             L"compression replacement creates a creator-bound JPEG stage from the native PNG source");
         const auto replacementSourceIdentity = QueryFileIdentity(nativeSource);
+        const bool originalReplaceSourceAfterFormatChange = settings_.replaceSourceAfterFormatChange;
+        settings_.replaceSourceAfterFormatChange = false;
         const auto savedCompressionFiles = files_;
         const auto savedCompressionIndex = currentIndex_;
         const auto savedCompressionMode = workspaceMode_;
@@ -1311,6 +1329,53 @@
         } else {
             compression_.Clear();
         }
+        const auto copyStage = (root / L"compression-copy-stage.jpg").wstring();
+        FileIdentityRecord copyStageIdentity{};
+        const HRESULT copyEncodeHr = EncodeImageToFile(
+            copyStage, GUID_ContainerFormatJpeg, *source, 92, {},
+            wicFactory_, false, 0u, &copyStageIdentity);
+        const std::wstring copyFinal = CompressionCopyFinalPath(nativeSource, replacementFinal);
+        const FileIdentityRecord copySourceIdentity = QueryFileIdentity(nativeSource);
+        const auto savedCopyUndoStack = undoStack_;
+        const auto savedCopyFiles = files_;
+        const auto savedCopyIndex = currentIndex_;
+        const auto savedCopyMode = workspaceMode_;
+        settings_.replaceSourceAfterFormatChange = true;
+        undoStack_.clear();
+        if (SUCCEEDED(copyEncodeHr) && copyStageIdentity.valid && !copyFinal.empty() && copySourceIdentity.valid) {
+            files_ = {nativeSource};
+            currentIndex_ = 0u;
+            compression_.sourcePath = nativeSource;
+            compression_.finalPath = replacementFinal;
+            compression_.temporaryPath = copyStage;
+            compression_.sourceIdentity = copySourceIdentity;
+            compression_.stagedIdentity = copyStageIdentity;
+            workspaceMode_ = WorkspaceMode::CompressionCompare;
+            CreateCompressionCopy();
+            const auto copyIdentity = QueryFileIdentity(copyFinal);
+            check(copyIdentity.valid &&
+                VerifySavedImageFile(copyFinal, source->width, source->height, false,
+                    &GUID_ContainerFormatJpeg, wicFactory_) &&
+                GetFileAttributesW(copyStage.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                SameFileIdentity(copySourceIdentity, QueryFileIdentity(nativeSource)),
+                L"Create Copy publishes a correctly extended JPEG and preserves the PNG source even when replacement is enabled");
+            const bool copyHasUndoOwner = std::any_of(undoStack_.begin(), undoStack_.end(), [&](const EditSnapshot& item) {
+                return SamePath(item.replacementPath, copyFinal);
+            });
+            check(undoStack_.empty() && !copyHasUndoOwner,
+                L"Create Copy does not install destructive source-replacement Undo ownership");
+            if (!editWorkspaceRuntime_.Session().Active() && deletedAssetUndoStack_.empty()) UndoLastEdit();
+            check(QueryFileIdentity(copyFinal).valid &&
+                SameFileIdentity(copySourceIdentity, QueryFileIdentity(nativeSource)),
+                L"ordinary Undo cannot remove a published Create Copy output");
+        } else {
+            check(false, L"Create Copy prepares a creator-bound JPEG stage");
+        }
+        undoStack_ = savedCopyUndoStack;
+        files_ = savedCopyFiles;
+        currentIndex_ = savedCopyIndex;
+        workspaceMode_ = savedCopyMode;
+        settings_.replaceSourceAfterFormatChange = originalReplaceSourceAfterFormatChange;
         files_ = savedCompressionFiles;
         currentIndex_ = savedCompressionIndex;
         workspaceMode_ = savedCompressionMode;
@@ -1960,6 +2025,140 @@
         const auto quickCropRevision = editWorkspaceRuntime_.Session().Revision();
         const auto quickCropState = editWorkspaceRuntime_.Session().State();
         const std::size_t quickCropHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto cropMouse = [&](UINT message, float u, float v) {
+            const auto image = DestinationRect();
+            const int x = static_cast<int>(std::lround(image.left + (image.right-image.left)*u));
+            const int y = static_cast<int>(std::lround(image.top + (image.bottom-image.top)*v));
+            SendMessageW(hwnd_, message, message == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(x,y));
+        };
+        const auto wholeCrop = [&]() {
+            return cropHasSelection_ && cropRectImage_.left == 0.0f && cropRectImage_.top == 0.0f &&
+                cropRectImage_.right == currentImage_->width && cropRectImage_.bottom == currentImage_->height &&
+                cropRotationDegrees_ == 0.0f;
+        };
+        cropHasSelection_ = false;
+        cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
+        cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
+        check(wholeCrop(), L"Quick crop image click creates an exact full-image selection");
+        cropRectImage_ = D2D1::RectF(currentImage_->width*0.25f, currentImage_->height*0.25f,
+            currentImage_->width*0.75f, currentImage_->height*0.75f);
+        cropRotationDegrees_ = 0.0f;
+        cropAspectPreset_ = CropAspectPreset::Square;
+        cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
+        cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
+        check(wholeCrop() && cropAspectPreset_ == CropAspectPreset::Original,
+            L"click inside an existing unrotated crop restores the full image and its aspect");
+        cropRectImage_ = D2D1::RectF(currentImage_->width*0.25f, currentImage_->height*0.25f,
+            currentImage_->width*0.75f, currentImage_->height*0.75f);
+        cropRotationDegrees_ = 12.0f;
+        cropAspectPreset_ = CropAspectPreset::Square;
+        cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
+        cropMouse(WM_MOUSEMOVE, 0.5f, 0.5f);
+        cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
+        check(wholeCrop() && cropAspectPreset_ == CropAspectPreset::Original,
+            L"click inside an existing rotated crop restores the full image and its aspect");
+        cropHasSelection_ = false;
+        cropAspectPreset_ = CropAspectPreset::Free;
+        cropAspectLock_ = false;
+        cropMouse(WM_LBUTTONDOWN, 0.2f, 0.2f);
+        cropMouse(WM_MOUSEMOVE, 0.7f, 0.7f);
+        cropMouse(WM_LBUTTONUP, 0.7f, 0.7f);
+        check(cropHasSelection_ && cropDragMoved_ && !wholeCrop() &&
+            cropRectImage_.right > cropRectImage_.left && cropRectImage_.bottom > cropRectImage_.top,
+            L"real crop drag still creates a bounded selection rather than selecting the full image");
+        const auto beforeHandle = cropRectImage_;
+        cropMouse(WM_LBUTTONDOWN, beforeHandle.right/currentImage_->width,
+            beforeHandle.bottom/currentImage_->height);
+        cropMouse(WM_MOUSEMOVE, 0.8f, 0.8f);
+        cropMouse(WM_LBUTTONUP, 0.8f, 0.8f);
+        check(cropDragMoved_ && !wholeCrop() && cropRectImage_.right > beforeHandle.right &&
+            cropRectImage_.bottom > beforeHandle.bottom,
+            L"existing crop corner still resizes through the production pointer route");
+        const auto beforeCaptureLoss = cropRectImage_;
+        cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        check(!wholeCrop() && cropRectImage_.right == beforeCaptureLoss.right &&
+            cropRectImage_.bottom == beforeCaptureLoss.bottom,
+            L"capture cancellation never turns an interrupted crop press into full-image selection");
+        check(editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory &&
+            fasticc::HistoryEquivalent(quickCropState, CurrentEditSessionState()),
+            L"crop selection gestures do not commit document history before confirmation");
+        POINT cropWheelPoint{10, 60};
+        ClientToScreen(hwnd_, &cropWheelPoint);
+        const auto cropWheel = [&](int delta, bool control = true) {
+            SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                MAKEWPARAM(control ? MK_CONTROL : 0, static_cast<WORD>(delta)),
+                MAKELPARAM(cropWheelPoint.x, cropWheelPoint.y));
+        };
+        const auto cropRatio = [&]() {
+            return (cropRectImage_.right - cropRectImage_.left) /
+                (cropRectImage_.bottom - cropRectImage_.top);
+        };
+        const auto setFreeCrop = [&](float ratio) {
+            const float h = std::min(static_cast<float>(currentImage_->height) * 0.4f,
+                static_cast<float>(currentImage_->width) * 0.4f / ratio);
+            const float cx = currentImage_->width * 0.5f;
+            const float cy = currentImage_->height * 0.5f;
+            cropRectImage_ = D2D1::RectF(cx - h * ratio * 0.5f, cy - h * 0.5f,
+                cx + h * ratio * 0.5f, cy + h * 0.5f);
+            cropHasSelection_ = true;
+            cropAspectPreset_ = CropAspectPreset::Free;
+            cropAspectLock_ = false;
+            quickCropWheelRemainder_ = 0;
+        };
+        setFreeCrop(1.4f);
+        const auto beforeRatioCrop = cropRectImage_;
+        const float ratioZoomBefore = zoomTarget_;
+        cropWheel(WHEEL_DELTA / 2);
+        check(cropAspectPreset_ == CropAspectPreset::Free &&
+            cropRectImage_.right == beforeRatioCrop.right,
+            L"Quick crop partial Ctrl wheel waits for one full detent");
+        cropWheel(WHEEL_DELTA / 2);
+        check(cropAspectPreset_ == CropAspectPreset::FourThree &&
+            std::fabs(cropRatio() - 4.0f / 3.0f) < 0.0001f && zoomTarget_ == ratioZoomBefore,
+            L"Quick crop first Ctrl wheel snaps the actual selection to its nearest preset without zoom");
+        const float oldArea = (beforeRatioCrop.right - beforeRatioCrop.left) *
+            (beforeRatioCrop.bottom - beforeRatioCrop.top);
+        check(std::fabs((cropRectImage_.left + cropRectImage_.right) -
+                (beforeRatioCrop.left + beforeRatioCrop.right)) < 0.001f &&
+            std::fabs((cropRectImage_.top + cropRectImage_.bottom) -
+                (beforeRatioCrop.top + beforeRatioCrop.bottom)) < 0.001f &&
+            std::fabs((cropRectImage_.right - cropRectImage_.left) *
+                (cropRectImage_.bottom - cropRectImage_.top) - oldArea) < oldArea * 0.001f,
+            L"Quick crop ratio snap preserves selection center and area");
+        cropWheel(WHEEL_DELTA);
+        check(std::fabs(cropRatio() - 1.5f) < 0.0001f,
+            L"Quick crop next upward detent advances to a wider preset");
+        cropWheel(-WHEEL_DELTA);
+        check(cropAspectPreset_ == CropAspectPreset::FourThree,
+            L"Quick crop downward detent returns to the preceding preset");
+        setFreeCrop(0.70f);
+        cropWheel(-WHEEL_DELTA);
+        check(cropAspectPreset_ == CropAspectPreset::TwoThree,
+            L"Quick crop first downward detent also snaps before stepping");
+        cropWheel(-WHEEL_DELTA * 2);
+        check(cropAspectPreset_ == CropAspectPreset::NineSixteen,
+            L"Quick crop multiple detents stop at the narrowest preset");
+        setFreeCrop(1.0f);
+        cropWheel(WHEEL_DELTA / 2);
+        SendMessageW(hwnd_, WM_KEYUP, VK_CONTROL, 0);
+        cropWheel(WHEEL_DELTA / 2);
+        check(cropAspectPreset_ == CropAspectPreset::Free,
+            L"Quick crop Ctrl release clears fractional detents");
+        cropWheel(WHEEL_DELTA / 2);
+        check(cropAspectPreset_ == CropAspectPreset::Square,
+            L"Quick crop exact free selection matches before advancing");
+        cropHasSelection_ = false;
+        cropAspectPreset_ = CropAspectPreset::Free;
+        cropAspectLock_ = false;
+        cropWheel(WHEEL_DELTA);
+        check(cropHasSelection_ && cropAspectLock_ &&
+            std::fabs(cropRatio() - static_cast<float>(currentImage_->width) / currentImage_->height) < 0.0001f,
+            L"Quick crop without a selection starts at the original image ratio");
+        check(editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
+            HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
+            L"Quick crop ratio wheel changes only the pending overlay without history or commit");
         cropHasSelection_ = false;
         HandleKey(VK_RETURN);
         check(editWorkspaceRuntime_.Active() &&
@@ -2018,13 +2217,14 @@
         // Exercise the real owner-draw path for the six newly-added inspector
         // controls on a private compatible DC.  This catches an ID falling
         // through DrawOwnerButton without changing the visible window.
-        const std::array<std::pair<UINT, HWND>, 6> newInspectorButtons{{
+        const std::array<std::pair<UINT, HWND>, 7> newInspectorButtons{{
             {kEditorColorVibrance, editorColorVibranceButton_},
             {kEditorEffectsTexture, editorEffectsTextureButton_},
             {kEditorEffectsClarity, editorEffectsClarityButton_},
             {kEditorEffectsDehaze, editorEffectsDehazeButton_},
             {kEditorEffectsVignette, editorEffectsVignetteButton_},
-            {kEditorEffectsGrain, editorEffectsGrainButton_}}};
+            {kEditorEffectsGrain, editorEffectsGrainButton_},
+            {kEditorEffectsGrainSize, editorEffectsGrainSizeButton_}}};
         HDC drawScreenDc = hwnd_ ? GetDC(hwnd_) : nullptr;
         HDC drawMemoryDc = drawScreenDc ? CreateCompatibleDC(drawScreenDc) : nullptr;
         HBITMAP drawBitmap = drawScreenDc ? CreateCompatibleBitmap(drawScreenDc, Ui(90), Ui(kButtonSize)) : nullptr;
@@ -2047,6 +2247,7 @@
             const bool fitBeforeDraw = fitMode_;
             const HWND hoverBeforeDraw = hoveredButton_;
             bool fitMatchesAction = true;
+            std::array<COLORREF, 3> actionFeedbackSamples{{CLR_INVALID, CLR_INVALID, CLR_INVALID}};
             for (bool fitted : {false, true}) {
                 fitMode_ = fitted;
                 for (int feedback = 0; feedback < 3; ++feedback) {
@@ -2063,13 +2264,31 @@
                     };
                     const COLORREF fitBackground = sampleActionBackground(kEditorFit, editorFitButton_);
                     const COLORREF actionBackground = sampleActionBackground(kEditorSaveCopy, editorSaveCopyButton_);
+                    actionFeedbackSamples[static_cast<std::size_t>(feedback)] = actionBackground;
                     fitMatchesAction = fitMatchesAction && fitBackground != CLR_INVALID &&
                         fitBackground == actionBackground;
                 }
             }
+            const auto sampleToolBackground = [&](UINT id, HWND control) -> COLORREF {
+                hoveredButton_ = nullptr;
+                DRAWITEMSTRUCT item{};
+                item.CtlID = id;
+                item.hwndItem = control;
+                item.hDC = drawMemoryDc;
+                item.rcItem = RECT{0, 0, Ui(40), Ui(kButtonSize)};
+                if (!DrawOwnerButton(&item)) return CLR_INVALID;
+                return GetPixel(drawMemoryDc, Ui(4), Ui(kButtonSize / 2));
+            };
+            const COLORREF activeToolBackground = sampleToolBackground(kEditorToolColor, editorToolColorButton_);
+            const COLORREF idleToolBackground = sampleToolBackground(kEditorToolMask, editorToolMaskButton_);
             fitMode_ = fitBeforeDraw;
             hoveredButton_ = hoverBeforeDraw;
-            check(fitMatchesAction, L"Fit uses ordinary action feedback independently of the fitted camera state");
+            check(fitMatchesAction &&
+                actionFeedbackSamples[0] != actionFeedbackSamples[1] &&
+                actionFeedbackSamples[1] != actionFeedbackSamples[2] &&
+                activeToolBackground != CLR_INVALID && idleToolBackground != CLR_INVALID &&
+                activeToolBackground != idleToolBackground,
+                L"Fit and rail tools render distinct active/hover/press surface feedback");
         }
         if (drawOldBitmap) SelectObject(drawMemoryDc, drawOldBitmap);
         if (drawBitmap) DeleteObject(drawBitmap);
@@ -2084,7 +2303,7 @@
             EditorParameterKind kind;
             float fasticc::ColorAdjustmentState::* member;
         };
-        const std::array<ColorControlCase, 16> colorControls{{
+        const std::array<ColorControlCase, 17> colorControls{{
             {EditorParameterKind::Exposure, &fasticc::ColorAdjustmentState::exposureEv},
             {EditorParameterKind::Contrast, &fasticc::ColorAdjustmentState::contrast},
             {EditorParameterKind::Highlights, &fasticc::ColorAdjustmentState::highlights},
@@ -2100,7 +2319,8 @@
             {EditorParameterKind::Clarity, &fasticc::ColorAdjustmentState::clarity},
             {EditorParameterKind::Dehaze, &fasticc::ColorAdjustmentState::dehaze},
             {EditorParameterKind::Vignette, &fasticc::ColorAdjustmentState::vignette},
-            {EditorParameterKind::Grain, &fasticc::ColorAdjustmentState::grain}}};
+            {EditorParameterKind::Grain, &fasticc::ColorAdjustmentState::grain},
+            {EditorParameterKind::GrainSize, &fasticc::ColorAdjustmentState::grainSize}}};
         const auto mappingBefore = CurrentEditSessionState();
         for (const auto& item : colorControls) {
             editWorkspaceRuntime_.Session().State() = mappingBefore;
@@ -2109,10 +2329,14 @@
             auto expected = mappingBefore;
             expected.color.*item.member = value;
             const HWND control = EditorControlForParameter(item.kind);
+            const auto& widgets = editorParameterWidgets_[static_cast<std::size_t>(item.kind)];
+            wchar_t displayedValue[64]{};
+            GetWindowTextW(widgets.value, displayedValue, static_cast<int>(std::size(displayedValue)));
             check(control && EditorParameterForControl(control) == item.kind &&
                 EditorParameterValue(item.kind) == value &&
+                std::wstring(displayedValue) == std::to_wstring(static_cast<long long>(std::llround(value))) &&
                 PersistentEquivalent(expected, CurrentEditSessionState()),
-                L"color control maps to exactly its own Session parameter");
+                L"color control maps exactly to its Session parameter and displays a rounded integer");
         }
         editWorkspaceRuntime_.Session().State() = mappingBefore;
         editorParameterScrubChanged_ = false;
@@ -3959,6 +4183,443 @@
             editWorkspaceRuntime_.Session().History().size() == dirtyQuickHistory,
             L"dirty Quick C Esc cancel-exit preserves prior Session history and edits");
 
+        // Exercise the native parameter label, EDIT and trackbar production routes.
+        EndEditorParameterScrub();
+        editWorkspaceRuntime_.ResetWorkspace();
+        ResetEditSession();
+        currentImage_ = sourceImage;
+        currentImageMatchesSource_ = true;
+        dirty_ = false;
+        editorPresentation_ = EditorPresentation::Browse;
+        check(EnterEditWorkspace(), L"parameter widgets enter the existing Full workspace");
+        SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        editorInspectorScrollOffset_ = 0.0f;
+        auto& exposureWidgets = editorParameterWidgets_[static_cast<std::size_t>(EditorParameterKind::Exposure)];
+        auto& contrastWidgets = editorParameterWidgets_[static_cast<std::size_t>(EditorParameterKind::Contrast)];
+        exposureWidgets.expanded = contrastWidgets.expanded = false;
+        LayoutToolbarButtons();
+        // A new same-gesture request cancels old work, while complete old
+        // frames remain admissible until a newer frame is actually presented.
+        // An empty old result must never use that frame allowance to toast.
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        const auto cancelledEpoch = editWorkspaceRuntime_.BeginPreviewInteraction();
+        const auto retiredToken = editWorkspaceRuntime_.BeginRestoreRequest();
+        const auto newestToken = editWorkspaceRuntime_.BeginRestoreRequest();
+        pendingRestorePreviewToken_ = newestToken;
+        const auto errorResult = [&](auto token, fasticc::RestoreSdkRunStatus status) {
+            auto result = std::make_unique<RestorePreviewAsyncResult>();
+            result->token = token;
+            result->interactionEpoch = cancelledEpoch;
+            result->sourceVerified = true;
+            result->sourcePath = editWorkspaceRuntime_.SourcePath();
+            result->sourceIdentity = editWorkspaceRuntime_.SourceIdentity();
+            result->documentId = editWorkspaceRuntime_.Document().Id();
+            result->contextEpoch = editWorkspaceRuntime_.ContextEpoch();
+            result->monitorProfile = monitorProfilePath_;
+            result->execution.restoreStatus = status;
+            result->error = L"无法生成颜色调整状态。";
+            return result;
+        };
+        const auto toastBeforeCancellation = toastText_;
+        HandleRestorePreviewReady(errorResult(retiredToken, fasticc::RestoreSdkRunStatus::Success));
+        HandleRestorePreviewReady(errorResult(retiredToken, fasticc::RestoreSdkRunStatus::Cancelled));
+        check(toastText_ == toastBeforeCancellation &&
+            editWorkspaceRuntime_.IsRestoreRequestCurrent(newestToken),
+            L"superseded empty colour results neither toast nor settle the newer request");
+        HandleRestorePreviewReady(errorResult(newestToken, fasticc::RestoreSdkRunStatus::Failed));
+        check(toastText_ == L"无法生成颜色调整状态。" &&
+            !editWorkspaceRuntime_.RestoreRequestActive(),
+            L"genuine current colour failure still reports its error and settles its request");
+        toastText_ = toastBeforeCancellation;
+        editWorkspaceRuntime_.EndPreviewInteraction();
+        RefreshEditSessionPreview();
+        const auto widgetHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto currentHistoryLabel = [&]() {
+            const auto entries = editWorkspaceRuntime_.Session().History();
+            return entries[editWorkspaceRuntime_.Session().CurrentHistoryIndex()].label;
+        };
+        const auto parameterValueText = [&](const EditorParameterWidgets& widgets) {
+            wchar_t text[64]{};
+            GetWindowTextW(widgets.value, text, static_cast<int>(std::size(text)));
+            return std::wstring(text);
+        };
+        const auto parameterTitleText = [&](EditorParameterKind kind) {
+            wchar_t text[64]{};
+            const HWND control = EditorControlForParameter(kind);
+            GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+            return std::wstring(text);
+        };
+        const auto finishPendingEditorParameterClick = [&]() {
+            if (pendingEditorParameterClickKind_ == EditorParameterKind::None) return false;
+            const ULONGLONG deadline = pendingEditorParameterClickDeadline_;
+            const ULONGLONG timeout = GetTickCount64() +
+                static_cast<ULONGLONG>(GetDoubleClickTime()) + 500u;
+            while (GetTickCount64() <= deadline && GetTickCount64() < timeout) Sleep(1u);
+            if (GetTickCount64() <= deadline) return false;
+            SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
+            return pendingEditorParameterClickKind_ == EditorParameterKind::None;
+        };
+        SetFocus(exposureWidgets.value);
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        check(!exposureWidgets.expanded,
+            L"parameter title press waits until click versus drag intent is known");
+        const int exposureScrubStepPixels = 20 * std::max(1, Ui(3));
+        std::array<std::wstring, 3> exposureScrubValues{};
+        std::array<std::wstring, 3> exposureScrubTitles{};
+        for (int step = 1; step <= 3; ++step) {
+            SendMessageW(editorColorExposureButton_, WM_MOUSEMOVE, MK_LBUTTON,
+                MAKELPARAM(20 + step * exposureScrubStepPixels, 10));
+            exposureScrubValues[static_cast<std::size_t>(step - 1)] = parameterValueText(exposureWidgets);
+            exposureScrubTitles[static_cast<std::size_t>(step - 1)] = parameterTitleText(EditorParameterKind::Exposure);
+        }
+        const bool scrubFramesCorrect = (exposureWidgets.expanded && IsWindowVisible(exposureWidgets.slider) &&
+            GetFocus() == exposureWidgets.value && exposureScrubValues[0] == L"1" &&
+            exposureScrubValues[1] == L"2" && exposureScrubValues[2] == L"3" &&
+            exposureScrubTitles[0] == L"曝光 +1" && exposureScrubTitles[1] == L"曝光 +2" &&
+            exposureScrubTitles[2] == L"曝光 +3" &&
+            std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 3.0f) < 0.00001f &&
+            editorParameterPreviewTimerArmed_ &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == widgetHistory);
+        if (!scrubFramesCorrect) {
+            fasticc::AppendDiagnosticLog(L"EDIT_SESSION_TEST", L"scrub-frame-detail values=" +
+                exposureScrubValues[0] + L"," + exposureScrubValues[1] + L"," + exposureScrubValues[2] +
+                L" titles=" + exposureScrubTitles[0] + L"," + exposureScrubTitles[1] + L"," + exposureScrubTitles[2] +
+                L" focus=" + std::to_wstring(GetFocus() == exposureWidgets.value) +
+                L" value=" + std::to_wstring(EditorParameterValue(EditorParameterKind::Exposure)) +
+                L" previewTimer=" + std::to_wstring(editorParameterPreviewTimerArmed_) +
+                L" history=" + std::to_wstring(editWorkspaceRuntime_.Session().CurrentHistoryIndex()) +
+                L" expectedHistory=" + std::to_wstring(widgetHistory));
+        }
+        check(scrubFramesCorrect,
+            L"each title-drag frame updates rounded EDIT text while focused, with preview throttling and commit timing unchanged");
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0,
+            MAKELPARAM(20 + 3 * exposureScrubStepPixels, 10));
+        check(exposureWidgets.expanded && IsWindowVisible(exposureWidgets.slider) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == widgetHistory + 1u,
+            L"parameter label release retains slider and creates one scrub checkpoint");
+        check(currentHistoryLabel() == EditorParameterHistoryLabel(EditorParameterKind::Exposure),
+            L"scrub history names its exact parameter and committed value");
+
+        const auto expandedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory,
+            L"first click of an expanded-title double click does not collapse or add history");
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
+            EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory + 1u,
+            L"expanded-title double click resets once, cancels its pending toggle and preserves layout");
+        const float afterLabel = EditorParameterValue(EditorParameterKind::Exposure);
+
+        const auto beforeDelayedCollapseHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeDelayedCollapseHistory,
+            L"stationary title click leaves the expanded row unchanged during the double-click window");
+        SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure,
+            L"an early title-click timer cannot commit before its real deadline");
+        check(finishPendingEditorParameterClick() && !exposureWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeDelayedCollapseHistory,
+            L"one stationary title click collapses after the deadline without changing value history");
+
+        // Establish a non-default value in history so the collapsed-state reset
+        // must create one normal checkpoint while retaining the collapsed row.
+        editWorkspaceRuntime_.Session().State().color.exposureEv = 0.75f;
+        editWorkspaceRuntime_.Session().Checkpoint(L"双击重置测试值");
+        SyncEditorParameterWidgets(EditorParameterKind::Exposure, true);
+        const auto collapsedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(!exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+            EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == collapsedDoubleClickHistory,
+            L"first click of a collapsed-title double click does not expand or reset the value");
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(!exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
+            EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == collapsedDoubleClickHistory + 1u,
+            L"collapsed-title double click resets once and preserves the collapsed layout");
+
+        const auto beforeToolSwitchHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        const bool clickWasPending = pendingEditorParameterClickKind_ == EditorParameterKind::Exposure;
+        SelectEditTool(fasticc::EditTool::CropTransform);
+        SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
+        const bool toolSwitchRetiredClick = clickWasPending &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None && !exposureWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeToolSwitchHistory;
+        SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        check(toolSwitchRetiredClick && !exposureWidgets.expanded,
+            L"switching tools cancels a pending title toggle so its stale timer cannot change layout");
+
+        const auto beforeExposureReexpandHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(!exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+            finishPendingEditorParameterClick() && exposureWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeExposureReexpandHistory,
+            L"a single title click expands the parameter after returning to its tool");
+
+        const auto beforeIndependentClicks = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(80, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(80, 10));
+        check(!exposureWidgets.expanded && finishPendingEditorParameterClick() && exposureWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeIndependentClicks,
+            L"two independent DOWN clicks outside the double-click rectangle retain both disclosure actions");
+
+        SendMessageW(editorColorContrastButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorContrastButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        const auto beforeContrastExpansionHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        check(!contrastWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Contrast &&
+            finishPendingEditorParameterClick() && exposureWidgets.expanded && contrastWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeContrastExpansionHistory &&
+            std::fabs(EditorParameterCardExtraDip(0) - 2.0f * kEditorParameterSliderRowDip) < 0.01f,
+            L"one delayed title click expands another parameter without editing or hiding existing sliders");
+        const auto beforeTitleToggleHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+            finishPendingEditorParameterClick() && !exposureWidgets.expanded && contrastWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeTitleToggleHistory,
+            L"delayed stationary title click collapses only its slider without editing or history");
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(finishPendingEditorParameterClick() && exposureWidgets.expanded,
+            L"a later single title click expands the collapsed parameter after its deadline");
+        wchar_t minimumText[32]{}, maximumText[32]{}, collapseText[32]{};
+        GetWindowTextW(exposureWidgets.minimum, minimumText, static_cast<int>(std::size(minimumText)));
+        GetWindowTextW(exposureWidgets.maximum, maximumText, static_cast<int>(std::size(maximumText)));
+        GetWindowTextW(exposureWidgets.collapse, collapseText, static_cast<int>(std::size(collapseText)));
+        check(exposureWidgets.expanded && std::wstring(minimumText) == L"-5" &&
+            std::wstring(maximumText) == L"5" && collapseText[0] == L'\0',
+            L"slider displays both numeric bounds and an unlabeled collapse glyph");
+        SetFocus(exposureWidgets.value);
+        check(GetFocus() == exposureWidgets.value,
+            L"parameter numeric field retains native typing focus after EN_SETFOCUS");
+        const auto numericInputHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SetWindowTextW(exposureWidgets.value, L"0.37");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == numericInputHistory + 1u && GetFocus() == hwnd_ &&
+            parameterValueText(exposureWidgets) == L"0",
+            L"parameter native numeric input commits exact decimals once on Enter");
+        check(currentHistoryLabel() == L"曝光 0",
+            L"numeric history uses integer presentation while Session retains its exact decimal value");
+        const auto preciseValueHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SetFocus(exposureWidgets.value);
+        SetFocus(hwnd_);
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseValueHistory &&
+            parameterValueText(exposureWidgets) == L"0",
+            L"focusing and blurring an unchanged rounded parameter display cannot quantize Session precision");
+        UndoEditSessionState();
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - afterLabel) < 0.0001f,
+            L"parameter numeric input shares normal Session Undo");
+        RedoEditSessionState();
+        const auto typedHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        for (const wchar_t* invalid : {L"", L"-", L"nan", L"1oops", L"inf"}) {
+            SetFocus(exposureWidgets.value);
+            SetWindowTextW(exposureWidgets.value, invalid);
+            SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
+        }
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == typedHistory,
+            L"parameter invalid and nonfinite numeric drafts preserve value and history");
+        SetFocus(exposureWidgets.value);
+        SetWindowTextW(exposureWidgets.value, L"4.2");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f && FullEditorVisible(),
+            L"parameter numeric Escape cancels only its native draft");
+        SendMessageW(exposureWidgets.slider, TBM_SETPOS, TRUE, 125);
+        SendMessageW(hwnd_, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, 125), reinterpret_cast<LPARAM>(exposureWidgets.slider));
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 1.25f) < 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == typedHistory,
+            L"parameter trackbar updates precise value without checkpointing each movement");
+        SendMessageW(exposureWidgets.slider, TBM_SETPOS, TRUE, 175);
+        SendMessageW(hwnd_, WM_HSCROLL, MAKEWPARAM(TB_THUMBTRACK, 175), reinterpret_cast<LPARAM>(exposureWidgets.slider));
+        SendMessageW(hwnd_, WM_HSCROLL, MAKEWPARAM(TB_ENDTRACK, 0), reinterpret_cast<LPARAM>(exposureWidgets.slider));
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 1.75f) < 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == typedHistory + 1u && exposureWidgets.expanded &&
+            editorParameterScrubKind_ == EditorParameterKind::None && !editorParameterPreviewTimerArmed_,
+            L"parameter trackbar release retains slider and settles one normal preview/history interaction");
+        check(currentHistoryLabel() == L"曝光 2",
+            L"trackbar history records an integer exposure label while Session retains the precise value");
+        SetFocus(exposureWidgets.value);
+        SetWindowTextW(exposureWidgets.value, L"100");
+        SetFocus(hwnd_);
+        check(EditorParameterValue(EditorParameterKind::Exposure) == 5.0f,
+            L"parameter numeric blur commits using the existing parameter bounds");
+        SetFocus(exposureWidgets.value);
+        SetWindowTextW(exposureWidgets.value, L"0.0001");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
+        const auto preciseHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SetFocus(exposureWidgets.value);
+        SetFocus(hwnd_);
+        check(EditorParameterValue(EditorParameterKind::Exposure) == 0.0001f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseHistory &&
+            parameterValueText(exposureWidgets) == L"0",
+            L"integer display survives focus and blur without quantizing the precise Session value or adding history");
+        SetFocus(exposureWidgets.value);
+        SetWindowTextW(exposureWidgets.value, L"5");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
+        editWorkspaceRuntime_.MarkSaveQueued();
+        SetWindowTextW(exposureWidgets.value, L"-2");
+        SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        check(EditorParameterValue(EditorParameterKind::Exposure) == 5.0f &&
+            editorParameterScrubKind_ == EditorParameterKind::None,
+            L"parameter input and title drag cannot edit while save owns the workspace");
+        editWorkspaceRuntime_.MarkSaveFailed();
+        UpdateToolbarState();
+        SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorParameterCollapseBase +
+            static_cast<UINT>(EditorParameterKind::Exposure), BN_CLICKED), reinterpret_cast<LPARAM>(exposureWidgets.collapse));
+        check(!exposureWidgets.expanded && !IsWindowVisible(exposureWidgets.slider) && contrastWidgets.expanded &&
+            EditorParameterValue(EditorParameterKind::Exposure) == 5.0f,
+            L"left collapse glyph hides its own parameter slider without editing");
+
+        // Both panes retain independent offsets and reserve a dedicated gutter.
+        const auto beforePaneScrollHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        for (std::size_t i = static_cast<std::size_t>(EditorParameterKind::Exposure); i < kEditorParameterCount; ++i)
+            editorParameterWidgets_[i].expanded = true;
+        LayoutToolbarButtons();
+        check(IsWindowVisible(editorInspectorScrollBar_),
+            L"overflowing expanded parameters expose their own scrollbar above history");
+        const auto reservedShell = CurrentEditorShellLayout();
+        check(std::fabs(reservedShell.historyHeader.bottom - reservedShell.historyHeader.top -
+                UiF(32.0f * 1.6f)) <= UiF(1.0f),
+            L"history title allocates sixty percent more height with DPI pixel rounding");
+        check(reservedShell.inspectorContent.right <= reservedShell.inspectorViewport.right - UiF(kEditorScrollbarReserveDip),
+            L"parameter content reserves the scrollbar gutter before controls and cards are laid out");
+        SendMessageW(hwnd_, WM_VSCROLL, MAKEWPARAM(SB_BOTTOM, 0), reinterpret_cast<LPARAM>(editorInspectorScrollBar_));
+        check(std::fabs(editorInspectorScrollOffset_ - EditorInspectorMaximumScroll(CurrentEditorShellLayout())) < 0.01f &&
+            IsWindowVisible(editorEffectsGrainSizeButton_) && IsWindowVisible(editorColorResetButton_) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforePaneScrollHistory,
+            L"parameter scrollbar reaches the final grain-size and action rows without changing history");
+        auto& grainSizeWidgets = editorParameterWidgets_[static_cast<std::size_t>(EditorParameterKind::GrainSize)];
+        SetFocus(grainSizeWidgets.value);
+        SetWindowTextW(grainSizeWidgets.value, L"77");
+        CommitEditorParameterInput(EditorParameterKind::GrainSize);
+        ResetEditorParameter(editorEffectsGrainSizeButton_);
+        check(EditorParameterValue(EditorParameterKind::GrainSize) == fasticc::kGrainSizeDefault,
+            L"grain size uses the Session default when reset through the production handler");
+        check(currentHistoryLabel() == L"重置颗粒大小 25",
+            L"reset history names the parameter and restored value");
+        for (const auto& entry : {
+                std::pair{EditorParameterKind::Vibrance, L"自然饱和"},
+                std::pair{EditorParameterKind::Lightness, L"明度"},
+                std::pair{EditorParameterKind::Shadows, L"阴影"},
+                std::pair{EditorParameterKind::Hue, L"色相"}}) {
+            const auto oldValue = EditorParameterValue(entry.first);
+            StepEditorParameter(EditorControlForParameter(entry.first), oldValue > 0.0f ? -1 : 1);
+            const auto label = currentHistoryLabel();
+            check(label == EditorParameterHistoryLabel(entry.first) && label.find(entry.second) == 0u,
+                L"wheel history identifies the actual colour parameter and value");
+            UndoEditSessionState();
+            check(EditorParameterValue(entry.first) == oldValue,
+                L"parameter-specific history retains the existing Undo state semantics");
+        }
+        const auto historyBeforeFixture = editWorkspaceRuntime_.Session().History();
+        FollowEditorHistoryTailIfAdded(historyBeforeFixture.empty() ? 0u : historyBeforeFixture.back().historyNodeId,
+            historyBeforeFixture.size(), EditorHistoryPanelRect());
+        editHistoryScrollOffset_ = 0.0f;
+        const float contrastBeforeAppend = EditorParameterValue(EditorParameterKind::Contrast);
+        const float contrastForAppend = contrastBeforeAppend < 99.0f
+            ? contrastBeforeAppend + 1.0f : contrastBeforeAppend - 1.0f;
+        SetEditorParameterValue(EditorParameterKind::Contrast, contrastForAppend, false);
+        editWorkspaceRuntime_.Session().Checkpoint(L"scrollable history fixture");
+        auto appendedHistory = editWorkspaceRuntime_.Session().History();
+        FollowEditorHistoryTailIfAdded(appendedHistory.back().historyNodeId, appendedHistory.size(),
+            EditorHistoryPanelRect());
+        check(editWorkspaceRuntime_.Session().CurrentHistoryIndex() == appendedHistory.size() - 1u &&
+            std::fabs(editHistoryScrollOffset_ - EditHistoryMaximumScroll(EditorHistoryPanelRect(), appendedHistory.size())) < 0.01f,
+            L"new history entries follow the Session tail to the bottom and keep its cursor row current");
+        for (int i = 0; i < 23; ++i) {
+            SetEditorParameterValue(EditorParameterKind::Contrast, static_cast<float>((i % 2) * 10), false);
+            editWorkspaceRuntime_.Session().Checkpoint(L"scrollable history fixture");
+            appendedHistory = editWorkspaceRuntime_.Session().History();
+            FollowEditorHistoryTailIfAdded(appendedHistory.back().historyNodeId, appendedHistory.size(),
+                EditorHistoryPanelRect());
+        }
+        editorHistoryVisible_ = true;
+        LayoutToolbarButtons();
+        const auto paneScrollHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        check(IsWindowVisible(editorHistoryScrollBar_),
+            L"history exposes a separate scrollbar when rows exceed its own viewport");
+        SendMessageW(hwnd_, WM_VSCROLL, MAKEWPARAM(SB_BOTTOM, 0), reinterpret_cast<LPARAM>(editorHistoryScrollBar_));
+        check(std::fabs(editHistoryScrollOffset_ - EditHistoryMaximumScroll(EditorHistoryPanelRect(),
+                editWorkspaceRuntime_.Session().History().size())) < 0.01f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == paneScrollHistory,
+            L"history scrollbar reaches the final rows without jumping to another history entry");
+        SendMessageW(hwnd_, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0), reinterpret_cast<LPARAM>(editorHistoryScrollBar_));
+        check(editHistoryScrollOffset_ == 0.0f,
+            L"history scrollbar independently returns to the first rows");
+        const auto historyBeforeJump = editWorkspaceRuntime_.Session().History();
+        const std::size_t branchIndex = 2u;
+        const auto historyPanel = EditorHistoryPanelRect();
+        const int historyClickX = static_cast<int>(std::lround(historyPanel.left + UiF(20.0f)));
+        const int historyClickY = static_cast<int>(std::lround(historyPanel.top + UiF(6.0f) +
+            static_cast<float>(branchIndex) * UiF(30.0f) + UiF(15.0f)));
+        const bool selectedEarlierHistory = HandleEditHistoryClick(historyClickX, historyClickY);
+        check(selectedEarlierHistory && editWorkspaceRuntime_.Session().CurrentHistoryIndex() == branchIndex &&
+            editWorkspaceRuntime_.Session().CanRedo() && editHistoryScrollOffset_ == 0.0f,
+            L"clicking an earlier row moves the Session cursor and keeps the user's history scroll position");
+        const auto previousTailNodeId = historyBeforeJump.back().historyNodeId;
+        const float branchStartValue = EditorParameterValue(EditorParameterKind::Contrast);
+        SetEditorParameterValue(EditorParameterKind::Contrast,
+            branchStartValue < 99.0f ? branchStartValue + 1.0f : branchStartValue - 1.0f, false);
+        editWorkspaceRuntime_.Session().Checkpoint(L"branch at selected history cursor");
+        auto branchedHistory = editWorkspaceRuntime_.Session().History();
+        check(branchedHistory.size() == branchIndex + 2u &&
+            branchedHistory.back().historyNodeId != previousTailNodeId &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == branchedHistory.size() - 1u &&
+            !editWorkspaceRuntime_.Session().CanRedo(),
+            L"a new edit from the selected old row discards its former future and appends a fresh branch");
+        FollowEditorHistoryTailIfAdded(branchedHistory.back().historyNodeId, branchedHistory.size(),
+            EditorHistoryPanelRect());
+        for (int i = 0; i < 24; ++i) {
+            const float currentContrast = EditorParameterValue(EditorParameterKind::Contrast);
+            SetEditorParameterValue(EditorParameterKind::Contrast,
+                currentContrast < 99.0f ? currentContrast + 1.0f : currentContrast - 1.0f, false);
+            editWorkspaceRuntime_.Session().Checkpoint(L"continued history branch");
+            branchedHistory = editWorkspaceRuntime_.Session().History();
+            FollowEditorHistoryTailIfAdded(branchedHistory.back().historyNodeId, branchedHistory.size(),
+                EditorHistoryPanelRect());
+        }
+        check(editWorkspaceRuntime_.Session().CurrentHistoryIndex() == branchedHistory.size() - 1u &&
+            std::fabs(editHistoryScrollOffset_ - EditHistoryMaximumScroll(EditorHistoryPanelRect(), branchedHistory.size())) < 0.01f,
+            L"appending on the new branch continues following its tail to the bottom");
+        const float previousHistoryHeight = editorHistoryHeightDip_;
+        const float previousParameterMaximum = EditorInspectorMaximumScroll(CurrentEditorShellLayout());
+        editorHistoryHeightDip_ += 60.0f;
+        LayoutToolbarButtons();
+        check(EditorInspectorMaximumScroll(CurrentEditorShellLayout()) >= previousParameterMaximum,
+            L"enlarging history recomputes the parameter scrollbar from the remaining upper viewport");
+        editorHistoryVisible_ = false;
+        LayoutToolbarButtons();
+        check(!IsWindowVisible(editorHistoryScrollBar_) &&
+            EditorInspectorMaximumScroll(CurrentEditorShellLayout()) <= previousParameterMaximum,
+            L"collapsed history retires its scrollbar and restores upper scrolling space");
+        editorHistoryVisible_ = true;
+        editorHistoryHeightDip_ = previousHistoryHeight;
+
         // Restore the exact browse presentation held by the caller.  The test
         // only uses in-memory Session state and never writes a source file.
         editorPresentation_ = EditorPresentation::Browse;
@@ -4892,7 +5553,10 @@
         };
         const auto sourceIdentity = QueryFileIdentity(CurrentSourcePath());
         const bool originalAnimations = settings_.uiAnimations;
+        const bool originalToolbarAutoHide = settings_.toolbarAutoHideEnabled;
         settings_.uiAnimations = false;
+        settings_.toolbarAutoHideEnabled = false;
+        SetToolbarAutoHideStateImmediate(false, false);
         controlledSplitPostFailure_.store(true);
         EnterSplitMode();
         check(IsSplitMode() && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
@@ -4913,10 +5577,109 @@
         if (!splitSourceImage_) {
             controlledSplitPostFailure_.store(false);
             settings_.uiAnimations = originalAnimations;
+            settings_.toolbarAutoHideEnabled = originalToolbarAutoHide;
             CancelSplitMode();
             fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
             return failures;
         }
+        const auto controlShowsDetectionCount = [](HWND edit, int count) {
+            wchar_t text[16]{};
+            if (!edit) return false;
+            GetWindowTextW(edit, text, static_cast<int>(std::size(text)));
+            return std::wstring(text) == std::to_wstring(count);
+        };
+        const auto& automaticDetection = splitSession_.Detection();
+        check(controlShowsDetectionCount(splitRowsEdit_, automaticDetection.rows) &&
+            controlShowsDetectionCount(splitColsEdit_, automaticDetection.cols),
+            L"initial automatic detection fills row and column fields with detected counts");
+        const LONG_PTR rowStyle = GetWindowLongPtrW(splitRowsEdit_, GWL_STYLE);
+        const LONG_PTR colStyle = GetWindowLongPtrW(splitColsEdit_, GWL_STYLE);
+        const auto editPaintSamples = [](HWND edit) {
+            struct Samples {
+                COLORREF background = CLR_INVALID;
+                COLORREF topPadding = CLR_INVALID;
+                COLORREF bottomPadding = CLR_INVALID;
+                COLORREF border = CLR_INVALID;
+            } samples;
+            if (!edit || !IsWindowVisible(edit)) return samples;
+            RedrawWindow(edit, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+            RECT windowRect{};
+            RECT clientRect{};
+            POINT clientOrigin{0, 0};
+            if (!GetWindowRect(edit, &windowRect) || !GetClientRect(edit, &clientRect) ||
+                !ClientToScreen(edit, &clientOrigin)) return samples;
+            HDC dc = GetWindowDC(edit);
+            if (!dc) return samples;
+            const int windowWidth = windowRect.right - windowRect.left;
+            const int clientLeft = clientOrigin.x - windowRect.left;
+            const int clientTop = clientOrigin.y - windowRect.top;
+            const int clientWidth = clientRect.right - clientRect.left;
+            const int clientHeight = clientRect.bottom - clientRect.top;
+            const int windowHeight = windowRect.bottom - windowRect.top;
+            UINT dpi = GetDpiForWindow(edit);
+            if (dpi == 0u) dpi = 96u;
+            const int frameTop = std::max(1, GetSystemMetricsForDpi(SM_CYBORDER, dpi));
+            const int frameBottom = frameTop;
+            const int topPaddingHeight = clientTop - frameTop;
+            const int bottomPaddingStart = clientTop + clientHeight;
+            const int bottomPaddingHeight = windowHeight - frameBottom - bottomPaddingStart;
+            if (windowWidth > 4 && clientWidth > 4 && clientHeight > 0) {
+                samples.background = GetPixel(dc, clientLeft + clientWidth - 3,
+                    clientTop + clientHeight / 2);
+                samples.border = GetPixel(dc, windowWidth / 2, 0);
+                if (topPaddingHeight > 0) {
+                    samples.topPadding = GetPixel(dc, windowWidth / 2,
+                        frameTop + topPaddingHeight / 2);
+                }
+                if (bottomPaddingHeight > 0) {
+                    samples.bottomPadding = GetPixel(dc, windowWidth / 2,
+                        bottomPaddingStart + bottomPaddingHeight / 2);
+                }
+            }
+            ReleaseDC(edit, dc);
+            return samples;
+        };
+        HDC rowDc = GetDC(splitRowsEdit_);
+        const bool rowColorMessagePaintsWhite = rowDc &&
+            SendMessageW(hwnd_, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(rowDc),
+                reinterpret_cast<LPARAM>(splitRowsEdit_)) != 0 &&
+            GetBkColor(rowDc) == RGB(255, 255, 255);
+        if (rowDc) ReleaseDC(splitRowsEdit_, rowDc);
+        HDC colDc = GetDC(splitColsEdit_);
+        const bool colColorMessagePaintsWhite = colDc &&
+            SendMessageW(hwnd_, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(colDc),
+                reinterpret_cast<LPARAM>(splitColsEdit_)) != 0 &&
+            GetBkColor(colDc) == RGB(255, 255, 255);
+        if (colDc) ReleaseDC(splitColsEdit_, colDc);
+        const auto rowPaint = editPaintSamples(splitRowsEdit_);
+        const auto colPaint = editPaintSamples(splitColsEdit_);
+        const bool whiteEditBackground = rowColorMessagePaintsWhite && colColorMessagePaintsWhite &&
+            rowPaint.background == RGB(255, 255, 255) && colPaint.background == RGB(255, 255, 255) &&
+            rowPaint.topPadding == RGB(255, 255, 255) && rowPaint.bottomPadding == RGB(255, 255, 255) &&
+            colPaint.topPadding == RGB(255, 255, 255) && colPaint.bottomPadding == RGB(255, 255, 255);
+        // Validate the reported visual defect directly. Native edit theming
+        // need not retain the creation-time border bits or color its outermost
+        // pixel; client and vertical padding must remain measurable and white.
+        const bool measurableFrames = rowPaint.border != CLR_INVALID && colPaint.border != CLR_INVALID;
+        const bool fieldsPaintCorrectly = whiteEditBackground && measurableFrames;
+        if (!fieldsPaintCorrectly) {
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST",
+                L"field-paint-detail rowStyle=" + std::to_wstring(rowStyle) +
+                L" colStyle=" + std::to_wstring(colStyle) +
+                L" rowsBg=" + std::to_wstring(rowPaint.background) +
+                L" rowsTop=" + std::to_wstring(rowPaint.topPadding) +
+                L" rowsBottom=" + std::to_wstring(rowPaint.bottomPadding) +
+                L" rowsBorder=" + std::to_wstring(rowPaint.border) +
+                L" colsBg=" + std::to_wstring(colPaint.background) +
+                L" colsTop=" + std::to_wstring(colPaint.topPadding) +
+                L" colsBottom=" + std::to_wstring(colPaint.bottomPadding) +
+                L" colsBorder=" + std::to_wstring(colPaint.border) +
+                L" rowColorMessage=" + (rowColorMessagePaintsWhite ? L"1" : L"0") +
+                L" colColorMessage=" + (colColorMessagePaintsWhite ? L"1" : L"0"));
+        }
+        check(fieldsPaintCorrectly,
+            L"row and column fields paint white across client and vertical padding");
         SetFitMode();
         const auto grid = fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2);
         splitSession_.Reset(grid);
@@ -5024,14 +5787,18 @@
         for (int action : {3, 4}) {
             controlledSplitDialogAction_ = action;
             ConfirmSplitExport();
-            check(IsSplitMode() && !splitExporting_ && splitExportRequest_ == 0u &&
+            check(controlledSplitDialogCreated_ && controlledSplitDialogLastResult_ == IDCANCEL &&
+                IsSplitMode() && !splitExporting_ && splitExportRequest_ == 0u &&
                 splitRequestSequence_ == requestsBeforeChoice && entriesInRoot() == entriesBeforeChoice &&
                 SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
                 action == 3 ? L"native choice dialog close cancels before any export or file creation"
                     : L"native choice dialog Escape cancels before any export or file creation");
         }
         controlledSplitDialogAction_ = 1;
+        controlledSplitDialogKeepButtonRight_ = false;
         ConfirmSplitExport();
+        check(controlledSplitDialogKeepButtonRight_,
+            L"source-preserving choice appears to the right of source-removing choice");
         check(splitExporting_ && waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }),
             L"real export worker retains failed post with published slices");
         SendMessageW(hwnd_, WM_NULL, 0, 0);
@@ -5198,6 +5965,23 @@
             };
             const bool removedAndOpened = pumpUntil([&] { return !deletePhotoBusy_ &&
                 SamePath(CurrentSourcePath(), firstSlice) && !folderBrowse_.FolderRefreshInProgress(); });
+            if (!removedAndOpened) {
+                const auto replaceDecision = CurrentOperationGate().CanReplaceSource();
+                const auto currentPath = CurrentSourcePath();
+                fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST",
+                    L"remove-open-detail sourceExists=" + std::wstring(
+                        GetFileAttributesW(preservedSource.c_str()) == INVALID_FILE_ATTRIBUTES ? L"0" : L"1") +
+                    L" currentIsFirst=" + std::wstring(SamePath(currentPath, firstSlice) ? L"1" : L"0") +
+                    L" firstIdentity=" + std::wstring(QueryFileIdentity(firstSlice).valid ? L"1" : L"0") +
+                    L" outputsExist=" + std::wstring(filesExist(completeOutputs) ? L"1" : L"0") +
+                    L" splitMode=" + std::wstring(IsSplitMode() ? L"1" : L"0") +
+                    L" deleteBusy=" + std::wstring(deletePhotoBusy_ ? L"1" : L"0") +
+                    L" deleteMailbox=" + std::to_wstring(deletePhotoMailbox_.PendingCount()) +
+                    L" folderRefresh=" + std::wstring(folderBrowse_.FolderRefreshInProgress() ? L"1" : L"0") +
+                    L" replaceAllowed=" + std::wstring(replaceDecision.allowed ? L"1" : L"0") +
+                    L" replaceBlock=" + std::to_wstring(static_cast<unsigned>(replaceDecision.block)) +
+                    L" current=" + currentPath + L" first=" + firstSlice);
+            }
             check(removedAndOpened && !IsSplitMode() &&
                 GetFileAttributesW(preservedSource.c_str()) == INVALID_FILE_ATTRIBUTES &&
                 QueryFileIdentity(firstSlice).valid && filesExist(completeOutputs) &&
@@ -5242,6 +6026,7 @@
         controlledSplitDialogAction_ = 0;
         CancelSplitMode();
         settings_.uiAnimations = originalAnimations;
+        settings_.toolbarAutoHideEnabled = originalToolbarAutoHide;
         fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
@@ -6141,4 +6926,72 @@
             L"real decoded main canvas remains the original clean source after tile handoff");
         restoreBrowsePolicy();
         return finish();
+    }
+
+    int RunControlledSessionRotationTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto waitFor = [&](auto ready, ULONGLONG timeout) {
+            const auto deadline = GetTickCount64() + timeout;
+            while (!ready() && GetTickCount64() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    if (message.message == WM_QUIT) return false;
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            return ready();
+        };
+        if (!waitFor([&] { return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+                !imageLoad_.IsForegroundActive(); }, 15000u)) return 1;
+        const auto path = CurrentSourcePath();
+        const auto sourceIdentity = QueryFileIdentity(path);
+        const bool animations = settings_.uiAnimations;
+        settings_.uiAnimations = false;
+        EnterQuickCrop();
+        const bool entered = waitFor([&] { return editWorkspaceRuntime_.Active() &&
+            !editWorkspaceRuntime_.PrepareBusy() && editWorkspaceRuntime_.OriginalPreview() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform; }, 15000u);
+        check(entered, L"real source enters the production Quick crop owner");
+        if (!entered) { settings_.uiAnimations = animations; return failures + 1; }
+        const auto source = editWorkspaceRuntime_.OriginalPreview();
+        check(source->width != source->height, L"rotation fixture has a non-square canvas");
+        const auto beforeHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        for (int turn = 1; turn <= 4; ++turn) {
+            settings_.uiAnimations = turn != 1;
+            RotateCurrent(true);
+            fasticc::EditRecipe expectedRecipe;
+            fasticc::EditOperation rotation; rotation.kind = fasticc::EditOperationKind::Rotate90; rotation.quarterTurns = turn;
+            expectedRecipe.Append(rotation);
+            const auto expected = fasticc::ApplyEditRecipe(*source, expectedRecipe);
+            const bool presented = waitFor([&] { return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                currentImage_ && expected && currentImage_->width == expected->width &&
+                currentImage_->height == expected->height && currentImage_->srgbPixels == expected->srgbPixels; }, 15000u);
+            check(presented && editActiveTool_ == fasticc::EditTool::CropTransform &&
+                CurrentEditSessionState().crop.quarterTurns == turn % 4 &&
+                CurrentEditSessionState().crop.rotationDegrees == 0.0f,
+                L"whole-image rotation commits exact pixels and swapped axes before any Escape");
+            check(bitmap_ && currentImage_ && bitmap_->GetPixelSize().width == currentImage_->width &&
+                bitmap_->GetPixelSize().height == currentImage_->height,
+                L"accepted rotation keeps bitmap dimensions and CPU pixels together");
+        }
+        check(!editWorkspaceRuntime_.Session().HasUnsavedChanges() &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeHistory + 4u,
+            L"four quarter turns return to clean source with four Undo checkpoints");
+        UndoEditSessionState();
+        check(CurrentEditSessionState().crop.quarterTurns == 3, L"Undo restores the previous whole-image orientation");
+        RedoEditSessionState();
+        check(CurrentEditSessionState().crop.quarterTurns == 0 && !editWorkspaceRuntime_.Session().HasUnsavedChanges(),
+            L"Redo restores the clean full revolution");
+        LeaveEditWorkspaceNow();
+        settings_.uiAnimations = animations;
+        check(SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
+            L"session rotation and Undo never modify the original source file");
+        fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
     }

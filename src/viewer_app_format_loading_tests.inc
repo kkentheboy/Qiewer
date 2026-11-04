@@ -1079,26 +1079,41 @@ int RunControlledNativeNavigationTests() {
             MAKELPARAM(anchor.x, anchor.y));
         check(zoomAnimating_ && pendingForeground_.qualityResult && bitmap_ == oldBitmap,
             L"real wheel input is admitted while quality pixels are being uploaded");
-        for (unsigned turn = 0; pendingForeground_.active &&
-            pendingForeground_.uploadedRows < pendingForeground_.totalRows && turn < 128u; ++turn)
-            StepCooperativeForegroundPresentation();
+        const auto wheelRows = pendingForeground_.uploadedRows;
+        StepCooperativeForegroundPresentation();
         check(pendingForeground_.qualityResult &&
-            pendingForeground_.uploadedRows == pendingForeground_.totalRows && bitmap_ == oldBitmap,
-            L"a complete upload still waits while the view is moving");
+            pendingForeground_.uploadedRows == wheelRows && bitmap_ == oldBitmap,
+            L"wheel interaction pauses GPU quality copies as well as publication");
         check(waitFor([&]() { return !zoomAnimating_; }, 3000u),
             L"the production wheel animation completes");
+        // Damping may finish well before the next detent. A wheel message with
+        // no scale delta exercises the real handler without extending animation.
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, 0), MAKELPARAM(anchor.x, anchor.y));
+        const auto firstWheelAt = lastWheelInteractionTime_;
+        const auto pausedRows = pendingForeground_.uploadedRows;
+        check(!zoomAnimating_ && WheelInteractionActive() && FullResolutionCommitInteractionActive(),
+            L"wheel leeway remains active after damping stops");
+        check(waitFor([&]() { return GetTickCount64() - firstWheelAt >= 250u; }, 1000u),
+            L"wheel detents can be separated by more than the old 200ms window");
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, 0), MAKELPARAM(anchor.x, anchor.y));
+        check(lastWheelInteractionTime_ > firstWheelAt && pendingForeground_.uploadedRows == pausedRows &&
+            bitmap_ == oldBitmap, L"a following detent extends leeway without uploading between detents");
         const auto beforeCommit = DestinationRect();
         const auto beforeAnchor = zoomAnchorImage_;
         const auto beforeScale = actualZoom_;
+        zoomAnimStartScale_ = beforeScale * 0.8f;
+        zoomAnimTargetScale_ = beforeScale;
+        const auto beforeEaseStart = zoomAnimStartScale_;
+        const auto beforeEaseTarget = zoomAnimTargetScale_;
         const float resolutionRatio = oldImage->displayProxy
             ? static_cast<float>(oldImage->width) / native->width : 1.0f;
         const auto settled = GetTickCount64();
         MarkFullResolutionViewInteraction();
         TryCommitPendingFullResolutionIfStable();
         check(bitmap_ == oldBitmap && pendingForeground_.qualityResult,
-            L"the full 200ms stable window is retained after the last interaction");
+            L"the full 400ms stable window is retained after the last interaction");
         check(waitFor([&]() { return !pendingForeground_.qualityResult; }, 3000u) &&
-            currentImage_ == native && bitmap_ != oldBitmap && GetTickCount64() - settled >= 200u,
+            currentImage_ == native && bitmap_ != oldBitmap && GetTickCount64() - settled >= 400u,
             L"only the complete current bitmap is published after stable view qualification");
         const auto afterCommit = DestinationRect();
         // A bounded proxy rounds its integer height. Preserve width and centre
@@ -1110,8 +1125,11 @@ int RunControlledNativeNavigationTests() {
             std::fabs((afterCommit.bottom - afterCommit.top) - expectedHeight) < 0.1f &&
             std::fabs(actualZoom_ - beforeScale * resolutionRatio) < 0.0001f &&
             std::fabs(zoomAnchorImage_.x - beforeAnchor.x / resolutionRatio) < 0.01f &&
-            std::fabs(zoomAnchorImage_.y - beforeAnchor.y / resolutionRatio) < 0.01f,
-            L"final replacement preserves scale, center and anchor");
+            std::fabs(zoomAnchorImage_.y - beforeAnchor.y / (oldImage->displayProxy
+                ? static_cast<float>(oldImage->height) / native->height : 1.0f)) < 0.01f &&
+            std::fabs(zoomAnimStartScale_ - beforeEaseStart * resolutionRatio) < 0.0001f &&
+            std::fabs(zoomAnimTargetScale_ - beforeEaseTarget * resolutionRatio) < 0.0001f,
+            L"final replacement preserves scale, center, independent axis anchors and ease scales");
         check(imageLoad_.CurrentGeneration() == generation &&
             imageLoad_.ForegroundPresentationOwnerTicket() == foregroundOwner,
             L"quality completion never acquires another generation or foreground lease");

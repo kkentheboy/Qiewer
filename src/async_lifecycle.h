@@ -23,7 +23,6 @@ enum class HeavyAdmissionLane : std::uint8_t {
     RecipePreview,
     RecipeSave,
     CompareDetail,
-    CustomCompression,
     Compression,
     WebpPrepare,
     OcrRegional

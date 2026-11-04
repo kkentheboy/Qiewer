@@ -63,7 +63,6 @@ assert 'return finalSide;' in result_side and 'LerpRect(' not in result_side, \
     'compression result reveal must not move the result between semantic positions'
 
 quick_start = section('void StartCompression()', 'void HandleCompressionReady')
-custom_start = section('void StartCustomCompressionFromCrop(', 'void StartCompression()')
 assert 'BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, true);' in quick_start, \
     'quick compression must start the left-pane transition before any format prompt'
 assert quick_start.index('BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, true);') < \
@@ -72,11 +71,6 @@ assert quick_start.index('BeginCompressionCompareTransition(sourcePath, currentI
 assert 'result->outputWidth = sourceDimensions.first;' in quick_start and \
        'result->outputHeight = sourceDimensions.second;' in quick_start, \
     'quick compression must publish the source output dimensions for the summary'
-assert 'BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, false);' in custom_start, \
-    'custom compression must start the left-pane transition after confirmation'
-assert 'result->outputWidth = targetWidth;' in custom_start and \
-       'result->outputHeight = targetHeight;' in custom_start, \
-    'custom compression must publish the encoded output dimensions for the summary'
 
 ready = section('void HandleCompressionReady(', 'void CancelCompression()')
 assert 'if (!compareEnterVisualActive_) StartCompressionResultRevealAnimation();' in ready, \
@@ -90,11 +84,6 @@ assert 'compression_.outputWidth = result->outputWidth;' in ready and \
 cancel = section('void CancelCompression()', 'void ConfirmCompression()')
 assert 'ExitCompressionCompareTransition();' in cancel, \
     'cancellation must clear staged compression transition animation state'
-
-custom_dialog = section('void StartCustomCompression()', 'void StartCustomCompressionFromCrop(')
-assert custom_dialog.index('BeginCompressionCompareTransition(sourcePath, currentImage_, sourceIdentity.fileSize, true);') < \
-       custom_dialog.index('ShowCustomCompressionDialog'), \
-    'custom compression must reserve the original-left/result-right layout before its settings dialog opens'
 
 guidance = section('std::wstring BuildModeGuidanceText() const', 'void DrawModeGuidanceOverlay()')
 compression_start = guidance.index('} else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {')

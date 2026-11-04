@@ -580,8 +580,7 @@
         const auto rows = ReadSplitDimension(splitRowsEdit_);
         const auto cols = ReadSplitDimension(splitColsEdit_);
         if (!rows || !cols) return false;
-        return splitSession_.Detection().kind != fasticc::SplitLayoutKind::Grid ||
-            *rows != splitSession_.Detection().rows || *cols != splitSession_.Detection().cols;
+        return *rows != splitSession_.Detection().rows || *cols != splitSession_.Detection().cols;
     }
 
     void SyncSplitControlsAfterSessionChange(bool force = false) {
@@ -589,13 +588,8 @@
         splitUpdatingControls_ = true;
         const auto& detection = splitSession_.Detection();
         if (force || !splitControlEditPending_) {
-            if (detection.kind == fasticc::SplitLayoutKind::Grid) {
-                SetControlTextIfChanged(splitRowsEdit_, std::to_wstring(detection.rows));
-                SetControlTextIfChanged(splitColsEdit_, std::to_wstring(detection.cols));
-            } else {
-                SetControlTextIfChanged(splitRowsEdit_, L"");
-                SetControlTextIfChanged(splitColsEdit_, L"");
-            }
+            SetControlTextIfChanged(splitRowsEdit_, std::to_wstring(detection.rows));
+            SetControlTextIfChanged(splitColsEdit_, std::to_wstring(detection.cols));
             splitControlEditPending_ = false;
         }
         const wchar_t* modeLabel = detection.kind == fasticc::SplitLayoutKind::Grid
@@ -647,10 +641,10 @@
         splitCancelButton_ = CreateOwnerButton(L"取消", kButtonSplitCancel, 50);
         splitConfirmButton_ = CreateOwnerButton(L"确认切割", kButtonSplitConfirm, 78);
         splitRowsEdit_ = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitRows)), instance_, nullptr);
         splitColsEdit_ = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitCols)), instance_, nullptr);
         splitMultiplyLabel_ = CreateWindowExW(0, L"STATIC", L"×", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
             0, 0, Ui(18), Ui(24), hwnd_, nullptr, instance_, nullptr);
@@ -672,8 +666,8 @@
         AddToolbarTooltip(splitLongButton_, L"切换为长图模式并重新识别横向切线");
         AddToolbarTooltip(splitWideButton_, L"切换为横图模式并重新识别竖向切线");
         AddToolbarTooltip(splitGridButton_, L"切换为宫格模式；切线按 2 × 2 手动等分，可修改行列");
-        AddToolbarTooltip(splitRowsEdit_, L"宫格行数，支持 1～8；长图和横图模式保持为空");
-        AddToolbarTooltip(splitColsEdit_, L"宫格列数，支持 1～8；长图和横图模式保持为空");
+        AddToolbarTooltip(splitRowsEdit_, L"当前识别的行数；修改后可按填写的行 × 列重新识别");
+        AddToolbarTooltip(splitColsEdit_, L"当前识别的列数；修改后可按填写的行 × 列重新识别");
         AddToolbarTooltip(splitRedetectButton_, L"按照填写的行 × 列重新生成手动等分切线");
         AddToolbarTooltip(splitUndoButton_, L"撤销上一次切线新增、删除、移动或重新识别（Ctrl+Z）");
         AddToolbarTooltip(splitCancelButton_, L"取消切割拼图并返回浏览（Esc）");
@@ -1043,8 +1037,8 @@
         constexpr int keep = 2291;
         constexpr int remove = 2292;
         const TASKDIALOG_BUTTON buttons[] = {
-            {keep, L"保留原图并切割"},
-            {remove, L"不保留原图并切割"}
+            {remove, L"不保留原图并切割"},
+            {keep, L"保留原图并切割"}
         };
         const std::wstring content = L"原图：" + std::filesystem::path(sourcePath).filename().wstring() +
             L"\n\n选择后才开始生成切片。关闭或取消不会生成文件。"
@@ -1061,21 +1055,137 @@
         config.cButtons = static_cast<UINT>(std::size(buttons));
         config.pButtons = buttons;
         config.nDefaultButton = keep;
+        struct ControlledDialogCallbackState {
+            ViewerApp* app;
+            int action;
+            bool actionPosted = false;
+            const wchar_t* keepText = nullptr;
+            const wchar_t* removeText = nullptr;
+        } callbackState{this, controlledSplitDialogAction_, false,
+            buttons[1].pszButtonText, buttons[0].pszButtonText};
         // Controlled tests operate the real native dialog, never replace its
         // returned choice or run export before the dialog has closed.
         if (ControlledGuiValidationMode() && controlledSplitDialogAction_ != 0) {
-            config.lpCallbackData = controlledSplitDialogAction_;
+            controlledSplitDialogCreated_ = false;
+            controlledSplitDialogLastResult_ = -1;
+            config.dwFlags |= TDF_CALLBACK_TIMER;
+            config.lpCallbackData = reinterpret_cast<LONG_PTR>(&callbackState);
             config.pfCallback = [](HWND dialog, UINT notification, WPARAM, LPARAM, LONG_PTR action)->HRESULT {
+                auto* state = reinterpret_cast<ControlledDialogCallbackState*>(action);
                 if (notification == TDN_CREATED) {
-                    if (action == 3) PostMessageW(dialog, WM_CLOSE, 0u, 0);
-                    else if (action == 4) PostMessageW(dialog, WM_KEYDOWN, VK_ESCAPE, 0);
-                    else PostMessageW(dialog, TDM_CLICK_BUTTON, action == 2 ? 2292u : 2291u, 0);
+                    if (state && state->app) state->app->controlledSplitDialogCreated_ = true;
+                } else if (notification == TDN_TIMER && state && state->app && !state->actionPosted) {
+                    RECT keepRect{};
+                    RECT removeRect{};
+                    HWND keepButton = GetDlgItem(dialog, 2291);
+                    HWND removeButton = GetDlgItem(dialog, 2292);
+                    // Comctl32 can expose ID=0 Button windows while retaining
+                    // logical IDs for TDM_CLICK_BUTTON. Resolve their visible
+                    // geometry from this dialog's existing button captions.
+                    if (!keepButton || !removeButton) {
+                        struct ButtonLookup {
+                            const wchar_t* keepText;
+                            const wchar_t* removeText;
+                            HWND keep = nullptr;
+                            HWND remove = nullptr;
+                        } lookup{state->keepText, state->removeText};
+                        EnumChildWindows(dialog, [](HWND child, LPARAM data) -> BOOL {
+                            auto* found = reinterpret_cast<ButtonLookup*>(data);
+                            wchar_t className[64]{}, text[128]{};
+                            GetClassNameW(child, className, static_cast<int>(std::size(className)));
+                            if (wcscmp(className, L"Button") != 0) return TRUE;
+                            GetWindowTextW(child, text, static_cast<int>(std::size(text)));
+                            if (wcscmp(text, found->keepText) == 0) found->keep = child;
+                            if (wcscmp(text, found->removeText) == 0) found->remove = child;
+                            return TRUE;
+                        }, reinterpret_cast<LPARAM>(&lookup));
+                        if (!keepButton) keepButton = lookup.keep;
+                        if (!removeButton) removeButton = lookup.remove;
+                    }
+                    const bool keepRectValid = keepButton && GetWindowRect(keepButton, &keepRect);
+                    const bool removeRectValid = removeButton && GetWindowRect(removeButton, &removeRect);
+                    if (keepRectValid && removeRectValid) {
+                        state->app->controlledSplitDialogKeepButtonRight_ =
+                            (keepRect.left + keepRect.right) > (removeRect.left + removeRect.right);
+                    }
+                    if (state->action == 1) {
+                        const auto describe = [](const wchar_t* name, HWND button) {
+                            std::wstring detail = std::wstring(name) + L"{present=" +
+                                (button && IsWindow(button) ? L"1" : L"0") + L" id=" +
+                                std::to_wstring(button ? GetDlgCtrlID(button) : -1) + L" visible=" +
+                                (button && IsWindowVisible(button) ? L"1" : L"0");
+                            wchar_t className[64]{};
+                            wchar_t text[256]{};
+                            if (button) {
+                                GetClassNameW(button, className, static_cast<int>(std::size(className)));
+                                GetWindowTextW(button, text, static_cast<int>(std::size(text)));
+                            }
+                            detail += L" class=" + std::wstring(className) + L" text=" + text;
+                            RECT rect{};
+                            if (button && GetWindowRect(button, &rect)) {
+                                detail += L" rect=" + std::to_wstring(rect.left) + L"," +
+                                    std::to_wstring(rect.top) + L"," + std::to_wstring(rect.right) + L"," +
+                                    std::to_wstring(rect.bottom);
+                            } else {
+                                detail += L" rect=invalid";
+                            }
+                            return detail + L"}";
+                        };
+                        std::wstring layout = L"action=keep dialogVisible=" +
+                            std::wstring(IsWindowVisible(dialog) ? L"1" : L"0") + L" " +
+                            describe(L"keep2291", keepButton) + L" " + describe(L"remove2292", removeButton);
+                        const auto enumerateButtons = [&](auto&& self, HWND parent) -> void {
+                            for (HWND child = GetWindow(parent, GW_CHILD); child;
+                                    child = GetWindow(child, GW_HWNDNEXT)) {
+                                wchar_t className[64]{};
+                                GetClassNameW(child, className, static_cast<int>(std::size(className)));
+                                if (wcscmp(className, L"Button") == 0) {
+                                    wchar_t text[256]{};
+                                    GetWindowTextW(child, text, static_cast<int>(std::size(text)));
+                                    RECT rect{};
+                                    const bool rectValid = GetWindowRect(child, &rect) != FALSE;
+                                    layout += L" childButton{id=" + std::to_wstring(GetDlgCtrlID(child)) +
+                                        L" visible=" + std::wstring(IsWindowVisible(child) ? L"1" : L"0") +
+                                        L" text=" + text + L" rect=" + (rectValid
+                                            ? std::to_wstring(rect.left) + L"," + std::to_wstring(rect.top) + L"," +
+                                                std::to_wstring(rect.right) + L"," + std::to_wstring(rect.bottom)
+                                            : std::wstring(L"invalid")) + L"}";
+                                }
+                                self(self, child);
+                            }
+                        };
+                        enumerateButtons(enumerateButtons, dialog);
+                        state->app->controlledSplitDialogKeepButtonRight_ = keepRectValid && removeRectValid &&
+                            (keepRect.left + keepRect.right) > (removeRect.left + removeRect.right);
+                        layout += L" keepRectValid=" + std::wstring(keepRectValid ? L"1" : L"0") +
+                            L" removeRectValid=" + (removeRectValid ? L"1" : L"0") +
+                            L" keepRight=" + (state->app->controlledSplitDialogKeepButtonRight_ ? L"1" : L"0");
+                        fasticc::AppendDiagnosticLog(L"SPLIT_DIALOG_LAYOUT", layout);
+                    }
+                    state->actionPosted = true;
+                    if (state->action == 3) {
+                        PostMessageW(dialog, WM_SYSCOMMAND, SC_CLOSE, 0);
+                    } else if (state->action == 4) {
+                        HWND focus = GetFocus();
+                        if (!focus || (focus != dialog && !IsChild(dialog, focus)))
+                            focus = keepButton;
+                        if (focus) {
+                            PostMessageW(focus, WM_KEYDOWN, VK_ESCAPE, 0x00010001);
+                            PostMessageW(focus, WM_KEYUP, VK_ESCAPE, static_cast<LPARAM>(0xC0010001));
+                        }
+                    } else {
+                        PostMessageW(dialog, TDM_CLICK_BUTTON,
+                            state->action == 2 ? 2292u : 2291u, 0);
+                    }
                 }
                 return S_OK;
             };
         }
         int pressed = IDCANCEL;
-        if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr))) return SplitExportChoice::Cancel;
+        const HRESULT dialogResult = TaskDialogIndirect(&config, &pressed, nullptr, nullptr);
+        if (ControlledGuiValidationMode() && controlledSplitDialogAction_ != 0)
+            controlledSplitDialogLastResult_ = FAILED(dialogResult) ? -1 : pressed;
+        if (FAILED(dialogResult)) return SplitExportChoice::Cancel;
         if (pressed == keep) return SplitExportChoice::KeepSource;
         if (pressed == remove) return SplitExportChoice::RemoveSource;
         return SplitExportChoice::Cancel;

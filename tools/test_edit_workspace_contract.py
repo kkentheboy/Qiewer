@@ -28,9 +28,10 @@ assert 'operationsButton_ = CreateOwnerButton(L"工具", kButtonOperations' in M
 assert 'autoOptimizeButton_ = CreateOwnerButton(L"编辑", kButtonAutoOptimize' in MAIN
 ops = body('void ShowOperationsMenu()', 'void ShowComparePaneContextMenu(')
 for token in ('add(kOperationCompare, L"对比")', 'add(kOperationSplit, L"切割拼图")',
-              'add(kOperationCompress, L"快速压缩")', 'add(kOperationCustomCompress, L"自定义压缩")',
+              'add(kOperationCompress, L"快速压缩")', 'ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false}',
               'add(kOperationOcr, L"文字识别")'):
     assert token in ops, token
+assert 'kOperationCustomCompress' not in ops
 for retired_from_tools in ('kOperationCrop', 'kOperationInvert', 'kOperationRedact', 'kOperationChroma'):
     assert retired_from_tools not in ops, retired_from_tools
 
@@ -225,6 +226,7 @@ for token in ('fasticc::IsJpegFamilyExtension(extension)', 'L".png"', 'kAutoOpti
 select_tool = body('void SelectEditTool(', 'void ClearEditBrowseFrameSnapshot()')
 assert 'tool == fasticc::EditTool::AutoOptimize' in select_tool
 assert 'CurrentAutoOptimizeEligible(&reason)' in select_tool
+assert 'if (!keepQuickAction && !FullEditorVisible()) BeginToolbarContentTransition();' in select_tool
 assert ('SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);' in MAIN or 'add(kEditorToolAutoOptimize, interactive && CurrentAutoOptimizeEligible(nullptr));' in MAIN)
 entry = body('bool EnterEditWorkspace(', 'void LeaveEditWorkspaceNow()')
 assert 'BeginToolbarContentTransition()' not in entry
@@ -235,10 +237,9 @@ assert 'EditorPresentation::QuickOverlay' in entry
 assert 'if (!quickOverlay && !FullEditorVisible()) return PromoteQuickEditor();' in entry
 assert 'kEditWorkspaceEnterVisualDurationMs = 200' in MAIN
 assert 'kOperationCrop' not in MAIN
-# Legacy ConfirmCrop is retained only as the Custom Compression crop authority.
+# Legacy ConfirmCrop is retained only as a fallback crop exit authority.
 legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
-assert 'workspaceMode_ != WorkspaceMode::Crop' in legacy_crop
-assert '!customCompressionCrop_' in legacy_crop
+assert 'CancelCropMode(true);' in legacy_crop
 assert 'ConfirmEditorCrop();' not in legacy_crop
 editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')
 assert 'next.scale = 1.0;' in editor_crop

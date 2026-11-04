@@ -344,8 +344,12 @@ ticket, generation, content revision and upgrade epoch; no foreground busy
 lease is acquired for this quality work. Each UI copy is bounded to 8 MiB;
 a soft four-millisecond turn budget is checked between copies, and input is
 dispatched between turns.
-View changes retain reusable pixels and restart the existing 200 ms stable-view
-window; a fully uploaded bitmap still waits for that qualification. Every turn
+View changes retain reusable pixels and restart the existing 400 ms stable-view
+window; a fully uploaded bitmap still waits for that qualification. Every
+WM_MOUSEWHEEL extends a separate 400 ms interaction leeway even if damping has
+already stopped. Its bounded timer wakes retained quality work without a new
+input event; newly active interaction pauses quality GPU copies as well as the
+final swap. First-frame presentation remains exempt. Every turn
 and final publication rechecks currentness and the captured display context.
 Cancellation, copy failure, context invalidation, device loss and shutdown
 release the staging resource while preserving the previous complete frame.
@@ -941,6 +945,11 @@ snapshots may display in monotonically accepted request order, without entering
 settled CPU/GPU or Restore artifact caches. Ending the gesture invalidates these
 snapshots; its one checkpoint precedes the final settled request. Cache hits
 retire older requests through the same Runtime's presentation barrier.
+Empty results do not use that intermediate-frame allowance: only the exact
+active request can report a failure. Cancelled colour renders and cancelled
+empty worker completions retain typed Cancelled status and no error toast;
+they cannot settle a newer request. Genuine current errors retain diagnostics
+and the last complete image.
 At mouse-down the same executor prewarms one immutable viewport/ROI Working
 input retained by EditWorkspaceRuntime. Parameter replacement reuses its pixels;
 preparation cancellation follows the gesture/source lifetime, while colour render

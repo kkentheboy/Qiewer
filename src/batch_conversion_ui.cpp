@@ -57,6 +57,7 @@ enum ControlId : UINT {
     kCloseButton = IDCANCEL,
     kEmptyLabel = 6215,
     kAlphaNotice = 6216,
+    kMaxKilobytesEdit = 6217,
 };
 
 constexpr UINT kUiTimer = 1u;
@@ -143,6 +144,9 @@ struct DialogState {
     HWND maxLongEdgeLabel = nullptr;
     HWND maxLongEdgeEdit = nullptr;
     HWND maxLongEdgeSuffix = nullptr;
+    HWND maxKilobytesLabel = nullptr;
+    HWND maxKilobytesEdit = nullptr;
+    HWND maxKilobytesSuffix = nullptr;
     HWND outputLabel = nullptr;
     HWND outputDirectoryEdit = nullptr;
     HWND browseOutputButton = nullptr;
@@ -357,6 +361,14 @@ bool ReadOptions(const DialogState& state, BatchConversionOptions& options, std:
         setError(L"最长边不能超过 1000000 像素。");
     } else {
         options.maxLongEdge = maxLongEdge;
+    }
+    std::uint32_t maxKilobytes = 0u;
+    if (!ParseUnsigned(WindowText(state.maxKilobytesEdit), maxKilobytes, true)) {
+        setError(L"体积上限必须是非负整数，0 表示不限制体积。");
+    } else if (maxKilobytes > 10000000u) {
+        setError(L"体积上限不能超过 10000000 KB。");
+    } else {
+        options.maxKilobytes = maxKilobytes;
     }
     options.outputDirectory = WindowText(state.outputDirectoryEdit);
     while (!options.outputDirectory.empty() &&
@@ -836,6 +848,9 @@ void UpdateSummary(DialogState& state) {
         summary += L"（正在后台处理）";
     }
     SetWindowTextSafe(state.summary, summary);
+    if (state.hwnd && !state.options.psdAutoExport) {
+        SetWindowTextW(state.hwnd, state.rows.size() <= 1u ? L"转换与导出" : L"批量转换与导出");
+    }
     if (state.progress) {
         const int totalProgress = static_cast<int>(std::min<std::size_t>(
             state.progressTotal, static_cast<std::size_t>(INT_MAX)));
@@ -852,12 +867,13 @@ void SetBusyControls(DialogState& state) {
     const bool acceptsDrops = (GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0;
     if (acceptsDrops != (enabled != FALSE)) DragAcceptFiles(state.hwnd, enabled);
     for (HWND control : {state.formatCombo, state.qualityEdit, state.maxLongEdgeEdit,
+                         state.maxKilobytesEdit,
                          state.outputDirectoryEdit, state.browseOutputButton,
                          state.addButton, state.removeButton, state.clearButton}) {
         if (control) EnableWindow(control, enabled);
     }
     if (state.options.psdAutoExport) {
-        for (HWND control : {state.formatCombo, state.maxLongEdgeEdit,
+        for (HWND control : {state.formatCombo, state.maxLongEdgeEdit, state.maxKilobytesEdit,
                 state.outputDirectoryEdit, state.browseOutputButton, state.addButton,
                 state.removeButton, state.clearButton}) {
             if (control) EnableWindow(control, FALSE);
@@ -930,7 +946,8 @@ void RecreateFont(DialogState& state) {
     for (HWND control : {
              state.formatLabel, state.formatCombo, state.qualityLabel, state.qualityEdit,
              state.qualitySuffix, state.maxLongEdgeLabel, state.maxLongEdgeEdit,
-             state.maxLongEdgeSuffix, state.outputLabel, state.outputDirectoryEdit,
+             state.maxLongEdgeSuffix, state.maxKilobytesLabel, state.maxKilobytesEdit,
+             state.maxKilobytesSuffix, state.outputLabel, state.outputDirectoryEdit,
              state.browseOutputButton, state.addButton, state.removeButton, state.clearButton,
              state.alphaNotice, state.fileList, state.emptyLabel, state.progress, state.summary,
              state.startButton, state.cancelButton, state.closeButton}) {
@@ -975,24 +992,36 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
     SetWindowPos(state.formatLabel, nullptr, contentLeft, row1, formatLabelWidth, controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(state.formatCombo, nullptr, contentLeft + formatLabelWidth, row1,
-        Scale(state, 120), Scale(state, 200), SWP_NOZORDER | SWP_NOACTIVATE);
-    int x = contentLeft + formatLabelWidth + Scale(state, 136);
+        Scale(state, 100), Scale(state, 200), SWP_NOZORDER | SWP_NOACTIVATE);
+    int x = contentLeft + formatLabelWidth + Scale(state, 114);
+
     SetWindowPos(state.qualityLabel, nullptr, x, row1, Scale(state, 42), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
     x += Scale(state, 42);
-    SetWindowPos(state.qualityEdit, nullptr, x, row1, Scale(state, 56), controlHeight,
+    SetWindowPos(state.qualityEdit, nullptr, x, row1, Scale(state, 48), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 62);
+    x += Scale(state, 52);
     SetWindowPos(state.qualitySuffix, nullptr, x, row1, Scale(state, 20), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 38);
-    SetWindowPos(state.maxLongEdgeLabel, nullptr, x, row1, Scale(state, 60), controlHeight,
+    x += Scale(state, 26);
+
+    SetWindowPos(state.maxLongEdgeLabel, nullptr, x, row1, Scale(state, 54), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 60);
-    SetWindowPos(state.maxLongEdgeEdit, nullptr, x, row1, Scale(state, 82), controlHeight,
+    x += Scale(state, 54);
+    SetWindowPos(state.maxLongEdgeEdit, nullptr, x, row1, Scale(state, 64), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 88);
-    SetWindowPos(state.maxLongEdgeSuffix, nullptr, x, row1,
+    x += Scale(state, 68);
+    SetWindowPos(state.maxLongEdgeSuffix, nullptr, x, row1, Scale(state, 100), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 106);
+
+    SetWindowPos(state.maxKilobytesLabel, nullptr, x, row1, Scale(state, 64), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 64);
+    SetWindowPos(state.maxKilobytesEdit, nullptr, x, row1, Scale(state, 64), controlHeight,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+    x += Scale(state, 68);
+    SetWindowPos(state.maxKilobytesSuffix, nullptr, x, row1,
         std::max(Scale(state, 80), contentRight - x), controlHeight,
         SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -1040,7 +1069,7 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
     SetRoundedWindowRegion(state.fileList, listRight - listLeft, listBottom - listTop,
         Scale(state, kListRadiusLogical));
     for (HWND control : {state.formatCombo, state.qualityEdit, state.maxLongEdgeEdit,
-                         state.outputDirectoryEdit}) {
+                         state.maxKilobytesEdit, state.outputDirectoryEdit}) {
         RECT bounds{};
         if (control && GetWindowRect(control, &bounds)) {
             const int controlWidth = bounds.right - bounds.left;
@@ -1384,6 +1413,7 @@ void HandleOptionChange(DialogState& state) {
     (void)ReadOptions(state, next, nullptr);
     const bool changed = next.format != state.options.format || next.quality != state.options.quality ||
         next.maxLongEdge != state.options.maxLongEdge ||
+        next.maxKilobytes != state.options.maxKilobytes ||
         next.outputDirectory != state.options.outputDirectory;
     state.options = std::move(next);
     if (changed) InvalidateTargetResults(state);
@@ -1397,11 +1427,12 @@ void StartConversion(DialogState& state) {
     const bool valid = ReadOptions(state, options, &error);
     const bool changed = options.format != state.options.format || options.quality != state.options.quality ||
         options.maxLongEdge != state.options.maxLongEdge ||
+        options.maxKilobytes != state.options.maxKilobytes ||
         options.outputDirectory != state.options.outputDirectory;
     state.options = options;
     if (changed) InvalidateTargetResults(state);
     if (!valid) {
-        MessageBoxW(state.hwnd, error.c_str(), L"批量格式转换", MB_OK | MB_ICONWARNING);
+        MessageBoxW(state.hwnd, error.c_str(), L"转换与导出", MB_OK | MB_ICONWARNING);
         return;
     }
     std::vector<WorkerTask> tasks;
@@ -1410,7 +1441,7 @@ void StartConversion(DialogState& state) {
         tasks.push_back({row.id, row.path, !row.inspectionFinished, true});
     }
     if (tasks.empty()) {
-        MessageBoxW(state.hwnd, L"所有项目都已成功转换。", L"批量格式转换",
+        MessageBoxW(state.hwnd, L"所有项目都已成功转换。", L"转换与导出",
             MB_OK | MB_ICONINFORMATION);
         return;
     }
@@ -1638,12 +1669,18 @@ void CreateControls(DialogState& state) {
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxLongEdgeEdit)), state.instance, nullptr);
     state.maxLongEdgeSuffix = CreateLabel(state, L"px（0 = 原尺寸）");
+    state.maxKilobytesLabel = CreateLabel(state, L"体积上限");
+    state.maxKilobytesEdit = CreateWindowExW(0, L"EDIT", L"0",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+        0, 0, 0, 0, state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxKilobytesEdit)), state.instance, nullptr);
+    state.maxKilobytesSuffix = CreateLabel(state, L"KB（0 = 不限）");
     state.outputLabel = CreateLabel(state, L"输出目录");
     state.outputDirectoryEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kOutputDirectoryEdit)), state.instance, nullptr);
-    for (HWND input : {state.qualityEdit, state.maxLongEdgeEdit, state.outputDirectoryEdit})
+    for (HWND input : {state.qualityEdit, state.maxLongEdgeEdit, state.maxKilobytesEdit, state.outputDirectoryEdit})
         if (input) SetWindowSubclass(input, BatchEditSubclassProc, 1u, reinterpret_cast<DWORD_PTR>(&state));
     SendMessageW(state.outputDirectoryEdit, EM_SETCUEBANNER, TRUE,
         reinterpret_cast<LPARAM>(L"留空：保存到原文件夹，保留原图"));
@@ -1681,6 +1718,7 @@ void CreateControls(DialogState& state) {
     RebuildImageList(state);
     SetWindowTextSafe(state.qualityEdit, L"95");
     SetWindowTextSafe(state.maxLongEdgeEdit, L"0");
+    SetWindowTextSafe(state.maxKilobytesEdit, L"0");
     UpdateEmptyState(state);
     SetBusyControls(state);
 }
@@ -1829,7 +1867,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             const UINT id = LOWORD(wParam);
             const UINT notification = HIWORD(wParam);
             if ((id == kFormatCombo && notification == CBN_SELCHANGE) ||
-                ((id == kQualityEdit || id == kMaxLongEdgeEdit || id == kOutputDirectoryEdit) &&
+                ((id == kQualityEdit || id == kMaxLongEdgeEdit || id == kMaxKilobytesEdit || id == kOutputDirectoryEdit) &&
                  notification == EN_CHANGE)) {
                 HandleOptionChange(*state);
                 return 0;
@@ -1889,7 +1927,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                         if (!detail.empty()) detail += L"\n";
                         detail += L"输出：" + row.result.outputPath;
                     }
-                    if (!detail.empty()) MessageBoxW(hwnd, detail.c_str(), L"批量格式转换",
+                    if (!detail.empty()) MessageBoxW(hwnd, detail.c_str(), L"转换与导出",
                         MB_OK | (row.result.success ? MB_ICONINFORMATION : MB_ICONWARNING));
                 }
             }
@@ -1996,8 +2034,10 @@ bool ShowBatchConversionDialog(
     const int y = static_cast<int>(workArea.top) + std::max(0,
         (static_cast<int>(workArea.bottom - workArea.top) - height) / 2);
     static const wchar_t kClassName[] = L"QiewerBatchConversionDialog";
+    const wchar_t* dialogTitle = psdAutoExport ? L"PSD / PSB 导出图片"
+        : (initialPaths.size() <= 1u ? L"转换与导出" : L"批量转换与导出");
     HWND window = CreateWindowExW(exStyle, kClassName,
-        psdAutoExport ? L"PSD / PSB 导出图片" : L"批量格式转换", style,
+        dialogTitle, style,
         x, y, width, height, owner, nullptr, instance, &state);
     if (!window) return false;
     const bool restoreOwner = owner && IsWindow(owner) && IsWindowEnabled(owner) != FALSE;

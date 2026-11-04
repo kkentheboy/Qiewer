@@ -17,7 +17,6 @@
 #include "../../src/split_detector.h"
 #include "../../src/split_session.h"
 #include "../../src/oklch_preview.h"
-#include "../../src/custom_compression.h"
 #include "../../src/png_structure.h"
 #include "../../src/png_quantizer.h"
 #include "../../src/png_perceptual.h"
@@ -2497,109 +2496,6 @@ void TestPreviewProxyAndRecipe() {
 }
 
 
-void TestCustomCompressionPlanning() {
-    using namespace fasticc;
-    CHECK(std::abs(RecommendedPrintPpi(20.0) - 300.0) < 0.001);
-    CHECK(RecommendedPrintPpi(50.0) < 300.0);
-    CHECK(RecommendedPrintPpi(100.0) < RecommendedPrintPpi(50.0));
-
-    CustomCompressionSpec px;
-    px.width = 1080.0;
-    px.height = 1350.0;
-    px.unit = CustomCompressionUnit::Pixels;
-    px.maximumBytes = 500000u;
-    const auto pxPlan = BuildCustomCompressionPlan(px, 2400u, 3000u);
-    CHECK(pxPlan.valid);
-    CHECK(pxPlan.width == 1080u);
-    CHECK(pxPlan.height == 1350u);
-    CHECK(!pxPlan.requiresUpscale);
-
-    const auto pxOversized = BuildCustomCompressionPlan(px, 800u, 1000u);
-    CHECK(pxOversized.valid);
-    CHECK(pxOversized.width == 800u && pxOversized.height == 1000u);
-    CHECK(!pxOversized.requiresUpscale);
-
-    CustomCompressionSpec muchLargerPx;
-    muchLargerPx.width = 4000.0;
-    muchLargerPx.height = 6000.0;
-    muchLargerPx.unit = CustomCompressionUnit::Pixels;
-    const auto muchLargerPlan = BuildCustomCompressionPlan(muchLargerPx, 2000u, 3000u);
-    CHECK(muchLargerPlan.valid);
-    CHECK(muchLargerPlan.width == 2000u && muchLargerPlan.height == 3000u);
-    CHECK(!muchLargerPlan.requiresUpscale);
-
-    CustomCompressionSpec sizeOnly;
-    sizeOnly.maximumBytes = 250000u;
-    const auto sizeOnlyPlan = BuildCustomCompressionPlan(sizeOnly, 2400u, 3000u);
-    CHECK(sizeOnlyPlan.valid);
-    CHECK(sizeOnlyPlan.width == 2400u && sizeOnlyPlan.height == 3000u);
-    CHECK(!sizeOnlyPlan.requiresUpscale);
-    CHECK(sizeOnlyPlan.physicalDpi == 0.0);
-
-    CustomCompressionSpec emptySpec;
-    CHECK(!BuildCustomCompressionPlan(emptySpec, 2400u, 3000u).valid);
-    CustomCompressionSpec oneSide;
-    oneSide.width = 1080.0;
-    oneSide.maximumBytes = 250000u;
-    CHECK(!BuildCustomCompressionPlan(oneSide, 2400u, 3000u).valid);
-
-    CustomCompressionSpec cm;
-    cm.width = 100.0;
-    cm.height = 150.0;
-    cm.unit = CustomCompressionUnit::Centimeters;
-    const auto cmPlan = BuildCustomCompressionPlan(cm, 3000u, 4500u);
-    CHECK(cmPlan.valid);
-    CHECK(cmPlan.width <= 3000u && cmPlan.height <= 4500u);
-    CHECK(!cmPlan.requiresUpscale);
-    CHECK(cmPlan.physicalDpi > 0.0 && cmPlan.physicalDpi < 300.0);
-
-    std::uint32_t nextW = 0u, nextH = 0u;
-    CHECK(ReduceDimensionsKeepingAspect(4000u, 5000u, 0.8, 0.92, nextW, nextH));
-    CHECK(nextW < 4000u && nextH < 5000u);
-    CHECK(std::abs(static_cast<double>(nextW) / nextH - 0.8) < 0.002);
-
-    CHECK(JpegDamageLevel(80) == CompressionDamageLevel::None);
-    CHECK(JpegDamageLevel(40) == CompressionDamageLevel::Noticeable);
-    CHECK(JpegDamageLevel(20) == CompressionDamageLevel::Severe);
-    CHECK(PngPaletteDamageLevel(192u) == CompressionDamageLevel::None);
-    CHECK(PngPaletteDamageLevel(64u) == CompressionDamageLevel::Noticeable);
-    CHECK(PngPaletteDamageLevel(16u) == CompressionDamageLevel::Severe);
-
-    std::uint32_t tinyW = 2u;
-    std::uint32_t tinyH = 3u;
-    CHECK(!ReduceDimensionsKeepingAspect(2u, 3u, 2.0 / 3.0, 0.5, tinyW, tinyH));
-    CHECK(tinyW == 2u && tinyH == 3u);
-    CHECK(AspectRatioRelativeError(1u, 1u, 2.0 / 3.0) > 0.01);
-
-    std::uint32_t ratioW = 2400u;
-    std::uint32_t ratioH = 3000u;
-    for (int step = 0; step < 64; ++step) {
-        std::uint32_t reducedW = ratioW;
-        std::uint32_t reducedH = ratioH;
-        if (!ReduceDimensionsKeepingAspect(
-                ratioW, ratioH, 4.0 / 5.0, step < 6 ? 0.92 : 0.85,
-                reducedW, reducedH)) {
-            break;
-        }
-        CHECK(reducedW < ratioW || reducedH < ratioH);
-        CHECK(AspectRatioRelativeError(reducedW, reducedH, 4.0 / 5.0) <= 0.001);
-        ratioW = reducedW;
-        ratioH = reducedH;
-    }
-
-    const std::array<std::uint8_t, 16> identical = {
-        10, 20, 30, 255, 40, 50, 60, 255,
-        70, 80, 90, 255, 100, 110, 120, 255};
-    auto damaged = identical;
-    damaged[0] = 80;
-    damaged[7] = 128;
-    CHECK(VisualDamageScorePbgra(
-        identical.data(), identical.data(), 2u, 2u) == 0.0);
-    CHECK(VisualDamageScorePbgra(
-        identical.data(), damaged.data(), 2u, 2u) > 0.0);
-}
-
-
 std::uint32_t TestPngCrc(const unsigned char* data, std::size_t size) {
     std::uint32_t crc = 0xFFFFFFFFu;
     for (std::size_t index = 0; index < size; ++index) {
@@ -2665,6 +2561,7 @@ std::vector<TestPngChunk> BasicStructureChunks(bool interlaced = false) {
         TestPngChunk{{'I','E','N','D'}, {}},
     };
 }
+
 
 void TestPngStructureValidation() {
     using namespace fasticc;
@@ -3374,7 +3271,6 @@ int main() {
     TestOklchBlackWhitePreview();
     TestSplitAutoOptimizeAndInvert();
     TestEditSessionStateEngine();
-    TestCustomCompressionPlanning();
     TestPngStructureValidation();
     TestPngRgbaQuantizer();
     TestPngPerceptualQuality();

@@ -126,6 +126,21 @@ a Session mutation. A prepared same-source work proxy is eligible while the
 default colour tool is selected and the Session is still unchanged; tool
 selection alone is not an edit. Preparation cannot adopt a different source
 version or rewrite source identity.
+Only complete pixel snapshots use the same-gesture intermediate-frame allowance.
+An empty preview result must belong to the exact active request before reporting
+a failure; cancelled work remains typed Cancelled and produces no error toast.
+Parameter history labels identify the actual control and its committed value
+across scrubbing, wheel steps, numeric input and reset; labels do not create a
+second history or change checkpoint grouping.
+
+Raster crop selection is presentation state until confirmation. A normal click
+on the displayed image selects its exact working-pixel extent, clears crop-angle
+rotation and selects the original aspect. Motion beyond the Windows drag
+threshold retains creation, movement and handle resizing. Capture loss never
+performs this click action. Quick C and Full Editor share this route.
+The shared editor history
+title allocates 60% more height than its original 32 DIP, rounded to a logical
+pixel, while each editor retains its own history owner.
 An accepted Open handoff explicitly leaves the prior Full workspace through
 that same owner before installing the new source. Legacy quick-state reset
 cannot leave an old active Session behind a newly accepted browse image.
@@ -154,6 +169,11 @@ that work; no preview pixels become document authority. Workspace Annotation
 commits directly through this active Session, independently of the legacy quick
 Redact entry flag. Parameter-card reset keeps the UI scalars and render intent in
 agreement and obeys the existing mutation admission policy.
+Parameter-title disclosure is a delayed ViewerApp presentation intent: a stationary
+single click toggles only after the Windows double-click interval; double-click
+cancels that intent and resets the parameter without changing disclosure. Drag
+expands immediately, and tool retirement/close cancels pending title clicks.
+Neither disclosure nor its timer creates Session history or revision.
 
 SDK `Success`, `Unavailable`, `Failed` and `Cancelled` remain typed through
 rendering and saving. An explicit degraded preview may preserve source pixels,
@@ -204,6 +224,16 @@ Raster C enters this same active workspace with a lightweight `QuickOverlay`
 presentation, without a separate top-right Full Editor promotion button. Quick
 crop shows a small, backed `快速裁切中` hint at the top of the safe viewport;
 the hint derives only from the active Quick crop presentation and retires on exit.
+The hint also projects the pending aspect preset. Ctrl+wheel in Quick crop uses
+the existing preset/selection overlay owner: a free or off-preset selection first
+snaps to the closest numeric preset (including the original image ratio), using
+log-ratio distance. Further detents move from portrait to landscape when scrolling
+up and back when scrolling down, stopping at the ends and skipping duplicate
+ratios. Without a selection the first detent starts at the original image ratio.
+The existing ratio setter preserves center/area subject to image and rotation
+bounds. Fractional wheel deltas accumulate only within the Ctrl gesture; active
+drag, preparation, save and exit cannot change the ratio. These pending changes
+do not checkpoint, save, zoom or create another Session/history authority.
 Quick crop retains the existing commit, cancel and exit handlers. Full editor controls are created only by explicit Full entry or
 promotion. `ViewerApp` owns this discardable presentation choice, Inspector
 scroll and History visibility; none of them replaces Session dirty/history or
@@ -211,6 +241,30 @@ the runtime/save ticket. Promotion reuses the same source, Session and history
 and is rejected while a commit owns the workspace. File-backed promotion requires
 matching captured source identities. Missing or changed identity refuses the
 transition while retaining edits/history; a pathname cannot authenticate old pixels.
+
+Full raster Inspector parameter titles retain the existing relative drag path.
+Interacting with a standard color/effects or Auto Optimize parameter expands its
+horizontal trackbar beneath that row. Each expansion is ViewerApp presentation
+state and remains after dragging or other parameter interactions. A subsequent
+title click without a drag, or its unfilled left chevron, collapses only that row.
+Trackbars have a white card surface, no gray backing block, and show both range
+endpoints. Editor icon actions use color feedback without filled button surfaces.
+Card paint, hit testing and scroll extent use the same expansion heights.
+Right-side native EDIT fields accept finite numeric
+drafts: Enter or blur commits through the existing parameter bounds and one
+DocumentSession checkpoint; Escape or invalid input restores the current value.
+Trackbar dragging reuses the existing latest-preview interaction and creates one
+checkpoint on release, including capture loss. Widgets project Session values
+after Undo/Redo and remain subject to existing busy/save/exit mutation admission.
+The upper Inspector and lower History retain their independent ViewerApp scroll
+offsets and use native scrollbar controls only as input/presentation projections.
+Overflow reserves a 20-DIP right gutter before laying out cards, fields and history
+rows. The Inspector range uses the actual viewport remaining above History and
+the same content clamp as EditorShellLayout; all tool heights include actual card
+headers, rows, gaps, actions and expanded sliders. Divider movement and History
+collapse recompute both ranges; scrolling never changes Session history.
+Full raster parent paints promote both the Win32 update region and D2D clip to the
+complete editor frame, preserving image/chrome pixels around native child updates.
 Fresh production quick-edit admission also requires an accepted source identity. The retired O shortcut and
 automatic one-shot optimization flow are absent; the Full Auto Optimize tool
 keeps its JPEG/PNG eligibility and common Session/save ownership.
@@ -227,7 +281,26 @@ state. Its header collapses the list; a captured horizontal divider changes only
 Inspector/history viewport heights. Raster history remains DocumentSession;
 PSD history projects its existing undo/redo snapshots and AI its existing command
 history/cursor. Scroll, collapse, split height and entry animation are discardable
-UI state. The image interpolates from its retained browse rectangle to editor Fit
+UI state. Raster History marks the row at `DocumentSession::CurrentHistoryIndex()`
+and follows a newly appended tail node to the bottom. Jumping to an older row keeps
+the current scroll position; a subsequent edit uses the existing Session branch
+semantics and the new branch tail is followed. Right Inspector parameter values
+and their History labels display rounded integers. This presentation does not
+quantize the Session's floating-point values or narrow the rendering range.
+Each title-scrub pointer movement synchronizes and redraws its rounded field and
+title value; the underlying floating-point Session value follows every movement,
+while the existing throttled preview and single checkpoint on release remain in
+place.
+Numeric EDIT fields retain finite decimal drafts, and focusing or leaving a field
+without changing its draft cannot write a rounded display value back to the Session.
+Session-backed whole-image quarter turns use `CropTransformState::quarterTurns`
+(normalized to 0–3) and the existing Rotate90 recipe, independently of the crop's
+fine `rotationDegrees` correction. A turn remaps normalized crop bounds and swaps
+the horizontal/vertical flip axes. While the Crop tool is open, its preview may
+hide the pending crop and fine-angle correction, but it still presents accepted
+whole-image turns; confirming the crop preserves those turns. The rotation visual
+starts only after an accepted preview for the current source.
+The image interpolates from its retained browse rectangle to editor Fit
 with cubic ease-out over 280 ms; native children honor the host animation setting.
 Dirty exit uses the existing raster/PSD save, discard and cancel paths. AI exposes
 selection export rather than source-document save, so Esc/close explains that
@@ -275,6 +348,12 @@ one digit 1–8 in both fields and calls existing redetection, while Esc restore
 the committed values without leaving Split. Native text/IME input retains
 priority. Boundary movement begins after the Windows drag threshold, so click
 jitter does not create a history entry before double-click deletion.
+After initial detection completes, the row and column fields project the accepted
+detection's actual values for Grid, Long Image and Wide Image modes. The source
+choice places “不保留原图并切割” on the left and “保留原图并切割” on the right,
+with keep as the default; removal remains the existing fully-successful-export
+path and
+retains the existing identity-bound deleted-asset Undo and close safety above.
 
 Split export and current-animation-frame export use the same verified sibling
 staging and file transaction helpers: new outputs publish without replacement;
@@ -286,6 +365,20 @@ are counted separately from published outputs; if all are blank the source and
 Split session remain intact, without a recycle/jump prompt.
 Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
+Conversion and Export applies the requested file-size cap before publishing.
+Each encoding retry retires its previous stage by creator identity. The final
+stage must satisfy the cap and pass format, dimension and alpha verification
+before the existing no-overwrite publication transaction.
+
+Compression Compare exposes separate Save, Create Copy and Cancel actions. Save
+is the existing explicit `ConfirmCompression` action and uses the existing
+source-write path: same-format output goes through the existing
+replacement transaction and its identity-bound Undo checkpoint; a format-changing
+Save publishes the new-format file and follows the existing source-replacement
+preference and native-recycle availability. Create Copy publishes a unique
+`_compressed` destination with `FileCommitTransaction::PublishNew`, always keeps
+the captured source and does not add source-removal Undo. Cancel retires only the
+owned unpublished stage.
 ## 5. PSD backend boundary
 
 Delete requests first consult OperationGate's native-recycle capability and

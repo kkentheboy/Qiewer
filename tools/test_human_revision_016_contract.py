@@ -4,7 +4,6 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
 SETTINGS = (ROOT / "src" / "settings.cpp").read_text(encoding="utf-8")
-COMPRESSION = (ROOT / "src" / "custom_compression_ui.cpp").read_text(encoding="utf-8")
 
 failures = []
 
@@ -21,9 +20,6 @@ require('TTM_SETDELAYTIME, TTDT_INITIAL, kTooltipHoverDelayMs' in MAIN and
 require('TTM_SETDELAYTIME, TTDT_INITIAL, 500' in SETTINGS and
         'TTM_SETDELAYTIME, TTDT_RESHOW, 500' in SETTINGS,
         'settings tooltips must use >=500 ms for initial and reshow')
-require('TTM_SETDELAYTIME, TTDT_INITIAL, 500' in COMPRESSION and
-        'TTM_SETDELAYTIME, TTDT_RESHOW, 500' in COMPRESSION,
-        'custom compression tooltips must use >=500 ms for initial and reshow')
 
 # TTF_TRACK bypasses common-control hover delays, so thumbnail/running-window tips
 # need an explicit 500 ms timer and cancellation on every clear/mode boundary.
@@ -66,7 +62,7 @@ require('TTM_POPUP' not in show_body,
         'operation hover must not popup synchronously before the delay')
 
 # Reject known old sub-500 configuration literals.
-for label, text in [('main', MAIN), ('settings', SETTINGS), ('compression', COMPRESSION)]:
+for label, text in [('main', MAIN), ('settings', SETTINGS)]:
     require('TTDT_INITIAL, 280' not in text and 'TTDT_INITIAL, 350' not in text and
             'TTDT_RESHOW, 80' not in text,
             f'{label} still contains an old sub-500 tooltip delay')

@@ -984,11 +984,11 @@ else:
          'pathological progressive-CMYK JPEG retains its explicit measured deferral')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
-# for the complete 200 ms settle window. The retained result must still pass the
+# for the complete 400 ms settle window. The retained result must still pass the
 # existing generation/path/upgrade-ticket authority immediately before commit.
-need('kFullResolutionStableCommitMs = 200u' in main and
+need('kFullResolutionStableCommitMs = 400u' in main and
      'SchedulePendingFullResolutionCommit(std::move(result))' in main,
-     'native/detail result is not routed through the 200 ms stable commit gate')
+     'native/detail result is not routed through the 400 ms stable commit gate')
 need('TryCommitPendingFullResolutionIfStable' in main and
      'SameStableFullResolutionView' in main and
      'stableFullResolutionCommitDeadline_' in main,

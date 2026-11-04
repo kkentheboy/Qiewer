@@ -388,9 +388,7 @@ if(WIN32)
         src/split_session.cpp
         src/oklch_preview.cpp
         src/split_ui.inc
-        src/custom_compression.cpp
         src/compression_runtime.cpp
-        src/custom_compression_ui.cpp
         src/batch_conversion_ui.cpp
         src/tooltip_catalog.cpp
         src/png_structure.cpp
@@ -959,7 +957,6 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/split_detector.cpp
     src/split_session.cpp
     src/oklch_preview.cpp
-    src/custom_compression.cpp
     src/jpeg_fast_decoder.cpp
     src/png_structure.cpp
     src/png_quantizer.cpp

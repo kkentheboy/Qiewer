@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 import test_gui_stress as gui
 from test_progressive_draft_delivery import viewer
@@ -60,6 +60,113 @@ def write_pdf_fixture(path: Path, page_count: int = 8) -> None:
         f"startxref\n{xref}\n%%EOF\n".encode("ascii")
     )
     path.write_bytes(pdf)
+
+
+def check_inspector_parent_paint(process, hwnd: int, root: Path) -> None:
+    """Observe natural parent paints after native child expansion; never force repaint."""
+    import test_pr66_settings_gui as ui
+    source_path = Path(__file__).resolve().parents[1] / "src" / "main.cpp"
+    source = source_path.read_text(encoding="utf-8-sig")
+    ids = {name: ui.resolve_const(source, name, source_path)[0]
+           for name in ("kButtonAutoOptimize", "kEditorColorExposure", "kEditorExit")}
+    ui.send_message_timeout(hwnd, ui.WM_COMMAND, ids["kButtonAutoOptimize"], 0, 1500)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        label = ui.user32.GetDlgItem(hwnd, ids["kEditorColorExposure"])
+        if label and ui.user32.IsWindowVisible(label):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("Inspector natural-paint fixture did not enter Full Editor")
+    foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
+    if not foreground:
+        raise AssertionError("Inspector natural-paint fixture could not verify foreground")
+    enum_text = source.split("enum class EditorParameterKind {", 1)[1].split("};", 1)[0]
+    exposure_index = [part.strip() for part in enum_text.split(",")].index("Exposure")
+    value_base = ui.resolve_const(source.replace("static constexpr", "constexpr"),
+                                 "kEditorParameterValueBase", source_path)[0]
+    numeric = ui.user32.GetDlgItem(hwnd, value_base + exposure_index)
+    undo_id = ui.resolve_const(source, "kEditorUndo", source_path)[0]
+    header_reference = None
+    header_box = None
+    try:
+        for cycle in range(4):
+            ui.send_message_timeout(label, 0x0201, 1, (10 << 16) | 20, 1500)
+            ui.send_message_timeout(label, 0x0202, 0, (10 << 16) | 20, 1500)
+            # Disclosure waits for Windows to distinguish a double click.
+            time.sleep(ui.user32.GetDoubleClickTime() / 1000.0 + 0.05)
+            ui.send_message_timeout(numeric, 0x0201, 1, (8 << 16) | 10, 1500)
+            ui.send_message_timeout(numeric, 0x0202, 0, (8 << 16) | 10, 1500)
+            draft = ctypes.create_unicode_buffer(str((cycle + 1) * 0.25))
+            ui.send_message_timeout(numeric, ui.WM_SETTEXT, 0, ctypes.addressof(draft), 1500)
+            ui.send_message_timeout(numeric, 0x0100, 13, 0, 1500)
+            time.sleep(0.3)
+            foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
+            if not foreground:
+                raise AssertionError("Inspector natural-paint capture could not regain verified foreground")
+            image, error = ui.capture_owned_settings(hwnd, process.pid)
+            if image is None:
+                raise AssertionError(f"Inspector natural-paint capture unavailable: {error}")
+            image.save(root / f"inspector-natural-paint-{cycle}.png")
+            row = ui.window_rect_in_parent(label, hwnd)
+            canvas = image.crop((row[0] // 4, image.height // 3,
+                                 row[0] * 3 // 4, image.height * 2 // 3))
+            header = image.crop((row[0], 0, row[2] - 20, max(24, row[1] // 3)))
+            if all(min(channel) >= 245 for channel in canvas.getextrema()):
+                raise AssertionError("Inspector child update blanked the accepted image canvas")
+            if all(min(channel) >= 230 for channel in header.getextrema()):
+                raise AssertionError("Inspector child update erased the parent-drawn header")
+            if header_reference is None:
+                dpi = int(ui.user32.GetDpiForWindow(hwnd)) or 96
+                header_box = (row[0], 0, row[2] - 20, round(40 * dpi / 96))
+                header_reference = image.crop(header_box)
+        # Reproduce source-preview updates plus child relayout at the end of
+        # the scroll range; a warm title-toggle alone can hide retained-paint bugs.
+        for index in range(20):
+            draft = ctypes.create_unicode_buffer(str((index + 1) / 10))
+            ui.send_message_timeout(numeric, ui.WM_SETTEXT, 0, ctypes.addressof(draft), 1500)
+            ui.send_message_timeout(numeric, 0x0100, 13, 0, 1500)
+        bars = []
+        ui.user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        ui.user32.GetClassNameW.restype = ctypes.c_int
+        for child in ui.enumerate_direct_children(hwnd):
+            name = ctypes.create_unicode_buffer(64)
+            ui.user32.GetClassNameW(child, name, len(name))
+            if name.value.casefold() == "scrollbar":
+                bars.append(child)
+        if len(bars) != 2:
+            raise AssertionError("Inspector does not own independent parameter/history scrollbar controls")
+        inspector_bar = min(bars, key=lambda control: ui.window_rect_in_parent(control, hwnd)[1])
+        ui.send_message_timeout(hwnd, ui.WM_VSCROLL, ui.SB_BOTTOM, inspector_bar, 1500)
+        kinds = [part.strip() for part in enum_text.split(",")]
+        for name, kind, value in (("kEditorEffectsGrain", "Grain", "35"),
+                                  ("kEditorEffectsGrainSize", "GrainSize", "70")):
+            title_id = ui.resolve_const(source, name, source_path)[0]
+            title = ui.user32.GetDlgItem(hwnd, title_id)
+            ui.send_message_timeout(title, 0x0201, 1, (10 << 16) | 20, 1500)
+            ui.send_message_timeout(title, 0x0202, 0, (10 << 16) | 20, 1500)
+            field = ui.user32.GetDlgItem(hwnd, value_base + kinds.index(kind))
+            draft = ctypes.create_unicode_buffer(value)
+            ui.send_message_timeout(field, ui.WM_SETTEXT, 0, ctypes.addressof(draft), 1500)
+            ui.send_message_timeout(field, 0x0100, 13, 0, 1500)
+        ui.send_message_timeout(hwnd, ui.WM_VSCROLL, ui.SB_BOTTOM, inspector_bar, 1500)
+        time.sleep(0.3)
+        foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
+        if not foreground:
+            raise AssertionError("Inspector scrolled-paint capture could not regain verified foreground")
+        image, error = ui.capture_owned_settings(hwnd, process.pid)
+        if image is None:
+            raise AssertionError(f"Inspector scrolled-paint capture unavailable: {error}")
+        image.save(root / "inspector-natural-paint-scrolled-grain.png")
+        difference = ImageChops.difference(header_reference, image.crop(header_box)).convert("L")
+        changed = sum(value > 16 for value in difference.getdata())
+        if changed > difference.width * difference.height * 0.01:
+            raise AssertionError("Inspector scroll/preview update displaced its fixed parent header")
+    finally:
+        for _ in range(32):
+            ui.send_message_timeout(hwnd, ui.WM_COMMAND, undo_id, 0, 1500)
+        ui.send_message_timeout(hwnd, ui.WM_COMMAND, ids["kEditorExit"], 0, 1500)
+    print("PASS natural parent image/header remain painted across repeated Inspector child toggles")
 
 
 def main() -> int:
@@ -220,6 +327,8 @@ def main() -> int:
             print(complete)
             if not gui.responsive(hwnd):
                 raise AssertionError("Viewer is unresponsive after production suite")
+            if not pdf_caller:
+                check_inspector_parent_paint(process, hwnd, root)
             print(f"PASS real handler suite, elapsed={time.monotonic() - started:.3f}s")
         if process.returncode != 0:
             raise AssertionError(f"Qiewer exit code after handler suite: {process.returncode:#x}")

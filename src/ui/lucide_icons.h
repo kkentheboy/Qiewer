@@ -93,8 +93,7 @@ inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color,
     HGDIOBJ oldBitmap = bitmap ? SelectObject(dc, bitmap) : nullptr;
     const bool selected = oldBitmap && oldBitmap != HGDI_ERROR;
     if (selected) {
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, nullptr);
+        SetStretchBltMode(dc, COLORONCOLOR);
     }
     bool painted = false;
     if (selected && StretchBlt(dc, 0, 0, w * 4, h * 4, target, rect.left, rect.top, w, h, SRCCOPY)) {

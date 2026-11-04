@@ -37,6 +37,11 @@ struct AutoOptimizeState {
     float colorStrength = 0.80f;
 };
 
+inline constexpr float kGrainSizeMinimum = 0.0f;
+inline constexpr float kGrainSizeMaximum = 100.0f;
+inline constexpr float kGrainSizeDefault = 25.0f;
+inline constexpr float kGrainSizePointsPerDoubling = 25.0f;
+
 struct ColorAdjustmentState {
     float exposureEv = 0.0f;
     float contrast = 0.0f;
@@ -55,6 +60,10 @@ struct ColorAdjustmentState {
     float vignette = 0.0f;
     float grain = 0.0f;
     bool invert = false;
+    // Particle-diameter index relative to the pre-size grain field. Range
+    // [0,100]: 25 preserves the previous output; each 25-point step scales
+    // particle diameter by two, giving [0.5x,8x] across the supported range.
+    float grainSize = kGrainSizeDefault;
 
     bool IsIdentity() const noexcept;
     void Reset() noexcept;
@@ -96,10 +105,13 @@ struct CropTransformState {
     float bottom = 1.0f;
     double scale = 1.0;
     float rotationDegrees = 0.0f;
+    // Whole-image orientation is independent of the crop's fine correction.
+    int quarterTurns = 0;
     bool flipHorizontal = false;
     bool flipVertical = false;
 
     bool IsIdentity() const noexcept;
+    void RotateQuarterTurn(bool clockwise) noexcept;
     void Reset() noexcept;
 };
 

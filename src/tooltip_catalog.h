@@ -4,15 +4,10 @@ namespace fasticc {
 
 enum class TooltipId {
     QuickCompression,
-    CustomCompression,
     Invert,
     Chroma,
     Compare,
     AutoOptimize,
-    CustomUnitPixels,
-    CustomUnitCentimeters,
-    CustomMaximumSize,
-    CustomNext,
     SettingsJpegQuality,
     SettingsOverwriteOriginal,
     SettingsAutoSave,

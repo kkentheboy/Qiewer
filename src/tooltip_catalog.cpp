@@ -7,8 +7,6 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
     switch (id) {
         case TooltipId::QuickCompression:
             return L"不改变构图和尺寸，一键合理减小文件体积。";
-        case TooltipId::CustomCompression:
-            return L"按尺寸上限、比例和体积上限输出；不会自动放大原图，严格体积要求可能降低画质。";
         case TooltipId::Invert:
             return L"反转所有颜色；连续再次反相可恢复此前状态。";
         case TooltipId::Chroma:
@@ -17,16 +15,8 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
             return L"以当前图片进入统一对比；所有分栏都可替换图片，也可自动接入其他普通 Qiewer 窗口并同步缩放、平移。";
         case TooltipId::AutoOptimize:
             return L"自动调整白平衡、明暗与对比度。";
-        case TooltipId::CustomUnitPixels:
-            return L"填写的是最大像素尺寸；原图更小时保持原有像素，不会自动放大。";
-        case TooltipId::CustomUnitCentimeters:
-            return L"表示印刷尺寸和比例；Qiewer 根据原图自动决定合理像素，不会强制按 300 PPI 放大。";
-        case TooltipId::CustomMaximumSize:
-            return L"最终文件不能超过该值。要求过小时会降低颜色、编码质量或分辨率，并可能严重损害画质。";
-        case TooltipId::CustomNext:
-            return L"填写尺寸时，下一步按宽高比例建立最大可用裁切区域；只填写体积上限时直接使用完整原图。";
         case TooltipId::SettingsJpegQuality:
-            return L"只影响普通 JPEG 保存，不影响快速压缩和自定义压缩。";
+            return L"只影响普通 JPEG 保存，不影响快速压缩和转换与导出。";
         case TooltipId::SettingsOverwriteOriginal:
             return L"开启后，可覆盖的图片保存时直接覆盖原文件，不再出现“保存为副本 / 覆盖 / 取消”提醒；RAW、PSD/PSB 等仍不会直接覆盖。";
         case TooltipId::SettingsAutoSave:

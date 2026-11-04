@@ -472,24 +472,89 @@
 
                 const std::wstring stage = BuildSiblingTemporaryPath(destination, L".batch");
                 BatchStageGuard stageGuard(stage);
-                FileIdentityRecord stagedIdentity{};
-                hr = EncodeImageToFile(
-                    stage, container, *working, std::clamp(options.quality, 1, 100),
-                    sourcePath, com.factory, false, 0u, &stagedIdentity);
-                stageGuard.Adopt(stagedIdentity);
-                if (FAILED(hr)) {
-                    const bool cleaned = stageGuard.Cleanup();
-                    if (!cleaned && stagedIdentity.valid && stagedIdentity.hasStableFileId) {
-                        result.error = formatError(hr, L"编码失败，暂存文件仍保留：") + stage;
-                    } else {
-                        result.error = formatError(hr, L"编码目标文件失败：");
+                const std::uint64_t maximumBytes = options.psdAutoExport ? 0u
+                    : static_cast<std::uint64_t>(options.maxKilobytes) * 1000ull;
+                const int maximumQuality = std::clamp(options.quality, 1, 100);
+                const bool jpeg = IsEqualGUID(container, GUID_ContainerFormatJpeg);
+                const auto discardCandidate = [&] {
+                    if (stageGuard.Cleanup()) return true;
+                    result.error += L" 暂存文件仍保留：" + stage;
+                    return false;
+                };
+                const auto encodeCandidate = [&](int quality) {
+                    if (cancelled()) {
+                        result.cancelled = true;
+                        result.error = L"已取消。";
+                        discardCandidate();
+                        return false;
                     }
+                    // The encoder exclusively creates its stage. Retire the previous
+                    // candidate through its creator identity before each retry.
+                    if (!discardCandidate()) return false;
+                    FileIdentityRecord encoded{};
+                    const HRESULT encodeHr = EncodeImageToFile(
+                        stage, container, *working, quality, sourcePath, com.factory,
+                        false, 0u, &encoded);
+                    stageGuard.Adopt(encoded);
+                    if (FAILED(encodeHr)) {
+                        result.error = formatError(encodeHr, L"编码目标文件失败：");
+                        discardCandidate();
+                        return false;
+                    }
+                    if (!encoded.valid || !encoded.hasStableFileId || encoded.fileSize == 0u) {
+                        result.error = L"无法确认有效的编码暂存文件。";
+                        if (!stageGuard.armed) result.error += L" 暂存路径已保留：" + stage;
+                        else discardCandidate();
+                        return false;
+                    }
+                    return true;
+                };
+                const auto fits = [&] {
+                    return maximumBytes == 0u || stageGuard.identity.fileSize <= maximumBytes;
+                };
+
+                constexpr int kMaxShrinkSteps = 16;
+                for (int step = 0; ; ++step) {
+                    if (!encodeCandidate(maximumQuality)) return result;
+                    if (fits()) break;
+
+                    if (jpeg) {
+                        int low = 1;
+                        int high = maximumQuality - 1;
+                        int bestQuality = 0;
+                        int trialQuality = maximumQuality;
+                        while (low <= high) {
+                            trialQuality = low + (high - low) / 2;
+                            if (!encodeCandidate(trialQuality)) return result;
+                            if (fits()) {
+                                bestQuality = trialQuality;
+                                low = trialQuality + 1;
+                            } else {
+                                high = trialQuality - 1;
+                            }
+                        }
+                        if (bestQuality != 0) {
+                            if (bestQuality != trialQuality && !encodeCandidate(bestQuality)) return result;
+                            if (fits()) break;
+                        }
+                    }
+
+                    if (step == kMaxShrinkSteps || cancelled()) break;
+                    const UINT nextWidth = static_cast<UINT>(working->width * 0.85);
+                    const UINT nextHeight = static_cast<UINT>(working->height * 0.85);
+                    if (nextWidth < 16u || nextHeight < 16u) break;
+                    auto resized = ResizeForCustomCompression(
+                        com.factory, *working, nextWidth, nextHeight, shouldCancel);
+                    if (!resized || resized->srgbPixels.empty()) break;
+                    working = std::move(resized);
+                }
+                if (cancelled() || !fits()) {
+                    result.cancelled = cancelled();
+                    result.error = result.cancelled ? L"已取消。" : L"文件未能满足体积上限要求。";
+                    discardCandidate();
                     return result;
                 }
-                if (!stagedIdentity.valid || !stagedIdentity.hasStableFileId) {
-                    result.error = L"无法确认编码暂存文件身份，暂存路径已保留：" + stage;
-                    return result;
-                }
+                const FileIdentityRecord& stagedIdentity = stageGuard.identity;
 
                 const bool requireAlpha =
                     !IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
