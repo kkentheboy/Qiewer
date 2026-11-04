@@ -420,8 +420,12 @@ static bool TestColorRenderSessionSemantics() {
     EditSessionState cancelledEffects;
     cancelledEffects.color.texture = cancelledEffects.color.clarity = cancelledEffects.color.dehaze = 100;
     int cancellationChecks = 0;
-    require(!RenderEditSession(colorSource, cancelledEffects, {}, [&] { return ++cancellationChecks > 5; }) &&
-        cancellationChecks == 6, "cancellation during direct spatial filtering");
+    std::wstring cancellationError;
+    EditSessionRenderResult cancelledExecution;
+    require(!RenderEditSession(colorSource, cancelledEffects, {}, [&] { return ++cancellationChecks > 5; },
+            &cancellationError, nullptr, &cancelledExecution) && cancellationChecks >= 6 &&
+        cancellationError.empty() && cancelledExecution.restoreStatus == RestoreSdkRunStatus::Cancelled,
+        "cancellation during direct spatial filtering");
 
     // Pixel-center coordinates keep a 1x1 vignette unchanged and make all
     // four samples of a 2x2 image geometrically symmetric.
@@ -472,25 +476,89 @@ static bool TestColorRenderSessionSemantics() {
     DecodedImage native = MakeUniformFixture(27u, 27u, 128u);
     EditSessionState grainState;
     grainState.color.grain = 100.0f;
-    const auto grainProxy = RenderEditSession(proxy, grainState);
-    const auto grainNative = RenderEditSession(native, grainState);
-    bool grainStable = grainProxy && grainNative;
-    for (const auto& point : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{2u, 2u}, {4u, 4u}}) {
-        if (!grainStable) break;
-        const auto [px, py] = point;
-        const std::uint32_t nx = px * 3u + 1u;
-        const std::uint32_t ny = py * 3u + 1u;
-        const std::size_t proxyOffset =
-            (static_cast<std::size_t>(py) * proxy.width + px) * 4u;
-        const std::size_t nativeOffset =
-            (static_cast<std::size_t>(ny) * native.width + nx) * 4u;
-        grainStable = std::equal(
-            grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset),
-            grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset + 4u),
-            grainNative->srgbPixels.begin() + static_cast<std::ptrdiff_t>(nativeOffset));
+    // The new 25-point default is the exact legacy field scale; other values
+    // change particle diameter while preserving proxy/native image alignment.
+    bool grainStable = true;
+    for (const float size : {0.0f, 25.0f, 50.0f, 100.0f}) {
+        EditSessionState sizeState = grainState;
+        sizeState.color.grainSize = size;
+        const auto grainProxy = RenderEditSession(proxy, sizeState);
+        const auto grainNative = RenderEditSession(native, sizeState);
+        grainStable = grainStable && grainProxy && grainNative;
+        for (const auto& point : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{2u, 2u}, {4u, 4u}}) {
+            if (!grainStable) break;
+            const auto [px, py] = point;
+            const std::uint32_t nx = px * 3u + 1u;
+            const std::uint32_t ny = py * 3u + 1u;
+            const std::size_t proxyOffset =
+                (static_cast<std::size_t>(py) * proxy.width + px) * 4u;
+            const std::size_t nativeOffset =
+                (static_cast<std::size_t>(ny) * native.width + nx) * 4u;
+            grainStable = std::equal(
+                grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset),
+                grainProxy->srgbPixels.begin() + static_cast<std::ptrdiff_t>(proxyOffset + 4u),
+                grainNative->srgbPixels.begin() + static_cast<std::ptrdiff_t>(nativeOffset));
+        }
     }
     if (!grainStable) {
         std::cerr << "Grain changed at aligned proxy/native coordinates\n";
+        ok = false;
+    }
+
+    const auto grainDefaultSize = RenderEditSession(colorSource, grainState);
+    EditSessionState explicitLegacyGrain = grainState;
+    explicitLegacyGrain.color.grainSize = 25.0f;
+    const auto grainExplicitLegacySize = RenderEditSession(colorSource, explicitLegacyGrain);
+    EditSessionState fineGrain = grainState;
+    fineGrain.color.grainSize = 0.0f;
+    EditSessionState coarseGrain = grainState;
+    coarseGrain.color.grainSize = 100.0f;
+    const auto fineGrainResult = RenderEditSession(colorSource, fineGrain);
+    const auto coarseGrainResult = RenderEditSession(colorSource, coarseGrain);
+    if (!grainDefaultSize || !grainExplicitLegacySize ||
+        !SamePixels(*grainDefaultSize, *grainExplicitLegacySize) ||
+        !fineGrainResult || !coarseGrainResult ||
+        SamePixels(*fineGrainResult, *coarseGrainResult)) {
+        std::cerr << "Grain size default compatibility or particle scaling failed\n";
+        ok = false;
+    }
+
+    // Size remains semantic Session state even at zero amount, but cannot add
+    // pixels by itself. Copies used as render/save snapshots retain the size.
+    EditSessionState sizeOnly;
+    sizeOnly.color.grainSize = 100.0f;
+    const EditSessionState sizeSnapshot = sizeOnly;
+    const auto sizeOnlyResult = RenderEditSession(colorSource, sizeSnapshot);
+    if (!sizeSnapshot.color.IsIdentity() || !sizeOnlyResult ||
+        !SamePixels(colorSource, *sizeOnlyResult)) {
+        std::cerr << "Grain size without grain amount changed rendered pixels\n";
+        ok = false;
+    }
+    EditSessionState capturedGrainSnapshot = grainState;
+    capturedGrainSnapshot.color.grainSize = 100.0f;
+    const EditSessionState immutableGrainSnapshot = capturedGrainSnapshot;
+    capturedGrainSnapshot.color.grainSize = 0.0f;
+    const auto immutableSnapshotResult = RenderEditSession(colorSource, immutableGrainSnapshot);
+    if (!immutableSnapshotResult || !coarseGrainResult ||
+        !SamePixels(*immutableSnapshotResult, *coarseGrainResult)) {
+        std::cerr << "Grain size was not carried by the immutable render snapshot\n";
+        ok = false;
+    }
+    EditSessionState defaultGrainState;
+    if (HistoryEquivalent(sizeOnly, defaultGrainState) ||
+        PersistentEquivalent(sizeOnly, defaultGrainState)) {
+        std::cerr << "Grain size was omitted from Session semantic equality\n";
+        ok = false;
+    }
+    DocumentSession grainSizeSession;
+    grainSizeSession.Begin(colorSource.width, colorSource.height);
+    grainSizeSession.MarkSaved();
+    grainSizeSession.MutableState().color.grainSize = 75.0f;
+    if (!grainSizeSession.Checkpoint(L"颗粒大小") || !grainSizeSession.HasUnsavedChanges() ||
+        !grainSizeSession.Undo() || grainSizeSession.HasUnsavedChanges() ||
+        grainSizeSession.State().color.grainSize != 25.0f || !grainSizeSession.Redo() ||
+        !grainSizeSession.HasUnsavedChanges() || grainSizeSession.State().color.grainSize != 75.0f) {
+        std::cerr << "Grain size did not round-trip through DocumentSession history\n";
         ok = false;
     }
 
@@ -687,8 +755,67 @@ static bool TestParallelColourMatchesSerialAndCancels() {
     for (std::size_t i = 3u; i < source.srgbPixels.size(); i += 4u)
         if (parallel->srgbPixels[i] != source.srgbPixels[i]) return false;
     std::atomic<unsigned> checks{0u};
-    const auto cancelled = RenderEditSession(source, state, options, [&] { return ++checks >= 25u; });
-    return !cancelled && checks >= 25u;
+    std::wstring error;
+    EditSessionRenderResult execution;
+    const auto cancelled = RenderEditSession(source, state, options,
+        [&] { return ++checks >= 25u; }, &error, nullptr, &execution);
+    if (cancelled || checks < 25u || !error.empty() ||
+        execution.restoreStatus != RestoreSdkRunStatus::Cancelled) return false;
+    // A new request may cancel as early as the first colour-stage check.
+    state.color = {};
+    state.color.vibrance = 25.0f;
+    checks = 0u;
+    const auto earlyCancel = RenderEditSession(source, state, options,
+        [&] { ++checks; return true; }, &error, nullptr, &execution);
+    return !earlyCancel && checks > 0u && error.empty() &&
+        execution.restoreStatus == RestoreSdkRunStatus::Cancelled;
+}
+
+static bool TestWholeImageQuarterTurn() {
+    const auto source = MakeColorFixture(8u, 6u);
+    EditSession session;
+    session.Begin(source.width, source.height);
+    for (int turn = 1; turn <= 4; ++turn) {
+        session.State().crop.RotateQuarterTurn(true);
+        if (!session.Checkpoint(L"quarter turn")) return false;
+        const auto state = static_cast<const EditSession&>(session).State();
+        EditSessionRenderOptions cropTool;
+        cropTool.applyCropTransform = false;
+        const auto output = RenderEditSession(source, state, cropTool);
+        EditRecipe expectedRecipe;
+        EditOperation rotation;
+        rotation.kind = EditOperationKind::Rotate90;
+        rotation.quarterTurns = turn;
+        expectedRecipe.Append(rotation);
+        const auto expected = ApplyEditRecipe(source, expectedRecipe);
+        if (!output || !expected || output->width != expected->width || output->height != expected->height ||
+            output->srgbPixels != expected->srgbPixels ||
+            (output->outputWidth ? output->outputWidth : output->width) != expected->width ||
+            (output->outputHeight ? output->outputHeight : output->height) != expected->height) return false;
+        const auto mapped = MapRenderedPointToOriginal(0.2f, 0.3f, state.crop);
+        const auto back = MapOriginalPointToRendered(mapped.u, mapped.v, state.crop);
+        if (std::fabs(back.u - 0.2f) > 1e-5f || std::fabs(back.v - 0.3f) > 1e-5f) return false;
+    }
+    if (session.HasUnsavedChanges() || !session.Undo() || session.State().crop.quarterTurns != 3 ||
+        !session.Redo() || session.HasUnsavedChanges()) return false;
+    EditSessionState state;
+    state.crop.enabled = true;
+    state.crop.left = 0.125f; state.crop.right = 0.875f;
+    state.crop.bottom = 0.5f;
+    state.crop.flipHorizontal = true;
+    const auto cropped = RenderEditSession(source, state);
+    state.crop.RotateQuarterTurn(true);
+    const auto rotated = RenderEditSession(source, state);
+    EditRecipe recipe;
+    EditOperation rotation; rotation.kind = EditOperationKind::Rotate90; rotation.quarterTurns = 1;
+    recipe.Append(rotation);
+    const auto expected = cropped ? ApplyEditRecipe(*cropped, recipe) : nullptr;
+    if (!rotated || !expected || rotated->width != expected->width || rotated->height != expected->height ||
+        rotated->srgbPixels != expected->srgbPixels) return false;
+    state.crop.RotateQuarterTurn(false);
+    const auto restored = RenderEditSession(source, state);
+    return restored && cropped && restored->srgbPixels == cropped->srgbPixels &&
+        !RenderEditSession(source, state, {}, [] { return true; });
 }
 
 int main(){
@@ -696,6 +823,7 @@ int main(){
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }
     bool ok=TestColorRenderSessionSemantics();
+    ok &= TestWholeImageQuarterTurn();
     ok &= TestExposureByteAlphaDomain();
     ok &= TestChromaSessionReplay(); EditSession s; s.Begin(4000,3000);
     ok &= s.CurrentHistoryNodeId() == 1u && s.StateVersion() >= 1u;

@@ -43,7 +43,7 @@ namespace fasticc {
 namespace {
 
 constexpr wchar_t kSettingsClassName[] = L"QiewerSettingsWindow";
-constexpr UINT_PTR kSettingsFieldEditSubclassId = 0x53464945; // 'SFIE'
+constexpr UINT_PTR kSettingsFieldBorderSubclassId = 0x53464252; // 'SFBR'
 constexpr UINT kIdJpegQuality = 2003;
 constexpr UINT kIdQuickJpegQuality = 2004;
 constexpr UINT kIdQuickPngQuality = 2005;
@@ -187,9 +187,9 @@ constexpr wchar_t kHelpText[] =
     L"• 在“编辑与 OCR”中填写腾讯云 SecretId / SecretKey 后使用；OCR 只读取图片，不修改原文件。\r\n"
     L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
 
-    L"压缩\r\n"
+    L"压缩与导出\r\n"
     L"• 快速压缩——直接减少体积；结果显示“原体积 → 新体积”及输出尺寸。\r\n"
-    L"• 自定义压缩——输入宽 / 高或体积上限；同步按钮按原图比例自动补另一边。体积上限必须小于原文件。\r\n"
+    L"• 转换与导出——支持 JPG、PNG、BMP、TIFF 格式转换，可设置输出质量、最长边或体积上限，支持单张与批量导出。\r\n"
     L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n"
 
     L"收藏夹\r\n"
@@ -352,7 +352,7 @@ LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
     UINT_PTR subclassId,
     DWORD_PTR refData);
 
-LRESULT CALLBACK SettingsFieldEditSubclassProc(
+LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     HWND hwnd,
     UINT message,
     WPARAM wParam,
@@ -435,6 +435,8 @@ struct SettingsWindowState {
     int verticalScrollMaximum = 0;
     bool verticalScrollVisible = false;
     bool verticalScrollbarHovered = false;
+    bool horizontalScrollVisible = false;
+    bool scrollbarVisibilityInitialized = false;
     HWND tooltipWindow = nullptr;
     std::map<HWND, std::wstring> tooltipTexts;
     std::vector<HWND> switchControls;
@@ -840,6 +842,26 @@ bool IsSettingsFieldEdit(const SettingsWindowState& state, HWND control) {
         control == state.toolbarAutoHideSeconds);
 }
 
+bool IsSettingsEditorPathDisplayId(UINT id) {
+    return id == kIdStaticEditorPath || id == kIdRawEditorPath ||
+        id == kIdPsdEditorPath || id == kIdAiEditorPath;
+}
+
+bool IsSettingsFieldBorderId(UINT id) {
+    switch (id) {
+    case kIdJpegQuality:
+    case kIdQuickJpegQuality:
+    case kIdQuickPngQuality:
+    case kIdToolbarAutoHideSeconds:
+    case kIdOcrEngine:
+    case kIdOcrSecretId:
+    case kIdOcrSecretKey:
+        return true;
+    default:
+        return IsSettingsEditorPathDisplayId(id);
+    }
+}
+
 void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     RECT windowRect{};
@@ -870,7 +892,7 @@ void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     ReleaseDC(hwnd, dc);
 }
 
-LRESULT CALLBACK SettingsFieldEditSubclassProc(
+LRESULT CALLBACK SettingsFieldBorderSubclassProc(
     HWND hwnd,
     UINT message,
     WPARAM wParam,
@@ -880,18 +902,46 @@ LRESULT CALLBACK SettingsFieldEditSubclassProc(
     auto* state = reinterpret_cast<SettingsWindowState*>(refData);
     switch (message) {
     case WM_PAINT: {
-        // A borderless EDIT has no stable native non-client frame.  Keep the
-        // normal EDIT paint (and the centered-edit subclass underneath) first,
-        // then redraw the field frame against the final pixels as well as from
-        // WM_NCPAINT.  This prevents a later background/client paint from
-        // erasing the visual affordance.
+        if (state && IsSettingsEditorPathDisplayId(
+                static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            HBRUSH background = state->cardBackground
+                ? state->cardBackground : state->background;
+            if (background) FillRect(dc, &client, background);
+
+            const int textLength = std::max(0, GetWindowTextLengthW(hwnd));
+            std::wstring text(static_cast<std::size_t>(textLength) + 1u, L'\0');
+            if (textLength > 0) GetWindowTextW(hwnd, text.data(), textLength + 1);
+            text.resize(static_cast<std::size_t>(textLength));
+            const int horizontalInset = ScaleForSettings(*state, 8);
+            RECT textRect{horizontalInset, 0,
+                std::max<LONG>(horizontalInset, client.right - horizontalInset), client.bottom};
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, IsWindowEnabled(hwnd) ? RGB(62, 58, 54) : RGB(170, 165, 159));
+            HGDIOBJ oldFont = state->font ? SelectObject(dc, state->font) : nullptr;
+            DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (oldFont) SelectObject(dc, oldFont);
+            EndPaint(hwnd, &paint);
+            PaintSettingsFieldFrame(*state, hwnd);
+            return 0;
+        }
+        // Keep native control content first, then draw the shared field frame
+        // last so client painting cannot erase its lower or right edges.
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
-        if (state && IsSettingsFieldEdit(*state, hwnd)) PaintSettingsFieldFrame(*state, hwnd);
+        if (state && IsSettingsFieldBorderId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            PaintSettingsFieldFrame(*state, hwnd);
+        }
         return result;
     }
     case WM_NCPAINT: {
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
-        if (state && IsSettingsFieldEdit(*state, hwnd)) PaintSettingsFieldFrame(*state, hwnd);
+        if (state && IsSettingsFieldBorderId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            PaintSettingsFieldFrame(*state, hwnd);
+        }
         return result;
     }
     case WM_SETFOCUS:
@@ -906,7 +956,7 @@ LRESULT CALLBACK SettingsFieldEditSubclassProc(
         return result;
     }
     case WM_NCDESTROY:
-        RemoveWindowSubclass(hwnd, SettingsFieldEditSubclassProc, subclassId);
+        RemoveWindowSubclass(hwnd, SettingsFieldBorderSubclassProc, subclassId);
         break;
     default:
         break;
@@ -1594,7 +1644,10 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
     const int maxScroll = std::max(0, contentHeight - viewportHeight);
     state.scrollY = std::clamp(state.scrollY, 0, maxScroll);
     state.verticalScrollMaximum = maxScroll;
-    state.verticalScrollVisible = maxScroll > 0;
+    const bool verticalScrollVisible = maxScroll > 0;
+    const bool verticalVisibilityChanged = !state.scrollbarVisibilityInitialized ||
+        state.verticalScrollVisible != verticalScrollVisible;
+    state.verticalScrollVisible = verticalScrollVisible;
     if (!state.verticalScrollVisible) state.verticalScrollbarHovered = false;
     SCROLLINFO info{};
     info.cbSize = sizeof(info);
@@ -1603,8 +1656,10 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
     info.nMax = std::max(0, contentHeight - 1);
     info.nPage = static_cast<UINT>(viewportHeight);
     info.nPos = state.scrollY;
-    SetScrollInfo(state.hwnd, SB_VERT, &info, TRUE);
-    ShowScrollBar(state.hwnd, SB_VERT, state.verticalScrollVisible ? TRUE : FALSE);
+    SetScrollInfo(state.hwnd, SB_VERT, &info, FALSE);
+    if (verticalVisibilityChanged) {
+        ShowScrollBar(state.hwnd, SB_VERT, state.verticalScrollVisible ? TRUE : FALSE);
+    }
 
     // Content uses one column below 900 DIP; horizontal overflow is a fallback
     // only when even the minimum 110-DIP card does not fit.
@@ -1614,6 +1669,10 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
         state.narrowLayout ? std::max(110, state.measuredCards.empty() ? 110 :
             state.measuredCards.front().width) : 696);
     const int maxHorizontal = std::max(0, fullWidth - visibleWidth);
+    const bool horizontalScrollVisible = maxHorizontal > 0;
+    const bool horizontalVisibilityChanged = !state.scrollbarVisibilityInitialized ||
+        state.horizontalScrollVisible != horizontalScrollVisible;
+    state.horizontalScrollVisible = horizontalScrollVisible;
     state.scrollX = std::clamp(state.scrollX, 0, maxHorizontal);
     SCROLLINFO horizontal{};
     horizontal.cbSize = sizeof(horizontal);
@@ -1622,8 +1681,17 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
     horizontal.nMax = std::max(0, fullWidth - 1);
     horizontal.nPage = static_cast<UINT>(visibleWidth);
     horizontal.nPos = state.scrollX;
-    SetScrollInfo(state.hwnd, SB_HORZ, &horizontal, TRUE);
-    ShowScrollBar(state.hwnd, SB_HORZ, maxHorizontal > 0 ? TRUE : FALSE);
+    SetScrollInfo(state.hwnd, SB_HORZ, &horizontal, FALSE);
+    if (horizontalVisibilityChanged) {
+        ShowScrollBar(state.hwnd, SB_HORZ, state.horizontalScrollVisible ? TRUE : FALSE);
+    }
+    state.scrollbarVisibilityInitialized = true;
+    if (!verticalVisibilityChanged && !horizontalVisibilityChanged) {
+        // SetScrollInfo is intentionally non-redrawing above; repaint only the
+        // nonclient frame now, so the thumb follows the new position without
+        // erasing and repainting the scrolled page on each wheel tick.
+        SendMessageW(state.hwnd, WM_NCPAINT, 1, 0);
+    }
     if (relayout) LayoutSettingsControls(state);
 }
 
@@ -1643,7 +1711,7 @@ void ScrollSettingsHorizontalTo(SettingsWindowState& state, int position) {
     LayoutSettingsControls(state, false, true);
     const RECT dirty = SettingsContentViewport(state, client);
     RedrawWindow(state.hwnd, &dirty, nullptr,
-        RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
 
 void ScrollSettingsTo(SettingsWindowState& state, int position) {
@@ -1664,7 +1732,7 @@ void ScrollSettingsTo(SettingsWindowState& state, int position) {
     LayoutSettingsControls(state, false, true);
     RECT dirty{SettingsContentClipLeftPx(state), topContent, client.right, contentBottom};
     RedrawWindow(state.hwnd, &dirty, nullptr,
-        RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
 
 HWND AddControl(
@@ -1680,10 +1748,12 @@ HWND AddControl(
     UINT id) {
     DWORD resolvedStyle = style;
     DWORD resolvedExStyle = exStyle;
-    if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
+    const bool fieldBorder = IsSettingsFieldBorderId(id);
+    if (fieldBorder || (className && wcscmp(className, L"EDIT") == 0 &&
+        (resolvedStyle & ES_MULTILINE) == 0)) {
         // The old STATICEDGE/CLIENTEDGE creates a retained top/left bevel inside
-        // our white cards after scrolling/tab switches. Settings inputs are flat;
-        // the opaque edit background supplies the field surface without that ghost.
+        // our white cards after scrolling/tab switches. Paint these field borders
+        // ourselves after the native control so every field keeps all four sides.
         resolvedExStyle &= ~(WS_EX_STATICEDGE | WS_EX_CLIENTEDGE);
     }
     if (className && wcscmp(className, L"BUTTON") == 0) {
@@ -1712,15 +1782,14 @@ HWND AddControl(
         }
         if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
             fasticc::MakeEditControlVerticallyCentered(control);
-            if (id == kIdJpegQuality || id == kIdQuickJpegQuality ||
-                id == kIdQuickPngQuality || id == kIdToolbarAutoHideSeconds) {
-                SetWindowSubclass(control, SettingsFieldEditSubclassProc,
-                    kSettingsFieldEditSubclassId, reinterpret_cast<DWORD_PTR>(&state));
-                SetWindowPos(control, nullptr, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                    SWP_FRAMECHANGED);
-                RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
-            }
+        }
+        if (fieldBorder) {
+            SetWindowSubclass(control, SettingsFieldBorderSubclassProc,
+                kSettingsFieldBorderSubclassId, reinterpret_cast<DWORD_PTR>(&state));
+            SetWindowPos(control, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                SWP_FRAMECHANGED);
+            RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
         }
         if (className && wcscmp(className, L"BUTTON") == 0 &&
             (resolvedStyle & BS_TYPEMASK) == BS_OWNERDRAW) {

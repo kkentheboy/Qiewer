@@ -36,11 +36,16 @@ save_copy = block('bool SaveImageToChosenPath(', 'void RememberCurrentPathForNex
 assert 'FileCommitTransaction::PublishNew(' in save_copy
 assert 'MoveFileExW(' not in save_copy
 
-compression = block('void ConfirmCompression()', 'std::shared_ptr<DecodedImage> BuildInvertedImage(')
+compression = block('void CommitCompressionResult(bool createCopy)', 'std::shared_ptr<DecodedImage> BuildInvertedImage(')
 assert 'FileCommitTransaction::PublishNew(' in compression
 assert 'ReplaceOriginalFile(' in compression
 assert 'MoveFileExW(' not in compression and 'ReplaceFileW(' not in compression
 assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression
+assert 'CreateUndoBackup(' in compression
+assert 'compression_.stagedIdentity' in compression
+assert 'settings_.replaceSourceAfterFormatChange' in compression
+assert 'if (createCopy || !replaceSourceAfterFormatChange)' in compression
+assert 'CompressionCopyFinalPath(source, compression_.finalPath)' in compression
 
 # Cross-volume disk Undo must stage in the destination directory before any
 # replacement. A backup must never CopyFile directly into an existing original.

@@ -557,6 +557,10 @@ def verified_source_ids() -> dict[str, int]:
         "ocr_combo": "kIdOcrEngine",
         "ocr_secret_id": "kIdOcrSecretId",
         "ocr_secret_key": "kIdOcrSecretKey",
+        "static_editor_path": "kIdStaticEditorPath",
+        "raw_editor_path": "kIdRawEditorPath",
+        "psd_editor_path": "kIdPsdEditorPath",
+        "ai_editor_path": "kIdAiEditorPath",
         "show_mode_help": "kIdShowModeHelpButton",
         "raw_jpeg_group": "kIdRawJpegGroupBrowse",
         "jpeg_quality": "kIdJpegQuality",
@@ -836,6 +840,46 @@ def capture_settings(settings: int, path: Path, expected_pid: int) -> bool:
         return False
     image.save(path)
     return True
+
+
+def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, process,
+                                deadline: float) -> None:
+    """Check all four painted edges using only the harness's empty OCR fixture."""
+    colors = ((211, 204, 196), (228, 223, 218), (190, 125, 61))
+    groups = (
+        ("viewing_tab", ("toolbar_delay",)),
+        ("editing_tab", ("ocr_combo", "ocr_secret_id", "ocr_secret_key",
+                         "static_editor_path", "raw_editor_path", "psd_editor_path", "ai_editor_path")),
+    )
+    for page, names in groups:
+        post_settings_button(settings, ids[page], direct_child_for_id(settings, ids[page]), process, deadline)
+        for name in names:
+            control = direct_child_for_id(settings, ids[name])
+            scroll_control_into_view(settings, control, deadline)
+            flush_settings_frame(settings)
+            time.sleep(0.08)
+            image, error = capture_owned_settings(settings, process.pid)
+            if image is None:
+                raise AssertionError(f"field frame capture unavailable: {error}")
+            rect = tuple(window_rect_in_parent(control, settings))
+            if not user32.IsWindowVisible(control) or rect[0] < 0 or rect[1] < 0 or rect[2] > image.width or rect[3] > image.height:
+                raise AssertionError(f"field frame is outside the owned viewport: {name}")
+            field = image.crop(rect)
+            field.save(case / f"settings-field-frame-{name}.png")
+            w, h = field.size
+            band = max(3, round(3 * (int(user32.GetDpiForWindow(settings)) or 96) / 96))
+            sides = {
+                "top": (w // 4, 0, 3 * w // 4, band),
+                "bottom": (w // 4, h - band, 3 * w // 4, h),
+                "left": (0, h // 3, band, 2 * h // 3),
+                "right": (w - band, h // 3, w, 2 * h // 3),
+            }
+            for side, box in sides.items():
+                pixels = field.crop(box).getdata()
+                if not any(any(max(abs(pixel[i] - color[i]) for i in range(3)) <= 3
+                               for color in colors) for pixel in pixels):
+                    raise AssertionError(f"missing painted field border: {name}/{side}")
+    print("[PASS] Settings fields retain all four border edges after production page switches and scrolling")
 
 
 def check_settings_hover(settings: int, ids: dict[str, int], case: Path, process) -> None:
@@ -2156,6 +2200,7 @@ def run(exe: Path, artifact_root: Path,
             wide_height = max(700, round(700 * actual_dpi / 96))
             resize_settings(settings, wide_width, wide_height, process, deadline)
             check_toolbar_delay_layout(settings, ids, process, deadline, "wide")
+            check_settings_field_frames(settings, ids, case, process, deadline)
             check_settings_search(settings, ids, controlled_root, process, deadline)
             check_files_system_layout(settings, ids, process, deadline, "wide initial",
                                       capture_path=case / "settings-files-wide.png")

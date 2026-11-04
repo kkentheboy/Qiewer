@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include "ui/lucide_icons.h"
 
 namespace qiewer::editorshell {
@@ -58,7 +59,8 @@ inline void DrawDockedFrame(HDC dc, const RECT& client, const RECT& canvas) noex
 }
 
 inline constexpr int kHistoryHeight = 180;
-inline constexpr int kHistoryHeaderHeight = 32;
+// 60% taller than the original 32-DIP title, rounded to a logical pixel.
+inline constexpr int kHistoryHeaderHeight = static_cast<int>(32.0f * 1.6f + 0.5f);
 inline constexpr int kHistoryDividerHeight = 6;
 struct InspectorSplit { RECT upper{}, divider{}, header{}, history{}; };
 inline InspectorSplit BuildInspectorSplit(const RECT& panel, int historyHeight,
@@ -145,8 +147,8 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::Optimize: icon = Icon::WandSparkles; break;
         case ToolGlyph::Color: icon = Icon::SlidersHorizontal; break;
         case ToolGlyph::Crop: icon = Icon::Crop; break;
-        case ToolGlyph::Mask: icon = Icon::BanknoteX; break;
-        case ToolGlyph::Annotation: icon = Icon::Stamp; break;
+        case ToolGlyph::Mask: icon = Icon::Scissors; break;
+        case ToolGlyph::Annotation: icon = Icon::Paintbrush; break;
         case ToolGlyph::Select: icon = Icon::MousePointer2; break;
         case ToolGlyph::Text: icon = Icon::Type; break;
         case ToolGlyph::Image: icon = Icon::Image; break;
@@ -164,7 +166,7 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
         case ToolGlyph::ChevronUp: icon = Icon::ChevronUp; break;
         case ToolGlyph::ChevronLeft: icon = Icon::ChevronLeft; break;
         case ToolGlyph::ChevronRight: icon = Icon::ChevronRight; break;
-        case ToolGlyph::Fit: icon = Icon::Search; break;
+        case ToolGlyph::Fit: icon = Icon::Scan; break;
         default: break;
     }
     const int extent = static_cast<int>(std::lround(
@@ -216,6 +218,159 @@ constexpr ButtonVisual ResolveButtonVisual(
     return visual;
 }
 
+inline COLORREF BlendColorRef(COLORREF back, COLORREF front, float alpha) noexcept {
+    const float a = std::clamp(alpha, 0.0f, 1.0f);
+    const auto lerpChannel = [a](int b, int f) -> BYTE {
+        return static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(b + (f - b) * a)), 0, 255));
+    };
+    return RGB(
+        lerpChannel(GetRValue(back), GetRValue(front)),
+        lerpChannel(GetGValue(back), GetGValue(front)),
+        lerpChannel(GetBValue(back), GetBValue(front)));
+}
+
+inline DWORD PackBgra(COLORREF c) noexcept {
+    return (static_cast<DWORD>(GetRValue(c)) << 16) |
+           (static_cast<DWORD>(GetGValue(c)) << 8) |
+           static_cast<DWORD>(GetBValue(c));
+}
+
+inline void PaintSmoothRoundRect(
+    HDC dc,
+    const RECT& rect,
+    float radiusPx,
+    COLORREF baseColor,
+    bool drawFill,
+    COLORREF fillColor,
+    bool drawBorder,
+    COLORREF borderColor,
+    float borderWidthPx = 1.0f) noexcept {
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    if (!dc || w <= 0 || h <= 0) return;
+    if (!drawFill && !drawBorder) return;
+
+    const float halfW = std::max(0.5f, w * 0.5f - (drawBorder ? 0.5f : 0.0f));
+    const float halfH = std::max(0.5f, h * 0.5f - (drawBorder ? 0.5f : 0.0f));
+    const float r = std::clamp(radiusPx, 0.0f, std::min(halfW, halfH));
+    const float bw = drawBorder ? std::max(1.0f, borderWidthPx) : 0.0f;
+    const COLORREF interiorColor = drawFill ? fillColor : baseColor;
+    const DWORD basePacked = PackBgra(baseColor);
+    const DWORD interiorPacked = PackBgra(interiorColor);
+
+    std::vector<DWORD> pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), interiorPacked);
+    const float cx = w * 0.5f;
+    const float cy = h * 0.5f;
+    const float cornerStartX = halfW - r;
+    const float cornerStartY = halfH - r;
+
+    for (int y = 0; y < h; ++y) {
+        const float py = std::fabs((static_cast<float>(y) + 0.5f) - cy);
+        const float qy = py - cornerStartY;
+        DWORD* row = pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            const float px = std::fabs((static_cast<float>(x) + 0.5f) - cx);
+            const float qx = px - cornerStartX;
+            float dist = 0.0f;
+            if (qx <= 0.0f && qy <= 0.0f) {
+                dist = std::max(qx, qy) - r;
+                if (dist <= -bw - 0.5f) {
+                    row[x] = interiorPacked;
+                    continue;
+                }
+            } else {
+                const float ox = std::max(qx, 0.0f);
+                const float oy = std::max(qy, 0.0f);
+                dist = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+            }
+            const float outerAlpha = std::clamp(0.5f - dist, 0.0f, 1.0f);
+            if (outerAlpha <= 0.0f) {
+                row[x] = basePacked;
+                continue;
+            }
+            COLORREF shapeColor = interiorColor;
+            if (drawBorder) {
+                const float innerAlpha = std::clamp(0.5f - (dist + bw), 0.0f, 1.0f);
+                shapeColor = BlendColorRef(borderColor, interiorColor, innerAlpha);
+            }
+            const COLORREF finalColor = BlendColorRef(baseColor, shapeColor, outerAlpha);
+            row[x] = PackBgra(finalColor);
+        }
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    StretchDIBits(dc, rect.left, rect.top, w, h, 0, 0, w, h,
+        pixels.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+}
+
+inline void PaintSmoothCircle(
+    HDC dc,
+    float cx,
+    float cy,
+    float radiusPx,
+    COLORREF fillColor,
+    bool drawBorder = false,
+    COLORREF borderColor = 0,
+    float borderWidthPx = 1.0f) noexcept {
+    if (!dc || radiusPx <= 0.0f) return;
+    const int left = static_cast<int>(std::floor(cx - radiusPx - 2.0f));
+    const int top = static_cast<int>(std::floor(cy - radiusPx - 2.0f));
+    const int right = static_cast<int>(std::ceil(cx + radiusPx + 2.0f));
+    const int bottom = static_cast<int>(std::ceil(cy + radiusPx + 2.0f));
+    const int w = right - left;
+    const int h = bottom - top;
+    if (w <= 0 || h <= 0 || w > 512 || h > 512) return;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC memDc = CreateCompatibleDC(dc);
+    HBITMAP dib = memDc ? CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    HGDIOBJ oldBmp = (memDc && dib) ? SelectObject(memDc, dib) : nullptr;
+    if (oldBmp && oldBmp != HGDI_ERROR && bits &&
+        BitBlt(memDc, 0, 0, w, h, dc, left, top, SRCCOPY)) {
+        auto* pixels = static_cast<DWORD*>(bits);
+        const float bw = drawBorder ? std::max(1.0f, borderWidthPx) : 0.0f;
+        for (int y = 0; y < h; ++y) {
+            const float dy = (static_cast<float>(top + y) + 0.5f) - cy;
+            DWORD* row = pixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+            for (int x = 0; x < w; ++x) {
+                const float dx = (static_cast<float>(left + x) + 0.5f) - cx;
+                const float dist = std::sqrt(dx * dx + dy * dy) - radiusPx;
+                const float outerAlpha = std::clamp(0.5f - dist, 0.0f, 1.0f);
+                if (outerAlpha <= 0.0f) continue;
+                const DWORD bgPacked = row[x];
+                const COLORREF bgColor = RGB(
+                    (bgPacked >> 16) & 0xFF,
+                    (bgPacked >> 8) & 0xFF,
+                    bgPacked & 0xFF);
+                COLORREF shapeColor = fillColor;
+                if (drawBorder) {
+                    const float innerAlpha = std::clamp(0.5f - (dist + bw), 0.0f, 1.0f);
+                    shapeColor = BlendColorRef(borderColor, fillColor, innerAlpha);
+                }
+                row[x] = PackBgra(BlendColorRef(bgColor, shapeColor, outerAlpha));
+            }
+        }
+        BitBlt(dc, left, top, w, h, memDc, 0, 0, SRCCOPY);
+    }
+    if (oldBmp && oldBmp != HGDI_ERROR) SelectObject(memDc, oldBmp);
+    if (dib) DeleteObject(dib);
+    if (memDc) DeleteDC(memDc);
+}
+
 inline void DrawButtonFrame(
     HDC dc,
     const RECT& rect,
@@ -225,25 +380,17 @@ inline void DrawButtonFrame(
     HBRUSH panel = CreateSolidBrush(kPanelColor);
     FillRect(dc, &rect, panel);
     DeleteObject(panel);
-    if (visual.drawSurface) {
-        HBRUSH brush = CreateSolidBrush(visual.background);
-        const HGDIOBJ oldBrush = SelectObject(dc, brush);
-        const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radiusPx, radiusPx);
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
-    }
-    if (visual.drawBorder) {
-        HPEN pen = CreatePen(PS_SOLID, 1, visual.border);
-        const HGDIOBJ oldPen = SelectObject(dc, pen);
-        const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        RECT outline = rect;
-        InflateRect(&outline, -1, -1);
-        RoundRect(dc, outline.left, outline.top, outline.right, outline.bottom, radiusPx, radiusPx);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
+    if (visual.drawSurface || visual.drawBorder) {
+        PaintSmoothRoundRect(
+            dc,
+            rect,
+            std::max(2.0f, static_cast<float>(radiusPx) * 0.5f),
+            kPanelColor,
+            visual.drawSurface,
+            visual.background,
+            visual.drawBorder,
+            visual.border,
+            1.0f);
     }
 }
 

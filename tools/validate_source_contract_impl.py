@@ -224,16 +224,18 @@ def main() -> int:
         "ui_theme.h",
         "file_identity.cpp", "file_identity.h",
         "atomic_file_writer.cpp", "atomic_file_writer.h",
-        "custom_compression.cpp", "custom_compression.h",
-        "custom_compression_ui.cpp", "custom_compression_ui.h",
         "tooltip_catalog.cpp", "tooltip_catalog.h", "runtime_tuning.h", "product_policy.h",
         "oklch_preview.cpp", "oklch_preview.h",
     }
-    # Similar-photo Selection was removed from the product. Do not reintroduce it as
+    # Similar-photo Selection and Custom Compression were removed from the product. Do not reintroduce them as
     # compiled dead code, an orphan UI include, or a stale workspace entry.
-    for retired_selection in ("selection_engine.cpp", "selection_engine.h", "selection_ui.inc"):
-        if (SRC / retired_selection).exists():
-            failures.append(f"retired Selection product source returned: {retired_selection}")
+    for retired_file in (
+        "selection_engine.cpp", "selection_engine.h", "selection_ui.inc",
+        "custom_compression.cpp", "custom_compression.h",
+        "custom_compression_ui.cpp", "custom_compression_ui.h",
+    ):
+        if (SRC / retired_file).exists():
+            failures.append(f"retired product source returned: {retired_file}")
 
     actual = {item.name for item in SRC.iterdir() if item.is_file()}
     missing = sorted(required - actual)
@@ -263,7 +265,6 @@ def main() -> int:
         "sequence_runtime.cpp", "animation_runtime.cpp", "playback_ticker.cpp", "ui_motion_runtime.cpp", "file_identity.cpp", "atomic_file_writer.cpp",
         "save_policy.cpp", "auto_optimize.cpp", "editor_integration.cpp",
         "image_scale.cpp", "chroma_key.cpp", "diagnostics.cpp", "browse_runtime.cpp",
-        "custom_compression.cpp", "custom_compression_ui.cpp",
         "tooltip_catalog.cpp", "path_utils.cpp", "image_format_policy.cpp", "win32_dialogs.cpp",
         "settings_persistence.cpp", "file_associations.cpp",
         "image_decode.cpp", "wic_image_decode.cpp", "icc_color.cpp",
@@ -596,18 +597,8 @@ def main() -> int:
     pdf_session_runtime = read_text_if_present(SRC / "pdf_session_runtime.h")
 
     # MSVC-only/full-GUI compile regressions that core tests cannot see.
-    if "std::wifstream input(std::filesystem::path(resultPath));" in main_cpp:
-        failures.append("MSVC vexing-parse regression in custom PNG worker result reader")
     if "IsRasterImageExtension" in main_cpp:
         failures.append("undefined IsRasterImageExtension reference returned")
-    custom_start = extract_function(main_cpp, "void StartCustomCompressionFromCrop(")
-    baseline_decl = custom_start.find("std::shared_ptr<DecodedImage> finalBaseline;")
-    baseline_use = custom_start.find("if (finalBaseline)")
-    if baseline_decl < 0 or baseline_use < 0 or baseline_decl > baseline_use:
-        failures.append("custom compression finalBaseline declaration is outside its use scope")
-    png_worker = extract_function(main_cpp, "int ViewerApp::RunCustomPngBatchWorker(")
-    if "DecodePath(" in png_worker or "DecodeImageFile(" not in png_worker:
-        failures.append("static custom PNG worker must decode candidates through DecodeImageFile")
     encode_body = extract_function(main_cpp, "HRESULT EncodeImageToFile(")
     if "const fasticc::AppSettings& saveSettings" in encode_body:
         failures.append("stale unused saveSettings remains in EncodeImageToFile")
@@ -2386,17 +2377,13 @@ def main() -> int:
     if "hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT" not in compression_4534_png or \
             "result->noSavings = true" not in compression_4534_png:
         failures.append("4.5.34 unsupported-but-valid PNG formats still surface as destructive compression errors")
-    # 4.5.33 quick/custom compression split and delivery-spec workflow.
-    custom_cpp = (SRC / "custom_compression.cpp").read_text(encoding="utf-8") if (SRC / "custom_compression.cpp").exists() else ""
-    custom_h = (SRC / "custom_compression.h").read_text(encoding="utf-8") if (SRC / "custom_compression.h").exists() else ""
-    cmake_text_4533 = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    # Operations menu architecture.
     operation_menu_4533 = extract_function(main_cpp, "void ShowOperationsMenu()")
     expected_operation_order = (
         'add(kOperationCompare, L"对比")',
         'add(kOperationSplit, L"切割拼图")',
         'add(kOperationCompress, L"快速压缩")',
-        'add(kOperationCustomCompress, L"自定义压缩")',
-        'ContextPopupItem{kOperationBatchConvert, L"批量格式转换", true, false}',
+        'ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false}',
         'add(kOperationOcr, L"文字识别")')
     positions = [operation_menu_4533.find(token) for token in expected_operation_order]
     if any(position < 0 for position in positions) or positions != sorted(positions):
@@ -2405,8 +2392,7 @@ def main() -> int:
         add(kOperationSplit, L"切割拼图");
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationCompress, L"快速压缩");
-        add(kOperationCustomCompress, L"自定义压缩");
-        items.push_back(ContextPopupItem{kOperationBatchConvert, L"批量格式转换", true, false});
+        items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false});
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationOcr, L"文字识别");'''
     if expected_menu_sequence not in operation_menu_4533:
@@ -2422,61 +2408,21 @@ def main() -> int:
     if paste_pos < 0 or reveal_pos < 0 or paste_pos <= reveal_pos:
         failures.append("paste-image command is not the final standalone context-menu group")
 
-    for token in ('add(kOperationCompress, L"快速压缩")', 'add(kOperationCustomCompress, L"自定义压缩")',
-                  'void StartCustomCompression()', 'void StartCustomCompressionFromCrop('):
-        if token not in main_cpp:
-            failures.append(f"custom compression workflow missing: {token}")
-    if 'custom_compression.cpp' not in cmake_text_4533 or not custom_cpp or not custom_h:
-        failures.append("4.5.33 custom compression planning module is not built/tested")
-    for token in ('CustomCompressionUnit::Pixels', 'Centimeters',
-                  'RecommendedPrintPpi', 'ReduceDimensionsKeepingAspect'):
-        if token not in custom_cpp and token not in custom_h:
-            failures.append(f"4.5.33 custom compression planner missing: {token}")
-    custom_ui_4534 = (SRC / "custom_compression_ui.cpp").read_text(encoding="utf-8")
-    for token in ('L"宽度"', 'L"高度"', 'L"体积上限"', 'L"KB"', 'L"MB"', 'L"下一步"'):
-        if token not in custom_ui_4534:
-            failures.append(f"custom compression dialog missing: {token}")
-    if 'useKb ? 1000.0 : 1000000.0' not in custom_ui_4534:
-        failures.append("maximum-size KB/MB limits are not decimal byte limits")
-    if 'BS_AUTORADIOBUTTON' not in custom_ui_4534 or 'kMaximumUnitKb' not in custom_ui_4534 or 'kMaximumUnitMb' not in custom_ui_4534:
-        failures.append("maximum-size KB/MB controls are not two exclusive radio buttons")
-    if 'dimensionAutoFillArmed' in custom_ui_4534 or 'TryAutoFillOtherDimension' in custom_ui_4534:
-        failures.append("custom compression still performs implicit dimension auto-fill instead of explicit sync")
-    for token in ('FormatDisplayAspectRatio', 'FormatDisplayFileSize', 'kSyncDimensions', 'sourceBytes', '体积上限必须小于原文件'):
-        if token not in custom_ui_4534:
-            failures.append(f"custom compression concise target UI regression: {token}")
-    px_plan_block = extract_function(custom_cpp, "CustomCompressionPlan BuildCustomCompressionPlan(")
-    if 'const double scale = std::min({1.0' not in px_plan_block or 'plan.requiresUpscale = false' not in px_plan_block:
-        failures.append("custom compression pixel planner can still upscale beyond the source raster")
-    if '目标像素尺寸超过裁切后的原图分辨率，将进行普通插值放大' in main_cpp:
-        failures.append("custom compression still contains the old ordinary-upscale path")
-    if '尺寸和体积上限至少填写一项' not in custom_ui_4534:
-        failures.append("custom compression still requires dimensions when a size-only limit is valid")
-    if 'customCompressionAspect_' not in main_cpp or 'ResetCustomCompressionCropRect' not in main_cpp or 'ClampAspectCropRect' not in main_cpp:
-        failures.append("4.5.33 ratio-locked maximum-area crop flow is missing")
-    custom_start_4533 = extract_function(main_cpp, "void StartCustomCompressionFromCrop(")
-    for token in ('resolutionMayShrink', 'spec.maximumBytes',
-                  'BuildCustomCompressionPlan', 'kCoarseQualities', 'EncodePerceptualPngCandidate',
-                  'bestPngQuality', '该结果会严重损害画质', '结果已丢弃'):
-        if token not in custom_start_4533:
-            failures.append(f"4.5.33 hard-limit/quality optimization missing: {token}")
-    if 'options.densityDpi' not in custom_start_4533:
-        failures.append("4.5.33 cm output does not write automatic physical-resolution metadata")
-    jpeg_fast_4533 = (SRC / "jpeg_fast_decoder.cpp").read_text(encoding="utf-8")
-    if 'std::clamp(options.quality, 1, 100)' not in jpeg_fast_4533:
-        failures.append("4.5.33 custom JPEG cannot enter severe quality range when a hard limit requires it")
-    for token in ('encoderWorkedThisStep', 'kMaxResolutionSteps = 64',
-                  'reductionFactor = resolutionStep < 6 ? 0.92 : 0.85',
-                  'if (!encoded && !result->noSavings && result->error.empty() && !cancelled())'):
-        if token not in custom_start_4533:
-            failures.append(f"4.5.33 hard-limit termination/encoder-failure guard missing: {token}")
-    if 'kMaximumRelativeAspectError = 0.001' not in custom_cpp or 'AspectRatioRelativeError' not in custom_cpp:
-        failures.append("cm hard byte-limit search can still violate the requested aspect ratio")
+    for token in ('kOperationCustomCompress', 'StartCustomCompression', 'customCompressionCrop_'):
+        if token in main_cpp:
+            failures.append(f"custom compression workflow returned: {token}")
+    batch_ui = (SRC / "batch_conversion_ui.cpp").read_text(encoding="utf-8")
+    batch_h = (SRC / "batch_conversion_ui.h").read_text(encoding="utf-8")
+    batch_inc = (SRC / "viewer_app_batch_conversion.inc").read_text(encoding="utf-8")
+    for token in ('maxKilobytes', 'kMaxKilobytesEdit', 'L"体积上限"'):
+        if token not in batch_ui and token not in batch_h:
+            failures.append(f"batch conversion size-cap limit missing: {token}")
+    if 'options.maxKilobytes) * 1000ull' not in batch_inc:
+        failures.append("batch conversion size cap must use decimal 1000-byte calculation")
 
 
     # 4.5.34 architecture reduction, lazy runtimes, compression hardening and help text.
     tooltip_catalog_4534 = (SRC / "tooltip_catalog.cpp").read_text(encoding="utf-8")
-    custom_ui_4534 = (SRC / "custom_compression_ui.cpp").read_text(encoding="utf-8")
     runtime_tuning_4534 = (SRC / "runtime_tuning.h").read_text(encoding="utf-8")
     compression_runtime_h_4534 = (SRC / "compression_runtime.h").read_text(encoding="utf-8")
     compression_runtime_cpp_4534 = (SRC / "compression_runtime.cpp").read_text(encoding="utf-8")
@@ -2503,46 +2449,31 @@ def main() -> int:
     if any(token in compression_runtime_h_4534 + compression_runtime_cpp_4534
            for token in ("CompressionSourceIdentity", "QueryCompressionSourceIdentity", "SameCompressionSourceIdentity")):
         failures.append("compression runtime returned to a parallel file-identity authority")
-    custom_start_4534 = extract_function(main_cpp, "void StartCustomCompressionFromCrop(")
     quick_start_4534 = extract_function(main_cpp, "void StartCompression(")
     compression_ready_4534 = extract_function(main_cpp, "void HandleCompressionReady(")
-    compression_confirm_4534 = extract_function(main_cpp, "void ConfirmCompression(")
-    for name, body in (("custom", custom_start_4534), ("quick", quick_start_4534)):
-        if "QueryFileIdentity" not in body or "compression_.sourceIdentity = identity" not in body:
-            failures.append(f"{name} compression does not snapshot canonical source identity")
+    compression_confirm_4534 = extract_function(main_cpp, "void CommitCompressionResult(bool createCopy)")
+    if "QueryFileIdentity" not in quick_start_4534 or "compression_.sourceIdentity = identity" not in quick_start_4534:
+        failures.append("quick compression does not snapshot canonical source identity")
     if "SameFileIdentity" not in compression_ready_4534:
         failures.append("compression result can enter compare after source file changed")
     if "SameFileIdentity" not in compression_confirm_4534:
         failures.append("final compression commit does not re-check canonical source identity")
+    compression_save_dispatch_4534 = extract_function(main_cpp, "void ConfirmCompression()")
+    compression_copy_dispatch_4534 = extract_function(main_cpp, "void CreateCompressionCopy()")
+    if "CommitCompressionResult(false)" not in compression_save_dispatch_4534 or \
+       "CommitCompressionResult(true)" not in compression_copy_dispatch_4534:
+        failures.append("compression Save/Copy actions do not reach their shared commit authority")
     for token in ("ConfirmPngToJpegPrompt", "!HasMeaningfulAlpha(*currentImage_)",
                   "forceQuickCompressionJpeg_ = true", "StartCompression();"):
         if token not in compression_ready_4534:
             failures.append(f"opaque no-savings PNG does not offer JPEG fallback: {token}")
     if "currentImage_ && !currentImage_->IsAnimated()" not in compression_ready_4534:
         failures.append("animated PNG can incorrectly offer JPEG fallback")
-
-    custom_compression_cpp_4534 = (SRC / "custom_compression.cpp").read_text(encoding="utf-8")
-    for token in ("kMaximumRelativeAspectError = 0.001", "AspectRatioRelativeError",
-                  "VisualDamageScorePbgra", "bandingPenalty", "alphaError"):
-        if token not in custom_compression_cpp_4534:
-            failures.append(f"4.5.34 custom-compression quality/aspect guard missing: {token}")
-    png_batch_worker_4534 = extract_function(main_cpp, "int ViewerApp::RunCustomPngBatchWorker(")
-    for token in ("--qiewer-custom-png-batch-worker", ".qresult", "VisualDamageScorePbgra",
-                  "BuildPreviewProxy", "512u", "bestDamage"):
-        if token not in main_cpp + png_batch_worker_4534:
-            failures.append(f"4.5.34 batched PNG worker regression: {token}")
-    if "RunIsolatedCustomPngEncode" in main_cpp:
-        failures.append("4.5.34 custom PNG still launches one child process per color count")
-    for token in ("searchJpeg(true)", "searchJpeg(false)", "options.chroma444 = chroma444",
-                  "bestQuality = 93", "VisualDamageScorePbgra"):
-        if token not in custom_start_4534:
-            failures.append(f"4.5.34 JPEG 4:4:4/4:2:0 quality search regression: {token}")
-    for token in ("finalBaseline", "role = pane == 0 ? L\"原图\"", "16 位 PNG"):
-        if token not in main_cpp:
-            failures.append(f"4.5.34 custom compare/16-bit disclosure regression: {token}")
+    if "role = pane == 0 ? L\"原图\"" not in main_cpp:
+        failures.append("quick compare disclosure regression: role")
 
     create_toolbar_4534 = extract_function(main_cpp, "void CreateToolbarButtons()")
-    for lazy_token in ("kButtonCompareExit", "kButtonCompressionConfirm",
+    for lazy_token in ("kButtonCompareExit", "kButtonCompressionSave", "kButtonCompressionCopy",
                        "kButtonSequencePlay", "kButtonChromaFinish"):
         if lazy_token in create_toolbar_4534:
             failures.append(f"4.5.34 feature control is still created eagerly: {lazy_token}")
@@ -2561,26 +2492,14 @@ def main() -> int:
         failures.append("4.5.34 recipe-save worker is not started lazily on first save")
     operation_available_4534 = extract_function(main_cpp, "bool OperationAvailable(")
 
-    for token in ("TooltipId::QuickCompression", "TooltipId::CustomCompression",
+    for token in ("TooltipId::QuickCompression",
                   "TooltipId::AutoOptimize",
-                  "TooltipId::CustomUnitPixels", "TooltipId::CustomUnitCentimeters",
                   "TooltipId::SettingsAssociations", "TooltipId::SettingsClearCache"):
         if token not in tooltip_catalog_4534:
             failures.append(f"4.5.34 tooltip catalog missing: {token}")
     operation_hover_4534 = extract_function(main_cpp, "void HandleOperationMenuHover(")
     if "OperationHelpText" not in operation_hover_4534 or "ShowOperationReasonTooltip(help)" not in operation_hover_4534:
         failures.append("4.5.34 enabled operation items do not show explanatory help")
-    for token in ("TooltipId::CustomUnitPixels", "TooltipId::CustomUnitCentimeters",
-                  "TooltipId::CustomMaximumSize", "TooltipId::CustomNext"):
-        if token not in custom_ui_4534:
-            failures.append(f"4.5.34 custom-compression help missing: {token}")
-    if "300 PPI" in custom_ui_4534:
-        failures.append("4.5.34 custom-compression unit tooltip still duplicates catalog wording")
-    for token in ("kUnitPixels", "kUnitCentimeters", "BS_AUTORADIOBUTTON", "BS_PUSHLIKE"):
-        if token not in custom_ui_4534:
-            failures.append(f"4.5.36 px/cm push-button selector missing: {token}")
-    if 'L"COMBOBOX"' in custom_ui_4534 or "CB_GETCURSEL" in custom_ui_4534:
-        failures.append("4.5.36 px/cm selector regressed to a combo box")
     update_tooltips_4534 = extract_function(main_cpp, "void RefreshContextTooltips()")
     if "TooltipId::AutoOptimize" not in update_tooltips_4534:
         failures.append("4.5.34 Auto Optimize entry tooltip is not catalog-backed")
@@ -2622,9 +2541,11 @@ def main() -> int:
     recipe_ready_4535 = extract_function(main_cpp, "void HandleRecipeSaveReadyResult(")
     if "InstallDiskCommitUndoBoundary" not in recipe_ready_4535:
         failures.append("4.5.36 recipe overwrite still does not install a disk undo boundary")
-    compression_confirm_4535 = extract_function(main_cpp, "void ConfirmCompression()")
+    compression_confirm_4535 = extract_function(main_cpp, "void CommitCompressionResult(bool createCopy)")
     for token in ("CreateUndoBackup", "InstallDiskCommitUndoBoundary",
-                  "FileCommitTransaction::PublishNew", "SameFileIdentity"):
+                  "FileCommitTransaction::PublishNew", "ReplaceOriginalFile(",
+                  "SameFileIdentity", "compression_.stagedIdentity",
+                  "FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity)"):
         if token not in compression_confirm_4535:
             failures.append(f"compression commit/undo protection missing: {token}")
     png_worker_test_4535 = read_text_if_present(ROOT / "tools" / "test_png_worker.py")
@@ -2650,21 +2571,11 @@ def main() -> int:
             failures.append(f"perceptual Truecolor PNG core missing: {token}")
     if cmake_png.count("src/png_perceptual.cpp") < 2:
         failures.append("perceptual PNG core is not wired into both Qiewer and QiewerCoreTests")
-    if "const UINT minimumPaletteColors = 2u;" in custom_start_4533:
-        failures.append("active custom PNG path regressed to palette-first compression")
-    if custom_start_4533.find("kCoarseQualities") > custom_start_4533.find("ReduceDimensionsKeepingAspect"):
-        failures.append("custom PNG quality search must occur before resolution reduction")
-    if "VerifyPngAlphaExact" not in custom_start_4533 or "pngQuality" not in custom_start_4533:
-        failures.append("custom Truecolor PNG integration does not verify alpha/selected quality")
     encode_image_png = extract_function(main_cpp, "HRESULT EncodeImageToFile(")
     for token in ("requestedTargetFormat", "WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT",
                   "WICPngFilterAdaptive"):
         if token not in encode_image_png:
             failures.append(f"Truecolor PNG encoder negotiation/filter guard missing: {token}")
-    for token in ("pngSearchMaximumBytes", "sourceBytes - 1u", "kCoarseQualities",
-                  "bestPngQuality", "nativeQ100Eligible"):
-        if token not in custom_start_4533:
-            failures.append(f"custom PNG highest-quality/hard-cap search missing: {token}")
     require_tokens("full-resolution RAW WIC development", raw_worker, (
         "DecodeRawFullIsolated",
         "--raw-worker-full",
@@ -2857,8 +2768,6 @@ def main() -> int:
                   "item.sequenceProxy", "item.parallelThumbnail"):
         if token not in prefetch_start_4534:
             failures.append(f"prefetch burst-lane regression: {token}")
-    if "kSyncDimensions" not in custom_ui_4534 or "BS_PUSHLIKE" not in custom_ui_4534:
-        failures.append("custom size explicit-sync/unit button interaction regression")
     if "保存为副本" not in main_cpp or "默认覆盖，下次不再出现提醒" not in main_cpp:
         failures.append("4.5.34 save copy/overwrite prompt is missing")
     draw_info_4534 = extract_function(main_cpp, "void DrawCurrentImageInfo(")

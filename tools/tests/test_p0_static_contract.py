@@ -111,6 +111,47 @@ check(('SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && pr
        'add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);' in main),
       'main toolbar does not enable Advanced button from capability state')
 
+# Settings field borders are drawn by the setting controls themselves. Cover the
+# previous lower/right-edge clipping and the native-scrollbar double repaint in
+# the existing settings source regression, including every field class involved.
+settings_border_ids = settings[
+    settings.index('bool IsSettingsEditorPathDisplayId('):
+    settings.index('void PaintSettingsFieldFrame(')
+]
+for field_id in [
+    'kIdToolbarAutoHideSeconds', 'kIdStaticEditorPath', 'kIdRawEditorPath',
+    'kIdPsdEditorPath', 'kIdAiEditorPath', 'kIdOcrEngine',
+    'kIdOcrSecretId', 'kIdOcrSecretKey'
+]:
+    check(field_id in settings_border_ids,
+          f'settings field frame regression does not cover {field_id}')
+settings_border_proc_start = settings.index(
+    'LRESULT CALLBACK SettingsFieldBorderSubclassProc(',
+    settings.index('void PaintSettingsFieldFrame('))
+settings_border_proc = settings[
+    settings_border_proc_start:settings.index('void SetSettingsChildClip(', settings_border_proc_start)
+]
+check('PaintSettingsFieldFrame(*state, hwnd)' in settings_border_proc and
+      'DrawTextW(dc, text.c_str()' in settings_border_proc,
+      'settings field frame is not redrawn after the native control or path text paint')
+settings_add_control = settings[
+    settings.index('HWND AddControl('):
+    settings.index('HWND AddSwitchControl(', settings.index('HWND AddControl('))
+]
+check('IsSettingsFieldBorderId(id)' in settings_add_control and
+      'SetWindowSubclass(control, SettingsFieldBorderSubclassProc' in settings_add_control,
+      'settings fields are not connected to the shared frame painter')
+settings_scroll = settings[
+    settings.index('void UpdateSettingsScrollInfo('):
+    settings.index('void ScrollSettingsHorizontalTo(')
+]
+check('SetScrollInfo(state.hwnd, SB_VERT, &info, FALSE)' in settings_scroll and
+      'SetScrollInfo(state.hwnd, SB_HORZ, &horizontal, FALSE)' in settings_scroll and
+      re.search(r'if \(verticalVisibilityChanged\)\s*\{\s*ShowScrollBar\(', settings_scroll) and
+      re.search(r'if \(horizontalVisibilityChanged\)\s*\{\s*ShowScrollBar\(', settings_scroll) and
+      'SendMessageW(state.hwnd, WM_NCPAINT, 1, 0)' in settings_scroll,
+      'settings scrolling still double-redraws or skips the nonclient scrollbar repaint')
+
 # AI/PSD share shell grammar for common controls and avoid ordinary whole-workspace erase.
 check('enum class ToolGlyph' in theme and 'BuildInspectorSplit' in theme and 'DrawHistoryPane' in theme,
       'shared Editor Shell icons/history layout are missing')

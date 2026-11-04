@@ -19,6 +19,12 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
         case WM_NCCALCSIZE: {
             if (wParam) {
                 NCCALCSIZE_PARAMS* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+                const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                const bool hasNativeBorder = (style & WS_BORDER) != 0 &&
+                    (exStyle & WS_EX_CLIENTEDGE) == 0;
+                const LRESULT nativeResult = hasNativeBorder
+                    ? DefSubclassProc(hwnd, message, wParam, lParam) : 0;
                 HDC dc = GetDC(hwnd);
                 HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
                 HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
@@ -33,7 +39,7 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                     p->rgrc[0].top += padTop;
                     p->rgrc[0].bottom = p->rgrc[0].top + fontH;
                 }
-                return 0;
+                return nativeResult;
             }
             break;
         }
@@ -42,24 +48,24 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
         case WM_NCPAINT: {
             // WM_NCCALCSIZE moves the vertical padding into non-client space so
             // a single-line EDIT can keep its text vertically centered. Borderless
-            // edit controls (thumbnail search + crop dimensions) have no native
-            // frame to paint there; DefWindowProc may therefore expose stale/dark
-            // compositor pixels in the top/bottom padding. Paint only that
-            // non-client padding with the same brush returned by WM_CTLCOLOREDIT.
-            // Bordered/client-edge edits keep the native non-client painter.
+            // edits fill all non-client padding with the WM_CTLCOLOREDIT brush.
+            // WS_BORDER edits keep the native frame and fill only the top/bottom
+            // padding inside it. Client-edge edits retain native painting unchanged.
             const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
             const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if ((style & WS_BORDER) != 0 || (exStyle & WS_EX_CLIENTEDGE) != 0)
+            if ((exStyle & WS_EX_CLIENTEDGE) != 0)
                 return DefSubclassProc(hwnd, message, wParam, lParam);
+            const bool hasNativeBorder = (style & WS_BORDER) != 0;
+            const LRESULT nativeResult = DefSubclassProc(hwnd, message, wParam, lParam);
 
             RECT windowRect{};
             RECT clientRect{};
             if (!GetWindowRect(hwnd, &windowRect) || !GetClientRect(hwnd, &clientRect))
-                return DefSubclassProc(hwnd, message, wParam, lParam);
+                return nativeResult;
 
             POINT clientOrigin{0, 0};
             if (!ClientToScreen(hwnd, &clientOrigin))
-                return DefSubclassProc(hwnd, message, wParam, lParam);
+                return nativeResult;
 
             const LONG windowWidth = std::max<LONG>(0, windowRect.right - windowRect.left);
             const LONG windowHeight = std::max<LONG>(0, windowRect.bottom - windowRect.top);
@@ -71,7 +77,7 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 clientTop + (clientRect.bottom - clientRect.top), 0, windowHeight);
 
             HDC dc = GetWindowDC(hwnd);
-            if (!dc) return 0;
+            if (!dc) return nativeResult;
             HWND parent = GetParent(hwnd);
             HBRUSH brush = nullptr;
             if (parent) {
@@ -81,25 +87,37 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             }
             if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
 
-            RECT strip{};
-            if (clientTop > 0) {
-                strip = RECT{0, 0, windowWidth, clientTop};
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (dpi == 0u) dpi = 96u;
+            const int frameLeft = hasNativeBorder
+                ? std::max(1, GetSystemMetricsForDpi(SM_CXBORDER, dpi)) : 0;
+            const int frameTop = hasNativeBorder
+                ? std::max(1, GetSystemMetricsForDpi(SM_CYBORDER, dpi)) : 0;
+            const int frameRight = hasNativeBorder ? frameLeft : 0;
+            const int frameBottom = hasNativeBorder ? frameTop : 0;
+            if (clientTop > frameTop) {
+                RECT strip{frameLeft, frameTop, windowWidth - frameRight, clientTop};
                 FillRect(dc, &strip, brush);
             }
-            if (clientBottom < windowHeight) {
-                strip = RECT{0, clientBottom, windowWidth, windowHeight};
+            if (clientBottom < windowHeight - frameBottom) {
+                RECT strip{frameLeft, clientBottom, windowWidth - frameRight, windowHeight - frameBottom};
                 FillRect(dc, &strip, brush);
             }
-            if (clientLeft > 0 && clientBottom > clientTop) {
-                strip = RECT{0, clientTop, clientLeft, clientBottom};
+            if (clientLeft > frameLeft && clientBottom > clientTop) {
+                RECT strip{frameLeft, clientTop, clientLeft, clientBottom};
                 FillRect(dc, &strip, brush);
             }
-            if (clientRight < windowWidth && clientBottom > clientTop) {
-                strip = RECT{clientRight, clientTop, windowWidth, clientBottom};
+            if (clientRight < windowWidth - frameRight && clientBottom > clientTop) {
+                RECT strip{clientRight, clientTop, windowWidth - frameRight, clientBottom};
                 FillRect(dc, &strip, brush);
             }
             ReleaseDC(hwnd, dc);
-            return 0;
+            return nativeResult;
+        }
+        case WM_PAINT: {
+            const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+            SendMessageW(hwnd, WM_NCPAINT, 1, 0);
+            return result;
         }
         case WM_ERASEBKGND: {
             HDC dc = reinterpret_cast<HDC>(wParam);

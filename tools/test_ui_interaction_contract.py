@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
 ocr_h = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
 ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
-compression = (ROOT / 'src/custom_compression_ui.cpp').read_text(encoding='utf-8')
+batch_ui = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
+batch_h = (ROOT / 'src/batch_conversion_ui.h').read_text(encoding='utf-8')
+batch_inc = (ROOT / 'src/viewer_app_batch_conversion.inc').read_text(encoding='utf-8')
 edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
@@ -258,13 +260,9 @@ require('bool EnterEditWorkspace(bool quickOverlay = false)' in main and
         'edit workspace direct-entry guard is missing')
 require('if (enabled && (workspaceMode_ != WorkspaceMode::Normal || clipboardPasteBusy_)) return;' in main,
         'sequence direct-entry guard is missing')
-require('bool EnterCustomCompressionCrop' in main and
-        'if (workspaceMode_ != WorkspaceMode::Normal) return false;' in
-        block(main, 'bool EnterCustomCompressionCrop', 'void ClearPendingCustomCompressionRequest'),
-        'custom compression crop direct-entry guard is missing')
-require('QueuePendingCustomCompression(spec, sourcePath, sourceIdentity);' in main and
-        'TryResumePendingCustomCompression();' in main,
-        'custom compression reload-resume guard is missing')
+require('EnterCustomCompressionCrop' not in main and
+        'QueuePendingCustomCompression' not in main,
+        'custom compression entry points must remain retired')
 viewport_browser = block(main, 'void ToggleViewportThumbnailBrowserAtCursor', 'bool ComparePaneIsEmptyReplaceable')
 require('workspaceMode_ == WorkspaceMode::Normal' in viewport_browser and
         'workspaceMode_ == WorkspaceMode::Compare' in viewport_browser and
@@ -394,17 +392,10 @@ for token in ('scale(18)', 'scale(28)', 'scale(12)'):
 require('SetWindowTextW(GetDlgItem(hwnd, kIdThumbnailRepair), L"已修复")' not in settings,
         'thumbnail repair button still becomes a stale success state')
 
-# Custom compression: concise source facts, explicit aspect sync, valid size-cap guard.
-require('FormatDisplayAspectRatio(state->sourceWidth, state->sourceHeight)' in compression and 'FormatDisplayFileSize(state->sourceBytes)' in compression and 'L" — "' in compression,
-        'custom compression source summary is missing shared resolution/aspect/size formatting')
-require('constexpr UINT kSyncDimensions' in compression and 'SyncDimensions(*state)' in compression and 'lastEditedDimension' in compression,
-        'custom compression proportional sync control is missing')
-require('state->sourceBytes > 0u && maximumBytes >= state->sourceBytes' in compression and '体积上限必须小于原文件' in compression,
-        'custom compression does not reject a cap at/above source size')
-require('输出目标：' not in compression and '输出预估' not in compression,
-        'custom compression still contains redundant output-target copy')
-require(compression.find('0, L"BUTTON", L"取消"') < compression.find('0, L"BUTTON", L"下一步"'),
-        'custom compression action order is not cancel-left / primary-right')
+# Batch conversion / export: size cap control and validation.
+require('std::uint32_t maxKilobytes' in batch_h and 'kMaxKilobytesEdit' in batch_ui and
+        'options.maxKilobytes' in batch_inc,
+        'batch conversion / export must expose and handle maxKilobytes size cap')
 nc_paint = block(edit_centering, 'case WM_NCPAINT:', 'case WM_ERASEBKGND:')
 require('DefSubclassProc(hwnd, message, wParam, lParam)' in nc_paint and
         'WS_BORDER' in nc_paint and 'WS_EX_CLIENTEDGE' in nc_paint and
@@ -415,8 +406,6 @@ require('if (!savedFileValid && !png && !cancelled())' in quick_compression and
         'hr = EncodeImageToFile(' in quick_compression and
         quick_compression.count('savedFileValid = SUCCEEDED(hr) && VerifySavedImageFile(') == 1,
         'quick JPEG compression does not retry a WIC-verified candidate after fast-path validation failure')
-require('constexpr UINT kNext = IDOK;' in compression and 'constexpr UINT kCancel = IDCANCEL;' in compression,
-        'custom compression Enter/Esc dialog semantics are not standardized')
 
 
 
@@ -621,30 +610,47 @@ require('if (pressed == kSavePromptOverwrite && overwriteAllowed && rememberOver
         'if (pressed == kSavePromptOverwrite && overwriteAllowed) return SaveWriteChoice::Overwrite;' in save_prompt,
         'save prompt does not bind the preference update and overwrite result to the positive overwrite ID')
 
-# U5: cross-format compression treats native recycle as part of the confirmed
-# commit.  It must recheck the opened source identity immediately before the
-# irreversible Shell action, retain the existing commit/shutdown activity gate,
-# and surface a warning while retaining the source if that action fails.
+# U5: compression Save and Create Copy have distinct source-disposition policies.
+# Save follows the explicit format-conversion preference and existing transaction;
+# Create Copy is a no-overwrite publication that always retains the source.
 compression_compare_summary = block(main, '    void DrawCompressionSummary()',
                                     '    struct CompareEmptyPickerLayout')
-confirm_compression = block(main, '    void ConfirmCompression()',
+compression_controls = block(main, '    void EnsureCompressionControls()',
+                             '    void EnsureCustomCropControls()')
+require('CreateOwnerButton(L"保存", kButtonCompressionSave' in compression_controls and
+        'CreateOwnerButton(L"创建副本", kButtonCompressionCopy' in compression_controls and
+        'CreateOwnerButton(L"取消", kButtonCompressionCancel' in compression_controls,
+        'compression compare must expose separate Save, Create Copy and Cancel controls')
+compression_commands = block(main, '            case kButtonCompressionSave:',
+                              '            case kButtonAutoOptimize:')
+require('ConfirmCompression()' in compression_commands and 'CreateCompressionCopy()' in compression_commands,
+        'compression Save and Create Copy controls must reach their respective production actions')
+commit_compression = block(main, '    void CommitCompressionResult(bool createCopy)',
                             '    std::shared_ptr<DecodedImage> BuildInvertedImage(')
-compression_recycle = block(confirm_compression,
+compression_recycle = block(commit_compression,
                             'if (SamePath(source, finalPath))',
                             'if (!committed)')
-require('NativeRecycleAvailable()' in compression_compare_summary and
-        '确认后保存新文件，原文件保留' in compression_compare_summary and
-        '确认后保存新文件并回收原文件' in compression_compare_summary,
-        'compression compare summary does not project the native-recycle disposition')
-require('SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression_recycle and
+require('保存覆盖原图（可撤销）；创建副本保留原图' in compression_compare_summary and
+        '保存发布新格式并保留原图；创建副本保留原图' in compression_compare_summary and
+        '保存发布新格式并回收原图；创建副本保留原图' in compression_compare_summary and
+        'settings_.replaceSourceAfterFormatChange && fasticc::OperationGate::NativeRecycleAvailable()' in compression_compare_summary,
+        'compression summary does not distinguish Save policy from source-preserving Create Copy')
+require('if (createCopy || !replaceSourceAfterFormatChange)' in commit_compression and
+        'CompressionCopyFinalPath(source, compression_.finalPath)' in commit_compression,
+        'Create Copy must publish a new extension-correct path without entering source-removal policy')
+require('SameFileIdentity(compression_.sourceIdentity, QueryFileIdentity(source))' in commit_compression and
+        'FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity)' in commit_compression and
+        'CreateUndoBackup(' in commit_compression and
+        'compression_.stagedIdentity' in commit_compression and
+        'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression_recycle and
         'FileCommitActivity' in compression_recycle and
         ('MovePathToRecycleBin(source, backupIdentity)' in compression_recycle or
          'FileCommitTransaction::RecycleNativeSource' in compression_recycle) and
         'sourceRemovedByCommit' in compression_recycle and
         'error =' in compression_recycle,
-        'cross-format commit does not recheck source identity and use the guarded native recycle path')
-require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);' in confirm_compression and
-        'ShowToast(compressionSummary, 6000u);' in confirm_compression,
+        'compression commit does not retain source identity, stage and backup guards before replacement/recycle')
+require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);' in commit_compression and
+        'ShowToast(compressionSummary, 6000u);' in commit_compression,
         'compression completion does not separate real warnings from the single success feedback')
 
 # File info must stay below the toolbar panel in the D2D paint order.
@@ -868,7 +874,7 @@ toolbar_layout = block(main, '    void LayoutToolbarButtons()', '    static void
 dedicated_crop = block(toolbar_layout,
     '        if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {',
     '        if (compareWorkspace) {')
-require('if (!customCompressionCrop_) add(kButtonOpen);' in main and
+require('add(kButtonOpen);' in main and
         'show(openButton_, true);' in dedicated_crop and
         'place(openButton_, x, rowY, buttonSize, buttonSize)' in dedicated_crop and
         dedicated_crop.find('show(openButton_, true);') < dedicated_crop.find('finishLayout();') and

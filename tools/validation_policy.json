@@ -10,8 +10,8 @@
   },
   "groups": {
     "docs": ["AGENTS.md", "docs/**", "README.md"],
-    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**"],
-    "png": ["src/png_*", "src/custom_compression*", "src/compression_runtime*", "tools/test_png_worker.py"],
+    "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**"],
+    "png": ["src/png_*", "src/compression_runtime*", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
     "restore": ["src/restore_*", "src/auto_optimize*", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
@@ -24,8 +24,8 @@
     "full_paths": ["CMakeLists.txt", "**/CMakeLists.txt", "**/*.cmake", "resources/**"],
     "source_check_inputs": {
       "tools/contract_effective_sources.py": ["installer/Qiewer.iss", "installer/Qiewer_core.iss", "build_release.bat", "build_release_core.bat"],
-      "tools/test_source_provenance_contract.py": ["pack_source.py", "tools/**"],
-      "tools/test_pack_source_content_contract.py": ["pack_source.py", "tools/**"],
+      "tools/test_source_provenance_contract.py": ["pack_source.py", "tools/**", "_PACKAGE_METADATA/**"],
+      "tools/test_pack_source_content_contract.py": ["pack_source.py", "tools/**", "_PACKAGE_METADATA/**"],
       "tools/test_release_validation_target_coverage.py": ["CMakeLists.txt", "**/CMakeLists.txt", "build_release*.bat", "tools/**"],
       "tools/test_pbr_fixture_contract.py": ["tools/test_assets/**"],
       "tools/tests/test_shell_recovery.ps1": ["installer/**", "tools/tests/test_shell_recovery.ps1"]
@@ -41,8 +41,12 @@
       "tests": ["tools/test_architecture_documentation_contract.py"]
     },
     {
-      "paths": ["tools/test_file_commit_authority_contract.py"],
-      "tests": ["tools/test_file_commit_authority_contract.py"]
+      "paths": ["tools/test_file_commit_authority_contract.py", "tools/test_human_revision_016_contract.py", "tools/test_human_revision_022_contract.py"],
+      "tests": ["tools/test_file_commit_authority_contract.py", "tools/test_human_revision_016_contract.py", "tools/test_human_revision_022_contract.py"]
+    },
+    {
+      "paths": ["_PACKAGE_METADATA/**"],
+      "tests": ["tools/test_pack_source_content_contract.py"]
     },
     {
       "paths": ["tools/tests/test_validation_changed_files.ps1"],
@@ -169,7 +173,8 @@
     },
     {
       "paths": ["tools/test_pr66_settings_gui.py"],
-      "tests": [{"path": "tools/test_pr66_settings_gui.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "--scroll-cycles", "3"]}]
+      "reason": "Controlled Settings window rendering requires an interactive desktop; Auto checks syntax only.",
+      "tests": []
     },
     {
       "paths": ["tools/test_stage3_production.py"],
@@ -177,7 +182,7 @@
       "tests": []
     },
     {
-      "paths": ["tools/test_other_path_production.py", "tools/thread_context_switch_pdh.py"],
+      "paths": ["tools/test_other_path_production.py", "tools/thread_context_switch_pdh.py", "tools/test_progressive_draft_delivery.py"],
       "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]}]
     },
     {

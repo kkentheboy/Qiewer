@@ -384,6 +384,34 @@ def check_expanded_card(hwnd, run):
         raise AssertionError("maximized card retains its old rounded edge/background")
 
 
+def check_size_capped_outputs(exe, source, root):
+    from PIL import Image
+
+    original = source.read_bytes()
+    for format_index, suffix, maximum_kb in ((0, ".jpg", 12), (2, ".bmp", 30)):
+        output_dir = root / f"size-cap-{format_index}"
+        output_dir.mkdir()
+        with dialog(exe, ["--batch-convert", source], root) as (process, hwnd):
+            wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "size-cap inspection")
+            set_format(hwnd, format_index)
+            set_text(control(hwnd, 6203), "240")
+            set_text(control(hwnd, 6204), str(output_dir))
+            set_text(control(hwnd, 6217), str(maximum_kb))
+            command(hwnd, 1)
+            finished(process, hwnd, "已完成 1；失败 0")
+        outputs = list(output_dir.iterdir())
+        assert len(outputs) == 1 and outputs[0].suffix == suffix, outputs
+        assert 0 < outputs[0].stat().st_size <= maximum_kb * 1000, outputs[0]
+        with Image.open(outputs[0]) as image:
+            image.load()
+            if format_index == 0:
+                assert max(image.size) == 240, "JPEG should reach the cap by reducing quality"
+            else:
+                assert max(image.size) < 240, "BMP should shrink to reach the cap"
+        assert source.read_bytes() == original
+    print("PASS: JPEG quality retry and BMP shrink meet the size cap without leaving stages")
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: test_batch_conversion_gui.py <exe> <project output directory>")
@@ -487,6 +515,8 @@ def main():
             finished(process, hwnd, "已完成 1；失败 0")
             files = list(target.glob("*" + suffix))
             assert len(files) == 1 and files[0].read_bytes().startswith(signature)
+
+    check_size_capped_outputs(exe, jpg, root)
 
     # Enough independent real inputs to cancel before the whole serial run can finish.
     cancellation_sources = []

@@ -28,7 +28,7 @@ STRUCTURED_OBSERVE_SECONDS = 15.0
 STRUCTURED_CLOSE_OBSERVE_SECONDS = 5.0
 ENTRY_TIMEOUT_MS = 30_000
 HEAVY_ADMISSION_PHASE0_LANES = {
-    "RecipePreview", "RecipeSave", "CompareDetail", "CustomCompression",
+    "RecipePreview", "RecipeSave", "CompareDetail",
     "Compression", "OcrRegional",
 }
 HEAVY_ADMISSION_PHASE1_LANES = {"WebpPrepare"}
@@ -1465,12 +1465,13 @@ def main() -> int:
         38: "SPLIT_CLOSE_TEST",
         39: "RASTER_PREVIEW_TEST",
         40: "HEAVY_ADMISSION_TEST",
+        41: "SESSION_ROTATION_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-40")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39, 41):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
@@ -1546,7 +1547,7 @@ def main() -> int:
         fixture_sources = {"fruits.jpg": "fruits.jpg"}
         fixtures = ("fruits.jpg",)
 
-    if case in (30, 31) or (case == 39 and sample_path is not None):
+    if case in (30, 31) or (case in (39, 41) and sample_path is not None):
         fixture_sources = {"fruits.jpg": str(sample_path)}
     if case == 38:
         fixtures = ("fruits.jpg",) * 4
@@ -1607,6 +1608,7 @@ def main() -> int:
         (run / "provenance.txt").write_text("\n".join(provenance_lines) + "\n", encoding="utf-8")
         (run / "settings.ini").write_text(
             "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n" +
+            ("ToolbarAutoHideEnabled=0\nToolbarShowOnStartup=1\n" if case == 22 else "") +
             "[Session]\nOpenLastOnStartup=0\n" +
             ("[General]\nDefaultsRevision=540\nRawJpegGroupBrowse=" + ("1" if index != 2 else "0") + "\n"
              if case == 28 else ("[General]\nPreferRasterCompanion=0\n" if case == 32 else "")), encoding="utf-8")
@@ -1655,6 +1657,11 @@ def main() -> int:
             os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS"] = "65000"
         with viewer(exe, source) as (process, hwnd):
             time.sleep(2)
+            if case == 22:
+                import test_pr66_settings_gui as ui
+                foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
+                if not foreground:
+                    raise AssertionError("Split paint fixture could not verify its owned foreground window")
             if case == 29:
                 _wait_raw_group_scan_idle(process, hwnd, case=29)
                 for phase in (0, 1, 2, 3, 4, 5, 6, 7):
@@ -1924,7 +1931,7 @@ def main() -> int:
 
             result = gui.ULONG_PTR()
             started = time.monotonic()
-            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22, 23, 26, 30) else 30000
+            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22, 23, 26, 30, 41) else 30000
             if case == 39:
                 message_timeout_ms = 180000
 

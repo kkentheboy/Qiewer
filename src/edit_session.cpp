@@ -169,7 +169,7 @@ bool ColorStateEqual(const ColorAdjustmentState& a, const ColorAdjustmentState& 
         NearlyEqual(a.texture, b.texture) && NearlyEqual(a.clarity, b.clarity) &&
         NearlyEqual(a.dehaze, b.dehaze) && NearlyEqual(a.vignette, b.vignette) &&
         NearlyEqual(a.grain, b.grain) &&
-        a.invert == b.invert;
+        a.invert == b.invert && NearlyEqual(a.grainSize, b.grainSize);
 }
 
 
@@ -705,7 +705,13 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
 
     if (!ApplySpatialColorEffects(*output, state, shouldCancel)) return {};
     if (vignette == 0.0f && grain == 0.0f && !state.invert) return output;
-    const float grainScale = 1024.0f / static_cast<float>(std::max(source.width, source.height));
+    const float grainSize = std::isfinite(state.grainSize)
+        ? std::clamp(state.grainSize, kGrainSizeMinimum, kGrainSizeMaximum)
+        : kGrainSizeDefault;
+    const float grainDiameterMultiplier = grainSize == kGrainSizeDefault ? 1.0f :
+        std::exp2((grainSize - kGrainSizeDefault) / kGrainSizePointsPerDoubling);
+    const float grainScale = (1024.0f / static_cast<float>(std::max(source.width, source.height))) /
+        grainDiameterMultiplier;
     const auto finishRows = [&](std::size_t firstRow, std::size_t lastRow) {
         for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
             if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) return;
@@ -826,10 +832,17 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     const DecodedImage& source,
     const CropTransformState& crop,
     const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    bool applyCropAndFlips = true) {
     if (crop.IsIdentity()) return CloneImage(source);
     EditRecipe recipe;
-    if (crop.enabled) {
+    if (crop.quarterTurns % 4 != 0) {
+        EditOperation rotate;
+        rotate.kind = EditOperationKind::Rotate90;
+        rotate.quarterTurns = crop.quarterTurns;
+        recipe.Append(rotate);
+    }
+    if (applyCropAndFlips && crop.enabled) {
         EditOperation cropOp;
         cropOp.kind = EditOperationKind::Crop;
         cropOp.left = crop.left;
@@ -839,23 +852,31 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
         cropOp.cropRotationDegrees = crop.rotationDegrees;
         recipe.Append(cropOp);
     }
-    if (crop.flipHorizontal) {
+    if (applyCropAndFlips && crop.flipHorizontal) {
         EditOperation flipOp;
         flipOp.kind = EditOperationKind::FlipHorizontal;
         recipe.Append(flipOp);
     }
-    if (crop.flipVertical) {
+    if (applyCropAndFlips && crop.flipVertical) {
         EditOperation flipOp;
         flipOp.kind = EditOperationKind::FlipVertical;
         recipe.Append(flipOp);
     }
-    if (crop.scale > 1.000001) {
+    if (applyCropAndFlips && crop.scale > 1.000001) {
         EditOperation scale;
         scale.kind = EditOperationKind::Scale;
         scale.scaleFactor = crop.scale;
         recipe.Append(scale);
     }
-    return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    auto output = ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    if (output) {
+        const auto dimensions = ResolveEditRecipeDimensions(
+            source.outputWidth ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width),
+            source.outputHeight ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height), recipe);
+        output->outputWidth = dimensions.width;
+        output->outputHeight = dimensions.height;
+    }
+    return output;
 }
 
 } // namespace
@@ -944,10 +965,24 @@ void MaskState::Reset() noexcept {
 }
 
 bool CropTransformState::IsIdentity() const noexcept {
-    if (flipHorizontal || flipVertical) return false;
+    if (quarterTurns % 4 != 0 || flipHorizontal || flipVertical) return false;
     return !enabled || (NearlyEqual(left, 0.0f) && NearlyEqual(top, 0.0f) &&
         NearlyEqual(right, 1.0f) && NearlyEqual(bottom, 1.0f) &&
         NearlyEqual(scale, 1.0) && NearlyEqual(rotationDegrees, 0.0f));
+}
+
+void CropTransformState::RotateQuarterTurn(bool clockwise) noexcept {
+    quarterTurns = (quarterTurns + (clockwise ? 1 : 3)) % 4;
+    if (quarterTurns < 0) quarterTurns += 4;
+    const float oldLeft = left, oldTop = top, oldRight = right, oldBottom = bottom;
+    if (clockwise) {
+        left = 1.0f - oldBottom; top = oldLeft;
+        right = 1.0f - oldTop; bottom = oldRight;
+    } else {
+        left = oldTop; top = 1.0f - oldRight;
+        right = oldBottom; bottom = 1.0f - oldLeft;
+    }
+    std::swap(flipHorizontal, flipVertical);
 }
 
 void CropTransformState::Reset() noexcept { *this = {}; }
@@ -1026,6 +1061,7 @@ bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) no
     const bool aIdentity = a.IsIdentity();
     const bool bIdentity = b.IsIdentity();
     if (aIdentity || bIdentity) return aIdentity && bIdentity;
+    if ((a.quarterTurns % 4 + 4) % 4 != (b.quarterTurns % 4 + 4) % 4) return false;
     if (a.flipHorizontal != b.flipHorizontal || a.flipVertical != b.flipVertical) return false;
     if (a.enabled != b.enabled) return false;
     return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
@@ -1321,7 +1357,10 @@ std::shared_ptr<DecodedImage> RenderEditSession(
 
     current = ApplyColorAdjustments(*current, state.color, shouldCancel);
     if (!current) {
-        if (errorMessage) *errorMessage = L"无法生成颜色调整状态。";
+        if (shouldCancel && shouldCancel()) {
+            if (errorMessage) errorMessage->clear();
+            if (renderResult) renderResult->restoreStatus = RestoreSdkRunStatus::Cancelled;
+        } else if (errorMessage) *errorMessage = L"无法生成颜色调整状态。";
         return {};
     }
 
@@ -1336,10 +1375,11 @@ std::shared_ptr<DecodedImage> RenderEditSession(
         if (!current) return {};
     }
 
-    if (options.applyCropTransform) {
-        current = ApplyCropTransform(*current, state.crop, shouldCancel, errorMessage);
-        if (!current) return {};
-    }
+    // The crop tool hides only the pending crop/fine-angle projection. An
+    // accepted whole-image orientation remains visible without leaving the tool.
+    current = ApplyCropTransform(*current, state.crop, shouldCancel, errorMessage,
+        options.applyCropTransform);
+    if (!current) return {};
 
     current->editPreview = true;
     if (options.produceDisplayPixels) {
@@ -1388,13 +1428,27 @@ RedactPoint MapRenderedPointToOriginal(float renderedU, float renderedV, const C
     const float s = std::sin(radians);
     const float rx = x * c - y * s;
     const float ry = x * s + y * c;
-    return {Clamp01((left + right) * 0.5f + rx), Clamp01((top + bottom) * 0.5f + ry)};
+    const float u = Clamp01((left + right) * 0.5f + rx);
+    const float v = Clamp01((top + bottom) * 0.5f + ry);
+    switch ((crop.quarterTurns % 4 + 4) % 4) {
+        case 1: return {v, 1.0f - u};
+        case 2: return {1.0f - u, 1.0f - v};
+        case 3: return {1.0f - v, u};
+        default: return {u, v};
+    }
 }
 
 RedactPoint MapOriginalPointToRendered(float originalU, float originalV, const CropTransformState& crop) noexcept {
     originalU = Clamp01(originalU);
     originalV = Clamp01(originalV);
     if (crop.IsIdentity()) return {originalU, originalV};
+    const float sourceU = originalU, sourceV = originalV;
+    switch ((crop.quarterTurns % 4 + 4) % 4) {
+        case 1: originalU = 1.0f - sourceV; originalV = sourceU; break;
+        case 2: originalU = 1.0f - sourceU; originalV = 1.0f - sourceV; break;
+        case 3: originalU = sourceV; originalV = 1.0f - sourceU; break;
+        default: break;
+    }
     const float left = std::clamp(std::min(crop.left, crop.right), 0.0f, 1.0f);
     const float right = std::clamp(std::max(crop.left, crop.right), 0.0f, 1.0f);
     const float top = std::clamp(std::min(crop.top, crop.bottom), 0.0f, 1.0f);

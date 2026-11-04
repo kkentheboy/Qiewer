@@ -6,7 +6,6 @@
             case fasticc::HeavyAdmissionLane::RecipePreview: return L"RecipePreview";
             case fasticc::HeavyAdmissionLane::RecipeSave: return L"RecipeSave";
             case fasticc::HeavyAdmissionLane::CompareDetail: return L"CompareDetail";
-            case fasticc::HeavyAdmissionLane::CustomCompression: return L"CustomCompression";
             case fasticc::HeavyAdmissionLane::Compression: return L"Compression";
             case fasticc::HeavyAdmissionLane::WebpPrepare: return L"WebpPrepare";
             case fasticc::HeavyAdmissionLane::OcrRegional: return L"OcrRegional";
@@ -1637,21 +1636,6 @@
                 [this]() { StartCompression(); });
             check(compressionWait && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal,
                 L"Compression cancel restores the existing workspace owner");
-        }
-
-        if (compressionTargetAbsent && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal) {
-            const bool customWait = finishCompressionWait(
-                fasticc::HeavyAdmissionLane::CustomCompression,
-                L"CustomCompression generation cancellation retires its real waiting worker",
-                [this, admissionCrop]() {
-                    fasticc::CustomCompressionSpec spec{};
-                    spec.width = currentImage_->width; spec.height = currentImage_->height;
-                    StartCustomCompressionFromCrop(spec, admissionCrop);
-                });
-            check(customWait && !compression_.busy && workspaceMode_ == WorkspaceMode::Normal,
-                L"CustomCompression cancel restores the existing workspace owner");
-        } else {
-            check(false, L"CustomCompression fixture retains an idle compression owner");
         }
 
         // Compare detail must originate in a real pane request. The harness

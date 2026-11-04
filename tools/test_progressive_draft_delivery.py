@@ -30,15 +30,18 @@ def wait_for(process, log: Path, token: str, timeout: float = 30.0) -> str:
 def viewer(exe: Path, image: Path):
     # Keep the process handle before window discovery, so even startup failure
     # cannot leave a test-created Viewer running.
-    desktop = gui.user32.OpenInputDesktop(0, False, 0x01FF)
-    if desktop:
-        gui.user32.SetThreadDesktop(desktop)
     process = gui.subprocess.Popen(
         [str(exe), str(image)], stdout=gui.subprocess.DEVNULL, stderr=gui.subprocess.DEVNULL
     )
     hwnd = 0
     try:
-        hwnd = gui.find_window(process.pid)
+        try:
+            hwnd = gui.find_window(process.pid, timeout=4.0)
+        except AssertionError:
+            desktop = gui.user32.OpenInputDesktop(0, False, 0x01FF)
+            if desktop:
+                gui.user32.SetThreadDesktop(desktop)
+            hwnd = gui.find_window(process.pid, timeout=4.0)
         if not gui.responsive(hwnd):
             raise AssertionError("Viewer is unresponsive after startup")
         yield process, hwnd

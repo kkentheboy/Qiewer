@@ -36,6 +36,29 @@ Unavailable or mismatched source metadata leaves the cached payload unchanged;
 the cache path never makes the 160px embedded preview a universal priority or
 bypasses an existing higher-resolution Shell cache result.
 
+## Raster Effects semantics and Adobe comparison
+
+`ColorAdjustmentState` remains the sole stored raster adjustment state. Its grain
+size range/default are defined by `kGrainSizeMinimum/Maximum/Default` in
+`src/edit_session.h`. The default 25 preserves the prior grain pixels; each
+25-point size increment doubles the procedural particle diameter. Size is retained
+in Session snapshots/equality/Undo/Redo; zero grain amount still produces no grain.
+
+The following is a comparison of the current code with Adobe's publicly described
+effect categories, not a claim of matching Adobe's proprietary formulas or pixels:
+
+| Effect | Current Qiewer implementation | Adobe correspondence and limit |
+| --- | --- | --- |
+| Texture | Alpha-aware fine local luminance-mean residual, added to RGB | Smooths/accentuates detail, but may shift tonality; Adobe describes Texture as preserving color/tonality. |
+| Clarity | Wider local luminance residual weighted toward midtones | Same local/edge contrast category; transfer function and edge treatment are not proven equivalent. |
+| Dehaze | Dark-channel atmospheric transmission estimate, visible airlight estimate and transmission floor | Positive removes haze and negative adds it; the concrete estimator is Qiewer's implementation. |
+| Vignette | Normalized radial falloff multiplying edge RGB | Positive lightens and negative darkens corners; no separate midpoint, roundness, feather or highlight-priority controls. |
+| Grain | Deterministic interpolated scalar procedural noise, luminance-weighted amplitude and size-scaled sampling | Amount and particle-size roles correspond; no Adobe Roughness control or claim of the same noise model, size scale or image-blurring behavior. |
+
+Public references checked on 2026-10-29: [Adobe Effects descriptions](https://helpx.adobe.com/lightroom/desktop/edit-photos/edit-photos.html#effects),
+[Camera Raw Grain/Vignette/Dehaze](https://helpx.adobe.com/camera-raw/desktop/edit-and-enhance-images/tone-and-color/vignette-grain-effects-camera-raw.html),
+and [Photoshop Grain adjustment](https://helpx.adobe.com/photoshop/desktop/create-manage-layers/color-adjustment-fill-layers/enhance-texture-with-grain.html).
+
 ## 1. ImageSurface
 
 Clipboard Session replay consumes the full Working/sRGB source through the
@@ -113,6 +136,14 @@ A higher-quality replay of the same raster edit state is still rendition data.
 It cannot create a document checkpoint or change the saved-state comparison.
 Raster action/history and normalized crop/flip semantics belong to the existing
 `DocumentSession`, as specified in `QIEWER_DOCUMENT_MODEL.md`.
+
+Whole-image quarter turns are retained in the existing CropTransformState,
+separately from the crop's fine correction angle. The existing Rotate90 recipe
+executor permutes pixels and swaps the canvas axes; crop/flip bounds follow that
+orientation. Crop-tool preview may hide its pending crop/fine-angle transform,
+but it still presents accepted whole-image orientation. Rendered source mapping,
+full-size save replay and Undo use that same Session value. A rotation animation
+begins only after the corresponding complete preview has been accepted.
 
 ## 4. SurfaceView and RegionRequest
 
@@ -374,7 +405,10 @@ PBGRA rows through the same cooperative presentation slot. It applies no
 additional color or alpha transform. The captured monitor profile and color
 refresh generation qualify every slice and final swap; partial rows never
 become visible. The existing proxy-to-native scale/center/anchor conversion
-occurs once, only when the complete current bitmap is accepted.
+occurs once, only when the complete current bitmap is accepted. Both ease
+start/target scales move into the new raster space with the current/target zoom;
+image anchors use independent width and height ratios so rounded embedded
+preview dimensions cannot move the vertical anchor on the following frame.
 
 Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
 percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure

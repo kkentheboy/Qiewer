@@ -4,9 +4,9 @@
   "version": "4.5.200",
   "mode": "SOURCE",
   "created_at_utc": "2026-09-26T14:45:16+00:00",
-  "file_count": 1062,
-  "total_size": 20400600,
-  "source_fingerprint_sha256": "9aed81167943bcf9d83d3a560210a41b662401b1e60379f80806cca6877ba7d5",
+  "file_count": 1058,
+  "total_size": 20363179,
+  "source_fingerprint_sha256": "ee25069026a5732dd9b53fcc81b5b0841ec8fdab83a6e5241af9b60acd3253b3",
   "git": {
     "available": true,
     "head": "2a87f77da379dd2fa58fafd4d2311ca760f1dc37",
@@ -959,26 +959,6 @@
       "path": "src/context_popup_layout.h",
       "size": 947,
       "sha256": "b33d5ee6e634475170a7b4400a55f99ee24cb19f053715d38b6ee7da9b1cd548"
-    },
-    {
-      "path": "src/custom_compression.cpp",
-      "size": 12174,
-      "sha256": "460e9cf7bf476145d72ca32c7568726b21327c7f47e322564c962127dfd80921"
-    },
-    {
-      "path": "src/custom_compression.h",
-      "size": 2169,
-      "sha256": "97b81c4391390bed75c5a25d28d8e90cf4d8bca81393e7865950b9f3e92aef6e"
-    },
-    {
-      "path": "src/custom_compression_ui.cpp",
-      "size": 22761,
-      "sha256": "f6672a75e8ca275332213021f1be0f82068d4895767951410df9d4af3f21da8c"
-    },
-    {
-      "path": "src/custom_compression_ui.h",
-      "size": 317,
-      "sha256": "ccaf3c4d3f32c51618e349702232ed424a6fa86337ec2f9e8e394911dc714cef"
     },
     {
       "path": "src/decoded_image_surface_adapter.h",

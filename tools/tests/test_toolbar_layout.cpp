@@ -207,6 +207,7 @@ void TestFixedInspectorHistoryResizeAndCollapse() {
         input.client={0,0,900*scale,600*scale};input.uiScale=scale;
         input.inspectorVisible=true;input.historyVisible=true;
         auto before=fasticc::BuildEditorShellLayout(input);
+        CHECK(std::fabs(before.historyHeader.bottom-before.historyHeader.top-32.0f*1.6f*scale)<=scale);
         input.historyHeightDip=260;auto resized=fasticc::BuildEditorShellLayout(input);
         CHECK(resized.history.top<before.history.top);
         CHECK(NearlyEqual(resized.safeCanvas.bottom,input.client.bottom));
