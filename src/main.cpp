@@ -20,6 +20,7 @@
 #include <commdlg.h>
 #include <commctrl.h>
 #include <charconv>
+#include <variant>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <imm.h>
@@ -247,6 +248,7 @@ constexpr UINT kToolbarPanelRadius = 18;
 constexpr UINT kButtonModeGuidanceHelp = 1987;
 constexpr UINT kButtonSize = 34;
 constexpr UINT kButtonGap = 4;
+constexpr int kPdfZoomControlWidth = 78;
 constexpr int kMinimumWindowWidthDip = 640;
 constexpr int kMinimumWindowHeightDip = 480;
 constexpr UINT_PTR kZoomTimerId = 1;
@@ -495,7 +497,7 @@ constexpr UINT kPbrDisplacementUp = 1413;
 constexpr UINT kPbrScalarMetallicDown = 1414;
 constexpr UINT kPbrScalarMetallicUp = 1415;
 constexpr UINT kPbrPreviewResetState = 1416;
-constexpr UINT kPbrEnvironmentChoose = 1430;
+constexpr UINT kPreviewEnvironmentChoose = 1430;
 constexpr UINT kPbrHdrRotationDown = 1431;
 constexpr UINT kPbrHdrRotationUp = 1432;
 constexpr UINT kPbrEnvironmentIntensityDown = 1433;
@@ -615,6 +617,7 @@ constexpr UINT kPdfOcrCurrentPage = 1241;
 constexpr UINT kPdfOcrSelectionBox = 1242;
 constexpr UINT kPdfExportAll = 1243;
 constexpr UINT kPdfExportCustom = 1244;
+constexpr UINT kPdfSpread = 1245;
 constexpr UINT kEditSplitRows = 1054;
 constexpr UINT kEditSplitCols = 1055;
 constexpr UINT kThumbnailPreviewEdge = 192;
@@ -639,6 +642,7 @@ constexpr UINT kContextPasteImage = 1114;
 constexpr UINT kContextTemporaryGroupUnpin = 1115;
 constexpr UINT kContextPsdQuickEdit = 1117;
 constexpr UINT kContextRawJpegMember = 1818;
+constexpr UINT kContextModelSmoothShading = 1825;
 constexpr UINT kThumbnailSearchEdit = 1840;
 constexpr UINT kThumbnailCustomFilterEdit = 1844;
 constexpr UINT kThumbnailContextCompareSelection = 1841;
@@ -795,7 +799,7 @@ bool ConfirmPngToJpegPrompt(HWND owner, const std::wstring& reason, int jpegQual
     const std::wstring content = reason +
         L"\n\n当前图片没有透明像素。是否改用 JPEG Q" +
         std::to_wstring(std::clamp(jpegQuality, 1, 100)) +
-        L"（有损）压缩？生成对比结果后，“保存”按格式转换设置处理原图；“创建副本”始终保留原图。";
+        L"（有损）压缩？对比界面的按钮会说明如何处理原图。“创建副本”始终保留原图。";
     TASKDIALOGCONFIG config{};
     config.cbSize = sizeof(config);
     config.hwndParent = owner;
@@ -1712,6 +1716,11 @@ enum class CropAspectPreset {
     TwoThree,
     NineSixteen
 };
+
+struct CropAspectLockedCurrentRatio { double ratio = 0.0; };
+using CropAspectSelection = std::variant<
+    CropAspectPreset,
+    CropAspectLockedCurrentRatio>;
 
 constexpr std::size_t CompareRoleIndex(CompareRole role) noexcept {
     return static_cast<std::size_t>(role);
@@ -7660,6 +7669,7 @@ public:
         SafeRelease(temporaryGestureTrailGeometry_);
         SafeRelease(redactGestureTrailGeometry_);
         ClearCachedSolidBrushes();
+        pdfNeighborTextures_ = {};
         SafeRelease(renderTarget_);
         ReleaseCompareHudFilenameLayouts();
         SafeRelease(imageInfoTextFormat_);
@@ -7713,8 +7723,6 @@ public:
             preferenceTestName.empty() ? nullptr : preferenceTestName.c_str());
         LoadThumbnailFavoriteFoldersFromSettings();
         fileDetailsHidden_ = settings_.fileDetailsHidden;
-        // Thumbnail side chrome is the same visibility authority as ordinary file info.
-        settings_.thumbnailSidebarExpanded = !fileDetailsHidden_;
         advancedPreviewHost_.BindResourceBudget(&resourceBudgetCoordinator_);
         sequenceSession_.SetFps(settings_.lastSequenceFps);
         chromaLastCombineMode_ = static_cast<ChromaCombineMode>(
@@ -8763,6 +8771,7 @@ private:
                     SetGestureConfig(hwnd_, 0u, static_cast<UINT>(std::size(gestures)), gestures, sizeof(GESTURECONFIG));
                 }
                 CreateToolbarButtons();
+                CreateToolbarTooltips();
                 PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
                 return 0;
 
@@ -9197,6 +9206,15 @@ private:
                     reinterpret_cast<fasticc::AdvancedPreviewHost::Completion*>(lParam));
                 return 0;
             case kMessagePdfReady:
+                if (wParam == 4u || wParam == 5u) {
+                    if (static_cast<std::uint64_t>(lParam) == pdfRuntime_.Generation() &&
+                        (pdfRuntime_.Spread() || PdfContinuousView())) {
+                        if (wParam == 5u && !pdfRuntime_.PageBusy())
+                            QueuePdfNavigationPrefetch(PdfNavigationPreviewEdge());
+                        InvalidateImageViewport();
+                    }
+                    return 0;
+                }
                 if (wParam == 2u || wParam == 3u) {
                     if (auto result = pdfExportMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
                         HandlePdfReady(result.release(), wParam == 3u);
@@ -9257,6 +9275,14 @@ private:
             }
 
             case WM_CONTEXTMENU: {
+                if (previewEnvironmentButton_ && reinterpret_cast<HWND>(wParam) == previewEnvironmentButton_ &&
+                    advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    RECT button{};
+                    GetWindowRect(previewEnvironmentButton_, &button);
+                    ShowRoundedContextPopup({{kPreviewEnvironmentChoose, L"选择环境贴图…", true, false}},
+                        button.left, button.top, false, true);
+                    return 0;
+                }
                 POINT panelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 if (panelPoint.x == -1 && panelPoint.y == -1) {
                     if (GetFocus() == modeHelpButton_) return 0;
@@ -9274,12 +9300,16 @@ private:
                 }
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
                 if (PsdQuickEditActive() || AiElementEditActive()) return 0;
-                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) return 0;
                 if (suppressNextContextMenu_) {
                     suppressNextContextMenu_ = false;
                     return 0;
                 }
+                if (ModelContextMenuAvailable()) {
+                    ShowModelContextMenu(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                    return 0;
+                }
+                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (normalThumbnailBrowserState_.visible && workspaceMode_ == WorkspaceMode::Normal) {
                     POINT screenPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                     if (screenPoint.x == -1 && screenPoint.y == -1) GetCursorPos(&screenPoint);
@@ -9620,7 +9650,8 @@ private:
                 }
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                 ResetOverscrollRuntime(false);
-                ClampPan();
+                ClampPdfViewAfterResize();
+                if (!PdfContinuousView()) ClampPan();
                 if (colorSamplerActive_ && workspaceMode_ == WorkspaceMode::Compare) {
                     UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
                 }
@@ -9714,7 +9745,8 @@ private:
 
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                 ResetOverscrollRuntime(false);
-                ClampPan();
+                ClampPdfViewAfterResize();
+                if (!PdfContinuousView()) ClampPan();
                 if (colorSamplerActive_ && workspaceMode_ == WorkspaceMode::Compare) {
                     UpdateCompareColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
                 }
@@ -9765,7 +9797,6 @@ private:
                     if (!controlledValidation) {
                         fasticc::CleanupTemporaryGroupThumbnailCacheArtifacts();
                     }
-                    CreateToolbarTooltips();
                     if (!controlledValidation) {
                         ReloadTemporaryGroupState(true);
                     }
@@ -10617,7 +10648,7 @@ private:
                         return 0;
                     }
                     // Captured scrubbing remains the sole page-input owner until release.
-                    if (pdfPageScrubbing_) return 0;
+                    if (pdfPageScrubbing_ || pdfRuntime_.ZoomScrubbing()) return 0;
                     UpdatePdfScrollIndicatorFromCursor();
                     StartPdfScrollIndicator(PdfNavigationBasePage());
                     const bool ctrlDown =
@@ -10626,14 +10657,15 @@ private:
                     if (ctrlDown) {
                         pdfRuntime_.SetWheelRemainder(0);
                         if (!ToolbarPanelContainsPoint(point.x, point.y) && currentImage_ && bitmap_) {
-                            StartSmoothZoom(static_cast<short>(wheelDelta), point);
-                            pdfRuntime_.SetFit(false);
-                            pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                            UpdateToolbarState();
+                            ZoomPdfByWheel(static_cast<short>(wheelDelta), point);
                         }
                         return 0;
                     }
                     if (!ToolbarPanelContainsPoint(point.x, point.y) && wheelDelta != 0) {
+                        if (PdfContinuousView()) {
+                            ScrollZoomedPdf(wheelDelta);
+                            return 0;
+                        }
                         pdfRuntime_.SetWheelRemainder(pdfRuntime_.WheelRemainder() + wheelDelta);
                         while (std::abs(pdfRuntime_.WheelRemainder()) >= WHEEL_DELTA) {
                             const std::uint32_t page = PdfNavigationBasePage();
@@ -10642,7 +10674,7 @@ private:
                                 if (page > 0u) RequestPdfPage(page - 1u);
                             } else {
                                 pdfRuntime_.SetWheelRemainder(pdfRuntime_.WheelRemainder() + WHEEL_DELTA);
-                                if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                                if (page < pdfRuntime_.ReadingLastPage()) RequestPdfPage(page + 1u);
                             }
                         }
                     }
@@ -10653,17 +10685,26 @@ private:
                     ResetBrowseWheelZoomGroup();
                     return 0;
                 }
-                if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() &&
-                    modelStaticPreviewActive_) {
+                if ((!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() &&
+                     modelStaticPreviewActive_) || advancedPreviewHost_.AdvancedActive()) {
                     ResetBrowseWheelZoomGroup();
-                    ActivateModelRealtimeFromInteraction(
-                        std::nullopt, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)));
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    ResetBrowseWheelZoomGroup();
-                    if (!ToolbarPanelContainsPoint(point.x, point.y)) {
-                        advancedPreviewHost_.Zoom(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)));
+                    if (ToolbarPanelContainsPoint(point.x, point.y)) return 0;
+                    const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam));
+                    const bool model = advancedPreviewHost_.AdvancedActive()
+                        ? advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D
+                        : CurrentBrowseContentIsModel();
+                    const bool focalLength = model &&
+                        ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 ||
+                         (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+                    if (!advancedPreviewHost_.AdvancedActive()) {
+                        ActivateModelRealtimeFromInteraction(std::nullopt, delta, true, focalLength);
+                    } else {
+                        FlushPendingModelOrbit();
+                        if (focalLength) {
+                            advancedPreviewHost_.AdjustFocalLength(delta);
+                            InvalidateCurrentImageInfoArea();
+                        }
+                        else advancedPreviewHost_.Zoom(delta);
                     }
                     return 0;
                 }
@@ -10794,6 +10835,7 @@ private:
             }
 
             case WM_RBUTTONDOWN:
+                if (advancedPreviewMiddlePan_) return 0;
                 if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
                     modeGuidanceConsumedRightMouseDown_ = true;
                     suppressNextContextMenu_ = true;
@@ -10815,7 +10857,7 @@ private:
                 }
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
                 if (normalThumbnailBrowserState_.visible) return 0;
-                if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() && modelStaticPreviewActive_) {
+                if (ModelContextMenuAvailable() || advancedPreviewHost_.AdvancedActive()) {
                     const int x = GET_X_LPARAM(lParam);
                     const int y = GET_Y_LPARAM(lParam);
                     if (ToolbarPanelContainsPoint(x, y)) return 0;
@@ -10824,18 +10866,7 @@ private:
                     advancedPreviewOrbiting_ = true;
                     advancedPreviewLastPoint_ = POINT{x, y};
                     BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
-                    ActivateModelRealtimeFromInteraction();
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    const int x = GET_X_LPARAM(lParam);
-                    const int y = GET_Y_LPARAM(lParam);
-                    if (ToolbarPanelContainsPoint(x, y)) return 0;
-                    advancedPreviewPanning_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    advancedPreviewOrbiting_ = true;
-                    advancedPreviewLastPoint_ = POINT{x, y};
-                    BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
+                    modelRightClickPending_ = ModelContextMenuAvailable();
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
@@ -10852,6 +10883,7 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (advancedPreviewMiddlePan_) return 0;
                 if (modeGuidanceConsumedRightMouseDown_) {
                     modeGuidanceConsumedRightMouseDown_ = false;
                     if (!modeGuidanceConsumedMainMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
@@ -10911,11 +10943,8 @@ private:
                         ToolbarPanelContainsPoint(x, y) || PdfScrollIndicatorHitTest(x, y)) return 0;
                     const RECT viewport = ImageViewportRect();
                     if (x >= viewport.left && x < viewport.right && y >= viewport.top && y < viewport.bottom) {
-                        const bool wasFit = pdfRuntime_.Fit();
-                        ToggleFitAndActual(x, y);
-                        pdfRuntime_.SetFit(!wasFit);
-                        pdfRuntime_.SetZoom(pdfRuntime_.Fit() ? 1.0f : std::clamp(actualZoom_, 0.01f, 64.0f));
-                        UpdateToolbarState();
+                        if (pdfRuntime_.Fit()) ZoomPdfToActual(POINT{x, y});
+                        else ResetPdfZoomToFit();
                     }
                     return 0;
                 }
@@ -10929,6 +10958,7 @@ private:
                 if (advancedPreviewHost_.AdvancedActive()) {
                     if (ToolbarPanelContainsPoint(x, y)) return 0;
                     const RECT viewport = ImageViewportRect();
+                    FlushPendingModelOrbit();
                     advancedPreviewHost_.FocusAtScreen(x - viewport.left, y - viewport.top);
                     return 0;
                 }
@@ -11025,7 +11055,10 @@ private:
                                 static_cast<double>(gestureZoomLastArgument_);
                             const double notches = std::log(std::max(0.01, ratio)) / std::log(1.17);
                             const int delta = std::clamp(static_cast<int>(std::lround(notches * WHEEL_DELTA)), -480, 480);
-                            if (std::abs(delta) >= 4) StartSmoothZoom(static_cast<short>(delta), point);
+                            if (std::abs(delta) >= 4) {
+                                if (pdfRuntime_.DocumentActive()) ZoomPdfByWheel(static_cast<short>(delta), point);
+                                else StartSmoothZoom(static_cast<short>(delta), point);
+                            }
                             gestureZoomLastArgument_ = info.ullArguments;
                         }
                         if (end) gestureZoomLastArgument_ = 0ull;
@@ -11057,7 +11090,41 @@ private:
                 return 0;
             }
 
+            case WM_MBUTTONDOWN: {
+                if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) ||
+                    ViewportThumbnailBrowserActive() || modeGuidancePopupOpen_) return 0;
+                const bool active = advancedPreviewHost_.AdvancedActive();
+                const bool model = active
+                    ? advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D
+                    : CurrentBrowseContentIsModel() && modelStaticPreviewActive_;
+                if (!model) break;
+                const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const RECT viewport = ImageCanvasRect();
+                if (!PtInRect(&viewport, point) || ToolbarPanelContainsPoint(point.x, point.y)) return 0;
+                if (!active && !ActivateModelRealtimeFromInteraction()) return 0;
+                FlushPendingModelOrbit();
+                advancedPreviewLastPoint_ = point;
+                advancedPreviewPanning_ = true;
+                advancedPreviewMiddlePan_ = true;
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewPan);
+                return 0;
+            }
+
+            case WM_MBUTTONUP:
+                if (!advancedPreviewMiddlePan_) break;
+                CancelPointerInteraction();
+                EndPointerInteraction();
+                return 0;
+
+            case WM_CANCELMODE:
+                if (advancedPreviewMiddlePan_) {
+                    CancelPointerInteraction();
+                    EndPointerInteraction();
+                }
+                break;
+
             case WM_LBUTTONDOWN: {
+                if (advancedPreviewMiddlePan_) return 0;
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 modeGuidanceConsumedMainMouseDown_ = false;
@@ -11208,6 +11275,7 @@ private:
             }
 
             case WM_LBUTTONUP: {
+                if (advancedPreviewMiddlePan_) return 0;
                 if (modeGuidanceConsumedMainMouseDown_) {
                     modeGuidanceConsumedMainMouseDown_ = false;
                     if (!modeGuidanceConsumedRightMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
@@ -11401,7 +11469,7 @@ private:
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_,
                 editorColorInvertButton_, editorColorResetButton_,
                 editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
-                pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_,
+                pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSpreadButton_,
                 pdfSearchButton_, pdfOcrButton_, pdfExportButton_, pdfSendPhotoshopButton_, pdfSelectAllButton_, pdfSelectNoneButton_,
                 pdfSelectInvertButton_, pdfSelectionStatusButton_, pdfSelectionCancelButton_, pdfSelectionExportAllButton_,
                 pdfSelectionExportSelectedButton_, pdfSelectionSendButton_,
@@ -11444,10 +11512,9 @@ private:
         if (!tooltipWindow_ || !control || !text || !*text) return;
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);
-        tool.uFlags = TTF_SUBCLASS;
-        tool.hwnd = control;
-        tool.uId = 1u;
-        GetClientRect(control, &tool.rect);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = GetParent(control);
+        tool.uId = reinterpret_cast<UINT_PTR>(control);
         tool.lpszText = const_cast<LPWSTR>(text);
         SendMessageW(tooltipWindow_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
     }
@@ -11475,10 +11542,9 @@ private:
         if (compressionSaveButton_) return;
         compressionCancelButton_ = CreateOwnerButton(L"取消", kButtonCompressionCancel, 62);
         compressionCopyButton_ = CreateOwnerButton(L"创建副本", kButtonCompressionCopy, 88);
-        compressionSaveButton_ = CreateOwnerButton(L"保存", kButtonCompressionSave, 62);
+        compressionSaveButton_ = CreateOwnerButton(L"保存新文件", kButtonCompressionSave, 128);
         ApplyToolbarFonts();
-        AddToolbarTooltip(compressionSaveButton_,
-            L"保存当前压缩结果；同格式替换原图，格式转换按现有设置处理原图。");
+        AddToolbarTooltip(compressionSaveButton_, L"按按钮所示保存压缩结果，目标文件名见对比摘要。");
         AddToolbarTooltip(compressionCopyButton_, L"将当前压缩结果另存为新文件并保留原图");
         AddToolbarTooltip(compressionCancelButton_, L"取消本次压缩并保留原文件");
     }
@@ -11615,6 +11681,7 @@ private:
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_INITIAL, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_RESHOW, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
+        if (pdfPreviousButton_) AddPdfToolbarTooltips();
         AddToolbarTooltip(modeHelpButton_, L"当前模式操作帮助。Tab 聚焦后按 Enter 或 Space 打开。");
         AddToolbarTooltip(settingsButton_, L"设置：显示、缩放、自动保存与外部编辑器选项");
         AddToolbarTooltip(sequenceButton_, sequenceTooltipText_.c_str());
@@ -11622,9 +11689,9 @@ private:
         AddToolbarTooltip(openButton_, L"打开图片或图片文件夹");
         AddToolbarTooltip(previewExitButton_, L"退出高级预览并返回普通 Viewer");
         AddToolbarTooltip(previewOpenButton_, L"打开文件");
-        AddToolbarTooltip(previewFitButton_, L"Fit（F）");
+        AddToolbarTooltip(previewFitButton_, L"适应窗口");
         AddToolbarTooltip(previewResetButton_, L"复位视角（R）");
-        AddToolbarTooltip(previewEnvironmentButton_, L"加载或切换附近 HDR 环境光");
+        AddToolbarTooltip(previewEnvironmentButton_, L"单击加载或开关环境贴图；进入 3D 后可右键更换贴图");
         AddToolbarTooltip(previewWireframeButton_, L"切换线框显示");
         AddToolbarTooltip(previewToggle360Button_, L"二维与 360° 环视切换");
         AddToolbarTooltip(previewSphereButton_, L"PBR 球体预览");
@@ -11646,7 +11713,7 @@ private:
         AddToolbarTooltip(compareLayoutTwoHorizontalButton_, L"上下平分，原图在上");
         AddToolbarTooltip(compareLayoutThreeColumnsButton_, L"三图：水平并列，原图在最左");
         AddToolbarTooltip(compareLayoutFourGridButton_, L"四图：2 × 2，原图在左上");
-        AddToolbarTooltip(compressionSaveButton_, L"保存当前压缩结果；同格式替换原图，格式转换按现有设置处理原图");
+        AddToolbarTooltip(compressionSaveButton_, L"按按钮所示保存压缩结果，目标文件名见对比摘要。");
         AddToolbarTooltip(compressionCopyButton_, L"将当前压缩结果另存为新文件并保留原图");
         AddToolbarTooltip(compressionCancelButton_, L"取消本次压缩并保留原文件");
         AddToolbarTooltip(autoOptimizeButton_, autoOptimizeTooltipText_.c_str());
@@ -11737,7 +11804,7 @@ private:
             optimizeText = L"图片加载完成后才可以编辑";
         UpdateTooltipText(autoOptimizeButton_, autoOptimizeTooltipText_, optimizeText);
 
-        std::wstring operationsText = L"操作：对比、裁剪缩放、反相、批注打码、抠像、切割拼图、快速压缩、转换与导出和文字识别";
+        std::wstring operationsText = L"操作：对比、裁剪缩放、反相、批注打码、抠像、切割拼图、快速压缩、转换磁盘文件和文字识别";
         if (effectiveMode == WorkspaceMode::Crop) operationsText = L"请先完成或取消裁剪缩放，再使用其他操作";
         else if (effectiveMode == WorkspaceMode::Redact) operationsText = L"请先退出或取消批注打码，再使用其他操作";
         else if (!currentImage_ || !bitmap_) operationsText = L"当前没有可操作的图片";
@@ -11908,18 +11975,18 @@ private:
 
         // Dedicated AdvancedPreview toolbar controls: created once, shown only
         // while an explicit read-only advanced session is active.
-        previewExitButton_ = CreateOwnerButton(L"退出", kButtonPreviewExit, 50);
-        previewOpenButton_ = CreateOwnerButton(L"打开", kButtonPreviewOpen, 50);
-        previewFitButton_ = CreateOwnerButton(L"Fit", kButtonPreviewFit, 46);
-        previewResetButton_ = CreateOwnerButton(L"复位", kButtonPreviewReset, 58);
-        previewEnvironmentButton_ = CreateOwnerButton(L"环境", kButtonPreviewEnvironment, 50);
-        previewWireframeButton_ = CreateOwnerButton(L"线框", kButtonPreviewWireframe, 50);
-        previewToggle360Button_ = CreateOwnerButton(L"2D/360", kButtonPreviewToggle360, 64);
-        previewSphereButton_ = CreateOwnerButton(L"球体", kButtonPreviewSphere, 50);
-        previewPlaneButton_ = CreateOwnerButton(L"平面", kButtonPreviewPlane, 50);
-        previewCubeButton_ = CreateOwnerButton(L"立方", kButtonPreviewCube, 50);
-        previewCylinderButton_ = CreateOwnerButton(L"圆柱", kButtonPreviewCylinder, 50);
-        previewPbrControlsButton_ = CreateOwnerButton(L"材质", kButtonPreviewPbrControls, 50);
+        previewExitButton_ = CreateOwnerButton(L"退出高级预览", kButtonPreviewExit);
+        previewOpenButton_ = CreateOwnerButton(L"打开文件", kButtonPreviewOpen);
+        previewFitButton_ = CreateOwnerButton(L"适应窗口", kButtonPreviewFit);
+        previewResetButton_ = CreateOwnerButton(L"复位视角", kButtonPreviewReset);
+        previewEnvironmentButton_ = CreateOwnerButton(L"环境贴图", kButtonPreviewEnvironment);
+        previewWireframeButton_ = CreateOwnerButton(L"切换线框显示", kButtonPreviewWireframe);
+        previewToggle360Button_ = CreateOwnerButton(L"切换二维与 360° 环视", kButtonPreviewToggle360);
+        previewSphereButton_ = CreateOwnerButton(L"球体预览", kButtonPreviewSphere);
+        previewPlaneButton_ = CreateOwnerButton(L"平面预览", kButtonPreviewPlane);
+        previewCubeButton_ = CreateOwnerButton(L"立方体预览", kButtonPreviewCube);
+        previewCylinderButton_ = CreateOwnerButton(L"圆柱体预览", kButtonPreviewCylinder);
+        previewPbrControlsButton_ = CreateOwnerButton(L"材质设置", kButtonPreviewPbrControls);
         ApplyToolbarFonts();
 
         // Initial geometry is assigned once by the maximized WM_SIZE emitted by
@@ -12039,21 +12106,16 @@ private:
 
 
     bool ToolbarCursorAutoHideEligible() const noexcept {
-        // Operation workspaces depend on persistent confirm/cancel, mode, undo,
-        // parameter, layout or timeline controls. Only passive image browsing,
-        // comparison view and passive PDF reading may hide the toolbar merely because the pointer left the reveal zone.
+        // Operation workspaces retain their controls. Standalone models use
+        // the same idle and reveal behavior as the other browsing surfaces.
         const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        // Realtime 3D/Advanced Preview keeps real native controls pinned while the
-        // preview itself is active. F-thumbnail mode is the one explicit exception:
-        // it changes the active surface to ThumbnailBrowser and owns a deliberate
-        // toolbar collapse/reveal sequence. This avoids ever re-entering the old
-        // snapshot-only "visible but not clickable" state during ordinary 3D use.
         return ToolbarAutoHideEligible() &&
             (surface == WorkspaceSurface::Image ||
              surface == WorkspaceSurface::ThumbnailBrowser ||
              surface == WorkspaceSurface::Compare ||
              surface == WorkspaceSurface::CompareThumbnailBrowser ||
-             surface == WorkspaceSurface::PdfReading);
+             surface == WorkspaceSurface::PdfReading ||
+             (surface == WorkspaceSurface::AdvancedPreview && CurrentBrowseContentIsModel()));
     }
 
     bool ToolbarInteractionOwnsFocusOrCapture() const {
@@ -12293,6 +12355,7 @@ private:
         ReleaseToolbarAnimationSnapshot();
         if (!renderTarget_ || !hwnd_ ||
             (ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview &&
+             !CurrentBrowseContentIsModel() &&
              !toolbarAdvancedExitTransitionCapture_)) return;
 
         // Auto-hide animation always uses a complete base-position toolbar image.
@@ -12363,6 +12426,9 @@ private:
         if (!force && ToolbarInteractionOwnsFocusOrCapture()) hidden = false;
         if (hidden) CancelToolbarAutoHideIdleTimer();
         const float target = hidden ? 1.0f : 0.0f;
+        // Keep child hit targets stable while the cursor is over an already
+        // revealed toolbar, including when animations are disabled.
+        if (!toolbarAutoHideAnimating_ && std::fabs(toolbarAutoHideProgress_ - target) < 0.0001f) return;
         if (!settings_.uiAnimations) {
             ReleaseToolbarAnimationSnapshot();
             toolbarAutoHideAnimating_ = false;
@@ -12375,7 +12441,6 @@ private:
             RefreshUiFeedbackTicker();
             return;
         }
-        if (!toolbarAutoHideAnimating_ && std::fabs(toolbarAutoHideProgress_ - target) < 0.0001f) return;
         if (toolbarAutoHideAnimating_ && std::fabs(toolbarAutoHideTarget_ - target) < 0.0001f) return;
         toolbarAutoHideStartProgress_ = toolbarAutoHideProgress_;
         toolbarAutoHideTarget_ = target;
@@ -12487,7 +12552,8 @@ private:
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+        const bool pinnedAdvanced = isAdvancedContent && !CurrentBrowseContentIsModel();
+        if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_) {
             const bool preserveHidden = settings_.toolbarAutoHideEnabled &&
                 (startupToolbarPreferencePending_ ? !settings_.toolbarShowOnStartup
                                                   : toolbarAutoHideTarget_ >= 0.5f);
@@ -12497,10 +12563,10 @@ private:
                 toolbarRevealBlockedUntilZoneExit_ = true;
             }
         }
-        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+        if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_) {
             toolbarHoldHiddenAfterContentTypeChange_ = false;
         }
-        if (isAdvancedContent && advancedPreviewToolbarHeldHidden_) {
+        if (pinnedAdvanced && advancedPreviewToolbarHeldHidden_) {
             CancelToolbarAutoHideIdleTimer();
             SetToolbarAutoHideStateImmediate(true, false);
             POINT advancedPoint{};
@@ -13718,6 +13784,7 @@ private:
     }
 
     bool UiFeedbackNeedsTicks() const {
+        if (PendingModelOrbitReady() || advancedPreviewHost_.ModelOrbitFramePending()) return true;
         if (pdfRuntime_.InactiveRecordCount() != 0u) return true;
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
@@ -13772,12 +13839,13 @@ private:
     }
 
     bool UiFeedbackNeedsHighRefresh() const noexcept {
-        return thumbnailGpuPromotionRetryNeeded_ || imageCache_.PrefetchUiServiceRetryNeeded() || toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_ ||
+        return PendingModelOrbitReady() || advancedPreviewHost_.ModelOrbitFramePending() ||
+            thumbnailGpuPromotionRetryNeeded_ || imageCache_.PrefetchUiServiceRetryNeeded() || toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_ ||
             temporaryGroupAnimationActive_ || temporaryGroupGapAnimationActive_ ||
             edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_ ||
             compareDropFeedbackPane_ >= 0 || NavigationFeedbackNeedsTicks() ||
             pdfSelectionTransitionActive_ ||
-            PdfScrollIndicatorNeedsTicks() ||
+            PdfScrollIndicatorAnimating() ||
             CompareThumbnailBrowserTransitionAnimating() || NormalThumbnailBrowserTransitionAnimating() ||
             rotationVisualActive_ || flipVisualActive_ || normalRectVisualActive_ ||
             deleteVisualState_ == DeleteVisualState::AcceptedPulse || deleteVisualState_ == DeleteVisualState::ExitAnimating ||
@@ -14283,7 +14351,7 @@ void RefreshUiFeedbackTicker() {
         currentImageInfoExpansionFrom_ = currentImageInfoExpanded_ ? 1.0f : 0.0f;
         thumbnailSidebarAnimationActive_ = false;
         thumbnailSidebarAnimationStartedAt_ = 0u;
-        thumbnailSidebarAnimationFrom_ = fileDetailsHidden_ ? 0.0f : 1.0f;
+        thumbnailSidebarAnimationFrom_ = settings_.thumbnailSidebarExpanded ? 1.0f : 0.0f;
         LayoutThumbnailSearchEdit();
 
         if (zoomAnimating_) FinishSmoothZoomImmediately();
@@ -14578,7 +14646,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (pdfSelectionTransitionActive_) InvalidateImageViewport();
-        if (PdfScrollIndicatorNeedsTicks()) InvalidatePdfScrollIndicator();
+        if (PdfScrollIndicatorAnimating()) InvalidatePdfScrollIndicator();
         if (temporaryGroupGapAnimationActive_) {
             const ULONGLONG now = GetTickCount64();
             if (temporaryGroupGapLastInvalidateAt_ == 0u ||
@@ -14621,6 +14689,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void AdvanceUiFeedbackFrame(ULONGLONG nowMs) {
+        ServiceModelOrbitFrame();
         pdfRuntime_.MaintainCache();
         const ULONGLONG feedbackNow = nowMs;
         uiFeedbackLastAdvanceAt_ = feedbackNow;
@@ -14734,7 +14803,7 @@ void RefreshUiFeedbackTicker() {
                 feedbackNow - thumbnailSidebarAnimationStartedAt_ >= kThumbnailSidebarTransitionDurationMs) {
                 thumbnailSidebarAnimationActive_ = false;
                 thumbnailSidebarAnimationStartedAt_ = 0u;
-                thumbnailSidebarAnimationFrom_ = fileDetailsHidden_ ? 0.0f : 1.0f;
+                thumbnailSidebarAnimationFrom_ = settings_.thumbnailSidebarExpanded ? 1.0f : 0.0f;
                 normalThumbnailBrowserState_.prefetchPending = true;
                 QueueNormalThumbnailBrowserPrefetch();
                 if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -15524,7 +15593,7 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F oldArea = TemporaryGroupVisualArea();
         fasticc::TemporaryGroupState updated;
         if (!fasticc::UpdateTemporaryGroupState(mutation, updated)) {
-            ShowToast(L"收藏夹记录保存失败");
+            ShowToast(L"选片篮记录保存失败");
             return false;
         }
         temporaryGroupRuntime_.CommitState(std::move(updated));
@@ -16232,7 +16301,7 @@ void RefreshUiFeedbackTicker() {
         const wchar_t* label = redactRightLoopTracking_ ? L"松开：打码区域" : L"松开：右键菜单";
         if (!redactRightLoopTracking_) {
             switch (temporaryGroupGestureCandidate_) {
-                case RightMouseGestureCandidate::AddTemporaryGroup: label = L"松开：加入收藏夹"; break;
+                case RightMouseGestureCandidate::AddTemporaryGroup: label = L"松开：加入选片篮"; break;
                 case RightMouseGestureCandidate::RegionAction: label = L"松开：区域操作"; break;
                 case RightMouseGestureCandidate::EnterCompare:
                     label = RightCompareGestureCommitReady(temporaryGroupPointer_.x, temporaryGroupPointer_.y)
@@ -16312,7 +16381,7 @@ void RefreshUiFeedbackTicker() {
             const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            const std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectPresetName(cropAspectPreset_);
+            const std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectSelectionName();
             renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
                 timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             timelineTextFormat_->SetTextAlignment(oldAlignment);
@@ -16930,7 +16999,7 @@ void RefreshUiFeedbackTicker() {
             })) return false;
 
         if (result == AddResult::Full) {
-            ShowToast(L"收藏夹已满（最多 12 张）");
+            ShowToast(L"选片篮已满（最多 12 张）");
             return true;
         }
         const auto found = std::find_if(
@@ -16951,7 +17020,7 @@ void RefreshUiFeedbackTicker() {
                     sourceRect, layout.cells[index - layout.firstIndex], sourceBitmap, path);
             }
         }
-        if (result == AddResult::Existing) ShowToast(L"图片已在收藏夹");
+        if (result == AddResult::Existing) ShowToast(L"图片已在选片篮");
         return true;
     }
 
@@ -17144,7 +17213,7 @@ void RefreshUiFeedbackTicker() {
         if (!temporaryGroupRuntime_.State().open) return;
         if (!temporaryGroupRuntime_.State().paths.empty()) {
             const std::wstring message =
-                L"清空收藏夹不会删除任何原文件。\n\n是否继续？";
+                L"清空选片篮不会删除任何原文件。\n\n是否继续？";
             if (ShowCenteredMessageBox(
                     hwnd_, message.c_str(), L"Qiewer", MB_YESNO | MB_ICONWARNING) != IDYES) return;
         }
@@ -17181,7 +17250,7 @@ void RefreshUiFeedbackTicker() {
         if (SUCCEEDED(dialog->GetOptions(&options))) {
             dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
         }
-        dialog->SetTitle(L"导出收藏夹");
+        dialog->SetTitle(L"导出选片篮");
         hr = dialog->Show(hwnd_);
         if (SUCCEEDED(hr)) {
             IShellItem* item = nullptr;
@@ -17216,17 +17285,17 @@ void RefreshUiFeedbackTicker() {
 
     void StartTemporaryGroupExport() {
         if (temporaryGroupExportBusy_) {
-            ShowToast(L"收藏夹正在导出");
+            ShowToast(L"选片篮正在导出");
             return;
         }
         if (temporaryGroupRuntime_.State().paths.empty()) {
-            ShowToast(L"收藏夹暂无图片");
+            ShowToast(L"选片篮暂无图片");
             return;
         }
         std::wstring destination;
         if (!PickTemporaryGroupExportFolder(destination)) return;
         if (!ArmOwnerCompletionTimer()) {
-            ShowToast(L"无法启动收藏夹导出结果通知");
+            ShowToast(L"无法启动选片篮导出结果通知");
             return;
         }
         const std::vector<std::wstring> paths = temporaryGroupRuntime_.State().paths;
@@ -17270,7 +17339,7 @@ void RefreshUiFeedbackTicker() {
             });
         } catch (...) {
             temporaryGroupExportBusy_ = false;
-            ShowToast(L"无法启动收藏夹导出");
+            ShowToast(L"无法启动选片篮导出");
         }
     }
 
@@ -18407,7 +18476,8 @@ void RefreshUiFeedbackTicker() {
                         specVisible = projected->visible;
                     }
                 }
-                const bool ownedByToolbarSnapshot = !isAdvancedSurface && snapshotAnimating && std::any_of(
+                const bool ownedByToolbarSnapshot = (!isAdvancedSurface || CurrentBrowseContentIsModel()) &&
+                    snapshotAnimating && std::any_of(
                     toolbarAnimationControls_.begin(), toolbarAnimationControls_.end(),
                     [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
                 return !ownedByToolbarSnapshot && !hideForWindowMoveSize &&
@@ -18467,7 +18537,7 @@ void RefreshUiFeedbackTicker() {
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_,
                 editorColorInvertButton_, editorColorResetButton_,
                 editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_,
-                pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_,
+                pdfPreviousButton_, pdfPageStatusButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSpreadButton_,
                 pdfSearchButton_, pdfOcrButton_, pdfExportButton_, pdfSendPhotoshopButton_, pdfSelectAllButton_, pdfSelectNoneButton_,
                 pdfSelectInvertButton_, pdfSelectionStatusButton_, pdfSelectionCancelButton_, pdfSelectionExportAllButton_,
                 pdfSelectionExportSelectedButton_, pdfSelectionSendButton_,
@@ -18884,7 +18954,7 @@ void RefreshUiFeedbackTicker() {
                 const D2D1_RECT_F top = PdfSelectionOptionPanelRect();
                 const int topY = static_cast<int>(std::lround(top.top + UiF(5.0f)));
                 const int topAvailable = std::max(1, static_cast<int>(std::lround(top.right - top.left - UiF(10.0f))));
-                std::vector<int> topWidths{Ui(50), Ui(58), Ui(50), Ui(90)};
+                std::vector<int> topWidths{buttonSize, buttonSize, buttonSize, Ui(90)};
                 int topDesired = topWidths[0] + topWidths[1] + topWidths[2] + topWidths[3] + gap * 3;
                 if (topDesired > topAvailable) {
                     const float scale = static_cast<float>(topAvailable - gap * 3) / static_cast<float>(std::max(1, topDesired - gap * 3));
@@ -18897,33 +18967,23 @@ void RefreshUiFeedbackTicker() {
                     place(topControls[n], tx, topY, topWidths[n], buttonSize);
                     tx += topWidths[n] + gap;
                 }
-                SetControlTextIfChanged(pdfSendPhotoshopButton_, L"全部发送到 PS");
-                SetControlTextIfChanged(pdfSelectionSendButton_, L"当前选中发送到 PS");
                 const std::vector<HWND> bottomControls{
                     pdfSelectionCancelButton_, pdfSelectionExportAllButton_, pdfSelectionExportSelectedButton_,
                     pdfSendPhotoshopButton_, pdfSelectionSendButton_};
-                const auto bottomWidths = compressedWidths({54, 72, 104, 100, 132}, 40);
+                const auto bottomWidths = compressedWidths({kButtonSize, kButtonSize, kButtonSize, kButtonSize, kButtonSize});
                 placeCentered(bottomControls, bottomWidths, rowY);
             } else {
-                SetControlTextIfChanged(pdfPreviousButton_, L"上一页");
-                SetControlTextIfChanged(pdfNextButton_, L"下一页");
                 if (pdfExpanded) {
-                    SetControlTextIfChanged(pdfSearchButton_, L"文本处理");
-                    SetControlTextIfChanged(pdfOcrButton_, L"内容识别");
-                    SetControlTextIfChanged(pdfExportButton_, L"导出");
                     const int upperY = static_cast<int>(std::lround(panel.top + UiF(5.0f)));
                     const std::vector<HWND> upper{pdfPreviousButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_};
-                    const auto upperW = compressedWidths({32, 34, 30, 32, 58}, 24);
+                    const auto upperW = compressedWidths({kButtonSize, 34, 30, kButtonSize, kPdfZoomControlWidth}, 24);
                     placeCentered(upper, upperW, upperY);
-                    const std::vector<HWND> lower{pdfSearchButton_, pdfOcrButton_, pdfExportButton_};
-                    const auto lowerW = compressedWidths({76, 76, 62}, 36);
+                    const std::vector<HWND> lower{pdfSpreadButton_, pdfSearchButton_, pdfOcrButton_, pdfExportButton_};
+                    const auto lowerW = compressedWidths({kButtonSize, kButtonSize, kButtonSize, kButtonSize});
                     placeCentered(lower, lowerW, rowY);
                 } else {
-                    SetControlTextIfChanged(pdfSearchButton_, L"文本处理");
-                    SetControlTextIfChanged(pdfOcrButton_, L"内容识别");
-                    SetControlTextIfChanged(pdfExportButton_, L"导出");
-                    const std::vector<HWND> controls{pdfPreviousButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSearchButton_, pdfOcrButton_, pdfExportButton_};
-                    const auto widths = compressedWidths({58, 36, 32, 58, 58, 76, 76, 62}, 26);
+                    const std::vector<HWND> controls{pdfPreviousButton_, pdfPageEdit_, pdfPageTotalLabel_, pdfNextButton_, pdfZoomRatioButton_, pdfSpreadButton_, pdfSearchButton_, pdfOcrButton_, pdfExportButton_};
+                    const auto widths = compressedWidths({kButtonSize, 36, 32, kButtonSize, kPdfZoomControlWidth, kButtonSize, kButtonSize, kButtonSize, kButtonSize});
                     placeCentered(controls, widths, rowY);
                 }
                 if (pdfRuntime_.SearchPanelActive()) {
@@ -18931,16 +18991,12 @@ void RefreshUiFeedbackTicker() {
                     const D2D1_RECT_F searchPanel = PdfSearchPanelRect();
                     const int sy = static_cast<int>(std::lround(searchPanel.top + UiF(7.0f)));
                     const int panelPixels = std::max(Ui(100), static_cast<int>(std::lround(searchPanel.right - searchPanel.left - UiF(14.0f))));
-                    int goW = Ui(58), closeW = Ui(58), editW = panelPixels - goW - closeW - gap * 2;
-                    if (editW < Ui(80)) {
-                        goW = std::max(Ui(40), goW - (Ui(80) - editW) / 2);
-                        closeW = std::max(Ui(40), closeW - (Ui(80) - editW) / 2);
-                        editW = std::max(Ui(64), panelPixels - goW - closeW - gap * 2);
-                    }
+                    const int searchButtonSize = Ui(30);
+                    const int editW = panelPixels - 2 * (searchButtonSize + gap);
                     int sx = static_cast<int>(std::lround(searchPanel.left + UiF(7.0f)));
-                    place(pdfSearchEdit_, sx, sy, editW, Ui(30)); sx += editW + gap;
-                    place(pdfSearchGoButton_, sx, sy, goW, Ui(30)); sx += goW + gap;
-                    place(pdfSearchCloseButton_, sx, sy, closeW, Ui(30));
+                    place(pdfSearchEdit_, sx, sy, editW, searchButtonSize); sx += editW + gap;
+                    place(pdfSearchGoButton_, sx, sy, searchButtonSize, searchButtonSize); sx += searchButtonSize + gap;
+                    place(pdfSearchCloseButton_, sx, sy, searchButtonSize, searchButtonSize);
                 }
             }
             finishLayout();
@@ -18955,45 +19011,31 @@ void RefreshUiFeedbackTicker() {
                     : (advancedPreviewPendingMode_ == qiewer::preview::AdvancedPreviewMode::PbrMaterial
                         ? qiewer::preview::PreviewToolbarProfile::Pbr
                         : qiewer::preview::PreviewToolbarProfile::Model));
-            std::vector<std::pair<HWND, int>> row;
-            row.reserve(13u);
+            std::vector<HWND> row;
+            row.reserve(10u);
             // A 3D model is a standalone file viewer, like PDF: there is no
             // "exit back to image viewer" state and no in-viewer file switch.
             // HDR/PBR remain explicit advanced modes and keep their existing
             // Exit/Open controls.
             if (profile != qiewer::preview::PreviewToolbarProfile::Model) {
-                row.emplace_back(previewExitButton_, Ui(50));
-                row.emplace_back(previewOpenButton_, Ui(50));
+                row.insert(row.end(), {previewExitButton_, previewOpenButton_});
             }
             if (profile == qiewer::preview::PreviewToolbarProfile::Pbr) {
-                row.emplace_back(previewSphereButton_, Ui(50));
-                row.emplace_back(previewPlaneButton_, Ui(50));
-                row.emplace_back(previewCubeButton_, Ui(50));
-                row.emplace_back(previewCylinderButton_, Ui(50));
-                row.emplace_back(previewPbrControlsButton_, Ui(50));
-                row.emplace_back(previewFitButton_, Ui(46));
-                SetControlTextIfChanged(previewResetButton_, L"复位");
-                row.emplace_back(previewResetButton_, Ui(58));
-                row.emplace_back(previewEnvironmentButton_, Ui(50));
+                row.insert(row.end(), {previewSphereButton_, previewPlaneButton_, previewCubeButton_,
+                    previewCylinderButton_, previewPbrControlsButton_, previewFitButton_, previewResetButton_,
+                    previewEnvironmentButton_});
             } else if (profile == qiewer::preview::PreviewToolbarProfile::Hdr360) {
-                row.emplace_back(previewToggle360Button_, Ui(64));
-                SetControlTextIfChanged(previewResetButton_, L"复位视角");
-                row.emplace_back(previewResetButton_, Ui(78));
+                row.insert(row.end(), {previewToggle360Button_, previewResetButton_});
             } else {
-                row.emplace_back(previewFitButton_, Ui(46));
-                SetControlTextIfChanged(previewResetButton_, L"复位");
-                row.emplace_back(previewResetButton_, Ui(58));
-                row.emplace_back(previewEnvironmentButton_, Ui(50));
-                row.emplace_back(previewWireframeButton_, Ui(50));
+                row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
+                    previewWireframeButton_});
             }
-            int rowWidth = 0;
-            for (const auto& item : row) rowWidth += item.second;
-            rowWidth += gap * static_cast<int>(row.size() > 0 ? row.size() - 1u : 0u);
+            const int rowWidth = static_cast<int>(row.size()) * (buttonSize + gap) - gap;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
-            for (const auto& item : row) {
-                show(item.first, true);
-                place(item.first, x, rowY, item.second, buttonSize);
-                x += item.second + gap;
+            for (HWND control : row) {
+                show(control, true);
+                place(control, x, rowY, buttonSize, buttonSize);
+                x += buttonSize + gap;
             }
             finishLayout();
             return;
@@ -19152,10 +19194,10 @@ void RefreshUiFeedbackTicker() {
             show(compressionSaveButton_, true);
             show(compressionCopyButton_, true);
             show(compressionCancelButton_, true);
-            SetControlTextIfChanged(compressionSaveButton_, L"保存");
+            SetControlTextIfChanged(compressionSaveButton_, CurrentCompressionSavePresentation().button);
             SetControlTextIfChanged(compressionCopyButton_, L"创建副本");
             SetControlTextIfChanged(compressionCancelButton_, L"取消");
-            const int saveWidth = Ui(62);
+            const int saveWidth = Ui(128);
             const int copyWidth = Ui(88);
             const int cancelWidth = Ui(62);
             const int rowWidth = saveWidth + copyWidth + cancelWidth + gap * 2;
@@ -19512,7 +19554,7 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorColorReset, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
                     add(kButtonCropAspectMenu, interactive);
-                    add(kButtonCropAspectLock, interactive, cropAspectLock_);
+                    add(kButtonCropAspectLock, interactive, CropAspectIsLocked());
                     add(kEditorCropReset, interactive);
                     add(kEditorCropCancel, interactive);
                     add(kEditorCropConfirm, interactive);
@@ -19531,7 +19573,9 @@ void RefreshUiFeedbackTicker() {
                 const std::uint32_t page = PdfNavigationBasePage();
                 const bool transientOcr = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
                 add(kPdfPreviousPage, !transientOcr && page > 0u);
-                add(kPdfNextPage, !transientOcr && pageCount > 0u && page + 1u < pageCount);
+                add(kPdfNextPage, !transientOcr && page < pdfRuntime_.ReadingLastPage());
+                add(kPdfSpread, pageCount > 1u && !ocrOverlay_.UsesSplitWorkspace() &&
+                    !ocrBoxSelectionActive_ && !pdfRuntime_.SearchPanelActive(), pdfRuntime_.Spread());
                 // Keep the HWND physically enabled so TTF_SUBCLASS hover/tooltip delivery
                 // remains intact; logical busy/no-text handling stays in the PDF owner.
                 add(kPdfSearch, pageCount > 0u);
@@ -19655,7 +19699,7 @@ void RefreshUiFeedbackTicker() {
                 // Keep Open here (not only in that unreachable shared branch).
                 add(kButtonOpen);
                 add(kButtonCropAspectMenu);
-                add(kButtonCropAspectLock, true, cropAspectLock_);
+                    add(kButtonCropAspectLock, true, CropAspectIsLocked());
                 add(kButtonCustomCropCancel);
                 add(kButtonCustomCropConfirm, cropHasSelection_);
                 break;
@@ -19758,7 +19802,8 @@ void RefreshUiFeedbackTicker() {
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+        const bool pinnedAdvanced = isAdvancedContent && !CurrentBrowseContentIsModel();
+        if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_) {
             const bool preserveHidden = settings_.toolbarAutoHideEnabled &&
                 (startupToolbarPreferencePending_ ? !settings_.toolbarShowOnStartup
                                                   : toolbarAutoHideTarget_ >= 0.5f);
@@ -19768,7 +19813,7 @@ void RefreshUiFeedbackTicker() {
                 toolbarRevealBlockedUntilZoneExit_ = true;
             }
         }
-        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+        if (pinnedAdvanced && !advancedPreviewToolbarHeldHidden_) {
             toolbarHoldHiddenAfterContentTypeChange_ = false;
         }
         const bool startupToolbarWaitingForFirstImage = startupToolbarPreferencePending_ &&
@@ -19801,7 +19846,7 @@ void RefreshUiFeedbackTicker() {
                 SetToolbarAutoHideStateImmediate(false, false);
                 toolbarHoldHiddenAfterContentTypeChange_ = false;
             }
-        } else if (isAdvancedContent && advancedPreviewToolbarHeldHidden_) {
+        } else if (pinnedAdvanced && advancedPreviewToolbarHeldHidden_) {
             CancelToolbarAutoHideIdleTimer();
             ensureImmediateVisibility(true);
         } else if (advancedPreviewHost_.AdvancedActive() && normalThumbnailBrowserState_.visible) {
@@ -19810,8 +19855,7 @@ void RefreshUiFeedbackTicker() {
             // even when the user's global toolbar auto-hide preference is off.
             CancelToolbarAutoHideIdleTimer();
             SetToolbarAutoHideTarget(true, true);
-        } else if (isAdvancedContent) {
-            // Realtime 3D and model browsing keep the real HWND toolbar pinned and visible.
+        } else if (pinnedAdvanced) {
             CancelToolbarAutoHideIdleTimer();
             toolbarHoldHiddenAfterContentTypeChange_ = false;
             ensureImmediateVisibility(false);
@@ -19942,7 +19986,7 @@ void RefreshUiFeedbackTicker() {
             SetControlEnabledIfChanged(control, cropControlsActive);
         }
         if (cropAspectButton_) {
-            SetControlTextIfChanged(cropAspectButton_, std::wstring(CropAspectPresetName(cropAspectPreset_)));
+            SetControlTextIfChanged(cropAspectButton_, CropAspectSelectionName());
         }
         UpdateCropDimensionsDisplay();
         SetControlEnabledIfChanged(redactBrushSizeButton_,
@@ -20877,26 +20921,22 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
                     (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
                     const std::uint32_t page = PdfNavigationBasePage();
-                    if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                    if (page < pdfRuntime_.ReadingLastPage()) RequestPdfPage(page + 1u);
                 }
                 return true;
             case kPdfZoomOut:
                 if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(-WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
+                    ZoomPdfByWheel(-WHEEL_DELTA, PdfZoomCursor());
                 }
                 return true;
             case kPdfZoomIn:
                 if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
+                    ZoomPdfByWheel(WHEEL_DELTA, PdfZoomCursor());
                 }
+                return true;
+            case kPdfSpread:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() &&
+                    !pdfRuntime_.PageSelectionActive()) TogglePdfSpread();
                 return true;
             case kPdfFit:
                 if ((notification == BN_CLICKED || notification == BN_DBLCLK) && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
@@ -20924,8 +20964,10 @@ void RefreshUiFeedbackTicker() {
                     StartPdfEntireDocumentOcr();
                 return true;
             case kPdfOcrCurrentPage:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
+                    if (pdfRuntime_.Spread()) ResetPdfZoomToFit();
                     RequestOcrForCurrentImage();
+                }
                 return true;
             case kPdfOcrSelectionBox:
                 if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
@@ -20997,6 +21039,9 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case kButtonPreviewEnvironment:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
+                return true;
+            case kPreviewEnvironmentChoose:
+                ChoosePreviewEnvironmentFile();
                 return true;
             case kButtonPreviewWireframe:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
@@ -21525,6 +21570,11 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             }
+            case kContextModelSmoothShading:
+                if (ModelContextMenuAvailable()) {
+                    ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleSmoothShading);
+                }
+                return true;
             case kContextCopyPath:
                 if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
                 else ShowToast(L"复制路径失败", 900u);
@@ -22910,7 +22960,7 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void DrawToolbarGlyph(HDC dc, UINT id, const RECT& input, COLORREF color, bool /*pressed*/) {
+    bool DrawToolbarGlyph(HDC dc, UINT id, const RECT& input, COLORREF color, bool /*pressed*/) {
         NavigationUiTrace uiTrace(L"DrawToolbarGlyph", navigationActiveSerial_, imageLoad_.CurrentGeneration(), WM_DRAWITEM, id);
         using qiewer::lucide::Icon;
         Icon icon{};
@@ -22920,6 +22970,18 @@ void RefreshUiFeedbackTicker() {
             case kButtonSequence: icon = Icon::Video; break;
             case kButtonAdvancedPreview: icon = Icon::Box; break;
             case kButtonOpen: icon = Icon::FolderOpen; break;
+            case kButtonPreviewExit: icon = Icon::LogOut; break;
+            case kButtonPreviewOpen: icon = Icon::FolderOpen; break;
+            case kButtonPreviewFit: icon = Icon::Maximize; break;
+            case kButtonPreviewReset: icon = Icon::RotateCcw; break;
+            case kButtonPreviewEnvironment: icon = Icon::Earth; break;
+            case kButtonPreviewWireframe: icon = Icon::Grid3x3; break;
+            case kButtonPreviewToggle360: icon = Icon::Orbit; break;
+            case kButtonPreviewSphere: icon = Icon::Globe; break;
+            case kButtonPreviewPlane: icon = Icon::Diamond; break;
+            case kButtonPreviewCube: icon = Icon::Box; break;
+            case kButtonPreviewCylinder: icon = Icon::Cylinder; break;
+            case kButtonPreviewPbrControls: icon = Icon::SlidersHorizontal; break;
             case kButtonThumbnailList: icon = Icon::GalleryHorizontalEnd; break;
             case kCompareLayoutTwoVertical: icon = Icon::Columns2; break;
             case kCompareLayoutTwoHorizontal: icon = Icon::Rows2; break;
@@ -22932,14 +22994,29 @@ void RefreshUiFeedbackTicker() {
             case kButtonNext: icon = Icon::ChevronRight; break;
             case kPdfPreviousPage: icon = Icon::ChevronLeft; break;
             case kPdfNextPage: icon = Icon::ChevronRight; break;
+            case kPdfZoomRatio: icon = Icon::Search; break;
+            case kPdfSpread: icon = Icon::Columns2; break;
+            case kPdfSearch: icon = Icon::FileSearch; break;
+            case kPdfOcr: icon = Icon::ScanText; break;
+            case kPdfExport: icon = Icon::Images; break;
+            case kPdfSelectAll: icon = Icon::ListChecks; break;
+            case kPdfSelectNone: icon = Icon::ListX; break;
+            case kPdfSelectInvert: icon = Icon::ArrowLeftRight; break;
+            case kPdfSelectionCancel: icon = Icon::X; break;
+            case kPdfExportAll: icon = Icon::Download; break;
+            case kPdfExportCustom: icon = Icon::FileDown; break;
+            case kPdfSendPhotoshop: icon = Icon::FolderUp; break;
+            case kPdfSelectionSend: icon = Icon::FileUp; break;
+            case kPdfSearchGo: icon = Icon::Search; break;
+            case kPdfSearchClose: icon = Icon::X; break;
             case kButtonRotateLeft: icon = Icon::RotateCcw; break;
             case kButtonRotateRight: icon = Icon::RotateCw; break;
             case kButtonSequencePlay: icon = sequenceSession_.Playing() ? Icon::Pause : Icon::Play; break;
             case kButtonSequenceLoop: icon = Icon::Repeat; break;
             case kButtonCropAspectMenu: icon = Icon::ChevronDown; break;
-            case kButtonCropAspectLock: icon = cropAspectLock_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
+            case kButtonCropAspectLock: icon = CropAspectIsLocked() ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
             case kButtonRedactFill: icon = Icon::ChevronDown; break;
-            default: return;
+            default: return false;
         }
         const int extent = std::min<int>({Ui(22), input.right - input.left, input.bottom - input.top});
         const int left = (input.left + input.right - extent) / 2;
@@ -22948,6 +23025,7 @@ void RefreshUiFeedbackTicker() {
         std::optional<fasticc::ScopedPerformanceStage> iconTiming;
         if (UiResourceProfilingEnabled()) iconTiming.emplace(fasticc::PerformanceStage::UiLucide);
         qiewer::lucide::Draw(dc, glyph, icon, color);
+        return true;
     }
 
     bool DrawOwnerButton(DRAWITEMSTRUCT* item) {
@@ -22981,7 +23059,7 @@ void RefreshUiFeedbackTicker() {
             (id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown) ||
             (id >= kEditorColorVibrance && id <= kEditorEffectsGrainSize) ||
             (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) ||
-            (id >= kPdfPreviousPage && id <= kPdfExportCustom);
+            (id >= kPdfPreviousPage && id <= kPdfSpread);
         if (!known) return false;
 
         RECT rect = item->rcItem;
@@ -22996,13 +23074,8 @@ void RefreshUiFeedbackTicker() {
         const bool enabled = platformEnabled && !softDisabled;
         const bool pressed = enabled && (item->itemState & ODS_SELECTED) != 0;
         const bool hovered = enabled && hoveredButton_ == item->hwndItem;
-        // PDF keeps the full Chinese action name on the HWND for accessibility
-        // in both layouts. The compact two-row layout is identified from the
-        // actual owner-draw width, so painting does not depend on a caption.
-        const bool compactPdfNavigation =
-            (id == kPdfPreviousPage || id == kPdfNextPage) &&
-            rect.right - rect.left <= Ui(40);
         const bool active =
+            (id == kPdfSpread && pdfRuntime_.Spread()) ||
             (id == kButtonSequence && IsSequenceWorkspace()) ||
             (id == kButtonSequencePlay && sequenceSession_.Playing() && SequenceActive()) ||
             (id == kButtonSequenceLoop && settings_.sequenceAutoLoop && SequenceActive()) ||
@@ -23018,15 +23091,15 @@ void RefreshUiFeedbackTicker() {
             (id == kCompareLayoutTwoHorizontal && compareSession_.Layout() == CompareLayout::TwoHorizontal) ||
             (id == kCompareLayoutThreeColumns && compareSession_.Layout() == CompareLayout::ThreeColumns) ||
             (id == kCompareLayoutFourGrid && compareSession_.Layout() == CompareLayout::FourGrid) ||
-            (id == kButtonCropAspectLock && cropAspectLock_) ||
-            (id == kButtonCropAspectFree && cropAspectPreset_ == CropAspectPreset::Free) ||
-            (id == kButtonCropAspectSquare && cropAspectPreset_ == CropAspectPreset::Square) ||
-            (id == kButtonCropAspectFourThree && cropAspectPreset_ == CropAspectPreset::FourThree) ||
-            (id == kButtonCropAspectThreeTwo && cropAspectPreset_ == CropAspectPreset::ThreeTwo) ||
-            (id == kButtonCropAspectSixteenNine && cropAspectPreset_ == CropAspectPreset::SixteenNine) ||
-            (id == kButtonCropAspectThreeFour && cropAspectPreset_ == CropAspectPreset::ThreeFour) ||
-            (id == kButtonCropAspectTwoThree && cropAspectPreset_ == CropAspectPreset::TwoThree) ||
-            (id == kButtonCropAspectNineSixteen && cropAspectPreset_ == CropAspectPreset::NineSixteen) ||
+            (id == kButtonCropAspectLock && CropAspectIsLocked()) ||
+            (id == kButtonCropAspectFree && CropAspectPresetIsSelected(CropAspectPreset::Free)) ||
+            (id == kButtonCropAspectSquare && CropAspectPresetIsSelected(CropAspectPreset::Square)) ||
+            (id == kButtonCropAspectFourThree && CropAspectPresetIsSelected(CropAspectPreset::FourThree)) ||
+            (id == kButtonCropAspectThreeTwo && CropAspectPresetIsSelected(CropAspectPreset::ThreeTwo)) ||
+            (id == kButtonCropAspectSixteenNine && CropAspectPresetIsSelected(CropAspectPreset::SixteenNine)) ||
+            (id == kButtonCropAspectThreeFour && CropAspectPresetIsSelected(CropAspectPreset::ThreeFour)) ||
+            (id == kButtonCropAspectTwoThree && CropAspectPresetIsSelected(CropAspectPreset::TwoThree)) ||
+            (id == kButtonCropAspectNineSixteen && CropAspectPresetIsSelected(CropAspectPreset::NineSixteen)) ||
             (id == kButtonSplitLong && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage) ||
             (id == kButtonSplitWide && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::WideImage) ||
             (id == kButtonSplitGrid && IsSplitMode() && splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid) ||
@@ -23490,14 +23563,17 @@ void RefreshUiFeedbackTicker() {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             RECT arrowRect{rect.right - Ui(17), rect.top, rect.right - Ui(1), rect.bottom};
             DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
-        } else if (compactPdfNavigation) {
-            DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
-        } else if (id == kButtonModeGuidanceHelp || id == kButtonOperations || id == kButtonAutoOptimize) {
-            // Preserve the native accessible name while painting the Lucide icon.
-            DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
-        } else if (caption[0] == L'\0') {
-            DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
-        } else {
+        } else if (id == kPdfZoomRatio) {
+            SIZE valueSize{};
+            GetTextExtentPoint32W(item->hDC, caption, lstrlenW(caption), &valueSize);
+            const int iconSize = Ui(18);
+            const int contentWidth = iconSize + Ui(4) + valueSize.cx;
+            const int left = rect.left + (rect.right - rect.left - contentWidth) / 2;
+            const RECT glyph{left, rect.top, left + iconSize, rect.bottom};
+            DrawToolbarGlyph(item->hDC, id, glyph, text, pressed);
+            RECT valueRect{glyph.right + Ui(4), rect.top, rect.right, rect.bottom};
+            DrawTextW(item->hDC, caption, -1, &valueRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        } else if (!DrawToolbarGlyph(item->hDC, id, rect, text, pressed)) {
             RECT textRect = rect;
             // Keep text geometrically centered; do not apply the traditional
             // one-pixel pressed offset, which made 取消/确认 look misaligned.
@@ -25266,6 +25342,25 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(background);
     }
 
+    bool CompressionSaveRequestsRecycle(const std::wstring& source, const std::wstring& target) const {
+        return !SamePath(source, target) && settings_.replaceSourceAfterFormatChange;
+    }
+
+    struct CompressionSavePresentation {
+        const wchar_t* button;
+        const wchar_t* detail;
+    };
+
+    CompressionSavePresentation CurrentCompressionSavePresentation() const {
+        if (compression_.finalPath.empty()) return {L"保存新文件", L"原图保留"};
+        if (SamePath(compression_.sourcePath, compression_.finalPath))
+            return {L"替换原图", L"替换原图（可撤销）"};
+        if (CompressionSaveRequestsRecycle(compression_.sourcePath, compression_.finalPath) &&
+            fasticc::OperationGate::NativeRecycleAvailable())
+            return {L"保存并回收原图", L"新文件保存成功后回收原图"};
+        return {L"保存新文件", L"保存新文件并保留原图"};
+    }
+
     void DrawCompressionSummary() {
         if (!renderTarget_ || workspaceMode_ != WorkspaceMode::CompressionCompare ||
             compression_.sourceBytes == 0u || compression_.candidateBytes == 0u || !timelineTextFormat_) return;
@@ -25275,15 +25370,14 @@ void RefreshUiFeedbackTicker() {
             summary += L"\n输出 " + std::to_wstring(compression_.outputWidth) + L" × " +
                 std::to_wstring(compression_.outputHeight);
         }
-        summary += SamePath(compression_.sourcePath, compression_.finalPath)
-            ? L"\n保存覆盖原图（可撤销）；创建副本保留原图"
-            : (settings_.replaceSourceAfterFormatChange && fasticc::OperationGate::NativeRecycleAvailable()
-                ? L"\n保存发布新格式并回收原图；创建副本保留原图"
-                : L"\n保存发布新格式并保留原图；创建副本保留原图");
+        summary += L"\n";
+        summary += CurrentCompressionSavePresentation().detail;
+        const std::wstring targetName = std::filesystem::path(compression_.finalPath).filename().wstring();
+        const float targetRowHeight = targetName.empty() ? 0.0f : UiF(22.0f);
         const RECT viewport = ImageViewportRect();
         const float width = std::min(UiF(360.0f),
             std::max(UiF(100.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f)));
-        const float height = UiF(compression_.outputWidth && compression_.outputHeight ? 70.0f : 54.0f);
+        const float height = UiF(compression_.outputWidth && compression_.outputHeight ? 70.0f : 54.0f) + targetRowHeight;
         // Role badges occupy the first row. A centered summary in that same row
         // painted over the right-hand "压缩结果" badge after it was drawn.
         const float top = static_cast<float>(viewport.top) + UiF(44.0f);
@@ -25298,9 +25392,13 @@ void RefreshUiFeedbackTicker() {
             D2D1::RoundedRect(box, UiF(6.0f), UiF(6.0f)), background);
         timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        if (textBrush) renderTarget_->DrawTextW(
-            summary.c_str(), static_cast<UINT32>(summary.size()), timelineTextFormat_,
-            box, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (textBrush) {
+            const float targetRowTop = box.bottom - targetRowHeight;
+            renderTarget_->DrawTextW(summary.c_str(), static_cast<UINT32>(summary.size()), timelineTextFormat_,
+                D2D1::RectF(box.left, box.top, box.right, targetRowTop), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (!targetName.empty()) DrawThumbnailAddressText(L"目标文件  " + targetName,
+                D2D1::RectF(box.left + UiF(10.0f), targetRowTop, box.right - UiF(10.0f), box.bottom), textBrush);
+        }
         SafeRelease(textBrush);
         SafeRelease(background);
     }
@@ -26266,10 +26364,7 @@ void RefreshUiFeedbackTicker() {
         HideThumbnailSearchEdit();
         if (advancedPreviewHost_.AdvancedActive()) {
             advancedPreviewHost_.RefreshSurfaceVisibility();
-            // Thumbnail mode is the only state allowed to collapse the 3D toolbar.
-            // Restore real native controls atomically when its close transaction is
-            // fully committed; never leave a bitmap snapshot standing in for them.
-            RevealToolbarForAdvancedPreview();
+            RevealToolbarForAdvancedPreview(CurrentBrowseContentIsModel());
         }
         // The close animation can finish from the UI ticker with invalidate
         // false. Native edit controls were disabled for thumbnail mode and
@@ -26425,25 +26520,23 @@ void RefreshUiFeedbackTicker() {
     };
 
     float ThumbnailSidebarVisibilityProgress() const noexcept {
-        const float target = fileDetailsHidden_ ? 0.0f : 1.0f;
+        const float target = settings_.thumbnailSidebarExpanded ? 1.0f : 0.0f;
         if (!thumbnailSidebarAnimationActive_ || thumbnailSidebarAnimationStartedAt_ == 0u || !settings_.uiAnimations) return target;
         const ULONGLONG elapsed = GetTickCount64() - thumbnailSidebarAnimationStartedAt_;
         const float t = std::clamp(static_cast<float>(elapsed) / static_cast<float>(kThumbnailSidebarTransitionDurationMs), 0.0f, 1.0f);
         return thumbnailSidebarAnimationFrom_ + (target - thumbnailSidebarAnimationFrom_) * EaseOutCubic(t);
     }
 
-    void SetFileDetailsAndThumbnailSidebarHidden(bool hidden) {
-        if (fileDetailsHidden_ == hidden && !thumbnailSidebarAnimationActive_) return;
+    void SetThumbnailSidebarExpanded(bool expanded) {
+        if (settings_.thumbnailSidebarExpanded == expanded) return;
         const float current = ThumbnailSidebarVisibilityProgress();
-        fileDetailsHidden_ = hidden;
-        settings_.fileDetailsHidden = hidden;
-        settings_.thumbnailSidebarExpanded = !hidden; // legacy setting remains synchronized, never authoritative.
+        settings_.thumbnailSidebarExpanded = expanded;
         if (settings_.uiAnimations) {
             thumbnailSidebarAnimationFrom_ = current;
             thumbnailSidebarAnimationStartedAt_ = GetTickCount64();
             thumbnailSidebarAnimationActive_ = true;
         } else {
-            thumbnailSidebarAnimationFrom_ = hidden ? 0.0f : 1.0f;
+            thumbnailSidebarAnimationFrom_ = expanded ? 1.0f : 0.0f;
             thumbnailSidebarAnimationStartedAt_ = 0u;
             thumbnailSidebarAnimationActive_ = false;
         }
@@ -27181,7 +27274,7 @@ void RefreshUiFeedbackTicker() {
 
     void ToggleThumbnailSidebar() {
         if (!ViewportThumbnailBrowserActive()) return;
-        SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);
+        SetThumbnailSidebarExpanded(!settings_.thumbnailSidebarExpanded);
     }
 
     int ThumbnailActiveFilterCount() const noexcept {
@@ -27995,7 +28088,7 @@ void RefreshUiFeedbackTicker() {
         if (!IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y))) return std::nullopt;
         const float row = UiF(26.0f);
         float cursor = chrome.sidebar.top + UiF(8.0f);
-        cursor += row; // 收藏夹 heading
+        cursor += row; // Pinned folders heading
         const auto sectionLimit = ThumbnailSidebarListRowLimit();
         const auto favorites = ThumbnailSidebarFavoriteRows(sectionLimit);
         for (const auto& path : favorites) {
@@ -28849,11 +28942,11 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.sidebarToggle,UiF(8),UiF(8)),toggleFill);
         }
         if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.sidebarToggle,UiF(8),UiF(8)),border,UiF(1));
-        DrawThumbnailText(fileDetailsHidden_?L"›":L"‹",chrome.sidebarToggle,muted,DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawThumbnailText(settings_.thumbnailSidebarExpanded ? L"‹" : L"›",chrome.sidebarToggle,muted,DWRITE_TEXT_ALIGNMENT_CENTER);
 
         if(sidebarProgress>0.35f && chrome.sidebar.right-chrome.sidebar.left>UiF(140.0f)) {
             float cursor=chrome.sidebar.top+UiF(8.0f); const float row=UiF(26.0f);
-            DrawThumbnailText(L"收藏夹",D2D1::RectF(chrome.sidebar.left+UiF(14),cursor,chrome.sidebar.right-UiF(12),cursor+row),muted);
+            DrawThumbnailText(L"常用文件夹",D2D1::RectF(chrome.sidebar.left+UiF(14),cursor,chrome.sidebar.right-UiF(12),cursor+row),muted);
             cursor+=row;
             const auto sectionLimit=ThumbnailSidebarListRowLimit();
             const auto favoriteRows=ThumbnailSidebarFavoriteRows(sectionLimit);
@@ -29466,7 +29559,9 @@ void RefreshUiFeedbackTicker() {
 
     void DrawCurrentModelStaticPlaceholder() {
         if (!renderTarget_ || !modelStaticPreviewActive_ || !CurrentBrowseContentIsModel()) return;
-        const RECT viewport = ImageViewportRect();
+        // The loading canvas extends behind the floating toolbar, just like a
+        // complete image. A Fit-safe rectangle would expose the black backdrop.
+        const RECT viewport = ImageCanvasRect();
         const D2D1_RECT_F rect = D2D1::RectF(
             static_cast<float>(viewport.left), static_cast<float>(viewport.top),
             static_cast<float>(viewport.right), static_cast<float>(viewport.bottom));
@@ -29697,8 +29792,8 @@ void RefreshUiFeedbackTicker() {
             if (!hit) return true;
             thumbnailSidebarContextPath_ = hit->path;
             std::vector<ContextPopupItem> items;
-            if (ThumbnailFolderIsFavorite(hit->path)) items.push_back({kThumbnailContextUnpinFolder, L"从收藏夹取消固定", true, false});
-            else items.push_back({kThumbnailContextPinFolder, L"固定到收藏夹", true, false});
+            if (ThumbnailFolderIsFavorite(hit->path)) items.push_back({kThumbnailContextUnpinFolder, L"从常用文件夹取消固定", true, false});
+            else items.push_back({kThumbnailContextPinFolder, L"固定到常用文件夹", true, false});
             ShowRoundedContextPopup(std::move(items), screenX, screenY);
             return true;
         }
@@ -30328,7 +30423,7 @@ void RefreshUiFeedbackTicker() {
             !IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y))) return std::nullopt;
         const float row = compact ? UiF(23.0f) : UiF(26.0f);
         float cursor = chrome.sidebar.top + UiF(6.0f);
-        cursor += row; // 收藏夹 heading
+        cursor += row; // Pinned folders heading
         const float infoCardHeight = ThumbnailSidebarInfoCardHeightForLayout(chrome, compact, infoPath);
         const std::size_t sectionLimit = ThumbnailSidebarFavoriteRowLimitForLayout(
             chrome, compact, infoCardHeight);
@@ -30457,12 +30552,12 @@ void RefreshUiFeedbackTicker() {
             ? static_cast<ID2D1Brush*>(buttonHover) : static_cast<ID2D1Brush*>(buttonBg);
         if (toggleFill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.sidebarToggle,UiF(7),UiF(7)),toggleFill);
         if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.sidebarToggle,UiF(7),UiF(7)),border,UiF(1));
-        DrawThumbnailText(fileDetailsHidden_?L"›":L"‹",chrome.sidebarToggle,muted,DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawThumbnailText(settings_.thumbnailSidebarExpanded ? L"‹" : L"›",chrome.sidebarToggle,muted,DWRITE_TEXT_ALIGNMENT_CENTER);
 
         if (sidebarProgress > 0.35f && chrome.sidebar.right - chrome.sidebar.left > UiF(140.0f)) {
             const float row = UiF(23.0f);
             float cursor = chrome.sidebar.top + UiF(6.0f);
-            DrawThumbnailText(L"收藏夹",D2D1::RectF(chrome.sidebar.left+UiF(10),cursor,chrome.sidebar.right-UiF(8),cursor+row),muted);
+            DrawThumbnailText(L"常用文件夹",D2D1::RectF(chrome.sidebar.left+UiF(10),cursor,chrome.sidebar.right-UiF(8),cursor+row),muted);
             cursor += row;
             std::wstring infoPath;
             const std::size_t storageIndex=CompareStorageIndexForPane(pane);
@@ -30791,8 +30886,8 @@ void RefreshUiFeedbackTicker() {
             if(!hit) return true;
             thumbnailSidebarContextPath_=hit->path;
             std::vector<ContextPopupItem> items;
-            if(ThumbnailFolderIsFavorite(hit->path)) items.push_back({kThumbnailContextUnpinFolder,L"从收藏夹取消固定",true,false});
-            else items.push_back({kThumbnailContextPinFolder,L"固定到收藏夹",true,false});
+            if(ThumbnailFolderIsFavorite(hit->path)) items.push_back({kThumbnailContextUnpinFolder,L"从常用文件夹取消固定",true,false});
+            else items.push_back({kThumbnailContextPinFolder,L"固定到常用文件夹",true,false});
             ShowRoundedContextPopup(std::move(items),screenX,screenY);
             return true;
         }
@@ -31616,6 +31711,8 @@ void RefreshUiFeedbackTicker() {
         if (UiResourceProfilingEnabled()) infoTiming.emplace(fasticc::PerformanceStage::UiImageInfo);
         currentImageInfoHitRect_ = D2D1::RectF();
         currentImageFormatBadgeRect_ = D2D1::RectF();
+        const bool modelActive = CurrentBrowseContentIsModel() &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
         if (fileDetailsHidden_) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         if (!renderTarget_ || !imageInfoTextFormat_ ||
             workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
@@ -31644,7 +31741,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (infoOpacity <= 0.001f) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         const bool retainedDuringNavigation = navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty();
-        if (!currentImage_ && !retainedDuringNavigation) { SyncAdvancedPreviewToolbarOcclusion(); return; }
+        if (!modelActive && !currentImage_ && !retainedDuringNavigation) { SyncAdvancedPreviewToolbarOcclusion(); return; }
 
         const std::wstring path = CurrentSourcePath();
         const bool transientSource = path.empty() && !transientSourceDisplayName_.empty();
@@ -31657,7 +31754,20 @@ void RefreshUiFeedbackTicker() {
         std::wstring expandedText;
         float expansionProgress = 0.0f;
         std::wstring formatLabel;
-        if (sourceMatchesImage && currentImage_) {
+        if (modelActive) {
+            const auto info = advancedPreviewHost_.CurrentModelInfo();
+            wchar_t focal[32]{};
+            swprintf_s(focal, L"%.1f mm", static_cast<double>(info.focalLengthMm));
+            text = std::wstring(L"焦距 ") + focal;
+            const auto appendFaces = [&](std::uint64_t count, const wchar_t* label) {
+                if (count != 0u) text += L"  ·  " + std::to_wstring(count) + label;
+            };
+            appendFaces(info.sourceFaces.triangles, L" 三角面");
+            appendFaces(info.sourceFaces.quads, L" 四边面");
+            appendFaces(info.sourceFaces.ngons, L" 多边面");
+            text += L"  ·  " + FormatFileSizeWithUnknown(info.sourceBytes, info.sourceBytes != 0u);
+            formatLabel = DisplayFormatName(path);
+        } else if (sourceMatchesImage && currentImage_) {
             if (!transientSource && !SamePath(path, currentSourceInfoPath_)) {
                 RefreshCurrentImageFileInfo();
             }
@@ -31830,9 +31940,11 @@ void RefreshUiFeedbackTicker() {
         SyncAdvancedPreviewToolbarOcclusion();
 
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.42f * infoOpacity));
+            modelActive ? D2D1::ColorF(0.15f, 0.15f, 0.17f, 0.95f * infoOpacity)
+                        : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.42f * infoOpacity));
         ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * infoOpacity));
+            modelActive ? D2D1::ColorF(0.95f, 0.95f, 0.96f, infoOpacity)
+                        : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * infoOpacity));
         ID2D1SolidColorBrush* formatBackgroundBrush = GetCachedSolidColorBrush(
             formatButtonEnabled && rawJpegFormatButtonHovered_
                 ? D2D1::ColorF(1.0f, 0.46f, 0.10f, 1.0f)
@@ -31959,6 +32071,9 @@ void RefreshUiFeedbackTicker() {
                 DrawCompareView();
             } else if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) {
                 DrawPdfPageSelection();
+            } else if (pdfRuntime_.DocumentActive() && bitmap_ && currentImage_ &&
+                (pdfRuntime_.Spread() || PdfContinuousView())) {
+                DrawPdfReadingPages();
             } else if (workspaceMode_ == WorkspaceMode::Normal && normalThumbnailBrowserState_.visible) {
                 DrawNormalThumbnailBrowser();
             } else if (workspaceMode_ == WorkspaceMode::Normal && modelStaticPreviewActive_ && !bitmap_) {
@@ -32247,6 +32362,7 @@ void RefreshUiFeedbackTicker() {
                     PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
             }
             if (hr == D2DERR_RECREATE_TARGET) {
+                pdfNeighborTextures_ = {};
                 for (auto& item : runningImagePanelWindows_) item.previewBitmap.reset();
                 StopTemporaryGroupAnimation();
                 StopTemporaryGroupGapAnimation();
@@ -32979,6 +33095,10 @@ void RefreshUiFeedbackTicker() {
             if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
             if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
             hint += L"\nEsc 退出对比";
+        } else if (CurrentBrowseContentIsModel() ||
+                   advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+            title = L"3D 模型";
+            hint = L"左键拖动旋转；中键拖动平移\n滚轮推拉镜头；Ctrl + 滚轮调整焦距\nR 复位视角和焦距；H 显示或隐藏文件信息";
         } else if (SequenceActive() || IsSequenceWorkspace()) {
             title = L"序列帧";
             hint = L"键盘：Space 播放/暂停；Home/End 首/末帧\n工具栏调整 FPS 或打开文件";
@@ -34333,8 +34453,12 @@ void RefreshUiFeedbackTicker() {
     void ToggleDetailsPresentationFallback() {
         if (fileDetailsToggleKeyDown_) return;
         fileDetailsToggleKeyDown_ = true;
-        SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);
+        fileDetailsHidden_ = !fileDetailsHidden_;
+        settings_.fileDetailsHidden = fileDetailsHidden_;
+        QueueSettingsSave();
         UpdateTitle();
+        InvalidateCurrentImageInfoArea();
+        InvalidateImageViewport();
     }
 
     void ExecuteShortcutAction(fasticc::ShortcutAction action, WPARAM key) {
@@ -34374,11 +34498,11 @@ void RefreshUiFeedbackTicker() {
             if (action == Action::Previous || action == Action::Next) {
                 const auto page = PdfNavigationBasePage();
                 if (action == Action::Previous && page > 0u) RequestPdfPage(page - 1u);
-                if (action == Action::Next && page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                if (action == Action::Next && page < pdfRuntime_.ReadingLastPage()) RequestPdfPage(page + 1u);
                 return true;
             }
             if (action == Action::Fit) { ResetPdfZoomToFit(); return true; }
-            if (action == Action::Actual) { pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(1.0f); }
+            if (action == Action::Actual) { ZoomPdfToActual(PdfZoomCursor()); return true; }
         } else if (context == fasticc::ShortcutContext::Compare) {
             if (action == Action::Fit) {
                 HideToolbarForViewportTransform();
@@ -34715,23 +34839,11 @@ void RefreshUiFeedbackTicker() {
         if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
             if (ShortcutMatches(settings_.shortcutFit, key)) { ResetPdfZoomToFit(); return; }
             if (key == VK_ADD || key == VK_OEM_PLUS) {
-                if (currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
+                ZoomPdfByWheel(WHEEL_DELTA, ViewportCenterPoint());
                 return;
             }
             if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                if (currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(-WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
+                ZoomPdfByWheel(-WHEEL_DELTA, ViewportCenterPoint());
                 return;
             }
             if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
@@ -34762,19 +34874,19 @@ void RefreshUiFeedbackTicker() {
         }
         if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) {
             const std::uint32_t page = PdfNavigationBasePage();
-            if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u); return;
+            if (page < pdfRuntime_.ReadingLastPage()) RequestPdfPage(page + 1u); return;
         }
         if (key == VK_HOME) { RequestPdfPage(0u); return; }
-        if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
+        if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.ReadingLastPage()); return; }
         if (ShortcutMatches(settings_.shortcutFit, key)) {
-            pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
+            ResetPdfZoomToFit(); return;
         }
         if (key == VK_ADD || key == VK_OEM_PLUS) {
-            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            ZoomPdfByWheel(WHEEL_DELTA, PdfZoomCursor());
             return;
         }
         if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            ZoomPdfByWheel(-WHEEL_DELTA, PdfZoomCursor());
             return;
         }
         if (control && key == 'F') { BeginPdfTextSearch(); return; }
@@ -34795,6 +34907,8 @@ void RefreshUiFeedbackTicker() {
             else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
             else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
+            else if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Model3D) ==
+                     fasticc::ShortcutAction::ToggleFileDetails) ToggleDetailsPresentationFallback();
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
         }
@@ -35285,6 +35399,9 @@ void RefreshUiFeedbackTicker() {
                 ActivateModelRealtimeFromInteraction(std::nullopt, static_cast<float>(-WHEEL_DELTA));
             } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
                 ToggleFullscreen();
+            } else if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Model3D) ==
+                       fasticc::ShortcutAction::ToggleFileDetails) {
+                ToggleDetailsPresentationFallback();
             }
             return;
         }
@@ -36051,6 +36168,8 @@ void RefreshUiFeedbackTicker() {
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
+        pendingModelFocalDelta_ = 0.0f;
+        pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
@@ -38837,7 +38956,7 @@ void RefreshUiFeedbackTicker() {
                          {kPbrPreviewResetState,L"复位 PBR 预览状态",true,false}};
                 break;
             case kPbrMenuEnvironment:
-                items = {{kPbrEnvironmentChoose,L"选择自定义 HDRI…",true,false},
+                items = {{kPreviewEnvironmentChoose,L"选择自定义 HDRI…",true,false},
                          {kPbrEnvironmentBackgroundToggle,L"显示 HDR 背景："+PbrOnOff(s.showEnvironmentBackground),true,false},
                          {kPbrHdrRotationDown,L"HDR 旋转 -15°",true,false},{kPbrHdrRotationUp,L"HDR 旋转 +15°（当前 "+PbrFloat(s.hdrRotationDeg,0)+L"°）",true,false},
                          {kPbrEnvironmentIntensityDown,L"环境强度 -0.1",true,false},{kPbrEnvironmentIntensityUp,L"环境强度 +0.1（当前 "+PbrFloat(s.environmentIntensity,1)+L"）",true,false},
@@ -38897,8 +39016,13 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void ChoosePbrEnvironmentFile() {
-        if (!IsPbrPreviewActive()) return;
+    void ChoosePreviewEnvironmentFile() {
+        using Mode = qiewer::preview::AdvancedPreviewMode;
+        const auto mode = advancedPreviewHost_.ActiveMode();
+        if (mode != Mode::Model3D && !IsPbrPreviewActive()) return;
+        const std::wstring source = CurrentSourcePath();
+        const auto generation = imageLoad_.CurrentGeneration();
+        if (source.empty()) return;
         wchar_t fileBuffer[32768]{};
         OPENFILENAMEW dialog{};
         dialog.lStructSize = sizeof(dialog);
@@ -38906,12 +39030,12 @@ void RefreshUiFeedbackTicker() {
         dialog.lpstrFile = fileBuffer;
         dialog.nMaxFile = static_cast<DWORD>(std::size(fileBuffer));
         dialog.lpstrFilter = L"HDR 环境图 (*.hdr;*.exr;*.pic)\0*.hdr;*.exr;*.pic\0所有文件 (*.*)\0*.*\0\0";
-        dialog.lpstrTitle = L"选择 PBR 环境 HDRI";
-        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        dialog.lpstrTitle = mode == Mode::Model3D ? L"选择 3D 环境贴图" : L"选择 PBR 环境 HDRI";
+        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
         if (!GetOpenFileNameW(&dialog)) return;
-        const std::wstring source = CurrentSourcePath();
-        if (!source.empty()) advancedPreviewHost_.RequestEnvironmentFile(
-            source, fileBuffer, imageLoad_.CurrentGeneration());
+        if (shuttingDown_.load() || generation != imageLoad_.CurrentGeneration() ||
+            mode != advancedPreviewHost_.ActiveMode() || !SamePath(source, CurrentSourcePath())) return;
+        advancedPreviewHost_.RequestEnvironmentFile(source, fileBuffer, generation);
     }
 
     void ChoosePbrCustomBackground() {
@@ -39080,7 +39204,6 @@ void RefreshUiFeedbackTicker() {
             case kPbrScalarMetallicDown: MutatePbrPreview([](auto& s){s.scalarMetallic=std::clamp(s.scalarMetallic-0.05f,0.0f,1.0f);}); return true;
             case kPbrScalarMetallicUp: MutatePbrPreview([](auto& s){s.scalarMetallic=std::clamp(s.scalarMetallic+0.05f,0.0f,1.0f);}); return true;
             case kPbrPreviewResetState: advancedPreviewHost_.ApplyPbrPreviewState(qiewer::preview::pbr::DefaultPreviewState()); return true;
-            case kPbrEnvironmentChoose: ChoosePbrEnvironmentFile(); return true;
             case kPbrHdrRotationDown: MutatePbrPreview([](auto& s){s.hdrRotationDeg-=15.0f;}); return true;
             case kPbrHdrRotationUp: MutatePbrPreview([](auto& s){s.hdrRotationDeg+=15.0f;}); return true;
             case kPbrEnvironmentIntensityDown: MutatePbrPreview([](auto& s){s.environmentIntensity=std::clamp(s.environmentIntensity-0.1f,0.0f,8.0f);}); return true;
@@ -39186,7 +39309,8 @@ void RefreshUiFeedbackTicker() {
         const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
             !IsCompareVisualMode() && !SequenceActive() && !IsChromaMode() &&
             !pdfRuntime_.DocumentActive() &&
-            (currentImage_ || (navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty()));
+            (currentImage_ || advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
+             (navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty()));
         if (metadataEligible) {
             appendOcclusion(currentImageInfoHitRect_, Ui(5));
             appendOcclusion(currentImageFormatBadgeRect_, Ui(5));
@@ -39194,11 +39318,10 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewHost_.SetParentOverlayOcclusions(occlusions);
     }
 
-    void RevealToolbarForAdvancedPreview() {
+    void RevealToolbarForAdvancedPreview(bool animate = false) {
         advancedPreviewToolbarHeldHidden_ = false;
-        // Advanced preview entry is an explicit user action (or the first model gesture).
-        // Reveal its controls immediately and atomically so buttons are interactive from
-        // the first frame without any snapshot hiding or transition collapses.
+        // The model can reveal its existing toolbar snapshot while the worker's
+        // canvas stays visible. Other preview entry points keep immediate controls.
         startupToolbarPreferencePending_ = false;
         toolbarHoldHiddenAfterContentTypeChange_ = false;
         toolbarRevealBlockedUntilZoneExit_ = false;
@@ -39209,8 +39332,8 @@ void RefreshUiFeedbackTicker() {
             toolbarContentTransitionPhase_ = ToolbarContentTransitionPhase::None;
             toolbarContentCollapseGeometryLocked_ = false;
         }
-        SetToolbarAutoHideStateImmediate(false, false);
-        LayoutToolbarButtons();
+        if (animate) SetToolbarAutoHideTarget(false);
+        else SetToolbarAutoHideStateImmediate(false, false);
         UpdateToolbarState();
         InvalidateToolbarPanel();
         SyncAdvancedPreviewToolbarOcclusion();
@@ -39238,6 +39361,24 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool PendingModelOrbitReady() const {
+        return (pendingModelOrbitDx_ != 0.0f || pendingModelOrbitDy_ != 0.0f) &&
+            advancedPreviewHost_.AdvancedActive() &&
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+    }
+
+    void FlushPendingModelOrbit() {
+        if (PendingModelOrbitReady() &&
+            advancedPreviewHost_.SubmitModelOrbit(pendingModelOrbitDx_, pendingModelOrbitDy_)) {
+            pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        }
+    }
+
+    void ServiceModelOrbitFrame() {
+        advancedPreviewHost_.PollModelOrbitFrame();
+        FlushPendingModelOrbit();
+    }
+
     void FinalizeModelRealtimeActivation() {
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
@@ -39251,10 +39392,15 @@ void RefreshUiFeedbackTicker() {
             advancedPreviewHost_.Zoom(pendingModelWheelDelta_);
             pendingModelWheelDelta_ = 0.0f;
         }
-        if (pendingModelOrbitDx_ != 0.0f || pendingModelOrbitDy_ != 0.0f) {
-            advancedPreviewHost_.Orbit(pendingModelOrbitDx_, pendingModelOrbitDy_);
-            pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        if (pendingModelFocalDelta_ != 0.0f) {
+            advancedPreviewHost_.AdjustFocalLength(pendingModelFocalDelta_);
+            pendingModelFocalDelta_ = 0.0f;
         }
+        if (pendingModelPanDx_ != 0.0f || pendingModelPanDy_ != 0.0f) {
+            advancedPreviewHost_.Pan(pendingModelPanDx_, pendingModelPanDy_);
+            pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
+        }
+        FlushPendingModelOrbit();
         if (pendingModelLightOrbitDx_ != 0.0f || pendingModelLightOrbitDy_ != 0.0f) {
             advancedPreviewHost_.OrbitLight(pendingModelLightOrbitDx_, pendingModelLightOrbitDy_);
             pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
@@ -39262,27 +39408,32 @@ void RefreshUiFeedbackTicker() {
         if (pendingModelPreviewCommand_) {
             const auto command = *pendingModelPreviewCommand_;
             pendingModelPreviewCommand_.reset();
-            advancedPreviewHost_.Execute(command);
+            ExecuteAdvancedPreviewCommand(command);
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     bool ActivateModelRealtimeFromInteraction(
         std::optional<qiewer::preview::PreviewCommand> command = std::nullopt,
-        float wheelDelta = 0.0f, bool revealToolbar = true) {
+        float wheelDelta = 0.0f, bool revealToolbar = true, bool focalLength = false) {
         if (workspaceMode_ != WorkspaceMode::Normal || !CurrentBrowseContentIsModel()) return false;
-        if (revealToolbar) RevealToolbarForAdvancedPreview();
-        if (wheelDelta != 0.0f) pendingModelWheelDelta_ += wheelDelta;
+        if (revealToolbar) RevealToolbarForAdvancedPreview(true);
+        if (focalLength) pendingModelFocalDelta_ += wheelDelta;
+        else pendingModelWheelDelta_ += wheelDelta;
         if (command) pendingModelPreviewCommand_ = command;
         if (advancedPreviewHost_.AdvancedActive()) {
-            if (wheelDelta != 0.0f) {
+            if (pendingModelWheelDelta_ != 0.0f) {
                 advancedPreviewHost_.Zoom(pendingModelWheelDelta_);
                 pendingModelWheelDelta_ = 0.0f;
+            }
+            if (pendingModelFocalDelta_ != 0.0f) {
+                advancedPreviewHost_.AdjustFocalLength(pendingModelFocalDelta_);
+                pendingModelFocalDelta_ = 0.0f;
             }
             if (pendingModelPreviewCommand_) {
                 const auto pending = *pendingModelPreviewCommand_;
                 pendingModelPreviewCommand_.reset();
-                advancedPreviewHost_.Execute(pending);
+                ExecuteAdvancedPreviewCommand(pending);
             }
             return true;
         }
@@ -39293,6 +39444,8 @@ void RefreshUiFeedbackTicker() {
         if (!advancedPreviewHost_.EnsureSurface(ImageCanvasRect(), error)) {
             if (!error.empty()) ShowToast(error, 1600u);
             pendingModelWheelDelta_ = 0.0f;
+            pendingModelFocalDelta_ = 0.0f;
+            pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
             pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
             pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
             pendingModelPreviewCommand_.reset();
@@ -39803,6 +39956,14 @@ void RefreshUiFeedbackTicker() {
             pdfScrollIndicatorLastActivityAt_ != 0u;
     }
 
+    bool PdfScrollIndicatorAnimating() const noexcept {
+        if (!settings_.uiAnimations || !PdfScrollIndicatorNeedsTicks()) return false;
+        // The idle hold still needs an expiry tick. Its pixels are static
+        // until the fade starts, so do not repaint it on every tick.
+        return pdfScrollIndicatorStartedAt_ != 0u ||
+            GetTickCount64() - pdfScrollIndicatorLastActivityAt_ > fasticc::kPdfScrollIndicatorHoldMs;
+    }
+
     void UpdatePdfScrollIndicatorFromCursor() {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !hwnd_) {
             pdfScrollIndicatorHovered_ = false;
@@ -39851,7 +40012,7 @@ void RefreshUiFeedbackTicker() {
 
     void StartPdfScrollIndicator(std::uint32_t targetPage) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || pdfRuntime_.Document().PageCount() == 0u) return;
-        const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
+        const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         const float next = fasticc::MapPdfPageToScrubRatio(targetPage, pageCount);
         pdfScrollIndicatorStartPosition_ = PdfScrollIndicatorPosition();
         pdfScrollIndicatorTargetPosition_ = next;
@@ -39869,7 +40030,7 @@ void RefreshUiFeedbackTicker() {
         RECT client{};
         GetClientRect(hwnd_, &client);
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
-        const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
+        const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         if (pageCount == 0u) return;
 
         const float position = pageCount <= 1u ? 0.0f :
@@ -39896,8 +40057,9 @@ void RefreshUiFeedbackTicker() {
                     m.height * 0.5f, m.height * 0.5f), brush);
         }
         if (timelineTextFormat_) {
-            const std::wstring label = std::to_wstring(page + 1u) + L" / " +
-                std::to_wstring(pageCount);
+            std::wstring label = std::to_wstring(page + 1u);
+            if (pdfRuntime_.Spread()) label += L"–" + std::to_wstring(page + 2u);
+            label += L" / " + std::to_wstring(pdfRuntime_.Document().PageCount());
             const float badgeWidth = UiF(112.0f);
             const float badgeHeight = UiF(30.0f);
             const float center = static_cast<float>(client.left) + clientWidth * 0.5f;
@@ -39925,12 +40087,12 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(track);
     }
 
-    bool PdfScrollIndicatorHitTest(int x, int y, bool includeBadge = false) const {
+    bool PdfScrollIndicatorHitTest(int x, int y, bool hoverOnly = false) const {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !hwnd_) return false;
         if (pdfRuntime_.SearchPanelActive() &&
             IsPointInsideRect(PdfSearchPanelRect(), static_cast<float>(x), static_cast<float>(y))) return false;
-        const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
-        if (pageCount == 0u || (!includeBadge && pageCount <= 1u)) return false;
+        const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
+        if (pageCount == 0u || (!hoverOnly && pageCount <= 1u)) return false;
         RECT client{};
         GetClientRect(hwnd_, &client);
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
@@ -39938,15 +40100,14 @@ void RefreshUiFeedbackTicker() {
         const auto m = fasticc::ComputePdfScrollIndicatorMetrics(
             static_cast<float>(client.left), static_cast<float>(client.top), clientWidth,
             pageCount, position, UiF(1.0f));
-        if (!m.canScrub && !includeBadge) return false;
-
-        if (includeBadge) {
-            const float center = static_cast<float>(client.left) + clientWidth * 0.5f;
-            if (static_cast<float>(x) >= center - UiF(56.0f) &&
-                static_cast<float>(x) <= center + UiF(56.0f) &&
-                static_cast<float>(y) >= m.top + UiF(8.0f) &&
-                static_cast<float>(y) <= m.top + UiF(38.0f)) return true;
+        if (hoverOnly) {
+            // The larger press target is convenient for grabbing the thin rail.
+            // Only the rail itself and its immediate edge hold it open at idle.
+            const float pad = UiF(3.0f);
+            return m.railWidth > 0.0f && x >= m.railLeft - pad && x <= m.railRight + pad &&
+                y >= m.top - pad && y <= m.top + m.height + pad;
         }
+        if (!m.canScrub) return false;
 
         const float hitTop = static_cast<float>(client.top);
         const float hitBottom = m.top + m.height + UiF(14.0f);
@@ -39966,7 +40127,7 @@ void RefreshUiFeedbackTicker() {
     void BeginPdfPageScrub(int x, int y) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
             pdfRuntime_.Document().PageCount() <= 1u) return;
-        const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
+        const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
@@ -39996,10 +40157,10 @@ void RefreshUiFeedbackTicker() {
         UpdatePdfPageScrub(x, y);
     }
 
-    void UpdatePdfPageScrub(int x, int /*y*/) {
+    void UpdatePdfPageScrub(int x, int /*y*/, bool requestPreview = true) {
         if (!pdfPageScrubbing_ || !pdfRuntime_.DocumentActive() ||
             pdfRuntime_.Document().PageCount() <= 1u) return;
-        const std::uint32_t pageCount = static_cast<std::uint32_t>(pdfRuntime_.Document().PageCount());
+        const std::uint32_t pageCount = pdfRuntime_.ReadingPositionCount();
         RECT client{};
         GetClientRect(hwnd_, &client);
         const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right - client.left));
@@ -40023,7 +40184,7 @@ void RefreshUiFeedbackTicker() {
         InvalidatePdfScrollIndicator();
         UpdateToolbarState();
 
-        if (pageChanged) {
+        if (pageChanged && requestPreview) {
             const auto openedIdentity = pdfRuntime_.DocumentIdentity();
             const auto currentSnapshot = CachedFolderIdentity(pdfRuntime_.Document().path);
             const bool knownCurrent = SameFileIdentity(currentSnapshot, openedIdentity);
@@ -40031,8 +40192,7 @@ void RefreshUiFeedbackTicker() {
                 auto cached = FindPdfPageCache(targetPage);
                 if (cached && fasticc::PdfSessionRuntime::PageImageMeetsPreview(
                         *cached, PdfNavigationPreviewEdge(), pdfRuntime_.Document().pages[targetPage])) {
-                    pdfRuntime_.CommitCachedPage(targetPage);
-                    DisplayPdfPageImage(cached, false, PdfNavigationPreviewEdge());
+                    DisplayPdfPageImage(cached, false, PdfNavigationPreviewEdge(), {}, targetPage, true);
                     return;
                 }
             }
@@ -40056,6 +40216,7 @@ void RefreshUiFeedbackTicker() {
             RequestPdfPage(finalPage, PdfNavigationPreviewEdge(), false);
         }
 
+        UpdatePdfScrollIndicatorFromCursor();
         pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
         InvalidatePdfScrollIndicator();
         RefreshUiFeedbackTicker();
@@ -40312,6 +40473,7 @@ void RefreshUiFeedbackTicker() {
             ExitPdfPageSelectionImmediate();
         }
         ClearPdfThumbnailCache();
+        pdfNeighborTextures_ = {};
         const auto identity = CachedFolderIdentity(pdfRuntime_.Document().path);
         // Retain only the identity bound to the actual opened page pixels.
         // Unknown current folder state is checked by the next background open.
@@ -40529,6 +40691,7 @@ void RefreshUiFeedbackTicker() {
                 : L"无法读取文档文字内容", 1800u);
             return;
         }
+        if (pdfRuntime_.Spread()) ResetPdfZoomToFit();
         CloseOcrWorkspace(false);
         if (!pdfRuntime_.SearchPanelActive()) {
             pdfRuntime_.SetSearchPanelActive(true);
@@ -40566,30 +40729,38 @@ void RefreshUiFeedbackTicker() {
                 pdfRuntime_.Document().pages[pageIndex])) return;
         const auto cancel = pdfRuntime_.PageCancel();
         const auto session = pdfRuntime_.Session();
+        const auto identity = pdfRuntime_.DocumentIdentity();
         ReapAuxiliaryThreads();
         try {
-            auxiliaryThreads_.emplace_back([this, generation, pageIndex, previewEdge, session, cancel]() {
+            auxiliaryThreads_.emplace_back([this, generation, pageIndex, previewEdge, session, cancel, identity]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
                 const auto finishPrefetch = [this, pageIndex, generation]() {
                     pdfRuntime_.FinishPagePrefetch(pageIndex, generation);
                 };
+                bool cached = false;
                 try {
-                    if (cancel && cancel->load(std::memory_order_relaxed)) {
-                        finishPrefetch();
-                        return;
-                    }
                     std::shared_ptr<DecodedImage> image;
                     std::wstring error;
-                    if (session) {
+                    if (session && !(cancel && cancel->load(std::memory_order_relaxed)) && SameFileIdentity(identity,
+                        QueryFileIdentity(session->Path(), fasticc::FileIdentityQuerySite::DecodeBefore))) {
                         session->RenderPreview(pageIndex, previewEdge, image, error, cancel.get());
-                        if (image && !(cancel && cancel->load(std::memory_order_relaxed)))
+                        if (image && !(cancel && cancel->load(std::memory_order_relaxed)) &&
+                            SameFileIdentity(identity, QueryFileIdentity(
+                                session->Path(), fasticc::FileIdentityQuerySite::DecodeAfter))) {
                             pdfRuntime_.StorePageCache(pageIndex, image, generation);
+                            cached = true;
+                        }
                     }
                 } catch (...) {
                     // Prefetch is opportunistic; foreground navigation owns errors.
                 }
                 finishPrefetch();
+                if (cached || (cancel && cancel->load(std::memory_order_relaxed))) {
+                    // After dropping the reservation, wake the presentation so
+                    // a new foreground token can refill a visible neighbor.
+                    PostMessageW(hwnd_, kMessagePdfReady, cached ? 4u : 5u, static_cast<LPARAM>(generation));
+                }
             });
         } catch (...) {
             pdfRuntime_.FinishPagePrefetch(pageIndex, generation);
@@ -40603,7 +40774,7 @@ void RefreshUiFeedbackTicker() {
         const auto queueIfOther = [&](std::uint32_t page) {
             if (page != pdfRuntime_.PageIndex() && page < pageCount) QueuePdfPagePrefetch(page, previewEdge);
         };
-        if (pageCount <= 8u) {
+        if (pageCount <= 8u && !pdfRuntime_.Spread() && !PdfContinuousView()) {
             // Small documents should feel effectively resident after the first
             // page. Queue every remaining page while idle; foreground navigation
             // is high-priority and cancels these tasks immediately when needed.
@@ -40615,12 +40786,16 @@ void RefreshUiFeedbackTicker() {
         }
         // Large documents stay bounded to a short read-ahead window.
         if (pdfRuntime_.PageIndex() + 1u < pageCount) queueIfOther(pdfRuntime_.PageIndex() + 1u);
-        if (pdfRuntime_.PageIndex() + 2u < pageCount) queueIfOther(pdfRuntime_.PageIndex() + 2u);
-        if (pdfRuntime_.PageIndex() > 0u) queueIfOther(pdfRuntime_.PageIndex() - 1u);
+        if (!PdfContinuousView() && pdfRuntime_.PageIndex() + 2u < pageCount)
+            queueIfOther(pdfRuntime_.PageIndex() + 2u);
+        if (!pdfRuntime_.Spread() && pdfRuntime_.PageIndex() > 0u)
+            queueIfOther(pdfRuntime_.PageIndex() - 1u);
     }
 
     void DisplayPdfPageImage(const std::shared_ptr<DecodedImage>& image,
-        bool preserveView = false, std::uint32_t previewEdge = 0u) {
+        bool preserveView = false, std::uint32_t previewEdge = 0u,
+        std::optional<fasticc::PdfPagePlacement> placement = {},
+        std::optional<std::uint32_t> requestedPage = {}, bool fromCache = false) {
         if (!image) return;
         const bool profile = fasticc::VerboseDiagnosticsEnabled();
         const auto bitmapStartedAt = profile ? fasticc::QueryPerformanceTicks() : 0;
@@ -40631,15 +40806,24 @@ void RefreshUiFeedbackTicker() {
         // the state change as a flash.
         EnsureRenderTarget();
         ID2D1Bitmap* replacementBitmap = nullptr;
-        const HRESULT bitmapHr = CreateBitmapForImage(*image, &replacementBitmap);
+        const auto prepared = std::find_if(pdfNeighborTextures_.begin(), pdfNeighborTextures_.end(),
+            [&](const auto& texture) { return texture.bitmap && texture.image.lock() == image; });
+        const HRESULT bitmapHr = prepared != pdfNeighborTextures_.end()
+            ? prepared->bitmap.CopyTo(&replacementBitmap) : CreateBitmapForImage(*image, &replacementBitmap);
         const auto bitmapCreatedAt = profile ? fasticc::QueryPerformanceTicks() : 0;
         if (FAILED(bitmapHr) || !replacementBitmap) {
             SafeRelease(replacementBitmap);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+            UpdateToolbarState();
+            InvalidateImageViewport();
             return;
         }
 
+        if (requestedPage) {
+            if (fromCache) pdfRuntime_.CommitCachedPage(*requestedPage);
+            else pdfRuntime_.CommitPageIndex(*requestedPage);
+        }
         StorePdfPageCache(pdfRuntime_.PageIndex(), image);
-        QueuePdfNavigationPrefetch(previewEdge ? previewEdge : PdfNavigationPreviewEdge());
 
         const std::uint32_t oldWidth = currentImage_ ? currentImage_->width : 0u;
         const bool keepRasterView = preserveView && oldWidth > 0u && !pdfRuntime_.Fit() && image->width > 0u;
@@ -40687,11 +40871,13 @@ void RefreshUiFeedbackTicker() {
         bitmap_ = replacementBitmap;
         replacementBitmap = nullptr;
         pdfRuntime_.SetDisplayedPreviewEdge(previewEdge ? previewEdge : std::max(image->width, image->height));
-        if (keepRasterView) {
+        if (placement) {
+            ApplyPdfPagePlacement(*placement);
+        } else if (keepRasterView) {
             fitMode_ = false;
             // Pan is in screen pixels and therefore remains unchanged while the
             // raster scale is converted above.
-            ClampPan();
+            if (!PdfContinuousView()) ClampPan();
         } else if (pdfRuntime_.Fit()) {
             fitMode_ = true; actualZoom_ = 1.0f; zoomTarget_ = 1.0f; pdfRuntime_.SetZoom(1.0f);
             panX_ = panY_ = 0.0f;
@@ -40707,6 +40893,7 @@ void RefreshUiFeedbackTicker() {
             panX_ = panY_ = 0.0f;
             zoomAnchorImage_ = D2D1::Point2F();
             zoomAnchorScreen_ = D2D1::Point2F();
+            if (actualZoom_ <= FitScale()) SetPdfFitTransform();
         }
         if (pdfSearchRecenterPending_) {
             const auto* match = pdfRuntime_.CurrentSearchMatch();
@@ -40732,6 +40919,7 @@ void RefreshUiFeedbackTicker() {
             // the left without moving keyboard focus away from the viewer.
             ocrOverlay_.FocusDocumentPage(pdfRuntime_.PageIndex(), false);
         }
+        QueuePdfNavigationPrefetch(!preserveView && previewEdge ? previewEdge : PdfNavigationPreviewEdge());
         UpdateTitle(); UpdateToolbarState(); InvalidateImageViewport();
     }
 
@@ -40783,16 +40971,20 @@ void RefreshUiFeedbackTicker() {
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::PdfAction, operationGeneration);
         if (completion.queued) {
             const auto request = *completion.queued;
-            RequestPdfPage(request.pageIndex, request.previewEdge, request.preserveView);
+            RequestPdfPage(request.pageIndex, request.previewEdge, request.preserveView, request.placement);
         }
         UpdateToolbarState();
         InvalidateImageViewport();
     }
 
     void RequestPdfPage(std::uint32_t pageIndex, std::uint32_t previewEdge = 2200u,
-        bool preserveView = false) {
+        bool preserveView = false, std::optional<fasticc::PdfPagePlacement> placement = {}) {
         if (!pdfRuntime_.DocumentActive() || pageIndex >= pdfRuntime_.Document().PageCount() || !pdfRuntime_.Session() || shuttingDown_.load()) return;
-        if (!preserveView && pageIndex != pdfRuntime_.PageIndex()) StartPdfScrollIndicator(pageIndex);
+        if (!placement && !preserveView && pdfRuntime_.Spread())
+            pageIndex = std::min(pageIndex, pdfRuntime_.ReadingLastPage());
+        if (!preserveView && !pdfPageScrubbing_ && pageIndex != pdfRuntime_.PageIndex()) {
+            StartPdfScrollIndicator(pageIndex);
+        }
         if (!preserveView && previewEdge == 2200u) previewEdge = PdfNavigationPreviewEdge();
         previewEdge = std::clamp<std::uint32_t>(previewEdge, 512u, 4096u);
         const auto openedIdentity = pdfRuntime_.DocumentIdentity();
@@ -40809,26 +41001,25 @@ void RefreshUiFeedbackTicker() {
             auto cached = FindPdfPageCache(pageIndex);
             if (cached && fasticc::PdfSessionRuntime::PageImageMeetsPreview(*cached, previewEdge,
                     pdfRuntime_.Document().pages[pageIndex])) {
-                pdfRuntime_.CommitCachedPage(pageIndex);
-                DisplayPdfPageImage(cached, preserveView, previewEdge);
+                DisplayPdfPageImage(cached, preserveView, previewEdge, placement, pageIndex, true);
                 return;
             }
         }
 
         if (pdfRuntime_.PageBusy()) {
-            pdfRuntime_.QueuePageRequest(PdfPageRequestState{pageIndex, previewEdge, preserveView});
+            pdfRuntime_.QueuePageRequest(PdfPageRequestState{pageIndex, previewEdge, preserveView, placement});
             BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, pdfRuntime_.Generation(), L"正在切换到 PDF 第 " + std::to_wstring(pageIndex + 1u) + L" 页…");
             UpdateToolbarState();
             return;
         }
-        if (knownCurrent && pageIndex == pdfRuntime_.PageIndex() && currentImage_ && bitmap_ && !preserveView &&
+        if (!placement && knownCurrent && pageIndex == pdfRuntime_.PageIndex() && currentImage_ && bitmap_ && !preserveView &&
                 fasticc::PdfSessionRuntime::PageImageMeetsPreview(*currentImage_, previewEdge,
                     pdfRuntime_.Document().pages[pageIndex])) return;
         if (knownCurrent && pageIndex == pdfRuntime_.PageIndex() && preserveView && previewEdge <= pdfRuntime_.DisplayedPreviewEdge()) return;
         if (!ArmOwnerCompletionTimer()) return;
         // Adjacent-page prefetch shares the previous page token. Cancel it before
         // foreground navigation so a speculative render cannot block the requested page.
-        const auto pageWork = pdfRuntime_.BeginPageRequest(pageIndex);
+        const auto pageWork = pdfRuntime_.BeginPageRequest(pageIndex, placement);
         const auto cancel = pageWork.cancel;
         const auto session = pdfRuntime_.Session();
         const std::uint64_t generation = pdfRuntime_.Generation();
@@ -41297,6 +41488,7 @@ void RefreshUiFeedbackTicker() {
 
     void BeginPdfSelectionBoxOcr() {
         if ((!pdfRuntime_.DocumentActive() && !currentImage_) || ocrBusy_) return;
+        if (pdfRuntime_.Spread()) ResetPdfZoomToFit();
         ocrBoxSelectionActive_ = true;
         ocrBoxDragging_ = false;
         ocrBoxStart_ = {};
@@ -41313,6 +41505,7 @@ void RefreshUiFeedbackTicker() {
             if (!reason.empty()) ShowToast(reason);
             return;
         }
+        if (pdfRuntime_.Spread()) ResetPdfZoomToFit();
         CloseOcrWorkspace();
         fasticc::ocr::OcrConfiguration configuration;
         if (!EnsureOcrConfigured(configuration)) return;
@@ -41544,7 +41737,8 @@ void RefreshUiFeedbackTicker() {
                     zoomTarget_ = restoredZoom;
                     panX_ = restoredPanX;
                     panY_ = restoredPanY;
-                    ClampPan();
+                    if (!restoredFit && restoredZoom <= FitScale()) SetPdfFitTransform();
+                    else if (!PdfContinuousView()) ClampPan();
                 }
                 QueuePdfTextDocumentExtraction();
                 LayoutToolbarButtons(); UpdateToolbarState(); return;
@@ -41566,12 +41760,12 @@ void RefreshUiFeedbackTicker() {
                 const auto completion = pdfRuntime_.FinishPageRequest(result->pageIndex);
                 if (completion.queued) {
                     const PdfPageRequestState queued = *completion.queued;
-                    RequestPdfPage(queued.pageIndex, queued.previewEdge, queued.preserveView);
+                    RequestPdfPage(queued.pageIndex, queued.previewEdge, queued.preserveView, queued.placement);
                     return;
                 }
                 if (completion.expected && result->image && !result->cancelled) {
-                    pdfRuntime_.CommitPageIndex(result->pageIndex);
-                    DisplayPdfPageImage(result->image, result->preserveView, result->previewEdge);
+                    DisplayPdfPageImage(result->image, result->preserveView, result->previewEdge,
+                        completion.placement, result->pageIndex);
                 } else {
                     CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
                     if (completion.expected && !result->cancelled && !result->error.empty()) ShowToast(result->error, 1800u);
@@ -41680,6 +41874,8 @@ void RefreshUiFeedbackTicker() {
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
+        pendingModelFocalDelta_ = 0.0f;
+        pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
@@ -41731,15 +41927,26 @@ void RefreshUiFeedbackTicker() {
             ExitAdvancedPreview();
             return;
         }
+        FlushPendingModelOrbit();
         if (command == qiewer::preview::PreviewCommand::ToggleEnvironment) {
             if (!advancedPreviewHost_.HasEnvironment()) {
                 const std::wstring path = CurrentSourcePath();
-                if (!path.empty()) advancedPreviewHost_.RequestEnvironment(
-                    path, imageLoad_.CurrentGeneration());
+                if (!path.empty()) {
+                    fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT", L"event=lookup");
+                    advancedPreviewHost_.RequestEnvironment(path, imageLoad_.CurrentGeneration());
+                }
                 return;
             }
         }
         const auto effect = advancedPreviewHost_.Execute(command);
+        if (command == qiewer::preview::PreviewCommand::ToggleSmoothShading) {
+            if (effect.redraw) RefreshUiFeedbackTicker();
+            else ShowToast(L"暂时无法切换平滑着色，请重试");
+        }
+        if (command == qiewer::preview::PreviewCommand::ToggleEnvironment) {
+            fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT",
+                effect.redraw ? L"event=toggle-submitted" : L"event=toggle-unavailable");
+        }
         if (effect.redraw) InvalidateImageViewport();
     }
 
@@ -41952,6 +42159,13 @@ void RefreshUiFeedbackTicker() {
                 if (!success || !applied) {
                     modelRealtimeActivationPending_ = false;
                     modelRealtimeRequestIssued_ = false;
+                    pendingModelFocalDelta_ = 0.0f;
+                    pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
+                    pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+                    if (advancedPreviewMiddlePan_) {
+                        CancelPointerInteraction();
+                        EndPointerInteraction();
+                    }
                     if (requestedMode == qiewer::preview::AdvancedPreviewMode::Hdr360 &&
                         HasExtension(path, {L".exr", L".hdr", L".pic"})) {
                         // A driver/decoder failure must not leave EXR/HDR black.
@@ -41970,7 +42184,21 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Environment) {
-            if ((!success || !applied) && !error.empty()) ShowToast(error, 1600u);
+            fasticc::AppendDiagnosticLog(L"MODEL_ENVIRONMENT",
+                std::wstring(completion->nearbyEnvironment ? L"event=nearby" : L"event=selected") +
+                    (success && applied ? L" result=applied" : L" result=failed"));
+            if (!success || !applied) {
+                if (requestedMode == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                    if (!success && completion->nearbyEnvironment) {
+                        ChoosePreviewEnvironmentFile();
+                    } else {
+                        const std::wstring message = error.empty() ? L"无法应用环境图。" : error;
+                        MessageBoxW(hwnd_, message.c_str(), L"3D 环境光", MB_OK | MB_ICONINFORMATION);
+                    }
+                } else if (!error.empty()) {
+                    ShowToast(error, 1600u);
+                }
+            }
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Export) {
             ShowToast(success && applied ? L"PBR 导出完成" : (error.empty() ? L"PBR 导出失败" : error), 1800u);
         }
@@ -42217,6 +42445,8 @@ void RefreshUiFeedbackTicker() {
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
+        pendingModelFocalDelta_ = 0.0f;
+        pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
@@ -42371,6 +42601,10 @@ void RefreshUiFeedbackTicker() {
             if (directStartupModel) {
                 startupDirectModelEntryPending_ = false;
                 startupDirectModelPath_.clear();
+                if (settings_.toolbarAutoHideEnabled && !settings_.toolbarShowOnStartup) {
+                    toolbarRevealBlockedUntilZoneExit_ = true;
+                    SetToolbarAutoHideStateImmediate(true, false);
+                }
                 currentImage_.reset();
                 currentImageMatchesSource_ = false;
                 ReleaseCurrentImagePresentation();
@@ -44578,6 +44812,10 @@ void RefreshUiFeedbackTicker() {
         browseWheelZoomGroupLastInputAt_ = 0u;
     }
 
+    static float WheelZoomFactor(short wheelDelta) {
+        return std::pow(1.17f, static_cast<float>(wheelDelta) / WHEEL_DELTA);
+    }
+
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen, bool retainBrowseWheelAnchor = false) {
         if (CaptureControlledInputAction(L"Zoom")) return;
         if (wheelDelta == 0) return;
@@ -44624,10 +44862,9 @@ void RefreshUiFeedbackTicker() {
         }
 
         const float base = zoomAnimating_ ? zoomTarget_ : actualZoom_;
-        const float wheelNotches = static_cast<float>(wheelDelta) / static_cast<float>(WHEEL_DELTA);
         // One wheel notch is about 17% now: roughly 30% stronger than the previous step.
-        const float factor = std::pow(1.17f, wheelNotches);
-        zoomTarget_ = std::clamp(base * factor, 0.01f, 64.0f);
+        const float minimum = pdfRuntime_.DocumentActive() ? FitScale() : 0.01f;
+        zoomTarget_ = std::clamp(base * WheelZoomFactor(wheelDelta), minimum, std::max(minimum, 64.0f));
         if (zoomAnimating_ || continuingBrowseWheelGroup) {
             ArmZoomDetailDebounce(70u);
         } else {
@@ -45907,9 +46144,12 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
                 advancedPreviewOrbiting_ = false;
                 advancedPreviewLightOrbiting_ = false;
+                modelRightClickPending_ = false;
+                pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
                 break;
             case fasticc::PointerInteractionOwner::AdvancedPreviewPan:
                 advancedPreviewPanning_ = false;
+                advancedPreviewMiddlePan_ = false;
                 break;
             case fasticc::PointerInteractionOwner::CompareCurtain:
                 compareCurtainDragging_ = false;
@@ -46012,6 +46252,14 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                if (modelRightClickPending_) {
+                    if (std::abs(x - advancedPreviewLastPoint_.x) < std::max(1, GetSystemMetrics(SM_CXDRAG)) &&
+                        std::abs(y - advancedPreviewLastPoint_.y) < std::max(1, GetSystemMetrics(SM_CYDRAG))) {
+                        return true;
+                    }
+                    modelRightClickPending_ = false;
+                    if (!advancedPreviewHost_.AdvancedActive()) ActivateModelRealtimeFromInteraction();
+                }
                 if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
                     const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
                     const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
@@ -46030,7 +46278,15 @@ void RefreshUiFeedbackTicker() {
                     const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
                     advancedPreviewLastPoint_ = POINT{x, y};
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
+                        FlushPendingModelOrbit();
                         advancedPreviewHost_.OrbitLight(dx, dy);
+                    } else if (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+                        // Merge motion until the next presentation tick. Rendering
+                        // may wait for the worker, so don't do it per WM_MOUSEMOVE.
+                        const bool alreadyQueued = PendingModelOrbitReady();
+                        pendingModelOrbitDx_ += dx;
+                        pendingModelOrbitDy_ += dy;
+                        if (!alreadyQueued && PendingModelOrbitReady()) RefreshUiFeedbackTicker();
                     } else {
                         advancedPreviewHost_.Orbit(dx, dy);
                     }
@@ -46041,7 +46297,13 @@ void RefreshUiFeedbackTicker() {
                 const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
                 const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
                 advancedPreviewLastPoint_ = POINT{x, y};
-                advancedPreviewHost_.Pan(dx, dy);
+                if (advancedPreviewMiddlePan_ && modelRealtimeActivationPending_ &&
+                    !advancedPreviewHost_.AdvancedActive()) {
+                    pendingModelPanDx_ += dx;
+                    pendingModelPanDy_ += dy;
+                } else {
+                    advancedPreviewHost_.Pan(dx, dy);
+                }
                 return true;
             }
             case fasticc::PointerInteractionOwner::CompareCurtain: {
@@ -46126,6 +46388,11 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const auto owner = pointerInteractionOwner_;
+        if (owner == fasticc::PointerInteractionOwner::AdvancedPreviewOrbit &&
+            CurrentBrowseContentIsModel() &&
+            (x != advancedPreviewLastPoint_.x || y != advancedPreviewLastPoint_.y)) {
+            DispatchPointerInteractionMove(x, y, 0);
+        }
         pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
         switch (owner) {
             case fasticc::PointerInteractionOwner::EditorHistoryDivider:
@@ -46177,6 +46444,7 @@ void RefreshUiFeedbackTicker() {
                 return true;
             }
             case fasticc::PointerInteractionOwner::PdfPageScrub: {
+                UpdatePdfPageScrub(x, y, false);
                 EndPdfPageScrub(true);
                 return true;
             }
@@ -46198,7 +46466,9 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
                 advancedPreviewOrbiting_ = false;
                 advancedPreviewLightOrbiting_ = false;
+                modelRightClickPending_ = false;
                 if (GetCapture() == hwnd_) ReleaseCapture();
+                ScheduleToolbarAutoHideAfterIdle(false);
                 return true;
             }
             case fasticc::PointerInteractionOwner::AdvancedPreviewPan: {
@@ -46279,12 +46549,19 @@ void RefreshUiFeedbackTicker() {
     bool DispatchPointerInteractionRightUp(int x, int y) {
         switch (pointerInteractionOwner_) {
             case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
-            case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                const bool openMenu = std::exchange(modelRightClickPending_, false);
                 advancedPreviewOrbiting_ = false;
                 advancedPreviewLightOrbiting_ = false;
                 advancedPreviewPanning_ = false;
                 EndPointerInteraction();
+                if (openMenu && ModelContextMenuAvailable()) {
+                    POINT screen{x, y};
+                    ClientToScreen(hwnd_, &screen);
+                    ShowModelContextMenu(screen.x, screen.y);
+                }
                 return true;
+            }
             case fasticc::PointerInteractionOwner::RedactRightLoop:
                 EndRedactRightLoopGesture(x, y);
                 suppressNextContextMenu_ = true;
@@ -46550,19 +46827,30 @@ void RefreshUiFeedbackTicker() {
                 return 0.0;
             case CropAspectPreset::Free:
             default:
-                if (cropAspectLock_ && cropHasSelection_) {
-                    const float w = cropRectImage_.right - cropRectImage_.left;
-                    const float h = cropRectImage_.bottom - cropRectImage_.top;
-                    if (w > 0.0f && h > 0.0f) {
-                        return static_cast<double>(w) / static_cast<double>(h);
-                    }
-                }
                 return 0.0;
         }
     }
 
+    bool CropAspectIsLocked() const noexcept {
+        if (const auto* preset = std::get_if<CropAspectPreset>(&cropAspectSelection_)) {
+            return *preset != CropAspectPreset::Free;
+        }
+        return true;
+    }
+
+    bool CropAspectPresetIsSelected(CropAspectPreset preset) const noexcept {
+        const auto* selected = std::get_if<CropAspectPreset>(&cropAspectSelection_);
+        return selected && *selected == preset;
+    }
+
     double ActiveCropAspect() const noexcept {
-        return CropAspectRatio(cropAspectPreset_);
+        if (const auto* preset = std::get_if<CropAspectPreset>(&cropAspectSelection_)) {
+            return CropAspectRatio(*preset);
+        }
+        if (const auto* locked = std::get_if<CropAspectLockedCurrentRatio>(&cropAspectSelection_)) {
+            return std::isfinite(locked->ratio) && locked->ratio > 0.0 ? locked->ratio : 0.0;
+        }
+        return 0.0;
     }
 
     void HandleQuickCropRatioWheel(int delta) {
@@ -46602,7 +46890,8 @@ void RefreshUiFeedbackTicker() {
             // A free or off-preset selection snaps first; an already matched
             // selection advances immediately. Skip numerically duplicate Original.
             std::size_t target = nearest;
-            if (cropAspectPreset_ != CropAspectPreset::Free && distance < 0.0001) {
+            const auto* preset = std::get_if<CropAspectPreset>(&cropAspectSelection_);
+            if (preset && *preset != CropAspectPreset::Free && distance < 0.0001) {
                 int next = static_cast<int>(nearest) + direction;
                 while (next >= 0 && next < static_cast<int>(presets.size())) {
                     if (std::fabs(std::log(CropAspectRatio(presets[next]) /
@@ -46636,8 +46925,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetCropAspectPreset(CropAspectPreset preset) {
         if (!IsCropMode()) return;
-        cropAspectPreset_ = preset;
-        cropAspectLock_ = (preset != CropAspectPreset::Free);
+        cropAspectSelection_ = preset;
         const double aspect = ActiveCropAspect();
         if (aspect > 0.0 && currentImage_) {
             if (!cropHasSelection_) {
@@ -47113,6 +47401,16 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    std::wstring CropAspectSelectionName() const {
+        if (const auto* preset = std::get_if<CropAspectPreset>(&cropAspectSelection_)) {
+            return CropAspectPresetName(*preset);
+        }
+        if (std::holds_alternative<CropAspectLockedCurrentRatio>(cropAspectSelection_)) {
+            return L"自定义";
+        }
+        return CropAspectPresetName(CropAspectPreset::Free);
+    }
+
     void UpdateCropDimensionsDisplay() {
         if (cropUpdatingDimensionsInput_) return;
         if (!cropPixelWidthEdit_ || !cropPixelHeightEdit_) return;
@@ -47137,17 +47435,17 @@ void RefreshUiFeedbackTicker() {
         if (!cropAspectButton_) return;
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::Free ? MF_CHECKED : 0), kButtonCropAspectFree, L"自由比例");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::Original ? MF_CHECKED : 0), kButtonCropAspectOriginal, L"原图比例");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::Free) ? MF_CHECKED : 0), kButtonCropAspectFree, L"自由比例");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::Original) ? MF_CHECKED : 0), kButtonCropAspectOriginal, L"原图比例");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::Square ? MF_CHECKED : 0), kButtonCropAspectSquare, L"1:1 (正方形)");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::FourThree ? MF_CHECKED : 0), kButtonCropAspectFourThree, L"4:3 (横向)");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::ThreeTwo ? MF_CHECKED : 0), kButtonCropAspectThreeTwo, L"3:2 (标准单反)");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::SixteenNine ? MF_CHECKED : 0), kButtonCropAspectSixteenNine, L"16:9 (宽屏)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::Square) ? MF_CHECKED : 0), kButtonCropAspectSquare, L"1:1 (正方形)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::FourThree) ? MF_CHECKED : 0), kButtonCropAspectFourThree, L"4:3 (横向)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::ThreeTwo) ? MF_CHECKED : 0), kButtonCropAspectThreeTwo, L"3:2 (标准单反)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::SixteenNine) ? MF_CHECKED : 0), kButtonCropAspectSixteenNine, L"16:9 (宽屏)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::ThreeFour ? MF_CHECKED : 0), kButtonCropAspectThreeFour, L"3:4 (竖向)");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::TwoThree ? MF_CHECKED : 0), kButtonCropAspectTwoThree, L"2:3 (竖向单反)");
-        AppendMenuW(menu, MF_STRING | (cropAspectPreset_ == CropAspectPreset::NineSixteen ? MF_CHECKED : 0), kButtonCropAspectNineSixteen, L"9:16 (手机全屏)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::ThreeFour) ? MF_CHECKED : 0), kButtonCropAspectThreeFour, L"3:4 (竖向)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::TwoThree) ? MF_CHECKED : 0), kButtonCropAspectTwoThree, L"2:3 (竖向单反)");
+        AppendMenuW(menu, MF_STRING | (CropAspectPresetIsSelected(CropAspectPreset::NineSixteen) ? MF_CHECKED : 0), kButtonCropAspectNineSixteen, L"9:16 (手机全屏)");
 
         RECT rect{};
         GetWindowRect(cropAspectButton_, &rect);
@@ -47159,107 +47457,99 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ToggleCropAspectLock() {
-        if (!cropHasSelection_ && currentImage_) {
-            cropAspectLock_ = !cropAspectLock_;
-            if (cropAspectLock_) {
-                if (cropAspectPreset_ == CropAspectPreset::Free) {
-                    cropAspectPreset_ = CropAspectPreset::Original;
-                }
+        if (!CropAspectIsLocked()) {
+            if (!currentImage_) return;
+            if (!cropHasSelection_) {
+                cropAspectSelection_ = CropAspectPreset::Original;
                 ResetCropRectForAspect(ActiveCropAspect());
+            } else {
+                const D2D1_RECT_F rect = NormalizeRect(cropRectImage_);
+                const float width = rect.right - rect.left;
+                const float height = rect.bottom - rect.top;
+                const double ratio = height > 0.0f ? static_cast<double>(width) / height : 0.0;
+                if (std::isfinite(ratio) && ratio > 0.0) {
+                    cropAspectSelection_ = CropAspectLockedCurrentRatio{ratio};
+                } else {
+                    cropAspectSelection_ = CropAspectPreset::Original;
+                    ResetCropRectForAspect(ActiveCropAspect());
+                }
             }
         } else {
-            cropAspectLock_ = !cropAspectLock_;
-            if (!cropAspectLock_ && cropAspectPreset_ != CropAspectPreset::Free) {
-                cropAspectPreset_ = CropAspectPreset::Free;
-            }
+            cropAspectSelection_ = CropAspectPreset::Free;
         }
         UpdateToolbarState();
         InvalidateImageViewport();
-        ShowToast(cropAspectLock_ ? L"宽高比已锁定" : L"宽高比已解锁");
+        ShowToast(CropAspectIsLocked() ? L"宽高比已锁定" : L"宽高比已解锁");
     }
 
-    void ReadCropWidthInput(bool finalize) {
-        if (cropUpdatingDimensionsInput_ || !currentImage_ || !cropPixelWidthEdit_) return;
-        wchar_t buffer[32]{};
-        GetWindowTextW(cropPixelWidthEdit_, buffer, static_cast<int>(std::size(buffer)));
-        wchar_t* end = nullptr;
-        long targetW = wcstol(buffer, &end, 10);
-        if (end == buffer || targetW <= 0) {
-            if (finalize) UpdateCropDimensionsDisplay();
-            return;
-        }
-        targetW = std::clamp<long>(targetW, 2, static_cast<long>(currentImage_->width));
+    void ApplyCropDimensionInput(bool widthInput, long targetDimension, bool finalize) {
+        if (!currentImage_ || targetDimension <= 0) return;
+        const float imageWidth = static_cast<float>(currentImage_->width);
+        const float imageHeight = static_cast<float>(currentImage_->height);
+        D2D1_RECT_F curRect = cropHasSelection_ ? NormalizeRect(cropRectImage_)
+            : D2D1::RectF(0.0f, 0.0f, imageWidth, imageHeight);
+        const float curWidth = std::max(2.0f, curRect.right - curRect.left);
+        const float curHeight = std::max(2.0f, curRect.bottom - curRect.top);
+        float newWidth = widthInput ? static_cast<float>(targetDimension) : curWidth;
+        float newHeight = widthInput ? curHeight : static_cast<float>(targetDimension);
 
-        D2D1_RECT_F curRect = cropHasSelection_ ? NormalizeRect(cropRectImage_) : D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-        const float curH = std::max(2.0f, curRect.bottom - curRect.top);
-        float newH = curH;
-        if (cropAspectLock_) {
-            const double aspect = ActiveCropAspect();
-            if (aspect > 0.0) {
-                newH = static_cast<float>(static_cast<double>(targetW) / aspect);
-            } else if (cropHasSelection_) {
-                const float curW = std::max(2.0f, curRect.right - curRect.left);
-                newH = curH * (static_cast<float>(targetW) / curW);
+        if (CropAspectIsLocked()) {
+            double aspect = ActiveCropAspect();
+            if (!(aspect > 0.0) || !std::isfinite(aspect)) {
+                aspect = static_cast<double>(curWidth) / curHeight;
             }
-            newH = std::clamp(newH, 2.0f, static_cast<float>(currentImage_->height));
+            if (aspect > 0.0 && std::isfinite(aspect)) {
+                if (widthInput) {
+                    newHeight = static_cast<float>(static_cast<double>(newWidth) / aspect);
+                } else {
+                    newWidth = static_cast<float>(static_cast<double>(newHeight) * aspect);
+                }
+
+                // Fit the pair with one scale factor. Clamping either side
+                // independently would silently change the selected ratio.
+                const float maxScale = std::min(imageWidth / newWidth, imageHeight / newHeight);
+                const float minScale = std::max(2.0f / newWidth, 2.0f / newHeight);
+                float scale = std::min(1.0f, maxScale);
+                if (minScale <= maxScale) scale = std::max(scale, minScale);
+                newWidth *= scale;
+                newHeight *= scale;
+            }
         }
+
+        newWidth = std::min(newWidth, imageWidth);
+        newHeight = std::min(newHeight, imageHeight);
         const float centerX = (curRect.left + curRect.right) * 0.5f;
         const float centerY = (curRect.top + curRect.bottom) * 0.5f;
-        float left = centerX - static_cast<float>(targetW) * 0.5f;
-        float right = left + static_cast<float>(targetW);
-        float top = centerY - newH * 0.5f;
-        float bottom = top + newH;
-        if (left < 0.0f) { right -= left; left = 0.0f; }
-        if (right > currentImage_->width) { left -= (right - currentImage_->width); right = static_cast<float>(currentImage_->width); left = std::max(0.0f, left); }
-        if (top < 0.0f) { bottom -= top; top = 0.0f; }
-        if (bottom > currentImage_->height) { top -= (bottom - currentImage_->height); bottom = static_cast<float>(currentImage_->height); top = std::max(0.0f, top); }
-
-        cropRectImage_ = D2D1::RectF(left, top, right, bottom);
+        const float left = std::clamp(centerX - newWidth * 0.5f, 0.0f,
+            std::max(0.0f, imageWidth - newWidth));
+        const float top = std::clamp(centerY - newHeight * 0.5f, 0.0f,
+            std::max(0.0f, imageHeight - newHeight));
+        cropRectImage_ = D2D1::RectF(left, top, left + newWidth, top + newHeight);
         cropHasSelection_ = true;
         if (finalize) UpdateCropDimensionsDisplay();
         InvalidateImageViewport();
     }
+
+    void ReadCropDimensionInput(bool widthInput, bool finalize) {
+        const HWND edit = widthInput ? cropPixelWidthEdit_ : cropPixelHeightEdit_;
+        if (cropUpdatingDimensionsInput_ || !currentImage_ || !edit) return;
+        wchar_t buffer[32]{};
+        GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
+        wchar_t* end = nullptr;
+        long targetDimension = wcstol(buffer, &end, 10);
+        if (end == buffer || targetDimension <= 0) {
+            if (finalize) UpdateCropDimensionsDisplay();
+            return;
+        }
+        const long maximum = static_cast<long>(widthInput ? currentImage_->width : currentImage_->height);
+        targetDimension = std::clamp<long>(targetDimension, 2, std::max(2L, maximum));
+        ApplyCropDimensionInput(widthInput, targetDimension, finalize);
+    }
+
+    void ReadCropWidthInput(bool finalize) { ReadCropDimensionInput(true, finalize); }
 
     void ReadCropHeightInput(bool finalize) {
-        if (cropUpdatingDimensionsInput_ || !currentImage_ || !cropPixelHeightEdit_) return;
-        wchar_t buffer[32]{};
-        GetWindowTextW(cropPixelHeightEdit_, buffer, static_cast<int>(std::size(buffer)));
-        wchar_t* end = nullptr;
-        long targetH = wcstol(buffer, &end, 10);
-        if (end == buffer || targetH <= 0) {
-            if (finalize) UpdateCropDimensionsDisplay();
-            return;
-        }
-        targetH = std::clamp<long>(targetH, 2, static_cast<long>(currentImage_->height));
-
-        D2D1_RECT_F curRect = cropHasSelection_ ? NormalizeRect(cropRectImage_) : D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-        const float curW = std::max(2.0f, curRect.right - curRect.left);
-        float newW = curW;
-        if (cropAspectLock_) {
-            const double aspect = ActiveCropAspect();
-            if (aspect > 0.0) {
-                newW = static_cast<float>(static_cast<double>(targetH) * aspect);
-            } else if (cropHasSelection_) {
-                const float curH = std::max(2.0f, curRect.bottom - curRect.top);
-                newW = curW * (static_cast<float>(targetH) / curH);
-            }
-            newW = std::clamp(newW, 2.0f, static_cast<float>(currentImage_->width));
-        }
-        const float centerX = (curRect.left + curRect.right) * 0.5f;
-        const float centerY = (curRect.top + curRect.bottom) * 0.5f;
-        float top = centerY - static_cast<float>(targetH) * 0.5f;
-        float bottom = top + static_cast<float>(targetH);
-        float left = centerX - newW * 0.5f;
-        float right = left + newW;
-        if (left < 0.0f) { right -= left; left = 0.0f; }
-        if (right > currentImage_->width) { left -= (right - currentImage_->width); right = static_cast<float>(currentImage_->width); left = std::max(0.0f, left); }
-        if (top < 0.0f) { bottom -= top; top = 0.0f; }
-        if (bottom > currentImage_->height) { top -= (bottom - currentImage_->height); bottom = static_cast<float>(currentImage_->height); top = std::max(0.0f, top); }
-
-        cropRectImage_ = D2D1::RectF(left, top, right, bottom);
-        cropHasSelection_ = true;
-        if (finalize) UpdateCropDimensionsDisplay();
-        InvalidateImageViewport();
+        ReadCropDimensionInput(false, finalize);
     }
 
 
@@ -47833,9 +48123,12 @@ void RefreshUiFeedbackTicker() {
 
     void BeginPdfZoomScrub(int x) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !currentImage_ || !bitmap_) return;
+        if (zoomAnimating_) FinishSmoothZoomImmediately();
         pdfRuntime_.SetZoomScrubbing(true);
         pdfRuntime_.SetZoomScrubStartX(x);
-        pdfRuntime_.SetZoomScrubStartScale(CurrentScale());
+        pdfRuntime_.SetZoomScrubStartScale(CurrentScale() / FitScale());
+        pdfZoomScrubAnchor_ = PdfZoomCursor();
+        pdfZoomScrubSpreadAnchor_.reset();
         SetCapture(pdfZoomRatioButton_);
         SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
     }
@@ -47843,10 +48136,32 @@ void RefreshUiFeedbackTicker() {
     void UpdatePdfZoomScrub(int x) {
         if (!pdfRuntime_.ZoomScrubbing() || !pdfRuntime_.DocumentActive() || !currentImage_ || !bitmap_) return;
         const float dx = static_cast<float>(x - pdfRuntime_.ZoomScrubStartX());
+        if (dx == 0.0f && pdfRuntime_.Spread()) return;
         const float sign = dx >= 0.0f ? 1.0f : -1.0f;
         const float magnitude = std::abs(dx);
         const float v = 0.003f * magnitude + 0.00005f * magnitude * magnitude;
-        const float targetScale = std::clamp(pdfRuntime_.ZoomScrubStartScale() * std::exp(sign * v), 0.05f, 32.0f);
+        const float multiplier = pdfRuntime_.ZoomScrubStartScale() * std::exp(sign * std::min(v, 12.0f));
+        if (PdfSpreadVisible()) {
+            ZoomFromPdfSpread(multiplier, pdfZoomScrubAnchor_);
+            return;
+        }
+        if (multiplier <= 1.0f) {
+            ResetPdfZoomToFit();
+            return;
+        }
+        pdfRuntime_.ClearPagePlacement();
+        if (pdfZoomScrubSpreadAnchor_ && pdfZoomScrubSpreadAnchor_->first == pdfRuntime_.PageIndex()) {
+            auto placement = pdfZoomScrubSpreadAnchor_->second;
+            placement.fitMultiplier = std::min(multiplier, std::max(1.0f, 32.0f / FitScale()));
+            ApplyPdfPagePlacement(placement);
+            UpdateToolbarState();
+            InvalidateImageViewport();
+            return;
+        }
+        pdfRuntime_.SetSpread(false);
+        pdfRuntime_.SetWheelRemainder(0);
+        const float fit = FitScale();
+        const float targetScale = std::min(fit * multiplier, std::max(fit, 32.0f));
 
         actualZoom_ = targetScale;
         zoomTarget_ = targetScale;
@@ -47856,12 +48171,12 @@ void RefreshUiFeedbackTicker() {
         ClampPan();
         UpdateToolbarState();
         InvalidateImageViewport();
-        MaybeUpgradePdfPreviewForZoom();
     }
 
     void EndPdfZoomScrub(bool releaseCapture = true) {
         if (!pdfRuntime_.ZoomScrubbing()) return;
         pdfRuntime_.SetZoomScrubbing(false);
+        pdfZoomScrubSpreadAnchor_.reset();
         if (releaseCapture && GetCapture() == pdfZoomRatioButton_) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         UpdateToolbarState();
@@ -47870,11 +48185,28 @@ void RefreshUiFeedbackTicker() {
 
     void ResetPdfZoomToFit() {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive()) return;
-        pdfRuntime_.SetFit(true);
-        pdfRuntime_.SetZoom(1.0f);
-        SetFitMode();
+        SetPdfFitTransform();
         UpdateToolbarState();
         InvalidateImageViewport();
+    }
+
+    void SetPdfFitTransform() {
+        if (zoomAnimating_) {
+            StopSmoothZoomTicker();
+            KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+            zoomAnimating_ = zoomEaseInOut_ = false;
+            ResumeSpeculativePrefetchAfterViewportInteraction();
+        }
+        pdfRuntime_.ClearPagePlacement();
+        if (pdfRuntime_.Spread() && pdfSpreadButton_) InvalidateRect(pdfSpreadButton_, nullptr, FALSE);
+        pdfRuntime_.SetSpread(false);
+        pdfRuntime_.SetFit(true);
+        pdfRuntime_.SetZoom(1.0f);
+        fitMode_ = true;
+        actualZoom_ = zoomTarget_ = 1.0f;
+        panX_ = panY_ = 0.0f;
+        pdfNeighborTextures_ = {};
+        ResetOverscrollRuntime(false);
     }
 
     const fasticc::EditSessionState& CurrentEditSessionState() const noexcept {
@@ -48713,8 +49045,7 @@ void RefreshUiFeedbackTicker() {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         } else if (tool == fasticc::EditTool::CropTransform) {
             if (FullEditorVisible()) EnsureCustomCropControls();
-            cropAspectPreset_ = CropAspectPreset::Free;
-            cropAspectLock_ = false;
+            cropAspectSelection_ = CropAspectPreset::Free;
             RestoreEditorCropOverlayFromState();
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
         } else if (tool == fasticc::EditTool::Mask) {
@@ -49503,8 +49834,7 @@ void RefreshUiFeedbackTicker() {
         cropRotationDegrees_ = 0.0f;
         cropStartRotationDegrees_ = 0.0f;
         cropStartHadSelection_ = false;
-        cropAspectPreset_ = CropAspectPreset::Free;
-        cropAspectLock_ = false;
+        cropAspectSelection_ = CropAspectPreset::Free;
         if (GetCapture() == hwnd_) {
             ReleaseCapture();
         }
@@ -49683,8 +50013,7 @@ void RefreshUiFeedbackTicker() {
             static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
         cropHasSelection_ = true;
         cropRotationDegrees_ = 0.0f;
-        cropAspectPreset_ = CropAspectPreset::Original;
-        cropAspectLock_ = true;
+        cropAspectSelection_ = CropAspectPreset::Original;
         UpdateCropDimensionsDisplay();
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -59163,7 +59492,7 @@ void RefreshUiFeedbackTicker() {
                 : (L"JPEG Q" + std::to_wstring(quickJpegQuality) + L"（有损）");
             const std::wstring prompt = L"当前文件格式为 " + DisplayFormatName(sourcePath) +
                 L"。\n\n“快速压缩”需要先转换为 " + targetDescription +
-                L" 新文件。生成对比结果后，“保存”按格式转换设置处理原图；“创建副本”始终保留原图。";
+                L" 新文件。对比界面的按钮会说明如何处理原图。“创建副本”始终保留原图。";
             if (!ConfirmCompressionPrompt(hwnd_, prompt)) {
                 ExitCompressionCompareTransition();
                 return;
@@ -59670,8 +59999,7 @@ void RefreshUiFeedbackTicker() {
         }
         const std::shared_ptr<DecodedImage> preCommitImage = currentImage_;
         const FileIdentityRecord expectedSourceIdentity = compression_.sourceIdentity;
-        const bool replaceSourceAfterFormatChange = !createCopy && !SamePath(source, finalPath) &&
-            settings_.replaceSourceAfterFormatChange;
+        const bool replaceSourceAfterFormatChange = !createCopy && CompressionSaveRequestsRecycle(source, finalPath);
         const bool canRecycleSource = replaceSourceAfterFormatChange &&
             fasticc::OperationGate::NativeRecycleAvailable();
         const bool requiresSourceCheckpoint = !createCopy &&
@@ -60026,7 +60354,7 @@ void RefreshUiFeedbackTicker() {
             HandleTemporaryGroupExportReady(result.release());
         if (temporaryGroupExportTerminalFailure_.exchange(false, std::memory_order_acq_rel)) {
             temporaryGroupExportBusy_ = false;
-            ShowToast(L"收藏夹导出结果无法投递；已完成文件保留，请检查目标文件夹", 3600u);
+            ShowToast(L"选片篮导出结果无法投递；已完成文件保留，请检查目标文件夹", 3600u);
         }
         while (auto result = pdfExportMailbox_.TakeOldest()) HandlePdfReady(result.release());
         HandlePdfPageTerminal(pdfPageTerminalFailure_.exchange(0u, std::memory_order_acq_rel));
@@ -60999,7 +61327,7 @@ void RefreshUiFeedbackTicker() {
         add(kOperationSplit, L"切割拼图");
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationCompress, L"快速压缩");
-        items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false});
+        items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false});
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationOcr, L"文字识别");
         if (!discoveredRecoveryRecords_.empty())
@@ -61579,6 +61907,30 @@ void RefreshUiFeedbackTicker() {
             SetWindowPos(editorExitButton_, HWND_TOP, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
+    }
+
+    bool ModelContextMenuAvailable() const {
+        return workspaceMode_ == WorkspaceMode::Normal && !normalThumbnailBrowserState_.visible &&
+            CurrentBrowseContentIsModel() &&
+            (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
+                (modelStaticPreviewActive_ && !modelRealtimeActivationPending_));
+    }
+
+    void ShowModelContextMenu(int x, int y) {
+        const RECT canvas = ImageCanvasRect();
+        if (x == -1 && y == -1) {
+            POINT screen = ViewportCenterPoint();
+            ClientToScreen(hwnd_, &screen);
+            x = screen.x;
+            y = screen.y;
+        } else {
+            POINT client{x, y};
+            ScreenToClient(hwnd_, &client);
+            if (!PtInRect(&canvas, client) || ToolbarPanelContainsPoint(client.x, client.y)) return;
+        }
+        const bool smooth = advancedPreviewHost_.CurrentModelInfo().smoothShading;
+        ShowRoundedContextPopup({{kContextModelSmoothShading,
+            smooth ? L"平滑着色（开）" : L"平滑着色（关）", true, false}}, x, y);
     }
 
     void ShowImageContextMenu(int x, int y) {
@@ -66364,6 +66716,9 @@ private:
     bool modelRealtimeActivationPending_ = false;
     bool modelRealtimeRequestIssued_ = false;
     float pendingModelWheelDelta_ = 0.0f;
+    float pendingModelFocalDelta_ = 0.0f;
+    float pendingModelPanDx_ = 0.0f;
+    float pendingModelPanDy_ = 0.0f;
     float pendingModelOrbitDx_ = 0.0f;
     float pendingModelOrbitDy_ = 0.0f;
     float pendingModelLightOrbitDx_ = 0.0f;
@@ -66405,8 +66760,10 @@ private:
     // Each independent async lane owns its own cancellation token. Cancelling a
     // Photoshop export must never poison page navigation or a later gallery batch.
     bool advancedPreviewOrbiting_ = false;
+    bool modelRightClickPending_ = false;
     bool advancedPreviewLightOrbiting_ = false;
     bool advancedPreviewPanning_ = false;
+    bool advancedPreviewMiddlePan_ = false;
     POINT advancedPreviewLastPoint_{};
     bool liveWindowResizeActive_ = false;
     bool toolbarSuppressedForLiveWindowResize_ = false;
@@ -66443,8 +66800,7 @@ private:
     float cropRotateStartMouseRadians_ = 0.0f;
     D2D1_POINT_2F cropStartMouseImage_{};
     D2D1_POINT_2F cropAnchorImage_{};
-    CropAspectPreset cropAspectPreset_ = CropAspectPreset::Free;
-    bool cropAspectLock_ = false;
+    CropAspectSelection cropAspectSelection_ = CropAspectPreset::Free;
     int quickCropWheelRemainder_ = 0;
     bool cropUpdatingDimensionsInput_ = false;
 
@@ -66627,6 +66983,14 @@ private:
     HWND pdfPageTotalLabel_ = nullptr;
     HWND pdfNextButton_ = nullptr;
     HWND pdfZoomRatioButton_ = nullptr;
+    HWND pdfSpreadButton_ = nullptr;
+    POINT pdfZoomScrubAnchor_{};
+    std::optional<std::pair<std::uint32_t, fasticc::PdfPagePlacement>> pdfZoomScrubSpreadAnchor_;
+    struct PdfNeighborTexture {
+        std::weak_ptr<DecodedImage> image;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    };
+    std::array<PdfNeighborTexture, 2> pdfNeighborTextures_{};
     HWND pdfSearchButton_ = nullptr;
     HWND pdfOcrButton_ = nullptr;
     HWND pdfExportButton_ = nullptr;

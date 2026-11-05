@@ -105,10 +105,9 @@
         if (!tooltipWindow_ || !control) return;
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);
-        tool.uFlags = TTF_SUBCLASS;
-        tool.hwnd = control;
-        tool.uId = 1u;
-        GetClientRect(control, &tool.rect);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = GetParent(control);
+        tool.uId = reinterpret_cast<UINT_PTR>(control);
         tool.lpszText = const_cast<LPWSTR>(storage.c_str());
         SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
     }

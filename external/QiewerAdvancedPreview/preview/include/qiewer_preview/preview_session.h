@@ -179,6 +179,7 @@ public:
     void OrbitLight(float dx, float dy);
     void Pan(float dx, float dy) { renderer_.Pan(dx, dy); }
     void Zoom(float wheelDelta) { renderer_.Zoom(wheelDelta); }
+    void AdjustFocalLength(float wheelDelta) { renderer_.AdjustFocalLength(wheelDelta); }
     void FitBrowse2D() { if (presentation_ == SessionPresentation::BrowsePreview2D) renderer_.FitImage2D(); }
     void ActualBrowse2D() { if (presentation_ == SessionPresentation::BrowsePreview2D) renderer_.SetImageActualSize(); }
     bool ToggleBrowse2DFitAndActual(int x, int y) { return presentation_ == SessionPresentation::BrowsePreview2D && renderer_.ToggleImageFitAndActual(x, y); }
@@ -187,6 +188,8 @@ public:
     bool PromoteBrowse2DToHdr360();
     bool FocusAtScreen(int x, int y) { return renderer_.FocusAtScreen(x, y); }
     void Render() { renderer_.Render(); }
+    void DrawExternalFrame() { renderer_.Render(false); }
+    void PresentExternalFrame() { renderer_.PresentExternalFrame(); }
 
     AdvancedPreviewMode ActiveMode() const noexcept { return activeMode_; }
     PreviewShape Shape() const noexcept { return shape_; }

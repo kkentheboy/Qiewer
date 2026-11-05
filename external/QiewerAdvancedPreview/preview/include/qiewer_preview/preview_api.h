@@ -75,6 +75,7 @@ enum class PreviewCommand : std::uint8_t {
     ShapePlane,
     ShapeCube,
     ShapeCylinder,
+    ToggleSmoothShading,
 };
 
 struct ExtensionProbeResult {

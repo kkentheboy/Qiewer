@@ -107,12 +107,15 @@ public:
     void OrbitLight(float dx, float dy) { session_.OrbitLight(dx, dy); }
     void Pan(float dx, float dy) { session_.Pan(dx, dy); }
     void Zoom(float delta) { session_.Zoom(delta); }
+    void AdjustFocalLength(float delta) { session_.AdjustFocalLength(delta); }
     void FitBrowse2D() { session_.FitBrowse2D(); }
     void ActualBrowse2D() { session_.ActualBrowse2D(); }
     bool ToggleBrowse2DFitAndActual(int x, int y) { return session_.ToggleBrowse2DFitAndActual(x, y); }
     bool PromoteBrowse2DToHdr360() { return session_.PromoteBrowse2DToHdr360(); }
     bool FocusAtScreen(int x, int y) { return session_.FocusAtScreen(x, y); }
     void Render() { session_.Render(); }
+    void DrawExternalFrame() { session_.DrawExternalFrame(); }
+    void PresentExternalFrame() { session_.PresentExternalFrame(); }
 
     const std::wstring& CurrentPath() const { return currentPath_; }
     std::uint64_t CurrentGeneration() const { return generation_; }

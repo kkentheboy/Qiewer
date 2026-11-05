@@ -1863,12 +1863,12 @@ def run_case(exe: Path, corpus_name: str, case_index: int, source: Path, policy:
             result["frames"].append({"stage": "pdf_ctrl_wheel_zoom", **pdf["final_frame"]})
             if pdf["first_visible_change_ms"] is None:
                 raise RuntimeError("PDF Ctrl+wheel zoom produced no observable viewport transition")
-            pdf_page = wheel_viewport_observe(
+            pdf_scroll = wheel_viewport_observe(
                 user32, gdi32, responsive, hwnd, pdf["final_frame"], current_title,
-                frame_dir / "03_pdf_next_page.bmp", "pdf_wheel_next_page", -120,
+                frame_dir / "03_pdf_scroll.bmp", "pdf_zoomed_wheel_scroll", -120,
             )
-            result["actions"].append(pdf_page)
-            result["frames"].append({"stage": "pdf_wheel_next_page", **pdf_page["final_frame"]})
+            result["actions"].append(pdf_scroll)
+            result["frames"].append({"stage": "pdf_zoomed_wheel_scroll", **pdf_scroll["final_frame"]})
         else:
             direction = VK_RIGHT if case_index % 2 else VK_LEFT
             zoom = image_zoom_observe(

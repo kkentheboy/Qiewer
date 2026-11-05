@@ -388,7 +388,7 @@ def check_size_capped_outputs(exe, source, root):
     from PIL import Image
 
     original = source.read_bytes()
-    for format_index, suffix, maximum_kb in ((0, ".jpg", 12), (2, ".bmp", 30)):
+    for format_index, suffix, maximum_kb in ((0, ".jpg", 12), (1, ".png", 30), (2, ".bmp", 30)):
         output_dir = root / f"size-cap-{format_index}"
         output_dir.mkdir()
         with dialog(exe, ["--batch-convert", source], root) as (process, hwnd):
@@ -407,9 +407,9 @@ def check_size_capped_outputs(exe, source, root):
             if format_index == 0:
                 assert max(image.size) == 240, "JPEG should reach the cap by reducing quality"
             else:
-                assert max(image.size) < 240, "BMP should shrink to reach the cap"
+                assert max(image.size) < 240, f"{suffix} should shrink to reach the cap"
         assert source.read_bytes() == original
-    print("PASS: JPEG quality retry and BMP shrink meet the size cap without leaving stages")
+    print("PASS: JPEG quality retry and PNG/BMP shrink meet the size cap without leaving stages")
 
 
 def main():

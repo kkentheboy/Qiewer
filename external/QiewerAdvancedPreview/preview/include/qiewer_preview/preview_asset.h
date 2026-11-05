@@ -101,6 +101,12 @@ struct SubmeshData {
     DirectX::XMFLOAT3 center{};
 };
 
+struct ModelFaceCounts {
+    std::uint64_t triangles = 0u;
+    std::uint64_t quads = 0u;
+    std::uint64_t ngons = 0u;
+};
+
 struct ModelData {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
@@ -112,6 +118,7 @@ struct ModelData {
     std::wstring formatLabel;
     std::wstring materialSetName;
     bool materialPreview = false;
+    ModelFaceCounts sourceFaces{};
 
     bool empty() const { return vertices.empty() || indices.empty(); }
 };

@@ -635,6 +635,39 @@ void TestPdfScrollIndicatorMetricsAndScrubbing() {
     }
 }
 
+void TestReadingSpreadAndPagePlacement() {
+    using fasticc::PdfPagePlacement;
+    PdfSessionRuntime runtime;
+    runtime.BeginDocumentOpen(L"reading.pdf", 0u);
+    fasticc::PdfDocumentDescriptor document{L"reading.pdf", {{600, 800}, {600, 800}, {800, 600}, {600, 800}}};
+    runtime.CompleteDocumentOpen({}, std::move(document), 0u);
+    CHECK(runtime.ReadingPositionCount() == 4u && runtime.ReadingLastPage() == 3u);
+    runtime.SetSpread(true);
+    CHECK(runtime.ReadingPositionCount() == 3u && runtime.ReadingLastPage() == 2u);
+    const auto prefetch = runtime.PageCancel();
+    runtime.CommitCachedPage(1u);
+    CHECK(!prefetch->load() && runtime.PageCancel() == prefetch);
+
+    const PdfPagePlacement scroll{PdfPagePlacement::Kind::Scroll, 1.5f, 350.0f, 260.0f, 0.5f, 0.0f};
+    const PdfPagePlacement zoom{PdfPagePlacement::Kind::Zoom, 1.17f, 710.0f, 300.0f, 0.2f, 0.4f};
+    const auto initial = runtime.BeginPageRequest(1u, scroll);
+    runtime.QueuePageRequest({2u, 2200u, false, zoom});
+    const auto superseded = runtime.FinishPageRequest(1u);
+    CHECK(initial.cancel->load() && !superseded.placement && superseded.queued);
+    CHECK(superseded.queued && superseded.queued->placement &&
+        superseded.queued->placement->kind == PdfPagePlacement::Kind::Zoom);
+
+    runtime.BeginPageRequest(2u, zoom);
+    const auto accepted = runtime.FinishPageRequest(2u);
+    CHECK(accepted.expected && accepted.placement && accepted.placement->screenX == 710.0f);
+    runtime.BeginPageRequest(3u, scroll);
+    runtime.ClearPagePlacement();
+    const auto reset = runtime.FinishPageRequest(3u);
+    CHECK(reset.expected && !reset.placement);
+    runtime.ExitDocumentSession();
+    CHECK(!runtime.Spread() && runtime.ReadingPositionCount() == 0u);
+}
+
 int main() {
     TestCancellationBeforeRetirement(); TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
@@ -645,5 +678,6 @@ int main() {
     TestInactiveDirectoryPolicyInvalidation();
     TestPdfScrubLatestWinsLargeDocument();
     TestPdfScrollIndicatorMetricsAndScrubbing();
+    TestReadingSpreadAndPagePlacement();
     return failures==0?0:1;
 }

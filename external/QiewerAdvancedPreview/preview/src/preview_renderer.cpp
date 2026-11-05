@@ -30,6 +30,9 @@ cbuffer CB : register(b0) {
     float4 uvRC[7];        // cos(rotation) sin(rotation) texCoord scalar-channel/normalY
     float4 viewParams;      // x reserved, y PBR debug view, z UV tiling, w main-light intensity
     float4 environmentParams; // x HDR rotation(rad), y intensity, z displacement scale, w material-preview flag
+    float4 sideLight;      // direction toward light.xyz, linear intensity.w
+    float4 backLight;
+    float4 shadingParams;  // x selects geometric normals for flat shading
 };
 Texture2D<float4> baseTex : register(t0);
 Texture2D<float4> normalTex : register(t1);
@@ -89,7 +92,20 @@ float geometrySmith(float3 N,float3 V,float3 L,float rough){return geometrySchli
 float3 displayEncode(float3 c){c=saturate(c);return viewParams.x>0.5?c:pow(c,1.0/2.2);}
 float3 tonemap(float3 c){c=max(c,0.0);c=c/(1.0+c);return displayEncode(c);}
 
-float4 PSMain(VSOut i):SV_TARGET {
+float3 directLight(float3 N, float3 V, float3 L, float NdotV,
+                   float3 albedo, float3 F0, float metallic, float rough) {
+    float NdotL = max(dot(N,L),0.0);
+    if (NdotL <= 0.0) return 0.0;
+    float3 H = normalize(V+L);
+    float3 F = fresnelSchlick(max(dot(H,V),0.0),F0);
+    float D = distributionGGX(N,H,rough);
+    float G = geometrySmith(N,V,L,rough);
+    float3 spec = (D*G*F)/max(4.0*NdotV*NdotL,0.001);
+    float3 kd = (1.0-F)*(1.0-metallic);
+    return (kd*albedo/PI+spec)*NdotL;
+}
+
+float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
     float2 uvBase=mapUv(i,0), uvNormal=mapUv(i,1), uvRough=mapUv(i,2), uvMetal=mapUv(i,3), uvAo=mapUv(i,4), uvHeight=mapUv(i,5), uvOpacity=mapUv(i,6);
     float4 base = baseColorFactor;
     if(texFlags0.x>0.5) base *= baseTex.Sample(baseSamp,uvBase);
@@ -110,7 +126,18 @@ float4 PSMain(VSOut i):SV_TARGET {
     else if(alpha<0.003) discard;
 
     float3 N=normalize(i.normal);
-    float3 T=normalize(i.tangent.xyz - N*dot(N,i.tangent.xyz));
+    if (shadingParams.x > 0.5) {
+        float3 faceNormal = cross(ddx(i.worldPos), ddy(i.worldPos));
+        float lengthSquared = dot(faceNormal, faceNormal);
+        if (lengthSquared > 0.0) {
+            N = faceNormal * (frontFace ? 1.0 : -1.0) * rsqrt(lengthSquared);
+        }
+    }
+    float3 tangent = i.tangent.xyz - N * dot(N, i.tangent.xyz);
+    if (shadingParams.x > 0.5 && dot(tangent, tangent) < 1e-8) {
+        tangent = cross(abs(N.y) < 0.9 ? float3(0,1,0) : float3(1,0,0), N);
+    }
+    float3 T=normalize(tangent);
     float3 B=normalize(cross(N,T))*i.tangent.w;
     float3 Nt=float3(0,0,1);
     if(texFlags0.y>0.5){Nt=normalTex.Sample(normalSamp,uvNormal).xyz*2.0-1.0;Nt.xy*=pbrParams.w;Nt.y*=uvRC[1].w;Nt=normalize(Nt);}
@@ -121,15 +148,14 @@ float4 PSMain(VSOut i):SV_TARGET {
     }
     N=normalize(T*Nt.x+B*Nt.y+N*Nt.z);
     float3 V=normalize(cameraPos.xyz-i.worldPos);
-    float3 L=normalize(-lightDir.xyz);
-    float3 H=normalize(V+L);
-    float NdotL=max(dot(N,L),0.0),NdotV=max(dot(N,V),0.0);
+    float NdotV=max(dot(N,V),0.0);
     float3 F0=lerp(float3(0.04,0.04,0.04),base.rgb,metallic);
-    float3 F=fresnelSchlick(max(dot(H,V),0.0),F0);
-    float D=distributionGGX(N,H,rough);float G=geometrySmith(N,V,L,rough);
-    float3 spec=(D*G*F)/max(4.0*NdotV*NdotL,0.001);
-    float3 kd=(1.0-F)*(1.0-metallic);
-    float3 color=(kd*base.rgb/PI+spec)*NdotL*3.2*max(viewParams.w,0.0);
+    float3 color=directLight(N,V,-lightDir.xyz,NdotV,base.rgb,F0,metallic,rough)
+        *3.2*max(viewParams.w,0.0);
+    if(environmentParams.w<0.5) {
+        color+=directLight(N,V,sideLight.xyz,NdotV,base.rgb,F0,metallic,rough)*sideLight.w;
+        color+=directLight(N,V,backLight.xyz,NdotV,base.rgb,F0,metallic,rough)*backLight.w;
+    }
 
     if(texFlags1.w>0.5){
         float3 diffEnv=envTex.SampleLevel(envSamp,envUv(N),min(7.0,rough*6.0)).rgb;
@@ -175,7 +201,17 @@ float3 rotY(float3 v,float a){float s=sin(a),c=cos(a);return float3(c*v.x+s*v.z,
 float4 PSMain(VSOut i):SV_TARGET {
     float screenAspect=params1.x, imageAspect=params1.y, mode=params1.z;
     if(mode>1.5){
-        if(params3.x<0.5){float v=lerp(0.095,0.0,saturate(i.uv.y));return float4(backgroundPresent(v.xxx),1);}
+        if(params3.x<0.5){
+            float v=lerp(0.095,0.008,saturate(i.uv.y));
+            // The SDR target (including the model worker surface) is 8-bit.
+            // Stable sub-LSB screen-space noise breaks up uniform quantization
+            // bands without changing the gradient's average brightness.
+            if(params4.x<0.5){
+                float noise=frac(52.9829189*frac(dot(floor(i.pos.xy),float2(0.06711056,0.00583715))));
+                v=saturate(v+(noise-0.5)/255.0);
+            }
+            return float4(backgroundPresent(v.xxx),1);
+        }
         if(params3.x<1.5)return float4(backgroundPresent(float3(0.82,0.82,0.82)),1);
         if(params3.x<2.5){float c=fmod(floor(i.uv.x*18.0)+floor(i.uv.y*18.0),2.0);float v=lerp(0.20,0.34,c);return float4(backgroundPresent(v.xxx),1);}
         return float4(backgroundPresent(params3.yzw),1);
@@ -207,6 +243,9 @@ struct ModelCB {
     XMFLOAT4 uvRC[7];
     XMFLOAT4 viewParams;
     XMFLOAT4 environmentParams;
+    XMFLOAT4 sideLight;
+    XMFLOAT4 backLight;
+    XMFLOAT4 shadingParams;
 };
 struct ImageCB { XMFLOAT4 params0; XMFLOAT4 params1; XMFLOAT4 params2; XMFLOAT4 params3; XMFLOAT4 params4; };
 
@@ -450,6 +489,7 @@ bool D3D11PreviewRenderer::PrepareModel(const ModelData&m,PreparedModel&out,std:
     out={};if(!CreateGeometryBuffers(m,out.vb,out.ib,error))return false;std::unordered_map<const TextureImageData*,ComPtr<ID3D11ShaderResourceView>> linear,srgb;
     auto upload=[&](const TextureImagePtr&p,bool isSrgb){if(!p)return ComPtr<ID3D11ShaderResourceView>{};auto&map=isSrgb?srgb:linear;auto it=map.find(p.get());if(it!=map.end())return it->second;auto s=CreateLdrTexture(p,isSrgb);map[p.get()]=s;return s;};
     out.materials.reserve(m.materials.size());for(const auto&mat:m.materials){PreparedMaterial g{};g.data=mat;g.baseColor=upload(mat.baseColorTexture,true);g.normal=upload(mat.normalTexture,false);g.roughness=upload(mat.roughnessTexture,false);g.metallic=upload(mat.metallicTexture,false);g.ao=upload(mat.aoTexture,false);g.height=upload(mat.heightTexture,false);g.opacity=upload(mat.opacityTexture,false);g.data.baseColorTexture.reset();g.data.normalTexture.reset();g.data.roughnessTexture.reset();g.data.metallicTexture.reset();g.data.aoTexture.reset();g.data.heightTexture.reset();g.data.opacityTexture.reset();out.materials.push_back(std::move(g));}
+    out.sourceFaces = m.sourceFaces;
     if(out.materials.empty())out.materials.emplace_back();out.submeshes=m.submeshes;out.boundsMin=m.boundsMin;out.boundsMax=m.boundsMax;out.materialPreview=m.materialPreview;return true;
 }
 
@@ -464,12 +504,19 @@ void D3D11PreviewRenderer::ReleaseModelContent(){
         ctx_->IASetIndexBuffer(nullptr,DXGI_FORMAT_R32_UINT,0u);
     }
     vb_.Reset();ib_.Reset();materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};
+    sourceModelFaces_ = {};
     materials_.shrink_to_fit();submeshes_.shrink_to_fit();
 }
 void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;}
 
-void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;mode_=Mode::Model;environmentEnabled_=true;ResetView();}
-void D3D11PreviewRenderer::CommitModelPreservingViewAndEnvironment(PreparedModel&&m){ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;mode_=Mode::Model;}
+void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){
+    ClearEnvironment();
+    CommitModelPreservingViewAndEnvironment(std::move(m));
+    smoothShading_ = true;
+    environmentEnabled_ = true;
+    ResetView();
+}
+void D3D11PreviewRenderer::CommitModelPreservingViewAndEnvironment(PreparedModel&&m){ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;sourceModelFaces_=m.sourceFaces;mode_=Mode::Model;}
 void D3D11PreviewRenderer::CommitImage(PreparedImage&&img){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();materialPreview_=false;imageTexture_=std::move(img.texture);imageSRV_=std::move(img.srv);imageWidth_=img.width;imageHeight_=img.height;imageSuggested360_=img.equirectangular||img.suggestedEquirectangular;image360_=false;imageHdr_=img.hdrImage;mode_=Mode::Image;environmentEnabled_=true;ResetView();}
 void D3D11PreviewRenderer::CommitEnvironment(PreparedImage&&img){ClearEnvironment();if(!img.equirectangular&&!img.suggestedEquirectangular)return;envTexture_=std::move(img.texture);envSRV_=std::move(img.srv);envWidth_=img.width;envHeight_=img.height;}
 void D3D11PreviewRenderer::ApplyPbrPreviewState(const pbr::PreviewState& state) noexcept {
@@ -528,9 +575,9 @@ void D3D11PreviewRenderer::ClearContent(){
 
 ID3D11SamplerState* D3D11PreviewRenderer::MaterialSampler(const TextureSamplingData&s) const{const size_t f=(size_t)s.filter,u=(size_t)s.wrapU,v=(size_t)s.wrapV;const size_t ix=std::min<size_t>(17,f*9+u*3+v);return materialSamplers_[ix].Get();}
 
-void D3D11PreviewRenderer::FitModel(){if(mode_!=Mode::Model)return;target_={(boundsMin_.x+boundsMax_.x)*0.5f,(boundsMin_.y+boundsMax_.y)*0.5f,(boundsMin_.z+boundsMax_.z)*0.5f};float dx=boundsMax_.x-boundsMin_.x,dy=boundsMax_.y-boundsMin_.y,dz=boundsMax_.z-boundsMin_.z;modelRadius_=std::max(0.001f,0.5f*std::sqrt(dx*dx+dy*dy+dz*dz));distance_=modelRadius_*2.8f;}
-void D3D11PreviewRenderer::ResetView(){if(mode_==Mode::Model){yaw_=0.65f;pitch_=0.35f;FitModel();lightYaw_=-2.1815f;lightPitch_=-1.0228175f;}else if(mode_==Mode::Image){imageYaw_=0;imagePitch_=0;imageFov_=90.0f;imageZoom_=1.0f;imagePanX_=imagePanY_=0.0f;}}
-void D3D11PreviewRenderer::Orbit(float dx,float dy){if(mode_==Mode::Model){yaw_+=dx*0.008f;pitch_=std::clamp(pitch_+dy*0.008f,-1.50f,1.50f);}else if(mode_==Mode::Image&&image360_){imageYaw_+=dx*0.0035f;imagePitch_=std::clamp(imagePitch_+dy*0.0035f,-1.50f,1.50f);}}
+void D3D11PreviewRenderer::FitModel(){if(mode_!=Mode::Model)return;target_={(boundsMin_.x+boundsMax_.x)*0.5f,(boundsMin_.y+boundsMax_.y)*0.5f,(boundsMin_.z+boundsMax_.z)*0.5f};float dx=boundsMax_.x-boundsMin_.x,dy=boundsMax_.y-boundsMin_.y,dz=boundsMax_.z-boundsMin_.z;modelRadius_=std::max(0.001f,0.5f*std::sqrt(dx*dx+dy*dy+dz*dz));distance_=modelRadius_*2.8f*sinf(XM_PIDIV4*0.5f)/sinf(ModelVerticalFov()*0.5f);}
+void D3D11PreviewRenderer::ResetView(){if(mode_==Mode::Model){yaw_=0.65f;pitch_=0.35f;modelFocalLengthMm_=kDefaultModelFocalLengthMm;FitModel();lightYaw_=materialPreview_?-2.1815f:0.0f;lightPitch_=materialPreview_?-1.0228175f:0.0f;}else if(mode_==Mode::Image){imageYaw_=0;imagePitch_=0;imageFov_=90.0f;imageZoom_=1.0f;imagePanX_=imagePanY_=0.0f;}}
+void D3D11PreviewRenderer::Orbit(float dx,float dy){if(mode_==Mode::Model){yaw_+=dx*0.008f;pitch_=std::clamp(pitch_-dy*0.008f,-1.50f,1.50f);}else if(mode_==Mode::Image&&image360_){imageYaw_+=dx*0.0035f;imagePitch_=std::clamp(imagePitch_+dy*0.0035f,-1.50f,1.50f);}}
 void D3D11PreviewRenderer::OrbitLight(float dx,float dy){if(mode_!=Mode::Model)return;lightYaw_+=dx*0.008f;lightPitch_=std::clamp(lightPitch_+dy*0.008f,-1.50f,1.50f);}
 float D3D11PreviewRenderer::ImageActualZoom() const noexcept {
     if(mode_!=Mode::Image||image360_||imageWidth_<=0||imageHeight_<=0||width_==0||height_==0)return 1.0f;
@@ -549,8 +596,24 @@ void D3D11PreviewRenderer::ClampImagePan() noexcept {
     imagePanX_=std::clamp(imagePanX_,-maxX,maxX);
     imagePanY_=std::clamp(imagePanY_,-maxY,maxY);
 }
-void D3D11PreviewRenderer::Pan(float dx,float dy){if(mode_==Mode::Model){float scale=distance_*0.0012f;XMVECTOR forward=XMVectorSet(cosf(pitch_)*sinf(yaw_),sinf(pitch_),cosf(pitch_)*cosf(yaw_),0);XMVECTOR right=XMVector3Normalize(XMVector3Cross(XMVectorSet(0,1,0,0),forward));XMVECTOR up=XMVector3Normalize(XMVector3Cross(forward,right));XMVECTOR t=XMLoadFloat3(&target_)+right*(-dx*scale)+up*(dy*scale);XMStoreFloat3(&target_,t);return;}if(mode_==Mode::Image&&!image360_){const float screenAspect=(float)std::max(1u,width_)/(float)std::max(1u,height_);const float imageAspect=imageHeight_>0?(float)imageWidth_/(float)imageHeight_:1.0f;const float sx=screenAspect>imageAspect?screenAspect/imageAspect:1.0f;const float sy=screenAspect>imageAspect?1.0f:imageAspect/screenAspect;const float zoom=std::max(0.10f,imageZoom_);imagePanX_-=2.0f*dx*sx/(std::max(1.0f,(float)width_)*zoom);imagePanY_-=2.0f*dy*sy/(std::max(1.0f,(float)height_)*zoom);ClampImagePan();}}
-void D3D11PreviewRenderer::Zoom(float d){if(mode_==Mode::Model)distance_=std::clamp(distance_*powf(0.88f,d/120.0f),modelRadius_*0.03f,modelRadius_*100.0f);else if(mode_==Mode::Image&&image360_)imageFov_=std::clamp(imageFov_-(d/120.0f)*5.0f,20.0f,120.0f);else if(mode_==Mode::Image){imageZoom_=std::clamp(imageZoom_*powf(1.15f,d/120.0f),0.10f,32.0f);ClampImagePan();}}
+void D3D11PreviewRenderer::Pan(float dx,float dy){if(mode_==Mode::Model){const float scale=2.0f*distance_*tanf(ModelVerticalFov()*0.5f)/static_cast<float>(height_);XMVECTOR forward=XMVectorSet(cosf(pitch_)*sinf(yaw_),sinf(pitch_),cosf(pitch_)*cosf(yaw_),0);XMVECTOR right=XMVector3Normalize(XMVector3Cross(XMVectorSet(0,1,0,0),forward));XMVECTOR up=XMVector3Normalize(XMVector3Cross(forward,right));XMVECTOR t=XMLoadFloat3(&target_)+right*(-dx*scale)+up*(dy*scale);XMStoreFloat3(&target_,t);return;}if(mode_==Mode::Image&&!image360_){const float screenAspect=(float)std::max(1u,width_)/(float)std::max(1u,height_);const float imageAspect=imageHeight_>0?(float)imageWidth_/(float)imageHeight_:1.0f;const float sx=screenAspect>imageAspect?screenAspect/imageAspect:1.0f;const float sy=screenAspect>imageAspect?1.0f:imageAspect/screenAspect;const float zoom=std::max(0.10f,imageZoom_);imagePanX_-=2.0f*dx*sx/(std::max(1.0f,(float)width_)*zoom);imagePanY_-=2.0f*dy*sy/(std::max(1.0f,(float)height_)*zoom);ClampImagePan();}}
+void D3D11PreviewRenderer::Zoom(float d){if(mode_==Mode::Model){
+    const float zoomRadius = modelRadius_ * (modelFocalLengthMm_ / kDefaultModelFocalLengthMm);
+    distance_=std::clamp(distance_*powf(0.88f,d/120.0f),zoomRadius*0.03f,zoomRadius*100.0f);
+}else if(mode_==Mode::Image&&image360_)imageFov_=std::clamp(imageFov_-(d/120.0f)*5.0f,20.0f,120.0f);else if(mode_==Mode::Image){imageZoom_=std::clamp(imageZoom_*powf(1.15f,d/120.0f),0.10f,32.0f);ClampImagePan();}}
+void D3D11PreviewRenderer::AdjustFocalLength(float wheelDelta) {
+    if (mode_ != Mode::Model) return;
+    // Perspective scale at the orbit target is proportional to focal length
+    // divided by distance. Move the eye by the same ratio while keeping the
+    // target fixed so only points at other depths change their relative scale.
+    const float nextFocalLength = AdjustedModelFocalLength(modelFocalLengthMm_, wheelDelta);
+    distance_ *= nextFocalLength / modelFocalLengthMm_;
+    modelFocalLengthMm_ = nextFocalLength;
+}
+
+float D3D11PreviewRenderer::ModelVerticalFov() const noexcept {
+    return 2.0f * std::atan((kModelSensorHeightMm * 0.5f) / modelFocalLengthMm_);
+}
 void D3D11PreviewRenderer::FitImage2D(){if(mode_!=Mode::Image||image360_)return;imageZoom_=1.0f;imagePanX_=0.0f;imagePanY_=0.0f;}
 void D3D11PreviewRenderer::SetImageActualSize(){if(mode_!=Mode::Image||image360_)return;imageZoom_=ImageActualZoom();ClampImagePan();}
 bool D3D11PreviewRenderer::Image2DAtFit() const noexcept{return mode_==Mode::Image&&!image360_&&std::abs(imageZoom_-1.0f)<0.001f&&std::abs(imagePanX_)<0.001f&&std::abs(imagePanY_)<0.001f;}
@@ -567,7 +630,7 @@ void D3D11PreviewRenderer::SetHdr360(bool enabled){if(mode_==Mode::Image&&imageH
 void D3D11PreviewRenderer::ToggleHdr360(){SetHdr360(!image360_);}
 
 void D3D11PreviewRenderer::ComputeCamera(XMMATRIX&view,XMMATRIX&proj,XMVECTOR&eye)const{
-    float aspect=(float)width_/(float)height_;float cp=cosf(pitch_),sp=sinf(pitch_),cy=cosf(yaw_),sy=sinf(yaw_);XMVECTOR target=XMLoadFloat3(&target_);XMVECTOR dir=XMVectorSet(cp*sy,sp,cp*cy,0);eye=target-dir*distance_;view=XMMatrixLookAtLH(eye,target,XMVectorSet(0,1,0,0));const float radius=std::max(modelRadius_,1.0e-6f);const float closestSurface=distance_-radius*1.05f;const float minNear=std::max(radius*1.0e-4f,distance_*0.002f);const float nearZ=closestSurface>minNear?closestSurface:minNear;const float farZ=std::max(nearZ*1.01f,distance_+radius*1.10f);proj=XMMatrixPerspectiveFovLH(XMConvertToRadians(45.0f),aspect,nearZ,farZ);
+    float aspect=(float)width_/(float)height_;float cp=cosf(pitch_),sp=sinf(pitch_),cy=cosf(yaw_),sy=sinf(yaw_);XMVECTOR target=XMLoadFloat3(&target_);XMVECTOR dir=XMVectorSet(cp*sy,sp,cp*cy,0);eye=target-dir*distance_;view=XMMatrixLookAtLH(eye,target,XMVectorSet(0,1,0,0));const float radius=std::max(modelRadius_,1.0e-6f);const float closestSurface=distance_-radius*1.05f;const float minNear=std::max(radius*1.0e-4f,distance_*0.002f);const float nearZ=closestSurface>minNear?closestSurface:minNear;const float farZ=std::max(nearZ*1.01f,distance_+radius*1.10f);proj=XMMatrixPerspectiveFovLH(ModelVerticalFov(),aspect,nearZ,farZ);
 }
 
 bool D3D11PreviewRenderer::FocusAtScreen(int x,int y){
@@ -575,7 +638,7 @@ bool D3D11PreviewRenderer::FocusAtScreen(int x,int y){
     XMMATRIX view,proj;XMVECTOR eye;ComputeCamera(view,proj,eye);XMVECTOR screen=XMVectorSet((float)x,(float)y,z,1);XMVECTOR world=XMVector3Unproject(screen,0,0,(float)width_,(float)height_,0,1,proj,view,XMMatrixIdentity());XMVECTOR d=world-eye;float dist=XMVectorGetX(XMVector3Length(d));if(dist<1.0e-6f)return false;d=XMVectorScale(d,1.0f/dist);XMStoreFloat3(&target_,world);distance_=dist;XMFLOAT3 df{};XMStoreFloat3(&df,d);pitch_=asinf(std::clamp(df.y,-1.0f,1.0f));yaw_=atan2f(df.x,df.z);return true;
 }
 
-void D3D11PreviewRenderer::RenderEnvironmentBackground(const XMMATRIX&){
+void D3D11PreviewRenderer::RenderEnvironmentBackground(){
     if(!envSRV_||!environmentEnabled_)return;
     if(materialPreview_&&!pbrPreviewState_.showEnvironmentBackground)return;
     ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);
@@ -592,7 +655,7 @@ void D3D11PreviewRenderer::RenderEnvironmentBackground(const XMMATRIX&){
     const float rotation=materialPreview_?XMConvertToRadians(pbrPreviewState_.hdrRotationDeg):0.0f;
     const float intensity=materialPreview_?std::max(0.001f,pbrPreviewState_.environmentIntensity):1.0f;
     ImageCB cb{};
-    cb.params0={yaw_+rotation,-pitch_,XMConvertToRadians(45.0f),-0.5f+std::log2(intensity)};
+    cb.params0={yaw_+rotation,-pitch_,ModelVerticalFov(),-0.5f+std::log2(intensity)};
     cb.params1={(float)width_/(float)height_,envHeight_?((float)envWidth_/envHeight_):2.0f,1.0f,(float)envHeight_};
     cb.params2={1,1,0,0};
     cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};
@@ -649,7 +712,9 @@ void D3D11PreviewRenderer::RenderPbrBackground(){
     ctx_->Draw(3,0);
 }
 
-void D3D11PreviewRenderer::Render(){
+void D3D11PreviewRenderer::Render() { Render(true); }
+
+void D3D11PreviewRenderer::Render(bool present){
     if(!rtv_)return;
     const float bgSdr[4]={0.055f,0.058f,0.065f,1};
     const float bgHdr[4]={0.0017f,0.0019f,0.0024f,1};
@@ -660,18 +725,42 @@ void D3D11PreviewRenderer::Render(){
     if(mode_==Mode::Model&&vb_&&ib_){
         XMMATRIX view,proj;XMVECTOR eye;ComputeCamera(view,proj,eye);
         if(materialPreview_){
-            if(envSRV_&&environmentEnabled_&&pbrPreviewState_.showEnvironmentBackground)RenderEnvironmentBackground(view);
+            if(envSRV_&&environmentEnabled_&&pbrPreviewState_.showEnvironmentBackground)RenderEnvironmentBackground();
             else RenderPbrBackground();
-        }else if(envSRV_&&environmentEnabled_)RenderEnvironmentBackground(view);
+        }else if(envSRV_&&environmentEnabled_)RenderEnvironmentBackground();
         else RenderNeutralBackground();
         ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),dsv_.Get());
         XMMATRIX vpM=XMMatrixTranspose(view*proj);UINT stride=sizeof(Vertex),offset=0;
         ctx_->IASetInputLayout(modelLayout_.Get());ctx_->IASetVertexBuffers(0,1,vb_.GetAddressOf(),&stride,&offset);ctx_->IASetIndexBuffer(ib_.Get(),DXGI_FORMAT_R32_UINT,0);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(modelVS_.Get(),nullptr,0);ctx_->PSSetShader(modelPS_.Get(),nullptr,0);ctx_->VSSetConstantBuffers(0,1,modelCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,modelCB_.GetAddressOf());
-        const float lcp=cosf(lightPitch_),lsp=sinf(lightPitch_),lcy=cosf(lightYaw_),lsy=sinf(lightYaw_);const XMFLOAT4 lightDir{lcp*lsy,lsp,lcp*lcy,0};XMFLOAT3 eye3{};XMStoreFloat3(&eye3,eye);
+        XMFLOAT3 eye3{};
+        XMStoreFloat3(&eye3, eye);
+        XMFLOAT4 lightDir{}, sideLight{}, backLight{};
+        if (materialPreview_) {
+            const float cosPitch = std::cos(lightPitch_);
+            lightDir = {cosPitch * std::sin(lightYaw_), std::sin(lightPitch_),
+                cosPitch * std::cos(lightYaw_), 0.0f};
+        } else {
+            // Camera-relative studio lights keep the default rig readable as the
+            // model orbits. Shift-drag rotates the whole rig in camera space.
+            const XMMATRIX rigToWorld = XMMatrixRotationRollPitchYaw(lightPitch_, lightYaw_, 0.0f)
+                * XMMatrixTranspose(view);
+            const auto light = [&](float x, float y, float z, float intensity) {
+                const XMVECTOR direction = XMVector3Normalize(
+                    XMVector3TransformNormal(XMVectorSet(x, y, z, 0.0f), rigToWorld));
+                XMFLOAT4 result{};
+                XMStoreFloat4(&result, XMVectorSetW(direction, intensity));
+                return result;
+            };
+            lightDir = light(0.55f, -0.78f, 0.72f, 0.0f); // Incoming key-light direction.
+            sideLight = light(0.90f, 0.22f, -0.55f, 1.15f);
+            backLight = light(0.45f, 0.75f, 0.85f, 0.70f);
+        }
         auto draw=[&](const SubmeshData&sm){
             const PreparedMaterial&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();const auto&m=mg.data;
             ctx_->RSSetState(wireframe_ ? (m.doubleSided?wireRaster_.Get():wireRasterCull_.Get()) : (m.doubleSided?raster_.Get():rasterCull_.Get()));
             ModelCB cb{};XMStoreFloat4x4(&cb.viewProj,vpM);cb.cameraPos={eye3.x,eye3.y,eye3.z,1};cb.lightDir=lightDir;cb.baseColorFactor=m.baseColor;
+            cb.sideLight=sideLight;cb.backLight=backLight;
+            cb.shadingParams.x = (!materialPreview_ && !smoothShading_) ? 1.0f : 0.0f;
             const float metallicFactor=(materialPreview_&&!mg.metallic)?std::clamp(pbrPreviewState_.scalarMetallic,0.0f,1.0f):m.metallic;
             cb.pbrParams={metallicFactor,m.roughness,m.ao,m.normalScale};cb.extraParams={m.heightScale,m.opacity,(float)m.alphaMode,m.alphaCutoff};
             cb.texFlags0={mg.baseColor?1.0f:0.0f,mg.normal?1.0f:0.0f,mg.roughness?1.0f:0.0f,mg.metallic?1.0f:0.0f};
@@ -692,7 +781,7 @@ void D3D11PreviewRenderer::Render(){
     }else if(mode_==Mode::Image&&imageSRV_){
         ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);ctx_->OMSetDepthStencilState(nullptr,0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(imagePS_.Get(),nullptr,0);ctx_->PSSetShaderResources(0,1,imageSRV_.GetAddressOf());ctx_->PSSetSamplers(0,1,environmentSampler_.GetAddressOf());ctx_->VSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ImageCB cb{};cb.params0={imageYaw_,imagePitch_,XMConvertToRadians(imageFov_),0.0f};cb.params1={(float)width_/(float)height_,(float)imageWidth_/(float)imageHeight_,image360_?1.0f:0.0f,(float)imageHeight_};cb.params2={imageHdr_?1.0f:0.0f,imageZoom_,imagePanX_,imagePanY_};cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};D3D11_MAPPED_SUBRESOURCE map{};if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}ctx_->Draw(3,0);ID3D11ShaderResourceView*nullSrv=nullptr;ctx_->PSSetShaderResources(0,1,&nullSrv);
     }
-    swap_->Present(1,0);
+    if(present) swap_->Present(1,0);
 }
 
 

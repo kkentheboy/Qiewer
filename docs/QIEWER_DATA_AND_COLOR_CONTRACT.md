@@ -1,5 +1,8 @@
 # Qiewer Data and Color Contract
 
+The model preview's neutral background dithers the display gradient before
+8-bit SDR output. The floating-point scRGB path uses the undithered gradient.
+
 Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
 
 Running-image IPC transports only a maximum-160px premultiplied sRGB BGRA
@@ -212,6 +215,11 @@ Rules:
 - A renderer never guesses color space from file extension or pixel values.
 - A decoder must not silently bake monitor output into pixels still labeled Source/Working.
 - `DisplayPrepared` pixels must not be sent through the same display transform again.
+
+The Model3D renderer adds its default camera-relative key, side fill and back
+lights in scene-linear shading before tone mapping. The side and back lights
+use lower intensity than the key. Shift-drag rotates the model light rig.
+PBR material preview retains its dedicated adjustable key and HDR controls.
 
 Raster Chroma results follow the same source/working direction. The bounded
 interactive result is a rendition only; the owning `DocumentSession` records

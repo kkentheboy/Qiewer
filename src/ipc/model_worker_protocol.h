@@ -35,6 +35,8 @@ enum class ControlCommand : std::uint16_t {
     Pan = 7,
     Zoom = 8,
     Focus = 9,
+    AdjustFocalLength = 10,
+    ToggleSmoothShading = 11,
 };
 
 enum class Status : std::uint32_t {
@@ -54,6 +56,7 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
+constexpr ProtocolVersion kModelProtocolVersion{1u, 2u};
 
 struct LoadModelPayload final {
     std::uint32_t width = 0u;
@@ -95,6 +98,10 @@ struct ResultPayload final {
 struct SurfaceReadyPayload final {
     SurfaceDescriptor surface{};
     ResourceLease lease{};
+    std::uint64_t triangleCount = 0u;
+    std::uint64_t quadCount = 0u;
+    std::uint64_t ngonCount = 0u;
+    std::uint64_t sourceBytes = 0u;
 };
 
 static_assert(std::is_standard_layout_v<LoadModelPayload> && std::is_trivially_copyable_v<LoadModelPayload>);
@@ -108,7 +115,7 @@ static_assert(sizeof(EnvironmentPayload) == 8u, "EnvironmentPayload wire size ch
 static_assert(sizeof(ControlPayload) == 12u, "ControlPayload wire size changed");
 static_assert(sizeof(ResizePayload) == 8u, "ResizePayload wire size changed");
 static_assert(sizeof(ResultPayload) == 8u, "ResultPayload wire size changed");
-static_assert(sizeof(SurfaceReadyPayload) == sizeof(SurfaceDescriptor) + sizeof(ResourceLease));
+static_assert(sizeof(SurfaceReadyPayload) == sizeof(SurfaceDescriptor) + sizeof(ResourceLease) + 32u);
 
 constexpr fasticc::ipc::MessageType WireType(MessageType type) noexcept {
     return static_cast<fasticc::ipc::MessageType>(static_cast<std::uint16_t>(type));
@@ -138,7 +145,8 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
 
 inline ErrorCode ValidateHeader(const fasticc::ipc::MessageHeader& header) noexcept {
     if (header.magic != kProtocolMagic) return ErrorCode::BadMagic;
-    if (!IsSupportedProtocol(header.version)) return ErrorCode::UnsupportedVersion;
+    if (header.version.major != kModelProtocolVersion.major ||
+        header.version.minor != kModelProtocolVersion.minor) return ErrorCode::UnsupportedVersion;
     if (header.headerSize != sizeof(fasticc::ipc::MessageHeader)) return ErrorCode::InvalidHeader;
     if (header.payloadSize > kMaxControlPayloadBytes) return ErrorCode::OversizedControlPayload;
     if (!IsKnownMessageType(ModelType(header))) return ErrorCode::InvalidMessageType;
@@ -195,6 +203,8 @@ inline ErrorCode ValidateControlPayload(const ControlPayload& payload, std::uint
     case ControlCommand::Pan:
     case ControlCommand::Zoom:
     case ControlCommand::Focus:
+    case ControlCommand::AdjustFocalLength:
+    case ControlCommand::ToggleSmoothShading:
         return ErrorCode::None;
     default:
         return ErrorCode::InvalidMessageType;

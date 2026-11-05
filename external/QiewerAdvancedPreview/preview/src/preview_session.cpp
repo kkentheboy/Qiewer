@@ -219,7 +219,10 @@ bool PreviewSession::PrepareEnvironment(const std::wstring& sourcePath, std::uin
     out = {};
     HdrImageData image;
     std::wstring resolved;
-    if (!LoadNearbyEnvironmentImage(sourcePath, image, resolved, error, cancelled)) return false;
+    if (!LoadNearbyEnvironmentImage(sourcePath, image, resolved, error, cancelled)) {
+        if (error.empty()) error = L"同目录中未找到可用的经纬度 HDRI。";
+        return false;
+    }
     if (!renderer_.PrepareHdr(image, true, out.image, error)) return false;
     out.kind = PreparedPreviewKind::Environment;
     out.generation = generation;
@@ -291,6 +294,7 @@ bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGen
         case PreparedPreviewKind::Environment:
             if (activeMode_ != AdvancedPreviewMode::Model3D && activeMode_ != AdvancedPreviewMode::PbrMaterial) return false;
             renderer_.CommitEnvironment(std::move(prepared.image));
+            if (activeMode_ == AdvancedPreviewMode::Model3D) renderer_.SetEnvironmentEnabled(true);
             return true;
         default:
             return false;
@@ -381,6 +385,12 @@ PreviewCommandEffect PreviewSession::Execute(PreviewCommand command) {
             renderer_.SetEnvironmentEnabled(!renderer_.EnvironmentEnabled()); out.redraw = true; break;
         case PreviewCommand::ToggleWireframe:
             renderer_.SetWireframe(!renderer_.Wireframe()); out.redraw = true; break;
+        case PreviewCommand::ToggleSmoothShading:
+            if (activeMode_ == AdvancedPreviewMode::Model3D) {
+                renderer_.ToggleSmoothShading();
+                out.redraw = true;
+            }
+            break;
         case PreviewCommand::ToggleHdr360: renderer_.ToggleHdr360(); out.redraw = true; break;
         case PreviewCommand::ShapeSphere:
         case PreviewCommand::ShapePlane:

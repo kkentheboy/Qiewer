@@ -43,7 +43,9 @@ assert 'MoveFileExW(' not in compression and 'ReplaceFileW(' not in compression
 assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression
 assert 'CreateUndoBackup(' in compression
 assert 'compression_.stagedIdentity' in compression
-assert 'settings_.replaceSourceAfterFormatChange' in compression
+assert '!createCopy && CompressionSaveRequestsRecycle(source, finalPath)' in compression
+assert '!SamePath(source, target) && settings_.replaceSourceAfterFormatChange' in block(
+    'bool CompressionSaveRequestsRecycle(', 'struct CompressionSavePresentation')
 assert 'if (createCopy || !replaceSourceAfterFormatChange)' in compression
 assert 'CompressionCopyFinalPath(source, compression_.finalPath)' in compression
 

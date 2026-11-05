@@ -1401,7 +1401,8 @@ void AdvancedPreviewHost::WorkerMain() {
                     break;
                 case WorkKind::Environment:
                     completion->kind = CompletionKind::Environment;
-                    completion->success = request.auxiliaryPath.empty()
+                    completion->nearbyEnvironment = request.auxiliaryPath.empty();
+                    completion->success = completion->nearbyEnvironment
                         ? bridge_.PrepareEnvironmentFor(
                             request.path, request.generation, completion->prepared, completion->error, cancelled)
                         : bridge_.PrepareEnvironmentFileFor(
@@ -1507,11 +1508,8 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     const int width = std::max<LONG>(1, viewport.right - viewport.left);
     const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
-    RECT previousClient{};
-    const bool havePreviousClient = GetClientRect(surface_, &previousClient) != FALSE;
-    const bool sizeChanged = !havePreviousClient ||
-        previousClient.right - previousClient.left != width ||
-        previousClient.bottom - previousClient.top != height;
+    const bool gpuResize = allowGpuResize &&
+        !bridge_.ViewportSizeMatches(static_cast<unsigned>(width), static_cast<unsigned>(height));
     SetWindowPos(surface_, HWND_BOTTOM, viewport.left, viewport.top, width, height,
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
@@ -1525,7 +1523,7 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     // ResizeBuffers discards the current swap-chain image. EnsureSurface() is
     // called on every deferred navigation, so resizing an unchanged viewport
     // used to erase the retained HDR/EXR frame before the next decode committed.
-    if (allowGpuResize && sizeChanged) {
+    if (gpuResize) {
         std::uint64_t generation = 0u;
         {
             std::lock_guard<std::mutex> lock(currentStateMutex_);
@@ -1536,7 +1534,7 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     RefreshSurfaceVisibility();
     // A real resize discards the presented back buffer. Re-present immediately
     // when the bridge owns current pixels; unchanged navigation must not touch it.
-    if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
+    if (gpuResize && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
 }
 
 void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
@@ -1657,7 +1655,7 @@ void AdvancedPreviewHost::SetParentOverlayOcclusions(
     if (!changed) return;
     parentOverlayRequested_ = std::move(requested);
     ApplyParentOverlayOcclusion();
-    if (SurfaceVisible() && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
+    if (SurfaceVisible() && bridge_.SurfaceShouldBeVisible()) bridge_.Render(false);
 }
 
 void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx) {
@@ -1887,6 +1885,7 @@ void AdvancedPreviewHost::Orbit(float dx, float dy) { bridge_.Orbit(dx, dy); Ren
 void AdvancedPreviewHost::OrbitLight(float dx, float dy) { bridge_.OrbitLight(dx, dy); Render(); }
 void AdvancedPreviewHost::Pan(float dx, float dy) { bridge_.Pan(dx, dy); Render(); }
 void AdvancedPreviewHost::Zoom(float delta) { bridge_.Zoom(delta); Render(); }
+void AdvancedPreviewHost::AdjustFocalLength(float delta) { bridge_.AdjustFocalLength(delta); Render(); }
 void AdvancedPreviewHost::FitBrowse2D() { bridge_.FitBrowse2D(); Render(); }
 void AdvancedPreviewHost::ActualBrowse2D() { bridge_.ActualBrowse2D(); Render(); }
 bool AdvancedPreviewHost::ToggleBrowse2DFitAndActual(int x, int y) { const bool ok = bridge_.ToggleBrowse2DFitAndActual(x, y); if (ok) Render(); return ok; }

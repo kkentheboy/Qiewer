@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include <qiewer_preview/preview_asset.h>
 #include <qiewer_preview/pbr/pbr_preview_state.h>
 #include <array>
@@ -34,6 +37,7 @@ public:
         std::vector<PreparedMaterial> materials;
         DirectX::XMFLOAT3 boundsMin{}, boundsMax{};
         bool materialPreview = false;
+        ModelFaceCounts sourceFaces{};
         bool empty() const { return !vb || !ib; }
     };
     struct PreparedImage {
@@ -175,7 +179,7 @@ public:
             return false;
         }
         const HRESULT acquired = keyedMutex->AcquireSync(0u, 5000u);
-        if (FAILED(acquired)) {
+        if (acquired != S_OK) {
             error = L"PreviewCore: timed out acquiring worker shared output.";
             return false;
         }
@@ -218,6 +222,13 @@ public:
     void ClearContent();
     void RetireGpuPipeline() noexcept;
     void Render();
+    void Render(bool present);
+    void PresentExternalFrame() { if (swap_) swap_->Present(0u, 0u); }
+    ModelFaceCounts SourceModelFaces() const noexcept { return sourceModelFaces_; }
+    static constexpr float kDefaultModelFocalLengthMm = 28.9705627f;
+    static float AdjustedModelFocalLength(float focalLengthMm, float wheelDelta) noexcept {
+        return std::clamp(focalLengthMm * std::pow(1.12f, wheelDelta / 120.0f), 12.0f, 68.0f);
+    }
 
     void ResetView();
     void FitModel();
@@ -225,6 +236,7 @@ public:
     void OrbitLight(float dx, float dy);
     void Pan(float dx, float dy);
     void Zoom(float wheelDelta);
+    void AdjustFocalLength(float wheelDelta);
     void FitImage2D();
     void SetImageActualSize();
     bool ToggleImageFitAndActual(int x, int y);
@@ -235,6 +247,7 @@ public:
 
     void SetWireframe(bool enabled) noexcept { wireframe_ = enabled; }
     bool Wireframe() const noexcept { return wireframe_; }
+    void ToggleSmoothShading() noexcept { smoothShading_ = !smoothShading_; }
     void SetEnvironmentEnabled(bool enabled) noexcept { environmentEnabled_ = enabled; }
     bool EnvironmentEnabled() const noexcept { return environmentEnabled_; }
 
@@ -262,8 +275,9 @@ private:
                                Microsoft::WRL::ComPtr<ID3D11Buffer>& ib,
                                std::wstring& error) const;
     ID3D11SamplerState* MaterialSampler(const TextureSamplingData& s) const;
+    float ModelVerticalFov() const noexcept;
     void ComputeCamera(DirectX::XMMATRIX& view, DirectX::XMMATRIX& proj, DirectX::XMVECTOR& eye) const;
-    void RenderEnvironmentBackground(const DirectX::XMMATRIX& view);
+    void RenderEnvironmentBackground();
     void RenderNeutralBackground();
     void RenderPbrBackground();
     void ReleaseModelContent();
@@ -319,6 +333,8 @@ private:
 
     float yaw_ = 0.65f;
     float pitch_ = 0.35f;
+    static constexpr float kModelSensorHeightMm = 24.0f;
+    float modelFocalLengthMm_ = kDefaultModelFocalLengthMm;
     float distance_ = 3.0f;
     DirectX::XMFLOAT3 target_{0,0,0};
     float modelRadius_ = 1.0f;
@@ -332,6 +348,8 @@ private:
     float imagePanX_ = 0.0f;
     float imagePanY_ = 0.0f;
     bool wireframe_ = false;
+    bool smoothShading_ = true;
+    ModelFaceCounts sourceModelFaces_{};
     bool environmentEnabled_ = true;
     bool materialPreview_ = false;
     pbr::PreviewState pbrPreviewState_ = pbr::DefaultPreviewState();

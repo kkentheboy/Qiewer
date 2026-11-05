@@ -1236,6 +1236,27 @@
         settings_ = originalSettings;
         normalThumbnailSelection_.clear();
         normalThumbnailSelectionAnchor_.reset();
+        EnsureCompressionControls();
+        SetWorkspaceMode(WorkspaceMode::CompressionCompare);
+        compression_.sourcePath = L"photo.png";
+        const auto compressionButtonShows = [&](const wchar_t* target, bool recycle, const wchar_t* label) {
+            compression_.finalPath = target;
+            settings_.replaceSourceAfterFormatChange = recycle;
+            LayoutToolbarButtons();
+            wchar_t caption[64]{};
+            GetWindowTextW(compressionSaveButton_, caption, static_cast<int>(std::size(caption)));
+            return std::wstring_view(caption) == label;
+        };
+        check(compressionButtonShows(L"photo.png", true, L"替换原图"),
+            L"same-format compression toolbar names replacement");
+        check(compressionButtonShows(L"photo.jpg", false, L"保存新文件"),
+            L"format-changing compression toolbar names a new file when retaining the source");
+        check(compressionButtonShows(L"photo.jpg", true, L"保存并回收原图"),
+            L"format-changing compression toolbar names recycling when enabled");
+        compression_.Clear();
+        settings_.replaceSourceAfterFormatChange = originalSettings.replaceSourceAfterFormatChange;
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        LayoutToolbarButtons();
         check(RunControlledEditSessionTests() == 0, L"production quick edit session regressions");
         check(RunControlledCacheBudgetTests() == 0, L"production settings/cache budget regressions");
         fasticc::AppendDiagnosticLog(L"STAGE3_TEST", L"COMPLETE checks=" +

@@ -465,7 +465,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
     settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
     settings.fileDetailsHidden = document.GetInt(L"Viewing", L"FileDetailsHidden", 0) != 0;
-    settings.thumbnailSidebarExpanded = document.GetInt(L"Viewing", L"ThumbnailSidebarExpanded", 1) != 0;
+    settings.thumbnailSidebarExpanded = document.GetInt(L"Viewing", L"ThumbnailSidebarExpanded", settings.fileDetailsHidden ? 0 : 1) != 0;
     settings.thumbnailSidebarWidth = ClampInt(document, L"Viewing", L"ThumbnailSidebarWidth", 280, 240, 340);
     settings.thumbnailSortMode = ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 16);
     settings.thumbnailRecentFolders = document.Get(L"Viewing", L"ThumbnailRecentFolders");

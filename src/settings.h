@@ -331,7 +331,7 @@ inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context
             action == ShortcutAction::Fullscreen || action == ShortcutAction::Previous ||
             action == ShortcutAction::Next;
     case ShortcutContext::Model3D:
-        return action == ShortcutAction::Fit ||
+        return action == ShortcutAction::Fit || action == ShortcutAction::ToggleFileDetails ||
             action == ShortcutAction::Fullscreen;
     case ShortcutContext::Ocr:
         return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
