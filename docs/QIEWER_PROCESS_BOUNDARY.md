@@ -176,6 +176,31 @@ Worker side:
 - model protocol supports load/stage/activate, environment, control, release and shutdown;
 - rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease`.
 
+Model IPC 1.2 carries the source triangle, quad and n-gon counts and source file
+size beside the initial or resized surface lease. OBJ and FBX classify the
+source faces that contribute to the scene before triangulation, counting each
+rendered mesh instance. glTF, GLB and STL count the imported triangles. These
+scalar fields are presentation metadata.
+The client applies them only with the current model surface. The producer
+requires a successful keyed acquire before copying, and the viewer releases
+the keyed frame after drawing and before presenting its own swap chain.
+The Model3D smooth-shading command uses the existing generation-tagged control
+route and frame ticker. The renderer defaults to interpolated vertex normals
+for each loaded model. Flat shading uses geometric triangle normals in the
+shader, without rebuilding the mesh or modifying the source file.
+
+An Environment toolbar command deferred during static-to-realtime activation
+returns through the same ViewerApp dispatch as a command in an active preview.
+ViewerApp requests a nearby HDRI through AdvancedPreviewHost when the scene has
+no environment. A current Model3D lookup failure opens the existing native
+file picker. Its acceptance is checked against the original source, generation
+and mode before queuing an explicit environment request. Cancelling the picker
+does not queue work. The environment button toggles the scene's retained map;
+its context menu allows replacing the map in an active model. A successful
+replacement enables the new map, while a file preparation failure leaves the
+previous map in place and shows an owned native error. ViewerApp holds no
+persistent environment choice.
+
 `ModelWorkerClient` correlates each Result/Error/SurfaceReady response with the
 existing request id and carried generation, and validates its response type,
 bounded payload and status. A completely consumed backend error leaves the
@@ -425,9 +450,21 @@ PDFium serialization does not transfer AI session/history authority to the runti
 3D resize carries bounded Host dimensions and the current generation through the
 existing AdvancedPreviewHost executor. One coalesced resize marker is serviced
 after pending navigation work; it cannot overwrite a queued load/environment.
+During live sizing the child HWND follows the client first. Settling compares
+against the last viewport sent to the renderer, so moving the HWND cannot skip
+the final GPU resize. Staged activation reconciles earlier frame dimensions on
+the existing executor before committing. A later size change that races that
+commit uses the same coalesced resize path.
 The worker returns a newly sized shared-surface lease. UI Render validates and
 adopts only the latest generation/resize serial while retaining the old frame.
 Focus maps child-client coordinates to the accepted remote surface and rejects
 picks while resize is pending. Shutdown cancels the same executor and detaches
 its scheduling/render callbacks after join; no second thread or Session owner
 is introduced.
+
+For continuous model orbit, the ViewerApp presentation ticker accumulates
+pointer motion. The bridge submits an orbit batch and polls its current shared
+surface without waiting on the keyed mutex. It services the frame before
+submitting the next accumulated batch and bounds retries if the worker stops
+delivering frames. The existing host retains the last complete presentation
+while rendering is pending and clears motion on source or mode changes.

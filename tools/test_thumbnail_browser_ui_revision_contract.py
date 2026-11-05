@@ -22,9 +22,11 @@ if 'ShowThumbnailFilterMenu(' in MAIN or 'ShowThumbnailSortMenu(' in MAIN:
 require('DrawThumbnailFilterPanel(chrome,progress);', 'inline filter panel must be painted')
 require('DrawThumbnailSortPanel(chrome,progress);', 'inline sort panel must be painted')
 
-# Sidebar has one visibility authority shared with normal file info and a short slide animation.
-require('void SetFileDetailsAndThumbnailSidebarHidden(bool hidden)', 'shared file-info/sidebar visibility authority is missing')
-require('SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);', 'H/sidebar toggle must use the shared visibility authority')
+# Photo metadata and the folder sidebar keep separate saved preferences.
+require('SetThumbnailSidebarExpanded(!settings_.thumbnailSidebarExpanded);', 'sidebar arrow must use its own saved preference')
+require('settings_.fileDetailsHidden = fileDetailsHidden_;', 'H must save photo metadata visibility')
+if 'settings_.thumbnailSidebarExpanded = !fileDetailsHidden_' in MAIN:
+    raise AssertionError('photo metadata visibility must not overwrite the folder sidebar')
 require('kThumbnailSidebarTransitionDurationMs = 150', 'sidebar slide must stay short/simple')
 require('EaseOutCubic(t)', 'sidebar slide must use eased progress')
 require('(layout.canvas.bottom - contentTop - toggleHeight) * 0.5f', 'normal sidebar handle must be vertically centered')
@@ -36,7 +38,7 @@ require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chro
 require('BuildThumbnailSidebarTreeRows', 'sidebar must build Explorer-like hierarchy rows')
 require('thumbnailTreeLevels', 'thumbnail worker must provide sibling levels for the active path')
 require('L"最近文件夹"', 'recent-folder heading is missing')
-require('L"收藏夹"', 'favorites heading is missing')
+require('L"常用文件夹"', 'favorites heading is missing')
 require('ThumbnailSidebarFavoriteRows', 'favorites rows are missing')
 require('ThumbnailSidebarRecentRows', 'recent-folder rows are missing')
 require('ThumbnailRecentFolders()', 'recent-folder rows must use the runtime recent-folder source')

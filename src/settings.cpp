@@ -149,7 +149,7 @@ std::atomic<std::uint64_t> gSettingsWindowToken{1u};
 
 
 constexpr std::array<const wchar_t*, kHelpNavCount> kHelpSectionHeadings = {
-    L"浏览", L"编辑", L"裁剪缩放", L"对比", L"OCR", L"压缩", L"收藏夹", L"快捷键"
+    L"浏览", L"编辑", L"裁剪", L"对比", L"OCR", L"压缩", L"选片篮", L"快捷键"
 };
 
 constexpr wchar_t kHelpText[] =
@@ -168,11 +168,11 @@ constexpr wchar_t kHelpText[] =
     L"• 取色操作：默认快捷键 I，可在“快捷键”修改；移动鼠标查看颜色，单击复制 HEX；Esc——退出。\r\n"
     L"• 抠像：范围分为“整图 / 区域”，操作分为“移除 / 恢复”；单击图片只产生本次预览，点“应用”提交，点“撤销”取消本次。Ctrl+Z——撤销上一条已应用操作；Enter——应用 / 完成；Esc——撤销本次 / 退出。\r\n\r\n"
 
-    L"裁剪缩放\r\n"
-    L"• 比例：16:9 → 3:2 → 4:3 → 1:1 → 3:4 → 2:3 → 9:16。\r\n"
-    L"• 缩放倍率默认 2×，可输入任意 1× 以上数值（支持小数）；1× 只裁剪。最终任一边超过 10000 px 时会先警告确认。\r\n"
+    L"裁剪\r\n"
+    L"• 浏览时按 C 进入快速裁剪，Ctrl + 滚轮切换裁剪比例。完整编辑的裁剪工具也可从菜单选比例。\r\n"
+    L"• 快速裁剪按原图像素裁切，不放大。锁定比例时，尺寸达到图像边界后会按比例限制。\r\n"
     L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n"
-    L"• Enter——确认；Esc——先清除当前裁剪框并留在裁切模式，再按一次退出裁剪缩放模式。水平 / 垂直翻转会显示短动画，但不会阻塞后续操作。\r\n\r\n"
+    L"• Enter——确认；快速裁剪中按 Esc——先清除当前裁剪框，再按一次退出。\r\n\r\n"
 
     L"对比\r\n"
     L"怎么开始\r\n"
@@ -188,22 +188,22 @@ constexpr wchar_t kHelpText[] =
     L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
 
     L"压缩与导出\r\n"
-    L"• 快速压缩——直接减少体积；结果显示“原体积 → 新体积”及输出尺寸。\r\n"
-    L"• 转换与导出——支持 JPG、PNG、BMP、TIFF 格式转换，可设置输出质量、最长边或体积上限，支持单张与批量导出。\r\n"
+    L"• 快速压缩——结果显示体积变化、输出尺寸和目标文件，确认按钮会说明如何处理原图。\r\n"
+    L"• 转换磁盘文件——支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。要导出未保存的编辑，请在编辑器中选择“保存副本”。\r\n"
     L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n"
 
-    L"收藏夹\r\n"
-    L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部收藏夹；最多 12 张。\r\n"
+    L"选片篮\r\n"
+    L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部选片篮；最多 12 张。\r\n"
     L"• 拖动过程中画面中心偏下会显示“松开：…”提示，真正动作只在松开右键时提交。\r\n"
     L"• 右键临时图片——取消固定；右侧按钮——清空、导出或收起；收起后点击顶部中央的小展开按钮——重新展开。\r\n"
-    L"• 收藏夹只保存用户主动加入的临时图片，不会从 Compare 自动收集同源文件。\r\n\r\n"
+    L"• 选片篮只保存用户主动加入的图片。固定目录请用缩略图侧栏的「常用文件夹」。\r\n\r\n"
 
     L"快捷键\r\n"
     L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
     L"• 普通浏览优先执行当前自定义组合；C 未被其他绑定占用时才进入快速裁剪；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
     L"• 普通浏览的快速裁剪使用未被自定义绑定占用的 C；确认保存或退出后返回浏览。\r\n"
-    L"• 对比：按住 D——黑白差异热力图，松开恢复；未被自定义绑定占用的 H 可统一隐藏/显示浏览与对比画面的文件信息；缩略图页侧栏与该状态同步展开/收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+    L"• 对比：按住 D——黑白差异热力图，松开恢复；未被自定义绑定占用的 H 可统一隐藏/显示浏览与对比画面的文件信息；缩略图侧栏由边缘箭头独立展开或收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
 // Performance/storage tuning is a product runtime policy (runtime_tuning.h),
 // not a user preference. Legacy INI keys are simply ignored by this UI.
@@ -2685,10 +2685,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->autoLoop = AddSwitchControl(
                 *state, L"序列结束后自动循环", 200, 386, 300, kIdAutoLoop);
 
-            AddSectionCard(*state, L"收藏夹", 184, 436, 696, 66, kSettingsViewingTab);
+            AddSectionCard(*state, L"选片篮", 184, 436, 696, 66, kSettingsViewingTab);
             state->preserveTemporaryGroup = AddSwitchControl(
-                *state, L"退出后保留收藏夹", 200, 462, 300, kIdPreserveTemporaryGroup);
-            state->clearTemporaryGroup = AddControl(*state, L"BUTTON", L"清空收藏夹",
+                *state, L"退出后保留选片篮", 200, 462, 300, kIdPreserveTemporaryGroup);
+            state->clearTemporaryGroup = AddControl(*state, L"BUTTON", L"清空选片篮",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 536, 462, 154, 28, kIdClearTemporaryGroup);
 
             // Section 2: 编辑与 OCR (EditingOcr)
@@ -2823,7 +2823,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             AddSectionCard(*state, L"模式内安全键", 184, 298, 696, 148, kSettingsShortcutTab);
             AddLabel(*state, L"浏览：自定义组合优先；未命中时支持 C 快速裁剪。Esc、Enter、Alt+F4 保留；F11 可重设。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
                 200, 324, 668);
-            AddLabel(*state, L"对比：D 按住差异热力图；H 统一切换浏览/对比信息并同步展开/收起缩略图侧栏；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+            AddLabel(*state, L"对比：D 按住差异热力图；H 切换浏览/对比的照片信息；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
                 200, 356, 668);
             AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 200, 396, 146, 30, kIdShortcutReset);

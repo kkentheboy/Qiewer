@@ -85,6 +85,8 @@ int main() {
     CHECK(!ShortcutActionAllowed(ShortcutAction::Open, ShortcutContext::Thumbnail));
     CHECK(ShortcutActionAllowed(ShortcutAction::Fullscreen, ShortcutContext::Thumbnail));
     CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Normal) == ShortcutAction::ToggleFileDetails);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Model3D) == ShortcutAction::ToggleFileDetails);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('H', kShortcutModifierCtrl), ShortcutContext::Model3D) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('F'), ShortcutContext::Thumbnail) == ShortcutAction::ToggleThumbnailBrowser);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Compare) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Normal) == ShortcutAction::None);
@@ -129,6 +131,12 @@ int main() {
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
     CHECK(decodedRoundTrip.fileDetailsHidden && !decodedRoundTrip.showModeHelpButton);
+    CHECK(decodedRoundTrip.thumbnailSidebarExpanded);
+    const auto legacyHidden = DecodeSettingsIni(ParseSettingsIni(L"[Viewing]\nFileDetailsHidden=1\n"));
+    CHECK(legacyHidden.fileDetailsHidden && !legacyHidden.thumbnailSidebarExpanded);
+    const auto explicitSidebar = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\nFileDetailsHidden=1\nThumbnailSidebarExpanded=1\n"));
+    CHECK(explicitSidebar.fileDetailsHidden && explicitSidebar.thumbnailSidebarExpanded);
     CHECK(decodedRoundTrip.rawJpegGroupBrowse);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);

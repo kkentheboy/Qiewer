@@ -86,7 +86,8 @@ assert "pdfRuntime_.QueuePageRequest(PdfPageRequestState" in REQUEST
 # It may be used only when it meets the edge demand; if it is used during
 # navigation, the raw raster zoom must be converted by the old/new page width.
 assert "PdfSessionRuntime::PageImageMeetsPreview(*cached, previewEdge," in REQUEST
-assert "DisplayPdfPageImage(cached, preserveView, previewEdge);" in REQUEST
+assert "DisplayPdfPageImage(cached, preserveView, previewEdge, placement, pageIndex, true);" in REQUEST
+assert prepare < DISPLAY.index("pdfRuntime_.CommitCachedPage(*requestedPage)") < commit
 assert "pdfRuntime_.ReservePagePrefetch(pageIndex, previewEdge, generation," in PREFETCH
 assert "const bool meets=" in PDF_RUNTIME
 assert "PageImageMeetsPreview(*cached->second.image,previewEdge,descriptor)" in PDF_RUNTIME

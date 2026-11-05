@@ -147,9 +147,9 @@ need('preserveVisibleSurfaceUntilCommit_' in advanced_preview_header and
 need('if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;' in advanced_preview_host and
      'preserveVisibleSurfaceUntilCommit_ = false;' in advanced_preview_host,
      'retained HDR/EXR swap-chain surface can still be hidden before target commit')
-need('const bool sizeChanged =' in advanced_preview_host and
-     'if (allowGpuResize && sizeChanged)' in advanced_preview_host and
-     'if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible())' in advanced_preview_host,
+need('const bool gpuResize = allowGpuResize &&' in advanced_preview_host and
+     '!bridge_.ViewportSizeMatches(' in advanced_preview_host and
+     'if (gpuResize && bridge_.SurfaceShouldBeVisible())' in advanced_preview_host,
      'EnsureSurface can still discard the retained swap-chain via redundant ResizeBuffers')
 
 # The host now retains a +/-2 non-current hot ring. A 4K HDR/EXR proxy is

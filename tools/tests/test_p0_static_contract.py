@@ -35,7 +35,7 @@ for token in selection_forbidden:
 # User-facing terminology is Favorites; internal persistence names may remain TemporaryGroup.
 for token in ['临时分组', '临时组', 'Temporary Group']:
     check(token not in joined, f'old user-facing favorites name remains: {token}')
-check('L"收藏夹"' in settings and 'L"清空收藏夹"' in settings and 'L"松开：加入收藏夹"' in main,
+check('L"选片篮"' in settings and 'L"清空选片篮"' in settings and 'L"松开：加入选片篮"' in main,
       'Favorites UI naming is incomplete')
 
 # Ordinary edit history uses the single history source requested by the product.

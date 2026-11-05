@@ -25,6 +25,11 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 16. **AI reuses existing identity/worker/PDFium/native recovery.** Do not create another VectorDocument, AI worker, or general PDF parser.
 17. **Ordinary PDF remains distinct from AI PDFium.** Current ordinary backend is WinRT `Windows.Data.Pdf` behind the PDF worker façade.
 18. **3D Host remains authority.** `AdvancedPreviewHost` decides current path/generation/mode/presentation; model worker only executes heavy work.
+
+Model preview routes middle-button pan and Ctrl-wheel focal length through the
+existing preview host. The renderer owns the lens angle and resets it with the
+view. Regular wheel still changes camera distance. Photo information visibility
+and thumbnail folder-sidebar expansion use their own existing Viewing preferences.
 19. **RawCore color boundary stays Working.** CUDA is optional acceleration with CPU fallback; neither path owns monitor ICC/UI state.
 20. **Interface change => whole-repo old-reference search.** Include `src`, `external`, tests/contracts, CMake/workflow, audits and generators.
 21. **Do targeted validation before the full Gate.** Do not use self-hosted CI as a one-error-at-a-time syntax debugger.
@@ -303,10 +308,12 @@ Read the corresponding current document first, identify the row in `QIEWER_OWNER
 
 Save mode selection accepts only the explicit Copy or eligible Overwrite action.
 System cancellation, unknown results and dialog failure cancel before save work
-and never persist the default-overwrite checkbox. Compression comparison shows
-whether confirmation overwrites the current path or publishes a new file with
-the source retained. Normal source retention is a successful outcome; actual
-publication, identity and recovery failures retain their existing warnings.
+and never persist the default-overwrite checkbox. The compression comparison
+button and summary show whether confirmation replaces the original, saves a
+new file with the original retained, or saves a new file and then recycles the
+original. The summary names the target of that action. Normal source retention
+is a successful outcome. Publication, identity and recovery failures retain
+their existing warnings.
 
 Split success uses one nonmodal result notice with count, skipped blanks and
 output directory; the existing Viewer context menu opens the last first slice

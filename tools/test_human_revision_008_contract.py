@@ -72,7 +72,7 @@ require('pendingThumbnailComparePaths_' in MAIN and 'TryResumePendingThumbnailCo
 # 5. Pinned Favorites and a separate recent-folder section, with persistent pins.
 require('std::wstring thumbnailFavoriteFolders;' in SETTINGS, 'favorite folders setting missing')
 require('ThumbnailFavoriteFolders' in PERSIST, 'favorite folders persistence missing')
-require('SetThumbnailFolderFavorite(' in MAIN and '固定到收藏夹' in MAIN and '从收藏夹取消固定' in MAIN,
+require('SetThumbnailFolderFavorite(' in MAIN and '固定到常用文件夹' in MAIN and '从常用文件夹取消固定' in MAIN,
         'sidebar pin/unpin actions missing')
 favorites = block(MAIN, 'std::vector<std::wstring> ThumbnailSidebarFavoriteRows(', 'std::wstring ThumbnailCommittedDirectory()')
 require('thumbnailFavoriteFolders_' in favorites and 'ThumbnailFrequentFolders()' not in favorites,
@@ -86,7 +86,7 @@ require('SamePath(existing, path)' in recent,
         'recent rows must de-duplicate equivalent paths')
 if 'std::stable_sort' in recent:
     raise AssertionError('recent rows must preserve owner order rather than being re-sorted')
-require('L"收藏夹"' in MAIN and 'L"最近文件夹"' in MAIN,
+require('L"常用文件夹"' in MAIN and 'L"最近文件夹"' in MAIN,
         'favorites and recent folders must have separate sidebar headings')
 
 # 6. Hidden directories are excluded from worker, expansion probes and favorite/recent rows.

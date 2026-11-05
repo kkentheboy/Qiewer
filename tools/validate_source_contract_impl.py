@@ -706,7 +706,7 @@ def main() -> int:
     for token in ("IDC_SIZEWE", "cancelAction", "confirmAction", "transparency checkerboard", "Stronger hover"):
         if token not in main_cpp and token not in owner_draw:
             failures.append(f"hover/chroma UI regression: missing {token}")
-    glyph_body = extract_function(main_cpp, "void DrawToolbarGlyph(HDC dc, UINT id")
+    glyph_body = extract_function(main_cpp, "bool DrawToolbarGlyph(HDC dc, UINT id")
     for token in ("case kButtonSequence: icon = Icon::Video;", "case kButtonSettings: icon = Icon::Settings;"):
         if token not in glyph_body:
             failures.append(f"toolbar glyph regression: missing {token}")
@@ -2113,7 +2113,7 @@ def main() -> int:
     popup_4528 = extract_function(main_cpp, "void ShowRoundedContextPopup(")
     if "operationMenu ? 238 : 225" not in popup_4528:
         failures.append("4.5.28 context popup was not reduced by about 25 percent")
-    glyph_4528 = extract_function(main_cpp, "void DrawToolbarGlyph(")
+    glyph_4528 = extract_function(main_cpp, "bool DrawToolbarGlyph(")
     # Native vector supersampling preserves the antialiasing requirement while
     # avoiding the measured process-wide GDI+ decoder/toolbar contention.
     lucide_renderer = (SRC / "ui/lucide_icons.h").read_text(encoding="utf-8")
@@ -2383,7 +2383,7 @@ def main() -> int:
         'add(kOperationCompare, L"对比")',
         'add(kOperationSplit, L"切割拼图")',
         'add(kOperationCompress, L"快速压缩")',
-        'ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false}',
+        'ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false}',
         'add(kOperationOcr, L"文字识别")')
     positions = [operation_menu_4533.find(token) for token in expected_operation_order]
     if any(position < 0 for position in positions) or positions != sorted(positions):
@@ -2392,7 +2392,7 @@ def main() -> int:
         add(kOperationSplit, L"切割拼图");
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationCompress, L"快速压缩");
-        items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换与导出", true, false});
+        items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false});
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationOcr, L"文字识别");'''
     if expected_menu_sequence not in operation_menu_4533:

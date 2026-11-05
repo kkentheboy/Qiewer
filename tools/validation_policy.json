@@ -77,6 +77,15 @@
       "tests": ["tools/test_pr13_pdf_worker_contract.py"]
     },
     {
+      "paths": ["tools/test_pdf_zoom_sync_contract.py"],
+      "tests": ["tools/test_pdf_zoom_sync_contract.py"]
+    },
+    {
+      "paths": ["tools/test_user_corpus_browse.py"],
+      "reason": "Controlled browsing measurements require an interactive desktop and an explicit user corpus; Auto checks syntax only.",
+      "tests": []
+    },
+    {
       "paths": ["tools/test_raw_core_shadow_contract.py"],
       "tests": ["tools/test_raw_core_shadow_contract.py"]
     },

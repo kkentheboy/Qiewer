@@ -41,6 +41,18 @@ class ModelWorkerPreviewBridge final {
     };
 
 public:
+    struct ModelInfo {
+        qiewer::preview::ModelFaceCounts sourceFaces{};
+        std::uint64_t sourceBytes = 0u;
+        float focalLengthMm = qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
+        bool smoothShading = true;
+    };
+
+    ModelInfo CurrentModelInfo() const {
+        std::lock_guard<std::mutex> lock(externalMutex_);
+        return currentModelInfo_;
+    }
+
     ModelWorkerPreviewBridge() = default;
     ~ModelWorkerPreviewBridge() {
         SetResizeWorkCallback({});
@@ -88,6 +100,11 @@ public:
         return true;
     }
 
+    bool ViewportSizeMatches(unsigned width, unsigned height) const noexcept {
+        return width_.load(std::memory_order_acquire) == std::clamp(width, 1u, kMaxSurfaceEdge) &&
+               height_.load(std::memory_order_acquire) == std::clamp(height, 1u, kMaxSurfaceEdge);
+    }
+
     void Resize(unsigned width, unsigned height, std::uint64_t hostGeneration = 0u) {
         const unsigned boundedWidth = std::clamp(width, 1u, kMaxSurfaceEdge);
         const unsigned boundedHeight = std::clamp(height, 1u, kMaxSurfaceEdge);
@@ -98,17 +115,21 @@ public:
         // waits on a pipe or GPU operation on this caller's thread.
         legacy_.Resize(boundedWidth, boundedHeight);
         if (!externalActive_.load(std::memory_order_acquire)) return;
-        std::function<void()> schedule;
         const std::uint64_t requestGeneration = hostGeneration != 0u
             ? hostGeneration
             : currentGeneration_.load(std::memory_order_acquire);
+        QueueExternalResize(boundedWidth, boundedHeight, requestGeneration);
+    }
+
+private:
+    void QueueExternalResize(unsigned width, unsigned height, std::uint64_t generation) {
+        std::function<void()> schedule;
         {
             std::lock_guard<std::mutex> lock(resizeMutex_);
             ++resizeSerial_;
             if (resizeSerial_ == 0u) ++resizeSerial_;
             resizeRequest_ = ResizeRequest{
-                boundedWidth, boundedHeight,
-                requestGeneration, resizeSerial_};
+                width, height, generation, resizeSerial_};
             // A newer target supersedes an uncommitted reply. Closing this
             // duplicate handle leaves the current display lease untouched.
             resizeResult_.reset();
@@ -120,6 +141,7 @@ public:
         if (schedule) schedule();
     }
 
+public:
     // Called by the existing AdvancedPreviewHost worker after the resize work
     // callback has coalesced a request. It consumes only the latest target,
     // leaves a newer target queued, and never touches host D3D state. The UI
@@ -323,6 +345,12 @@ public:
         if (!client_.ActivateStagedModel(prepared.generation, reply, error)) return false;
         const std::wstring sourcePath = prepared.sourcePath;
         const std::uint64_t generation = prepared.generation;
+        const unsigned width = width_.load(std::memory_order_acquire);
+        const unsigned height = height_.load(std::memory_order_acquire);
+        // Bring the staged frame to the actual viewport before accepting
+        // input. Otherwise the first gesture can race the resize pipe call.
+        if ((reply.surface.width != width || reply.surface.height != height) &&
+            !client_.ResizeModel(generation, width, height, reply, error)) return false;
         qiewer::preview::PreparedPreview imported;
         if (!ImportSurface(reply, sourcePath, generation, imported, error)) return false;
         prepared = std::move(imported);
@@ -405,16 +433,27 @@ public:
             const bool committed = legacy_.CommitExternalModelFrame(
                 std::move(prepared), currentGeneration, currentPath);
             if (!committed) return false;
-            std::lock_guard<std::mutex> lock(externalMutex_);
-            currentKeyedMutex_ = std::move(pendingKeyedMutex_);
-            currentResourceId_ = pendingResourceId_;
-            pendingResourceId_ = 0u;
-            externalSurfaceBytes_.store(pendingSurfaceBytes_, std::memory_order_release);
-            pendingSurfaceBytes_ = 0u;
+            {
+                std::lock_guard<std::mutex> lock(externalMutex_);
+                currentKeyedMutex_ = std::move(pendingKeyedMutex_);
+                currentResourceId_ = pendingResourceId_;
+                currentModelInfo_ = pendingModelInfo_;
+                pendingModelInfo_ = {};
+                pendingResourceId_ = 0u;
+                externalSurfaceBytes_.store(pendingSurfaceBytes_, std::memory_order_release);
+                pendingSurfaceBytes_ = 0u;
+            }
             currentSurfaceWidth_.store(surfaceWidth, std::memory_order_release);
             currentSurfaceHeight_.store(surfaceHeight, std::memory_order_release);
             currentSurfaceGeneration_.store(currentGeneration, std::memory_order_release);
             externalActive_.store(true, std::memory_order_release);
+            // CPU staging can precede the window's final size. Converge on the
+            // current viewport through the same queue used by interactive resize.
+            const unsigned width = width_.load(std::memory_order_acquire);
+            const unsigned height = height_.load(std::memory_order_acquire);
+            if (surfaceWidth != width || surfaceHeight != height) {
+                QueueExternalResize(width, height, currentGeneration);
+            }
             return true;
         }
         if (prepared.kind == qiewer::preview::PreparedPreviewKind::Environment &&
@@ -441,16 +480,28 @@ public:
             effect.redraw = true;
             return effect;
         case qiewer::preview::PreviewCommand::Reset:
-            client_.TryControl(ControlCommand::Reset, CurrentGeneration());
-            effect.redraw = true;
+            effect.redraw = client_.TryControl(ControlCommand::Reset, CurrentGeneration());
+            if (effect.redraw) {
+                std::lock_guard<std::mutex> lock(externalMutex_);
+                currentModelInfo_.focalLengthMm = qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
+            }
             return effect;
         case qiewer::preview::PreviewCommand::ToggleEnvironment:
-            client_.TryControl(ControlCommand::ToggleEnvironment, CurrentGeneration());
-            effect.redraw = true;
+            effect.redraw = client_.TryControl(ControlCommand::ToggleEnvironment, CurrentGeneration());
             return effect;
         case qiewer::preview::PreviewCommand::ToggleWireframe:
             client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration());
             effect.redraw = true;
+            return effect;
+        case qiewer::preview::PreviewCommand::ToggleSmoothShading:
+            PollModelOrbitFrame();
+            if (ModelOrbitFramePending()) return effect;
+            effect.redraw = client_.TryControl(ControlCommand::ToggleSmoothShading, CurrentGeneration());
+            if (effect.redraw) {
+                std::lock_guard<std::mutex> lock(externalMutex_);
+                currentModelInfo_.smoothShading = !currentModelInfo_.smoothShading;
+                orbitFrameRequestedAt_ = GetTickCount64();
+            }
             return effect;
         default:
             return legacy_.Execute(command);
@@ -499,6 +550,31 @@ public:
             client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy);
         else legacy_.Orbit(dx, dy);
     }
+    bool SubmitModelOrbit(float dx, float dy) {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            legacy_.Orbit(dx, dy);
+            legacy_.Render();
+            return true;
+        }
+        if (orbitFrameRequestedAt_ != 0u) return false;
+        bool busy = false;
+        if (!client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy, &busy)) {
+            return !busy; // Busy keeps the motion pending; a dead transport retires it.
+        }
+        orbitFrameRequestedAt_ = GetTickCount64();
+        return true;
+    }
+    bool ModelOrbitFramePending() const noexcept {
+        return orbitFrameRequestedAt_ != 0u && externalActive_.load(std::memory_order_acquire);
+    }
+    void PollModelOrbitFrame() {
+        if (!ModelOrbitFramePending()) return;
+        RenderExternalFrame(0u);
+        // Stop ticking for an unresponsive worker. Navigation and resize
+        // retain their existing transport recovery paths.
+        if (orbitFrameRequestedAt_ != 0u && GetTickCount64() - orbitFrameRequestedAt_ >= 1000u)
+            orbitFrameRequestedAt_ = 0u;
+    }
     void OrbitLight(float dx, float dy) {
         if (externalActive_.load(std::memory_order_acquire))
             client_.TryControl(ControlCommand::OrbitLight, CurrentGeneration(), dx, dy);
@@ -513,6 +589,17 @@ public:
         if (externalActive_.load(std::memory_order_acquire))
             client_.TryControl(ControlCommand::Zoom, CurrentGeneration(), delta, 0.0f);
         else legacy_.Zoom(delta);
+    }
+    void AdjustFocalLength(float delta) {
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::AdjustFocalLength, CurrentGeneration(), delta)) {
+                std::lock_guard<std::mutex> lock(externalMutex_);
+                auto& focalLength = currentModelInfo_.focalLengthMm;
+                focalLength = qiewer::preview::D3D11PreviewRenderer::AdjustedModelFocalLength(focalLength, delta);
+            }
+        } else {
+            legacy_.AdjustFocalLength(delta);
+        }
     }
     void FitBrowse2D() { legacy_.FitBrowse2D(); }
     void ActualBrowse2D() { legacy_.ActualBrowse2D(); }
@@ -551,27 +638,12 @@ public:
             static_cast<float>(remoteX), static_cast<float>(remoteY));
     }
 
-    void Render() {
+    void Render(bool waitForWorker = true) {
         if (!externalActive_.load(std::memory_order_acquire)) {
             legacy_.Render();
             return;
         }
-        AdoptReadyResize();
-        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed;
-        {
-            std::lock_guard<std::mutex> lock(externalMutex_);
-            keyed = currentKeyedMutex_;
-        }
-        if (!keyed) return;
-        // A control message is rendered by the worker before it hands key 1 back
-        // to the host.  A zero-time probe races that hand-off on every drag tick,
-        // leaving the completed worker frame without a later host repaint.  Bound
-        // the wait to one interactive frame; this remains host presentation work
-        // and does not transfer mode/generation authority to the worker.
-        const HRESULT acquired = keyed->AcquireSync(1u, 16u);
-        if (acquired != S_OK) return;
-        legacy_.Render();
-        keyed->ReleaseSync(0u);
+        RenderExternalFrame(!waitForWorker || ModelOrbitFramePending() ? 0u : 16u);
     }
 
     const std::wstring& CurrentPath() const { return legacy_.CurrentPath(); }
@@ -579,6 +651,24 @@ public:
     const qiewer::preview::PreviewProbeResult& CurrentProbe() const { return legacy_.CurrentProbe(); }
 
 private:
+    void RenderExternalFrame(DWORD waitMs) {
+        AdoptReadyResize();
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed;
+        {
+            std::lock_guard<std::mutex> lock(externalMutex_);
+            keyed = currentKeyedMutex_;
+        }
+        if (!keyed) return;
+        // The ViewerApp ticker retries an orbit's unfinished frame. Other
+        // commands retain the existing bounded wait for their first frame.
+        const HRESULT acquired = keyed->AcquireSync(1u, waitMs);
+        if (acquired != S_OK) return;
+        legacy_.DrawExternalFrame();
+        const HRESULT released = keyed->ReleaseSync(0u);
+        orbitFrameRequestedAt_ = 0u;
+        if (SUCCEEDED(released)) legacy_.PresentExternalFrame();
+    }
+
     bool ImportSurface(
         const SurfaceReply& reply,
         const std::wstring& path,
@@ -600,11 +690,13 @@ private:
         pendingKeyedMutex_ = std::move(keyed);
         pendingResourceId_ = reply.lease.resourceId;
         pendingSurfaceBytes_ = static_cast<std::size_t>(reply.surface.byteSize);
+        pendingModelInfo_ = ModelInfo{{reply.triangleCount, reply.quadCount, reply.ngonCount}, reply.sourceBytes};
         return true;
     }
 
     void ResetExternalState() const {
         ClearResizeRequests();
+        orbitFrameRequestedAt_ = 0u;
         externalActive_.store(false, std::memory_order_release);
         hasWorkerEnvironment_.store(false, std::memory_order_release);
         externalSurfaceBytes_.store(0u, std::memory_order_release);
@@ -617,6 +709,8 @@ private:
         currentResourceId_ = 0u;
         pendingResourceId_ = 0u;
         pendingSurfaceBytes_ = 0u;
+        currentModelInfo_ = {};
+        pendingModelInfo_ = {};
     }
 
     void ClearResizeRequests() const {
@@ -725,7 +819,10 @@ private:
     mutable Microsoft::WRL::ComPtr<IDXGIKeyedMutex> currentKeyedMutex_;
     mutable ResourceId pendingResourceId_ = 0u;
     mutable ResourceId currentResourceId_ = 0u;
+    mutable std::atomic<ULONGLONG> orbitFrameRequestedAt_{0u};
     mutable std::size_t pendingSurfaceBytes_ = 0u;
+    mutable ModelInfo pendingModelInfo_{};
+    mutable ModelInfo currentModelInfo_{};
     mutable std::atomic<bool> externalActive_{false};
     mutable std::atomic<bool> hasWorkerEnvironment_{false};
     mutable std::atomic<std::size_t> externalSurfaceBytes_{0u};

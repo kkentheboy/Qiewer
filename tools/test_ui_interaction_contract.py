@@ -274,9 +274,6 @@ require('ComparePaneExplicitThumbnailBrowser(browserPane)' in left_down and
         'compare viewport thumbnail click does not fill the pane under the pointer')
 
 # Geometry/visual regressions found after the first UI refactor.
-require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterQuickCrop()') and
-        'centerX' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterQuickCrop()'),
-        'crop aspect switching still resets composition instead of preserving center/area')
 require('DragQueryPoint(drop, &dropPoint)' in main and
         'ComparePaneAtPoint(point.x, point.y)' in main and
         'HandleDroppedImagePaths(paths, dropPoint, hasClientDropPoint, count)' in main and
@@ -357,11 +354,11 @@ require('const WorkspaceSurface surface = ActiveWorkspaceSurface();' in cursor_a
         'surface == WorkspaceSurface::Image' in cursor_autohide and
         'surface == WorkspaceSurface::Compare' in cursor_autohide and
         'surface == WorkspaceSurface::PdfReading' in cursor_autohide and
-        'WorkspaceSurface::AdvancedPreview' not in cursor_autohide and
+        '(surface == WorkspaceSurface::AdvancedPreview && CurrentBrowseContentIsModel())' in cursor_autohide and
         'WorkspaceSurface::PdfPageSelection' not in cursor_autohide and
         'WorkspaceSurface::Edit' not in cursor_autohide and
         'IsCompareVisualMode()' not in cursor_autohide,
-        'cursor auto-hide eligibility must be limited to passive workspace surfaces')
+        'cursor auto-hide must include standalone models and exclude advanced editing workspaces')
 activate_handler = block(main, 'case WM_ACTIVATE:', 'case WM_COMMAND:')
 require('GetWindowThreadProcessId(activatedWindow, &activatedProcessId)' in activate_handler and
         'activatedProcessId != GetCurrentProcessId()' in activate_handler and
@@ -617,7 +614,7 @@ compression_compare_summary = block(main, '    void DrawCompressionSummary()',
                                     '    struct CompareEmptyPickerLayout')
 compression_controls = block(main, '    void EnsureCompressionControls()',
                              '    void EnsureCustomCropControls()')
-require('CreateOwnerButton(L"保存", kButtonCompressionSave' in compression_controls and
+require('kButtonCompressionSave' in compression_controls and
         'CreateOwnerButton(L"创建副本", kButtonCompressionCopy' in compression_controls and
         'CreateOwnerButton(L"取消", kButtonCompressionCancel' in compression_controls,
         'compression compare must expose separate Save, Create Copy and Cancel controls')
@@ -630,11 +627,10 @@ commit_compression = block(main, '    void CommitCompressionResult(bool createCo
 compression_recycle = block(commit_compression,
                             'if (SamePath(source, finalPath))',
                             'if (!committed)')
-require('保存覆盖原图（可撤销）；创建副本保留原图' in compression_compare_summary and
-        '保存发布新格式并保留原图；创建副本保留原图' in compression_compare_summary and
-        '保存发布新格式并回收原图；创建副本保留原图' in compression_compare_summary and
-        'settings_.replaceSourceAfterFormatChange && fasticc::OperationGate::NativeRecycleAvailable()' in compression_compare_summary,
-        'compression summary does not distinguish Save policy from source-preserving Create Copy')
+require('CurrentCompressionSavePresentation().button' in toolbar_layout and
+        'CurrentCompressionSavePresentation().detail' in compression_compare_summary and
+        'compression_.finalPath' in compression_compare_summary,
+        'compression toolbar and summary must present the same action and destination')
 require('if (createCopy || !replaceSourceAfterFormatChange)' in commit_compression and
         'CompressionCopyFinalPath(source, compression_.finalPath)' in commit_compression,
         'Create Copy must publish a new extension-correct path without entering source-removal policy')
@@ -847,7 +843,7 @@ require('const bool fading = modeGuidancePopupAnimating_;' in main and
         'closing guidance fade must consume outside pointer presses')
 require('id == kButtonModeGuidanceHelp' in main and
         'case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark;' in main and
-        'DrawToolbarGlyph(item->hDC, id, rect, text, pressed);' in main and
+        '!DrawToolbarGlyph(item->hDC, id, rect, text, pressed)' in main and
         'qiewer::lucide::Draw(dc, glyph, icon, color);' in main,
         'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,

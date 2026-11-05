@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -457,6 +458,7 @@ private:
         }
         currentPath_ = path;
         currentGeneration_ = generation;
+        ReadSourceSize();
         staged_.reset();
         if (!RenderAndPublish(error)) {
             return SendError(header, Status::RenderFailed, error);
@@ -483,6 +485,7 @@ private:
         stagedGeneration_ = 0u;
         currentPath_ = path;
         currentGeneration_ = generation;
+        ReadSourceSize();
         std::wstring error;
         if (!RenderAndPublish(error)) return SendError(header, Status::RenderFailed, error);
         return SendSurface(header);
@@ -576,6 +579,9 @@ private:
         case ControlCommand::ToggleWireframe:
             session_.Execute(qiewer::preview::PreviewCommand::ToggleWireframe);
             break;
+        case ControlCommand::ToggleSmoothShading:
+            session_.Execute(qiewer::preview::PreviewCommand::ToggleSmoothShading);
+            break;
         case ControlCommand::Orbit:
             session_.Orbit(payload.x, payload.y);
             break;
@@ -587,6 +593,9 @@ private:
             break;
         case ControlCommand::Zoom:
             session_.Zoom(payload.x);
+            break;
+        case ControlCommand::AdjustFocalLength:
+            session_.AdjustFocalLength(payload.x);
             break;
         case ControlCommand::Focus:
             // Focus coordinates are remote-surface pixels. The host maps its
@@ -654,6 +663,12 @@ private:
         return session_.PublishSharedOutput(sharedTexture_.Get(), sharedMutex_.Get(), error);
     }
 
+    void ReadSourceSize() {
+        std::error_code error;
+        const auto bytes = std::filesystem::file_size(currentPath_, error);
+        sourceBytes_ = error ? 0u : bytes;
+    }
+
     bool SendSurface(const MessageHeader& request) {
         if (!sharedHandle_ || !parentProcess_ ||
             fasticc::ipc::ValidateSurfaceDescriptor(sharedDescriptor_) != ErrorCode::None) {
@@ -672,7 +687,13 @@ private:
         SurfaceReadyPayload payload{};
         payload.surface = sharedDescriptor_;
         payload.lease = lease_;
+        const auto sourceFaces = session_.Renderer().SourceModelFaces();
+        payload.triangleCount = sourceFaces.triangles;
+        payload.quadCount = sourceFaces.quads;
+        payload.ngonCount = sourceFaces.ngons;
+        payload.sourceBytes = sourceBytes_;
         MessageHeader response{};
+        response.version = kModelProtocolVersion;
         response.type = WireType(MessageType::SurfaceReady);
         response.payloadSize = sizeof(payload);
         response.requestId = request.requestId;
@@ -714,6 +735,7 @@ private:
         payload.messageChars = static_cast<std::uint32_t>(message.size());
         const std::uint32_t messageBytes = payload.messageChars * static_cast<std::uint32_t>(sizeof(wchar_t));
         MessageHeader response{};
+        response.version = kModelProtocolVersion;
         response.type = WireType(type);
         response.payloadSize = sizeof(payload) + messageBytes;
         response.requestId = request.requestId;
@@ -748,6 +770,7 @@ private:
         session_.ClearForNavigation();
         currentPath_.clear();
         currentGeneration_ = 0u;
+        sourceBytes_ = 0u;
         lease_.handleValue = 0u;
         hasEnvironment_ = false;
         session_.RetireGpuPipeline();
@@ -763,6 +786,7 @@ private:
     std::uint64_t stagedGeneration_ = 0u;
     std::wstring currentPath_;
     std::uint64_t currentGeneration_ = 0u;
+    std::uint64_t sourceBytes_ = 0u;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sharedTexture_;
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sharedMutex_;
     UniqueWinHandle sharedHandle_{};

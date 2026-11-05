@@ -778,10 +778,17 @@
                 static_cast<float>(client.right - client.left), 5u, 0.0f, UiF(1.0f));
             const int x = static_cast<int>(metrics.thumbLeft + metrics.thumbWidth * 0.5f);
             const int y = static_cast<int>(metrics.top);
+            check(PdfScrollIndicatorHitTest(x, y, true) &&
+                  !PdfScrollIndicatorHitTest(client.right / 2, y + Ui(20), true),
+                  L"PDF rail hover holds the visible rail, not the page badge");
             check(HandlePdfScrollIndicatorLeftButtonDown(x, y) && pdfPageScrubbing_ &&
                   pointerInteractionOwner_ == fasticc::PointerInteractionOwner::PdfPageScrub &&
                   GetCapture() == hwnd_, L"PDF rail production press owns capture and scrub");
-            if (finish == 0) EndPdfPageScrub(true);
+            if (finish == 0) {
+                // Win32 can coalesce the last move before delivering button-up.
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(client.right - 1, y));
+                check(pdfPageScrubTargetPage_ == 4u, L"PDF rail release uses the final pointer position");
+            }
             else if (finish == 1) ExitPdfDocument(false);
             else if (finish == 2) {
                 HWND other = CreateWindowExW(0, L"STATIC", L"", WS_CHILD,

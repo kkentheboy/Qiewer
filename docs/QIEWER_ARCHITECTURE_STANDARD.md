@@ -113,11 +113,29 @@ viewport. Closing search restores that geometry; custom zoom/pan keep the full
 client canvas. Page, search match and zoom state remain PdfSessionRuntime state.
 PDF's top page rail and page badge are ViewerApp presentation: pointer movement
 or page navigation reveals them, two seconds of idle hides them completely,
-and rail hover or captured scrubbing holds them visible. Animation-disabled mode
-keeps the same idle behavior without a fade. Rail clicks, dragging and wheel
+and hover directly over the rail or captured scrubbing holds them visible.
+The page badge and the larger press target do not extend the hover hold area.
+Animation-disabled mode keeps the same idle behavior without a fade. While
+captured, the thumb follows the pointer independently of page render requests,
+and button-up samples the final pointer position. Rail clicks, dragging and wheel
 navigation use the existing PdfSessionRuntime page request/currentness path;
 hover alone never changes a page. The existing feedback ticker stops once this
 presentation settles, including while the pointer rests over the rail.
+
+PDF reading uses the current page's Fit as the zoom floor. Fit wheel input
+advances the page index by one. The optional two-page layout displays the
+current page and its successor, with the last pair ending at the last page.
+Zoom selects the page under the pointer, leaves the spread, and positions that
+page using the pointer's normalized page coordinates. Above Fit, wheel input
+scrolls in viewport pixels with a zoom-dependent step and shows neighboring
+pages through the existing PDF cache. The visible seam stays in place on page
+handoff and each page retains the same multiplier relative to its own Fit.
+PdfSessionRuntime owns spread selection and carries placement with the existing
+page request. ViewerApp owns viewport geometry and up to two neighboring GPU
+textures. A page commit still requires a prepared texture and a current
+document/page request. Cached navigation with no active foreground request
+keeps neighbor prefetch running. A canceled reservation wakes the reading view
+so it can request any missing visible neighbor with the current page token.
 
 ## 4. Shared data contracts
 
@@ -271,6 +289,25 @@ Process isolation is an execution boundary, not a business-state boundary.
 - 3D: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/model worker execute heavy model/render work and return leased shared surfaces.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; the PDF worker executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work.
 - AI: AiElementEdit's PDFium/native recovery remains its object import/edit backend. It is not the ordinary PDF backend.
+
+The model loading placeholder covers the complete client canvas behind the
+floating toolbar. Model3D uses the existing toolbar idle, hide and reveal
+behavior and restores native controls when reveal ends. During orbit, ViewerApp accumulates pointer
+deltas and keeps them when the model transport is busy. The existing
+presentation ticker uses the display cadence while motion or a frame is pending.
+The current preview host owns camera execution and frame presentation. Navigation
+and a failed activation discard pending motion.
+Model3D Ctrl+wheel changes the virtual focal length and compensates camera
+distance by the same ratio. The orbit target stays fixed, its depth plane
+retains its scale, and foreground and background depths change their relative
+scale. The model projection and HDR environment background share the resulting
+field of view. Plain wheel controls camera distance alone.
+The bottom-right model HUD uses the existing image metadata layout and
+visibility preference. The H shortcut toggles that preference in the model
+viewer. When visible, the HUD shows source triangles, quads and polygons with
+five or more corners, source file bytes and the focal length projected from
+accepted lens commands. The preview triangulates internally for rendering.
+Model3D opens its shading menu on a right click and orbits on a right drag.
 
 The ordinary PDF in-process fallback extends its existing document executor's
 native lifetime when cancellation exceeds its drain grace. Facade shutdown can

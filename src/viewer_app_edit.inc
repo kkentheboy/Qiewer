@@ -514,8 +514,7 @@
             state.autoOptimize.intentValid = true;
             session.Checkpoint(L"重置优化参数");
         } else if (title == L"裁剪比例") {
-            cropAspectPreset_ = CropAspectPreset::Free;
-            cropAspectLock_ = false;
+            cropAspectSelection_ = CropAspectPreset::Free;
             SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
             if (currentImage_) {
                 cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));

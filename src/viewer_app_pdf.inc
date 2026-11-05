@@ -37,7 +37,7 @@
 // PR01_MOVED: EnsurePdfControls
     void EnsurePdfControls() {
         if (pdfPreviousButton_) return;
-        pdfPreviousButton_ = CreateOwnerButton(L"上一页", kPdfPreviousPage, 58);
+        pdfPreviousButton_ = CreateOwnerButton(L"上一页", kPdfPreviousPage);
         pdfPageEdit_ = CreateWindowExW(
             0, L"EDIT", L"1",
             WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
@@ -54,20 +54,21 @@
             0, L"STATIC", L"/ 1",
             WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
             0, 0, Ui(34), Ui(24), hwnd_, nullptr, instance_, nullptr);
-        pdfNextButton_ = CreateOwnerButton(L"下一页", kPdfNextPage, 58);
-        pdfZoomRatioButton_ = CreateOwnerButton(L"100%", kPdfZoomRatio, 58);
-        pdfSearchButton_ = CreateOwnerButton(L"文本处理", kPdfSearch, 76);
-        pdfOcrButton_ = CreateOwnerButton(L"内容识别", kPdfOcr, 76);
-        pdfExportButton_ = CreateOwnerButton(L"导出", kPdfExport, 52);
-        pdfSendPhotoshopButton_ = CreateOwnerButton(L"发送到 PS", kPdfSendPhotoshop, 86);
-        pdfSelectAllButton_ = CreateOwnerButton(L"全选", kPdfSelectAll, 50);
-        pdfSelectNoneButton_ = CreateOwnerButton(L"全不选", kPdfSelectNone, 58);
-        pdfSelectInvertButton_ = CreateOwnerButton(L"反选", kPdfSelectInvert, 50);
+        pdfNextButton_ = CreateOwnerButton(L"下一页", kPdfNextPage);
+        pdfSpreadButton_ = CreateOwnerButton(L"双页浏览", kPdfSpread);
+        pdfZoomRatioButton_ = CreateOwnerButton(L"100%", kPdfZoomRatio, kPdfZoomControlWidth);
+        pdfSearchButton_ = CreateOwnerButton(L"文本处理", kPdfSearch);
+        pdfOcrButton_ = CreateOwnerButton(L"内容识别", kPdfOcr);
+        pdfExportButton_ = CreateOwnerButton(L"导出", kPdfExport);
+        pdfSendPhotoshopButton_ = CreateOwnerButton(L"全部发送到 Photoshop", kPdfSendPhotoshop);
+        pdfSelectAllButton_ = CreateOwnerButton(L"全选", kPdfSelectAll);
+        pdfSelectNoneButton_ = CreateOwnerButton(L"全不选", kPdfSelectNone);
+        pdfSelectInvertButton_ = CreateOwnerButton(L"反选", kPdfSelectInvert);
         pdfSelectionStatusButton_ = CreateOwnerButton(L"已选 1 / 1", kPdfSelectionStatus, 90);
-        pdfSelectionCancelButton_ = CreateOwnerButton(L"取消", kPdfSelectionCancel, 54);
-        pdfSelectionExportAllButton_ = CreateOwnerButton(L"导出全部", kPdfExportAll, 72);
-        pdfSelectionExportSelectedButton_ = CreateOwnerButton(L"导出当前选中", kPdfExportCustom, 104);
-        pdfSelectionSendButton_ = CreateOwnerButton(L"当前选中发送到 PS", kPdfSelectionSend, 132);
+        pdfSelectionCancelButton_ = CreateOwnerButton(L"退出页面导出", kPdfSelectionCancel);
+        pdfSelectionExportAllButton_ = CreateOwnerButton(L"导出全部页面", kPdfExportAll);
+        pdfSelectionExportSelectedButton_ = CreateOwnerButton(L"导出选中页面", kPdfExportCustom);
+        pdfSelectionSendButton_ = CreateOwnerButton(L"发送选中页面到 Photoshop", kPdfSelectionSend);
         pdfSearchEdit_ = CreateWindowExW(
             0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, Ui(240), Ui(28), hwnd_,
@@ -80,17 +81,32 @@
                 SetWindowLongPtrW(pdfSearchEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfSearchEditSubclassProc)));
             fasticc::MakeEditControlVerticallyCentered(pdfSearchEdit_);
         }
-        pdfSearchGoButton_ = CreateOwnerButton(L"查找", kPdfSearchGo, 54);
-        pdfSearchCloseButton_ = CreateOwnerButton(L"关闭", kPdfSearchClose, 54);
+        pdfSearchGoButton_ = CreateOwnerButton(L"查找", kPdfSearchGo);
+        pdfSearchCloseButton_ = CreateOwnerButton(L"关闭搜索", kPdfSearchClose);
         ApplyToolbarFonts();
+        if (tooltipWindow_) AddPdfToolbarTooltips();
+    }
+
+    void AddPdfToolbarTooltips() {
+        AddToolbarTooltip(pdfPreviousButton_, L"上一页");
+        AddToolbarTooltip(pdfNextButton_, L"下一页");
+        AddToolbarTooltip(pdfSpreadButton_, L"切换单页 / 双页浏览");
         AddToolbarTooltip(pdfZoomRatioButton_, L"缩放比例：左右拖动可平滑缩放，双击适应窗口");
-        AddToolbarTooltip(pdfSearchButton_, L"正在检查文档文字内容…");
+        const auto& searchTooltip = pdfRuntime_.TextTooltipText();
+        AddToolbarTooltip(pdfSearchButton_,
+            searchTooltip.empty() ? L"正在检查文档文字内容…" : searchTooltip.c_str());
         AddToolbarTooltip(pdfOcrButton_, L"内容识别：可选择整个文档识别、单页内容识别或框选范围识别");
         AddToolbarTooltip(pdfExportButton_, L"进入 PDF 缩略图导出视图，可导出或发送全部/当前选中页面");
+        AddToolbarTooltip(pdfSelectAllButton_, L"选择全部页面");
+        AddToolbarTooltip(pdfSelectNoneButton_, L"清除页面选择");
+        AddToolbarTooltip(pdfSelectInvertButton_, L"反选页面");
+        AddToolbarTooltip(pdfSelectionCancelButton_, L"退出页面导出，返回 PDF 阅读");
         AddToolbarTooltip(pdfSelectionExportAllButton_, L"高质量导出 PDF 全部页面为图片");
         AddToolbarTooltip(pdfSelectionExportSelectedButton_, L"只导出当前勾选的 PDF 页面");
         AddToolbarTooltip(pdfSendPhotoshopButton_, L"高质量渲染全部 PDF 页面并发送到 Photoshop");
         AddToolbarTooltip(pdfSelectionSendButton_, L"高质量渲染当前勾选的 PDF 页面并发送到 Photoshop");
+        AddToolbarTooltip(pdfSearchGoButton_, L"查找 PDF 文字");
+        AddToolbarTooltip(pdfSearchCloseButton_, L"关闭搜索");
     }
 
 // PR01_MOVED: PdfSelectionOptionPanelRect
@@ -118,6 +134,243 @@
         if (!renderTarget_ || !pdfRuntime_.DocumentActive() || (!pdfRuntime_.PageSelectionActive() && !pdfRuntime_.SearchPanelActive())) return;
         const auto panelRect = pdfRuntime_.PageSelectionActive() ? PdfSelectionOptionPanelRect() : PdfSearchPanelRect();
         DrawSharedPanelChrome(panelRect, fasticc::UiPanelChromeVariant::Workspace);
+    }
+
+    bool PdfContinuousView() const noexcept {
+        return pdfRuntime_.DocumentActive() && !pdfRuntime_.Fit() &&
+            !pdfRuntime_.PageSelectionActive() && !ocrOverlay_.UsesSplitWorkspace() &&
+            !ocrBoxSelectionActive_;
+    }
+
+    bool PdfSpreadVisible() const noexcept {
+        return pdfRuntime_.Spread() && pdfRuntime_.PageIndex() + 1u < pdfRuntime_.Document().PageCount() &&
+            !ocrOverlay_.UsesSplitWorkspace() && !ocrBoxSelectionActive_;
+    }
+
+    void ClampPdfViewAfterResize() {
+        if (pdfRuntime_.DocumentActive() && !pdfRuntime_.Fit() && currentImage_ && bitmap_ &&
+            zoomTarget_ <= FitScale()) ResetPdfZoomToFit();
+    }
+
+    D2D1_SIZE_F PdfReadingPageSize(std::uint32_t page) {
+        const auto& descriptor = pdfRuntime_.Document().pages[page];
+        if (descriptor.Valid()) return D2D1::SizeF(descriptor.widthDip, descriptor.heightDip);
+        const auto image = page == pdfRuntime_.PageIndex() ? currentImage_ : FindPdfPageCache(page);
+        const auto& fallback = image ? image : currentImage_;
+        return D2D1::SizeF(static_cast<float>(fallback->width), static_cast<float>(fallback->height));
+    }
+
+    std::array<D2D1_RECT_F, 2> PdfSpreadRects() {
+        const auto page = pdfRuntime_.PageIndex();
+        const auto left = PdfReadingPageSize(page);
+        const auto right = PdfReadingPageSize(page + 1u);
+        const RECT viewport = ImageFitViewportRect();
+        const float gap = UiF(12.0f);
+        // Each page keeps its aspect ratio and is aligned to the top of the spread.
+        const float height = std::min(static_cast<float>(std::max(1L, viewport.bottom - viewport.top)),
+            std::max(1.0f, viewport.right - viewport.left - gap) /
+                (left.width / left.height + right.width / right.height));
+        const float leftWidth = height * left.width / left.height;
+        const float rightWidth = height * right.width / right.height;
+        const float x = (viewport.left + viewport.right - leftWidth - gap - rightWidth) * 0.5f;
+        const float y = (viewport.top + viewport.bottom - height) * 0.5f;
+        return {D2D1::RectF(x, y, x + leftWidth, y + height),
+            D2D1::RectF(x + leftWidth + gap, y, x + leftWidth + gap + rightWidth, y + height)};
+    }
+
+    D2D1_RECT_F PdfNeighborRect(std::uint32_t page, D2D1_RECT_F current, bool below) {
+        const RECT fit = ImageFitViewportRect();
+        const auto size = PdfReadingPageSize(page);
+        const float scale = std::min(std::max(1L, fit.right - fit.left) / size.width,
+            std::max(1L, fit.bottom - fit.top) / size.height) * (CurrentScale() / FitScale());
+        const float width = size.width * scale;
+        const float height = size.height * scale;
+        const float left = (current.left + current.right - width) * 0.5f;
+        const float top = below ? current.bottom + UiF(12.0f) : current.top - UiF(12.0f) - height;
+        return D2D1::RectF(left, top, left + width, top + height);
+    }
+
+    void DrawPdfNeighbor(std::uint32_t page, D2D1_RECT_F destination, std::size_t slot) {
+        const RECT canvas = ImageCanvasRect();
+        if (destination.bottom <= canvas.top || destination.top >= canvas.bottom) return;
+        const auto image = FindPdfPageCache(page);
+        auto& texture = pdfNeighborTextures_[slot];
+        if (texture.image.lock() != image) {
+            texture.bitmap.Reset();
+            texture.image.reset();
+            if (image && SUCCEEDED(CreateBitmapForImage(*image, texture.bitmap.GetAddressOf())))
+                texture.image = image;
+        }
+        if (image && texture.bitmap) {
+            renderTarget_->DrawBitmap(texture.bitmap.Get(), destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else if (auto* paper = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.95f))) {
+            renderTarget_->FillRectangle(destination, paper);
+            SafeRelease(paper);
+        }
+    }
+
+    void DrawPdfReadingPages() {
+        const auto page = pdfRuntime_.PageIndex();
+        if (PdfSpreadVisible()) {
+            const auto rects = PdfSpreadRects();
+            renderTarget_->DrawBitmap(bitmap_, rects[0], 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            DrawPdfNeighbor(page + 1u, rects[1], 1u);
+            return;
+        }
+        const auto current = DestinationRect();
+        renderTarget_->DrawBitmap(bitmap_, current, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (!PdfContinuousView()) return;
+        if (page > 0u) DrawPdfNeighbor(page - 1u, PdfNeighborRect(page - 1u, current, false), 0u);
+        if (page < pdfRuntime_.ReadingLastPage())
+            DrawPdfNeighbor(page + 1u, PdfNeighborRect(page + 1u, current, true), 1u);
+    }
+
+    void ScrollZoomedPdf(int wheelDelta) {
+        if (!currentImage_ || !bitmap_ || PdfNavigationBasePage() != pdfRuntime_.PageIndex()) return;
+        if (zoomAnimating_) FinishSmoothZoomImmediately();
+        const auto page = pdfRuntime_.PageIndex();
+        const bool forward = wheelDelta < 0;
+        const bool hasNeighbor = forward ? page < pdfRuntime_.ReadingLastPage() : page > 0u;
+        const RECT canvas = ImageCanvasRect();
+        const float centerY = (canvas.top + canvas.bottom) * 0.5f;
+        const float height = static_cast<float>(canvas.bottom - canvas.top);
+        if (height <= 0.0f) return;
+        const float multiplier = CurrentScale() / FitScale();
+        const float step = std::min(UiF(52.0f) * multiplier, height * 0.40f);
+        const float movement = std::clamp(step * static_cast<float>(wheelDelta) / WHEEL_DELTA,
+            -height * 0.45f, height * 0.45f);
+        auto current = DestinationRect();
+        if (!hasNeighbor) {
+            const float limit = forward ? std::min(0.0f, canvas.bottom - current.bottom)
+                : std::max(0.0f, canvas.top - current.top);
+            panY_ += forward ? std::max(movement, limit) : std::min(movement, limit);
+        } else {
+            const auto nextPage = forward ? page + 1u : page - 1u;
+            const float seam = (forward ? current.bottom : current.top) + UiF(forward ? 6.0f : -6.0f);
+            const bool crossesSeam = forward ? seam + movement < centerY : seam + movement > centerY;
+            if (crossesSeam) {
+                const auto next = PdfNeighborRect(nextPage, current, forward);
+                const float newEdge = (forward ? next.top : next.bottom) + movement;
+                const float x = (next.left + next.right) * 0.5f;
+                RequestPdfPage(nextPage, PdfNavigationPreviewEdge(), false, fasticc::PdfPagePlacement{
+                    fasticc::PdfPagePlacement::Kind::Scroll, multiplier, x, newEdge, 0.5f, forward ? 0.0f : 1.0f});
+                return;
+            }
+            panY_ += movement;
+        }
+        InvalidateImageViewport();
+    }
+
+    POINT PdfZoomCursor() {
+        POINT cursor{};
+        if (GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor)) return cursor;
+        return ViewportCenterPoint();
+    }
+
+    void ApplyPdfPagePlacement(const fasticc::PdfPagePlacement& placement) {
+        if (placement.kind == fasticc::PdfPagePlacement::Kind::Zoom) {
+            pdfRuntime_.SetSpread(false);
+            if (pdfSpreadButton_) InvalidateRect(pdfSpreadButton_, nullptr, FALSE);
+            StartPdfScrollIndicator(pdfRuntime_.PageIndex());
+        }
+        const float fit = FitScale();
+        if (placement.fitMultiplier <= 1.0f) {
+            SetPdfFitTransform();
+            return;
+        }
+        const float scale = std::min(fit * placement.fitMultiplier, std::max(fit, 64.0f));
+        const RECT canvas = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+        fitMode_ = false;
+        pdfRuntime_.SetFit(false);
+        actualZoom_ = zoomTarget_ = scale;
+        pdfRuntime_.SetZoom(scale);
+        panX_ = placement.screenX - (canvas.left + canvas.right) * 0.5f -
+            (placement.pageX - 0.5f) * currentImage_->width * scale;
+        panY_ = placement.screenY - (canvas.top + canvas.bottom) * 0.5f -
+            (placement.pageY - 0.5f) * currentImage_->height * scale;
+    }
+
+    void ZoomFromPdfSpread(float multiplier, POINT cursor) {
+        const auto rects = PdfSpreadRects();
+        const bool right = cursor.x >= (rects[0].right + rects[1].left) * 0.5f;
+        const auto& rect = rects[right ? 1u : 0u];
+        const fasticc::PdfPagePlacement placement{fasticc::PdfPagePlacement::Kind::Zoom, multiplier,
+            static_cast<float>(cursor.x), static_cast<float>(cursor.y),
+            std::clamp((cursor.x - rect.left) / (rect.right - rect.left), 0.0f, 1.0f),
+            std::clamp((cursor.y - rect.top) / (rect.bottom - rect.top), 0.0f, 1.0f)};
+        const auto page = pdfRuntime_.PageIndex() + (right ? 1u : 0u);
+        if (pdfRuntime_.ZoomScrubbing()) pdfZoomScrubSpreadAnchor_ = std::pair{page, placement};
+        if (right || pdfRuntime_.PageBusy()) {
+            RequestPdfPage(page, PdfNavigationPreviewEdge(), false, placement);
+            return;
+        }
+        ApplyPdfPagePlacement(placement);
+        UpdateToolbarState();
+        InvalidateImageViewport();
+        if (!pdfRuntime_.ZoomScrubbing()) MaybeUpgradePdfPreviewForZoom();
+    }
+
+    void ZoomPdfByWheel(short delta, POINT cursor) {
+        if (!delta || !currentImage_ || !bitmap_) return;
+        if (PdfSpreadVisible()) {
+            ZoomFromPdfSpread(WheelZoomFactor(delta), cursor);
+            return;
+        }
+        pdfRuntime_.SetSpread(false);
+        const float base = pdfRuntime_.Fit() ? FitScale() : (zoomAnimating_ ? zoomTarget_ : CurrentScale());
+        if (base * WheelZoomFactor(delta) <= FitScale() * 1.0001f) {
+            ResetPdfZoomToFit();
+            return;
+        }
+        pdfRuntime_.ClearPagePlacement();
+        pdfRuntime_.SetWheelRemainder(0);
+        StartSmoothZoom(delta, cursor);
+        pdfRuntime_.SetFit(false);
+        pdfRuntime_.SetZoom(zoomTarget_);
+        UpdateToolbarState();
+    }
+
+    void ZoomPdfToActual(POINT cursor) {
+        if (!currentImage_ || !bitmap_) return;
+        const float fit = FitScale();
+        if (PdfSpreadVisible()) {
+            ZoomFromPdfSpread(1.0f / fit, cursor);
+        } else if (fit >= 1.0f) {
+            ResetPdfZoomToFit();
+        } else {
+            pdfRuntime_.SetSpread(false);
+            pdfRuntime_.ClearPagePlacement();
+            pdfRuntime_.SetWheelRemainder(0);
+            const auto imagePoint = ScreenToImagePointForZoom(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+            const RECT canvas = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+            const float x = cursor.x - (canvas.left + canvas.right) * 0.5f -
+                (imagePoint.x - currentImage_->width * 0.5f);
+            const float y = cursor.y - (canvas.top + canvas.bottom) * 0.5f -
+                (imagePoint.y - currentImage_->height * 0.5f);
+            pdfRuntime_.SetFit(false);
+            pdfRuntime_.SetZoom(1.0f);
+            StartViewTransformAnimation(1.0f, false, x, y, 135.0f);
+            UpdateToolbarState();
+            MaybeUpgradePdfPreviewForZoom();
+        }
+    }
+
+    void TogglePdfSpread() {
+        if (pdfRuntime_.Document().PageCount() < 2u || !currentImage_ || !bitmap_ ||
+            ocrOverlay_.UsesSplitWorkspace() || ocrBoxSelectionActive_ || pdfRuntime_.SearchPanelActive()) return;
+        const bool enable = !pdfRuntime_.Spread();
+        ResetPdfZoomToFit();
+        pdfRuntime_.SetSpread(enable);
+        if (enable) {
+            const auto page = pdfRuntime_.PageIndex();
+            if (PdfNavigationBasePage() > pdfRuntime_.ReadingLastPage())
+                RequestPdfPage(pdfRuntime_.ReadingLastPage());
+            else QueuePdfPagePrefetch(page + 1u, PdfNavigationPreviewEdge());
+        }
+        StartPdfScrollIndicator(PdfNavigationBasePage());
+        if (pdfSpreadButton_) InvalidateRect(pdfSpreadButton_, nullptr, FALSE);
+        UpdateToolbarState();
+        InvalidateImageViewport();
     }
 
 // R3: search geometry highlight uses the existing PDF session and page transform.

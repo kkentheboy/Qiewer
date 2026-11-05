@@ -38,7 +38,9 @@ using fasticc::ipc::model3d::SurfaceReply;
 
 namespace {
 
-bool OpenAndConsumeSharedSurface(const SurfaceReply& reply);
+bool OpenAndConsumeSharedSurface(const SurfaceReply& reply, bool checkNeutralGradient = false,
+                                 RECT* modelBounds = nullptr,
+                                 std::vector<std::uint8_t>* redPixels = nullptr);
 
 bool Check(bool condition, const char* message) {
     if (condition) return true;
@@ -180,6 +182,7 @@ std::vector<std::uint8_t> TextResponse(
     const std::wstring& message) {
     using fasticc::ipc::model3d::ResultPayload;
     MessageHeader header{};
+    header.version = fasticc::ipc::model3d::kModelProtocolVersion;
     header.type = fasticc::ipc::model3d::WireType(type);
     header.requestId = requestId;
     header.generation = fasticc::GenerationTag(generation);
@@ -208,6 +211,7 @@ std::vector<std::uint8_t> MalformedSurfaceResponse(
     if (staleHandle != nullptr && staleHandle != INVALID_HANDLE_VALUE) CloseHandle(staleHandle);
 
     MessageHeader header{};
+    header.version = fasticc::ipc::model3d::kModelProtocolVersion;
     header.type = fasticc::ipc::model3d::WireType(MessageType::SurfaceReady);
     header.requestId = requestId;
     header.generation = fasticc::GenerationTag(generation);
@@ -387,6 +391,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for truncated result")) return false;
         MessageHeader partial{};
+        partial.version = fasticc::ipc::model3d::kModelProtocolVersion;
         partial.type = fasticc::ipc::model3d::WireType(MessageType::Result);
         partial.requestId = 1u;
         partial.generation = fasticc::GenerationTag(generation);
@@ -517,7 +522,8 @@ bool WaitForProcessExit(HANDLE process, DWORD timeoutMs = 5000u) {
     return process && WaitForSingleObject(process, timeoutMs) == WAIT_OBJECT_0;
 }
 
-bool OpenAndConsumeSharedSurface(const SurfaceReply& reply) {
+bool OpenAndConsumeSharedSurface(const SurfaceReply& reply, bool checkNeutralGradient,
+                                 RECT* modelBounds, std::vector<std::uint8_t>* redPixels) {
     D3D_FEATURE_LEVEL featureLevel{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -542,7 +548,83 @@ bool OpenAndConsumeSharedSurface(const SurfaceReply& reply) {
     ComPtr<IDXGIKeyedMutex> keyed;
     if (FAILED(texture.As(&keyed)) || !keyed) return false;
     if (keyed->AcquireSync(1u, 3000u) != S_OK) return false;
-    return SUCCEEDED(keyed->ReleaseSync(0u));
+    bool pixelsOk = true;
+    if (checkNeutralGradient || modelBounds || redPixels) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        pixelsOk = desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS && desc.Width >= 320u && desc.Height >= 240u;
+        if (pixelsOk) {
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0u;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.MiscFlags = 0u;
+            ComPtr<ID3D11Texture2D> staging;
+            pixelsOk = SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging));
+            if (pixelsOk) {
+                context->CopyResource(staging.Get(), texture.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                pixelsOk = SUCCEEDED(context->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped));
+                if (pixelsOk) {
+                    // The triangle fixture is centered, leaving the left edge as
+                    // background. Count rows containing both neighboring 8-bit
+                    // levels; the old undithered gradient has none.
+                    unsigned variedRows = 0u;
+                    unsigned top = 0u, bottom = 0u;
+                    for (unsigned y = 30u; y < 210u; ++y) {
+                        const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                        unsigned low = 255u, high = 0u, sum = 0u;
+                        for (unsigned x = 0u; x < 48u; ++x) {
+                            const unsigned value = row[x * 4u];
+                            low = std::min(low, value);
+                            high = std::max(high, value);
+                            sum += value;
+                        }
+                        if (high == low + 1u) ++variedRows;
+                        if (y == 30u) top = sum;
+                        if (y == 209u) bottom = sum;
+                    }
+                    if (checkNeutralGradient) {
+                        pixelsOk = variedRows >= 100u && top > bottom + 48u * 8u;
+                        if (!pixelsOk) {
+                            std::cerr << "Neutral gradient: varied rows=" << variedRows
+                                      << ", top sum=" << top << ", bottom sum=" << bottom << '\n';
+                        }
+                    }
+                    if (modelBounds) {
+                        RECT bounds{static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height), 0, 0};
+                        for (unsigned y = 0; y < desc.Height; ++y) {
+                            const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                            for (unsigned x = 0; x < desc.Width; ++x) {
+                                // The neutral background peaks below this
+                                // threshold and the fixture is light gray.
+                                if (row[x * 4u] <= 64u) continue;
+                                bounds.left = std::min(bounds.left, static_cast<LONG>(x));
+                                bounds.right = std::max(bounds.right, static_cast<LONG>(x + 1u));
+                                bounds.top = std::min(bounds.top, static_cast<LONG>(y));
+                                bounds.bottom = std::max(bounds.bottom, static_cast<LONG>(y + 1u));
+                            }
+                        }
+                        pixelsOk = pixelsOk && bounds.left < bounds.right && bounds.top < bounds.bottom;
+                        if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) {
+                            std::cerr << "No visible model pixels in the shared frame\n";
+                        }
+                        *modelBounds = bounds;
+                    }
+                    if (redPixels) {
+                        redPixels->clear();
+                        for (unsigned y = 0; y < desc.Height; ++y) {
+                            const auto* row = static_cast<const std::uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                            for (unsigned x = 0; x < desc.Width; ++x) redPixels->push_back(row[x * 4u]);
+                        }
+                    }
+                    context->Unmap(staging.Get(), 0u);
+                }
+            }
+        }
+    }
+    const bool released = SUCCEEDED(keyed->ReleaseSync(0u));
+    return pixelsOk && released;
 }
 
 bool WriteEnvironmentHdr(const fs::path& path) {
@@ -659,12 +741,14 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::UnsupportedVersion,
                "protocol mismatch was not rejected")) return 1;
     malformed = {};
+    malformed.version = fasticc::ipc::model3d::kModelProtocolVersion;
     malformed.type = fasticc::ipc::model3d::WireType(MessageType::LoadModel);
     malformed.generation = fasticc::GenerationTag(1u);
     malformed.payloadSize = fasticc::ipc::kMaxControlPayloadBytes + 1u;
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::OversizedControlPayload,
                "oversized protocol payload was not rejected")) return 1;
     malformed = {};
+    malformed.version = fasticc::ipc::model3d::kModelProtocolVersion;
     malformed.type = static_cast<fasticc::ipc::MessageType>(0x7fffu);
     malformed.generation = fasticc::GenerationTag(1u);
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
@@ -733,8 +817,42 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(fasticc::ipc::ValidateSurfaceDescriptor(frame.surface) == ErrorCode::None &&
                fasticc::ipc::ValidateLease(frame.lease) == ErrorCode::None && frame.transferredHandle,
                "worker returned invalid shared-surface lease")) return 1;
+    if (!Check(frame.triangleCount == 1u && frame.quadCount == 0u && frame.ngonCount == 0u &&
+               frame.sourceBytes == fs::file_size(models.front()),
+               "worker returned incorrect model metadata")) return 1;
     std::cerr << "PHASE consume shared surface\n";
-    if (!Check(OpenAndConsumeSharedSurface(frame), "host could not open/consume worker DXGI surface")) return 1;
+    RECT initialModel{};
+    if (!Check(OpenAndConsumeSharedSurface(frame, true, &initialModel),
+               "worker neutral gradient was not dithered on its shared output")) return 1;
+    using fasticc::ipc::model3d::ControlCommand;
+    RECT panned{}, compensated{}, dollied{}, reset{};
+    if (!Check(client.TryControl(ControlCommand::Pan, loadedGeneration, 20.0f, 10.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &panned) &&
+               panned.left >= initialModel.left + 19 && panned.top >= initialModel.top + 9,
+               "middle-pan command did not translate the rendered model down and right")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame) &&
+               client.TryControl(ControlCommand::AdjustFocalLength, loadedGeneration, 240.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &compensated),
+               "focal adjustment did not publish a frame")) return 1;
+    // The fixture is tilted relative to the camera. A compensated lens
+    // changes its perspective but retains near-original framing.
+    const LONG initialWidth = initialModel.right - initialModel.left;
+    const LONG initialHeight = initialModel.bottom - initialModel.top;
+    if (!Check(!EqualRect(&initialModel, &compensated) &&
+               std::abs((compensated.right - compensated.left) - initialWidth) <= initialWidth / 12 &&
+               std::abs((compensated.bottom - compensated.top) - initialHeight) <= initialHeight / 12,
+               "focal adjustment should change perspective while retaining framing")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame) &&
+               client.TryControl(ControlCommand::Zoom, loadedGeneration, 240.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &dollied) &&
+               dollied.right - dollied.left > initialWidth + initialWidth / 8,
+               "plain wheel should still change the framing by dollying")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, &reset) &&
+               EqualRect(&reset, &initialModel),
+               "model reset did not restore the original lens and framing")) return 1;
 
     // Resize is a host-generation-tagged worker request. A successful resize
     // returns a distinct descriptor/lease while the old frame remains valid
@@ -756,6 +874,44 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(!client.ResizeModel(loadedGeneration - 1u, 800u, 450u, staleResize, error) &&
                client.WorkerAlive(),
                "stale resize unexpectedly changed or reset the worker")) return 1;
+
+    const fs::path mixedObj = temp.root / L"mixed-faces.obj";
+    if (!Check(WriteText(mixedObj,
+               "o Mixed\n"
+               "v -1 -1 0\nv 0 -1 0\nv 0 1 0\nv -1 1 0\n"
+               "v 1 -1 0\nv 1.5 0 0\nv 1 1 0\nv -1.5 0 0\n"
+               "vn 0.8 0 0.6\nvn 0 0.6 0.8\n"
+               "f 1//1 2//1 3//2 4//2\nf 2//1 5//1 6//1 7//2 3//2\nf 1//1 4//2 8//1\n"),
+               "could not write mixed polygon fixture")) return 1;
+    const std::uint64_t mixedGeneration = generation++;
+    SurfaceReply mixedFrame;
+    error.clear();
+    if (!Check(client.LoadModel(mixedObj.wstring(), mixedGeneration, 320u, 240u, true, nullptr, error) &&
+               client.ActivateStagedModel(mixedGeneration, mixedFrame, error) &&
+               mixedFrame.triangleCount == 1u && mixedFrame.quadCount == 1u && mixedFrame.ngonCount == 1u,
+               "mixed OBJ must report one source face of each kind after staged activation")) {
+        PrintError(error);
+        return 1;
+    }
+    std::vector<std::uint8_t> smooth, flat, restored;
+    if (!Check(OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &smooth) &&
+               client.TryControl(ControlCommand::ToggleSmoothShading, mixedGeneration) &&
+               OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &flat) &&
+               client.TryControl(ControlCommand::ToggleSmoothShading, mixedGeneration) &&
+               OpenAndConsumeSharedSurface(mixedFrame, false, nullptr, &restored) &&
+               smooth != flat && smooth == restored,
+               "shading control must change the rendered surface and restore it on the second toggle")) return 1;
+
+    const fs::path fbxSample = temp.projectRoot / L"tools" / L"test_assets" / L"model_stream_fixture.fbx";
+    SurfaceReply fbxFrame;
+    error.clear();
+    if (!Check(client.LoadModel(fbxSample.wstring(), generation++, 320u, 240u, false, &fbxFrame, error) &&
+               fbxFrame.triangleCount == 1u && fbxFrame.quadCount == 0u && fbxFrame.ngonCount == 0u &&
+               OpenAndConsumeSharedSurface(fbxFrame),
+               "checked-in FBX sample must retain its source triangle count")) {
+        PrintError(error);
+        return 1;
+    }
 
     // Generation authority remains host-owned: a staged scene cannot be activated
     // with a different generation, and the mismatch does not destroy the worker.

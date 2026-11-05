@@ -23,10 +23,18 @@
 #include <vector>
 struct ID2D1Bitmap;
 namespace fasticc {
+struct PdfPagePlacement {
+    enum class Kind { Scroll, Zoom };
+    Kind kind=Kind::Scroll;
+    float fitMultiplier=1.0f;
+    float screenX=0.0f, screenY=0.0f;
+    float pageX=0.5f, pageY=0.5f;
+};
 struct PdfPageRequestState {
     std::uint32_t pageIndex=0u;
     std::uint32_t previewEdge=2200u;
     bool preserveView=false;
+    std::optional<PdfPagePlacement> placement={};
 };
 struct PdfPageWork {
     std::uint64_t operationGeneration=0u;
@@ -35,6 +43,7 @@ struct PdfPageWork {
 struct PdfPageCompletion {
     bool expected=false;
     std::optional<PdfPageRequestState> queued;
+    std::optional<PdfPagePlacement> placement;
 };
 struct PdfTextWork {
     std::uint64_t searchGeneration=0u;
@@ -186,7 +195,8 @@ public:
         pageSelectionActive_=false; pageBusy_=true;
         thumbnailBatchBusy_=false; photoshopBusy_=false; exportBusy_=false;
         CommitPageIndex(initialPage); wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset();
-        displayedPreviewEdge_=0u; fit_=true; zoom_=1.0f;
+        displayedPreviewEdge_=0u; fit_=true; zoom_=1.0f; spread_=false;
+        pagePlacement_.reset();
         document_={}; document_.path=path;
         return generation_;
     }
@@ -202,6 +212,7 @@ public:
     }
     void FailDocumentOpen() {
         pageBusy_=false; pendingPageIndex_.reset(); queuedPageRequest_.reset();
+        spread_=false; pagePlacement_.reset();
         documentActive_=false; session_.reset();
         documentIdentity_={};
         ClearPageCache();
@@ -219,6 +230,7 @@ public:
         CancelOperations();
         ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
         documentActive_=false; pageSelectionActive_=false; pageBusy_=false; thumbnailBatchBusy_=false;
+        spread_=false; pagePlacement_.reset();
         photoshopBusy_=false; exportBusy_=false; searchBusy_=false; searchPanelActive_=false; hasText_=false;
         wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset(); textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
         const std::wstring exitedPath = document_.path;
@@ -285,30 +297,38 @@ public:
         // A cache hit supersedes any foreground render already in flight.
         // Retire its token/ticket before clearing busy, so its late message
         // cannot retire or publish over a subsequent page request.
-        CancelToken(pageCancel_); pageCancel_=FreshToken();
+        if (pageBusy_) { CancelToken(pageCancel_); pageCancel_=FreshToken(); }
         ++pageRequestGeneration_; async_.Cancel(PdfAsyncKind::PagePreview);
         CommitPageIndex(pageIndex);
-        pendingPageIndex_.reset(); queuedPageRequest_.reset(); pageBusy_=false;
+        pendingPageIndex_.reset(); queuedPageRequest_.reset(); pagePlacement_.reset(); pageBusy_=false;
     }
     void QueuePageRequest(PdfPageRequestState request) {
         queuedPageRequest_=request; pendingPageIndex_=request.pageIndex; CancelToken(pageCancel_);
     }
-    PdfPageWork BeginPageRequest(std::uint32_t pageIndex) {
+    PdfPageWork BeginPageRequest(std::uint32_t pageIndex, std::optional<PdfPagePlacement> placement = {}) {
         CancelToken(pageCancel_); pageCancel_=FreshToken();
         PdfPageWork work{++pageRequestGeneration_, pageCancel_};
         pageBusy_=true; pendingPageIndex_=pageIndex;
+        pagePlacement_=placement;
         return work;
     }
-    void AbortPageRequestStart() { pageBusy_=false; pendingPageIndex_.reset(); }
+    void AbortPageRequestStart() { pageBusy_=false; pendingPageIndex_.reset(); pagePlacement_.reset(); }
+    void ClearPagePlacement() noexcept {
+        pagePlacement_.reset();
+        if (queuedPageRequest_) queuedPageRequest_->placement.reset();
+    }
     PdfPageCompletion FinishPageRequest(std::uint32_t resultPageIndex) {
         PdfPageCompletion completion;
         pageBusy_=false;
         if (queuedPageRequest_) {
             completion.queued=queuedPageRequest_;
             queuedPageRequest_.reset(); pendingPageIndex_.reset();
+            pagePlacement_.reset();
             return completion;
         }
         completion.expected=pendingPageIndex_ && *pendingPageIndex_==resultPageIndex;
+        if (completion.expected) completion.placement=pagePlacement_;
+        pagePlacement_.reset();
         pendingPageIndex_.reset();
         return completion;
     }
@@ -475,6 +495,16 @@ public:
     void SetZoom(float value) noexcept { zoom_ = value; }
     bool Fit() const noexcept { return fit_; }
     void SetFit(bool value) noexcept { fit_ = value; }
+    bool Spread() const noexcept { return spread_; }
+    void SetSpread(bool value) noexcept { spread_=value; wheelRemainder_=0; }
+    std::uint32_t ReadingPositionCount() const noexcept {
+        const auto count=document_.PageCount();
+        return count > 1u && spread_ ? count-1u : count;
+    }
+    std::uint32_t ReadingLastPage() const noexcept {
+        const auto count=ReadingPositionCount();
+        return count > 0u ? count-1u : 0u;
+    }
     bool ZoomScrubbing() const noexcept { return zoomScrubbing_; }
     void SetZoomScrubbing(bool value) noexcept { zoomScrubbing_ = value; }
     int ZoomScrubStartX() const noexcept { return zoomScrubStartX_; }
@@ -783,6 +813,8 @@ private:
     FileIdentityRecord documentIdentity_{};
     std::size_t cacheByteBudget_=128u*1024u*1024u;
     std::uint32_t pageIndex_=0u; std::optional<std::uint32_t> pendingPageIndex_; std::optional<PdfPageRequestState> queuedPageRequest_;
+    std::optional<PdfPagePlacement> pagePlacement_;
+    bool spread_=false;
     std::uint32_t displayedPreviewEdge_=0u; float zoom_=1.0f; bool fit_=true; bool zoomScrubbing_=false; int zoomScrubStartX_=0; float zoomScrubStartScale_=1.0f;
     std::vector<bool> pageSelection_; std::optional<std::uint32_t> selectionAnchor_;
     int galleryScrollRow_=0, wheelRemainder_=0;

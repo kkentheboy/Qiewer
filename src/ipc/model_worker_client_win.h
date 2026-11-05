@@ -22,6 +22,10 @@ namespace fasticc::ipc::model3d {
 struct SurfaceReply final {
     SurfaceDescriptor surface{};
     ResourceLease lease{};
+    std::uint64_t triangleCount = 0u;
+    std::uint64_t quadCount = 0u;
+    std::uint64_t ngonCount = 0u;
+    std::uint64_t sourceBytes = 0u;
     UniqueWinHandle transferredHandle{};
 };
 
@@ -148,8 +152,10 @@ public:
         return outcome == ResponseOutcome::Success;
     }
 
-    bool TryControl(ControlCommand command, std::uint64_t generation, float x = 0.0f, float y = 0.0f) noexcept {
+    bool TryControl(ControlCommand command, std::uint64_t generation, float x = 0.0f,
+                    float y = 0.0f, bool* busy = nullptr) noexcept {
         std::unique_lock<std::mutex> lock(ioMutex_, std::try_to_lock);
+        if (busy) *busy = !lock.owns_lock();
         if (!lock.owns_lock() || !WorkerAliveLocked()) return false;
         ControlPayload payload{};
         payload.command = command;
@@ -387,6 +393,7 @@ private:
         RequestId requestId,
         std::wstring& error) {
         fasticc::ipc::MessageHeader header{};
+        header.version = kModelProtocolVersion;
         header.type = WireType(type);
         header.payloadSize = payloadSize;
         header.requestId = requestId;
@@ -548,6 +555,10 @@ private:
         }
         surface->surface = payload.surface;
         surface->lease = payload.lease;
+        surface->triangleCount = payload.triangleCount;
+        surface->quadCount = payload.quadCount;
+        surface->ngonCount = payload.ngonCount;
+        surface->sourceBytes = payload.sourceBytes;
         surface->transferredHandle.Reset(transferred);
         return ResponseOutcome::Success;
     }

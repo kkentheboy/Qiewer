@@ -497,6 +497,7 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
         auto emitFace = [&](ufbx_face face) {
             if (face.num_indices < 3 || budgetExceeded) return;
             uint32_t numTris = ufbx_triangulate_face(tri.data(), tri.size(), mesh, face);
+            if (numTris == 0u) return;
             const std::uint64_t add = static_cast<std::uint64_t>(numTris) * 3u;
             if (add > kMaxPreviewIndices - std::min<std::uint64_t>(kMaxPreviewIndices, out.indices.size())) { budgetExceeded = true; return; }
             for (uint32_t ti = 0; ti < numTris * 3; ++ti) {
@@ -504,6 +505,9 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
                 if (budgetExceeded) return;
                 out.indices.push_back(vi);
             }
+            if (face.num_indices == 3) ++out.sourceFaces.triangles;
+            else if (face.num_indices == 4) ++out.sourceFaces.quads;
+            else ++out.sourceFaces.ngons;
         };
 
         if (mesh->material_parts.count > 0) {
@@ -792,7 +796,8 @@ static bool LoadStlModel(const std::wstring& path, ModelData& out, std::wstring&
 bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error) {
     const std::wstring ext=LowerExt(path);
     bool ok=false;
-    if(ext==L".fbx"||ext==L".obj") ok=LoadUfbxModel(path,out,error);
+    const bool hasPolygonTopology = ext == L".fbx" || ext == L".obj";
+    if(hasPolygonTopology) ok=LoadUfbxModel(path,out,error);
     else if(ext==L".glb"||ext==L".gltf") ok=LoadGltfModel(path,out,error);
     else if(ext==L".stl") ok=LoadStlModel(path,out,error);
     else { error=L"不支持的 3D 格式。"; return false; }
@@ -801,6 +806,7 @@ bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& erro
         out.materials.size() > kMaxPreviewMaterials) {
         out={}; error=L"模型超过预览安全预算。"; return false;
     }
+    if (!hasPolygonTopology) out.sourceFaces.triangles = out.indices.size() / 3u;
     return true;
 }
 

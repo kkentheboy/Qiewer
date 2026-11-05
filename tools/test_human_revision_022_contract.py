@@ -33,7 +33,10 @@ assert 'ReplaceOriginalFile(' in commit
 assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in commit
 assert 'InstallDiskCommitUndoBoundary(' in commit
 assert 'compression_.stagedIdentity' in commit
-assert 'settings_.replaceSourceAfterFormatChange' in commit
+assert '!createCopy && CompressionSaveRequestsRecycle(source, finalPath)' in commit
+recycle_policy = MAIN[MAIN.index('bool CompressionSaveRequestsRecycle('):
+                      MAIN.index('struct CompressionSavePresentation')]
+assert '!SamePath(source, target) && settings_.replaceSourceAfterFormatChange' in recycle_policy
 assert 'if (createCopy || !replaceSourceAfterFormatChange)' in commit
 assert 'CompressionCopyFinalPath(source, compression_.finalPath)' in commit
 assert 'CommitCompressionResult(false)' in MAIN[MAIN.index('void ConfirmCompression()'):]

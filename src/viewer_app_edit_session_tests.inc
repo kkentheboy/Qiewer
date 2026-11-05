@@ -2043,23 +2043,22 @@
         cropRectImage_ = D2D1::RectF(currentImage_->width*0.25f, currentImage_->height*0.25f,
             currentImage_->width*0.75f, currentImage_->height*0.75f);
         cropRotationDegrees_ = 0.0f;
-        cropAspectPreset_ = CropAspectPreset::Square;
+        cropAspectSelection_ = CropAspectPreset::Square;
         cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
         cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
-        check(wholeCrop() && cropAspectPreset_ == CropAspectPreset::Original,
+        check(wholeCrop() && CropAspectPresetIsSelected(CropAspectPreset::Original),
             L"click inside an existing unrotated crop restores the full image and its aspect");
         cropRectImage_ = D2D1::RectF(currentImage_->width*0.25f, currentImage_->height*0.25f,
             currentImage_->width*0.75f, currentImage_->height*0.75f);
         cropRotationDegrees_ = 12.0f;
-        cropAspectPreset_ = CropAspectPreset::Square;
+        cropAspectSelection_ = CropAspectPreset::Square;
         cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
         cropMouse(WM_MOUSEMOVE, 0.5f, 0.5f);
         cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
-        check(wholeCrop() && cropAspectPreset_ == CropAspectPreset::Original,
+        check(wholeCrop() && CropAspectPresetIsSelected(CropAspectPreset::Original),
             L"click inside an existing rotated crop restores the full image and its aspect");
         cropHasSelection_ = false;
-        cropAspectPreset_ = CropAspectPreset::Free;
-        cropAspectLock_ = false;
+        cropAspectSelection_ = CropAspectPreset::Free;
         cropMouse(WM_LBUTTONDOWN, 0.2f, 0.2f);
         cropMouse(WM_MOUSEMOVE, 0.7f, 0.7f);
         cropMouse(WM_LBUTTONUP, 0.7f, 0.7f);
@@ -2102,19 +2101,18 @@
             cropRectImage_ = D2D1::RectF(cx - h * ratio * 0.5f, cy - h * 0.5f,
                 cx + h * ratio * 0.5f, cy + h * 0.5f);
             cropHasSelection_ = true;
-            cropAspectPreset_ = CropAspectPreset::Free;
-            cropAspectLock_ = false;
+            cropAspectSelection_ = CropAspectPreset::Free;
             quickCropWheelRemainder_ = 0;
         };
         setFreeCrop(1.4f);
         const auto beforeRatioCrop = cropRectImage_;
         const float ratioZoomBefore = zoomTarget_;
         cropWheel(WHEEL_DELTA / 2);
-        check(cropAspectPreset_ == CropAspectPreset::Free &&
+        check(CropAspectPresetIsSelected(CropAspectPreset::Free) &&
             cropRectImage_.right == beforeRatioCrop.right,
             L"Quick crop partial Ctrl wheel waits for one full detent");
         cropWheel(WHEEL_DELTA / 2);
-        check(cropAspectPreset_ == CropAspectPreset::FourThree &&
+        check(CropAspectPresetIsSelected(CropAspectPreset::FourThree) &&
             std::fabs(cropRatio() - 4.0f / 3.0f) < 0.0001f && zoomTarget_ == ratioZoomBefore,
             L"Quick crop first Ctrl wheel snaps the actual selection to its nearest preset without zoom");
         const float oldArea = (beforeRatioCrop.right - beforeRatioCrop.left) *
@@ -2130,35 +2128,41 @@
         check(std::fabs(cropRatio() - 1.5f) < 0.0001f,
             L"Quick crop next upward detent advances to a wider preset");
         cropWheel(-WHEEL_DELTA);
-        check(cropAspectPreset_ == CropAspectPreset::FourThree,
+        check(CropAspectPresetIsSelected(CropAspectPreset::FourThree),
             L"Quick crop downward detent returns to the preceding preset");
         setFreeCrop(0.70f);
         cropWheel(-WHEEL_DELTA);
-        check(cropAspectPreset_ == CropAspectPreset::TwoThree,
+        check(CropAspectPresetIsSelected(CropAspectPreset::TwoThree),
             L"Quick crop first downward detent also snaps before stepping");
         cropWheel(-WHEEL_DELTA * 2);
-        check(cropAspectPreset_ == CropAspectPreset::NineSixteen,
+        check(CropAspectPresetIsSelected(CropAspectPreset::NineSixteen),
             L"Quick crop multiple detents stop at the narrowest preset");
         setFreeCrop(1.0f);
         cropWheel(WHEEL_DELTA / 2);
         SendMessageW(hwnd_, WM_KEYUP, VK_CONTROL, 0);
         cropWheel(WHEEL_DELTA / 2);
-        check(cropAspectPreset_ == CropAspectPreset::Free,
+        check(CropAspectPresetIsSelected(CropAspectPreset::Free),
             L"Quick crop Ctrl release clears fractional detents");
         cropWheel(WHEEL_DELTA / 2);
-        check(cropAspectPreset_ == CropAspectPreset::Square,
+        check(CropAspectPresetIsSelected(CropAspectPreset::Square),
             L"Quick crop exact free selection matches before advancing");
         cropHasSelection_ = false;
-        cropAspectPreset_ = CropAspectPreset::Free;
-        cropAspectLock_ = false;
+        cropAspectSelection_ = CropAspectPreset::Free;
         cropWheel(WHEEL_DELTA);
-        check(cropHasSelection_ && cropAspectLock_ &&
+        check(cropHasSelection_ && CropAspectIsLocked() &&
             std::fabs(cropRatio() - static_cast<float>(currentImage_->width) / currentImage_->height) < 0.0001f,
             L"Quick crop without a selection starts at the original image ratio");
+        setFreeCrop(1.4f);
+        ToggleCropAspectLock();
+        cropMouse(WM_LBUTTONDOWN, 0.08f, 0.12f);
+        cropMouse(WM_MOUSEMOVE, 0.28f, 0.44f);
+        cropMouse(WM_LBUTTONUP, 0.28f, 0.44f);
+        check(cropHasSelection_ && std::fabs(cropRatio() - 1.4f) < 0.001f,
+            L"redrawing a crop keeps the previously locked selection ratio");
         check(editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
             HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
-            L"Quick crop ratio wheel changes only the pending overlay without history or commit");
+            L"Quick crop ratio gestures change only the pending overlay without history or commit");
         cropHasSelection_ = false;
         HandleKey(VK_RETURN);
         check(editWorkspaceRuntime_.Active() &&
@@ -2365,6 +2369,91 @@
             check(dimensionText[0] != L'\0' && GetFocus() == hwnd_,
                 L"Full crop invalid empty input normalizes on native blur");
         }
+        const auto dimensionSourceImage = currentImage_;
+        const auto dimensionSourceRect = cropRectImage_;
+        const bool dimensionSourceHasSelection = cropHasSelection_;
+        const float dimensionSourceRotation = cropRotationDegrees_;
+        const auto dimensionSourceAspect = cropAspectSelection_;
+        const auto setDimensionText = [&](HWND edit, const wchar_t* value) {
+            const bool wasUpdating = cropUpdatingDimensionsInput_;
+            cropUpdatingDimensionsInput_ = true;
+            SetWindowTextW(edit, value);
+            cropUpdatingDimensionsInput_ = wasUpdating;
+        };
+        const auto cropFitsDimensionSource = [&]() {
+            const float width = cropRectImage_.right - cropRectImage_.left;
+            const float height = cropRectImage_.bottom - cropRectImage_.top;
+            return cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.top >= 0.0f &&
+                cropRectImage_.right <= currentImage_->width && cropRectImage_.bottom <= currentImage_->height &&
+                std::fabs(width - height) < 0.001f;
+        };
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 1000u;
+        currentImage_->height = 500u;
+        cropHasSelection_ = true;
+        cropRotationDegrees_ = 0.0f;
+        cropRectImage_ = D2D1::RectF(100.0f, 50.0f, 700.0f, 450.0f);
+        cropAspectSelection_ = CropAspectPreset::Square;
+        setDimensionText(cropPixelWidthEdit_, L"800");
+        ReadCropWidthInput(false);
+        check(cropFitsDimensionSource() &&
+            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
+            L"locked crop width fits both dimensions at image bounds");
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 500u;
+        currentImage_->height = 1000u;
+        cropRectImage_ = D2D1::RectF(50.0f, 100.0f, 450.0f, 700.0f);
+        cropAspectSelection_ = CropAspectPreset::Square;
+        setDimensionText(cropPixelHeightEdit_, L"800");
+        ReadCropHeightInput(false);
+        check(cropFitsDimensionSource() &&
+            std::fabs((cropRectImage_.bottom - cropRectImage_.top) - 500.0f) < 0.001f,
+            L"locked crop height fits both dimensions at image bounds");
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 1000u;
+        currentImage_->height = 500u;
+        cropRectImage_ = D2D1::RectF(100.0f, 50.0f, 700.0f, 450.0f);
+        cropAspectSelection_ = CropAspectPreset::Free;
+        ToggleCropAspectLock();
+        const auto* lockedCurrent = std::get_if<CropAspectLockedCurrentRatio>(&cropAspectSelection_);
+        check(lockedCurrent && std::fabs(lockedCurrent->ratio - 1.5) < 0.0001,
+            L"crop lock captures the current selection ratio");
+        setDimensionText(cropPixelWidthEdit_, L"700");
+        ReadCropWidthInput(false);
+        check(std::fabs(((cropRectImage_.right - cropRectImage_.left) /
+                (cropRectImage_.bottom - cropRectImage_.top)) - 1.5f) < 0.0001f,
+            L"locked current crop ratio survives dimension input");
+
+        cropAspectSelection_ = CropAspectPreset::Square;
+        cropRectImage_ = D2D1::RectF(100.0f, 50.0f, 700.0f, 450.0f);
+        setDimensionText(cropPixelWidthEdit_, L"999999999999999999999999999999");
+        ReadCropWidthInput(false);
+        check(cropFitsDimensionSource() &&
+            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
+            L"oversized crop input remains bounded and ratio-preserving");
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 1u;
+        currentImage_->height = 500u;
+        cropRectImage_ = D2D1::RectF(0.0f, 0.0f, 1.0f, 500.0f);
+        cropAspectSelection_ = CropAspectPreset::Square;
+        setDimensionText(cropPixelWidthEdit_, L"999999");
+        ReadCropWidthInput(false);
+        check(cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.right <= 1.0f &&
+            cropRectImage_.top >= 0.0f && cropRectImage_.bottom <= 500.0f &&
+            std::fabs((cropRectImage_.right - cropRectImage_.left) -
+                (cropRectImage_.bottom - cropRectImage_.top)) < 0.001f,
+            L"one-pixel image edge keeps bounds without invalid clamp");
+
+        currentImage_ = dimensionSourceImage;
+        cropRectImage_ = dimensionSourceRect;
+        cropHasSelection_ = dimensionSourceHasSelection;
+        cropRotationDegrees_ = dimensionSourceRotation;
+        cropAspectSelection_ = dimensionSourceAspect;
+        UpdateCropDimensionsDisplay();
         check(editWorkspaceRuntime_.Session().Revision() == quickSessionRevision &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickSessionHistory,
             L"Full crop input draft does not create a Session checkpoint");

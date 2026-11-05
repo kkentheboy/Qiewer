@@ -533,7 +533,9 @@ void PaintDialogChrome(DialogState& state, HDC dc) {
     PaintRoundedPanel(dc, state.taskCard, kCardColor, panelBorder, radius, chrome.drawBorder);
     PaintRoundedPanel(dc, state.footerCard, kCardColor, panelBorder, radius, chrome.drawBorder);
     DrawCardHeading(dc, state.settingsCard, L"转换设置",
-        nullptr, state.titleFont, state.font, scale);
+        state.options.psdAutoExport ? nullptr :
+            L"读取磁盘上的文件。要导出未保存的编辑，请在编辑器中选择“保存副本”。",
+        state.titleFont, state.font, scale);
     DrawCardHeading(dc, state.taskCard, L"转换任务",
         nullptr, state.titleFont, state.font, scale);
     for (HWND input : {state.formatCombo}) {
@@ -968,7 +970,8 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
     const int buttonHeight = Scale(state, 32);
     const int width = std::max(0, clientWidth - margin * 2);
     const int cardRight = margin + width;
-    const int settingsHeight = Scale(state, 170);
+    const int sourceNoteSpace = Scale(state, state.options.psdAutoExport ? 0 : 6);
+    const int settingsHeight = Scale(state, 170) + sourceNoteSpace;
     const int footerHeight = Scale(state, 86);
     const int settingsTop = margin;
     const int settingsBottom = settingsTop + settingsHeight;
@@ -984,7 +987,7 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
 
     const int contentLeft = margin + Scale(state, 16);
     const int contentRight = cardRight - Scale(state, 16);
-    const int row1 = settingsTop + Scale(state, 48);
+    const int row1 = settingsTop + Scale(state, 48) + sourceNoteSpace;
     const int row2 = row1 + controlHeight + Scale(state, 8);
     const int row3 = row2 + controlHeight + Scale(state, 8);
 
