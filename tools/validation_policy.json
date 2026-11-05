@@ -161,6 +161,10 @@
       "tests": []
     },
     {
+      "paths": ["tools/test_png_worker.py"],
+      "tests": [{"path": "tools/test_png_worker.py", "args": ["{BuildDir}/Qiewer.exe"]}]
+    },
+    {
       "paths": ["tools/test_compare_shell_registration_contract.py", "tools/shell_menu_order_probe.py"],
       "tests": ["tools/test_compare_shell_registration_contract.py"]
     },
