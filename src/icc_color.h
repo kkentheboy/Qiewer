@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace fasticc {
@@ -39,5 +40,11 @@ HRESULT ConvertCmykToSrgbFallback(
 
 void ApplyAlphaPlaneToPbgra(const std::vector<std::uint8_t>& alphaPlane,
     std::vector<std::uint8_t>& bgraPixels) noexcept;
+
+HRESULT RenderCmykPaperProof(
+    UINT width, UINT height, const std::vector<BYTE>& cmyk,
+    const std::vector<BYTE>& alpha, const std::vector<BYTE>& profile,
+    const std::wstring& monitorProfilePath, std::vector<BYTE>& pixels,
+    const std::function<bool()>& shouldCancel);
 
 }  // namespace fasticc

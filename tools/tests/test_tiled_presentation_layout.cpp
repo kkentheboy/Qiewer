@@ -45,6 +45,21 @@ int main() {
     }
 
     {
+        const auto tiles = BuildTiledPresentationLayout(17000u, 4522u, 16384u,
+            fasticc::kCooperativeQualityTileEdge);
+        if (tiles.empty()) return 1;
+        std::uint64_t covered = 0u;
+        for (const auto& tile : tiles) {
+            const auto uploadBytes = static_cast<std::uint64_t>(tile.uploadWidth) * tile.uploadHeight * 4u;
+            if (uploadBytes > 8u * 1024u * 1024u ||
+                tile.sourceOffsetX + tile.width > tile.uploadWidth ||
+                tile.sourceOffsetY + tile.height > tile.uploadHeight) return 1;
+            covered += static_cast<std::uint64_t>(tile.width) * tile.height;
+        }
+        if (covered != 17000ull * 4522ull) return 1;
+    }
+
+    {
         const auto tiles = BuildTiledPresentationLayout(9000u, 9000u, 2048u);
         assert(!tiles.empty());
         assert(std::all_of(tiles.begin(), tiles.end(), [](const auto& tile) {

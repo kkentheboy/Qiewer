@@ -206,6 +206,7 @@ FileIdentityRecord QueryAttributeFallback(
     size.LowPart = data.nFileSizeLow;
     record.fileSize = size.QuadPart;
     record.lastWrite = data.ftLastWriteTime;
+    record.creationTime = data.ftCreationTime;
     record.normalizedPath = NormalizeFallbackPath(
         path, logicalPathKey.empty() ? PathCasePolicy::Unknown : logicalPathKey.CasePolicy());
     record.normalizedPathCanonical = true;
@@ -267,6 +268,7 @@ FileIdentityRecord QueryFileIdentity(
             size.LowPart = info.nFileSizeLow;
             record.fileSize = size.QuadPart;
             record.lastWrite = info.ftLastWriteTime;
+            record.creationTime = info.ftCreationTime;
             record.volumeSerialNumber = info.dwVolumeSerialNumber;
             record.fileIndex =
                 (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) |
@@ -316,6 +318,7 @@ FileIdentityRecord QueryFileHandleIdentity(HANDLE file) noexcept {
     if (!record.fileIndex) return record;
     record.fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32u) | info.nFileSizeLow;
     record.lastWrite = info.ftLastWriteTime;
+    record.creationTime = info.ftCreationTime;
     record.volumeSerialNumber = info.dwVolumeSerialNumber;
     record.hasStableFileId = true;
     FILE_BASIC_INFO basic{};

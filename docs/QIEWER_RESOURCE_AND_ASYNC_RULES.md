@@ -341,19 +341,25 @@ staging; the controlled direct-Native upload test still exercises that path.
 Same-source quality replacements of at least 32 MiB reuse that existing
 ViewerApp cooperative slot. The retained result carries its original lane,
 ticket, generation, content revision and upgrade epoch; no foreground busy
-lease is acquired for this quality work. Each UI copy is bounded to 8 MiB;
-a soft four-millisecond turn budget is checked between copies, and input is
-dispatched between turns.
+lease is acquired for this quality work. An ordinary stable detail upgrade
+that exceeds the render-target texture limit uses the same slot regardless
+of byte size. That slot stages guttered tiles with a 1024-pixel core and a
+separate presentation marker. Each row copy or tile is bounded to 8 MiB.
+A soft four-millisecond turn budget is checked between uploads, and input
+is dispatched between turns. The marker and tiles are installed only after
+the whole set is ready. Native CPU cache eligibility is unchanged and the
+marker stays out of the single-bitmap GPU cache.
 View changes retain reusable pixels and restart the existing 400 ms stable-view
 window; a fully uploaded bitmap still waits for that qualification. Every
 WM_MOUSEWHEEL extends a separate 400 ms interaction leeway even if damping has
 already stopped. Its bounded timer wakes retained quality work without a new
-input event; newly active interaction pauses quality GPU copies as well as the
-final swap. First-frame presentation remains exempt. Every turn
+input event. Newly active interaction pauses quality GPU copies and the final
+swap. After a stability wait the upload timer restores its short interval for
+subsequent copies. First-frame presentation remains exempt. Every turn
 and final publication rechecks currentness and the captured display context.
-Cancellation, copy failure, context invalidation, device loss and shutdown
-release the staging resource while preserving the previous complete frame.
-Quality-copy failure does not retry a whole-image upload on the UI thread.
+Cancellation, timer or upload failure, context invalidation, device loss and
+shutdown release staged resources while preserving the previous complete frame.
+Quality-upload failure does not retry a whole-image upload on the UI thread.
 Optional browse-view diagnostics carry the existing interaction revision,
 generation, path and physical image/target widths from wheel admission to a
 successful full-viewport EndDraw. They observe the view owner and grant no
@@ -613,6 +619,16 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - GPU frame entries bind to the exact DecodedImage payload instance (payloadBinding / payloadAddress) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags). Reusing cached D2D bitmaps requires matching payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
 - RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source pixels plus either a complete transformed display buffer or an explicit identity-sRGB display descriptor, and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
+- The normal viewer can warm the current CMYK proof after the ordinary first
+  paint and browse settle. Background preparation uses the existing decode
+  memory admission and yields to navigation, and defers known pathological
+  progressive CMYK JPEGs to an explicit click. ViewerApp retains one proof
+  bounded by the render target and 4096 pixels per edge outside the browse
+  caches. The button toggles its visibility and can join an in-flight request.
+  A completion wake and the existing owner timer retire the exact pending
+  request after generation, source identity, content revision and monitor
+  checks. Source reads also verify the file version before and after decode.
+  Stale context and shutdown cancel work.
 - Zoom-detail in-flight state starts only after its existing upgrade lane accepts
   the request. Memory or worker-start admission failure leaves that demand
   retryable under the same image generation, without weakening the peak budget.

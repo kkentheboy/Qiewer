@@ -303,7 +303,13 @@ from the actual completed output. Target formats are defined once by
 
 Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
 
-`DecodedImage::sourceCmyk` is source-provenance metadata for decode-peak admission only. It may make memory admission more conservative for CMYK/YCCK sources; it does not relabel stored pixels, replace the existing ICC/color contract, or grant routing authority by itself.
+`DecodedImage::sourceCmyk` is source provenance for decode-peak admission and
+the normal viewer's CMYK proof control. It does not relabel stored pixels or
+change browse decode routing. The on-demand proof applies absolute colorimetric
+ICC directly to source ink values, using an embedded or existing default CMYK
+profile and the current monitor profile (sRGB if unavailable). Proof pixels are
+display-prepared only. Browse, editing, export and thumbnail paths keep their
+existing input and display transforms.
 
 Delete/migrate a legacy raster path only for measured capability/performance benefit with its own Gate.
 
@@ -409,10 +415,10 @@ solely because the cached pixels are Native. Cold or insufficient cache entries 
 specialized format/detail policies retain their existing feedback routes.
 
 Large same-source quality replacement copies the already display-prepared
-PBGRA rows through the same cooperative presentation slot. It applies no
-additional color or alpha transform. The captured monitor profile and color
-refresh generation qualify every slice and final swap; partial rows never
-become visible. The existing proxy-to-native scale/center/anchor conversion
+PBGRA rows or guttered tiles through the same cooperative presentation slot.
+It applies no additional color or alpha transform. The captured monitor profile
+and color refresh generation qualify every slice and final swap. Incomplete
+staging stays off screen. The existing proxy-to-native scale/center/anchor conversion
 occurs once, only when the complete current bitmap is accepted. Both ease
 start/target scales move into the new raster space with the current/target zoom;
 image anchors use independent width and height ratios so rounded embedded

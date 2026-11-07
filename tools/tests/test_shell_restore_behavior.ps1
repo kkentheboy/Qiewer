@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 # HKLM, HKCR, or the host's real registry.
 
 $global:FakeRegistry = @{}
+$global:StrictFakeRegistryHandles = $false
 
 function Assert-Condition([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "ASSERT FAILED: $Message" }
@@ -35,11 +36,11 @@ function Get-FakeEntry([string]$Path, [string]$Name) {
     return $global:FakeRegistry[$Path].Values[$Name]
 }
 
-function New-FakeRegistryKey([string]$Path) {
+function New-FakeRegistryKey([string]$Path, [switch]$Writable) {
     if (-not $global:FakeRegistry.ContainsKey($Path)) {
         throw "Fake registry key does not exist: $Path"
     }
-    $key = [pscustomobject]@{ Path = $Path }
+    $key = [pscustomobject]@{ Path = $Path; Writable = [bool]$Writable }
     Add-Member -InputObject $key -MemberType ScriptMethod -Name GetValueNames -Value {
         if (-not $global:FakeRegistry.ContainsKey($this.Path)) { return @() }
         return [string[]]@($global:FakeRegistry[$this.Path].Values.Keys)
@@ -57,10 +58,12 @@ function New-FakeRegistryKey([string]$Path) {
     }
     Add-Member -InputObject $key -MemberType ScriptMethod -Name SetValue -Value {
         param([string]$Name, $Value, [Microsoft.Win32.RegistryValueKind]$Kind)
+        if (-not $this.Writable) { throw "Registry key is read-only: $($this.Path)" }
         Set-FakeValue $this.Path $Name $Value $Kind
     }
     Add-Member -InputObject $key -MemberType ScriptMethod -Name DeleteValue -Value {
         param([string]$Name, [bool]$ThrowOnMissing)
+        if (-not $this.Writable) { throw "Registry key is read-only: $($this.Path)" }
         if ($global:FakeRegistry.ContainsKey($this.Path)) {
             [void]$global:FakeRegistry[$this.Path].Values.Remove($Name)
         }
@@ -81,14 +84,23 @@ function global:Test-Path {
 function global:Get-Item {
     param([string]$LiteralPath, [string]$Path, [switch]$Force)
     $candidate = if ($null -ne $LiteralPath) { $LiteralPath } else { $Path }
-    return New-FakeRegistryKey $candidate
+    return New-FakeRegistryKey $candidate -Writable:(-not $global:StrictFakeRegistryHandles)
 }
 
 function global:New-Item {
     param([string]$Path, [string]$LiteralPath, [switch]$Force)
     $candidate = if ($null -ne $LiteralPath) { $LiteralPath } else { $Path }
+    if ($Force -and $global:StrictFakeRegistryHandles -and $global:FakeRegistry.ContainsKey($candidate)) {
+        throw "Forced key creation can overwrite shared registry data: $candidate"
+    }
     Ensure-FakeKey $candidate
     return New-FakeRegistryKey $candidate
+}
+
+function global:Open-QiewerWritableRegistryKey {
+    param([string]$Path, [switch]$Create)
+    if ($Create) { Ensure-FakeKey $Path }
+    return New-FakeRegistryKey $Path -Writable
 }
 
 function global:Set-Item {
@@ -161,7 +173,7 @@ Import-ProductionFunctions $integrated @(
 Import-ProductionFunctions $manual @(
     'Get-DefaultValue', 'Remove-QiewerDefaultAndPruneEmptyHandler',
     'Remove-RegistryStringValueIfOwned', 'Test-QiewerRasterProviderPath',
-    'Remove-QiewerRasterClassValues', 'Remove-KnownRegistryValues', 'Restore-One')
+    'Remove-QiewerRasterClassValues', 'Restore-One')
 
 Import-ProductionFunctions $shellCleanup @(
     'Get-DefaultValue', 'Remove-RegistryStringValueIfOwned',
@@ -318,6 +330,8 @@ Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $handler 'ThirdPart
 # helper, while keeping the old Captured/HadPrevious/Previous schema readable.
 # The adapter receives one concrete handler and backup key per call, so the
 # test does not create a second format list or touch the host registry.
+$global:StrictFakeRegistryHandles = $true
+Import-ProductionFunctions $integrated @('Remove-QiewerDefaultAndPruneEmptyHandler')
 $modelHandler = 'HKLM:\Fake\Classes\.fbx\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}'
 $modelBackup = 'HKLM:\Fake\Software\Qiewer\ModelThumbnailBackup\.fbx\Direct'
 $modelClsid = '{6A6A0C84-D721-4A43-B3DA-412F7A549DB2}'
@@ -328,6 +342,7 @@ Ensure-FakeKey $modelBackup
 Ensure-FakeKey (Join-Path $modelBackup 'ThirdPartySubkey')
 Set-FakeValue $modelHandler '' 'Adobe' ([Microsoft.Win32.RegistryValueKind]::String)
 Set-FakeValue $modelHandler 'ThirdPartyHandlerValue' 'keep-me'
+Ensure-FakeKey (Join-Path $modelHandler 'ThirdPartySubkey')
 Set-FakeValue $modelBackup 'ThirdPartyBackupValue' 'keep-me'
 Invoke-ModelBind $modelBackup $modelHandler $modelClsid
 Assert-FakeValue $modelHandler '' ([Microsoft.Win32.RegistryValueKind]::String) $modelClsid
@@ -345,6 +360,8 @@ Assert-FakeValue $modelBackup 'ThirdPartyBackupValue' ([Microsoft.Win32.Registry
 Assert-FakeValue $modelHandler 'ThirdPartyHandlerValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
 Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $modelBackup 'ThirdPartySubkey')) `
     'model backup subkey was removed'
+Assert-Condition $global:FakeRegistry.ContainsKey((Join-Path $modelHandler 'ThirdPartySubkey')) `
+    'model handler subkey was removed'
 
 Reset-FakeRegistry
 Ensure-FakeKey $modelHandler
@@ -381,11 +398,16 @@ Reset-FakeRegistry
 Ensure-FakeKey $modelHandler
 Ensure-FakeKey $modelBackup
 Ensure-FakeKey (Join-Path $modelBackup 'ThirdPartySubkey')
-Set-FakeValue $modelHandler '' $modelClsid
 Set-FakeValue $modelBackup 'Captured' 1 ([Microsoft.Win32.RegistryValueKind]::DWord)
 Set-FakeValue $modelBackup 'HadPrevious' 1 ([Microsoft.Win32.RegistryValueKind]::DWord)
 Set-FakeValue $modelBackup 'Previous' 'LegacyModelProvider'
 Set-FakeValue $modelBackup 'ThirdPartyBackupValue' 'keep-me'
+# Retry an upgrade where the legacy backup exists but the handler default
+# is missing. A second bind must keep the original saved value.
+Invoke-ModelBind $modelBackup $modelHandler $modelClsid
+Invoke-ModelBind $modelBackup $modelHandler $modelClsid
+Assert-FakeValue $modelHandler '' ([Microsoft.Win32.RegistryValueKind]::String) $modelClsid
+Assert-FakeValue $modelBackup 'Previous' ([Microsoft.Win32.RegistryValueKind]::String) 'LegacyModelProvider'
 Invoke-ModelRestore $modelBackup $modelHandler $modelClsid
 Assert-FakeValue $modelHandler '' ([Microsoft.Win32.RegistryValueKind]::String) 'LegacyModelProvider'
 Assert-FakeValue $modelBackup 'ThirdPartyBackupValue' ([Microsoft.Win32.RegistryValueKind]::String) 'keep-me'
@@ -547,6 +569,7 @@ Assert-FakeValue $inprocKey 'ThreadingModel' ([Microsoft.Win32.RegistryValueKind
 # The Shell cleanup helper has the same DLL owner guard. A third-party DLL
 # keeps the class description, Apartment/Version values, named values and
 # subkeys intact even when the CLSID itself is one of Qiewer's old classes.
+Import-ProductionFunctions $shellCleanup @('Remove-QiewerDefaultAndPruneEmptyHandler')
 $shellClassKey = 'HKLM:\Fake\Classes\CLSID\{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}'
 $shellInprocKey = Join-Path $shellClassKey 'InprocServer32'
 Reset-FakeRegistry

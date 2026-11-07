@@ -111,6 +111,18 @@
       "tests": ["tools/tests/test_shell_restore_behavior.ps1"]
     },
     {
+      "paths": ["tools/tests/test_shell_recovery.ps1"],
+      "tests": ["tools/tests/test_shell_recovery.ps1"]
+    },
+    {
+      "paths": ["tools/test_delete_feedback_contract.py"],
+      "tests": ["tools/test_delete_feedback_contract.py"]
+    },
+    {
+      "paths": ["tools/test_input_routing.py"],
+      "tests": [{"path": "tools/test_input_routing.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}"]}]
+    },
+    {
       "paths": ["tools/audit_test_reachability.py"],
       "tests": ["tools/audit_test_reachability.py"]
     },

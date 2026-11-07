@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'qiewer-registry-key.ps1')
 
 # Qiewer owns these COM class IDs. Older installer revisions could leave a
 # per-user COM registration behind. HKCR merges HKCU\Software\Classes ahead of
@@ -75,7 +76,7 @@ function Remove-QiewerDefaultAndPruneEmptyHandler([string]$HandlerPath,
     if (-not (Test-Path -LiteralPath $HandlerPath)) { return }
     # Handler keys are shared containers. Verify and delete Qiewer's default
     # on the same open handle, then retain the container.
-    $key = Get-Item -LiteralPath $HandlerPath -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $HandlerPath
     try {
         if (@($key.GetValueNames()) -notcontains '') { return }
         $current = $key.GetValue('', $null,
@@ -93,7 +94,7 @@ function Remove-QiewerDefaultAndPruneEmptyHandler([string]$HandlerPath,
 function Remove-RegistryStringValueIfOwned([string]$Path, [string]$Name,
     [string]$Expected) {
     if ([string]::IsNullOrWhiteSpace($Expected) -or -not (Test-Path -LiteralPath $Path)) { return $false }
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $Path
     try {
         if (@($key.GetValueNames()) -notcontains $Name) { return $false }
         $kind = $key.GetValueKind($Name)
@@ -114,7 +115,7 @@ function Remove-RegistryStringValueIfOwned([string]$Path, [string]$Name,
 
 function Remove-KnownStringValue([string]$Path, [string]$Name) {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $Path
     try {
         if (@($key.GetValueNames()) -notcontains $Name) { return $false }
         $kind = $key.GetValueKind($Name)
@@ -171,7 +172,7 @@ function Remove-QiewerCompareVerbValues([string]$VerbPath) {
     $dropTarget = Join-Path $VerbPath 'DropTarget'
     $owned = (Remove-RegistryStringValueIfOwned $dropTarget 'Clsid' '{442C9D47-882F-4106-8CC1-8B0CA58D22F8}') -or $owned
     if ($owned -and (Test-Path -LiteralPath $VerbPath)) {
-        $key = Get-Item -LiteralPath $VerbPath -ErrorAction Stop
+        $key = Open-QiewerWritableRegistryKey $VerbPath
         try {
             if (@($key.GetValueNames()) -contains 'Icon') {
                 $iconKind = $key.GetValueKind('Icon')
@@ -222,7 +223,7 @@ function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
                 $path = 'Registry::HKEY_LOCAL_MACHINE\' + $row.Subkey
                 $expected = Expand-FormalRegistryValue $row.ValueData $InstallDir $ShellName $RasterName
                 if (-not (Test-Path -LiteralPath $path)) { continue }
-                $key = Get-Item -LiteralPath $path -ErrorAction Stop
+                $key = Open-QiewerWritableRegistryKey $path
                 try {
                     if (@($key.GetValueNames()) -contains $row.ValueName -and
                         $key.GetValueKind($row.ValueName) -eq [Microsoft.Win32.RegistryValueKind]::String -and

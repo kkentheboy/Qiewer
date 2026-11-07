@@ -4,6 +4,8 @@
 
 The mechanism avoids creating secondary application identities or modifying Windows `UserChoice` or Explorer `OpenWithList` MRU tables. Instead, it relies on Windows `HKEY_CLASSES_ROOT` (HKCR) merge rules: creating an open command under `HKCU\Software\Classes\<ProgId>\shell\open\command` overrides the formal installation's `HKLM` command for the current user while preserving existing file associations and `UserChoice` without hash conflicts.
 
+The formal installer changes default choices only for checked formats. An upgrade keeps the current choices, capabilities and uninstall backups for unchecked formats, including choices that resolve to the Dev command. The Dev switch controls the command behind a Qiewer ProgID. Windows default-app selection determines which ProgID a file uses.
+
 ## 12 Formal ProgIDs
 
 The development switch manages only the 12 ProgIDs defined by the formal installer (`installer/Qiewer_core.iss`):

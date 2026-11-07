@@ -10,7 +10,7 @@ ASSOCIATIONS = (ROOT / "installer" / "qiewer-associations.ps1").read_text(
 
 
 # Selecting a format is a real default-app choice, not only Open With discovery.
-assert "勾选的格式将把 Qiewer 设为默认打开程序" in ISS
+assert "勾选的格式将把 Qiewer 设为默认打开程序；未勾选格式保持不变。" in ISS
 for source in (
     'Source: "qiewer-associations.ps1"',
     'Source: "..\\third_party\\PS-SFTA\\SFTA.ps1"',
@@ -37,19 +37,15 @@ assert uninstall.index("RestoreUserChoiceAssociations") < uninstall.index(
     "CleanupFormalRegistryValues"
 )
 
-# Apply is now a compatibility alias for one desired-state reconcile authority.
-# The authority must cover both selected and historically Qiewer-owned unchecked
-# extensions, preserve newer third-party choices, and roll back partial changes
-# to the exact pre-transaction choice/backup state.
+# Apply and Reconcile act on the selected extensions and roll back partial
+# changes to the exact pre-transaction choice and backup state.
 for token in (
     "[ValidateSet('Apply', 'Reconcile', 'Restore')]",
     "Get-DesiredChoiceMap",
-    "Get-ReconcileExtensionSet",
     "Reconcile-ManagedAssociations",
     "Capture-ReconcileState",
     "Restore-ReconcileState",
     "Set-ExactChoice",
-    "Reconcile-UnselectedChoice",
     "UserChoiceBackup",
     "Repair-LegacyBackup",
     "Test-QiewerProgId",
@@ -60,23 +56,31 @@ for token in (
 ):
     assert token in ASSOCIATIONS, token
 
-assert "foreach ($extension in $extensions)" in ASSOCIATIONS
-assert "$desired.ContainsKey($extension)" in ASSOCIATIONS
+reconcile = ASSOCIATIONS[ASSOCIATIONS.index("function Reconcile-ManagedAssociations"):
+                         ASSOCIATIONS.index("function Restore-Choice")]
+assert "foreach ($extension in $desired.Keys)" in reconcile
+assert "Reconcile-UnselectedChoice" not in ASSOCIATIONS
+configure = ISS[ISS.index("procedure ConfigureSelectedCapabilities"):
+                ISS.index("function VerifyModelThumbnailProviderClass")]
+assert "CapabilitiesCleanup" not in configure
+assert "RemoveQiewerCapabilityFileAssociations" not in ISS
 assert "$current.Present -and (Test-QiewerProgId $current.ProgId)" in ASSOCIATIONS
 assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in ASSOCIATIONS
 assert "Restore-ReconcileState $changed[$index]" in ASSOCIATIONS
 assert "Apply is retained as an installer compatibility alias" in ASSOCIATIONS
 
-# Never invent a replacement default app when Qiewer is unchecked. Only an
-# exact trusted backup may be restored; otherwise an existing Qiewer UserChoice
-# is removed and unrelated third-party choices stay untouched.
+# Uninstall and rollback use the saved prior choice.
 for guessed in ("Photoshop", "Applications\\Photos", "MSEdge", "AppX"):
     assert guessed not in ASSOCIATIONS
 
 assert "catch {\n    # Non-fatal if protected" not in ASSOCIATIONS
 
-# Post-install auto-launch contract: installer must not auto-launch Qiewer upon completion
-assert "DisableFinishedPage=yes" in ISS
+# Successful interactive setup stays on the built-in Finish page.
+assert "DisableFinishedPage=no" in ISS
+assert "FinishedHeadingLabel=安装完成" in ISS
+assert "ClickFinish=点击“完成”关闭安装向导。" in ISS
+assert "ButtonFinish=完成(&F)" in ISS
+assert "[Run]" not in ISS
 assert "ssDone" not in post_install
 assert "--post-install-default-apps" not in post_install
 main_text = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
