@@ -118,7 +118,9 @@ After ordinary image deletion, replacement selection uses the same Image2D
 classification as Left/Right navigation, including when the preferred neighbor
 disappears before the existing folder refresh commits. An explicit input list
 selects a surviving image in its existing order. Without another eligible image,
-the view becomes empty. Explicit opens still route PDF and 3D independently.
+the view becomes empty. The delete selection context travels with the current
+folder scan ticket, so Undo can retire the animation while that scan is pending.
+Explicit opens still route PDF and 3D independently.
 PDF text search reserves its visible top panel and gutter in the existing Fit
 viewport. Closing search restores that geometry; custom zoom/pan keep the full
 client canvas. Page, search match and zoom state remain PdfSessionRuntime state.

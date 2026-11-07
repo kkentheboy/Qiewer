@@ -60,8 +60,9 @@ def main() -> int:
         if not gui.user32.SendMessageTimeoutW(
             hwnd, 0x8000 + 77, 42, 0, gui.SMTO_ABORTIFHUNG, 5000, ctypes.byref(delete_result)
         ) or delete_result.value:
-            raise AssertionError(f"post-delete folder refresh selected the wrong source: {delete_result.value}")
-        print("PASS post-delete refresh with image, missing neighbor, only PDF/3D, and explicit image order")
+            raise AssertionError(f"browse quality or post-delete refresh failed: {delete_result.value}")
+        print("PASS foreground quality retains the viewport transform after a cheap first frame")
+        print("PASS post-delete refresh retains image-only selection after animation reset")
         if not gui.responsive(hwnd):
             raise AssertionError("window stopped responding after input suite")
         print(f"PASS production input suite; bounded window execution {time.monotonic() - started:.2f}s")

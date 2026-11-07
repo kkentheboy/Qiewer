@@ -1,6 +1,37 @@
 // A bounded, explicitly controlled test seam in the real ViewerApp window.
     LRESULT RunControlledDeleteBrowseReplacementTests() {
-        if (!ControlledGuiValidationMode() || CurrentSourcePath().empty()) return -1;
+        if (!ControlledGuiValidationMode() || CurrentSourcePath().empty() || !currentImage_) return -1;
+        {
+            const auto qualityImage = currentImage_;
+            auto cheapFrame = std::make_shared<DecodedImage>(*qualityImage);
+            cheapFrame->displayProxy = true;
+            cheapFrame->firstFrameOnly = true;
+            cheapFrame->progressiveDraft = false;
+            currentImage_ = cheapFrame;
+            fitMode_ = false;
+            actualZoom_ = zoomTarget_ = 4.0f;
+            panX_ = 32.0f;
+            panY_ = -16.0f;
+            panning_ = true;
+            auto ready = std::make_unique<AsyncLoadResult>();
+            ready->generation = imageLoad_.CurrentGeneration();
+            ready->contentRevision = contentMutationRevision_;
+            ready->path = CurrentSourcePath();
+            ready->identity = displayedSourceIdentity_;
+            ready->result = S_OK;
+            ready->image = qualityImage;
+            ready->foregroundPreview = true;
+            ready->ticket = viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Foreground, ToLower(ready->path));
+            imageLoad_.BeginForegroundDecode(ready->ticket);
+            HandleAsyncImageReady(ready.release());
+            TryCommitPendingFullResolutionIfStable();
+            panning_ = false;
+            if (!pendingFullResolutionResult_ || currentImage_ != cheapFrame) return 5;
+            stableFullResolutionCommitDeadline_ = 0u;
+            TryCommitPendingFullResolutionIfStable();
+            if (currentImage_ != qualityImage || fitMode_ || actualZoom_ != 4.0f ||
+                zoomTarget_ != 4.0f || panX_ != 32.0f || panY_ != -16.0f) return 6;
+        }
         const auto root = std::filesystem::path(CurrentSourcePath()).parent_path();
         const auto a = (root / L"A.png").wstring();
         const auto b = (root / L"B.png").wstring();
@@ -8,16 +39,18 @@
         const auto model = (root / L"nearby.obj").wstring();
         const auto pdf = (root / L"nearby.pdf").wstring();
         const auto refresh = [&](const std::wstring& deleted, const std::wstring& preferred,
-                                 std::vector<std::wstring> files) {
+                                 std::vector<std::wstring> files, bool resetAnimation = false) {
             BeginDeleteReplacement(deleted, 1);
             folderBrowse_.SetPendingFolderPath(preferred);
             auto result = std::make_unique<FolderScanAsyncResult>();
             result->generation = folderBrowse_.NextScanGeneration();
             result->ticket = folderBrowse_.BeginScanAuthority(preferred);
             result->refresh = true;
+            result->postDeleteSelection = fasticc::PostDeleteBrowseSelection{deleted, 1};
             result->snapshot.requestedPath = preferred;
             result->snapshot.scanSucceeded = true;
             result->snapshot.files = std::move(files);
+            if (resetAnimation) ResetDeleteVisualState();
             HandleFolderScanReady(result.release());
         };
         // Inject settled scan snapshots at the same commit used by a native
@@ -26,7 +59,9 @@
         if (!SamePath(CurrentSourcePath(), b)) return 1;
         refresh(b, a, {model, pdf, c});
         if (!SamePath(CurrentSourcePath(), c)) return 2;
-        refresh(c, c, {model, pdf});
+        // Undo clears animation as soon as restoration starts. The already
+        // admitted delete scan may still commit before restoration finishes.
+        refresh(c, c, {model, pdf}, true);
         if (!CurrentSourcePath().empty() || currentImage_) return 3;
 
         files_ = {a, b, c};

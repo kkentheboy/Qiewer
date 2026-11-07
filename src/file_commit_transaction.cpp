@@ -8,6 +8,7 @@
 #include <shobjidl_core.h>
 
 #if defined(_MSC_VER)
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "uuid.lib")
@@ -52,13 +53,141 @@ struct ScopedFileHandle {
     }
 };
 
+bool ControlledGuiTestEnabled() noexcept;
+
+bool SimulateUnassignableSourceOwnerForControlledTest() noexcept {
+    if (!ControlledGuiTestEnabled()) return false;
+    wchar_t enabled[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", enabled,
+        static_cast<DWORD>(std::size(enabled)));
+    return length == 1u && enabled[0] == L'1';
+}
+
+bool AllocateSimulatedUnassignableOwnerSid(PSID& sidOut) noexcept {
+    sidOut = nullptr;
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    return AllocateAndInitializeSid(
+        &ntAuthority, 5,
+        SECURITY_NT_NON_UNIQUE, 999999999ul, 888888888ul, 777777777ul, 1001ul,
+        0, 0, 0, &sidOut) != FALSE && sidOut != nullptr;
+}
+
+bool BuildDescriptorWithOwnerSid(
+    PSECURITY_DESCRIPTOR base,
+    PSID ownerSid,
+    PSECURITY_DESCRIPTOR& outDescriptor) noexcept {
+    outDescriptor = nullptr;
+    if (!base || !IsValidSecurityDescriptor(base) || !ownerSid || !IsValidSid(ownerSid)) {
+        return false;
+    }
+    SECURITY_DESCRIPTOR absolute{};
+    if (!InitializeSecurityDescriptor(&absolute, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&absolute, ownerSid, FALSE)) {
+        return false;
+    }
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(base, &daclPresent, &dacl, &daclDefaulted) ||
+        !SetSecurityDescriptorDacl(&absolute, daclPresent, dacl, daclDefaulted)) {
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0u;
+    DWORD revision = 0u;
+    if (GetSecurityDescriptorControl(base, &control, &revision)) {
+        constexpr SECURITY_DESCRIPTOR_CONTROL kMask =
+            SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+        (void)SetSecurityDescriptorControl(&absolute, kMask, control & kMask);
+    }
+    DWORD length = 0u;
+    (void)MakeSelfRelativeSD(&absolute, nullptr, &length);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || length == 0u) {
+        return false;
+    }
+    PSECURITY_DESCRIPTOR relative = static_cast<PSECURITY_DESCRIPTOR>(
+        LocalAlloc(LMEM_FIXED, length));
+    if (!relative) return false;
+    if (!MakeSelfRelativeSD(&absolute, relative, &length)) {
+        (void)LocalFree(relative);
+        return false;
+    }
+    outDescriptor = relative;
+    return true;
+}
+
+ScopedFileHandle OpenEffectiveTokenForQuery() noexcept {
+    HANDLE token = nullptr;
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        const DWORD threadError = GetLastError();
+        if (threadError != ERROR_NO_TOKEN ||
+            !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            return ScopedFileHandle{};
+        }
+    }
+    if (!token || token == INVALID_HANDLE_VALUE) return ScopedFileHandle{};
+    return ScopedFileHandle(token);
+}
+
+bool QueryTokenInfoBuffer(
+    HANDLE token,
+    TOKEN_INFORMATION_CLASS infoClass,
+    std::vector<BYTE>& buffer) noexcept {
+    buffer.clear();
+    if (!token || token == INVALID_HANDLE_VALUE) return false;
+    DWORD needed = 0u;
+    if (GetTokenInformation(token, infoClass, nullptr, 0u, &needed) != FALSE) {
+        return false;
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0u) {
+        return false;
+    }
+    try {
+        buffer.resize(needed);
+    } catch (...) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    return GetTokenInformation(
+        token, infoClass, buffer.data(), needed, &needed) != FALSE;
+}
+
+bool IsCurrentTokenDefaultOwnerSid(PSID candidate) noexcept {
+    if (!candidate || IsValidSid(candidate) == FALSE) return false;
+    const ScopedFileHandle token = OpenEffectiveTokenForQuery();
+    if (token.value == INVALID_HANDLE_VALUE) return false;
+    std::vector<BYTE> ownerBuffer;
+    if (!QueryTokenInfoBuffer(token.value, TokenOwner, ownerBuffer) ||
+        ownerBuffer.size() < sizeof(TOKEN_OWNER)) {
+        return false;
+    }
+    const auto* ownerInfo = reinterpret_cast<const TOKEN_OWNER*>(ownerBuffer.data());
+    return ownerInfo->Owner != nullptr &&
+        IsValidSid(ownerInfo->Owner) != FALSE &&
+        EqualSid(candidate, ownerInfo->Owner) != FALSE;
+}
+
 // Checkpoint/restore copies start with the source protection, before any data
-// is written. Never enable privileges or alter the source descriptor. Windows
-// may reject a foreign owner or merge an unprotected DACL with the destination;
-// the existing handle comparison below must still refuse a different result.
+// is written. Never enable privileges or alter the source descriptor. When
+// Windows rejects an unassignable source Owner SID with ERROR_INVALID_OWNER
+// (1307), fall back to the source DACL descriptor so the created object still
+// starts with the exact source DACL and the current token's default Owner.
 struct CopySecurityDescriptor {
     PSECURITY_DESCRIPTOR value = nullptr;
-    ~CopySecurityDescriptor() { if (value) LocalFree(value); }
+    PSECURITY_DESCRIPTOR daclOnlyValue = nullptr;
+    PSECURITY_DESCRIPTOR simulatedValue = nullptr;
+    PSID simulatedOwnerSid = nullptr;
+    bool usedDefaultOwner = false;
+    ~CopySecurityDescriptor() {
+        if (simulatedValue) LocalFree(simulatedValue);
+        if (simulatedOwnerSid) FreeSid(simulatedOwnerSid);
+        if (daclOnlyValue) LocalFree(daclOnlyValue);
+        if (value) LocalFree(value);
+    }
+
+    PSECURITY_DESCRIPTOR PrimaryDescriptor() const noexcept {
+        return simulatedValue ? simulatedValue : value;
+    }
 
     DWORD Read(HANDLE source) noexcept {
         const DWORD status = GetSecurityInfo(source, SE_FILE_OBJECT,
@@ -66,9 +195,65 @@ struct CopySecurityDescriptor {
             nullptr, nullptr, nullptr, nullptr, &value);
         if (status != ERROR_SUCCESS) return status;
         if (!value || !IsValidSecurityDescriptor(value)) return ERROR_INVALID_SECURITY_DESCR;
+        if (SimulateUnassignableSourceOwnerForControlledTest()) {
+            if (!AllocateSimulatedUnassignableOwnerSid(simulatedOwnerSid) ||
+                !BuildDescriptorWithOwnerSid(value, simulatedOwnerSid, simulatedValue)) {
+                return ERROR_INVALID_SECURITY_DESCR;
+            }
+        }
+        return ERROR_SUCCESS;
+    }
+
+    DWORD ReadDaclOnly(HANDLE source) noexcept {
+        if (daclOnlyValue) return ERROR_SUCCESS;
+        const DWORD status = GetSecurityInfo(source, SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            nullptr, nullptr, nullptr, nullptr, &daclOnlyValue);
+        if (status != ERROR_SUCCESS) return status;
+        if (!daclOnlyValue || !IsValidSecurityDescriptor(daclOnlyValue)) {
+            return ERROR_INVALID_SECURITY_DESCR;
+        }
         return ERROR_SUCCESS;
     }
 };
+
+HANDLE CreateFileWithSourceSecurity(
+    const std::wstring& path,
+    DWORD desiredAccess,
+    DWORD shareMode,
+    DWORD creationDisposition,
+    DWORD flagsAndAttributes,
+    HANDLE sourceHandle,
+    CopySecurityDescriptor& security,
+    DWORD& errorOut) noexcept {
+    errorOut = ERROR_SUCCESS;
+    security.usedDefaultOwner = false;
+    SECURITY_ATTRIBUTES attributes{
+        sizeof(SECURITY_ATTRIBUTES), security.PrimaryDescriptor(), FALSE};
+    HANDLE handle = CreateFileW(
+        path.c_str(), desiredAccess, shareMode,
+        attributes.lpSecurityDescriptor ? &attributes : nullptr,
+        creationDisposition, flagsAndAttributes, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) return handle;
+    errorOut = GetLastError();
+    if (errorOut != ERROR_INVALID_OWNER || sourceHandle == INVALID_HANDLE_VALUE) {
+        return INVALID_HANDLE_VALUE;
+    }
+    const DWORD daclStatus = security.ReadDaclOnly(sourceHandle);
+    if (daclStatus != ERROR_SUCCESS) {
+        errorOut = daclStatus;
+        SetLastError(daclStatus);
+        return INVALID_HANDLE_VALUE;
+    }
+    SECURITY_ATTRIBUTES daclAttributes{
+        sizeof(SECURITY_ATTRIBUTES), security.daclOnlyValue, FALSE};
+    handle = CreateFileW(
+        path.c_str(), desiredAccess, shareMode, &daclAttributes,
+        creationDisposition, flagsAndAttributes, nullptr);
+    security.usedDefaultOwner = handle != INVALID_HANDLE_VALUE;
+    errorOut = handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    return handle;
+}
 
 bool QueryHandleFileInfo(
     HANDLE file,
@@ -765,7 +950,8 @@ bool PreserveZoneIdentifier(HANDLE source, HANDLE staged, DWORD& error) {
 bool SameOwnerAndDacl(
     HANDLE left,
     HANDLE right,
-    DWORD& error) noexcept {
+    DWORD& error,
+    const CopySecurityDescriptor* createdCopy = nullptr) noexcept {
     error = ERROR_SUCCESS;
     PSECURITY_DESCRIPTOR leftDescriptor = nullptr;
     PSECURITY_DESCRIPTOR rightDescriptor = nullptr;
@@ -799,12 +985,22 @@ bool SameOwnerAndDacl(
             leftDescriptor, &leftDaclPresent, &leftDacl, &leftDaclDefaulted) != FALSE &&
         GetSecurityDescriptorDacl(
             rightDescriptor, &rightDaclPresent, &rightDacl, &rightDaclDefaulted) != FALSE;
+    PSID simulatedLeftOwner = nullptr;
+    PSID effectiveLeftOwner = leftOwner;
+    bool simulatedLeftOwnerValid = true;
+    if (leftOwner != nullptr && SimulateUnassignableSourceOwnerForControlledTest()) {
+        simulatedLeftOwnerValid =
+            AllocateSimulatedUnassignableOwnerSid(simulatedLeftOwner);
+        effectiveLeftOwner = simulatedLeftOwner;
+    }
     bool ownersEqual = false;
     bool daclEqual = false;
-    if (descriptorShapeValid) {
-        ownersEqual = (leftOwner == nullptr || rightOwner == nullptr)
-            ? leftOwner == rightOwner
-            : EqualSid(leftOwner, rightOwner) != FALSE;
+    if (descriptorShapeValid && simulatedLeftOwnerValid) {
+        ownersEqual = (effectiveLeftOwner == nullptr || rightOwner == nullptr)
+            ? effectiveLeftOwner == rightOwner
+            : (EqualSid(effectiveLeftOwner, rightOwner) != FALSE ||
+               (createdCopy && createdCopy->usedDefaultOwner &&
+                IsCurrentTokenDefaultOwnerSid(rightOwner)));
         if (leftDaclPresent != rightDaclPresent) {
             daclEqual = false;
         } else if (!leftDaclPresent ||
@@ -827,6 +1023,7 @@ bool SameOwnerAndDacl(
     (void)rightDaclDefaulted;
 
     const DWORD descriptorError = descriptorShapeValid ? ERROR_SUCCESS : GetLastError();
+    if (simulatedLeftOwner) (void)FreeSid(simulatedLeftOwner);
     (void)LocalFree(leftDescriptor);
     (void)LocalFree(rightDescriptor);
     if (!descriptorShapeValid || !ownersEqual || !daclEqual) {
@@ -840,7 +1037,8 @@ bool SameOwnerAndDacl(
 bool ValidateReplaceMetadataBase(
     HANDLE original,
     HANDLE staged,
-    DWORD& error) {
+    DWORD& error,
+    const CopySecurityDescriptor* createdCopy = nullptr) {
     error = ERROR_SUCCESS;
     BY_HANDLE_FILE_INFORMATION originalInfo{};
     BY_HANDLE_FILE_INFORMATION stagedInfo{};
@@ -870,11 +1068,12 @@ bool ValidateReplaceMetadataBase(
         !QuerySupportedDataStreams(staged, stagedZone, error)) {
         return false;
     }
-    return SameOwnerAndDacl(original, staged, error);
+    return SameOwnerAndDacl(original, staged, error, createdCopy);
 }
 
-bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
-    if (!ValidateReplaceMetadataBase(original, staged, error)) return false;
+bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error,
+    const CopySecurityDescriptor* createdCopy = nullptr) {
+    if (!ValidateReplaceMetadataBase(original, staged, error, createdCopy)) return false;
     bool originalZone = false, stagedZone = false;
     std::vector<BYTE> originalBytes, stagedBytes;
     if (!ReadZoneIdentifier(original, originalZone, originalBytes, error) ||
@@ -886,11 +1085,11 @@ bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
     return true;
 }
 
-// The transaction already checked that the source/stage owner and ACL bytes
-// match. Preserve ordinary metadata on that held, authorized stage; never
-// relax the owner/ACL admission check or reopen a mutable pathname.
+// Preserve ordinary metadata on the held, authorized stage. A stage created
+// for an independent copy is already on the destination volume. A caller's
+// replacement stage must be on the original volume and match its Owner/DACL.
 bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
-    bool preserveTimes, DWORD& error) {
+    bool preserveTimes, DWORD& error, const CopySecurityDescriptor* createdCopy = nullptr) {
     BY_HANDLE_FILE_INFORMATION sourceInfo{}, stageInfo{};
     if (!GetFileInformationByHandle(original, &sourceInfo) ||
         !GetFileInformationByHandle(staged, &stageInfo)) {
@@ -904,7 +1103,8 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
         FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED;
     if ((sourceInfo.dwFileAttributes & unsupported) != 0u ||
         (stageInfo.dwFileAttributes & unsupported) != 0u ||
-        sourceInfo.dwVolumeSerialNumber != stageInfo.dwVolumeSerialNumber ||
+        (!createdCopy &&
+         sourceInfo.dwVolumeSerialNumber != stageInfo.dwVolumeSerialNumber) ||
         (sourceInfo.dwFileAttributes & ~ordinary) !=
             (stageInfo.dwFileAttributes & ~ordinary)) {
         error = ERROR_NOT_SUPPORTED;
@@ -954,7 +1154,7 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
             verified.data(), verifiedBytes, &verifiedBytes) ||
         !GetSecurityDescriptorControl(verified.data(), &stageControl, &revision) ||
         (stageControl & SE_DACL_PROTECTED) != (sourceControl & SE_DACL_PROTECTED) ||
-        !SameOwnerAndDacl(original, staged, error)) {
+        !SameOwnerAndDacl(original, staged, error, createdCopy)) {
         if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
         return false;
     }
@@ -1052,7 +1252,6 @@ FileCommitPublishResult CopyHandleToNewSibling(
         result.error = Win32ErrorText(L"无法读取独立副本的源保护信息。Windows 错误代码：", securityError);
         return result;
     }
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.value, FALSE};
     stageAt(L"stage-create");
     static std::atomic<std::uint64_t> restoreSequence{0u};
     const std::filesystem::path parent = std::filesystem::path(destination).parent_path();
@@ -1065,12 +1264,12 @@ FileCommitPublishResult CopyHandleToNewSibling(
             std::to_wstring(GetTickCount64()) + L"_" +
             std::to_wstring(restoreSequence.fetch_add(1u, std::memory_order_relaxed)) +
             L".staging")).wstring();
-        stage.reset(CreateFileW(
-            stagingPath.c_str(), GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
-            FILE_SHARE_READ, &attributes, CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        stage.reset(CreateFileWithSourceSecurity(
+            stagingPath, GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+            FILE_SHARE_READ, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            sourceHandle, security, openError));
         if (stage.value != INVALID_HANDLE_VALUE) break;
-        openError = GetLastError();
         if (openError != ERROR_ALREADY_EXISTS && openError != ERROR_FILE_EXISTS) break;
     }
     if (stage.value == INVALID_HANDLE_VALUE) {
@@ -1092,7 +1291,9 @@ FileCommitPublishResult CopyHandleToNewSibling(
         return operation();
     };
     if (!metadataStep(L"source-streams", [&] { return PinZoneIdentifier(sourceHandle, sourceZone, GENERIC_READ, metadataError); }) ||
-        !metadataStep(L"stage-metadata", [&] { return ValidateReplaceMetadataBase(sourceHandle, stage.value, metadataError); }) ||
+        !metadataStep(L"stage-metadata", [&] {
+            return ValidateReplaceMetadataBase(sourceHandle, stage.value, metadataError, &security);
+        }) ||
         !metadataStep(L"zone-copy", [&] { return PreserveZoneIdentifier(sourceHandle, stage.value, metadataError); }) ||
         !metadataStep(L"zone-pin", [&] { return PinZoneIdentifier(stage.value, stageZone, GENERIC_READ | GENERIC_WRITE, metadataError); }) ||
         !metadataStep(L"zone-flush", [&] {
@@ -1100,7 +1301,9 @@ FileCommitPublishResult CopyHandleToNewSibling(
             metadataError = GetLastError();
             return false;
         }) ||
-        !metadataStep(L"metadata-verify", [&] { return ValidateReplaceMetadata(sourceHandle, stage.value, metadataError); })) {
+        !metadataStep(L"metadata-verify", [&] {
+            return ValidateReplaceMetadata(sourceHandle, stage.value, metadataError, &security);
+        })) {
         discardOwnedStage();
         result.errorCode = metadataError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : metadataError;
         result.error = L"源文件与独立副本暂存对象的元数据不支持安全复制（只读、加密、硬链接、附加数据流或所有者/DACL 不匹配）。";
@@ -1161,7 +1364,7 @@ FileCommitPublishResult CopyHandleToNewSibling(
     }
     if (ok) {
         stageAt(L"metadata-preserve");
-        if (!PreserveReplacementMetadata(sourceHandle, stage.value, true, metadataError)) {
+        if (!PreserveReplacementMetadata(sourceHandle, stage.value, true, metadataError, &security)) {
             failure = metadataError;
             ok = false;
         }
@@ -1409,17 +1612,16 @@ bool CreateFlushedTextFile(
         error = security.Read(protectionSource);
         if (error != ERROR_SUCCESS) return false;
     }
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), security.value, FALSE};
-    ScopedFileHandle file(CreateFileW(
-        path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
-        FILE_SHARE_READ, security.value ? &attributes : nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_WRITE_THROUGH, nullptr));
+    ScopedFileHandle file(CreateFileWithSourceSecurity(
+        path, GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | DELETE,
+        FILE_SHARE_READ, CREATE_NEW,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_WRITE_THROUGH,
+        protectionSource, security, error));
     if (file.value == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
         return false;
     }
     if (protectionSource != INVALID_HANDLE_VALUE &&
-        !SameOwnerAndDacl(protectionSource, file.value, error)) return false;
+        !SameOwnerAndDacl(protectionSource, file.value, error, &security)) return false;
     if (!WriteFlushedText(file.value, text, error)) return false;
     const FileIdentityRecord beforeClose = QueryFileHandleIdentity(file.value);
     if (!HasStableIdentity(beforeClose)) {
