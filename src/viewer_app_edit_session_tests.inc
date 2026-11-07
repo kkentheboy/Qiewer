@@ -2040,6 +2040,10 @@
         cropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
         cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
         check(wholeCrop(), L"Quick crop image click creates an exact full-image selection");
+        cropMouse(WM_LBUTTONDBLCLK, 0.5f, 0.5f);
+        cropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
+        check(IsCropMode() && wholeCrop(),
+            L"double-clicking an empty crop canvas creates a full-image selection without prematurely exiting");
         cropRectImage_ = D2D1::RectF(currentImage_->width*0.25f, currentImage_->height*0.25f,
             currentImage_->width*0.75f, currentImage_->height*0.75f);
         cropRotationDegrees_ = 0.0f;

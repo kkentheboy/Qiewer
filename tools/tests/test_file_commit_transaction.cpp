@@ -1614,6 +1614,99 @@ int RunTransactionParentTest() {
     assert(backupMetadataAfterRestore.daclProtected == backupMetadataBeforeRestore.daclProtected);
     assert(DeleteFileW(aclRestoreDestination.c_str()) != FALSE);
 
+    // When a source file has an Owner SID that the current effective token
+    // cannot assign (such as BUILTIN\Administrators under a UAC filtered token
+    // or a foreign/previous-OS SID, causing CreateFileW with OWNER_SECURITY_INFORMATION
+    // to return ERROR_INVALID_OWNER 1307), the independently created copy
+    // can use the exact source DACL with the current token's default owner.
+    // An edited replacement must still match the source owner.
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable unassignableOwner(
+            L"QIEWER_TEST_UNASSIGNABLE_SOURCE_OWNER", L"1");
+        const auto foreignOwnerSource = root / L"foreign-owner-source.bin";
+        const auto foreignOwnerStage = root / L"foreign-owner-stage.bin";
+        const auto foreignOwnerBadStage = root / L"foreign-owner-bad-stage.bin";
+        const auto foreignOwnerRestore = root / L"foreign-owner-restored.bin";
+        WriteBytes(foreignOwnerSource, "foreign-owner-original");
+        WriteBytes(foreignOwnerSource.wstring() + L":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+        WriteBytes(foreignOwnerStage, "foreign-owner-cropped");
+        WriteBytes(foreignOwnerBadStage, "foreign-owner-bad-dacl");
+        SetDifferentProjectOwnedDacl(foreignOwnerBadStage);
+
+        const auto foreignSourceIdentity =
+            fasticc::QueryFileIdentity(foreignOwnerSource.wstring());
+        const auto foreignSourceMetadata = CaptureOwnerAndDacl(foreignOwnerSource);
+        const auto foreignStageMetadata = CaptureOwnerAndDacl(foreignOwnerStage);
+        assert(foreignStageMetadata.daclBytes == foreignSourceMetadata.daclBytes);
+        assert(foreignStageMetadata.daclProtected == foreignSourceMetadata.daclProtected);
+        const auto foreignBadStageIdentity =
+            fasticc::QueryFileIdentity(foreignOwnerBadStage.wstring());
+
+        const auto foreignBadReplace = fasticc::FileCommitTransaction::ReplaceSource(
+            foreignOwnerSource.wstring(), foreignOwnerBadStage.wstring(),
+            &foreignSourceIdentity, true, &foreignBadStageIdentity);
+        assert(!foreignBadReplace.committed);
+        assert(foreignBadReplace.error.find(L"所有者/DACL") != std::wstring::npos);
+        assert(ReadBytes(foreignOwnerSource) == "foreign-owner-original");
+        assert(DeleteFileW(foreignOwnerBadStage.c_str()) != FALSE);
+
+        const auto foreignCheckpoint =
+            fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+                foreignOwnerSource.wstring(), fallbackUndo.wstring(),
+                &foreignSourceIdentity);
+        assert(foreignCheckpoint.Succeeded());
+        assert(foreignCheckpoint.errorCode == ERROR_SUCCESS);
+        assert(ReadBytes(foreignCheckpoint.backupPath) == "foreign-owner-original");
+        assert(ReadBytes(foreignCheckpoint.backupPath + L":Zone.Identifier") ==
+            "[ZoneTransfer]\r\nZoneId=3\r\n");
+        const auto foreignCheckpointMetadata =
+            CaptureOwnerAndDacl(foreignCheckpoint.backupPath);
+        assert(foreignCheckpointMetadata.daclPresent == foreignSourceMetadata.daclPresent);
+        assert(foreignCheckpointMetadata.daclBytes == foreignSourceMetadata.daclBytes);
+        assert(foreignCheckpointMetadata.daclProtected == foreignSourceMetadata.daclProtected);
+        assert(foreignCheckpointMetadata.ownerBytes == foreignStageMetadata.ownerBytes);
+        assert(CaptureOwnerAndDacl(foreignCheckpoint.mappingPath).ownerBytes == foreignStageMetadata.ownerBytes);
+
+        const auto foreignStageIdentity =
+            fasticc::QueryFileIdentity(foreignOwnerStage.wstring());
+        const auto foreignReplace = fasticc::FileCommitTransaction::ReplaceSource(
+            foreignOwnerSource.wstring(), foreignOwnerStage.wstring(),
+            &foreignSourceIdentity, true, &foreignStageIdentity);
+        assert(!foreignReplace.committed);
+        assert(foreignReplace.error.find(L"所有者/DACL") != std::wstring::npos);
+        assert(fasticc::SameFileIdentity(foreignSourceIdentity,
+            fasticc::QueryFileIdentity(foreignOwnerSource.wstring())));
+        assert(ReadBytes(foreignOwnerSource) == "foreign-owner-original");
+        assert(ReadBytes(foreignOwnerStage) == "foreign-owner-cropped");
+        assert(ReadBytes(foreignOwnerSource.wstring() + L":Zone.Identifier") ==
+            "[ZoneTransfer]\r\nZoneId=3\r\n");
+        const auto foreignReplacedMetadata =
+            CaptureOwnerAndDacl(foreignOwnerSource);
+        assert(foreignReplacedMetadata.bytes == foreignSourceMetadata.bytes);
+
+        const auto foreignRestored =
+            fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                foreignCheckpoint.backupPath, foreignOwnerRestore.wstring(),
+                foreignCheckpoint.checkpointIdentity);
+        assert(foreignRestored.committed);
+        assert(ReadBytes(foreignOwnerRestore) == "foreign-owner-original");
+        assert(ReadBytes(foreignOwnerRestore.wstring() + L":Zone.Identifier") ==
+            "[ZoneTransfer]\r\nZoneId=3\r\n");
+        const auto foreignRestoredMetadata =
+            CaptureOwnerAndDacl(foreignOwnerRestore);
+        assert(foreignRestoredMetadata.daclPresent == foreignSourceMetadata.daclPresent);
+        assert(foreignRestoredMetadata.daclBytes == foreignSourceMetadata.daclBytes);
+        assert(foreignRestoredMetadata.daclProtected == foreignSourceMetadata.daclProtected);
+        assert(foreignRestoredMetadata.ownerBytes == foreignStageMetadata.ownerBytes);
+
+        assert(fasticc::FileCommitTransaction::DeleteUndoCheckpoint(
+            foreignCheckpoint.backupPath, foreignCheckpoint.checkpointIdentity));
+        assert(DeleteFileW(foreignOwnerSource.c_str()) != FALSE);
+        assert(DeleteFileW(foreignOwnerStage.c_str()) != FALSE);
+        assert(DeleteFileW(foreignOwnerRestore.c_str()) != FALSE);
+    }
+
     const std::filesystem::path newStage = root / L"new-stage.bin";
     const std::filesystem::path destination = root / L"published.bin";
     WriteBytes(newStage, "published");

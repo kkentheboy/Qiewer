@@ -1027,6 +1027,7 @@ struct FolderScanAsyncResult {
     uint64_t generation = 0;
     fasticc::UiAsyncTicket ticket;
     bool refresh = false;
+    std::optional<fasticc::PostDeleteBrowseSelection> postDeleteSelection;
     bool thumbnailOnly = false;
     bool thumbnailRecursiveSearch = false;
     std::wstring thumbnailSearchQuery;
@@ -1849,8 +1850,10 @@ struct UiFlightMotion {
         return fromScale + (toScale - fromScale) * p;
     }
     float CurrentOpacity(ULONGLONG now) const noexcept {
-        const float p = Progress(now);
-        return fromOpacity + (toOpacity - fromOpacity) * p;
+        if (start == 0u || duration == 0u) return toOpacity;
+        const float raw = std::clamp(static_cast<float>(now - start) /
+            static_cast<float>(duration), 0.0f, 1.0f);
+        return fromOpacity + (toOpacity - fromOpacity) * (raw * raw);
     }
     bool Finished(ULONGLONG now) const noexcept {
         return start != 0u && now - start >= duration;
@@ -11173,8 +11176,36 @@ private:
                 }
                 if (IsChromaMode()) return 0;
                 if (IsCropMode()) {
+                    const ULONGLONG nowTick = GetTickCount64();
+                    const ULONGLONG doubleClickWindowMs =
+                        static_cast<ULONGLONG>(std::max<UINT>(GetDoubleClickTime(), 500u));
+                    const int maxDoubleClickDx = std::max(GetSystemMetrics(SM_CXDOUBLECLK), 8);
+                    const int maxDoubleClickDy = std::max(GetSystemMetrics(SM_CYDOUBLECLK), 8);
+                    const bool matchesRecentCropClick =
+                        nowTick >= cropDoubleClickRestoreTick_ &&
+                        (nowTick - cropDoubleClickRestoreTick_) <= doubleClickWindowMs &&
+                        std::abs(x - cropDoubleClickRestoreScreenPoint_.x) <= maxDoubleClickDx &&
+                        std::abs(y - cropDoubleClickRestoreScreenPoint_.y) <= maxDoubleClickDy;
+                    if (cropFirstClickCreatedWholeSelection_) {
+                        cropFirstClickCreatedWholeSelection_ = false;
+                        if (matchesRecentCropClick) {
+                            return 0;
+                        }
+                    }
+                    if (cropDoubleClickRestoreValid_) {
+                        const bool restoreMatches = matchesRecentCropClick &&
+                            IsPointInsideCropSelectionScreen(
+                                x, y, cropDoubleClickRestoreRect_, cropDoubleClickRestoreRotationDegrees_);
+                        if (restoreMatches) {
+                            cropRectImage_ = cropDoubleClickRestoreRect_;
+                            cropRotationDegrees_ = cropDoubleClickRestoreRotationDegrees_;
+                            cropAspectSelection_ = cropDoubleClickRestoreAspectSelection_;
+                            cropHasSelection_ = true;
+                        }
+                        cropDoubleClickRestoreValid_ = false;
+                    }
                     if (cropHasSelection_ && cropDragMode_ == CropDragMode::None &&
-                        IsPointInsideRect(CropRectToScreen(), static_cast<float>(x), static_cast<float>(y))) {
+                        IsPointInsideCropSelectionScreen(x, y, cropRectImage_, cropRotationDegrees_)) {
                         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) ConfirmEditorCrop();
                         else ConfirmCrop();
                     }
@@ -14651,34 +14682,66 @@ void RefreshUiFeedbackTicker() {
         deleteVisualState_ = DeleteVisualState::ExitAnimating;
         deleteVisualStartedAt_ = GetTickCount64();
         const D2D1_RECT_F source = deleteVisualSourceRect_;
-        const float cx = (source.left + source.right) * 0.5f;
-        const float cy = (source.top + source.bottom) * 0.5f + UiF(42.0f);
-        const float scale = 0.86f;
-        const float w = (source.right - source.left) * scale;
-        const float h = (source.bottom - source.top) * scale;
-        deleteVisualMotion_.from = source;
+        const float sourceW = std::max(1.0f, source.right - source.left);
+        const float sourceH = std::max(1.0f, source.bottom - source.top);
+        const float sourceCenterX = (source.left + source.right) * 0.5f;
+        const float sourceCenterY = (source.top + source.bottom) * 0.5f;
+        const float fromScale = 0.96f;
+        const float fromW = sourceW * fromScale;
+        const float fromH = sourceH * fromScale;
+        const float cx = sourceCenterX - static_cast<float>(deleteVisualDirection_) * UiF(28.0f);
+        const float cy = sourceCenterY + std::max(UiF(96.0f), sourceH * 0.16f);
+        const float scale = 0.68f;
+        const float w = sourceW * scale;
+        const float h = sourceH * scale;
+        deleteVisualMotion_.from = D2D1::RectF(
+            sourceCenterX - fromW * 0.5f, sourceCenterY - fromH * 0.5f,
+            sourceCenterX + fromW * 0.5f, sourceCenterY + fromH * 0.5f);
         deleteVisualMotion_.to = D2D1::RectF(
             cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
-        deleteVisualMotion_.fromScale = 1.0f;
+        deleteVisualMotion_.fromScale = fromScale;
         deleteVisualMotion_.toScale = scale;
         deleteVisualMotion_.fromOpacity = 1.0f;
         deleteVisualMotion_.toOpacity = 0.0f;
         deleteVisualMotion_.start = deleteVisualStartedAt_;
-        deleteVisualMotion_.duration = 150u;
+        deleteVisualMotion_.duration = 260u;
         RefreshUiFeedbackTicker();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    float DeleteBackgroundFlashIntensity() const noexcept {
+        const ULONGLONG now = GetTickCount64();
+        if (deleteVisualState_ == DeleteVisualState::AcceptedPulse && deleteVisualStartedAt_ != 0u &&
+            now >= deleteVisualStartedAt_) {
+            const float p = std::clamp(
+                static_cast<float>(now - deleteVisualStartedAt_) / 180.0f, 0.0f, 1.0f);
+            return (1.0f - p) * 0.85f;
+        }
+        if (deleteVisualState_ == DeleteVisualState::ExitAnimating && deleteVisualMotion_.start != 0u &&
+            now >= deleteVisualMotion_.start) {
+            const float raw = std::clamp(
+                static_cast<float>(now - deleteVisualMotion_.start) /
+                    static_cast<float>(std::max<UINT>(1u, deleteVisualMotion_.duration)),
+                0.0f, 1.0f);
+            const float inv = 1.0f - raw;
+            return inv * inv;
+        }
+        return 0.0f;
     }
 
     void DrawDeleteFeedbackOverlay() {
         if (!renderTarget_) return;
         if (deleteVisualState_ == DeleteVisualState::AcceptedPulse && deleteVisualStartedAt_ != 0u) {
-            const float p = std::clamp(static_cast<float>(GetTickCount64() - deleteVisualStartedAt_) / 240.0f, 0.0f, 1.0f);
-            const float flash = std::sin(p * 3.14159265f);
+            const float flash = DeleteBackgroundFlashIntensity();
+            if (flash <= 0.01f) return;
             const D2D1_RECT_F image = DestinationRect();
-            auto* pulse = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.87f, 0.80f, 0.36f * flash));
-            auto* outline = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.52f, 0.38f, 0.94f * flash));
-            if (pulse) renderTarget_->FillRectangle(image, pulse);
-            if (outline) renderTarget_->DrawRectangle(image, outline, UiF(3.0f));
+            auto* outline = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.45f, 0.08f, 1.0f));
+            if (outline) {
+                outline->SetOpacity(0.90f * flash);
+                renderTarget_->DrawRectangle(image, outline, UiF(3.0f));
+                outline->SetOpacity(1.0f);
+                SafeRelease(outline);
+            }
             return;
         }
         if (deleteVisualState_ != DeleteVisualState::ExitAnimating || !deleteVisualBitmap_ ||
@@ -14691,6 +14754,16 @@ void RefreshUiFeedbackTicker() {
         renderTarget_->DrawBitmap(deleteVisualBitmap_, destination, opacity,
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             D2D1::RectF(0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height)));
+
+        auto* tintBrush = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.45f, 0.08f, 1.0f));
+        if (tintBrush) {
+            tintBrush->SetOpacity(0.28f * opacity);
+            renderTarget_->FillRectangle(destination, tintBrush);
+            tintBrush->SetOpacity(0.92f * opacity);
+            renderTarget_->DrawRectangle(destination, tintBrush, UiF(2.5f));
+            tintBrush->SetOpacity(1.0f);
+            SafeRelease(tintBrush);
+        }
     }
 
 
@@ -14922,7 +14995,7 @@ void RefreshUiFeedbackTicker() {
             InvalidateTemporaryGroupVisuals();
         }
         if (deleteVisualState_ == DeleteVisualState::AcceptedPulse && deleteVisualStartedAt_ != 0u &&
-            feedbackNow - deleteVisualStartedAt_ >= 240u) {
+            feedbackNow - deleteVisualStartedAt_ >= 180u) {
             deleteVisualState_ = DeleteVisualState::AwaitingDeleteResult;
             deleteVisualStartedAt_ = 0u;
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -32287,6 +32360,17 @@ void RefreshUiFeedbackTicker() {
                     renderTarget_->FillRectangle(paintRect, paintBackground);
                     SafeRelease(paintBackground);
                 }
+                const float deleteFlash = DeleteBackgroundFlashIntensity();
+                if (deleteFlash > 0.001f) {
+                    ID2D1SolidColorBrush* flashBrush = GetCachedSolidColorBrush(
+                        D2D1::ColorF(1.0f, 0.46f, 0.08f, 1.0f));
+                    if (flashBrush) {
+                        flashBrush->SetOpacity(0.58f * deleteFlash);
+                        renderTarget_->FillRectangle(paintRect, flashBrush);
+                        flashBrush->SetOpacity(1.0f);
+                        SafeRelease(flashBrush);
+                    }
+                }
             }
 
             if (IsCompareVisualMode()) {
@@ -32345,7 +32429,20 @@ void RefreshUiFeedbackTicker() {
                     destination.bottom = destination.top + static_cast<float>(sourceSize.height);
                     interpolation = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
                 }
-                constexpr float drawOpacity = 1.0f;
+                float drawOpacity = 1.0f;
+                if (deleteVisualState_ == DeleteVisualState::ExitAnimating && deleteVisualBitmap_ &&
+                    deleteVisualMotion_.start != 0u && displayBitmap == bitmap_ &&
+                    workspaceMode_ == WorkspaceMode::Normal && !editInspectionPresentation &&
+                    !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode()) {
+                    const float p = deleteVisualMotion_.Progress(GetTickCount64());
+                    const float incomingScale = 0.90f + 0.10f * p;
+                    const float cx = (destination.left + destination.right) * 0.5f;
+                    const float cy = (destination.top + destination.bottom) * 0.5f;
+                    const float halfW = (destination.right - destination.left) * 0.5f * incomingScale;
+                    const float halfH = (destination.bottom - destination.top) * 0.5f * incomingScale;
+                    destination = D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+                    drawOpacity = 0.35f + 0.65f * p;
+                }
                 D2D1_MATRIX_3X2_F previousTransform{};
                 renderTarget_->GetTransform(&previousTransform);
                 const float rotationAngle = (!IsChromaMode() && !IsCropMode() && !IsSplitMode())
@@ -36737,7 +36834,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void QueueFolderScan(const std::wstring& path, uint64_t generation,
-        bool includeCurrentIfMissing = true, bool refresh = false) {
+        bool includeCurrentIfMissing = true, bool refresh = false,
+        std::optional<fasticc::PostDeleteBrowseSelection> postDeleteSelection = std::nullopt) {
         if (folderBrowse_.HasExplicitInputSource()) {
             // File operations already update the existing navigation projection.
             // Keep that ordered source instead of expanding it to a directory.
@@ -36764,6 +36862,7 @@ void RefreshUiFeedbackTicker() {
         request.preferRasterCompanion = settings_.preferRasterCompanion && !settings_.rawJpegGroupBrowse;
         request.includeCurrentIfMissing = includeCurrentIfMissing;
         request.refresh = refresh;
+        request.postDeleteSelection = std::move(postDeleteSelection);
         request.sortMode = fasticc::BrowseSortMode::FollowExplorer;
         const bool preservePendingNavigation =
             !pendingNavigationIntent_.Empty() && pendingNavigationIntent_.generation == generation;
@@ -37108,10 +37207,9 @@ void RefreshUiFeedbackTicker() {
             : (files_.empty() || currentIndex_ >= files_.size()
                 ? result->snapshot.requestedPath
                 : files_[currentIndex_]);
-        const bool replacingDeletedPhoto = refresh &&
-            deleteVisualState_ == DeleteVisualState::AwaitingReplacement;
+        const bool replacingDeletedPhoto = refresh && result->postDeleteSelection.has_value();
         const auto deleteReplacementIndex = replacingDeletedPhoto
-            ? ImageIndexAfterDeletion(result->snapshot.files, deleteVisualPath_, visiblePath)
+            ? ImageIndexAfterDeletion(result->snapshot.files, result->postDeleteSelection->deletedPath, visiblePath)
             : std::nullopt;
         if (result->snapshot.files.empty() || (replacingDeletedPhoto && !deleteReplacementIndex)) {
             if (!refresh) return;
@@ -37157,7 +37255,9 @@ void RefreshUiFeedbackTicker() {
             // file even after a same-size/same-mtime rewrite, then invalidate all
             // changed warm entries in one UI-thread cache pass.
             std::vector<std::wstring> invalidatedPaths = std::move(result->refreshChangedCachePaths);
-            invalidatedPaths.push_back(visiblePath);
+            if (!replacingDeletedPhoto) {
+                invalidatedPaths.push_back(visiblePath);
+            }
             InvalidateCachedPaths(invalidatedPaths);
         }
         folderBrowse_.ReplaceFolderFingerprints(std::move(newFingerprints));
@@ -37197,7 +37297,7 @@ void RefreshUiFeedbackTicker() {
         if (replacingDeletedPhoto) {
             navigationInputQpc_ = fasticc::QueryPerformanceTicks();
             navigationInputStartedAt_ = GetTickCount64();
-            StartNavigationProcessFeedback(deleteVisualDirection_, currentIndex_, currentIndex_, 1);
+            StartNavigationProcessFeedback(result->postDeleteSelection->direction, currentIndex_, currentIndex_, 1);
         }
 
         RefreshSequenceAvailability();
@@ -38174,6 +38274,10 @@ void RefreshUiFeedbackTicker() {
 
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         CancelDelayedLoadOverlay();
+        if (deleteVisualState_ == DeleteVisualState::AwaitingReplacement && !deleteVisualPath_.empty() &&
+            !SamePath(displayedPath, deleteVisualPath_)) {
+            StartDeleteExitAnimation();
+        }
         UpdateTitle();
         UpdateToolbarState();
         BeginImagePresentationEpoch(L"progressive-draft");
@@ -38394,6 +38498,10 @@ void RefreshUiFeedbackTicker() {
         }
 
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+        if (deleteVisualState_ == DeleteVisualState::AwaitingReplacement && !deleteVisualPath_.empty() &&
+            !SamePath(result->path, deleteVisualPath_)) {
+            StartDeleteExitAnimation();
+        }
         UpdateTitle();
         UpdateToolbarState();
         BeginImagePresentationEpoch(L"detail-upgrade");
@@ -38511,6 +38619,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (matchesLogicalTarget && previewSurfaceRasterHandoffPending_) {
             retirePreviewSurfaceAfterRasterPaint_ = true;
+        }
+        if (matchesLogicalTarget && deleteVisualState_ == DeleteVisualState::AwaitingReplacement &&
+            !deleteVisualPath_.empty() && !SamePath(result.path, deleteVisualPath_)) {
+            StartDeleteExitAnimation();
         }
         BeginImagePresentationEpoch(L"fast-browse-feedback");
         InvalidateImageViewport();
@@ -44390,6 +44502,17 @@ void RefreshUiFeedbackTicker() {
                 // handler owns those browse continuations.
                 return;
             }
+            if (NavigationPrefetchHandoffCurrent() &&
+                !imageCache_.IsBrowsePrefetchPathInFlight(
+                    LogicalCacheKey(navigationPrefetchHandoff_.path),
+                    navigationPrefetchHandoff_.prefetchEpoch)) {
+                const std::wstring unhandedPath = navigationPrefetchHandoff_.path;
+                ClearNavigationPrefetchHandoff();
+                fasticc::AppendDiagnosticLog(
+                    L"NAV_PREFETCH_HANDOFF", L"fallback reason=prefetch-ready-miss path=" + unhandedPath);
+                LoadCurrent(false, false);
+                return;
+            }
             ArmSettledBrowseGpuHotRingWarm();
             if (!imageLoad_.IsForegroundActive()) QueueProactiveFolderPrefetch();
         }
@@ -46984,14 +47107,35 @@ void RefreshUiFeedbackTicker() {
                             static_cast<float>(cropDragStartScreen_.x), static_cast<float>(cropDragStartScreen_.y)) &&
                             IsPointInsideRect(image, static_cast<float>(x), static_cast<float>(y));
                         if (onImage) {
+                            const bool insideExistingSelection = cropStartHadSelection_ &&
+                                IsPointInsideCropSelectionScreen(
+                                    cropDragStartScreen_.x, cropDragStartScreen_.y,
+                                    cropStartRect_, cropStartRotationDegrees_) &&
+                                IsPointInsideCropSelectionScreen(
+                                    x, y, cropStartRect_, cropStartRotationDegrees_);
                             SelectWholeEditorCropImage();
+                            if (insideExistingSelection) {
+                                cropDoubleClickRestoreValid_ = true;
+                                cropDoubleClickRestoreTick_ = GetTickCount64();
+                                cropDoubleClickRestoreScreenPoint_ = POINT{x, y};
+                                cropDoubleClickRestoreRect_ = cropStartRect_;
+                                cropDoubleClickRestoreRotationDegrees_ = cropStartRotationDegrees_;
+                                cropDoubleClickRestoreAspectSelection_ = cropStartAspectSelection_;
+                            } else if (!cropStartHadSelection_) {
+                                cropFirstClickCreatedWholeSelection_ = true;
+                                cropDoubleClickRestoreTick_ = GetTickCount64();
+                                cropDoubleClickRestoreScreenPoint_ = POINT{x, y};
+                            }
                         } else {
+                            ClearCropDoubleClickRestore();
                             cropRectImage_ = cropStartRect_;
                             cropHasSelection_ = cropStartHadSelection_;
                             cropRotationDegrees_ = cropStartRotationDegrees_;
                             UpdateCropDimensionsDisplay();
                             InvalidateImageViewport();
                         }
+                    } else {
+                        ClearCropDoubleClickRestore();
                     }
                 }
                 cropDragMode_ = CropDragMode::None;
@@ -49250,6 +49394,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void RestoreEditorCropOverlayFromState() {
+        ClearCropDoubleClickRestore();
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return;
         const auto& crop = CurrentEditSessionState().crop;
         cropRotationDegrees_ = crop.rotationDegrees;
@@ -49270,6 +49415,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool ConfirmEditorCrop() {
+        ClearCropDoubleClickRestore();
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return false;
         if (!cropHasSelection_) return false;
         const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
@@ -50259,12 +50405,24 @@ void RefreshUiFeedbackTicker() {
         RefreshEditSessionAfterHistoryNavigation();
     }
 
+    void ClearCropDoubleClickRestore() {
+        cropDoubleClickRestoreValid_ = false;
+        cropFirstClickCreatedWholeSelection_ = false;
+        cropDoubleClickRestoreTick_ = 0;
+        cropDoubleClickRestoreScreenPoint_ = {};
+        cropDoubleClickRestoreRect_ = D2D1::RectF();
+        cropDoubleClickRestoreRotationDegrees_ = 0.0f;
+        cropDoubleClickRestoreAspectSelection_ = CropAspectPreset::Free;
+    }
+
     void HandleCropEscape() {
         if (!IsCropMode()) return;
+        ClearCropDoubleClickRestore();
         if (cropDragMode_ != CropDragMode::None) {
             cropHasSelection_ = cropStartHadSelection_;
             cropRectImage_ = cropStartRect_;
             cropRotationDegrees_ = cropStartRotationDegrees_;
+            cropAspectSelection_ = cropStartAspectSelection_;
             cropDragMode_ = CropDragMode::None;
             if (GetCapture() == hwnd_) ReleaseCapture();
             UpdateCropCursor(lastMouse_.x, lastMouse_.y);
@@ -50291,6 +50449,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelCropMode(bool invalidate = true) {
+        ClearCropDoubleClickRestore();
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) {
             cropDragMode_ = CropDragMode::None;
             if (GetCapture() == hwnd_) ReleaseCapture();
@@ -50318,16 +50477,29 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    D2D1_RECT_F CropRectToScreen() const {
+    D2D1_RECT_F CropRectToScreen(const D2D1_RECT_F& imageRect) const {
         if (!currentImage_) return D2D1::RectF();
         const D2D1_RECT_F destination = DestinationRect();
         const float scaleX = (destination.right - destination.left) / currentImage_->width;
         const float scaleY = (destination.bottom - destination.top) / currentImage_->height;
         return D2D1::RectF(
-            destination.left + cropRectImage_.left * scaleX,
-            destination.top + cropRectImage_.top * scaleY,
-            destination.left + cropRectImage_.right * scaleX,
-            destination.top + cropRectImage_.bottom * scaleY);
+            destination.left + imageRect.left * scaleX,
+            destination.top + imageRect.top * scaleY,
+            destination.left + imageRect.right * scaleX,
+            destination.top + imageRect.bottom * scaleY);
+    }
+
+    D2D1_RECT_F CropRectToScreen() const {
+        return CropRectToScreen(cropRectImage_);
+    }
+
+    bool IsPointInsideCropSelectionScreen(
+        int x, int y, const D2D1_RECT_F& imageRect, float rotationDegrees) const {
+        const D2D1_RECT_F r = CropRectToScreen(imageRect);
+        const D2D1_POINT_2F c = D2D1::Point2F((r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f);
+        const D2D1_POINT_2F p = RotateCropPoint(
+            D2D1::Point2F(static_cast<float>(x), static_cast<float>(y)), c, -rotationDegrees);
+        return IsPointInsideRect(r, p.x, p.y);
     }
 
     static D2D1_POINT_2F RotateCropPoint(D2D1_POINT_2F point, D2D1_POINT_2F center, float degrees) {
@@ -50479,6 +50651,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SelectWholeEditorCropImage() {
+        ClearCropDoubleClickRestore();
         if (!currentImage_) return;
         cropRectImage_ = D2D1::RectF(0.0f, 0.0f,
             static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
@@ -50491,12 +50664,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void BeginCropDrag(int x, int y) {
+        ClearCropDoubleClickRestore();
         cropDragStartScreen_ = POINT{x, y};
         cropDragMoved_ = false;
         cropStartHadSelection_ = cropHasSelection_;
         cropDragMode_ = HitTestCrop(x, y);
         cropStartRect_ = cropRectImage_;
         cropStartRotationDegrees_ = cropRotationDegrees_;
+        cropStartAspectSelection_ = cropAspectSelection_;
         if (cropDragMode_ == CropDragMode::Rotate) {
             const D2D1_RECT_F r = CropRectToScreen();
             const float cx = (r.left + r.right) * 0.5f;
@@ -52956,6 +53131,7 @@ void RefreshUiFeedbackTicker() {
         while (auto result = deletedAssetUndoMailbox_.TakeOldest())
             HandleDeletedAssetUndoReady(result.release());
         if (deletedAssetUndoBusy_ || deletedAssetUndoStack_.empty()) return false;
+        ResetDeleteVisualState();
         DeletedAssetUndoRecord record = std::move(deletedAssetUndoStack_.back());
         deletedAssetUndoStack_.pop_back();
         // A restore in flight owns recovery again. Its old successful-removal
@@ -53027,6 +53203,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         deletedAssetUndoBusy_ = false;
+        ResetDeleteVisualState();
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, result->generation);
         if (result->success) {
             for (const auto& item : result->record.restoredIdentities) {
@@ -53961,7 +54138,8 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetFolderRefreshInProgress(true);
         const auto generation = folderBrowse_.NextScanGeneration();
         BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, generation, L"正在刷新文件夹…");
-        QueueFolderScan(scanTarget, generation, false, true);
+        QueueFolderScan(scanTarget, generation, false, true,
+            fasticc::PostDeleteBrowseSelection{result.displayPath, result.deleteDirection});
     }
 
     bool DeletePhotoAsset(
@@ -54142,7 +54320,9 @@ void RefreshUiFeedbackTicker() {
                  fromThumbnailSelection, thumbnailDirectory, thumbnailNeighbor, thumbnailCandidateRevision,
                  deletionIdentity, splitRemoval]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
-                    fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
+                    fasticc::ScopedTaskPriority priority(
+                        deletingCurrentNormalPhoto ? fasticc::TaskPriority::Interactive
+                                                   : fasticc::TaskPriority::Background);
                     auto result = std::make_unique<DeletePhotoAsyncResult>();
                     result->generation = generation;
                     result->splitSourceRemoval = splitRemoval != nullptr;
@@ -64169,6 +64349,7 @@ void RefreshUiFeedbackTicker() {
                 result->generation = request.generation;
                 result->ticket = request.ticket;
                 result->refresh = request.refresh;
+                result->postDeleteSelection = std::move(request.postDeleteSelection);
                 result->thumbnailOnly = request.thumbnailOnly;
                 result->thumbnailRecursiveSearch = request.thumbnailRecursiveSearch;
                 result->thumbnailSearchQuery = request.thumbnailSearchQuery;
@@ -66220,7 +66401,11 @@ void RefreshUiFeedbackTicker() {
                 native.image->sourceWidth ? native.image->sourceWidth : native.image->width;
             const UINT sourceHeight =
                 native.image->sourceHeight ? native.image->sourceHeight : native.image->height;
-            if (sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) {
+            const UINT viewportDecodeEdge = static_cast<UINT>(
+                std::ceil(static_cast<double>(std::max(viewportWidth, viewportHeight)) * 1.25));
+            if ((sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) ||
+                (OrdinaryRasterViewportPolicy(path) &&
+                 std::max(sourceWidth, sourceHeight) <= viewportDecodeEdge)) {
                 if (identityOut) *identityOut = native.identity;
                 return native.image;
             }
@@ -67319,6 +67504,14 @@ private:
     D2D1_POINT_2F cropStartMouseImage_{};
     D2D1_POINT_2F cropAnchorImage_{};
     CropAspectSelection cropAspectSelection_ = CropAspectPreset::Free;
+    CropAspectSelection cropStartAspectSelection_ = CropAspectPreset::Free;
+    bool cropDoubleClickRestoreValid_ = false;
+    bool cropFirstClickCreatedWholeSelection_ = false;
+    ULONGLONG cropDoubleClickRestoreTick_ = 0u;
+    POINT cropDoubleClickRestoreScreenPoint_{};
+    D2D1_RECT_F cropDoubleClickRestoreRect_{};
+    float cropDoubleClickRestoreRotationDegrees_ = 0.0f;
+    CropAspectSelection cropDoubleClickRestoreAspectSelection_ = CropAspectPreset::Free;
     int quickCropWheelRemainder_ = 0;
     bool cropUpdatingDimensionsInput_ = false;
 

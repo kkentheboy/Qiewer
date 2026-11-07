@@ -85,6 +85,11 @@ struct ThumbnailSimilaritySignature {
     bool valid = false;
 };
 
+struct PostDeleteBrowseSelection {
+    std::wstring deletedPath;
+    int direction = 1;
+};
+
 struct FolderScanRequest {
     std::uint64_t generation = 0u;
     UiAsyncTicket ticket;
@@ -92,6 +97,7 @@ struct FolderScanRequest {
     bool preferRasterCompanion = true;
     bool includeCurrentIfMissing = true;
     bool refresh = false;
+    std::optional<PostDeleteBrowseSelection> postDeleteSelection;
     bool thumbnailOnly = false;
     // Reuse the existing folder-scan worker for optional recursive filename search.
     // No UI-thread recursion and no second scheduler/scan authority.

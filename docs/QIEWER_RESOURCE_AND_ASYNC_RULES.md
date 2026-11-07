@@ -1279,13 +1279,19 @@ same protected stage's updated identity for ordinary caller cleanup, without
 adopting a fresh pathname occupant or deleting an uncertain recovery object.
 No Session/History owner changes.
 Independent checkpoint/recovery stages and checkpoint mappings are created with
-the protected source handle's Owner/DACL descriptor before any content is written.
-The actual created object's Owner/DACL must still match; unreadable descriptors,
-unassignable owners or incompatible inherited permissions fail closed. No source
-ACL or privilege is changed. Ordinary attributes, times and supported provenance
-are preserved on the owned copy. ReplaceSource's strict Owner/DACL admission is
-unchanged. Unsupported ADS, readonly sources, EFS and multiple links still refuse
-safely and retain the source. This avoids presenting
+the protected source handle's Owner/DACL descriptor before any content is written;
+when Windows rejects a source Owner SID that the current effective token cannot
+assign (`ERROR_INVALID_OWNER`), creation retries with the source DACL descriptor
+so the created object still starts with the exact source DACL and the current
+token's default `TokenOwner`. The actual copy's DACL must match the source.
+Its Owner must match the source Owner, with the default `TokenOwner` allowed
+only for a copy or mapping created by that successful retry. `ReplaceSource`
+requires the exact source Owner even if a checkpoint used the fallback.
+Unreadable descriptors, mismatched owners and incompatible DACL permissions
+fail closed. No source ACL or privilege is changed. Ordinary
+attributes, times and supported provenance are preserved on the owned copy.
+Unsupported ADS, readonly sources, EFS and multiple links still refuse safely and
+retain the source. This avoids presenting
 a default-stream-only or less protected copy as a complete checkpoint. Native EFS
 acceptance requires its own authorized environment and is not implied by these
 refusal checks. Time-preserving publication refreshes the same staged handle's
