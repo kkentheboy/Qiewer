@@ -1,4 +1,47 @@
 // A bounded, explicitly controlled test seam in the real ViewerApp window.
+    LRESULT RunControlledDeleteBrowseReplacementTests() {
+        if (!ControlledGuiValidationMode() || CurrentSourcePath().empty()) return -1;
+        const auto root = std::filesystem::path(CurrentSourcePath()).parent_path();
+        const auto a = (root / L"A.png").wstring();
+        const auto b = (root / L"B.png").wstring();
+        const auto c = (root / L"C.png").wstring();
+        const auto model = (root / L"nearby.obj").wstring();
+        const auto pdf = (root / L"nearby.pdf").wstring();
+        const auto refresh = [&](const std::wstring& deleted, const std::wstring& preferred,
+                                 std::vector<std::wstring> files) {
+            BeginDeleteReplacement(deleted, 1);
+            folderBrowse_.SetPendingFolderPath(preferred);
+            auto result = std::make_unique<FolderScanAsyncResult>();
+            result->generation = folderBrowse_.NextScanGeneration();
+            result->ticket = folderBrowse_.BeginScanAuthority(preferred);
+            result->refresh = true;
+            result->snapshot.requestedPath = preferred;
+            result->snapshot.scanSucceeded = true;
+            result->snapshot.files = std::move(files);
+            HandleFolderScanReady(result.release());
+        };
+        // Inject settled scan snapshots at the same commit used by a native
+        // delete, with no filesystem removal or Shell invocation.
+        refresh(a, b, {model, pdf, b, c});
+        if (!SamePath(CurrentSourcePath(), b)) return 1;
+        refresh(b, a, {model, pdf, c});
+        if (!SamePath(CurrentSourcePath(), c)) return 2;
+        refresh(c, c, {model, pdf});
+        if (!CurrentSourcePath().empty() || currentImage_) return 3;
+
+        files_ = {a, b, c};
+        currentIndex_ = 0u;
+        folderBrowse_.InstallExplicitInputSource(files_);
+        DeletePhotoAsyncResult result{};
+        result.paths = {a};
+        result.displayPath = a;
+        result.neighbor = b;
+        RefreshFolderAfterImageDeletion(result);
+        if (folderBrowse_.ExplicitInputSource() != std::vector<std::wstring>{b, c} ||
+            !SamePath(CurrentSourcePath(), b)) return 4;
+        return 0;
+    }
+
     LRESULT RunControlledDropCollectionTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || CurrentSourcePath().empty()) return -1;
         const auto source = CurrentSourcePath();
@@ -145,6 +188,63 @@
         settings_.uiAnimations = false;
         settings_.confirmDelete = false;
         controlledInputCapture_ = true;
+        {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            UpdateWindow(hwnd_);
+            const auto compact = currentImageInfoHitRect_;
+            const auto badge = currentImageFormatBadgeRect_;
+            const auto mouseAt = [&](UINT message, const D2D1_RECT_F& rect) {
+                SendMessageW(hwnd_, message, message == WM_LBUTTONUP ? 0u : MK_LBUTTON,
+                    MAKELPARAM(static_cast<int>((rect.left + rect.right) / 2.0f),
+                        static_cast<int>((rect.top + rect.bottom) / 2.0f)));
+            };
+            const bool originalFit = fitMode_;
+            mouseAt(WM_LBUTTONDOWN, compact);
+            mouseAt(WM_LBUTTONUP, compact);
+            UpdateWindow(hwnd_);
+            const auto expanded = currentImageInfoHitRect_;
+            check(currentImageInfoExpanded_ && expanded.top < compact.top &&
+                expanded.left == compact.left && expanded.right == compact.right && expanded.bottom == compact.bottom &&
+                currentImageFormatBadgeRect_.top == badge.top && currentImageFormatBadgeRect_.left == badge.left,
+                L"file information expands upward with the same width and stationary format badge");
+            mouseAt(WM_LBUTTONDBLCLK, compact);
+            mouseAt(WM_LBUTTONUP, compact);
+            check(currentImageInfoExpanded_ && fitMode_ == originalFit,
+                L"fast file information clicks retain image zoom");
+            const auto details = D2D1::RectF(expanded.left, expanded.top, expanded.right, compact.top);
+            mouseAt(WM_LBUTTONDOWN, details);
+            mouseAt(WM_LBUTTONUP, details);
+            UpdateWindow(hwnd_);
+            mouseAt(WM_LBUTTONDBLCLK, details);
+            mouseAt(WM_LBUTTONUP, details);
+            check(!currentImageInfoExpanded_ && fitMode_ == originalFit,
+                L"closing detail rows still consumes the matching double click");
+            mouseAt(WM_LBUTTONDBLCLK, badge);
+            mouseAt(WM_LBUTTONUP, badge);
+            check(fitMode_ == originalFit, L"passive format badge consumes viewport double clicks");
+            const auto identity = QueryFileIdentity(a);
+            const auto created = FormatModifiedTimeWithUnknown(identity.creationTime, identity.valid, true);
+            const auto modified = FormatModifiedTimeWithUnknown(identity.lastWrite, identity.valid, true);
+            const auto isFullDateTime = [](const std::wstring& value) {
+                return value.size() == 16u && value[4] == L'-' && value[7] == L'-' &&
+                    value[10] == L' ' && value[13] == L':';
+            };
+            check(isFullDateTime(created) && isFullDateTime(modified),
+                L"real file dates use full year, month, day and time on one line");
+        }
+        {
+            const auto model = (root / L"nearby.obj").wstring();
+            const auto pdf = (root / L"nearby.pdf").wstring();
+            auto originalFiles = std::exchange(files_, {c, a, model, pdf, b});
+            check(ExistingNeighborForPath(a, {a}) == b,
+                L"deletion prefers the next image past adjacent model and PDF over the previous image");
+            check(ExistingNeighborForPath(a, {a, b}) == c,
+                L"deletion skips other members of the same delete operation");
+            files_ = std::move(originalFiles);
+            check(ImageIndexAfterDeletion({model, pdf, c}, a, b) == 2u &&
+                ImageIndexAfterDeletion({model, pdf, a}, a, b) == std::nullopt,
+                L"refresh after deletion falls back only to an image or clears the view");
+        }
         // The same native state query guards the GetMessage Escape forwarding
         // for embedded PSD/AI. Check both the combo and editable child target.
         HWND escapeComboHost = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
@@ -848,10 +948,12 @@
 
         settings_ = fasticc::AppSettings{};
         settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        pdfRuntime_.SetFit(false);
+        pdfRuntime_.SetZoom(1.5f);
         key(hwnd_, '0');
-        check(controlledInputActions_.empty(), L"PDF rebound Fit retires old 0");
+        check(!pdfRuntime_.Fit() && pdfRuntime_.Zoom() == 1.5f, L"PDF rebound Fit retires old 0");
         key(hwnd_, 'Q');
-        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
+        check(pdfRuntime_.Fit() && pdfRuntime_.Zoom() == 1.0f, L"PDF safe configured Fit uses PDF owner");
         // These direct owner calls have no synthetic key packet. Isolate their
         // no-modifier bindings from ambient keyboard state, as key() does above.
         BYTE directRouteSavedKeys[256]{};

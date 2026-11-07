@@ -1858,7 +1858,7 @@ def main() -> int:
     if "settings_.rotateAutoSave" in rotate_body or "CurrentSaveOverwriteBlockReason(rotateSourcePath)" not in rotate_body:
         failures.append("toolbar rotation is not immediate-persistence under central overwrite safety")
     for token in ('imageInfoTextFormat_', 'DrawNavigationMetadataBand(backgroundRect)',
-                  'compactText =', 'FormatModifiedTimeWithUnknown(', 'currentSourceFileSize_',
+                  'FormatModifiedTimeWithUnknown(', 'currentSourceFileSize_',
                   'FormatFileSizeWithUnknown'):
         if token not in main_cpp:
             failures.append(f"source-info overlay regression: missing {token}")
@@ -2773,7 +2773,7 @@ def main() -> int:
     draw_info_4534 = extract_function(main_cpp, "void DrawCurrentImageInfo(")
     if "GetClientRect(hwnd_, &viewport)" not in draw_info_4534:
         failures.append("normal file info is not anchored to the window client bottom-right")
-    for token in ("compactText =", "expandedText =", "FormatModifiedTimeWithUnknown(",
+    for token in ("std::to_wstring(width)", "FormatModifiedTimeWithUnknown(",
                   "FormatFileSizeWithUnknown(fileBytes, fileSizeKnown)"):
         if token not in draw_info_4534:
             failures.append(f"normal file info lost its compact/expanded field: {token}")
@@ -2984,7 +2984,7 @@ def _validate_shell_installer_upgrade_contract():
     assert "Set-ExactChoice" in default_associations
     assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
     assert "Restore-ReconcileState $changed[$index]" in default_associations
-    assert "Reconcile-UnselectedChoice" in default_associations
+    assert "foreach ($extension in $desired.Keys)" in default_associations
     assert "Restore-Choice" in default_associations
     assert 'RestoreAllPreviousAssociations' not in installer
     assert "'Software\\Qiewer\\Capabilities\\FileAssociations', Ext, ProgId" in installer

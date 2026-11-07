@@ -755,6 +755,7 @@ constexpr UINT kMessageExternalEditPrepareTerminal = WM_APP + 85;
 constexpr UINT kMessageExternalEditWatchTerminal = WM_APP + 86;
 constexpr UINT kMessageRestorePreviewReady = WM_APP + 87;
 constexpr UINT kMessageEditorsDetectedTerminal = WM_APP + 88;
+constexpr UINT kMessageCmykProofReady = WM_APP + 89;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -3939,6 +3940,21 @@ const std::vector<BYTE>* SafeDefaultCmykProfile() {
     return profile.empty() ? nullptr : &profile;
 }
 
+HRESULT RenderSourceCmykProof(
+    UINT width, UINT height, const std::vector<BYTE>& cmyk, const std::vector<BYTE>& alpha,
+    const std::vector<BYTE>& embeddedIcc, const std::wstring& monitorProfilePath,
+    std::vector<BYTE>& pixels, const std::function<bool()>& shouldCancel) {
+    HRESULT hr = fasticc::RenderCmykPaperProof(
+        width, height, cmyk, alpha, embeddedIcc, monitorProfilePath, pixels, shouldCancel);
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        if (const auto* fallback = SafeDefaultCmykProfile()) {
+            hr = fasticc::RenderCmykPaperProof(
+                width, height, cmyk, alpha, *fallback, monitorProfilePath, pixels, shouldCancel);
+        }
+    }
+    return hr;
+}
+
 std::size_t ManagedAnimationFrameCacheLimit(
     UINT width,
     UINT height,
@@ -5584,7 +5600,8 @@ HRESULT DecodePsdComposite(
     bool sequenceProxy = false,
     const std::function<bool()>& shouldCancel = {},
     UINT fitViewportWidth = 0u,
-    UINT fitViewportHeight = 0u) {
+    UINT fitViewportHeight = 0u,
+    bool cmykProof = false) {
     output.reset();
     std::ifstream stream(std::filesystem::path(path), std::ios::binary);
     if (!stream) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -5869,6 +5886,17 @@ HRESULT DecodePsdComposite(
     bool usedDocumentIcc = false;
     bool ignoredDocumentIcc = false;
     std::vector<BYTE> srgbPixels;
+    if (cmykProof) {
+        if (colorMode != 4u) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        auto proof = std::make_shared<DecodedImage>();
+        proof->width = targetWidth;
+        proof->height = targetHeight;
+        const HRESULT hr = RenderSourceCmykProof(
+            targetWidth, targetHeight, cmykPixels, separateAlpha, embeddedIcc,
+            monitorProfilePath, proof->displayPixels, shouldCancel);
+        if (SUCCEEDED(hr)) output = std::move(proof);
+        return hr;
+    }
     if (!embeddedIcc.empty() && colorMode == 3u) {
         const HRESULT iccHr = ConvertEmbeddedIccBgraToSrgb(
             factory, targetWidth, targetHeight, outputPixels, embeddedIcc,
@@ -5941,6 +5969,7 @@ HRESULT DecodePsdComposite(
     image->sourceHeight = height;
     image->srgbPixels = std::move(srgbPixels);
     image->fromPsdPreview = true;
+    image->sourceCmyk = colorMode == 4u;
     image->displayProxy = targetWidth < width || targetHeight < height;
     image->maximumDecodedEdge = image->displayProxy
         ? std::max(image->width, image->height) : 0u;
@@ -5956,6 +5985,136 @@ HRESULT DecodePsdComposite(
     }
     output = std::move(image);
     return S_OK;
+}
+
+HRESULT DecodeWicCmykProof(
+    IWICImagingFactory* factory, const std::wstring& path, UINT maximumEdge,
+    const std::wstring& monitorProfilePath, std::shared_ptr<DecodedImage>& output,
+    const std::function<bool()>& shouldCancel) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    HRESULT hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+        WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.GetAddressOf());
+    if (FAILED(hr)) return hr;
+
+    WICPixelFormatGUID format{};
+    UINT width = 0, height = 0;
+    if (FAILED(frame->GetPixelFormat(&format)) || !fasticc::IsWicCmykPixelFormat(format) ||
+        FAILED(frame->GetSize(&width, &height)) || !width || !height)
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    UINT targetWidth = width, targetHeight = height;
+    fasticc::ComputeScaledDimensions(width, height, maximumEdge, targetWidth, targetHeight);
+
+    std::vector<BYTE> backing;
+    ComPtr<IWICBitmapSource> sampled;
+    if (targetWidth != width || targetHeight != height) {
+        GUID container{};
+        if (SUCCEEDED(decoder->GetContainerFormat(&container)) &&
+            IsEqualGUID(container, GUID_ContainerFormatTiff)) {
+            hr = fasticc::CreateTiffSampledSource(factory, path, width, height, targetWidth,
+                targetHeight, backing, sampled.GetAddressOf(), shouldCancel);
+            if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return hr;
+            if (hr != S_OK) sampled.Reset();
+        }
+        if (!sampled) {
+            // WIC scaling can produce PBGRA here. Sample the unconverted rows
+            // so even a reduced proof still starts with the original ink values.
+            const bool wideSamples = IsEqualGUID(format, GUID_WICPixelFormat64bppCMYK) ||
+                IsEqualGUID(format, GUID_WICPixelFormat80bppCMYKAlpha);
+            const bool alpha = IsEqualGUID(format, GUID_WICPixelFormat40bppCMYKAlpha) ||
+                IsEqualGUID(format, GUID_WICPixelFormat80bppCMYKAlpha);
+            const UINT bytesPerPixel = (alpha ? 5u : 4u) * (wideSamples ? 2u : 1u);
+            if (width > (32u * 1024u * 1024u) / bytesPerPixel || height > INT_MAX)
+                return E_OUTOFMEMORY;
+            std::vector<BYTE> row(static_cast<std::size_t>(width) * bytesPerPixel);
+            const UINT stride = targetWidth * bytesPerPixel;
+            backing.resize(static_cast<std::size_t>(stride) * targetHeight);
+            for (UINT y = 0; y < targetHeight; ++y) {
+                if (shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                const WICRect rect{0, static_cast<INT>(static_cast<std::uint64_t>(y) * height / targetHeight),
+                    static_cast<INT>(width), 1};
+                hr = frame->CopyPixels(&rect, static_cast<UINT>(row.size()),
+                    static_cast<UINT>(row.size()), row.data());
+                if (FAILED(hr)) return hr;
+                BYTE* destination = backing.data() + static_cast<std::size_t>(y) * stride;
+                for (UINT x = 0; x < targetWidth; ++x) {
+                    const auto sourceX = static_cast<std::uint64_t>(x) * width / targetWidth;
+                    std::memcpy(destination + x * bytesPerPixel, row.data() + sourceX * bytesPerPixel,
+                        bytesPerPixel);
+                }
+            }
+            ComPtr<IWICBitmap> bitmap;
+            hr = factory->CreateBitmapFromMemory(targetWidth, targetHeight, format, stride,
+                static_cast<UINT>(backing.size()), backing.data(), bitmap.GetAddressOf());
+            if (FAILED(hr)) return hr;
+            sampled = bitmap;
+        }
+    } else {
+        sampled = frame;
+    }
+
+    ComPtr<IWICBitmapSource> oriented;
+    hr = fasticc::CreateOrientedSourceFromSource(factory, frame.Get(), sampled.Get(), oriented.GetAddressOf());
+    auto proof = std::make_shared<DecodedImage>();
+    if (SUCCEEDED(hr)) hr = oriented->GetSize(&proof->width, &proof->height);
+    std::vector<BYTE> cmyk, alpha, icc;
+    if (SUCCEEDED(hr)) hr = CopyCanonicalCmyk8(oriented.Get(), proof->width, proof->height, cmyk, alpha, shouldCancel);
+    if (FAILED(hr)) return hr;
+
+    UINT count = 0;
+    if (SUCCEEDED(frame->GetColorContexts(0, nullptr, &count)) && count > 0u && count <= 16u) {
+        std::array<ComPtr<IWICColorContext>, 16> owners;
+        std::array<IWICColorContext*, 16> contexts{};
+        for (UINT i = 0; i < count; ++i) {
+            hr = factory->CreateColorContext(owners[i].GetAddressOf());
+            if (FAILED(hr)) return hr;
+            contexts[i] = owners[i].Get();
+        }
+        UINT actual = 0;
+        if (SUCCEEDED(frame->GetColorContexts(count, contexts.data(), &actual))) {
+            for (UINT i = 0; i < (std::min)(count, actual); ++i) {
+                UINT bytes = 0;
+                if (FAILED(contexts[i]->GetProfileBytes(0, nullptr, &bytes)) ||
+                    bytes < 128 || bytes > kMaximumIccBytes) continue;
+                icc.resize(bytes);
+                if (SUCCEEDED(contexts[i]->GetProfileBytes(bytes, icc.data(), &bytes)) &&
+                    bytes <= icc.size()) {
+                    icc.resize(bytes);
+                    if (IccProfileIsCmyk(icc)) break;
+                }
+                icc.clear();
+            }
+        }
+    }
+    hr = RenderSourceCmykProof(proof->width, proof->height, cmyk, alpha, icc,
+        monitorProfilePath, proof->displayPixels, shouldCancel);
+    if (SUCCEEDED(hr)) output = std::move(proof);
+    return hr;
+}
+
+HRESULT DecodeCmykProof(
+    IWICImagingFactory* factory, const std::wstring& path, UINT maximumEdge,
+    const std::wstring& monitorProfilePath, std::shared_ptr<DecodedImage>& output,
+    const std::function<bool()>& shouldCancel) {
+    if (IsPsdExtension(path))
+        return DecodePsdComposite(factory, path, monitorProfilePath, output,
+            maximumEdge, false, shouldCancel, 0u, 0u, true);
+    if (fasticc::IsJpegFamilyExtension(path)) {
+        fasticc::FastJpegDecodeResult jpeg;
+        if (fasticc::DecodeJpegFast(path, maximumEdge, shouldCancel, jpeg) && jpeg.cmyk) {
+            auto proof = std::make_shared<DecodedImage>();
+            proof->width = jpeg.width;
+            proof->height = jpeg.height;
+            const HRESULT hr = RenderSourceCmykProof(jpeg.width, jpeg.height, jpeg.cmykPixels, {},
+                jpeg.iccProfile, monitorProfilePath, proof->displayPixels, shouldCancel);
+            if (SUCCEEDED(hr)) output = std::move(proof);
+            return hr;
+        }
+    }
+    if (shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    return DecodeWicCmykProof(factory, path, maximumEdge, monitorProfilePath, output, shouldCancel);
 }
 
 bool ExtractPsdThumbnailJpeg(const std::wstring& path, std::vector<BYTE>& output) {
@@ -8804,6 +8963,7 @@ private:
                 // the next presentation's pending flag before its own first paint.
                 const std::uint64_t firstDrawHousekeepingToken =
                     wasWaitingForFirstImageDraw ? postPaintBrowseHousekeepingToken_ : 0u;
+                RetireStaleCmykProof();
                 Paint();
                 const bool completedFirstImageDraw =
                     wasWaitingForFirstImageDraw && !firstDrawPending_;
@@ -8859,6 +9019,11 @@ private:
                 TryResumePendingEditWorkspaceRequest();
                 TryResumePendingThumbnailCompareOpen();
                 if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();
+                return 0;
+
+            case kMessageCmykProofReady:
+                DrainCmykProof();
+                if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
                 return 0;
 
             case kMessageTemporaryGroupAvailabilityReady:
@@ -8992,6 +9157,7 @@ private:
                     if (wParam == 39u) return RunControlledRasterPreviewTests();
                     if (wParam == 40u) return RunControlledHeavyAdmissionTests(static_cast<unsigned>(lParam));
                     if (wParam == 41u) return RunControlledSessionRotationTests();
+                    if (wParam == 42u) return RunControlledDeleteBrowseReplacementTests();
                     if (wParam == 22u) return RunControlledSplitTests();
                     if (wParam == 23u) return RunControlledFileSafetyTests();
                     if (wParam == 26u) return RunControlledPairedDeleteSafetyTests();
@@ -9337,7 +9503,7 @@ private:
                 return 0;
 
             case WM_SETCURSOR:
-                if (LOWORD(lParam) == HTCLIENT && CanSwitchRawJpegGroupMember()) {
+                if (LOWORD(lParam) == HTCLIENT && CanSwitchImageFormatBadge()) {
                     POINT point{};
                     GetCursorPos(&point);
                     ScreenToClient(hwnd_, &point);
@@ -10896,12 +11062,14 @@ private:
                 break;
 
             case WM_LBUTTONDBLCLK: {
+                if (std::exchange(imageInfoConsumedLeftDown_, false)) return 0;
                 if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
                     if (GetCapture() != hwnd_) SetCapture(hwnd_);
                     return 0;
                 }
                 if (GetTickCount64() <= suppressViewportDoubleClickUntil_) return 0;
+                if (CurrentImageInfoContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     const int x = GET_X_LPARAM(lParam);
                     const int y = GET_Y_LPARAM(lParam);
@@ -11124,6 +11292,7 @@ private:
                 break;
 
             case WM_LBUTTONDOWN: {
+                imageInfoConsumedLeftDown_ = false;
                 if (advancedPreviewMiddlePan_) return 0;
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
@@ -11159,6 +11328,11 @@ private:
                 if (normalThumbnailBrowserState_.visible) {
                     normalThumbnailPointerDown_ = true;
                     HandleLeftButtonDown(x, y);
+                    return 0;
+                }
+                if (HandleCurrentImageInfoClick(x, y)) {
+                    imageInfoConsumedLeftDown_ = true;
+                    SetFocus(hwnd_);
                     return 0;
                 }
                 if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() && modelStaticPreviewActive_) {
@@ -24308,6 +24482,24 @@ void RefreshUiFeedbackTicker() {
             D2D1::SizeU(1u, 1u), &transparentPixel, sizeof(transparentPixel), properties, output);
     }
 
+    HRESULT AppendD2dPresentationTile(D2dTiledPresentation& presentation,
+        const std::vector<BYTE>& pixels, const fasticc::TiledPresentationTile& tile) {
+        const std::size_t pitch = static_cast<std::size_t>(presentation.width) * 4u;
+        const std::size_t offset = tile.uploadY * pitch + static_cast<std::size_t>(tile.uploadX) * 4u;
+        if (offset >= pixels.size()) return E_INVALIDARG;
+        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        const HRESULT hr = renderTarget_->CreateBitmap(
+            D2D1::SizeU(tile.uploadWidth, tile.uploadHeight), pixels.data() + offset,
+            static_cast<UINT>(pitch), properties, &bitmap);
+        if (FAILED(hr) || !bitmap) return FAILED(hr) ? hr : E_FAIL;
+        presentation.resources.push_back({bitmap.Get(), tile});
+        bitmap.Detach();
+        return S_OK;
+    }
+
     HRESULT CreateTiledD2dPresentation(
         const std::shared_ptr<DecodedImage>& image,
         D2dTiledPresentation& output) {
@@ -24344,26 +24536,9 @@ void RefreshUiFeedbackTicker() {
         prepared.height = image->height;
         prepared.maximumBitmapSize = maximumBitmapSize;
         prepared.resources.reserve(layout.size());
-        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f);
-        const UINT sourcePitch = image->width * 4u;
         for (const auto& tile : layout) {
-            const std::uint64_t pixelOffset =
-                (static_cast<std::uint64_t>(tile.uploadY) * image->width + tile.uploadX) * 4ull;
-            if (pixelOffset >= pixels->size()) return E_INVALIDARG;
-            ID2D1Bitmap* tileBitmap = nullptr;
-            hr = renderTarget_->CreateBitmap(
-                D2D1::SizeU(tile.uploadWidth, tile.uploadHeight),
-                pixels->data() + static_cast<std::size_t>(pixelOffset),
-                sourcePitch,
-                properties,
-                &tileBitmap);
-            if (FAILED(hr) || !tileBitmap) {
-                SafeRelease(tileBitmap);
-                return FAILED(hr) ? hr : E_FAIL;
-            }
-            prepared.resources.push_back(D2dTiledPresentation::Resource{tileBitmap, tile});
+            hr = AppendD2dPresentationTile(prepared, *pixels, tile);
+            if (FAILED(hr)) return hr;
         }
         output = std::move(prepared);
         return S_OK;
@@ -31467,7 +31642,7 @@ void RefreshUiFeedbackTicker() {
         return fasticc::FormatDisplayAspectRatio(width, height);
     }
 
-    static std::wstring FormatModifiedTimeWithUnknown(const FILETIME& utc, bool known) {
+    static std::wstring FormatModifiedTimeWithUnknown(const FILETIME& utc, bool known, bool fullDate = false) {
         if (!known || (utc.dwLowDateTime == 0u && utc.dwHighDateTime == 0u)) return L"—";
         FILETIME local{};
         SYSTEMTIME value{};
@@ -31475,8 +31650,13 @@ void RefreshUiFeedbackTicker() {
             return L"—";
         }
         wchar_t text[32]{};
-        swprintf_s(text, L"%02u/%02u/%02u-%02u-%02u",
-            value.wYear % 100u, value.wMonth, value.wDay, value.wHour, value.wMinute);
+        if (fullDate) {
+            swprintf_s(text, L"%04u-%02u-%02u %02u:%02u",
+                value.wYear, value.wMonth, value.wDay, value.wHour, value.wMinute);
+        } else {
+            swprintf_s(text, L"%02u/%02u/%02u-%02u-%02u",
+                value.wYear % 100u, value.wMonth, value.wDay, value.wHour, value.wMinute);
+        }
         return text;
     }
 
@@ -31543,6 +31723,7 @@ void RefreshUiFeedbackTicker() {
         currentSourceFileSize_ = 0u;
         currentSourceFileSizeKnown_ = false;
         currentSourceLastWrite_ = {};
+        currentSourceCreationTime_ = {};
         currentSourceLastWriteKnown_ = false;
         currentSourceInfoPath_.clear();
         const std::wstring path = CurrentSourcePath();
@@ -31570,6 +31751,7 @@ void RefreshUiFeedbackTicker() {
         currentSourceFileSize_ = identity.fileSize;
         currentSourceFileSizeKnown_ = true;
         currentSourceLastWrite_ = identity.lastWrite;
+        currentSourceCreationTime_ = identity.creationTime;
         currentSourceLastWriteKnown_ = true;
     }
 
@@ -31590,24 +31772,35 @@ void RefreshUiFeedbackTicker() {
             (target - currentImageInfoExpansionFrom_) * EaseOutCubic(t);
     }
 
+    bool CurrentImageInfoContainsPoint(int x, int y) const {
+        if (fileDetailsHidden_ || workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
+            colorSamplerActive_ || ocrBoxSelectionActive_ ||
+            normalThumbnailBrowserState_.visible || RunningImagePanelContainsPoint(x, y) ||
+            TemporaryGroupPanelContainsPoint(x, y) || ToolbarPanelContainsPoint(x, y)) return false;
+        const auto hit = [&](const D2D1_RECT_F& rect) {
+            return rect.right > rect.left && rect.bottom > rect.top &&
+                IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
+        };
+        return hit(currentImageInfoHitRect_) || hit(currentImageFormatBadgeRect_);
+    }
+
     bool HandleCurrentImageInfoClick(int x, int y) {
-        if (fasticc::VerboseDiagnosticsEnabled() && IsPointInsideRect(currentImageFormatBadgeRect_,
-                static_cast<float>(x), static_cast<float>(y))) {
-            fasticc::AppendDiagnosticLogVerbose(L"RAW_PAIR_BUTTON",
-                L"hit=1 enabled=" + std::to_wstring(CanSwitchRawJpegGroupMember() ? 1 : 0) +
-                L" path=" + CurrentSourcePath());
-        }
-        if (CanSwitchRawJpegGroupMember() && IsPointInsideRect(currentImageFormatBadgeRect_,
-                static_cast<float>(x), static_cast<float>(y))) {
-            SwitchRawJpegGroupMember();
+        if (!CurrentImageInfoContainsPoint(x, y)) return false;
+        if (IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y))) {
+            if (CanSwitchCmykProof()) {
+                SwitchCmykProof();
+                return true;
+            }
+            if (fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLogVerbose(L"RAW_PAIR_BUTTON",
+                    L"hit=1 enabled=" + std::to_wstring(CanSwitchRawJpegGroupMember() ? 1 : 0) +
+                    L" path=" + CurrentSourcePath());
+            }
+            if (CanSwitchRawJpegGroupMember()) SwitchRawJpegGroupMember();
             return true;
         }
-        if (workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
-            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
-            currentImageInfoHitRect_.right <= currentImageInfoHitRect_.left ||
-            !IsPointInsideRect(currentImageInfoHitRect_, static_cast<float>(x), static_cast<float>(y))) {
-            return false;
-        }
+        if (CurrentBrowseContentIsModel() || !currentImage_) return true;
         const float current = CurrentImageInfoExpansionProgress();
         currentImageInfoExpanded_ = !currentImageInfoExpanded_;
         currentImageInfoExpandedPath_ = CurrentImageInfoExpansionKey();
@@ -31750,8 +31943,9 @@ void RefreshUiFeedbackTicker() {
             ((currentImageMatchesSource_ || dirty_ || editWorkspaceRuntime_.RecipeSourceImage()) &&
              SamePath(path, currentSourceInfoPath_));
         std::wstring text;
-        std::wstring compactText;
-        std::wstring expandedText;
+        std::wstring detailText;
+        std::array<DWRITE_TEXT_RANGE, 5> detailLabelRanges{};
+        std::size_t detailLabelCount = 0;
         float expansionProgress = 0.0f;
         std::wstring formatLabel;
         if (modelActive) {
@@ -31807,15 +32001,27 @@ void RefreshUiFeedbackTicker() {
                 currentImageInfoExpansionFrom_ = 0.0f;
                 currentImageInfoExpandedPath_ = expansionKey;
             }
-            compactText = std::to_wstring(width) + L" × " + std::to_wstring(height) + L" — " +
-                FormatFileSizeWithUnknown(fileBytes, fileSizeKnown);
-            expandedText = FormatModifiedTimeWithUnknown(
-                    currentSourceLastWrite_, !transientSource && currentSourceLastWriteKnown_) + L" — " +
-                FormatAspectRatio(width, height) + L" — " +
-                std::to_wstring(width) + L" × " + std::to_wstring(height) + L" — " +
-                FormatFileSizeWithUnknown(fileBytes, fileSizeKnown);
+            const std::wstring dimensions = std::to_wstring(width) + L" × " + std::to_wstring(height);
+            const std::wstring fileSize = FormatFileSizeWithUnknown(fileBytes, fileSizeKnown);
+            text = dimensions + L" — " + fileSize;
             expansionProgress = CurrentImageInfoExpansionProgress();
-            text = expansionProgress > 0.001f ? expandedText : compactText;
+            if (expansionProgress > 0.001f) {
+                const auto appendDetail = [&](std::wstring_view label, const std::wstring& value) {
+                    if (!detailText.empty()) detailText += L'\n';
+                    detailLabelRanges[detailLabelCount++] = {
+                        static_cast<UINT32>(detailText.size()), static_cast<UINT32>(label.size())};
+                    detailText += label;
+                    detailText += L'\t';
+                    detailText += value;
+                };
+                appendDetail(L"尺寸", dimensions);
+                appendDetail(L"文件大小", fileSize);
+                appendDetail(L"宽高比", FormatAspectRatio(width, height));
+                if (!transientSource) {
+                    appendDetail(L"创建时间", FormatModifiedTimeWithUnknown(currentSourceCreationTime_, true, true));
+                    appendDetail(L"修改时间", FormatModifiedTimeWithUnknown(currentSourceLastWrite_, currentSourceLastWriteKnown_, true));
+                }
+            }
             lastMetadataHudText_ = text;
             lastMetadataHudFormat_ = formatLabel;
             }
@@ -31824,8 +32030,6 @@ void RefreshUiFeedbackTicker() {
             // still decoding. The previous metadata is preferable to flashing the
             // HUD off exactly when its background is carrying navigation feedback.
             text = lastMetadataHudText_;
-            compactText = text;
-            expandedText = text;
             formatLabel = lastMetadataHudFormat_;
         } else {
             SyncAdvancedPreviewToolbarOcclusion();
@@ -31842,9 +32046,11 @@ void RefreshUiFeedbackTicker() {
         const float availableWidth = std::max(
             UiF(110.0f), static_cast<float>(viewport.right - viewport.left) - margin * 2.0f);
 
+        const bool cmykProofVisible = CmykProofBitmap() != nullptr;
         const bool hasFormatLabel = !formatLabel.empty();
-        const bool formatButtonEnabled = CanSwitchRawJpegGroupMember();
-        const std::wstring badgeText = formatLabel + (formatButtonEnabled ? L"  ⇄" : L"");
+        const bool formatButtonEnabled = CanSwitchImageFormatBadge();
+        const std::wstring badgeText = cmykProofVisible ? L"CMYK"
+            : formatLabel + (formatButtonEnabled ? L"  ⇄" : L"");
         float measuredFormatWidth = 0.0f;
         float measuredFormatHeight = 0.0f;
         IDWriteTextLayout* badgeLayout = nullptr;
@@ -31879,37 +32085,12 @@ void RefreshUiFeedbackTicker() {
         const float layoutMeasuredWidth = layout
             ? std::min(maximumTextWidth, std::max(metrics.width, metrics.widthIncludingTrailingWhitespace))
             : 0.0f;
-        const auto measureTextWidth = [&](const std::wstring& value) {
-            if (layout && value == text) return layoutMeasuredWidth;
-            float result = std::min(maximumTextWidth, UiF(static_cast<float>(value.size()) * 6.6f));
-            if (!dwriteFactory_ || value.empty()) return result;
-            IDWriteTextLayout* measuredLayout = nullptr;
-            DWRITE_TEXT_METRICS measuredMetrics{};
-            if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
-                    value.c_str(), static_cast<UINT32>(value.size()), imageInfoTextFormat_,
-                    maximumTextWidth, UiF(42.0f), &measuredLayout)) && measuredLayout &&
-                SUCCEEDED(measuredLayout->GetMetrics(&measuredMetrics))) {
-                result = std::max(
-                    measuredMetrics.width, measuredMetrics.widthIncludingTrailingWhitespace);
-            }
-            SafeRelease(measuredLayout);
-            return std::min(maximumTextWidth, result);
-        };
-
         const float measuredHeight = layout ? metrics.height : UiF(15.0f);
-        const float minBoxWidth = hasFormatLabel ? UiF(108.0f) : UiF(60.0f);
+        const float minBoxWidth = hasFormatLabel ? UiF(modelActive ? 108.0f : 166.0f) : UiF(60.0f);
         const float maximumBoxWidth = std::min(UiF(374.0f),
             std::max(minBoxWidth, availableWidth - formatBadgeWidth - activeFormatGap));
-        const float compactBoxWidth = expansionProgress >= 0.999f ? minBoxWidth : std::clamp(
-            measureTextWidth(compactText.empty() ? text : compactText) + horizontalPadding * 2.0f,
+        const float boxWidth = std::clamp(layoutMeasuredWidth + horizontalPadding * 2.0f,
             minBoxWidth, maximumBoxWidth);
-        const float expandedBoxWidth = expansionProgress <= 0.001f ? compactBoxWidth : std::clamp(
-            measureTextWidth(expandedText.empty() ? text : expandedText) + horizontalPadding * 2.0f,
-            minBoxWidth, maximumBoxWidth);
-        const float boxWidth = std::clamp(
-            compactBoxWidth + (expandedBoxWidth - compactBoxWidth) * expansionProgress,
-            minBoxWidth, std::min(UiF(374.0f),
-                std::max(minBoxWidth, availableWidth - formatBadgeWidth - activeFormatGap)));
         const float boxHeight = std::max(
             std::max(UiF(21.0f), measuredHeight + verticalPadding * 2.0f),
             measuredFormatHeight + verticalPadding * 2.0f);
@@ -31932,18 +32113,44 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F formatBadgeRect = D2D1::RectF(
             combinedRect.right - formatBadgeWidth, combinedRect.top,
             combinedRect.right, combinedRect.bottom);
-        const D2D1_RECT_F backgroundRect = hasFormatLabel ? D2D1::RectF(
+        const D2D1_RECT_F summaryRect = hasFormatLabel ? D2D1::RectF(
             combinedRect.left, combinedRect.top,
             formatBadgeRect.left - activeFormatGap, combinedRect.bottom) : combinedRect;
+        D2D1_RECT_F backgroundRect = summaryRect;
+        IDWriteTextLayout* detailLayout = nullptr;
+        const float detailInsetX = UiF(9.0f);
+        const float detailInsetY = UiF(6.0f);
+        if (dwriteFactory_ && !detailText.empty() && SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                detailText.c_str(), static_cast<UINT32>(detailText.size()), imageInfoTextFormat_,
+                std::max(UiF(1.0f), boxWidth - detailInsetX * 2.0f),
+                UiF(110.0f), &detailLayout)) && detailLayout) {
+            detailLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            detailLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            detailLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            detailLayout->SetFontSize(UiF(11.0f), {0u, static_cast<UINT32>(detailText.size())});
+            detailLayout->SetIncrementalTabStop(UiF(53.0f));
+            detailLayout->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, UiF(18.0f), UiF(13.0f));
+            DWRITE_TEXT_METRICS detailMetrics{};
+            if (SUCCEEDED(detailLayout->GetMetrics(&detailMetrics))) {
+                detailLayout->SetMaxHeight(detailMetrics.height);
+                const float extraHeight = std::max(0.0f, detailMetrics.height + detailInsetY * 2.0f - boxHeight);
+                backgroundRect.top = std::max(static_cast<float>(viewport.top) + margin,
+                    summaryRect.top - extraHeight * expansionProgress);
+            } else {
+                SafeRelease(detailLayout);
+            }
+        }
         currentImageInfoHitRect_ = backgroundRect;
         currentImageFormatBadgeRect_ = hasFormatLabel ? formatBadgeRect : D2D1::RectF();
         SyncAdvancedPreviewToolbarOcclusion();
 
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
             modelActive ? D2D1::ColorF(0.15f, 0.15f, 0.17f, 0.95f * infoOpacity)
+                        : detailLayout ? D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.95f * infoOpacity)
                         : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.42f * infoOpacity));
         ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(
             modelActive ? D2D1::ColorF(0.95f, 0.95f, 0.96f, infoOpacity)
+                        : detailLayout ? D2D1::ColorF(0.13f, 0.13f, 0.13f, infoOpacity)
                         : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * infoOpacity));
         ID2D1SolidColorBrush* formatBackgroundBrush = GetCachedSolidColorBrush(
             formatButtonEnabled && rawJpegFormatButtonHovered_
@@ -31967,10 +32174,24 @@ void RefreshUiFeedbackTicker() {
                 D2D1::RoundedRect(formatBadgeRect, UiF(5.0f), UiF(5.0f)), formatTextBrush, UiF(1.0f));
             formatTextBrush->SetOpacity(infoOpacity);
         }
-        if (textBrush && layout) {
+        if (textBrush && detailLayout) {
+            ID2D1SolidColorBrush* detailLabelBrush = GetCachedSolidColorBrush(
+                D2D1::ColorF(0.34f, 0.34f, 0.34f, infoOpacity));
+            if (detailLabelBrush) {
+                for (std::size_t i = 0; i < detailLabelCount; ++i) {
+                    detailLayout->SetDrawingEffect(detailLabelBrush, detailLabelRanges[i]);
+                }
+            }
+            renderTarget_->PushAxisAlignedClip(backgroundRect, D2D1_ANTIALIAS_MODE_ALIASED);
+            renderTarget_->DrawTextLayout(D2D1::Point2F(backgroundRect.left + detailInsetX,
+                backgroundRect.bottom - detailInsetY - detailLayout->GetMaxHeight()),
+                detailLayout, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            renderTarget_->PopAxisAlignedClip();
+            SafeRelease(detailLabelBrush);
+        } else if (textBrush && layout) {
             const D2D1_POINT_2F origin = D2D1::Point2F(
-                backgroundRect.left + horizontalPadding,
-                backgroundRect.top + std::max(0.0f, (boxHeight - measuredHeight) * 0.5f));
+                summaryRect.left + horizontalPadding,
+                summaryRect.top + std::max(0.0f, (boxHeight - measuredHeight) * 0.5f));
             renderTarget_->DrawTextLayout(origin, layout, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if (hasFormatLabel && formatTextBrush && badgeLayout) {
@@ -31987,6 +32208,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(formatBackgroundBrush);
         SafeRelease(textBrush);
         SafeRelease(background);
+        SafeRelease(detailLayout);
         SafeRelease(layout);
     }
 
@@ -32092,13 +32314,14 @@ void RefreshUiFeedbackTicker() {
                     !showEditDifference && editEffectsHidden_ && editOriginalInspectBitmap_;
                 const bool editInspectionPresentation = showEditDifference || showEditOriginal;
                 if (IsChromaMode() && !editInspectionPresentation) DrawChromaPreviewBackground(destination);
+                ID2D1Bitmap* proofBitmap = CmykProofBitmap();
                 ID2D1Bitmap* displayBitmap = showEditDifference
                     ? editDifferenceBitmap_
                     : (showEditOriginal
                         ? editOriginalInspectBitmap_
                         : ((IsChromaMode() && chromaPreviewBitmap_)
                             ? chromaPreviewBitmap_
-                            : bitmap_));
+                            : (proofBitmap ? proofBitmap : bitmap_)));
                 if (showEditOriginal && editWorkspaceRuntime_.OriginalPreview()) {
                     destination = DestinationRectForInspectionImage(
                         editWorkspaceRuntime_.OriginalPreview()->width,
@@ -32362,6 +32585,7 @@ void RefreshUiFeedbackTicker() {
                     PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
             }
             if (hr == D2DERR_RECREATE_TARGET) {
+                cmykProofBitmap_.Reset();
                 pdfNeighborTextures_ = {};
                 for (auto& item : runningImagePanelWindows_) item.previewBitmap.reset();
                 StopTemporaryGroupAnimation();
@@ -34296,6 +34520,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void PromoteSettledBrowsePreviewIfNeeded() {
+        MaybeWarmCmykProof();
         const std::wstring path = CurrentSourcePath();
         const std::uint64_t generation = imageLoad_.CurrentGeneration();
         if (path.empty() || generation == 0u) return;
@@ -36883,7 +37108,12 @@ void RefreshUiFeedbackTicker() {
             : (files_.empty() || currentIndex_ >= files_.size()
                 ? result->snapshot.requestedPath
                 : files_[currentIndex_]);
-        if (result->snapshot.files.empty()) {
+        const bool replacingDeletedPhoto = refresh &&
+            deleteVisualState_ == DeleteVisualState::AwaitingReplacement;
+        const auto deleteReplacementIndex = replacingDeletedPhoto
+            ? ImageIndexAfterDeletion(result->snapshot.files, deleteVisualPath_, visiblePath)
+            : std::nullopt;
+        if (result->snapshot.files.empty() || (replacingDeletedPhoto && !deleteReplacementIndex)) {
             if (!refresh) return;
             CancelForegroundLoadOverlays();
             imageLoad_.AdvanceGeneration();
@@ -36914,7 +37144,7 @@ void RefreshUiFeedbackTicker() {
             }
             ClearThumbnailBitmaps();
             ClearThumbnailImageCache();
-            ShowToast(L"文件夹已刷新 · 0 张");
+            ShowToast(replacingDeletedPhoto ? L"文件夹中没有其他图片" : L"文件夹已刷新 · 0 张");
             UpdateToolbarState();
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -36945,11 +37175,15 @@ void RefreshUiFeedbackTicker() {
         InvalidateNormalThumbnailBrowserCandidateCache();
         PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
-        currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
-        for (std::size_t index = 0; index < files_.size(); ++index) {
-            if (LogicalCacheKey(files_[index]) == LogicalCacheKey(visiblePath)) {
-                currentIndex_ = index;
-                break;
+        if (deleteReplacementIndex) {
+            currentIndex_ = *deleteReplacementIndex;
+        } else {
+            currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
+            for (std::size_t index = 0; index < files_.size(); ++index) {
+                if (LogicalCacheKey(files_[index]) == LogicalCacheKey(visiblePath)) {
+                    currentIndex_ = index;
+                    break;
+                }
             }
         }
         const bool visibleStillExists = LogicalCacheKey(files_[currentIndex_]) == LogicalCacheKey(visiblePath);
@@ -36960,8 +37194,7 @@ void RefreshUiFeedbackTicker() {
                 currentIndex_ = *preferred;
             }
         }
-        const bool deletingTransition = deleteVisualState_ == DeleteVisualState::AwaitingReplacement && refresh && !visibleStillExists;
-        if (deletingTransition) {
+        if (replacingDeletedPhoto) {
             navigationInputQpc_ = fasticc::QueryPerformanceTicks();
             navigationInputStartedAt_ = GetTickCount64();
             StartNavigationProcessFeedback(deleteVisualDirection_, currentIndex_, currentIndex_, 1);
@@ -37009,7 +37242,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (refresh) {
             const std::wstring countText = std::to_wstring(files_.size()) + L" 张";
-            std::wstring message = visibleStillExists
+            std::wstring message = visibleStillExists || replacingDeletedPhoto
                 ? (L"文件夹已刷新 · " + countText)
                 : (L"当前图片已不存在，已切到第一张 · " + countText);
             if (folderIndexTruncated) message += L"（目录过大，仅索引前 100,000 个可预览文件）";
@@ -37163,7 +37396,8 @@ void RefreshUiFeedbackTicker() {
         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"cancel cooperative upload generation=" +
             std::to_wstring(pendingForeground_.generation) + L" currentGeneration=" +
             std::to_wstring(imageLoad_.CurrentGeneration()) + L" rows=" +
-            std::to_wstring(pendingForeground_.uploadedRows) + L" source=" + pendingForeground_.path);
+            std::to_wstring(pendingForeground_.uploadedRows) + L" tiles=" +
+            std::to_wstring(pendingForeground_.stagingTiles.resources.size()) + L" source=" + pendingForeground_.path);
         KillTimer(hwnd_, kCooperativePresentationTimerId);
         if (!pendingForeground_.qualityResult)
             imageLoad_.EndForegroundPresentationIfOwner(pendingForeground_.ticket);
@@ -37275,11 +37509,10 @@ void RefreshUiFeedbackTicker() {
         if (FAILED(EnsureRenderTarget()) || !renderTarget_) {
             return false;
         }
-        const UINT maximumBitmapSize = renderTarget_->GetMaximumBitmapSize();
-        if (maximumBitmapSize > 0u &&
-            (image->width > maximumBitmapSize || image->height > maximumBitmapSize)) {
-            return false;
-        }
+        const bool tiled = RequiresTiledD2dPresentation(*image);
+        // Existing first-frame fallback owns oversized normal presentations.
+        if (tiled && !qualityResult) return false;
+        if (image->width > std::numeric_limits<UINT>::max() / 4u) return false;
 
         const std::vector<BYTE>& normalPixels = image->displayPixels.empty()
             ? image->srgbPixels
@@ -37289,29 +37522,37 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
 
-        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            96.0f, 96.0f);
-        ID2D1Bitmap* staging = nullptr;
-        HRESULT hr = renderTarget_->CreateBitmap(
-            D2D1::SizeU(image->width, image->height),
-            nullptr,
-            0u,
-            properties,
-            &staging);
-        if (FAILED(hr) || !staging) {
-            SafeRelease(staging);
-            return false;
-        }
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> staging;
+        D2dTiledPresentation stagingTiles;
+        std::vector<fasticc::TiledPresentationTile> tileLayout;
+        UINT sliceRows = 0u;
+        UINT firstSliceRows = 0u;
+        if (tiled) {
+            stagingTiles.sourceImage = image;
+            stagingTiles.width = image->width;
+            stagingTiles.height = image->height;
+            stagingTiles.maximumBitmapSize = renderTarget_->GetMaximumBitmapSize();
+            try {
+                tileLayout = fasticc::BuildTiledPresentationLayout(image->width, image->height,
+                    stagingTiles.maximumBitmapSize, fasticc::kCooperativeQualityTileEdge);
+                stagingTiles.resources.reserve(tileLayout.size());
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+            if (tileLayout.empty() || FAILED(CreatePresentationMarkerBitmap(&staging)) || !staging) return false;
+        } else {
+            const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f);
+            const HRESULT hr = renderTarget_->CreateBitmap(
+                D2D1::SizeU(image->width, image->height), nullptr, 0u, properties, &staging);
+            if (FAILED(hr) || !staging) return false;
 
-        const UINT sliceRows = std::max(1u, static_cast<UINT>(
-            (qualityResult ? 8388608ull : 2097152ull) / (static_cast<uint64_t>(image->width) * 4ull)));
-        const UINT firstSliceRows = std::min(sliceRows, image->height);
-        const D2D1_RECT_U firstRect = D2D1::RectU(0, 0, image->width, firstSliceRows);
-        hr = staging->CopyFromMemory(&firstRect, normalPixels.data(), static_cast<UINT>(image->width * 4u));
-        if (FAILED(hr)) {
-            SafeRelease(staging);
-            return false;
+            const UINT pitch = image->width * 4u;
+            sliceRows = std::max(1u, (qualityResult ? 8388608u : 2097152u) / pitch);
+            firstSliceRows = std::min(sliceRows, image->height);
+            const D2D1_RECT_U firstRect = D2D1::RectU(0, 0, image->width, firstSliceRows);
+            if (FAILED(staging->CopyFromMemory(&firstRect, normalPixels.data(), pitch))) return false;
         }
 
         pendingForeground_.active = true;
@@ -37327,7 +37568,9 @@ void RefreshUiFeedbackTicker() {
             ? *knownIdentity : CachedFolderIdentity(displayedPath);
         pendingForeground_.image = image;
         pendingForeground_.baselineImage = baselineOverride;
-        pendingForeground_.stagingBitmap = staging;
+        pendingForeground_.stagingBitmap = staging.Detach();
+        pendingForeground_.stagingTiles = std::move(stagingTiles);
+        pendingForeground_.tileLayout = std::move(tileLayout);
         pendingForeground_.totalRows = image->height;
         pendingForeground_.uploadedRows = firstSliceRows;
         pendingForeground_.sliceRows = sliceRows;
@@ -37336,7 +37579,7 @@ void RefreshUiFeedbackTicker() {
         pendingForeground_.colorGeneration = monitorColorRefreshGeneration_;
         pendingForeground_.qualityResult = std::move(qualityResult);
 
-        if (pendingForeground_.uploadedRows >= pendingForeground_.totalRows) {
+        if (PendingForegroundUploadComplete()) {
             if (pendingForeground_.qualityResult) TryCommitPendingFullResolutionIfStable();
             else FinalizeCooperativeForegroundPresentation();
             return true;
@@ -37346,12 +37589,46 @@ void RefreshUiFeedbackTicker() {
         currentImageMatchesSource_ = previousMatchesSource;
         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"cooperative foreground staging generation=" +
             std::to_wstring(pendingForeground_.generation) + L" rows=" + std::to_wstring(firstSliceRows) +
-            L"/" + std::to_wstring(image->height) + L" source=" + displayedPath);
+            L"/" + std::to_wstring(image->height) + L" tiles=" +
+            std::to_wstring(pendingForeground_.tileLayout.size()) + L" source=" + displayedPath);
         if (SetTimer(hwnd_, kCooperativePresentationTimerId, 0, nullptr) == 0u) {
             CancelPendingForegroundPresentation();
             return false;
         }
         return true;
+    }
+
+    bool PendingForegroundUploadComplete() const noexcept {
+        return pendingForeground_.tileLayout.empty()
+            ? pendingForeground_.uploadedRows >= pendingForeground_.totalRows
+            : pendingForeground_.stagingTiles.resources.size() == pendingForeground_.tileLayout.size();
+    }
+
+    bool HasCooperativeUploadTurnBudget(std::int64_t started) const noexcept {
+        return (fasticc::QueryPerformanceTicks() - started) * 1000.0 /
+            static_cast<double>(std::max<LONGLONG>(1, qpcFrequency_.QuadPart)) < 4.0;
+    }
+
+    void StepCooperativeTiledQualityUpload() {
+        const auto started = fasticc::QueryPerformanceTicks();
+        const auto& image = *pendingForeground_.image;
+        const auto& pixels = image.displayPixels.empty() ? image.srgbPixels : image.displayPixels;
+        auto& staged = pendingForeground_.stagingTiles;
+        do {
+            fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::D2dUpload, L"reason=quality-tile");
+            const auto& tile = pendingForeground_.tileLayout[staged.resources.size()];
+            const HRESULT hr = ControlledGuiValidationMode() && controlledCooperativeUploadFailure_
+                ? E_FAIL : AppendD2dPresentationTile(staged, pixels, tile);
+            if (FAILED(hr)) {
+                fasticc::AppendDiagnosticLog(L"PRESENT", L"quality tile upload failed; keeping complete previous frame");
+                CancelPendingForegroundPresentation();
+                return;
+            }
+        } while (!PendingForegroundUploadComplete() && HasCooperativeUploadTurnBudget(started));
+        if (PendingForegroundUploadComplete()) {
+            KillTimer(hwnd_, kCooperativePresentationTimerId);
+            TryCommitPendingFullResolutionIfStable();
+        }
     }
 
     void StepCooperativeForegroundPresentation() {
@@ -37369,21 +37646,32 @@ void RefreshUiFeedbackTicker() {
             CancelPendingForegroundPresentation();
             return;
         }
-        if (pendingForeground_.uploadedRows >= pendingForeground_.totalRows) {
+        if (PendingForegroundUploadComplete()) {
             KillTimer(hwnd_, kCooperativePresentationTimerId);
             if (pendingForeground_.qualityResult) TryCommitPendingFullResolutionIfStable();
             else FinalizeCooperativeForegroundPresentation();
             return;
         }
 
-        if (pendingForeground_.qualityResult && FullResolutionCommitInteractionActive()) {
-            SetTimer(hwnd_, kCooperativePresentationTimerId, kFullResolutionStableCommitMs, nullptr);
-            return;
+        if (pendingForeground_.qualityResult) {
+            const auto now = GetTickCount64();
+            const UINT delay = FullResolutionCommitInteractionActive() ? kFullResolutionStableCommitMs :
+                now < stableFullResolutionCommitDeadline_
+                    ? static_cast<UINT>(stableFullResolutionCommitDeadline_ - now) : 0u;
+            if (delay || pendingForeground_.waitingForStableView) {
+                // SetTimer replaces the periodic interval, so a stability wait
+                // must not become the interval for all subsequent upload turns.
+                if (SetTimer(hwnd_, kCooperativePresentationTimerId, delay, nullptr) == 0u) {
+                    fasticc::AppendDiagnosticLog(L"PRESENT", L"unable to re-arm cooperative quality upload");
+                    CancelPendingForegroundPresentation();
+                    return;
+                }
+                pendingForeground_.waitingForStableView = delay != 0u;
+                if (delay) return;
+            }
         }
-        const auto qualityNow = GetTickCount64();
-        if (pendingForeground_.qualityResult && qualityNow < stableFullResolutionCommitDeadline_) {
-            SetTimer(hwnd_, kCooperativePresentationTimerId,
-                static_cast<UINT>(stableFullResolutionCommitDeadline_ - qualityNow), nullptr);
+        if (!pendingForeground_.tileLayout.empty()) {
+            StepCooperativeTiledQualityUpload();
             return;
         }
         const auto sliceStarted = fasticc::QueryPerformanceTicks();
@@ -37464,9 +37752,7 @@ void RefreshUiFeedbackTicker() {
             // Existing first-frame uploads retain their one-slice policy. Quality
             // uploads may use spare time in this UI turn, with a bounded 8 MiB copy
             // and a four-millisecond budget; input is dispatched between turns.
-        } while (pendingForeground_.qualityResult &&
-            (fasticc::QueryPerformanceTicks() - sliceStarted) * 1000.0 /
-                static_cast<double>(std::max<LONGLONG>(1, qpcFrequency_.QuadPart)) < 4.0);
+        } while (pendingForeground_.qualityResult && HasCooperativeUploadTurnBudget(sliceStarted));
     }
 
     void FinalizeCooperativeForegroundPresentation() {
@@ -37477,10 +37763,11 @@ void RefreshUiFeedbackTicker() {
         if (pendingForeground_.qualityResult) {
             auto ready = std::move(pendingForeground_.qualityResult);
             ID2D1Bitmap* prepared = pendingForeground_.stagingBitmap;
+            D2dTiledPresentation preparedTiles = std::move(pendingForeground_.stagingTiles);
             pendingForeground_.stagingBitmap = nullptr;
             pendingForeground_ = {};
             ready->stableCommitApproved = true;
-            (void)CommitZoomDetailUpgradeAtomic(std::move(ready), prepared);
+            (void)CommitZoomDetailUpgradeAtomic(std::move(ready), prepared, std::move(preparedTiles));
             return;
         }
         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"complete cooperative upload generation=" +
@@ -37919,11 +38206,13 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CommitZoomDetailUpgradeAtomic(std::unique_ptr<AsyncLoadResult> result,
-        ID2D1Bitmap* preparedBitmap = nullptr) {
+        ID2D1Bitmap* preparedBitmap = nullptr, D2dTiledPresentation preparedTiles = {}) {
         Microsoft::WRL::ComPtr<ID2D1Bitmap> prepared;
         prepared.Attach(preparedBitmap);
         if (!result || !result->image) return false;
-        if (prepared && (prepared->GetPixelSize().width != result->image->width ||
+        const bool tiled = preparedTiles.Valid();
+        if (tiled && (!prepared || !preparedTiles.Matches(result->image.get()))) return false;
+        if (prepared && !tiled && (prepared->GetPixelSize().width != result->image->width ||
                 prepared->GetPixelSize().height != result->image->height)) return false;
         const uint64_t currentGeneration = imageLoad_.CurrentGeneration();
         const bool upgradingFromDraft = currentImage_ && currentImage_->progressiveDraft;
@@ -37957,11 +38246,14 @@ void RefreshUiFeedbackTicker() {
 
         const bool synchronousQualityTest = ControlledGuiValidationMode() &&
             GetEnvironmentVariableW(L"QIEWER_TEST_SYNC_QUALITY_UPLOAD", nullptr, 0u) != 0u;
+        const bool needsTiles = !prepared && !result->image->IsAnimated() &&
+            RequiresTiledD2dPresentation(*result->image);
+        const bool largeQuality = static_cast<std::uint64_t>(result->image->width) * result->image->height * 4ull >=
+            32ull * 1024ull * 1024ull;
         const bool cooperativeQuality = !prepared && !synchronousQualityTest && result->stableCommitApproved &&
-            static_cast<std::uint64_t>(result->image->width) * result->image->height * 4ull >=
-                32ull * 1024ull * 1024ull && ShouldUseCooperativePresentation(result->image);
-        if (!prepared && static_cast<std::uint64_t>(result->image->width) * result->image->height * 4ull >=
-                32ull * 1024ull * 1024ull) {
+            (needsTiles ? CooperativePresentationContextCurrent() :
+                largeQuality && ShouldUseCooperativePresentation(result->image));
+        if (!prepared && (largeQuality || needsTiles)) {
             fasticc::AppendDiagnosticLogVerbose(L"QUALITY_UPLOAD_ADMIT",
                 L"qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) +
                 L" qpc_hz=" + std::to_wstring(qpcFrequency_.QuadPart) +
@@ -38019,6 +38311,13 @@ void RefreshUiFeedbackTicker() {
         const bool animatedReplacement = result->image->IsAnimated();
         ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
+        if (tiled) {
+            normalTiledPresentation_ = std::move(preparedTiles);
+            fasticc::AppendDiagnosticLogVerbose(L"TILED_PRESENT",
+                L"prepared " + std::to_wstring(result->image->width) + L"x" + std::to_wstring(result->image->height) +
+                L" max=" + std::to_wstring(normalTiledPresentation_.maximumBitmapSize) +
+                L" tiles=" + std::to_wstring(normalTiledPresentation_.resources.size()) + L" reason=quality");
+        }
         currentBitmapPayload_ = result->image;
         currentImage_ = result->image;
         currentImageMatchesSource_ = true;
@@ -38039,7 +38338,7 @@ void RefreshUiFeedbackTicker() {
             committedRoute.route == qiewer::integration::BrowseRoute::QiewerRaster;
         if (cacheOrdinaryRaster) {
             StoreCachedImage(result->path, result->image, &result->identity);
-            (void)CacheNormalGpuBitmap(result->path, result->image, &result->identity);
+            if (!tiled) (void)CacheNormalGpuBitmap(result->path, result->image, &result->identity);
         } else if (animatedReplacement &&
                    committedRoute.route == qiewer::integration::BrowseRoute::QiewerRaster) {
             // The stable quality commit returns without the ordinary foreground
@@ -43085,6 +43384,179 @@ void RefreshUiFeedbackTicker() {
         LoadCurrent(false, true, false, true);
     }
 
+    struct CmykProofRequest {
+        std::wstring path;
+        std::wstring monitorProfile;
+        FileIdentityRecord identity;
+        std::uint64_t generation = 0;
+        std::uint64_t contentRevision = 0;
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> finished{false};
+        std::shared_ptr<DecodedImage> image;
+        bool deferred = false;
+    };
+
+    bool CanSwitchCmykProof() const {
+        return workspaceMode_ == WorkspaceMode::Normal && currentImageMatchesSource_ &&
+            currentImage_ && currentImage_->sourceCmyk && !currentImage_->animationSource &&
+            displayedSourceIdentity_.valid && !dirty_ && !blackWhitePreview_ &&
+            !toolbarRotationAutoSave_.active && !IsCompareVisualMode() && !SequenceActive() &&
+            !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode() &&
+            !pdfRuntime_.DocumentActive() && editWorkspaceRuntime_.Recipe().Empty();
+    }
+
+    bool CanSwitchImageFormatBadge() const {
+        return CanSwitchCmykProof() || CanSwitchRawJpegGroupMember();
+    }
+
+    bool CmykProofIsCurrent(const CmykProofRequest& request) const {
+        return CanSwitchCmykProof() && request.generation == imageLoad_.CurrentGeneration() &&
+            request.contentRevision == contentMutationRevision_ &&
+            request.monitorProfile == monitorProfilePath_ &&
+            SamePath(request.path, displayedSourceIdentityPath_) &&
+            SameFileIdentity(request.identity, displayedSourceIdentity_);
+    }
+
+    void RetireStaleCmykProof() {
+        if (cmykProof_ && !CmykProofIsCurrent(*cmykProof_)) {
+            if (cmykProofVisibleGeneration_ == cmykProof_->generation) cmykProofVisibleGeneration_ = 0;
+            cmykProof_.reset();
+            cmykProofBitmap_.Reset();
+        }
+    }
+
+    void UploadCmykProofBitmap() {
+        if (cmykProof_ && cmykProof_->image && !cmykProofBitmap_ && renderTarget_) {
+            if (FAILED(CreateBitmapForImage(cmykProof_->image, cmykProofBitmap_.GetAddressOf())))
+                cmykProof_->image.reset();
+        }
+    }
+
+    ID2D1Bitmap* CmykProofBitmap() {
+        if (!cmykProof_ || cmykProofVisibleGeneration_ != cmykProof_->generation) return nullptr;
+        UploadCmykProofBitmap();
+        return cmykProofBitmap_.Get();
+    }
+
+    void MaybeWarmCmykProof() {
+        RetireStaleCmykProof();
+        if (cmykProof_ || cmykProofPending_ || !CanSwitchCmykProof() ||
+            fileDetailsHidden_ || firstDrawPending_ || windowMinimized_ ||
+            navigationState_.fast || navigationHeldKey_ != 0 || navigationTapSettlePending_ ||
+            imageLoad_.IsForegroundActive() || imageCache_.IsViewportPrefetchPaused() ||
+            !NativeDecodeAdmissionAvailable(displayedSourceIdentityPath_, currentImage_)) return;
+        StartCmykProof(false);
+    }
+
+    void DrainCmykProof() {
+        if (!cmykProofPending_) return;
+        auto& request = *cmykProofPending_;
+        if (!CmykProofIsCurrent(request)) request.cancelled.store(true, std::memory_order_relaxed);
+        if (!request.finished.load(std::memory_order_acquire)) return;
+        auto completed = std::move(cmykProofPending_);
+        if (completed->cancelled.load(std::memory_order_relaxed)) {
+            if (cmykProofVisibleGeneration_ == completed->generation) cmykProofVisibleGeneration_ = 0;
+            if (cmykProofVisibleGeneration_ == imageLoad_.CurrentGeneration() && CanSwitchCmykProof())
+                StartCmykProof(true);
+            else MaybeWarmCmykProof();
+            return;
+        }
+        cmykProof_ = std::move(completed);
+        const bool visible = cmykProofVisibleGeneration_ == cmykProof_->generation;
+        if (visible && cmykProof_->deferred) {
+            cmykProof_.reset();
+            StartCmykProof(true);
+            return;
+        }
+        UploadCmykProofBitmap();
+        if (cmykProofBitmap_ && fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(L"CMYK_PROOF_READY",
+                L"visible=" + std::to_wstring(visible ? 1u : 0u) + L" path=" + cmykProof_->path);
+        }
+        if (visible) {
+            if (!cmykProofBitmap_) {
+                cmykProofVisibleGeneration_ = 0;
+                ShowToast(L"无法显示 CMYK 预览");
+            }
+            InvalidateImagePresentation();
+        }
+    }
+
+    void SwitchCmykProof() {
+        RetireStaleCmykProof();
+        const auto generation = imageLoad_.CurrentGeneration();
+        if (cmykProofVisibleGeneration_ == generation) {
+            cmykProofVisibleGeneration_ = 0;
+            InvalidateImagePresentation();
+            return;
+        }
+        cmykProofVisibleGeneration_ = generation;
+        if (CmykProofBitmap()) {
+            InvalidateImagePresentation();
+            return;
+        }
+        if (cmykProofPending_) return;
+        cmykProof_.reset();
+        StartCmykProof(true);
+    }
+
+    void StartCmykProof(bool interactive) {
+        const auto failedToStart = [this, interactive] {
+            if (interactive) {
+                cmykProofVisibleGeneration_ = 0;
+                ShowToast(L"无法启动 CMYK 预览");
+            }
+        };
+        if (!renderTarget_ || !ArmOwnerCompletionTimer()) { failedToStart(); return; }
+        const UINT maximumEdge = (std::min)(4096u, renderTarget_->GetMaximumBitmapSize());
+        if (!maximumEdge) { failedToStart(); return; }
+        try {
+            auto request = std::make_shared<CmykProofRequest>();
+            request->path = displayedSourceIdentityPath_;
+            request->monitorProfile = monitorProfilePath_;
+            request->identity = displayedSourceIdentity_;
+            request->generation = imageLoad_.CurrentGeneration();
+            request->contentRevision = contentMutationRevision_;
+            const HWND owner = hwnd_;
+            ReapAuxiliaryThreads();
+            auxiliaryThreads_.emplace_back([this, owner, request, maximumEdge, interactive] {
+                fasticc::ScopedTaskPriority priority(interactive
+                    ? fasticc::TaskPriority::Interactive : fasticc::TaskPriority::Background);
+                const auto cancelled = [this, &request] {
+                    return shuttingDown_.load(std::memory_order_relaxed) ||
+                        request->cancelled.load(std::memory_order_relaxed) ||
+                        request->generation != imageLoad_.CurrentGeneration();
+                };
+                const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                if (SUCCEEDED(com)) {
+                    try {
+                        Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+                        if (!cancelled() && SameFileIdentity(request->identity, QueryFileIdentity(request->path)) &&
+                            SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf())))) {
+                            request->deferred = !interactive && PathologicalProgressiveCmykJpeg(request->path);
+                            if (!request->deferred) {
+                                std::shared_ptr<DecodedImage> image;
+                                if (SUCCEEDED(DecodeCmykProof(factory.Get(), request->path, maximumEdge,
+                                        request->monitorProfile, image, cancelled)) &&
+                                    !cancelled() && SameFileIdentity(request->identity, QueryFileIdentity(request->path))) {
+                                    request->image = std::move(image);
+                                }
+                            }
+                        }
+                    } catch (...) {}
+                    CoUninitialize();
+                }
+                request->finished.store(true, std::memory_order_release);
+                if (!shuttingDown_.load(std::memory_order_relaxed))
+                    PostMessageW(owner, kMessageCmykProofReady, 0, 0);
+            });
+            cmykProofPending_ = std::move(request);
+        } catch (...) {
+            failedToStart();
+        }
+    }
+
     bool CanSwitchRawJpegGroupMember() const {
         return RawJpegGroupNavigationActive() && currentImageMatchesSource_ &&
             !IsCompareVisualMode() && !SequenceActive() && !IsChromaMode() &&
@@ -46577,7 +47049,6 @@ void RefreshUiFeedbackTicker() {
 
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
-        if (HandleCurrentImageInfoClick(x, y)) return;
         if (HandleRunningImagePanelLeftButtonDown(x, y)) return;
         if (HandleTemporaryGroupLeftButtonDown(x, y)) return;
         if (ToolbarPanelContainsPoint(x, y)) return;
@@ -46778,7 +47249,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleMouseMove(int x, int y, WPARAM /*keyState*/) {
-        const bool formatHovered = CanSwitchRawJpegGroupMember() &&
+        const bool formatHovered = CanSwitchImageFormatBadge() &&
             IsPointInsideRect(currentImageFormatBadgeRect_, static_cast<float>(x), static_cast<float>(y));
         if (formatHovered != rawJpegFormatButtonHovered_) {
             rawJpegFormatButtonHovered_ = formatHovered;
@@ -53428,19 +53899,69 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
-    std::wstring ExistingNeighborForPath(const std::wstring& deletingPath) const {
-        if (files_.empty()) return {};
-        std::size_t index = 0u;
-        for (; index < files_.size(); ++index) if (SamePath(files_[index], deletingPath)) break;
-        for (std::size_t step = 1u; step <= files_.size(); ++step) {
-            if (index + step < files_.size() && !SamePath(files_[index + step], deletingPath)) {
-                return files_[index + step];
-            }
-            if (index >= step && !SamePath(files_[index - step], deletingPath)) {
-                return files_[index - step];
-            }
+    std::optional<std::size_t> ImageIndexAfterDeletion(const std::vector<std::wstring>& candidates,
+        const std::wstring& deletedPath, const std::wstring& preferredPath) const {
+        const auto deletedKey = LogicalCacheKey(deletedPath);
+        const auto preferredKey = LogicalCacheKey(preferredPath);
+        std::optional<std::size_t> firstImage;
+        for (std::size_t index = 0u; index < candidates.size(); ++index) {
+            const auto& candidate = candidates[index];
+            if (BrowseContentKindForPath(candidate) != BrowseContentKind::Image2D) continue;
+            const auto key = LogicalCacheKey(candidate);
+            if (key == deletedKey) continue;
+            if (key == preferredKey) return index;
+            if (!firstImage) firstImage = index;
         }
-        return {};
+        return firstImage;
+    }
+
+    std::wstring ExistingNeighborForPath(const std::wstring& deletingPath,
+                                         const std::vector<std::wstring>& deletingMembers) const {
+        const auto eligible = [&](const std::wstring& path) {
+            return BrowseContentKindForPath(path) == BrowseContentKind::Image2D &&
+                std::find(deletingMembers.begin(), deletingMembers.end(), path) == deletingMembers.end();
+        };
+        const auto deletingKey = LogicalCacheKey(deletingPath);
+        const auto origin = std::find_if(files_.begin(), files_.end(), [&](const auto& path) {
+            return LogicalCacheKey(path) == deletingKey;
+        });
+        if (origin != files_.end()) {
+            const auto next = std::find_if(std::next(origin), files_.end(), eligible);
+            if (next != files_.end()) return *next;
+        }
+        const auto previous = std::find_if(std::make_reverse_iterator(origin), files_.rend(), eligible);
+        return previous == files_.rend() ? std::wstring{} : *previous;
+    }
+
+    void RefreshFolderAfterImageDeletion(const DeletePhotoAsyncResult& result) {
+        BeginDeleteReplacement(result.displayPath, result.deleteDirection);
+        if (folderBrowse_.HasExplicitInputSource()) {
+            files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const auto& path) {
+                return std::find(result.paths.begin(), result.paths.end(), path) != result.paths.end();
+            }), files_.end());
+            if (files_.empty()) folderBrowse_.ClearExplicitInputSource();
+            else folderBrowse_.InstallExplicitInputSource(files_);
+            RebuildNavigationIndex();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            sequenceSession_.ResetCandidateFlags(files_.size());
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            PruneThumbnailInputSelection();
+            const auto replacement = ImageIndexAfterDeletion(files_, result.displayPath, result.neighbor);
+            currentIndex_ = replacement.value_or(files_.size());
+            if (!replacement) {
+                deleteVisualState_ = DeleteVisualState::NoReplacement;
+                StartDeleteExitAnimation(true);
+            }
+            ResetEditSession();
+            LoadCurrent();
+            return;
+        }
+        const std::wstring& scanTarget = result.neighbor.empty() ? result.displayPath : result.neighbor;
+        folderBrowse_.SetPendingFolderPath(scanTarget);
+        folderBrowse_.SetFolderRefreshInProgress(true);
+        const auto generation = folderBrowse_.NextScanGeneration();
+        BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, generation, L"正在刷新文件夹…");
+        QueueFolderScan(scanTarget, generation, false, true);
     }
 
     bool DeletePhotoAsset(
@@ -53593,7 +54114,7 @@ void RefreshUiFeedbackTicker() {
         // thread. Independent checkpoint copies keep slow RAW/network preparation
         // off the window thread while preserving original bytes; no hardlink
         // shortcut changes recovery ownership.
-        const std::wstring neighbor = splitExport ? splitExport->outputs.front() : ExistingNeighborForPath(displayPath);
+        const std::wstring neighbor = splitExport ? splitExport->outputs.front() : ExistingNeighborForPath(displayPath, paths);
         const auto splitRemoval = splitExport ? std::make_shared<SplitExportAsyncResult>(*splitExport) : nullptr;
         int deleteDirection = 1;
         if (!neighbor.empty()) {
@@ -53841,7 +54362,11 @@ void RefreshUiFeedbackTicker() {
         // delete must not make an unchanged display appear deleted.
         const bool displayWasRecycled = std::find(
             result->paths.begin(), result->paths.end(), result->displayPath) != result->paths.end();
-        result->deletingCurrentNormalPhoto = result->deletingCurrentNormalPhoto && displayWasRecycled;
+        const bool originalNormalViewMoved = result->deletingCurrentNormalPhoto &&
+            (workspaceMode_ != WorkspaceMode::Normal ||
+             LogicalCacheKey(CurrentSourcePath()) != LogicalCacheKey(result->displayPath));
+        result->deletingCurrentNormalPhoto = result->deletingCurrentNormalPhoto &&
+            displayWasRecycled && !originalNormalViewMoved;
         if (result->splitSourceRemoval && result->success && displayWasRecycled)
             result->undoRecord.sessionUndoOnly = AcceptSplitUndoForClose(result->undoRecord, result->splitOutputVersions);
         else if (!result->splitSourceRemoval && result->success)
@@ -53896,14 +54421,7 @@ void RefreshUiFeedbackTicker() {
                 LayoutToolbarButtons();
                 UpdateToolbarState();
                 UpdateTitle();
-                const std::wstring scanTarget = result->neighbor.empty()
-                    ? result->displayPath : result->neighbor;
-                folderBrowse_.SetPendingFolderPath(scanTarget);
-                folderBrowse_.SetFolderRefreshInProgress(true);
-                const std::uint64_t refreshGen = folderBrowse_.NextScanGeneration();
-                BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, refreshGen, L"正在刷新文件夹…");
-                QueueFolderScan(
-                    scanTarget, refreshGen, !result->neighbor.empty(), true);
+                RefreshFolderAfterImageDeletion(*result);
                 InvalidateImageViewport();
                 return;
             }
@@ -53914,20 +54432,13 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (result->deletingCurrentNormalPhoto) {
-            BeginDeleteReplacement(result->displayPath, result->deleteDirection);
-            const std::wstring scanTarget = result->neighbor.empty()
-                ? result->displayPath : result->neighbor;
-            folderBrowse_.SetPendingFolderPath(scanTarget);
-            folderBrowse_.SetFolderRefreshInProgress(true);
-            const std::uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
-            BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, scanGeneration, L"正在刷新文件夹…");
-            QueueFolderScan(scanTarget, scanGeneration, !result->neighbor.empty(), true);
+            RefreshFolderAfterImageDeletion(*result);
             UpdateToolbarState();
             InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (result->fromThumbnailSelection) {
             UpdateToolbarState();
             InvalidateImageViewport();
-        } else if (displayWasRecycled && !result->neighbor.empty()) {
+        } else if (!originalNormalViewMoved && displayWasRecycled && !result->neighbor.empty()) {
             folderBrowse_.SetPendingFolderPath(result->neighbor);
             QueueFolderScan(result->neighbor, folderBrowse_.NextScanGeneration());
         }
@@ -60301,6 +60812,7 @@ void RefreshUiFeedbackTicker() {
 
     bool OwnerCompletionTransportActive() const noexcept {
         return pdfCompletionProducersInFlight_.load(std::memory_order_acquire) != 0u ||
+            cmykProofPending_ ||
             temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
             pdfRuntime_.PageBusy() || pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() ||
             pdfRuntime_.ThumbnailBatchBusy() || pdfRuntime_.SearchBusy() ||
@@ -60350,6 +60862,7 @@ void RefreshUiFeedbackTicker() {
         }
         DrainSplitCompletions(false);
         DrainEditorDetectionCompletions(false);
+        DrainCmykProof();
         while (auto result = temporaryGroupExportMailbox_.TakeOldest())
             HandleTemporaryGroupExportReady(result.release());
         if (temporaryGroupExportTerminalFailure_.exchange(false, std::memory_order_acq_rel)) {
@@ -64333,7 +64846,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (cooperativeCurrent) {
-            if (pendingForeground_.uploadedRows >= pendingForeground_.totalRows) {
+            if (PendingForegroundUploadComplete()) {
                 stableFullResolutionViewSnapshot_ = {};
                 stableFullResolutionCommitDeadline_ = 0u;
                 FinalizeCooperativeForegroundPresentation();
@@ -66403,9 +66916,12 @@ private:
         std::shared_ptr<DecodedImage> image;
         std::shared_ptr<DecodedImage> baselineImage;
         ID2D1Bitmap* stagingBitmap = nullptr;
+        D2dTiledPresentation stagingTiles;
+        std::vector<fasticc::TiledPresentationTile> tileLayout;
         UINT totalRows = 0;
         UINT uploadedRows = 0;
         UINT sliceRows = 0;
+        bool waitingForStableView = false;
         bool pendingDefaultView = false;
         // Same-source quality uses this existing presentation slot without
         // acquiring a new lane, generation, or foreground load lease.
@@ -66426,10 +66942,12 @@ private:
     std::uint64_t currentSourceFileSize_ = 0u;
     bool currentSourceFileSizeKnown_ = false;
     FILETIME currentSourceLastWrite_{};
+    FILETIME currentSourceCreationTime_{};
     bool currentSourceLastWriteKnown_ = false;
     std::wstring lastMetadataHudText_;
     std::wstring lastMetadataHudFormat_;
     bool currentImageInfoExpanded_ = false;
+    bool imageInfoConsumedLeftDown_ = false;
     bool fileDetailsHidden_ = false;
     bool fileDetailsToggleKeyDown_ = false;
     bool currentImageInfoExpansionAnimating_ = false;
@@ -67460,6 +67978,10 @@ private:
     std::optional<std::size_t> runningImagePanelHoverIndex_;
     int runningImagePanelHoverAction_ = 0;
     std::vector<RunningImageWindowSnapshot> runningImagePanelWindows_;
+    std::shared_ptr<CmykProofRequest> cmykProofPending_;
+    std::shared_ptr<CmykProofRequest> cmykProof_;
+    std::uint64_t cmykProofVisibleGeneration_ = 0u;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> cmykProofBitmap_;
     fasticc::UiPayloadMailbox<RunningImagePanelAsyncResult> runningImagePanelMailbox_;
     bool runningImagePanelDrainInProgress_ = false;
     std::uint64_t runningImagePanelBitmapUploads_ = 0u; // observation only

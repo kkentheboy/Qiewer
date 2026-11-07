@@ -59,6 +59,7 @@ VersionInfoProductName={#MyAppName}
 VersionInfoDescription=Qiewer 图片查看器
 VersionInfoCopyright=Copyright (C) 2026 Qiewer
 ChangesAssociations=yes
+SetupLogging=yes
 ; Only Qiewer processes may be closed by Restart Manager.
 ; Explorer may keep old shell-extension DLLs loaded. The installer uses a content-hashed
 ; side-by-side DLL name, so upgrades never overwrite a mapped Explorer module.
@@ -66,7 +67,7 @@ CloseApplications=yes
 CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerModelPreviewHost.exe,QiewerModelWorker.exe,QiewerPdfWorker.exe,QiewerShellDropHost.exe
 RestartApplications=no
 RestartIfNeededByRun=no
-DisableFinishedPage=yes
+DisableFinishedPage=no
 
 [Files]
 Source: "{#PackageStageDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -100,6 +101,7 @@ Source: "{#PackageStageDir}\QiewerModelWorker.exe"; DestDir: "{app}"; Flags: ign
 Source: "{#PackageStageDir}\QiewerPdfWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerShellDropHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qiewer-shell-user-cleanup.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
+Source: "qiewer-registry-key.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "_package_stage\qiewer-owned-registry-values.json"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-associations.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
@@ -112,6 +114,10 @@ Source: "..\third_party\PS-SFTA\LICENSE"; DestDir: "{app}\association"; DestName
 WizardSelectTasks=选择关联格式
 SelectTasksDesc=勾选的格式将把 Qiewer 设为默认打开程序；未勾选格式保持不变。
 SelectTasksLabel2=
+FinishedHeadingLabel=安装完成
+FinishedLabelNoIcons=Qiewer 已安装到你的电脑。
+ClickFinish=点击“完成”关闭安装向导。
+ButtonFinish=完成(&F)
 
 [Tasks]
 Name: "associate_jpg"; Description: "JPG / JPEG（含 JPE、JFIF）";
@@ -1031,19 +1037,26 @@ begin
     ' -HandlerKey "HKLM:\' + HandlerKey + '"' +
     ' -ExpectedClsid "' + ExpectedClsid + '"';
   ResultCode := -1;
-  Executed := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Executed := False;
+  try
+    Executed := ExecAndLogOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Parameters, ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, nil);
+  except
+    Log('[ERROR] Could not capture model thumbnail helper output: ' + GetExceptionMessage);
+  end;
   Result := Executed and (ResultCode = 0);
   if not Result then
     Log('[ERROR] model thumbnail provider ' + Mode + ' failed; Exec=' +
-      IntToStr(Ord(Executed)) + '; ResultCode=' + IntToStr(ResultCode));
+      IntToStr(Ord(Executed)) + '; ResultCode=' + IntToStr(ResultCode) +
+      '; HandlerKey=' + HandlerKey + '; BackupKey=' + BackupKey);
 end;
 
 procedure BackupAndBindModelThumbnailKey(const BackupKey: String; const HandlerKey: String);
 begin
   if not RunModelThumbnailAction('ModelBind', BackupKey, HandlerKey,
       ModelThumbnailClsidName) then begin
-    MsgBox('3D 模型缩略图绑定失败，安装已停止。', mbError, MB_OK);
+    MsgBox('3D 模型缩略图绑定失败，安装已停止。' + #13#10 +
+      HandlerKey + #13#10 + '安装日志：' + ExpandConstant('{log}'), mbError, MB_OK);
     Abort;
   end;
 end;
@@ -1163,20 +1176,9 @@ begin
   RestoreOneModelThumbnailBinding('.gltf', GltfProgIdName);
 end;
 
-function RunFormalRegistryCleanup(const Mode: String): Boolean; forward;
-
-function RemoveQiewerCapabilityFileAssociations: Boolean;
-begin
-  // Names/targets are derived from RegisterCapability calls in this installer.
-  // Unknown names must survive even when their data happens to match Qiewer.
-  Result := RunFormalRegistryCleanup('CapabilitiesCleanup');
-end;
-
 procedure ConfigureSelectedCapabilities;
 begin
-  // Register selected format capabilities and file associations.
-  if not RemoveQiewerCapabilityFileAssociations then
-    Log('[WARNING] Existing Qiewer capability values could not all be cleaned safely.');
+  // Add the selected format capabilities without removing earlier registrations.
   RegisterModelThumbnailBindings;
 
   if CommonTaskChecks[0].Checked then begin
@@ -1965,7 +1967,7 @@ begin
     RegWriteStringValue(HKCU,
       'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
       ExpandConstant('{app}\{#MyAppExeName}.FriendlyAppName'), 'Qiewer');
-    SetInstallProgressStatus('安装完成', '正在准备就绪', 100);
+    SetInstallProgressStatus('安装完成', '即将显示完成页', 100);
   end;
 end;
 

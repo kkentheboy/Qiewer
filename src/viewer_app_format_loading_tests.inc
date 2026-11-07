@@ -1000,6 +1000,10 @@ int RunControlledNativeNavigationTests() {
         const auto generation = imageLoad_.CurrentGeneration();
         const auto foregroundOwner = imageLoad_.ForegroundPresentationOwnerTicket();
         fitMode_ = false; actualZoom_ = 1.0f; zoomTarget_ = actualZoom_;
+        const bool tiled = RequiresTiledD2dPresentation(*native);
+        const auto uploadProgress = [&]() -> std::size_t {
+            return tiled ? pendingForeground_.stagingTiles.resources.size() : pendingForeground_.uploadedRows;
+        };
         const auto makeQuality = [&]() {
             auto result = std::make_unique<AsyncLoadResult>();
             result->path = path; result->generation = generation;
@@ -1018,6 +1022,8 @@ int RunControlledNativeNavigationTests() {
             KillTimer(hwnd_, kCooperativePresentationTimerId);
             check(started && pendingForeground_.qualityResult && pendingForeground_.stagingBitmap,
                 L"quality enters the existing cooperative presentation slot");
+            check(tiled == !pendingForeground_.tileLayout.empty(),
+                L"quality staging chooses rows or tiles for the active texture limit");
             check(bitmap_ == oldBitmap && currentImage_ == oldImage &&
                 imageLoad_.CurrentGeneration() == generation &&
                 imageLoad_.ForegroundPresentationOwnerTicket() == foregroundOwner,
@@ -1025,15 +1031,16 @@ int RunControlledNativeNavigationTests() {
             return started && pendingForeground_.qualityResult;
         };
         if (!beginQuality()) return failures + 1;
-        const auto row = pendingForeground_.uploadedRows;
+        const auto progress = uploadProgress();
         StepCooperativeForegroundPresentation();
-        check(pendingForeground_.uploadedRows > row && bitmap_ == oldBitmap,
+        check(uploadProgress() > progress && bitmap_ == oldBitmap,
             L"a real GPU slice advances without publishing a partial frame");
         CancelPendingFullResolutionCommit();
         check(!pendingForeground_.active && bitmap_ == oldBitmap,
             L"cancellation releases staging and retains the complete frame");
 
         if (!beginQuality()) return failures + 1;
+        StepCooperativeForegroundPresentation();
         controlledCooperativeUploadFailure_ = true;
         StepCooperativeForegroundPresentation();
         controlledCooperativeUploadFailure_ = false;
@@ -1079,10 +1086,10 @@ int RunControlledNativeNavigationTests() {
             MAKELPARAM(anchor.x, anchor.y));
         check(zoomAnimating_ && pendingForeground_.qualityResult && bitmap_ == oldBitmap,
             L"real wheel input is admitted while quality pixels are being uploaded");
-        const auto wheelRows = pendingForeground_.uploadedRows;
+        const auto wheelProgress = uploadProgress();
         StepCooperativeForegroundPresentation();
-        check(pendingForeground_.qualityResult &&
-            pendingForeground_.uploadedRows == wheelRows && bitmap_ == oldBitmap,
+        check(pendingForeground_.qualityResult && pendingForeground_.waitingForStableView &&
+            uploadProgress() == wheelProgress && bitmap_ == oldBitmap,
             L"wheel interaction pauses GPU quality copies as well as publication");
         check(waitFor([&]() { return !zoomAnimating_; }, 3000u),
             L"the production wheel animation completes");
@@ -1090,13 +1097,13 @@ int RunControlledNativeNavigationTests() {
         // no scale delta exercises the real handler without extending animation.
         SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, 0), MAKELPARAM(anchor.x, anchor.y));
         const auto firstWheelAt = lastWheelInteractionTime_;
-        const auto pausedRows = pendingForeground_.uploadedRows;
+        const auto pausedProgress = uploadProgress();
         check(!zoomAnimating_ && WheelInteractionActive() && FullResolutionCommitInteractionActive(),
             L"wheel leeway remains active after damping stops");
         check(waitFor([&]() { return GetTickCount64() - firstWheelAt >= 250u; }, 1000u),
             L"wheel detents can be separated by more than the old 200ms window");
         SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, 0), MAKELPARAM(anchor.x, anchor.y));
-        check(lastWheelInteractionTime_ > firstWheelAt && pendingForeground_.uploadedRows == pausedRows &&
+        check(lastWheelInteractionTime_ > firstWheelAt && uploadProgress() == pausedProgress &&
             bitmap_ == oldBitmap, L"a following detent extends leeway without uploading between detents");
         const auto beforeCommit = DestinationRect();
         const auto beforeAnchor = zoomAnchorImage_;
@@ -1112,9 +1119,20 @@ int RunControlledNativeNavigationTests() {
         TryCommitPendingFullResolutionIfStable();
         check(bitmap_ == oldBitmap && pendingForeground_.qualityResult,
             L"the full 400ms stable window is retained after the last interaction");
+        check(waitFor([&]() {
+            return !pendingForeground_.qualityResult ||
+                (!pendingForeground_.waitingForStableView && uploadProgress() > pausedProgress);
+        }, 1600u) && GetTickCount64() - settled >= 400u,
+            L"cooperative uploads resume short cadence only after the stable window");
         check(waitFor([&]() { return !pendingForeground_.qualityResult; }, 3000u) &&
             currentImage_ == native && bitmap_ != oldBitmap && GetTickCount64() - settled >= 400u,
-            L"only the complete current bitmap is published after stable view qualification");
+            L"only the complete current presentation is published after stable view qualification");
+        if (tiled) {
+            GpuFrameEntry cached{};
+            check(normalTiledPresentation_.Matches(native.get()) &&
+                !imageCache_.PeekNativeGpuFrame(LogicalCacheKey(path), cached),
+                L"completed tiles own the Native presentation and their marker stays out of the GPU cache");
+        }
         const auto afterCommit = DestinationRect();
         // A bounded proxy rounds its integer height. Preserve width and centre
         // while the completed native frame supplies its exact source aspect.

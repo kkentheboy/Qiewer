@@ -29,6 +29,7 @@ struct FileIdentityRecord {
     LogicalPathKey logicalPathKey;
     std::uint64_t fileSize = 0u;
     FILETIME lastWrite{};
+    FILETIME creationTime{};
     DWORD volumeSerialNumber = 0u;
     std::uint64_t fileIndex = 0u;
     std::int64_t changeTime = 0;

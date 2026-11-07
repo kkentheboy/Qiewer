@@ -6,6 +6,10 @@
 
 namespace fasticc {
 
+// A cooperative quality upload includes a one-pixel gutter on each interior
+// edge. Keep a single PBGRA tile below the existing 8 MiB quality-copy limit.
+inline constexpr std::uint32_t kCooperativeQualityTileEdge = 1024u;
+
 struct TiledPresentationTile {
     // Logical full-image rectangle represented by this tile.
     std::uint32_t x = 0u;

@@ -56,6 +56,12 @@ def main() -> int:
         timer_result = gui.ULONG_PTR()
         if not gui.user32.SendMessageTimeoutW(hwnd, 0x8000 + 77, 1, 0, gui.SMTO_ABORTIFHUNG, 2000, ctypes.byref(timer_result)) or timer_result.value:
             raise AssertionError("draft/query/debounce state changed after the actual debounce interval")
+        delete_result = gui.ULONG_PTR()
+        if not gui.user32.SendMessageTimeoutW(
+            hwnd, 0x8000 + 77, 42, 0, gui.SMTO_ABORTIFHUNG, 5000, ctypes.byref(delete_result)
+        ) or delete_result.value:
+            raise AssertionError(f"post-delete folder refresh selected the wrong source: {delete_result.value}")
+        print("PASS post-delete refresh with image, missing neighbor, only PDF/3D, and explicit image order")
         if not gui.responsive(hwnd):
             raise AssertionError("window stopped responding after input suite")
         print(f"PASS production input suite; bounded window execution {time.monotonic() - started:.2f}s")

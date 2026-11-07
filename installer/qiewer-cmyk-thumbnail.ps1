@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'qiewer-registry-key.ps1')
 $Clsid = '{754A66FE-D13E-445B-BA7E-579086FF282B}'
 $PreviousQiewerClsids = @(
     '{D6F91A44-DE6E-4D70-B1D4-B4B80BF42711}',
@@ -67,8 +68,7 @@ function Get-DefaultRegistryValue([string]$Path) {
 
 function Set-DefaultRegistryValue([string]$Path, $Value,
     [Microsoft.Win32.RegistryValueKind]$Kind) {
-    New-Item -Path $Path -Force | Out-Null
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $Path -Create
     try {
         if ($null -eq $Value) { $Value = [byte[]]@() }
         $key.SetValue('', $Value, $Kind)
@@ -86,8 +86,7 @@ function Set-DefaultRegistryValue([string]$Path, $Value,
 }
 
 function Set-DefaultValue([string]$Path, [string]$Value) {
-    New-Item -Path $Path -Force | Out-Null
-    Set-Item -LiteralPath $Path -Value $Value
+    Set-DefaultRegistryValue $Path $Value ([Microsoft.Win32.RegistryValueKind]::String)
 }
 
 function Get-DirectHandlerPath([string]$Ext) {
@@ -112,7 +111,7 @@ function Save-HandlerBackup([string]$BackupKey, [string]$Prefix, [string]$Handle
     $previousName = 'Previous' + $Prefix + 'Clsid'
     $kindName = 'Previous' + $Prefix + 'Kind'
     $rawName = 'Previous' + $Prefix + 'Raw'
-    $backup = Get-Item -LiteralPath $BackupKey -ErrorAction Stop
+    $backup = Open-QiewerWritableRegistryKey $BackupKey
     try {
         if (@($backup.GetValueNames()) -contains $hadName) { return }
 
@@ -156,7 +155,7 @@ function Remove-QiewerDefaultAndPruneEmptyHandler([string]$HandlerPath,
     # The handler key is a shared container. Verify ownership and delete the
     # default through the same open handle, then verify it is gone. The
     # container itself is intentionally retained to avoid a prune race.
-    $key = Get-Item -LiteralPath $HandlerPath -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $HandlerPath
     try {
         if (@($key.GetValueNames()) -notcontains '') { return }
         $current = $key.GetValue('', $null,
@@ -174,7 +173,7 @@ function Remove-QiewerDefaultAndPruneEmptyHandler([string]$HandlerPath,
 function Remove-RegistryStringValueIfOwned([string]$Path, [string]$Name,
     [string]$Expected) {
     if ([string]::IsNullOrWhiteSpace($Expected) -or -not (Test-Path -LiteralPath $Path)) { return }
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $Path
     try {
         if (@($key.GetValueNames()) -notcontains $Name) { return }
         $kind = $key.GetValueKind($Name)
@@ -225,7 +224,7 @@ function Remove-QiewerRasterClassValues([string]$ClassKey, [string]$ExpectedDll,
 
 function Remove-KnownRegistryValues([string]$Path, [string[]]$Names) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
-    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    $key = Open-QiewerWritableRegistryKey $Path
     try {
         foreach ($name in $Names) {
             if (@($key.GetValueNames()) -contains $name) { $key.DeleteValue($name, $false) }
@@ -248,7 +247,6 @@ function Convert-ModelRegistryPath([string]$Path) {
 
 function Get-ModelBackupSchema([string]$Path) {
     $empty = [pscustomobject]@{
-        Exists = $false
         HasCaptured = $false
         HadPrevious = $false
         HasTyped = $false
@@ -271,16 +269,7 @@ function Get-ModelBackupSchema([string]$Path) {
                     throw "Malformed model backup '$Path': Captured is missing."
                 }
             }
-            return [pscustomobject]@{
-                Exists = $true
-                HasCaptured = $false
-                HadPrevious = $false
-                HasTyped = $false
-                HasLegacy = $false
-                Kind = $null
-                Raw = $null
-                Legacy = $null
-            }
+            return $empty
         }
 
         if ($key.GetValueKind('Captured') -ne
@@ -311,7 +300,6 @@ function Get-ModelBackupSchema([string]$Path) {
                 throw "Malformed model backup '$Path': no previous value may be stored when HadPrevious is 0."
             }
             return [pscustomobject]@{
-                Exists = $true
                 HasCaptured = $true
                 HadPrevious = $false
                 HasTyped = $false
@@ -372,7 +360,6 @@ function Get-ModelBackupSchema([string]$Path) {
         }
 
         return [pscustomobject]@{
-            Exists = $true
             HasCaptured = $true
             HadPrevious = $true
             HasTyped = $hasKind
@@ -395,11 +382,8 @@ function Invoke-ModelBind([string]$ModelBackupKey, [string]$ModelHandlerKey,
     }
 
     $schema = Get-ModelBackupSchema $backupPath
-    if (-not $schema.Exists) {
-        New-Item -Path $backupPath -Force | Out-Null
-    }
     if (-not $schema.HasCaptured) {
-        $backup = Get-Item -LiteralPath $backupPath -ErrorAction Stop
+        $backup = Open-QiewerWritableRegistryKey $backupPath -Create
         try {
             $current = Get-DefaultRegistryValue $handlerPath
             $hasPrevious = $null -ne $current
@@ -488,7 +472,7 @@ function Remove-QiewerInstallerState {
 function Ensure-Backup([string]$Ext) {
     $name = $Ext.TrimStart('.')
     $backupKey = Join-Path $BackupRoot $name
-    New-Item -Path $backupKey -Force | Out-Null
+    (Open-QiewerWritableRegistryKey $backupKey -Create).Close()
 
     # Migrate the v1.x backup schema. It stored only the SystemFileAssociations path.
     $legacy = Get-ItemProperty -LiteralPath $backupKey -ErrorAction SilentlyContinue
@@ -619,7 +603,7 @@ function Install-Provider {
         throw 'raster thumbnail provider registry verification failed.'
     }
 
-    New-Item -Path $StateRoot -Force | Out-Null
+    (Open-QiewerWritableRegistryKey $StateRoot -Create).Close()
     New-ItemProperty -LiteralPath $StateRoot -Name 'Installed' -Value 1 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -LiteralPath $StateRoot -Name 'ProviderVersion' -Value $ProviderVersion -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $StateRoot -Name 'ProviderClsid' -Value $Clsid -PropertyType String -Force | Out-Null

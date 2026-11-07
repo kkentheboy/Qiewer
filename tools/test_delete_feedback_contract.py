@@ -6,7 +6,7 @@ cm=(ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
 for token in ('enum class DeleteVisualState', 'AcceptedPulse', 'AwaitingDeleteResult', 'AwaitingReplacement',
               'NoReplacement', 'ExitAnimating', 'Completed', 'struct UiFlightMotion', 'Progress(', 'CurrentRect(',
               'CurrentScale(', 'CurrentOpacity(', 'Finished(', 'BeginDeleteAcceptedPulse(displayPath);',
-              'BeginDeleteReplacement(result->displayPath', 'StartDeleteExitAnimation(', 'DrawDeleteFeedbackOverlay();'):
+              'BeginDeleteReplacement(result.displayPath', 'StartDeleteExitAnimation(', 'DrawDeleteFeedbackOverlay();'):
     assert token in m, token
 assert 'deleteVisualActive_' not in m
 assert 'void ClearDeleteVisualStateResources() noexcept' in m
@@ -16,7 +16,8 @@ assert f.index('ShowCenteredMessageBox') < f.index('BeginDeleteAcceptedPulse(dis
 assert f.index('auxiliaryThreads_.emplace_back') < f.index('BeginDeleteAcceptedPulse(displayPath);')
 ready=m[m.index('void HandleDeletePhotoReady('):m.index('bool MovePathToRecycleBin(')]
 assert 'ResetDeleteVisualState();' in ready
-start=m.index('if (result->snapshot.files.empty())')
+assert 'RefreshFolderAfterImageDeletion(*result);' in ready
+start=m.index('if (result->snapshot.files.empty() || (replacingDeletedPhoto && !deleteReplacementIndex))')
 empty = m[start:m.index('files_ = std::move(result->snapshot.files);', start)]
 assert 'DeleteVisualState::NoReplacement' in empty
 assert 'StartDeleteExitAnimation(true)' in empty

@@ -26,10 +26,16 @@ function Get-ProductionFunction([string]$Path, [string]$Name) {
 # Extract only the production functions under test. Dot-sourcing these returned
 # blocks defines the functions without executing either script's top-level mode,
 # registry provider setup, Add-Type declarations, or external SFTA command.
-$getCurrentChoiceBlock = Get-ProductionFunction $associationScript 'Get-CurrentChoice'
+$associationAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $associationScript, [ref]$null, [ref]$null)
+foreach ($definition in $associationAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+}, $false)) {
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 $removeEmptyKeyBlock = Get-ProductionFunction $devSwitchScript 'Remove-EmptyDevRegistryKey'
 $restoreProgIdBlock = Get-ProductionFunction $devSwitchScript 'Restore-DevProgIdEntry'
-. $getCurrentChoiceBlock
 . $removeEmptyKeyBlock
 . $restoreProgIdBlock
 
@@ -215,6 +221,12 @@ function Set-ItemProperty {
     $key.Values[$Name] = $Value
 }
 
+function New-Item {
+    param([string]$Path, [switch]$Force)
+    Add-FakeOperation 'New-Item' $Path
+    Add-FakeTree $Path
+}
+
 function Remove-ItemProperty {
     [CmdletBinding()]
     param(
@@ -281,10 +293,50 @@ function Assert-NoRead([string]$Path, [string]$Message) {
 }
 
 $script:userChoiceRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+$script:backupRoot = 'HKCU:\Software\Qiewer\Installer\UserChoiceBackup'
+$script:reconcileStateValue = 'ReconciledDesiredChoices'
 $script:openCommand = 'C:\QiewerDev\Qiewer.exe "%1"'
 
 function Get-UserChoicePath([string]$Extension) {
     return (Join-Path (Join-Path $script:userChoiceRoot $Extension) 'UserChoice')
+}
+
+function Set-FTA([string]$ProgId, [string]$Extension, [switch]$NoRefresh) {
+    $path = Get-UserChoicePath $Extension
+    Add-FakeOperation 'Set-FTA' $path
+    Set-FakeValue $path 'ProgId' $ProgId
+}
+
+function Test-RawOnlyUpgradePreservesUncheckedAssociations {
+    Reset-FakeRegistry
+    $script:ImageExtensions = '.nef'
+    $jpgChoice = Get-UserChoicePath '.jpg'
+    $jpgClass = 'HKCU:\Software\Classes\.jpg'
+    $jpgBackup = Join-Path $script:backupRoot 'jpg'
+    $jpgLatest = Join-Path (Join-Path $script:userChoiceRoot '.jpg') 'UserChoiceLatest'
+    $devCommand = 'HKCU:\Software\Classes\Qiewer.Image\shell\open\command'
+    Add-FakeTree $jpgBackup
+    Set-FakeValue $jpgChoice 'ProgId' 'Qiewer.Image'
+    Set-FakeValue $jpgLatest 'ProgId' 'Qiewer.Image'
+    Set-FakeValue $jpgClass '(default)' 'Qiewer.Image'
+    Set-FakeValue $devCommand '(default)' $script:openCommand
+    Set-FakeValue $jpgBackup 'Present' 1
+    Set-FakeValue $jpgBackup 'ProgId' 'Prior.PhotoApp'
+    Set-FakeValue (Get-UserChoicePath '.nef') 'ProgId' 'Qiewer.Image'
+    Set-FakeValue 'HKCU:\Software\Classes\.nef' '(default)' 'Qiewer.Image'
+
+    Reconcile-ManagedAssociations
+    Assert-Equal (Get-FakeValue $jpgChoice 'ProgId') 'Qiewer.Image' 'RAW-only upgrade must preserve unchecked JPG UserChoice'
+    Assert-Equal (Get-FakeValue $jpgLatest 'ProgId') 'Qiewer.Image' 'Unchecked JPG compatibility choice must be retained'
+    Assert-Equal (Get-FakeValue $jpgClass '(default)') 'Qiewer.Image' 'Unchecked JPG class choice must be retained'
+    Assert-Equal (Get-FakeValue $jpgBackup 'ProgId') 'Prior.PhotoApp' 'The uninstall backup for unchecked JPG must be retained'
+    Assert-Equal (Get-FakeValue $devCommand '(default)') $script:openCommand 'Dev open command must be retained'
+    Assert-NoRead $jpgChoice 'Unselected extensions are outside the install transaction'
+
+    $script:ImageExtensions = ''
+    $script:FakeOperations.Clear()
+    Reconcile-ManagedAssociations
+    Assert-Equal $script:FakeOperations.Count 0 'An empty selection must leave all association state untouched'
 }
 
 function Test-F16GetCurrentChoice {
@@ -470,6 +522,7 @@ function Test-F18RestoreFailureRetainsBackupByTopLevelOrdering {
 }
 
 Test-F16GetCurrentChoice
+Test-RawOnlyUpgradePreservesUncheckedAssociations
 Test-F18ExternalCommandRetained
 Test-F18OriginalCommandRestored
 Test-F18OwnedDefaultRemovalAndKeyOwnership

@@ -137,10 +137,13 @@ helper 的原函数体与内存 registry backend；它不执行安装/卸载主�
 卸载先保留 command/DropTarget owner，确认仍属于当前安装包后逐值匹配，
 最后解除 owner 值；禁止使用表项的递归卸载 flag 删除共享容器。模型
 handler 的安装、恢复复用同一类型化备份 adapter，历史字符串备份可读。
+正式安装器的缩略图绑定和 owned-value 清理使用显式可写的注册表句柄。
+创建或重开键时保留现有值和子键，复用已有备份，并继续按原始类型写入和读回验证。
 
 Capabilities FileAssociations 的已知名称与目标同样从安装器现有
 `RegisterCapability` 调用派生；未知名称即使数据恰好指向 Qiewer 也保留，
-已知名称被第三方接管时也不能删除。安装重配与卸载共用这一逐值实现。
+已知名称被第三方接管时也不能删除。安装升级保留未勾选格式已有的
+Capabilities 值，卸载按上述逐值规则清理仍由 Qiewer 持有的值。
 
 Shared badge policy derives RAW participation from the format catalogue and is used
 by both providers. Anonymous raster streams retain content-classification fallback.
