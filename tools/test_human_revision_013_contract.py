@@ -2,6 +2,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8", errors="replace")
+EDIT = (ROOT / "src" / "viewer_app_edit.inc").read_text(encoding="utf-8")
 
 
 def require(token: str, label: str) -> None:
@@ -38,7 +39,11 @@ require("normalThumbnailRecursiveSearchPending_", "recursive no-result readiness
 # opaque white edit-control background rather than a short hollow-looking band.
 require("if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_)", "crop edit color routing")
 require("SetBkColor(dc, RGB(255, 255, 255));", "crop edit white background")
-require("place(entry.first, ox, oy, width, buttonSize);", "editor crop full-height edit geometry")
+require("place(control, left, top, right - left, bottom - top);", "editor native slots retain full layout height")
+require("placeInspectorControl(EditorControlForInspectorAction(action.id), action.bounds, action.visible)",
+        "editor crop edit slots are projected to native controls")
+assert "EditorInspectorActionId::CropWidth: return cropPixelWidthEdit_" in EDIT
+assert "EditorInspectorActionId::CropHeight: return cropPixelHeightEdit_" in EDIT
 require("place(cropPixelWidthEdit_, x, rowY, widths[wi], buttonSize);", "crop workspace width full-height geometry")
 require("place(cropPixelHeightEdit_, x, rowY, widths[wi], buttonSize);", "crop workspace height full-height geometry")
 

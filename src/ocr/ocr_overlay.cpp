@@ -13,6 +13,7 @@ namespace fasticc::ocr {
 namespace {
 
 constexpr wchar_t kPopupClassName[] = L"QiewerOcrOverlay";
+constexpr BYTE kPopupOpacity = 242;
 constexpr COLORREF kPopupTransparentColor = RGB(1, 2, 3);
 constexpr COLORREF kCardColor = RGB(255, 255, 255);
 constexpr COLORREF kTextColor = RGB(31, 35, 41);
@@ -20,6 +21,67 @@ constexpr COLORREF kCardBorderColor = RGB(211, 217, 224);
 constexpr COLORREF kScrollbarTrackColor = RGB(229, 232, 236);
 constexpr COLORREF kScrollbarThumbColor = RGB(151, 158, 167);
 constexpr COLORREF kScrollbarThumbHoverColor = RGB(119, 127, 137);
+
+BITMAPINFO CornerBitmapInfo(int extent) noexcept {
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = extent;
+    info.bmiHeader.biHeight = -extent;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    return info;
+}
+
+RECT CornerRect(const RECT& card, int extent, std::size_t corner) noexcept {
+    const LONG x = corner & 1u ? card.right - extent : card.left;
+    const LONG y = corner & 2u ? card.bottom - extent : card.top;
+    return {x, y, x + extent, y + extent};
+}
+
+constexpr std::uint32_t CornerPixel(COLORREF color) noexcept {
+    return ((color & 0xffu) << 16) | (color & 0xff00u) | ((color >> 16) & 0xffu);
+}
+
+constexpr int kCornerSamples = 4;
+constexpr int kCornerSampleArea = kCornerSamples * kCornerSamples;
+
+void PaintCornerPixels(int extent, float radius, float stroke, std::size_t corner,
+    std::uint32_t* body, std::uint32_t* fringe) noexcept {
+    const float innerRadius = std::max(0.0f, radius - stroke);
+    const auto color = [](int inside, int fill) {
+        const auto channel = [inside, fill](int shift) {
+            const auto fillValue = (CornerPixel(kCardColor) >> shift) & 0xffu;
+            const auto borderValue = (CornerPixel(kCardBorderColor) >> shift) & 0xffu;
+            return (fill * fillValue + (inside - fill) * borderValue + kCornerSampleArea / 2) / kCornerSampleArea;
+        };
+        return (channel(16) << 16) | (channel(8) << 8) | channel(0);
+    };
+    for (int row = 0; row < extent; ++row) {
+        const int y = corner & 2u ? extent - 1 - row : row;
+        for (int column = 0; column < extent; ++column) {
+            const int x = corner & 1u ? extent - 1 - column : column;
+            int inside = 0;
+            int fill = 0;
+            for (int sy = 0; sy < kCornerSamples; ++sy) {
+                for (int sx = 0; sx < kCornerSamples; ++sx) {
+                    const float dx = radius - (x + (sx + 0.5f) / kCornerSamples);
+                    const float dy = radius - (y + (sy + 0.5f) / kCornerSamples);
+                    const float distance = dx * dx + dy * dy;
+                    inside += distance <= radius * radius;
+                    fill += distance <= innerRadius * innerRadius;
+                }
+            }
+            const auto index = static_cast<std::size_t>(row) * extent + column;
+            const auto rgb = color(inside, fill);
+            // The native body uses the key at partially covered pixels.
+            // The layered fringe supplies their premultiplied color.
+            body[index] = inside == kCornerSampleArea ? rgb : CornerPixel(kPopupTransparentColor);
+            const auto alpha = static_cast<std::uint32_t>((inside * 255 + kCornerSampleArea / 2) / kCornerSampleArea);
+            fringe[index] = inside == kCornerSampleArea ? 0u : (alpha << 24) | rgb;
+        }
+    }
+}
 
 std::wstring LowercaseCopy(std::wstring text) {
     std::transform(text.begin(), text.end(), text.begin(), [](wchar_t ch) {
@@ -220,6 +282,7 @@ bool OcrOverlay::BeginWorkspace(HWND owner, HINSTANCE instance, const RECT& owne
 
 bool OcrOverlay::ShowResult(const std::wstring& text) {
     if (!owner_ || !IsWindow(owner_) || !instance_) return false;
+    ClearCornerArtwork();
     pending_ = false;
     searchNoMatch_ = false;
     if (popup_ && IsWindow(popup_)) DestroyWindow(popup_);
@@ -245,7 +308,7 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
         owner_, nullptr, instance_, this);
     if (!popup_) return false;
     SetLayeredWindowAttributes(
-        popup_, kPopupTransparentColor, 242, LWA_COLORKEY | LWA_ALPHA);
+        popup_, kPopupTransparentColor, kPopupOpacity, LWA_COLORKEY | LWA_ALPHA);
     edit_ = CreateWindowExW(
         documentMode_ ? WS_EX_CLIENTEDGE : 0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL |
@@ -331,6 +394,7 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
     ShowWindow(popup_, SW_SHOWNOACTIVATE);
     SetWindowPos(popup_, HWND_TOP, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateCornerArtwork();
     SetForegroundWindow(popup_);
     SetFocus(edit_);
     SendMessageW(edit_, EM_SETSEL, 0, 0);
@@ -348,6 +412,7 @@ void OcrOverlay::UpdateStatus(const std::wstring& status) {
 }
 
 void OcrOverlay::Close() {
+    ClearCornerArtwork();
     HWND popup = popup_;
     popup_ = nullptr;
     edit_ = nullptr;
@@ -504,6 +569,7 @@ void OcrOverlay::LayoutChildren() {
     SetWindowPos(popup_, HWND_TOP, origin.x, origin.y, width, height, SWP_NOACTIVATE);
     if (documentMode_) {
         LayoutDocumentChildren();
+        UpdateCornerArtwork();
         return;
     }
 
@@ -703,6 +769,158 @@ void OcrOverlay::LayoutChildren() {
             ShowWindow(searchEdit_, SW_SHOWNA);
         }
     }
+    UpdateCornerArtwork();
+}
+
+void OcrOverlay::ClearCornerArtwork() noexcept {
+    for (auto& window : cornerWindows_) {
+        if (window && GetWindow(window, GW_OWNER) == popup_) DestroyWindow(window);
+        window = nullptr;
+    }
+    cornerDpi_ = 0;
+    cornerExtent_ = 0;
+    cornerCard_ = {};
+    cornerScreenOrigin_ = {};
+}
+
+void OcrOverlay::UpdateCornerArtwork() {
+    if (!popup_) return;
+    if (!IsWindowVisible(popup_) || IsIconic(owner_)) {
+        ClearCornerArtwork();
+        return;
+    }
+    const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(popup_));
+    const int diameter = MulDiv(16, static_cast<int>(dpi), 96);
+    const int extent = (diameter + 1) / 2;
+    const int stroke = std::max(1, MulDiv(1, static_cast<int>(dpi), 96));
+    if (extent <= 0 || cardRect_.right - cardRect_.left <= 2 * extent ||
+        cardRect_.bottom - cardRect_.top <= 2 * extent) {
+        if (cornerExtent_) {
+            ClearCornerArtwork();
+            InvalidateRect(popup_, nullptr, FALSE);
+        }
+        return;
+    }
+    POINT screenOrigin{};
+    if (!ClientToScreen(popup_, &screenOrigin)) {
+        ClearCornerArtwork();
+        InvalidateRect(popup_, nullptr, FALSE);
+        return;
+    }
+    const bool refresh = cornerDpi_ != dpi;
+    const bool rectChanged = !EqualRect(&cornerCard_, &cardRect_);
+    if (!refresh && !rectChanged && screenOrigin.x == cornerScreenOrigin_.x &&
+        screenOrigin.y == cornerScreenOrigin_.y) return;
+    if (refresh) {
+        ClearCornerArtwork();
+        try {
+            for (auto& body : cornerBody_)
+                body.resize(static_cast<std::size_t>(extent) * extent);
+        } catch (...) {
+            return;
+        }
+    }
+
+    HDC memory = refresh ? CreateCompatibleDC(nullptr) : nullptr;
+    void* bits = nullptr;
+    const BITMAPINFO bitmapInfo = CornerBitmapInfo(extent);
+    HBITMAP bitmap = memory ? CreateDIBSection(memory, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    HGDIOBJ oldBitmap = bitmap ? SelectObject(memory, bitmap) : nullptr;
+    bool ok = !refresh || (bits && oldBitmap && oldBitmap != HGDI_ERROR);
+    for (std::size_t index = 0; ok && index < cornerWindows_.size(); ++index) {
+        const RECT rect = CornerRect(cardRect_, extent, index);
+        POINT origin{screenOrigin.x + rect.left, screenOrigin.y + rect.top};
+        if (refresh) {
+            cornerWindows_[index] = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                L"STATIC", L"QiewerOcrCorner", WS_POPUP,
+                origin.x, origin.y, extent, extent, popup_, nullptr, instance_, nullptr);
+            if (!cornerWindows_[index]) {
+                ok = false;
+                break;
+            }
+            PaintCornerPixels(extent, diameter * 0.5f, static_cast<float>(stroke), index,
+                cornerBody_[index].data(), static_cast<std::uint32_t*>(bits));
+            POINT source{};
+            SIZE size{extent, extent};
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, kPopupOpacity, AC_SRC_ALPHA};
+            ok = UpdateLayeredWindow(cornerWindows_[index], nullptr, &origin, &size,
+                memory, &source, 0, &blend, ULW_ALPHA) != FALSE;
+        } else {
+            ok = SetWindowPos(cornerWindows_[index], nullptr, origin.x, origin.y, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) != FALSE;
+        }
+    }
+    if (oldBitmap && oldBitmap != HGDI_ERROR) SelectObject(memory, oldBitmap);
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    if (!ok) {
+        // Keep the original GDI card if any corner cannot be displayed.
+        ClearCornerArtwork();
+        InvalidateRect(popup_, nullptr, FALSE);
+        return;
+    }
+    cornerScreenOrigin_ = screenOrigin;
+    if (refresh || rectChanged) {
+        cornerDpi_ = dpi;
+        cornerExtent_ = extent;
+        cornerCard_ = cardRect_;
+        InvalidateRect(popup_, nullptr, FALSE);
+    }
+    if (refresh)
+        for (HWND window : cornerWindows_) ShowWindow(window, SW_SHOWNOACTIVATE);
+}
+
+bool OcrOverlay::PaintCardBody(HDC dc, const RECT& dirty, HBRUSH fill, int stroke) {
+    if (!cornerExtent_ || !EqualRect(&cardRect_, &cornerCard_)) return false;
+    // Use the same inside border as the supersampled corners. A centred GDI
+    // pen can paint one pixel outside this rectangle at fractional DPI.
+    const auto dcBrush = reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto previous = SetDCBrushColor(dc, kCardBorderColor);
+    FillRect(dc, &cardRect_, dcBrush);
+    SetDCBrushColor(dc, previous);
+    RECT interior = cardRect_;
+    InflateRect(&interior, -stroke, -stroke);
+    FillRect(dc, &interior, fill);
+
+    const auto info = CornerBitmapInfo(cornerExtent_);
+    for (std::size_t index = 0; index < cornerWindows_.size(); ++index) {
+        const auto rect = CornerRect(cardRect_, cornerExtent_, index);
+        RECT overlap{};
+        if (!IntersectRect(&overlap, &rect, &dirty)) continue;
+        const int scanLines = StretchDIBits(dc, rect.left, rect.top, cornerExtent_, cornerExtent_,
+            0, 0, cornerExtent_, cornerExtent_, cornerBody_[index].data(), &info, DIB_RGB_COLORS, SRCCOPY);
+        if (scanLines == GDI_ERROR) {
+            ClearCornerArtwork();
+            const auto previousColor = SetDCBrushColor(dc, kPopupTransparentColor);
+            FillRect(dc, &dirty, dcBrush);
+            SetDCBrushColor(dc, previousColor);
+            InvalidateRect(popup_, nullptr, FALSE);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool OcrOverlay::IsArtworkTransparent(POINT point) const noexcept {
+    if (!cornerExtent_ || !EqualRect(&cardRect_, &cornerCard_)) return false;
+    if (!PtInRect(&cardRect_, point)) {
+        const auto child = ChildWindowFromPointEx(popup_, point, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (child && child != popup_) return false;
+        for (const RECT* interactive : {&copyButtonRect_, &searchButtonRect_, &searchClearRect_,
+                                        &closeButtonRect_, &scrollbarTrackRect_}) {
+            if (PtInRect(interactive, point)) return false;
+        }
+        return true;
+    }
+    for (std::size_t index = 0; index < cornerWindows_.size(); ++index) {
+        const auto rect = CornerRect(cardRect_, cornerExtent_, index);
+        if (PtInRect(&rect, point)) {
+            const auto offset = static_cast<std::size_t>(point.y - rect.top) * cornerExtent_ + point.x - rect.left;
+            return cornerBody_[index][offset] == CornerPixel(kPopupTransparentColor);
+        }
+    }
+    return false;
 }
 
 void OcrOverlay::InvalidateScrollbar() {
@@ -1096,6 +1314,17 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
     }
     if (!overlay) return DefWindowProcW(hwnd, message, wParam, lParam);
     switch (message) {
+        case WM_NCHITTEST: {
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (ScreenToClient(hwnd, &point) && overlay->IsArtworkTransparent(point)) return HTTRANSPARENT;
+            break;
+        }
+        case WM_WINDOWPOSCHANGED: {
+            const auto* position = reinterpret_cast<const WINDOWPOS*>(lParam);
+            if (position->flags & SWP_HIDEWINDOW) overlay->ClearCornerArtwork();
+            else if (position->flags & SWP_SHOWWINDOW) overlay->UpdateCornerArtwork();
+            break;
+        }
         case WM_ERASEBKGND:
             return 1;
         case WM_MEASUREITEM: {
@@ -1136,8 +1365,10 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             }
             HBRUSH cardBrush = overlay->backgroundBrush_
                 ? overlay->backgroundBrush_ : CreateSolidBrush(kCardColor);
-            HPEN cardPen = CreatePen(PS_SOLID, std::max(1, scale(1)), kCardBorderColor);
-            if (cardBrush) {
+
+            const int cardStroke = std::max(1, scale(1));
+            if (cardBrush && !overlay->PaintCardBody(dc, paint.rcPaint, cardBrush, cardStroke)) {
+                HPEN cardPen = CreatePen(PS_SOLID, cardStroke, kCardBorderColor);
                 HGDIOBJ oldBrush = SelectObject(dc, cardBrush);
                 HGDIOBJ oldPen = SelectObject(dc, cardPen
                     ? static_cast<HGDIOBJ>(cardPen) : GetStockObject(NULL_PEN));
@@ -1145,9 +1376,9 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                     overlay->cardRect_.right, overlay->cardRect_.bottom, scale(16), scale(16));
                 if (oldPen) SelectObject(dc, oldPen);
                 if (oldBrush) SelectObject(dc, oldBrush);
-                if (cardBrush != overlay->backgroundBrush_) DeleteObject(cardBrush);
+                if (cardPen) DeleteObject(cardPen);
             }
-            if (cardPen) DeleteObject(cardPen);
+            if (cardBrush && cardBrush != overlay->backgroundBrush_) DeleteObject(cardBrush);
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, kTextColor);
             HGDIOBJ oldHeaderFont = SelectObject(dc, overlay->buttonFont_
@@ -1507,7 +1738,10 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             overlay->RequestClose();
             return 0;
         case WM_DESTROY:
-            if (overlay->popup_ == hwnd) overlay->popup_ = nullptr;
+            if (overlay->popup_ == hwnd) {
+                overlay->ClearCornerArtwork();
+                overlay->popup_ = nullptr;
+            }
             return 0;
         default:
             break;

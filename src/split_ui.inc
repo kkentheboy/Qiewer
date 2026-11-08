@@ -146,6 +146,94 @@
         splitLensAnchorY_ = sourceY;
     }
 
+    static constexpr ULONGLONG kSplitBoundaryFeedbackDurationMs = 160u;
+
+    static bool SameSplitFeedbackBoundary(
+        const fasticc::SplitBoundary& left,
+        const fasticc::SplitBoundary& right) noexcept {
+        return left.orientation == right.orientation && left.type == right.type &&
+            left.start == right.start && left.end == right.end;
+    }
+
+    bool SplitBoundaryFeedbackLineExists() const noexcept {
+        if (!splitBoundaryFeedback_) return false;
+        const auto& boundaries = splitSession_.Boundaries();
+        return std::any_of(boundaries.begin(), boundaries.end(), [&](const auto& boundary) {
+            return SameSplitFeedbackBoundary(boundary, *splitBoundaryFeedback_);
+        });
+    }
+
+    bool SplitBoundaryFeedbackActive(ULONGLONG now) const noexcept {
+        return settings_.uiAnimations && IsSplitMode() && !splitPreparing_ && !splitExporting_ &&
+            splitSourceImage_ && splitBoundaryFeedback_ && splitBoundaryFeedbackStartedAt_ != 0u &&
+            now >= splitBoundaryFeedbackStartedAt_ &&
+            now - splitBoundaryFeedbackStartedAt_ < kSplitBoundaryFeedbackDurationMs &&
+            SplitBoundaryFeedbackLineExists();
+    }
+
+    float SplitBoundaryFeedbackExtraWidth(
+        const fasticc::SplitBoundary& boundary,
+        ULONGLONG now) const noexcept {
+        if (!splitBoundaryFeedback_ ||
+            !SameSplitFeedbackBoundary(boundary, *splitBoundaryFeedback_) ||
+            !SplitBoundaryFeedbackActive(now)) return 0.0f;
+        const float elapsed = static_cast<float>(now - splitBoundaryFeedbackStartedAt_);
+        const float progress = std::clamp(
+            elapsed / static_cast<float>(kSplitBoundaryFeedbackDurationMs), 0.0f, 1.0f);
+        return UiF(1.0f) * (1.0f - EaseOutCubic(progress));
+    }
+
+    void InvalidateSplitBoundaryFeedbackLine(const fasticc::SplitBoundary& boundary) {
+        if (!hwnd_ || !splitSourceImage_) return;
+        const D2D1_RECT_F destination = DestinationRect();
+        const float pad = UiF(5.0f);
+        D2D1_RECT_F dirty{};
+        if (boundary.orientation == fasticc::SplitOrientation::Horizontal) {
+            const float y = SplitSourceToScreen(0.0f, static_cast<float>(boundary.Center())).y;
+            dirty = D2D1::RectF(destination.left, y - pad, destination.right, y + pad);
+        } else {
+            const float x = SplitSourceToScreen(static_cast<float>(boundary.Center()), 0.0f).x;
+            dirty = D2D1::RectF(x - pad, destination.top, x + pad, destination.bottom);
+        }
+        RECT requested{
+            static_cast<LONG>(std::floor(dirty.left)),
+            static_cast<LONG>(std::floor(dirty.top)),
+            static_cast<LONG>(std::ceil(dirty.right)),
+            static_cast<LONG>(std::ceil(dirty.bottom))};
+        RECT viewport = ImagePresentationInvalidationRect();
+        RECT clipped{};
+        if (IntersectRect(&clipped, &requested, &viewport) && !IsRectEmpty(&clipped)) {
+            InvalidateRect(hwnd_, &clipped, FALSE);
+        }
+    }
+
+    void ClearSplitBoundaryFeedback() {
+        if (splitBoundaryFeedback_) InvalidateSplitBoundaryFeedbackLine(*splitBoundaryFeedback_);
+        splitBoundaryFeedback_.reset();
+        splitBoundaryFeedbackStartedAt_ = 0u;
+    }
+
+    void StartSplitBoundaryFeedback(const fasticc::SplitBoundary& boundary) {
+        ClearSplitBoundaryFeedback();
+        if (!settings_.uiAnimations || !IsSplitMode() || splitPreparing_ || splitExporting_ ||
+            !splitSourceImage_) return;
+        splitBoundaryFeedback_ = boundary;
+        splitBoundaryFeedbackStartedAt_ = GetTickCount64();
+        RefreshUiFeedbackTicker();
+    }
+
+    void AdvanceSplitBoundaryFeedback(ULONGLONG now) {
+        if (!splitBoundaryFeedback_) return;
+        if (!settings_.uiAnimations || !IsSplitMode() || splitPreparing_ || splitExporting_ ||
+            !splitSourceImage_ || now < splitBoundaryFeedbackStartedAt_ ||
+            now - splitBoundaryFeedbackStartedAt_ >= kSplitBoundaryFeedbackDurationMs ||
+            !SplitBoundaryFeedbackLineExists()) {
+            ClearSplitBoundaryFeedback();
+            return;
+        }
+        InvalidateSplitBoundaryFeedbackLine(*splitBoundaryFeedback_);
+    }
+
     void UpdateSplitHover(int x, int y) {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_) return;
         splitLastMouse_ = POINT{x, y};
@@ -192,6 +280,7 @@
         if (splitPreparing_ || splitExporting_ || !splitSourceImage_) return true;
         const auto hit = HitTestSplitBoundary(x, y);
         if (hit) {
+            ClearSplitBoundaryFeedback();
             splitSession_.SelectBoundary(*hit);
             splitPendingDown_ = POINT{x, y};
             splitBoundaryDragStarted_ = false;
@@ -311,8 +400,20 @@
                 const auto orientation = ResolveSplitCandidateOrientation(x, y);
                 const int coordinate = orientation == fasticc::SplitOrientation::Horizontal
                     ? static_cast<int>(std::lround(point.y)) : static_cast<int>(std::lround(point.x));
-                splitSession_.AddBoundary(fasticc::SplitBoundary{
+                const auto before = splitSession_.Boundaries();
+                const bool accepted = splitSession_.AddBoundary(fasticc::SplitBoundary{
                     orientation, fasticc::SplitBoundaryType::DirectCut, coordinate, coordinate});
+                if (accepted && splitSession_.Boundaries().size() > before.size()) {
+                    const auto& after = splitSession_.Boundaries();
+                    const auto added = std::find_if(after.begin(), after.end(), [&](const auto& boundary) {
+                        if (boundary.orientation != orientation || std::abs(boundary.Center() - coordinate) > 1) return false;
+                        return std::none_of(before.begin(), before.end(), [&](const auto& previous) {
+                            return previous.orientation == orientation &&
+                                std::abs(previous.Center() - boundary.Center()) <= 1;
+                        });
+                    });
+                    if (added != after.end()) StartSplitBoundaryFeedback(*added);
+                }
                 SyncSplitControlsAfterSessionChange();
             }
             splitInteractionState_ = SplitInteractionState::Idle;
@@ -333,9 +434,12 @@
     bool HandleSplitDoubleClick(int x, int y) {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_) return IsSplitMode();
         const auto hit = HitTestSplitBoundary(x, y);
-        if (hit && splitSession_.SelectBoundary(*hit) && splitSession_.DeleteSelectedBoundary()) {
-            splitHoverBoundary_.reset();
-            SyncSplitControlsAfterSessionChange();
+        if (hit && splitSession_.SelectBoundary(*hit)) {
+            ClearSplitBoundaryFeedback();
+            if (splitSession_.DeleteSelectedBoundary()) {
+                splitHoverBoundary_.reset();
+                SyncSplitControlsAfterSessionChange();
+            }
         }
         return true;
     }
@@ -363,15 +467,19 @@
             menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             screenPoint.x, screenPoint.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
-        if (command == kDeleteSplitBoundary && splitSession_.DeleteSelectedBoundary()) {
-            splitHoverBoundary_.reset();
-            splitControlEditPending_ = false;
-            SyncSplitControlsAfterSessionChange(true);
+        if (command == kDeleteSplitBoundary) {
+            ClearSplitBoundaryFeedback();
+            if (splitSession_.DeleteSelectedBoundary()) {
+                splitHoverBoundary_.reset();
+                splitControlEditPending_ = false;
+                SyncSplitControlsAfterSessionChange(true);
+            }
         }
     }
 
     void HandleSplitCaptureChanged() {
         if (!IsSplitMode()) return;
+        ClearSplitBoundaryFeedback();
         if (splitInteractionState_ == SplitInteractionState::DraggingBoundary) {
             splitDragBoundaryIndex_.reset();
         }
@@ -419,13 +527,16 @@
         ID2D1SolidColorBrush* lensBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.12f, 0.12f, 0.12f, 0.72f));
 
         const auto& boundaries = splitSession_.Boundaries();
+        const ULONGLONG splitFeedbackNow = splitBoundaryFeedbackStartedAt_ != 0u
+            ? GetTickCount64() : 0u;
         for (std::size_t index = 0; index < boundaries.size(); ++index) {
             if (splitInteractionState_ == SplitInteractionState::DraggingBoundary &&
                 splitDragBoundaryIndex_ && *splitDragBoundaryIndex_ == index) continue;
             const bool selected = splitSession_.SelectedBoundary() == index;
             const bool highlighted = selected || (splitHoverBoundary_ && *splitHoverBoundary_ == index);
+            const float baseWidth = selected ? UiF(3.2f) : (highlighted ? UiF(2.2f) : UiF(1.5f));
             DrawSplitBoundary(boundaries[index], destination, highlighted && hover ? hover : line, band,
-                selected ? UiF(3.2f) : (highlighted ? UiF(2.2f) : UiF(1.5f)));
+                baseWidth + SplitBoundaryFeedbackExtraWidth(boundaries[index], splitFeedbackNow));
         }
         if (splitInteractionState_ == SplitInteractionState::DraggingBoundary && splitDragBoundaryIndex_) {
             DrawSplitBoundary(splitDragPreview_, destination, hover ? hover : line, band, UiF(2.2f));
@@ -439,15 +550,17 @@
 
         if (SplitPointInsideImage(splitLastMouse_.x, splitLastMouse_.y) &&
             splitInteractionState_ != SplitInteractionState::Panning) {
-            ID2D1SolidColorBrush* pointerFill = GetCachedSolidColorBrush(D2D1::ColorF(0.98f, 0.96f, 0.92f, 0.96f));
-            ID2D1SolidColorBrush* pointerStroke = GetCachedSolidColorBrush(D2D1::ColorF(0.55f, 0.30f, 0.12f, 1.0f));
+            ID2D1SolidColorBrush* pointerOuterStroke = GetCachedSolidColorBrush(
+                D2D1::ColorF(0.18f, 0.12f, 0.08f, 0.94f));
+            ID2D1SolidColorBrush* pointerInnerStroke = GetCachedSolidColorBrush(
+                D2D1::ColorF(1.0f, 0.96f, 0.84f, 0.98f));
             const D2D1_ELLIPSE pointer = D2D1::Ellipse(
                 D2D1::Point2F(static_cast<float>(splitLastMouse_.x), static_cast<float>(splitLastMouse_.y)),
-                UiF(5.0f), UiF(5.0f));
-            if (pointerFill) renderTarget_->FillEllipse(pointer, pointerFill);
-            if (pointerStroke) renderTarget_->DrawEllipse(pointer, pointerStroke, UiF(1.5f));
-            SafeRelease(pointerStroke);
-            SafeRelease(pointerFill);
+                UiF(6.0f), UiF(6.0f));
+            if (pointerOuterStroke) renderTarget_->DrawEllipse(pointer, pointerOuterStroke, UiF(2.4f));
+            if (pointerInnerStroke) renderTarget_->DrawEllipse(pointer, pointerInnerStroke, UiF(1.0f));
+            SafeRelease(pointerInnerStroke);
+            SafeRelease(pointerOuterStroke);
         }
 
         const auto rects = splitSession_.PreviewRects();
@@ -477,22 +590,42 @@
         }
 
         if (splitLensBitmap_) {
-            RECT viewport = ImageViewportRect();
-            const float lensWidth = std::clamp(
-                static_cast<float>(viewport.right - viewport.left) * 0.28f, UiF(260.0f), UiF(420.0f));
+            const RECT viewport = ImageViewportRect();
+            const float viewportWidth = static_cast<float>(viewport.right - viewport.left);
+            const float desiredLensWidth = std::clamp(
+                viewportWidth * 0.28f, UiF(260.0f), UiF(420.0f));
             const D2D1_SIZE_F bitmapSize = splitLensBitmap_->GetSize();
             const float aspect = bitmapSize.width > 0.0f ? bitmapSize.height / bitmapSize.width : 0.66f;
-            const float lensHeight = lensWidth * aspect;
+            const D2D1_POINT_2F focus = SplitSourceToScreen(
+                static_cast<float>(splitLensAnchorX_), static_cast<float>(splitLensAnchorY_));
+            const fasticc::SplitLensLayout lensLayout = fasticc::PlaceSplitLensCard(
+                fasticc::SplitGeometryRectF{
+                    static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+                    static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)},
+                fasticc::SplitGeometryPointF{
+                    static_cast<float>(splitLastMouse_.x), static_cast<float>(splitLastMouse_.y)},
+                fasticc::SplitGeometryPointF{focus.x, focus.y},
+                desiredLensWidth,
+                aspect,
+                UiF(96.0f),
+                UiF(14.0f),
+                UiF(4.0f),
+                UiF(10.0f),
+                UiF(24.0f),
+                splitLensCorner_);
             const D2D1_RECT_F card = D2D1::RectF(
-                static_cast<float>(viewport.right) - lensWidth - UiF(14.0f),
-                static_cast<float>(viewport.top) + UiF(14.0f),
-                static_cast<float>(viewport.right) - UiF(14.0f),
-                static_cast<float>(viewport.top) + UiF(14.0f) + lensHeight);
-            if (lensBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), lensBg);
-            const D2D1_RECT_F imageRect = D2D1::RectF(card.left + UiF(4.0f), card.top + UiF(4.0f), card.right - UiF(4.0f), card.bottom - UiF(4.0f));
-            renderTarget_->DrawBitmap(splitLensBitmap_, imageRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-            if (lensBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), lensBorder, UiF(1.0f));
-            if (hover) {
+                lensLayout.card.left, lensLayout.card.top,
+                lensLayout.card.right, lensLayout.card.bottom);
+            const D2D1_RECT_F imageRect = D2D1::RectF(
+                lensLayout.image.left, lensLayout.image.top,
+                lensLayout.image.right, lensLayout.image.bottom);
+            if (lensLayout.valid) {
+                splitLensCorner_ = lensLayout.corner;
+                if (lensBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), lensBg);
+                renderTarget_->DrawBitmap(splitLensBitmap_, imageRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+                if (lensBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card, UiF(8.0f), UiF(8.0f)), lensBorder, UiF(1.0f));
+            }
+            if (lensLayout.valid && hover) {
                 const auto sourceToLensX = [&](int sourceX) {
                     const float u = static_cast<float>(sourceX - splitLensSourceRect_.left) /
                         std::max(1, splitLensSourceRect_.right - splitLensSourceRect_.left);
@@ -641,10 +774,10 @@
         splitCancelButton_ = CreateOwnerButton(L"取消", kButtonSplitCancel, 50);
         splitConfirmButton_ = CreateOwnerButton(L"确认切割", kButtonSplitConfirm, 78);
         splitRowsEdit_ = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitRows)), instance_, nullptr);
         splitColsEdit_ = CreateWindowExW(0, L"EDIT", L"",
-            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(22), hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditSplitCols)), instance_, nullptr);
         splitMultiplyLabel_ = CreateWindowExW(0, L"STATIC", L"×", WS_CHILD | SS_CENTER | SS_CENTERIMAGE,
             0, 0, Ui(18), Ui(24), hwnd_, nullptr, instance_, nullptr);
@@ -654,13 +787,13 @@
             SendMessageW(splitRowsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitRowsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
-            fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_);
+            fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_, true);
         }
         if (splitColsEdit_) {
             SendMessageW(splitColsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitColsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
-            fasticc::MakeEditControlVerticallyCentered(splitColsEdit_);
+            fasticc::MakeEditControlVerticallyCentered(splitColsEdit_, true);
         }
         ApplyToolbarFonts();
         AddToolbarTooltip(splitLongButton_, L"切换为长图模式并重新识别横向切线");
@@ -746,6 +879,7 @@
             UpdateToolbarState();
             return;
         }
+        ClearSplitBoundaryFeedback();
         splitSession_.ClearSelection();
         splitHoverBoundary_.reset();
         const std::uint64_t requestId = splitDetectionRequest_ = ++splitRequestSequence_;
@@ -844,6 +978,7 @@
             return;
         }
         EnsureSplitControls();
+        ClearSplitBoundaryFeedback();
         ExitColorSamplerForExclusiveWorkspace();
         SetWorkspaceMode(WorkspaceMode::Split);
         splitSourceImage_.reset();
@@ -853,6 +988,7 @@
         splitDragBoundaryIndex_.reset();
         splitCandidateVisible_ = false;
         splitCandidateOrientationInitialized_ = false;
+        splitLensCorner_ = fasticc::SplitLensCorner::TopRight;
         splitControlEditPending_ = false;
         SafeRelease(splitLensBitmap_);
         LayoutToolbarButtons();
@@ -873,6 +1009,7 @@
             CancelSplitMode();
             return;
         }
+        ClearSplitBoundaryFeedback();
         splitSourceImage_ = std::move(result->image);
         if (result->redetect) splitSession_.ReplaceDetection(result->detection, true);
         else splitSession_.Reset(result->detection);
@@ -887,6 +1024,7 @@
 
     void CancelSplitMode() {
         if (!IsSplitMode()) return;
+        ClearSplitBoundaryFeedback();
         ++splitGeneration_;
         splitDetectionRequest_ = 0u;
         splitExportRequest_ = 0u;
@@ -957,6 +1095,7 @@
 
     void UndoSplitEdit() {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_) return;
+        if (splitSession_.CanUndo()) ClearSplitBoundaryFeedback();
         if (splitSession_.Undo()) {
             splitControlEditPending_ = false;
             splitHoverBoundary_.reset();
@@ -976,10 +1115,13 @@
     void DeleteSplitBoundary() {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_) return;
         const auto target = SplitDeleteBoundaryTarget();
-        if (target && splitSession_.DeleteBoundary(*target)) {
-            splitHoverBoundary_.reset();
-            splitControlEditPending_ = false;
-            SyncSplitControlsAfterSessionChange(true);
+        if (target) {
+            ClearSplitBoundaryFeedback();
+            if (splitSession_.DeleteBoundary(*target)) {
+                splitHoverBoundary_.reset();
+                splitControlEditPending_ = false;
+                SyncSplitControlsAfterSessionChange(true);
+            }
         }
     }
 

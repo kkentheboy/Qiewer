@@ -48,6 +48,11 @@ for name, path in moved:
     assert count == 1, f"moved ViewerApp definition signature count is {count}: {name}"
 
 joined = "\n".join(texts.values())
+paint_unit = "src/ui/editor_inspector_paint.cpp"
+paint_source = (ROOT / paint_unit).read_text(encoding="utf-8")
+assert paint_unit in CMAKE, "Inspector paint unit is missing from the Qiewer build"
+assert '#include "ui/editor_inspector_paint.h"' in MAIN
+assert "fasticc::DrawEditorInspectorCards(" in MAIN and "void DrawEditorInspectorCards(" in paint_source
 for owner in (
     "fasticc::ViewerPipelineRuntime viewerPipeline_;",
     "fasticc::CompareSessionRuntime compareSession_;",
@@ -57,6 +62,7 @@ for owner in (
 ):
     assert owner in MAIN, f"runtime owner moved out of ViewerApp: {owner}"
     assert owner not in joined, f"runtime owner duplicated into ViewerApp fragment: {owner}"
+    assert owner not in paint_source, f"runtime owner duplicated into Inspector painting: {owner}"
 
 for forbidden in ("ViewerController", "ApplicationController"):
     assert forbidden not in joined, f"forbidden replacement controller introduced: {forbidden}"

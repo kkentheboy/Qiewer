@@ -21,6 +21,21 @@ bool NearlyEqual(float left, float right) {
     return std::fabs(left - right) < 0.001f;
 }
 
+bool ContainsExpanded(
+    const fasticc::SplitGeometryRectF& rect,
+    fasticc::SplitGeometryPointF point,
+    float margin) {
+    return point.x >= rect.left - margin && point.x <= rect.right + margin &&
+        point.y >= rect.top - margin && point.y <= rect.bottom + margin;
+}
+
+bool IsInside(
+    const fasticc::SplitGeometryRectF& outer,
+    const fasticc::SplitGeometryRectF& inner) {
+    return inner.left >= outer.left && inner.top >= outer.top &&
+        inner.right <= outer.right && inner.bottom <= outer.bottom;
+}
+
 #define CHECK(expression) Check((expression), #expression, __LINE__)
 
 std::optional<std::size_t> FindBoundary(
@@ -73,6 +88,79 @@ void TestDegenerateDestinationIsFinite() {
     CHECK(std::isfinite(point.y));
     CHECK(NearlyEqual(point.x, 0.0f));
     CHECK(NearlyEqual(point.y, 0.0f));
+}
+
+void TestSplitLensCornerAvoidanceAndViewportFit() {
+    using namespace fasticc;
+    const SplitGeometryRectF viewport{0.0f, 0.0f, 1000.0f, 700.0f};
+    constexpr float kEnterDistance = 10.0f;
+
+    const auto defaultPosition = PlaceSplitLensCard(viewport, {400.0f, 300.0f}, {400.0f, 300.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, 24.0f,
+        SplitLensCorner::TopRight);
+    CHECK(defaultPosition.valid);
+    CHECK(defaultPosition.corner == SplitLensCorner::TopRight);
+    CHECK(IsInside(viewport, defaultPosition.card));
+    CHECK(IsInside(defaultPosition.card, defaultPosition.image));
+
+    // The current sample point and the cursor are both protected. The lens
+    // moves from the default top-right corner when either one would be covered.
+    const auto cursorAvoidance = PlaceSplitLensCard(viewport, {850.0f, 70.0f}, {850.0f, 70.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, 24.0f,
+        SplitLensCorner::TopRight);
+    CHECK(cursorAvoidance.valid);
+    CHECK(cursorAvoidance.corner == SplitLensCorner::BottomRight);
+    CHECK(!ContainsExpanded(cursorAvoidance.card, {850.0f, 70.0f}, kEnterDistance));
+
+    const auto focusAvoidance = PlaceSplitLensCard(viewport, {400.0f, 300.0f}, {850.0f, 70.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, 24.0f,
+        SplitLensCorner::TopRight);
+    CHECK(focusAvoidance.valid);
+    CHECK(focusAvoidance.corner == SplitLensCorner::BottomRight);
+    CHECK(!ContainsExpanded(focusAvoidance.card, {400.0f, 300.0f}, kEnterDistance));
+    CHECK(!ContainsExpanded(focusAvoidance.card, {850.0f, 70.0f}, kEnterDistance));
+
+    const SplitGeometryRectF narrowViewport{0.0f, 0.0f, 300.0f, 180.0f};
+    const auto narrow = PlaceSplitLensCard(narrowViewport, {150.0f, 90.0f}, {150.0f, 90.0f},
+        260.0f, 0.66f, 72.0f, 10.0f, 3.0f, kEnterDistance, 24.0f,
+        SplitLensCorner::TopRight);
+    CHECK(narrow.valid);
+    CHECK(narrow.card.right - narrow.card.left < 242.0f);
+    CHECK(IsInside(narrowViewport, narrow.card));
+    CHECK(!ContainsExpanded(narrow.card, {150.0f, 90.0f}, kEnterDistance));
+}
+
+void TestSplitLensHysteresis() {
+    using namespace fasticc;
+    const SplitGeometryRectF viewport{0.0f, 0.0f, 1000.0f, 700.0f};
+    constexpr float kEnterDistance = 10.0f;
+    constexpr float kExitDistance = 24.0f;
+    const auto defaultPosition = PlaceSplitLensCard(viewport, {400.0f, 300.0f}, {400.0f, 300.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, kExitDistance,
+        SplitLensCorner::TopRight);
+    CHECK(defaultPosition.valid);
+
+    const float topRightEdge = defaultPosition.card.left;
+    const auto insideReturnBand = PlaceSplitLensCard(viewport,
+        {topRightEdge - 15.0f, 100.0f}, {topRightEdge - 15.0f, 100.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, kExitDistance,
+        SplitLensCorner::BottomRight);
+    CHECK(insideReturnBand.valid);
+    CHECK(insideReturnBand.corner == SplitLensCorner::BottomRight);
+
+    const auto beyondReturnBand = PlaceSplitLensCard(viewport,
+        {topRightEdge - 30.0f, 100.0f}, {topRightEdge - 30.0f, 100.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, kExitDistance,
+        SplitLensCorner::BottomRight);
+    CHECK(beyondReturnBand.valid);
+    CHECK(beyondReturnBand.corner == SplitLensCorner::TopRight);
+
+    const auto enteredAvoidanceBand = PlaceSplitLensCard(viewport,
+        {topRightEdge - 5.0f, 100.0f}, {topRightEdge - 5.0f, 100.0f},
+        280.0f, 0.66f, 96.0f, 12.0f, 4.0f, kEnterDistance, kExitDistance,
+        SplitLensCorner::TopRight);
+    CHECK(enteredAvoidanceBand.valid);
+    CHECK(enteredAvoidanceBand.corner == SplitLensCorner::BottomRight);
 }
 
 void TestSplitSessionSelectionLifecycle() {
@@ -239,6 +327,8 @@ int main() {
     TestScreenToSource();
     TestSourceToScreen();
     TestDegenerateDestinationIsFinite();
+    TestSplitLensCornerAvoidanceAndViewportFit();
+    TestSplitLensHysteresis();
     TestSplitSessionSelectionLifecycle();
     TestSelectionDoesNotJumpAcrossAdjacentUndoLines();
     return gFailures == 0 ? 0 : 1;

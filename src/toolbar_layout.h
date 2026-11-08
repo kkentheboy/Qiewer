@@ -1,5 +1,9 @@
 #pragma once
 
+#include "edit_session.h"
+
+#include <array>
+#include <cstddef>
 #include <vector>
 
 namespace fasticc {
@@ -63,16 +67,12 @@ struct EditorShellLayoutInput {
     float uiScale = 1.0f;
     bool inspectorVisible = false;
     bool historyVisible = false;
-    float inspectorScrollOffset = 0.0f;
-    float inspectorContentHeightDip = 0.0f;
     float railWidthDip = 56.0f;
     float inspectorWidthDip = 320.0f;
     float minimumInspectorWidthDip = 286.0f;
     float bottomHeightDip = 0.0f;
     float historyHeightDip = 180.0f;
     bool historyCollapsed = false;
-    // Internal inspector content padding; docked surfaces have no outer gap.
-    float marginDip = 14.0f;
 };
 
 struct EditorShellLayout {
@@ -83,14 +83,160 @@ struct EditorShellLayout {
     ToolbarRectF historyDivider{};
     ToolbarRectF inspectorViewport{};
     ToolbarRectF safeCanvas{};
-    // The full scrollable inspector content origin. Its top may be above the
-    // inspector viewport while scrolled; horizontal bounds and the trailing
-    // edge remain clipped to the inspector content viewport.
-    ToolbarRectF inspectorContent{};
     ToolbarRectF bottom{};
 };
 
 EditorShellLayout BuildEditorShellLayout(const EditorShellLayoutInput& input) noexcept;
+
+// Stable identities shared by Inspector geometry, painting, hit testing and
+// native control placement. Keep parameter values aligned with their existing
+// native widget array indices.
+enum class EditorParameterKind : unsigned char {
+    None = 0,
+    AutoStrength = 1,
+    AutoLuminance = 2,
+    AutoColor = 3,
+    Exposure = 4,
+    Contrast = 5,
+    Highlights = 6,
+    Shadows = 7,
+    Temperature = 8,
+    Tint = 9,
+    Vibrance = 10,
+    Saturation = 11,
+    Hue = 12,
+    HslSaturation = 13,
+    Lightness = 14,
+    Texture = 15,
+    Clarity = 16,
+    Dehaze = 17,
+    Vignette = 18,
+    Grain = 19,
+    GrainSize = 20,
+};
+
+inline constexpr std::size_t kEditorParameterKindCount =
+    static_cast<std::size_t>(EditorParameterKind::GrainSize) + 1u;
+
+enum class EditorCardId : unsigned char {
+    None = 0,
+    BasicLighting = 1,
+    WhiteBalance = 2,
+    Saturation = 3,
+    AdvancedColor = 4,
+    Effects = 5,
+    AutoOptimizeToggle = 6,
+    AutoOptimizeParameters = 7,
+    CropAspect = 8,
+    CropDimensions = 9,
+    MaskSampling = 10,
+    MaskRefinement = 11,
+    AnnotationTool = 12,
+    RedactionStyle = 13,
+    BrushSize = 14,
+};
+
+enum class EditorInspectorActionId : unsigned char {
+    None = 0,
+    AutoToggle = 1,
+    AutoReset = 2,
+    ColorInvert = 3,
+    ColorReset = 4,
+    CropAspect = 5,
+    CropWidth = 6,
+    CropAspectLock = 7,
+    CropHeight = 8,
+    CropReset = 9,
+    CropCancel = 10,
+    CropConfirm = 11,
+    MaskGlobal = 12,
+    MaskLocal = 13,
+    MaskAdd = 14,
+    MaskSubtract = 15,
+    MaskTolerance = 16,
+    MaskConnectivity = 17,
+    MaskBackground = 18,
+    MaskReset = 19,
+    AnnotationRect = 20,
+    AnnotationLasso = 21,
+    AnnotationBrush = 22,
+    AnnotationMove = 23,
+    AnnotationFill = 24,
+    AnnotationBrushSize = 25,
+    AnnotationDeleteLast = 26,
+};
+
+struct EditorInspectorLayoutInput {
+    EditorShellLayout shell{};
+    EditTool tool = EditTool::None;
+    float uiScale = 1.0f;
+    // Scroll offset is in device pixels, matching ViewerApp's persisted
+    // inspector offset and the shell's already-scaled viewport.
+    float scrollOffsetPx = 0.0f;
+    std::array<bool, kEditorParameterKindCount> expandedParameters{};
+    bool annotationBrushActive = false;
+    bool annotationMoveMode = false;
+    float contentMarginDip = 14.0f;
+    float rowHeightDip = 34.0f;
+};
+
+struct EditorInspectorCardLayout {
+    EditorCardId id = EditorCardId::None;
+    const wchar_t* title = L"";
+    ToolbarRectF bounds{};
+    ToolbarRectF titleText{};
+    // The header hit area includes card padding and the title divider gap.
+    ToolbarRectF headerHit{};
+    ToolbarRectF divider{};
+    bool canReset = false;
+};
+
+struct EditorInspectorParameterLayout {
+    EditorCardId cardId = EditorCardId::None;
+    EditorParameterKind kind = EditorParameterKind::None;
+    ToolbarRectF label{};
+    ToolbarRectF value{};
+    ToolbarRectF slider{};
+    ToolbarRectF collapse{};
+    ToolbarRectF minimum{};
+    ToolbarRectF maximum{};
+    bool visible = false;
+    bool expanded = false;
+    bool sliderVisible = false;
+    // True when the existing native trackbar is laid out in the parameter row.
+    // This is derived geometry, not persistent or Session state.
+    bool sliderInline = false;
+    bool expandedDetailsVisible = false;
+};
+
+struct EditorInspectorActionLayout {
+    EditorCardId cardId = EditorCardId::None;
+    EditorInspectorActionId id = EditorInspectorActionId::None;
+    ToolbarRectF bounds{};
+    bool visible = false;
+};
+
+struct EditorInspectorLayout {
+    ToolbarRectF viewport{};
+    ToolbarRectF content{};
+    ToolbarRectF clip{};
+    ToolbarRectF controlClip{};
+    ToolbarRectF scrollbar{};
+    float contentHeightDip = 0.0f;
+    float maximumScrollOffsetPx = 0.0f;
+    float scrollOffsetPx = 0.0f;
+    float scrollPagePx = 0.0f;
+    bool scrollbarVisible = false;
+    std::vector<EditorInspectorCardLayout> cards;
+    std::vector<EditorInspectorParameterLayout> parameters;
+    // Flattened control slots in visual order. cardId is None for action rows
+    // after the final card.
+    std::vector<EditorInspectorActionLayout> actions;
+};
+
+EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInput& input);
+EditorCardId HitTestEditorCardHeader(
+    const EditorInspectorLayout& layout, float x, float y) noexcept;
 
 struct ToolbarButtonSpec {
     unsigned int id = 0;

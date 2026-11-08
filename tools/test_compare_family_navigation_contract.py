@@ -19,7 +19,7 @@ need('CompareVersionStrip' not in MAIN and 'VersionItems()' not in MAIN,
      'explicit navigation is still coupled to retired version-display state')
 need('DescribeCompareFamilyPath(filename)' in MAIN,
      'pane filename suffix is not derived locally from the current pane filename')
-need('PrefixRuleActive()' not in MAIN[MAIN.index('std::wstring CompareRuleSuffixForFilename'):MAIN.index('struct CompareFilenamePresentation')],
+need('PrefixRuleActive()' not in MAIN[MAIN.index('std::wstring CompareRuleSuffixForFilename'):MAIN.index('std::wstring BuildCompareFilenamePresentation')],
      'pane label still requires family activation')
 need('不建立或保存版本集合' in SETTINGS,
      'help does not state that explicit grouped navigation creates no persistent version collection')

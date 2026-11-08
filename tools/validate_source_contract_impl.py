@@ -1720,9 +1720,13 @@ def main() -> int:
         if token not in main_cpp:
             failures.append(f"4.5.14 workspace/operation integration missing: {token}")
     for token in ("editorAutoStrengthButton_", "editorAutoLuminanceButton_", "editorAutoColorButton_",
-                  'L"强度 "', 'L"明暗 "', 'L"颜色 "', "EnsureEditorAutoOptimizePlan"):
+                  "EnsureEditorAutoOptimizePlan"):
         if token not in main_cpp:
             failures.append(f"current EditWorkspace three-strength control missing: {token}")
+    editor_parameter_labels = extract_function(main_cpp, "const wchar_t* EditorParameterLabel(")
+    for kind, label in (("AutoStrength", "强度"), ("AutoLuminance", "明暗"), ("AutoColor", "颜色")):
+        if f"EditorParameterKind::{kind}" not in editor_parameter_labels or f'L"{label}"' not in editor_parameter_labels:
+            failures.append(f"current EditWorkspace three-strength label missing: {kind}")
     editor_auto_plan_4514 = extract_function(main_cpp, "bool EnsureEditorAutoOptimizePlan()")
     for token in ("autoState.enabled = true", "autoState.strength = 0.80f",
                   "autoState.luminanceStrength = 1.0f", "autoState.colorStrength = 1.0f"):

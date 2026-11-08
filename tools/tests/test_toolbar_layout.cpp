@@ -1,5 +1,6 @@
 #include "../../src/toolbar_layout.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -87,8 +88,6 @@ void TestEditorShellGeometry() {
     input.client = fasticc::ToolbarRectF{0.0f, 0.0f, 1200.0f, 800.0f};
     input.inspectorVisible = true;
     input.historyVisible = true;
-    input.inspectorContentHeightDip = 800.0f;
-    input.inspectorScrollOffset = 100.0f;
     const auto layout = fasticc::BuildEditorShellLayout(input);
 
     CHECK(NearlyEqual(layout.rail.left, 0.0f));
@@ -118,10 +117,16 @@ void TestEditorShellGeometry() {
     CHECK(IsInClient(layout.history, client));
     CHECK(IsInClient(layout.safeCanvas, client));
     CHECK(IsInClient(layout.bottom, client));
-    CHECK(layout.inspectorContent.left >= layout.inspector.left - 0.001f);
-    CHECK(layout.inspectorContent.right <= layout.inspector.right + 0.001f);
-    CHECK(layout.inspectorContent.bottom <= layout.inspector.bottom + 0.001f);
-    CHECK(layout.inspectorContent.top < layout.inspector.top);
+
+    fasticc::EditorInspectorLayoutInput inspectorInput;
+    inspectorInput.shell = layout;
+    inspectorInput.tool = fasticc::EditTool::ColorAdjustment;
+    inspectorInput.scrollOffsetPx = 100.0f;
+    const auto inspector = fasticc::BuildEditorInspectorLayout(inspectorInput);
+    CHECK(inspector.content.left >= inspector.viewport.left - 0.001f);
+    CHECK(inspector.content.right <= inspector.viewport.right + 0.001f);
+    CHECK(inspector.content.bottom <= inspector.viewport.bottom + 0.001f);
+    CHECK(inspector.content.top < inspector.viewport.top);
 }
 
 void TestEditorShellSmallAndInvalidInputsStayBounded() {
@@ -131,8 +136,6 @@ void TestEditorShellSmallAndInvalidInputsStayBounded() {
     input.uiScale = 2.0f;
     input.inspectorVisible = true;
     input.historyVisible = true;
-    input.inspectorScrollOffset = 10000.0f;
-    input.inspectorContentHeightDip = 10000.0f;
     const auto layout = fasticc::BuildEditorShellLayout(input);
 
     CHECK(IsInClient(layout.rail, client));
@@ -140,17 +143,23 @@ void TestEditorShellSmallAndInvalidInputsStayBounded() {
     CHECK(IsInClient(layout.history, client));
     CHECK(IsInClient(layout.safeCanvas, client));
     CHECK(IsInClient(layout.bottom, client));
-    CHECK(layout.inspectorContent.right >= layout.inspectorContent.left - 0.001f);
-    CHECK(layout.inspectorContent.bottom >= layout.inspectorContent.top - 0.001f);
-    if (layout.inspector.right > layout.inspector.left && layout.inspector.bottom > layout.inspector.top) {
-        CHECK(layout.inspectorContent.left >= layout.inspector.left - 0.001f);
-        CHECK(layout.inspectorContent.right <= layout.inspector.right + 0.001f);
-        CHECK(layout.inspectorContent.bottom <= layout.inspector.bottom + 0.001f);
+    fasticc::EditorInspectorLayoutInput inspectorInput;
+    inspectorInput.shell = layout;
+    inspectorInput.uiScale = input.uiScale;
+    inspectorInput.tool = fasticc::EditTool::ColorAdjustment;
+    inspectorInput.scrollOffsetPx = 10000.0f;
+    const auto inspector = fasticc::BuildEditorInspectorLayout(inspectorInput);
+    CHECK(inspector.scrollOffsetPx <= inspector.maximumScrollOffsetPx + 0.001f);
+    CHECK(inspector.content.right >= inspector.content.left - 0.001f);
+    CHECK(inspector.content.bottom >= inspector.content.top - 0.001f);
+    if (inspector.viewport.right > inspector.viewport.left && inspector.viewport.bottom > inspector.viewport.top) {
+        CHECK(inspector.content.left >= inspector.viewport.left - 0.001f);
+        CHECK(inspector.content.right <= inspector.viewport.right + 0.001f);
+        CHECK(inspector.content.bottom <= inspector.viewport.bottom + 0.001f);
     }
 
     input.client = fasticc::ToolbarRectF{100.0f, 80.0f, 20.0f, 10.0f};
     input.uiScale = -1.0f;
-    input.inspectorScrollOffset = -100.0f;
     const auto malformed = fasticc::BuildEditorShellLayout(input);
     const fasticc::ToolbarRectF normalizedClient{20.0f, 10.0f, 100.0f, 80.0f};
     CHECK(IsInClient(malformed.rail, normalizedClient));
@@ -158,25 +167,34 @@ void TestEditorShellSmallAndInvalidInputsStayBounded() {
     CHECK(IsInClient(malformed.history, normalizedClient));
     CHECK(IsInClient(malformed.safeCanvas, normalizedClient));
     CHECK(IsInClient(malformed.bottom, normalizedClient));
+    inspectorInput.shell = malformed;
+    inspectorInput.uiScale = input.uiScale;
+    inspectorInput.scrollOffsetPx = -100.0f;
+    const auto malformedInspector = fasticc::BuildEditorInspectorLayout(inspectorInput);
+    CHECK(malformedInspector.scrollOffsetPx >= 0.0f);
+    CHECK(malformedInspector.content.right >= malformedInspector.content.left - 0.001f);
+    CHECK(malformedInspector.content.bottom >= malformedInspector.content.top - 0.001f);
 }
 
 void TestEditorShellContentScrollClamp() {
     fasticc::EditorShellLayoutInput input;
     input.client = fasticc::ToolbarRectF{0.0f, 0.0f, 900.0f, 600.0f};
     input.inspectorVisible = true;
-    input.inspectorContentHeightDip = 20.0f;
-    input.inspectorScrollOffset = 200.0f;
-    auto layout = fasticc::BuildEditorShellLayout(input);
-    CHECK(layout.inspectorContent.top >= layout.inspector.top - 0.001f);
+    const auto shell = fasticc::BuildEditorShellLayout(input);
+    fasticc::EditorInspectorLayoutInput inspectorInput;
+    inspectorInput.shell = shell;
+    auto inspector = fasticc::BuildEditorInspectorLayout(inspectorInput);
+    CHECK(inspector.content.top >= inspector.viewport.top - 0.001f);
 
-    input.inspectorContentHeightDip = 1000.0f;
-    input.inspectorScrollOffset = 100000.0f;
-    layout = fasticc::BuildEditorShellLayout(input);
-    CHECK(layout.inspectorContent.top < layout.inspector.top);
-    CHECK(NearlyEqual(layout.inspectorContent.bottom,
-        layout.inspector.bottom - 14.0f));
-    CHECK(layout.inspectorContent.left >= layout.inspector.left - 0.001f);
-    CHECK(layout.inspectorContent.right <= layout.inspector.right + 0.001f);
+    inspectorInput.tool = fasticc::EditTool::ColorAdjustment;
+    inspectorInput.scrollOffsetPx = 100000.0f;
+    inspector = fasticc::BuildEditorInspectorLayout(inspectorInput);
+    CHECK(inspector.content.top < inspector.viewport.top);
+    CHECK(NearlyEqual(inspector.content.bottom,
+        inspector.viewport.bottom - 14.0f));
+    CHECK(inspector.content.left >= inspector.viewport.left - 0.001f);
+    CHECK(inspector.content.right <= inspector.viewport.right + 0.001f);
+    CHECK(NearlyEqual(inspector.scrollOffsetPx, inspector.maximumScrollOffsetPx));
 }
 
 void TestDockedEditorFrameAcrossDpiAndSizes() {
@@ -220,6 +238,214 @@ void TestFixedInspectorHistoryResizeAndCollapse() {
         auto clamped=fasticc::BuildEditorShellLayout(input);
         CHECK(clamped.inspectorViewport.bottom-clamped.inspectorViewport.top>=100*scale-1);
         CHECK(IsInClient(clamped.history,input.client));
+    }
+}
+
+const fasticc::EditorInspectorCardLayout* FindInspectorCard(
+    const fasticc::EditorInspectorLayout& layout, fasticc::EditorCardId id) {
+    const auto found = std::find_if(layout.cards.begin(), layout.cards.end(),
+        [id](const fasticc::EditorInspectorCardLayout& card) { return card.id == id; });
+    return found == layout.cards.end() ? nullptr : &*found;
+}
+
+const fasticc::EditorInspectorParameterLayout* FindInspectorParameter(
+    const fasticc::EditorInspectorLayout& layout, fasticc::EditorParameterKind kind) {
+    const auto found = std::find_if(layout.parameters.begin(), layout.parameters.end(),
+        [kind](const fasticc::EditorInspectorParameterLayout& parameter) { return parameter.kind == kind; });
+    return found == layout.parameters.end() ? nullptr : &*found;
+}
+
+const fasticc::EditorInspectorActionLayout* FindInspectorAction(
+    const fasticc::EditorInspectorLayout& layout, fasticc::EditorInspectorActionId id) {
+    const auto found = std::find_if(layout.actions.begin(), layout.actions.end(),
+        [id](const fasticc::EditorInspectorActionLayout& action) { return action.id == id; });
+    return found == layout.actions.end() ? nullptr : &*found;
+}
+
+void TestEditorInspectorGeometryAndStableIds() {
+    fasticc::EditorShellLayoutInput shellInput;
+    shellInput.client = {0.0f, 0.0f, 1400.0f, 1800.0f};
+    shellInput.inspectorVisible = true;
+    shellInput.historyVisible = true;
+    shellInput.historyHeightDip = 220.0f;
+    const auto shell = fasticc::BuildEditorShellLayout(shellInput);
+
+    fasticc::EditorInspectorLayoutInput input;
+    input.shell = shell;
+    input.tool = fasticc::EditTool::ColorAdjustment;
+    input.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::Exposure)] = true;
+    input.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::Hue)] = true;
+    const auto color = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(color.cards.size() == 5u);
+    CHECK(color.parameters.size() == 17u);
+    CHECK(color.cards[0].id == fasticc::EditorCardId::BasicLighting);
+    CHECK(color.cards[1].id == fasticc::EditorCardId::WhiteBalance);
+    CHECK(color.cards[2].id == fasticc::EditorCardId::Saturation);
+    CHECK(color.cards[3].id == fasticc::EditorCardId::AdvancedColor);
+    CHECK(color.cards[4].id == fasticc::EditorCardId::Effects);
+    CHECK(color.cards[0].canReset);
+    CHECK(NearlyEqual(color.cards[0].titleText.left - color.cards[0].bounds.left, 10.0f));
+    CHECK(NearlyEqual(color.cards[0].divider.left - color.cards[0].bounds.left, 10.0f));
+    CHECK(NearlyEqual(color.cards[0].titleText.right, color.cards[0].bounds.right - 10.0f));
+    CHECK(NearlyEqual(color.cards[0].divider.right, color.cards[0].bounds.right - 10.0f));
+    const auto* exposure = FindInspectorParameter(color, fasticc::EditorParameterKind::Exposure);
+    const auto* hue = FindInspectorParameter(color, fasticc::EditorParameterKind::Hue);
+    CHECK(exposure != nullptr && exposure->expanded && exposure->visible && exposure->sliderVisible &&
+        exposure->sliderInline && exposure->expandedDetailsVisible);
+    CHECK(hue != nullptr && hue->expanded && hue->visible && hue->sliderVisible);
+    CHECK(hue != nullptr && !hue->sliderInline && hue->expandedDetailsVisible);
+    if (exposure) {
+        CHECK(exposure->label.right <= exposure->slider.left);
+        CHECK(exposure->slider.right <= exposure->value.left);
+        CHECK(exposure->label.top <= exposure->slider.top &&
+            exposure->slider.bottom <= exposure->label.bottom);
+        CHECK(exposure->slider.right <= color.content.right);
+        CHECK(exposure->minimum.right - exposure->minimum.left <= exposure->slider.right - exposure->slider.left);
+        CHECK(exposure->maximum.right - exposure->maximum.left <= exposure->slider.right - exposure->slider.left);
+        CHECK(exposure->minimum.top >= exposure->label.bottom);
+        CHECK(NearlyEqual(exposure->maximum.top, exposure->minimum.top));
+    }
+    const auto* contrast = FindInspectorParameter(color, fasticc::EditorParameterKind::Contrast);
+    const auto* highlights = FindInspectorParameter(color, fasticc::EditorParameterKind::Highlights);
+    const auto* shadows = FindInspectorParameter(color, fasticc::EditorParameterKind::Shadows);
+    CHECK(contrast != nullptr && contrast->sliderInline && contrast->sliderVisible);
+    CHECK(highlights != nullptr && highlights->sliderInline && highlights->sliderVisible);
+    CHECK(shadows != nullptr && shadows->sliderInline && shadows->sliderVisible);
+    if (exposure && contrast && highlights && shadows) {
+        CHECK(NearlyEqual(exposure->value.right, contrast->value.right));
+        CHECK(NearlyEqual(exposure->value.right, highlights->value.right));
+        CHECK(NearlyEqual(exposure->value.right, shadows->value.right));
+        CHECK(exposure->sliderInline && contrast->sliderInline &&
+            highlights->sliderInline && shadows->sliderInline);
+    }
+    const auto* colorReset = FindInspectorAction(color, fasticc::EditorInspectorActionId::ColorReset);
+    CHECK(colorReset != nullptr && colorReset->visible && colorReset->cardId == fasticc::EditorCardId::None);
+    const auto* basic = FindInspectorCard(color, fasticc::EditorCardId::BasicLighting);
+    CHECK(basic != nullptr);
+    if (basic) {
+        const float hitX = (basic->headerHit.left + basic->headerHit.right) * 0.5f;
+        const float hitY = (basic->headerHit.top + basic->headerHit.bottom) * 0.5f;
+        CHECK(fasticc::HitTestEditorCardHeader(color, hitX, hitY) == fasticc::EditorCardId::BasicLighting);
+        CHECK(fasticc::HitTestEditorCardHeader(color, hitX, color.clip.top - 1.0f) == fasticc::EditorCardId::None);
+    }
+
+    input.tool = fasticc::EditTool::AutoOptimize;
+    input.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::AutoStrength)] = true;
+    const auto automatic = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(automatic.cards.size() == 2u);
+    CHECK(automatic.cards[0].id == fasticc::EditorCardId::AutoOptimizeToggle);
+    CHECK(automatic.cards[1].id == fasticc::EditorCardId::AutoOptimizeParameters);
+    CHECK(!automatic.cards[0].canReset && automatic.cards[1].canReset);
+    const auto* autoToggle = FindInspectorAction(automatic, fasticc::EditorInspectorActionId::AutoToggle);
+    const auto* autoReset = FindInspectorAction(automatic, fasticc::EditorInspectorActionId::AutoReset);
+    const auto* autoStrength = FindInspectorParameter(automatic, fasticc::EditorParameterKind::AutoStrength);
+    CHECK(autoToggle != nullptr && autoToggle->cardId == fasticc::EditorCardId::AutoOptimizeToggle);
+    CHECK(autoReset != nullptr && autoReset->cardId == fasticc::EditorCardId::AutoOptimizeParameters);
+    CHECK(autoStrength != nullptr && autoStrength->sliderVisible);
+
+    input.tool = fasticc::EditTool::CropTransform;
+    const auto crop = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(crop.cards.size() == 2u);
+    CHECK(crop.cards[0].id == fasticc::EditorCardId::CropAspect);
+    CHECK(crop.cards[1].id == fasticc::EditorCardId::CropDimensions);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspect) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropWidth) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspectLock) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropHeight) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel) != nullptr &&
+        FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&
+        FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm)->visible);
+
+    input.tool = fasticc::EditTool::Mask;
+    const auto mask = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(mask.cards.size() == 2u);
+    CHECK(mask.cards[0].id == fasticc::EditorCardId::MaskSampling);
+    CHECK(mask.cards[1].id == fasticc::EditorCardId::MaskRefinement);
+    CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskGlobal) != nullptr);
+    CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskConnectivity) != nullptr);
+    CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskReset) != nullptr);
+
+    input.tool = fasticc::EditTool::Annotation;
+    input.annotationBrushActive = true;
+    input.annotationMoveMode = false;
+    const auto annotationBrush = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(annotationBrush.cards.size() == 3u);
+    CHECK(annotationBrush.cards[0].id == fasticc::EditorCardId::AnnotationTool);
+    CHECK(annotationBrush.cards[1].id == fasticc::EditorCardId::RedactionStyle);
+    CHECK(annotationBrush.cards[2].id == fasticc::EditorCardId::BrushSize);
+    CHECK(!annotationBrush.cards[0].canReset && !annotationBrush.cards[1].canReset);
+    CHECK(FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
+    input.annotationMoveMode = true;
+    const auto annotationMove = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(annotationMove.cards.size() == 2u);
+    CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
+    input.annotationBrushActive = false;
+    input.annotationMoveMode = false;
+    CHECK(fasticc::BuildEditorInspectorLayout(input).cards.size() == 2u);
+}
+
+void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
+    for (const float scale : {1.0f, 1.5f, 2.0f}) {
+        fasticc::EditorShellLayoutInput shellInput;
+        shellInput.client = {0.0f, 0.0f, 640.0f * scale, 480.0f * scale};
+        shellInput.uiScale = scale;
+        shellInput.inspectorVisible = true;
+        shellInput.historyVisible = true;
+        shellInput.historyHeightDip = 180.0f;
+        const auto historyExpanded = fasticc::BuildEditorShellLayout(shellInput);
+        fasticc::EditorInspectorLayoutInput inspectorInput;
+        inspectorInput.shell = historyExpanded;
+        inspectorInput.uiScale = scale;
+        inspectorInput.tool = fasticc::EditTool::ColorAdjustment;
+        inspectorInput.rowHeightDip = 34.0f;
+        inspectorInput.contentMarginDip = 14.0f;
+        inspectorInput.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::Exposure)] = true;
+        inspectorInput.expandedParameters[static_cast<std::size_t>(fasticc::EditorParameterKind::GrainSize)] = true;
+        inspectorInput.scrollOffsetPx = 0.0f;
+        const auto atTop = fasticc::BuildEditorInspectorLayout(inspectorInput);
+        const auto* topExposure = FindInspectorParameter(atTop, fasticc::EditorParameterKind::Exposure);
+        CHECK(topExposure != nullptr && topExposure->sliderInline && topExposure->sliderVisible);
+        if (topExposure) {
+            CHECK(NearlyEqual(topExposure->value.right - topExposure->value.left, 58.0f * scale));
+            CHECK(topExposure->label.right <= topExposure->slider.left);
+            CHECK(topExposure->slider.right <= topExposure->value.left);
+        }
+        inspectorInput.scrollOffsetPx = 1000000.0f;
+        const auto scrolled = fasticc::BuildEditorInspectorLayout(inspectorInput);
+        CHECK(scrolled.scrollbarVisible);
+        CHECK(NearlyEqual(scrolled.scrollOffsetPx, scrolled.maximumScrollOffsetPx));
+        CHECK(IsInClient(scrolled.scrollbar, shellInput.client));
+        CHECK(scrolled.scrollbar.right - scrolled.scrollbar.left <= 12.0f * scale + 0.001f);
+        CHECK(scrolled.content.bottom <= scrolled.viewport.bottom + 0.001f);
+        const auto* finalColorReset = FindInspectorAction(scrolled, fasticc::EditorInspectorActionId::ColorReset);
+        CHECK(finalColorReset != nullptr && finalColorReset->visible);
+        CHECK(NearlyEqual(scrolled.scrollPagePx,
+            std::max(30.0f * scale, scrolled.viewport.bottom - scrolled.viewport.top - 46.0f * scale)));
+
+        shellInput.historyCollapsed = true;
+        inspectorInput.shell = fasticc::BuildEditorShellLayout(shellInput);
+        inspectorInput.scrollOffsetPx = 0.0f;
+        const auto historyCollapsed = fasticc::BuildEditorInspectorLayout(inspectorInput);
+        CHECK(historyCollapsed.viewport.bottom >= historyExpanded.inspectorViewport.bottom);
+        CHECK(historyCollapsed.maximumScrollOffsetPx <= scrolled.maximumScrollOffsetPx + 0.001f);
+    }
+
+    fasticc::EditorShellLayoutInput narrowShellInput;
+    narrowShellInput.client = {0.0f, 0.0f, 300.0f, 700.0f};
+    narrowShellInput.inspectorVisible = true;
+    const auto narrowShell = fasticc::BuildEditorShellLayout(narrowShellInput);
+    fasticc::EditorInspectorLayoutInput narrowInput;
+    narrowInput.shell = narrowShell;
+    narrowInput.tool = fasticc::EditTool::ColorAdjustment;
+    const auto narrow = fasticc::BuildEditorInspectorLayout(narrowInput);
+    const auto* narrowExposure = FindInspectorParameter(narrow, fasticc::EditorParameterKind::Exposure);
+    CHECK(narrowExposure != nullptr && !narrowExposure->sliderInline);
+    if (narrowExposure) CHECK(narrowExposure->label.right <= narrowExposure->value.left);
+    for (const auto& action : narrow.actions) {
+        CHECK(action.bounds.left >= narrow.content.left - 0.001f);
+        CHECK(action.bounds.right <= narrow.content.right + 0.001f);
+        CHECK(action.bounds.right >= action.bounds.left);
     }
 }
 
@@ -310,6 +536,8 @@ int main() {
     TestEditorShellContentScrollClamp();
     TestDockedEditorFrameAcrossDpiAndSizes();
     TestFixedInspectorHistoryResizeAndCollapse();
+    TestEditorInspectorGeometryAndStableIds();
+    TestEditorInspectorScrollHistoryDpiAndNarrowWindow();
     TestScaleAndAutoHideTranslation();
     TestMinimumWindowAcrossDpiProfiles();
     TestToolbarPresentationSpec();

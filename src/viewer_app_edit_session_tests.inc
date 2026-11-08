@@ -2538,17 +2538,80 @@
 
         // Each card reset must stay within its visible parameter group.
         SelectEditTool(fasticc::EditTool::ColorAdjustment);
+        editorInspectorScrollOffset_ = 0.0f;
+        LayoutToolbarButtons();
         auto& groupedColorSession = editWorkspaceRuntime_.Session();
+        groupedColorSession.State().color.exposureEv = 1.5f;
+        groupedColorSession.State().color.contrast = 14.0f;
+        groupedColorSession.State().color.highlights = -9.0f;
+        groupedColorSession.State().color.shadows = 27.0f;
         groupedColorSession.State().color.temperature = 23.0f;
         groupedColorSession.State().color.tint = -17.0f;
         groupedColorSession.State().color.saturation = 35.0f;
         groupedColorSession.State().color.vibrance = 42.0f;
         groupedColorSession.Checkpoint(L"card reset test setup");
         const auto groupedColorState = groupedColorSession.State();
+
+        // Use the shared layout's actual header hit rectangle, then send the
+        // same double-click message handled by the production window procedure.
+        const auto groupedInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+        const auto basicLightingCard = std::find_if(groupedInspector.cards.begin(), groupedInspector.cards.end(),
+            [](const auto& card) { return card.id == fasticc::EditorCardId::BasicLighting; });
+        auto basicLightingHit = fasticc::EditorCardId::None;
+        int basicLightingHitX = 0;
+        int basicLightingHitY = 0;
+        if (basicLightingCard != groupedInspector.cards.end()) {
+            basicLightingHitX = static_cast<int>(std::lround(
+                (basicLightingCard->headerHit.left + basicLightingCard->headerHit.right) * 0.5f));
+            basicLightingHitY = static_cast<int>(std::lround(
+                (basicLightingCard->headerHit.top + basicLightingCard->headerHit.bottom) * 0.5f));
+            basicLightingHit = HitTestEditorCardHeader(
+                static_cast<float>(basicLightingHitX), static_cast<float>(basicLightingHitY));
+        }
+        check(basicLightingHit == fasticc::EditorCardId::BasicLighting,
+            L"shared inspector header geometry resolves the Basic Lighting stable card ID");
+        auto expectedBasicReset = groupedColorState;
+        expectedBasicReset.color.exposureEv = 0.0f;
+        expectedBasicReset.color.contrast = 0.0f;
+        expectedBasicReset.color.highlights = 0.0f;
+        expectedBasicReset.color.shadows = 0.0f;
+        const auto historyBeforeHeaderReset = groupedColorSession.CurrentHistoryIndex();
+        if (basicLightingHit == fasticc::EditorCardId::BasicLighting) {
+            // Stage 3 exercises thumbnail selection before this fixture.
+            // Let its production double-click suppression expire before the
+            // independent Inspector gesture.
+            const ULONGLONG now = GetTickCount64();
+            if (now <= suppressViewportDoubleClickUntil_) {
+                const auto remaining = static_cast<DWORD>(suppressViewportDoubleClickUntil_ - now + 1u);
+                fasticc::AppendDiagnosticLog(L"EDIT_SESSION_TEST",
+                    L"Waiting for thumbnail double-click suppression ms=" + std::to_wstring(remaining));
+                Sleep(remaining);
+                // Sleep can return before the coarse tick counter advances
+                // beyond the inclusive suppression deadline.
+                while (GetTickCount64() <= suppressViewportDoubleClickUntil_) Sleep(1u);
+            }
+            SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON,
+                MAKELPARAM(basicLightingHitX, basicLightingHitY));
+        }
+        check(basicLightingHit == fasticc::EditorCardId::BasicLighting &&
+            PersistentEquivalent(expectedBasicReset, groupedColorSession.State()) &&
+            groupedColorSession.CurrentHistoryIndex() == historyBeforeHeaderReset + 1u,
+            L"card-header double click resets the layout-hit group in one normal Session checkpoint");
+        UndoEditSessionState();
+        check(HistoryEquivalent(groupedColorState, groupedColorSession.State()),
+            L"card-header double-click reset is undoable through DocumentSession");
+        RedoEditSessionState();
+        check(PersistentEquivalent(expectedBasicReset, groupedColorSession.State()) &&
+            groupedColorSession.CurrentHistoryIndex() == historyBeforeHeaderReset + 1u,
+            L"card-header reset Redo restores the exact layout-hit parameter group");
+        UndoEditSessionState();
+        check(HistoryEquivalent(groupedColorState, groupedColorSession.State()),
+            L"card-header reset Undo restores the original color state after Redo");
+
         auto expectedCardReset = groupedColorState;
         expectedCardReset.color.temperature = 0.0f;
         expectedCardReset.color.tint = 0.0f;
-        check(ResetEditorCardParameters(L"白平衡") &&
+        check(ResetEditorCardParameters(fasticc::EditorCardId::WhiteBalance) &&
             PersistentEquivalent(expectedCardReset, groupedColorSession.State()),
             L"White balance card reset preserves saturation and vibrance");
         UndoEditSessionState();
@@ -2557,7 +2620,7 @@
         expectedCardReset = groupedColorState;
         expectedCardReset.color.saturation = 0.0f;
         expectedCardReset.color.vibrance = 0.0f;
-        check(ResetEditorCardParameters(L"饱和度") &&
+        check(ResetEditorCardParameters(fasticc::EditorCardId::Saturation) &&
             PersistentEquivalent(expectedCardReset, groupedColorSession.State()),
             L"Saturation card reset preserves white balance and other color parameters");
         UndoEditSessionState();
@@ -2603,7 +2666,7 @@
             const auto saveBusyNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
             const bool saveBusyDirty = dirty_;
             editWorkspaceRuntime_.MarkSaveQueued();
-            check(!ResetEditorCardParameters(L"优化参数") &&
+            check(!ResetEditorCardParameters(fasticc::EditorCardId::AutoOptimizeParameters) &&
                 HistoryEquivalent(saveBusyState, CurrentEditSessionState()) &&
                 editWorkspaceRuntime_.Session().Revision() == saveBusyRevision &&
                 editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == saveBusyNode &&
@@ -2611,7 +2674,7 @@
                 L"SaveBusy rejects the optimization-card reset without mutating Session history");
             editWorkspaceRuntime_.MarkSaveFailed();
 
-            const bool resetAccepted = ResetEditorCardParameters(L"优化参数");
+            const bool resetAccepted = ResetEditorCardParameters(fasticc::EditorCardId::AutoOptimizeParameters);
             const auto& resetAuto = CurrentEditSessionState().autoOptimize;
             const auto close = [](float left, float right) {
                 return std::fabs(left - right) <= 0.000001f;
@@ -4479,11 +4542,21 @@
         SendMessageW(editorColorContrastButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorContrastButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         const auto beforeContrastExpansionHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        check(!contrastWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Contrast &&
+        const bool contrastExpansionWasPending = !contrastWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::Contrast;
+        const bool contrastExpansionCommitted = contrastExpansionWasPending &&
             finishPendingEditorParameterClick() && exposureWidgets.expanded && contrastWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeContrastExpansionHistory &&
-            std::fabs(EditorParameterCardExtraDip(0) - 2.0f * kEditorParameterSliderRowDip) < 0.01f,
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeContrastExpansionHistory;
+        const auto contrastExpandedLayout = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+        const auto contrastLayoutRow = std::find_if(contrastExpandedLayout.parameters.begin(),
+            contrastExpandedLayout.parameters.end(), [](const auto& row) {
+                return row.kind == EditorParameterKind::Contrast;
+            });
+        const bool contrastLayoutExpanded = contrastLayoutRow != contrastExpandedLayout.parameters.end() &&
+            contrastLayoutRow->cardId == fasticc::EditorCardId::BasicLighting &&
+            contrastLayoutRow->expanded &&
+            contrastLayoutRow->slider.bottom > contrastLayoutRow->slider.top;
+        check(contrastExpansionCommitted && contrastLayoutExpanded,
             L"one delayed title click expands another parameter without editing or hiding existing sliders");
         const auto beforeTitleToggleHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
@@ -4584,9 +4657,16 @@
         UpdateToolbarState();
         SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorParameterCollapseBase +
             static_cast<UINT>(EditorParameterKind::Exposure), BN_CLICKED), reinterpret_cast<LPARAM>(exposureWidgets.collapse));
-        check(!exposureWidgets.expanded && !IsWindowVisible(exposureWidgets.slider) && contrastWidgets.expanded &&
+        const auto collapsedInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+        const auto collapsedExposure = std::find_if(collapsedInspector.parameters.begin(), collapsedInspector.parameters.end(),
+            [](const auto& row) { return row.kind == EditorParameterKind::Exposure; });
+        const bool exposureInline = collapsedExposure != collapsedInspector.parameters.end() &&
+            collapsedExposure->sliderInline && collapsedExposure->sliderVisible;
+        check(!exposureWidgets.expanded && (IsWindowVisible(exposureWidgets.slider) != FALSE) == exposureInline &&
+            !IsWindowVisible(exposureWidgets.collapse) && !IsWindowVisible(exposureWidgets.minimum) &&
+            !IsWindowVisible(exposureWidgets.maximum) && contrastWidgets.expanded &&
             EditorParameterValue(EditorParameterKind::Exposure) == 5.0f,
-            L"left collapse glyph hides its own parameter slider without editing");
+            L"collapse hides parameter details, preserves an inline slider and leaves the value unchanged");
 
         // Both panes retain independent offsets and reserve a dedicated gutter.
         const auto beforePaneScrollHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
@@ -4596,13 +4676,23 @@
         check(IsWindowVisible(editorInspectorScrollBar_),
             L"overflowing expanded parameters expose their own scrollbar above history");
         const auto reservedShell = CurrentEditorShellLayout();
+        const auto reservedInspector = CurrentEditorInspectorLayout(reservedShell);
         check(std::fabs(reservedShell.historyHeader.bottom - reservedShell.historyHeader.top -
                 UiF(32.0f * 1.6f)) <= UiF(1.0f),
             L"history title allocates sixty percent more height with DPI pixel rounding");
-        check(reservedShell.inspectorContent.right <= reservedShell.inspectorViewport.right - UiF(kEditorScrollbarReserveDip),
+        check(reservedInspector.scrollbarVisible &&
+            reservedInspector.content.right <= reservedInspector.scrollbar.left &&
+            reservedInspector.scrollbar.right <= reservedInspector.viewport.right,
             L"parameter content reserves the scrollbar gutter before controls and cards are laid out");
         SendMessageW(hwnd_, WM_VSCROLL, MAKEWPARAM(SB_BOTTOM, 0), reinterpret_cast<LPARAM>(editorInspectorScrollBar_));
-        check(std::fabs(editorInspectorScrollOffset_ - EditorInspectorMaximumScroll(CurrentEditorShellLayout())) < 0.01f &&
+        const auto bottomInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+        const auto bottomGrainSize = std::find_if(bottomInspector.parameters.begin(), bottomInspector.parameters.end(),
+            [](const auto& row) { return row.kind == EditorParameterKind::GrainSize; });
+        const auto bottomColorReset = std::find_if(bottomInspector.actions.begin(), bottomInspector.actions.end(),
+            [](const auto& action) { return action.id == fasticc::EditorInspectorActionId::ColorReset; });
+        check(std::fabs(editorInspectorScrollOffset_ - bottomInspector.maximumScrollOffsetPx) < 0.01f &&
+            bottomGrainSize != bottomInspector.parameters.end() && bottomGrainSize->visible &&
+            bottomColorReset != bottomInspector.actions.end() && bottomColorReset->visible &&
             IsWindowVisible(editorEffectsGrainSizeButton_) && IsWindowVisible(editorColorResetButton_) &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforePaneScrollHistory,
             L"parameter scrollbar reaches the final grain-size and action rows without changing history");
@@ -4700,15 +4790,16 @@
             std::fabs(editHistoryScrollOffset_ - EditHistoryMaximumScroll(EditorHistoryPanelRect(), branchedHistory.size())) < 0.01f,
             L"appending on the new branch continues following its tail to the bottom");
         const float previousHistoryHeight = editorHistoryHeightDip_;
-        const float previousParameterMaximum = EditorInspectorMaximumScroll(CurrentEditorShellLayout());
+        const float previousParameterMaximum =
+            CurrentEditorInspectorLayout(CurrentEditorShellLayout()).maximumScrollOffsetPx;
         editorHistoryHeightDip_ += 60.0f;
         LayoutToolbarButtons();
-        check(EditorInspectorMaximumScroll(CurrentEditorShellLayout()) >= previousParameterMaximum,
+        check(CurrentEditorInspectorLayout(CurrentEditorShellLayout()).maximumScrollOffsetPx >= previousParameterMaximum,
             L"enlarging history recomputes the parameter scrollbar from the remaining upper viewport");
         editorHistoryVisible_ = false;
         LayoutToolbarButtons();
         check(!IsWindowVisible(editorHistoryScrollBar_) &&
-            EditorInspectorMaximumScroll(CurrentEditorShellLayout()) <= previousParameterMaximum,
+            CurrentEditorInspectorLayout(CurrentEditorShellLayout()).maximumScrollOffsetPx <= previousParameterMaximum,
             L"collapsed history retires its scrollbar and restores upper scrolling space");
         editorHistoryVisible_ = true;
         editorHistoryHeightDip_ = previousHistoryHeight;
@@ -5250,9 +5341,16 @@
             const auto staleSourceToken = clearPreviewAndStartDelayed(
                 L"source invalidation starts a delayed preview before handoff");
             controlledRestoreDelayMs_.store(0u);
+            // Replacing the source is blocked while Full Editor owns it.
+            // Exercise that guard before leaving through the workspace owner.
             OpenResolvedPath(switchedPath.wstring(), std::wstring{}, sourceImage);
+            check(editWorkspaceRuntime_.Active() && SamePath(CurrentSourcePath(), sourcePath) &&
+                staleSourceToken.Valid() && editWorkspaceRuntime_.IsRestoreRequestCurrent(staleSourceToken),
+                L"source replacement respects the active editor and its preview token");
+            LeaveEditWorkspaceNow();
             check(!staleSourceToken.Valid() || !editWorkspaceRuntime_.IsRestoreRequestCurrent(staleSourceToken),
-                L"OpenResolvedPath retires the old source preview token");
+                L"leaving the editor retires the old source preview token before handoff");
+            OpenResolvedPath(switchedPath.wstring(), std::wstring{}, sourceImage);
             check(waitBrowseSource(switchedPath.wstring(), sourceImage, 20000u),
                 L"source handoff accepts the new physical source without stale edit pixels");
             check(waitRestoreIdle(20000u),
@@ -5375,6 +5473,10 @@
             check(verified && fullResolution,
                 L"production SaveCopy publishes a verified full-resolution sample result");
             HandleRecipeSaveReady(saveCompletion.release());
+            if (saveCommitted) {
+                check(FullEditorVisible() && !editCommitCoordinator_.Active() && IsWindowEnabled(exposure),
+                    L"SaveCopy completion stays in Full Editor and restores native edit input");
+            }
         }
 
         // SaveCopy marks the submitted snapshot as saved but intentionally
@@ -5685,6 +5787,7 @@
         check(controlShowsDetectionCount(splitRowsEdit_, automaticDetection.rows) &&
             controlShowsDetectionCount(splitColsEdit_, automaticDetection.cols),
             L"initial automatic detection fills row and column fields with detected counts");
+        SetFocus(hwnd_);
         const LONG_PTR rowStyle = GetWindowLongPtrW(splitRowsEdit_, GWL_STYLE);
         const LONG_PTR colStyle = GetWindowLongPtrW(splitColsEdit_, GWL_STYLE);
         const auto editPaintSamples = [](HWND edit) {
@@ -5693,6 +5796,7 @@
                 COLORREF topPadding = CLR_INVALID;
                 COLORREF bottomPadding = CLR_INVALID;
                 COLORREF border = CLR_INVALID;
+                bool completeFrame = false;
             } samples;
             if (!edit || !IsWindowVisible(edit)) return samples;
             RedrawWindow(edit, nullptr, nullptr,
@@ -5721,6 +5825,11 @@
                 samples.background = GetPixel(dc, clientLeft + clientWidth - 3,
                     clientTop + clientHeight / 2);
                 samples.border = GetPixel(dc, windowWidth / 2, 0);
+                samples.completeFrame = samples.border != CLR_INVALID &&
+                    samples.border != RGB(255, 255, 255) &&
+                    GetPixel(dc, windowWidth / 2, windowHeight - 1) == samples.border &&
+                    GetPixel(dc, 0, windowHeight / 2) == samples.border &&
+                    GetPixel(dc, windowWidth - 1, windowHeight / 2) == samples.border;
                 if (topPaddingHeight > 0) {
                     samples.topPadding = GetPixel(dc, windowWidth / 2,
                         frameTop + topPaddingHeight / 2);
@@ -5751,11 +5860,8 @@
             rowPaint.background == RGB(255, 255, 255) && colPaint.background == RGB(255, 255, 255) &&
             rowPaint.topPadding == RGB(255, 255, 255) && rowPaint.bottomPadding == RGB(255, 255, 255) &&
             colPaint.topPadding == RGB(255, 255, 255) && colPaint.bottomPadding == RGB(255, 255, 255);
-        // Validate the reported visual defect directly. Native edit theming
-        // need not retain the creation-time border bits or color its outermost
-        // pixel; client and vertical padding must remain measurable and white.
-        const bool measurableFrames = rowPaint.border != CLR_INVALID && colPaint.border != CLR_INVALID;
-        const bool fieldsPaintCorrectly = whiteEditBackground && measurableFrames;
+        const bool fieldsPaintCorrectly = whiteEditBackground &&
+            rowPaint.completeFrame && colPaint.completeFrame && rowPaint.border == colPaint.border;
         if (!fieldsPaintCorrectly) {
             fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST",
                 L"field-paint-detail rowStyle=" + std::to_wstring(rowStyle) +
@@ -5772,7 +5878,7 @@
                 L" colColorMessage=" + (colColorMessagePaintsWhite ? L"1" : L"0"));
         }
         check(fieldsPaintCorrectly,
-            L"row and column fields paint white across client and vertical padding");
+            L"row and column fields have white interiors and complete matching frames");
         SetFitMode();
         const auto grid = fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2);
         splitSession_.Reset(grid);
@@ -5831,6 +5937,20 @@
         check(ReadSplitDimension(splitRowsEdit_) == 3 && splitSession_.Detection().rows == 2,
             L"numeric focus selects existing value and edits a draft");
         check(GetFocus() == splitRowsEdit_, L"EN_CHANGE preserves native numeric focus");
+        const auto focusedRows = editPaintSamples(splitRowsEdit_);
+        const auto idleCols = editPaintSamples(splitColsEdit_);
+        check(focusedRows.completeFrame && idleCols.completeFrame &&
+            focusedRows.border != idleCols.border &&
+            focusedRows.topPadding == RGB(255, 255, 255) &&
+            focusedRows.bottomPadding == RGB(255, 255, 255),
+            L"typing and the redetect relayout preserve the focused frame and white padding");
+        SetFocus(splitColsEdit_);
+        const auto idleRows = editPaintSamples(splitRowsEdit_);
+        const auto focusedCols = editPaintSamples(splitColsEdit_);
+        check(idleRows.completeFrame && focusedCols.completeFrame &&
+            idleRows.border == idleCols.border && focusedCols.border == focusedRows.border,
+            L"switching numeric focus repaints all edges of both fields");
+        SetFocus(splitRowsEdit_);
         SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
         SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_DELETE, 0);
         check(!ReadSplitDimension(splitRowsEdit_) && splitSession_.Boundaries().size() == grid.boundaries.size(),

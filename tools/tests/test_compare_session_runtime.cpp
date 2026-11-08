@@ -67,6 +67,23 @@ int main(){
     assert(pending && pending->reason==fasticc::CompareLoadReason::ManualOpen);
     assert(!s.PendingSourceByRole()[1]);
 
+    {
+        fasticc::CompareSessionRuntime navigation;
+        navigation.CommitPaneSource(0u,qualityProxy,file,identity);
+        navigation.SetFailedNavigationPath(0u,L"unreadable.jpg");
+        assert(navigation.PanePath()[0]==L"a.jpg");
+        const auto next=navigation.BeginLoadRequest(0u,file,fasticc::CompareLoadReason::Navigation,L"a.jpg");
+        assert(navigation.FailedNavigationPath(0u)==L"unreadable.jpg");
+        navigation.CommitPaneSource(0u,qualityProxy,file,identity);
+        assert(navigation.FailedNavigationPath(0u).empty());
+        const auto upgrade=navigation.BeginUpgradeRequest(0u,L"a.jpg");
+        const auto proof=navigation.BeginLoadRequest(0u,file,fasticc::CompareLoadReason::CmykProof,L"a.jpg");
+        assert(!navigation.CanCommitLoad(0u,next.generation,next.ticket));
+        assert(navigation.CanCommitLoad(0u,proof.generation,proof.ticket));
+        assert(navigation.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
+        assert(navigation.PaneImage()[0]==qualityProxy);
+    }
+
     s.SetPaneView(0u,2.0f,0.25f,0.75f);
     s.SetPaneView(1u,1.5f,0.2f,0.8f);
     s.CommitPaneImage(1u,std::make_shared<fasticc::DecodedImage>());

@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,10 @@ private:
     static LRESULT CALLBACK SearchEditWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     static bool RegisterPopupClass(HINSTANCE instance);
     void LayoutChildren();
+    void UpdateCornerArtwork();
+    void ClearCornerArtwork() noexcept;
+    bool PaintCardBody(HDC dc, const RECT& dirty, HBRUSH fill, int stroke);
+    bool IsArtworkTransparent(POINT point) const noexcept;
     void LayoutDocumentChildren();
     void BuildDocumentText();
     bool BuildDocumentSearchResults();
@@ -69,6 +75,12 @@ private:
 
     HWND owner_ = nullptr;
     HWND popup_ = nullptr;
+    std::array<HWND, 4> cornerWindows_{};
+    std::array<std::vector<std::uint32_t>, 4> cornerBody_{};
+    RECT cornerCard_{};
+    POINT cornerScreenOrigin_{};
+    UINT cornerDpi_ = 0;
+    int cornerExtent_ = 0;
     HWND edit_ = nullptr;
     HWND secondEdit_ = nullptr;
     HWND searchEdit_ = nullptr;

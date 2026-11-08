@@ -11,6 +11,9 @@ ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
 batch_ui = (ROOT / 'src/batch_conversion_ui.cpp').read_text(encoding='utf-8')
 batch_h = (ROOT / 'src/batch_conversion_ui.h').read_text(encoding='utf-8')
 batch_inc = (ROOT / 'src/viewer_app_batch_conversion.inc').read_text(encoding='utf-8')
+edit_inc = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8')
+toolbar_layout_h = (ROOT / 'src/toolbar_layout.h').read_text(encoding='utf-8')
+toolbar_layout_cpp = (ROOT / 'src/toolbar_layout.cpp').read_text(encoding='utf-8')
 edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
@@ -111,11 +114,14 @@ require('place(customCropCancelButton_' in quick_crop_layout and 'place(customCr
 require('cropScaleLabelButton_' not in quick_crop_layout and 'cropScaleEdit_' not in quick_crop_layout and
         'cropScaleUnitButton_' not in quick_crop_layout,
         'visible quick-crop toolbar must not expose output multiplier controls')
-edit_crop_layout = block(toolbar_layout, '} else if (editActiveTool_ == fasticc::EditTool::CropTransform)', '} else if (editActiveTool_ == fasticc::EditTool::Mask)')
-require('editorCropCancelButton_' in edit_crop_layout and 'editorCropConfirmButton_' in edit_crop_layout,
+inspector_layout = block(toolbar_layout, 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit)', 'finishLayout();')
+inspector_action_controls = block(edit_inc, 'HWND EditorControlForInspectorAction(', 'bool ResetEditorCardParameters(')
+require('EditorControlForInspectorAction(action.id)' in inspector_layout and
+        'EditorInspectorActionId::CropCancel: return editorCropCancelButton_' in inspector_action_controls and
+        'EditorInspectorActionId::CropConfirm: return editorCropConfirmButton_' in inspector_action_controls,
         'edit crop option row must expose cancel/confirm actions')
-require('cropScaleLabelButton_' not in edit_crop_layout and 'cropScaleEdit_' not in edit_crop_layout and
-        'cropScaleUnitButton_' not in edit_crop_layout,
+require(not any(control in inspector_layout + inspector_action_controls
+                for control in ('cropScaleLabelButton_', 'cropScaleEdit_', 'cropScaleUnitButton_')),
         'edit crop option row must not expose output multiplier controls')
 
 # Compare: one unified session. Original uses role-specific label "原图 A", comparison roles use "图片 B"/"图片 C"/"图片 D".
@@ -192,13 +198,42 @@ require('RGB(66, 119, 164)' not in main and 'D2D1::ColorF(0.0f, 0.47f, 0.84f)' n
 require('editorAutoStrengthButton_' in main and 'editorAutoLuminanceButton_' in main and
         'editorAutoColorButton_' in main,
         'EditWorkspace auto-optimize numeric controls are missing')
-require('SetControlTextIfChanged(editorAutoStrengthButton_, L"强度 "' in main and
-        'SetControlTextIfChanged(editorAutoLuminanceButton_, L"明暗 "' in main and
-        'SetControlTextIfChanged(editorAutoColorButton_, L"颜色 "' in main,
+editor_parameter_texts = block(main, 'void UpdateEditorControlTexts()', 'void ')
+require('EditorParameterLabel(kind)' in editor_parameter_texts and
+        'EditorParameterValueText(kind, true)' in editor_parameter_texts and
+        'SyncEditorParameterWidgets(kind)' in editor_parameter_texts and
+        'SetControlTextIfChanged(widget.value, EditorParameterValueText(kind))' in edit_inc and
+        'DrawTextW(item->hDC, EditorParameterLabel(kind)' in main,
         'EditWorkspace auto-optimize values are not rendered')
 require('case kButtonAutoOptimize:' in main and 'EnterEditWorkspace();' in main and
         'bool EnsureEditorAutoOptimizePlan()' in main,
         'main Auto Optimize entry is not routed through EditWorkspace')
+
+# The Basic Lighting pilot projects a resident slider from existing Inspector geometry.
+inline_inspector_geometry = block(toolbar_layout_cpp,
+    'EditorInspectorLayout BuildEditorInspectorLayout(', 'EditorCardId HitTestEditorCardHeader(')
+require('bool sliderInline = false;' in toolbar_layout_h and
+        'bool expandedDetailsVisible = false;' in toolbar_layout_h and
+        'card.id == EditorCardId::BasicLighting' in inline_inspector_geometry and
+        'parameter.sliderInline = true;' in inline_inspector_geometry,
+        'Basic Lighting inline slider must remain a derived Inspector layout projection')
+inspector_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
+require('row.sliderInline' in inspector_layout and 'row.expandedDetailsVisible' in inspector_layout,
+        'inline slider HWND placement must remain distinct from its optional range detail row')
+parameter_value_owner = block(edit_inc, 'static LRESULT CALLBACK EditorParameterValueSubclassProc(',
+                              'void EnsureEditorParameterWidgets()')
+parameter_widget_creation = block(edit_inc, 'void EnsureEditorParameterWidgets()',
+                                  'static LRESULT CALLBACK EditorParameterSliderSubclassProc(')
+parameter_slider_route = block(edit_inc, 'bool HandleEditorParameterSlider(', 'void QueueEditorParameterPreview(')
+parameter_value_commit = block(edit_inc, 'void CommitEditorParameterInput(', 'void ExpandEditorParameterSlider(')
+require('ES_RIGHT | ES_AUTOHSCROLL' in parameter_widget_creation and
+        'TRACKBAR_CLASSW' in parameter_widget_creation and 'WS_TABSTOP' in parameter_widget_creation and
+        'GetNextDlgTabItem(' in parameter_value_owner and 'WM_KILLFOCUS' in parameter_value_owner and
+        'SetEditorParameterValue(kind' in parameter_slider_route and
+        'QueueEditorParameterPreview();' in parameter_slider_route and
+        'EndEditorParameterScrub(false)' in parameter_slider_route and
+        'Session().Checkpoint(EditorParameterHistoryLabel(kind))' in parameter_value_commit,
+        'Basic Lighting must keep native keyboard/focus, slider preview, and one Session history path')
 
 # Thumbnail navigation clarity: 4.5.97+ uses the in-canvas F browser, not the retired bottom strip.
 require('ToggleViewportThumbnailBrowserAtCursor' in main and 'DrawNormalThumbnailBrowser' in main and

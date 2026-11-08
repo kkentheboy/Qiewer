@@ -64,8 +64,8 @@ constexpr UINT kUiTimer = 1u;
 constexpr UINT kUiTimerPeriodMs = 50u;
 constexpr UINT kInitialWidth = 1060u;
 constexpr UINT kInitialHeight = 680u;
-constexpr UINT kMinimumWidth = 800u;
-constexpr UINT kMinimumHeight = 520u;
+constexpr int kMinimumClientWidth = 820;
+constexpr int kMinimumClientHeight = 508;
 constexpr int kThumbnailLogicalSize = 64;
 constexpr int kControlRadiusLogical = 7;
 constexpr int kListRadiusLogical = 10;
@@ -393,12 +393,12 @@ std::wstring StageText(const BatchRow& row) {
 
 std::wstring SourceDimensionText(const BatchRow& row) {
     if (row.preview.width == 0u || row.preview.height == 0u) return L"—";
-    return std::to_wstring(row.preview.width) + L" × " + std::to_wstring(row.preview.height);
+    return std::to_wstring(row.preview.width) + L"×" + std::to_wstring(row.preview.height);
 }
 
 std::wstring TargetDimensionText(const DialogState& state, const BatchRow& row) {
     if (row.stage == RowStage::Completed && row.result.width > 0u && row.result.height > 0u) {
-        return std::to_wstring(row.result.width) + L" × " + std::to_wstring(row.result.height);
+        return std::to_wstring(row.result.width) + L"×" + std::to_wstring(row.result.height);
     }
     if (row.stage == RowStage::Failed || row.stage == RowStage::Cancelled) return L"—";
     if (row.inspectionFinished && row.preview.width > 0u && row.preview.height > 0u) {
@@ -407,9 +407,9 @@ std::wstring TargetDimensionText(const DialogState& state, const BatchRow& row) 
         ComputeScaledDimensions(
             row.preview.width, row.preview.height, state.options.maxLongEdge,
             targetWidth, targetHeight);
-        return std::to_wstring(targetWidth) + L" × " + std::to_wstring(targetHeight);
+        return std::to_wstring(targetWidth) + L"×" + std::to_wstring(targetHeight);
     }
-    return L"待转换";
+    return L"—";
 }
 
 HBITMAP CreatePlaceholderBitmap(int side) {
@@ -510,9 +510,9 @@ void DrawCardHeading(HDC dc, const RECT& card, const wchar_t* title,
     SelectObject(dc, oldTitleFont);
 
     if (subtitle && *subtitle) {
-        RECT subtitleRect{left + MulDiv(12, scale, 96),
-            top + MulDiv(24, scale, 96), card.right - MulDiv(16, scale, 96),
-            top + MulDiv(40, scale, 96)};
+        RECT subtitleRect{left,
+            top + MulDiv(30, scale, 96), card.right - MulDiv(16, scale, 96),
+            top + MulDiv(50, scale, 96)};
         SetTextColor(dc, kMutedTextColor);
         const HGDIOBJ oldBodyFont = SelectObject(dc,
             bodyFont ? bodyFont : GetStockObject(DEFAULT_GUI_FONT));
@@ -534,7 +534,7 @@ void PaintDialogChrome(DialogState& state, HDC dc) {
     PaintRoundedPanel(dc, state.footerCard, kCardColor, panelBorder, radius, chrome.drawBorder);
     DrawCardHeading(dc, state.settingsCard, L"转换设置",
         state.options.psdAutoExport ? nullptr :
-            L"读取磁盘上的文件。要导出未保存的编辑，请在编辑器中选择“保存副本”。",
+            L"从磁盘读取原文件。未保存的编辑可在编辑器中通过“保存副本”导出。",
         state.titleFont, state.font, scale);
     DrawCardHeading(dc, state.taskCard, L"转换任务",
         nullptr, state.titleFont, state.font, scale);
@@ -734,11 +734,12 @@ void AddListColumns(DialogState& state) {
 void LayoutColumns(DialogState& state, int width) {
     if (!state.fileList) return;
     const int fixed[] = {
-        Scale(state, 74), Scale(state, 82), Scale(state, 78),
-        Scale(state, 84), Scale(state, 82), Scale(state, 82), Scale(state, 88)};
-    int fileWidth = width;
+        Scale(state, 62), Scale(state, 94), Scale(state, 66),
+        Scale(state, 100), Scale(state, 94), Scale(state, 74), Scale(state, 80)};
+    // Reserve room for the vertical scrollbar when the queue fills.
+    int fileWidth = width - GetSystemMetricsForDpi(SM_CXVSCROLL, state.dpi);
     for (int value : fixed) fileWidth -= value;
-    fileWidth = std::max(Scale(state, 180), fileWidth);
+    fileWidth = std::max(Scale(state, 156), fileWidth);
     ListView_SetColumnWidth(state.fileList, 0, fileWidth);
     for (int i = 0; i < static_cast<int>(std::size(fixed)); ++i) {
         ListView_SetColumnWidth(state.fileList, i + 1, fixed[i]);
@@ -793,9 +794,7 @@ void UpdateListItem(DialogState& state, std::size_t index) {
             ? (row.result.success ? ExtensionText(row.result.outputPath) : L"PNG / JPG（自动）")
             : format->label,
         TargetDimensionText(state, row),
-        row.stage == RowStage::Completed ? FormatBytes(row.result.bytes)
-                                         : (row.stage == RowStage::Failed ||
-                                            row.stage == RowStage::Cancelled ? L"—" : L"待转换"),
+        row.stage == RowStage::Completed ? FormatBytes(row.result.bytes) : L"—",
         StageText(row),
     };
     LVITEMW item{};
@@ -908,10 +907,10 @@ void SetBusyControls(DialogState& state) {
     if (state.alphaNotice) {
         const bool jpeg = SelectedFormat(state) == BatchConversionFormat::Jpeg;
         SetWindowTextSafe(state.alphaNotice, state.options.psdAutoExport
-            ? L"透明图导出 PNG，否则 JPG；原尺寸；保存到源文件夹；重名自动编号"
+            ? L"透明图导出 PNG，其余导出 JPG。保持原尺寸，保存到源文件夹，重名自动编号。"
             : jpeg
-            ? L"JPG 透明区域将以白底处理；保留原图"
-            : L"无损编码；保留原图；重名自动编号");
+            ? L"JPG 的透明区域填充为白色。保留原图，重名自动编号。"
+            : L"无损编码。保留原图，重名自动编号。");
         ShowWindow(state.alphaNotice, SW_SHOW);
     }
     if (state.hoveredControl && !IsWindowEnabled(state.hoveredControl)) {
@@ -963,111 +962,81 @@ void RecreateFont(DialogState& state) {
 }
 
 void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
-    if (!state.hwnd) return;
+    if (!state.hwnd || clientWidth <= 0 || clientHeight <= 0) return;
     const int margin = Scale(state, 16);
     const int gap = Scale(state, 12);
-    const int controlHeight = Scale(state, 30);
+    const int controlHeight = Scale(state, 32);
     const int buttonHeight = Scale(state, 32);
-    const int width = std::max(0, clientWidth - margin * 2);
-    const int cardRight = margin + width;
-    const int sourceNoteSpace = Scale(state, state.options.psdAutoExport ? 0 : 6);
-    const int settingsHeight = Scale(state, 170) + sourceNoteSpace;
-    const int footerHeight = Scale(state, 86);
+    const int cardRight = clientWidth - margin;
+    const int sourceNoteSpace = Scale(state, state.options.psdAutoExport ? 0 : 26);
     const int settingsTop = margin;
-    const int settingsBottom = settingsTop + settingsHeight;
+    const int settingsBottom = settingsTop + Scale(state, 184) + sourceNoteSpace;
     const int taskTop = settingsBottom + gap;
-    const int footerTop = std::max(taskTop + Scale(state, 140),
-        clientHeight - margin - footerHeight);
-    const int taskBottom = std::max(taskTop + Scale(state, 120), footerTop - gap);
+    const int footerBottom = clientHeight - margin;
+    const int footerTop = footerBottom - Scale(state, 84);
+    const int taskBottom = footerTop - gap;
 
     state.settingsCard = {margin, settingsTop, cardRight, settingsBottom};
     state.taskCard = {margin, taskTop, cardRight, taskBottom};
-    state.footerCard = {margin, footerTop, cardRight,
-        std::max(footerTop + Scale(state, 60), clientHeight - margin)};
+    state.footerCard = {margin, footerTop, cardRight, footerBottom};
 
     const int contentLeft = margin + Scale(state, 16);
     const int contentRight = cardRight - Scale(state, 16);
-    const int row1 = settingsTop + Scale(state, 48) + sourceNoteSpace;
-    const int row2 = row1 + controlHeight + Scale(state, 8);
-    const int row3 = row2 + controlHeight + Scale(state, 8);
+    const int contentWidth = contentRight - contentLeft;
+    const auto place = [](HWND control, int x, int y, int width, int height) {
+        SetWindowPos(control, nullptr, x, y, std::max(0, width), std::max(0, height),
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    };
 
-    const int formatLabelWidth = Scale(state, 42);
-    SetWindowPos(state.formatLabel, nullptr, contentLeft, row1, formatLabelWidth, controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.formatCombo, nullptr, contentLeft + formatLabelWidth, row1,
-        Scale(state, 100), Scale(state, 200), SWP_NOZORDER | SWP_NOACTIVATE);
-    int x = contentLeft + formatLabelWidth + Scale(state, 114);
+    const int labelY = settingsTop + Scale(state, 44) + sourceNoteSpace;
+    const int fieldY = labelY + Scale(state, 24);
+    const int fieldGroupWidth = contentWidth / 4;
+    place(state.formatLabel, contentLeft, labelY, fieldGroupWidth, Scale(state, 22));
+    RECT comboBounds{};
+    GetWindowRect(state.formatCombo, &comboBounds);
+    const int comboHeight = comboBounds.bottom - comboBounds.top;
+    const int comboY = fieldY + (comboHeight > 0 ? std::max(0, (controlHeight - comboHeight) / 2) : 0);
+    place(state.formatCombo, contentLeft, comboY,
+        std::min(Scale(state, 164), fieldGroupWidth - gap), Scale(state, 200));
+    const auto placeNumericField = [&](int column, HWND label, HWND edit, HWND suffix) {
+        const int x = contentLeft + column * fieldGroupWidth;
+        const int editWidth = Scale(state, 72);
+        const int suffixOffset = editWidth + Scale(state, 8);
+        place(label, x, labelY, fieldGroupWidth - gap, Scale(state, 22));
+        place(edit, x, fieldY, editWidth, controlHeight);
+        place(suffix, x + suffixOffset, fieldY, fieldGroupWidth - suffixOffset - gap, controlHeight);
+    };
+    placeNumericField(1, state.qualityLabel, state.qualityEdit, state.qualitySuffix);
+    placeNumericField(2, state.maxLongEdgeLabel, state.maxLongEdgeEdit, state.maxLongEdgeSuffix);
+    placeNumericField(3, state.maxKilobytesLabel, state.maxKilobytesEdit, state.maxKilobytesSuffix);
 
-    SetWindowPos(state.qualityLabel, nullptr, x, row1, Scale(state, 42), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 42);
-    SetWindowPos(state.qualityEdit, nullptr, x, row1, Scale(state, 48), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 52);
-    SetWindowPos(state.qualitySuffix, nullptr, x, row1, Scale(state, 20), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 26);
+    const int outputY = fieldY + controlHeight + Scale(state, 12);
+    const int outputX = contentLeft + Scale(state, 74);
+    const int browseWidth = Scale(state, 76);
+    const int browseX = contentRight - browseWidth;
+    place(state.outputLabel, contentLeft, outputY, outputX - contentLeft, controlHeight);
+    place(state.outputDirectoryEdit, outputX, outputY, browseX - gap - outputX, controlHeight);
+    place(state.browseOutputButton, browseX, outputY, browseWidth, controlHeight);
+    place(state.alphaNotice, contentLeft, outputY + controlHeight + Scale(state, 4),
+        contentWidth, Scale(state, 24));
 
-    SetWindowPos(state.maxLongEdgeLabel, nullptr, x, row1, Scale(state, 54), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 54);
-    SetWindowPos(state.maxLongEdgeEdit, nullptr, x, row1, Scale(state, 64), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 68);
-    SetWindowPos(state.maxLongEdgeSuffix, nullptr, x, row1, Scale(state, 100), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 106);
-
-    SetWindowPos(state.maxKilobytesLabel, nullptr, x, row1, Scale(state, 64), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 64);
-    SetWindowPos(state.maxKilobytesEdit, nullptr, x, row1, Scale(state, 64), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    x += Scale(state, 68);
-    SetWindowPos(state.maxKilobytesSuffix, nullptr, x, row1,
-        std::max(Scale(state, 80), contentRight - x), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-
-    const int outputLabelWidth = Scale(state, 64);
-    const int browseWidth = Scale(state, 72);
-    SetWindowPos(state.outputLabel, nullptr, contentLeft, row2, outputLabelWidth, controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    const int outputX = contentLeft + outputLabelWidth;
-    const int outputWidth = std::max(Scale(state, 140),
-        contentRight - outputX - browseWidth - gap);
-    SetWindowPos(state.outputDirectoryEdit, nullptr, outputX, row2, outputWidth, controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.browseOutputButton, nullptr, outputX + outputWidth + gap, row2,
-        browseWidth, controlHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-
-    const int addWidth = Scale(state, 108);
-    const int removeWidth = Scale(state, 108);
-    const int clearWidth = Scale(state, 72);
-    SetWindowPos(state.addButton, nullptr, contentLeft, row3, addWidth, buttonHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.removeButton, nullptr, contentLeft + addWidth + Scale(state, 10), row3,
-        removeWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.clearButton, nullptr,
-        contentLeft + addWidth + removeWidth + Scale(state, 20), row3,
-        clearWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-    const int noticeX = contentLeft + addWidth + removeWidth + clearWidth + Scale(state, 32);
-    SetWindowPos(state.alphaNotice, nullptr, noticeX, row3,
-        std::max(0, contentRight - noticeX), buttonHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
+    const int taskActionsY = taskTop + Scale(state, 10);
+    const int clearX = contentRight - Scale(state, 64);
+    const int removeX = clearX - gap - Scale(state, 92);
+    const int addX = removeX - gap - Scale(state, 102);
+    place(state.addButton, addX, taskActionsY, Scale(state, 102), buttonHeight);
+    place(state.removeButton, removeX, taskActionsY, Scale(state, 92), buttonHeight);
+    place(state.clearButton, clearX, taskActionsY, Scale(state, 64), buttonHeight);
 
     const int listLeft = margin + Scale(state, 12);
-    const int listTop = taskTop + Scale(state, 46);
+    const int listTop = taskTop + Scale(state, 52);
     const int listRight = cardRight - Scale(state, 12);
-    const int listBottom = std::max(listTop + Scale(state, 80), taskBottom - Scale(state, 12));
+    const int listBottom = std::max(listTop, taskBottom - Scale(state, 12));
     state.listRect = {listLeft, listTop, listRight, listBottom};
-    SetWindowPos(state.fileList, nullptr, listLeft, listTop,
-        std::max(0, listRight - listLeft), std::max(0, listBottom - listTop),
-        SWP_NOZORDER | SWP_NOACTIVATE);
+    place(state.fileList, listLeft, listTop, listRight - listLeft, listBottom - listTop);
     const int headerHeight = Scale(state, 32);
-    SetWindowPos(state.emptyLabel, nullptr, listLeft + Scale(state, 12),
-        listTop + headerHeight, std::max(0, listRight - listLeft - Scale(state, 24)),
-        std::max(0, listBottom - listTop - headerHeight - Scale(state, 8)),
-        SWP_NOZORDER | SWP_NOACTIVATE);
+    place(state.emptyLabel, listLeft + Scale(state, 12), listTop + headerHeight,
+        listRight - listLeft - Scale(state, 24), listBottom - listTop - headerHeight - Scale(state, 8));
     LayoutColumns(state, std::max(0, listRight - listLeft));
     SetRoundedWindowRegion(state.fileList, listRight - listLeft, listBottom - listTop,
         Scale(state, kListRadiusLogical));
@@ -1084,26 +1053,20 @@ void LayoutControls(DialogState& state, int clientWidth, int clientHeight) {
         }
     }
 
-    const int footerY = footerTop + Scale(state, 16);
-    const int closeWidth = Scale(state, 76);
-    const int cancelWidth = Scale(state, 100);
+    const int footerY = footerTop + Scale(state, 38);
     const int startWidth = Scale(state, 132);
-    const int buttonsX = std::max(contentLeft + Scale(state, 330),
-        cardRight - Scale(state, 16) - closeWidth - gap - cancelWidth - gap - startWidth);
-    SetWindowPos(state.summary, nullptr, contentLeft, footerY,
-        std::max(Scale(state, 220), buttonsX - contentLeft - gap), controlHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.startButton, nullptr, buttonsX, footerY, startWidth, buttonHeight,
-        SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.cancelButton, nullptr, buttonsX + startWidth + gap, footerY,
-        cancelWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(state.closeButton, nullptr,
-        buttonsX + startWidth + gap + cancelWidth + gap, footerY,
-        closeWidth, buttonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
-    const int progressX = contentLeft;
-    const int progressWidth = std::max(Scale(state, 180), buttonsX - contentLeft - gap);
-    SetWindowPos(state.progress, nullptr, progressX, footerTop + Scale(state, 56),
-        progressWidth, Scale(state, 10), SWP_NOZORDER | SWP_NOACTIVATE);
+    const int cancelWidth = Scale(state, 110);
+    const int closeWidth = Scale(state, 70);
+    const int startX = contentRight - startWidth;
+    const int cancelX = startX - gap - cancelWidth;
+    const int closeX = cancelX - gap - closeWidth;
+    place(state.summary, contentLeft, footerTop + Scale(state, 10), contentWidth, Scale(state, 22));
+    place(state.closeButton, closeX, footerY, closeWidth, buttonHeight);
+    place(state.cancelButton, cancelX, footerY, cancelWidth, buttonHeight);
+    place(state.startButton, startX, footerY, startWidth, buttonHeight);
+    const int progressHeight = Scale(state, 8);
+    place(state.progress, contentLeft, footerY + (buttonHeight - progressHeight) / 2,
+        closeX - contentLeft - gap * 2, progressHeight);
     SendMessageW(state.progress, PBM_SETBARCOLOR, 0, static_cast<LPARAM>(kAccentColor));
     SendMessageW(state.progress, PBM_SETBKCOLOR, 0, static_cast<LPARAM>(RGB(235, 235, 235)));
     // Resizing changes every rounded card's bounds. The window class does not
@@ -1641,7 +1604,7 @@ void CreateControls(DialogState& state) {
     state.background = CreateSolidBrush(kCanvasColor);
     state.cardBackground = CreateSolidBrush(kCardColor);
     RecreateFont(state);
-    state.formatLabel = CreateLabel(state, L"格式");
+    state.formatLabel = CreateLabel(state, L"目标格式");
     state.formatCombo = CreateWindowExW(0, WC_COMBOBOXW, nullptr,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 0, 0, state.hwnd,
@@ -1660,7 +1623,7 @@ void CreateControls(DialogState& state) {
         SendMessageW(state.formatCombo, CB_SETCURSEL, 0, 0);
     }
     SendMessageW(state.formatCombo, CB_SETMINVISIBLE, kBatchConversionFormats.size(), 0);
-    state.qualityLabel = CreateLabel(state, L"质量");
+    state.qualityLabel = CreateLabel(state, L"JPG 质量");
     state.qualityEdit = CreateWindowExW(0, L"EDIT", L"95",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
@@ -1671,13 +1634,13 @@ void CreateControls(DialogState& state) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxLongEdgeEdit)), state.instance, nullptr);
-    state.maxLongEdgeSuffix = CreateLabel(state, L"px（0 = 原尺寸）");
+    state.maxLongEdgeSuffix = CreateLabel(state, L"px · 0 为原尺寸");
     state.maxKilobytesLabel = CreateLabel(state, L"体积上限");
     state.maxKilobytesEdit = CreateWindowExW(0, L"EDIT", L"0",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
         0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kMaxKilobytesEdit)), state.instance, nullptr);
-    state.maxKilobytesSuffix = CreateLabel(state, L"KB（0 = 不限）");
+    state.maxKilobytesSuffix = CreateLabel(state, L"KB · 0 不限");
     state.outputLabel = CreateLabel(state, L"输出目录");
     state.outputDirectoryEdit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1686,7 +1649,7 @@ void CreateControls(DialogState& state) {
     for (HWND input : {state.qualityEdit, state.maxLongEdgeEdit, state.maxKilobytesEdit, state.outputDirectoryEdit})
         if (input) SetWindowSubclass(input, BatchEditSubclassProc, 1u, reinterpret_cast<DWORD_PTR>(&state));
     SendMessageW(state.outputDirectoryEdit, EM_SETCUEBANNER, TRUE,
-        reinterpret_cast<LPARAM>(L"留空：保存到原文件夹，保留原图"));
+        reinterpret_cast<LPARAM>(L"留空则保存到原文件夹"));
     state.browseOutputButton = CreateButton(state, L"浏览…", kBrowseOutputButton);
     state.addButton = CreateButton(state, L"添加图片…", kAddButton);
     state.removeButton = CreateButton(state, L"移除选中", kRemoveButton);
@@ -1712,11 +1675,11 @@ void CreateControls(DialogState& state) {
         WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, state.hwnd,
         reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kProgress)), state.instance, nullptr);
     SetWindowTheme(state.progress, L"", L"");
-    state.summary = CreateLabel(state, L"共 0 项", SS_LEFT);
+    state.summary = CreateLabel(state, L"共 0 项", SS_LEFT | SS_ENDELLIPSIS);
     SetWindowLongPtrW(state.summary, GWLP_ID, kSummary);
-    state.startButton = CreateButton(state, L"开始转换", kStartButton, BS_DEFPUSHBUTTON);
-    state.cancelButton = CreateButton(state, L"取消剩余任务", kCancelButton);
     state.closeButton = CreateButton(state, L"关闭", kCloseButton);
+    state.cancelButton = CreateButton(state, L"取消剩余任务", kCancelButton);
+    state.startButton = CreateButton(state, L"开始转换", kStartButton, BS_DEFPUSHBUTTON);
     RecreateFont(state);
     RebuildImageList(state);
     SetWindowTextSafe(state.qualityEdit, L"95");
@@ -1799,8 +1762,14 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_GETMINMAXINFO: {
             auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
-            info->ptMinTrackSize.x = Scale(*state, static_cast<int>(kMinimumWidth));
-            info->ptMinTrackSize.y = Scale(*state, static_cast<int>(kMinimumHeight));
+            RECT minimum{0, 0, Scale(*state, kMinimumClientWidth),
+                Scale(*state, kMinimumClientHeight)};
+            const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+            const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+            if (!AdjustWindowRectExForDpi(&minimum, style, FALSE, exStyle, state->dpi))
+                AdjustWindowRectEx(&minimum, style, FALSE, exStyle);
+            info->ptMinTrackSize.x = minimum.right - minimum.left;
+            info->ptMinTrackSize.y = minimum.bottom - minimum.top;
             return 0;
         }
         case WM_SIZE:
@@ -1855,7 +1824,10 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetBkMode(dc, TRANSPARENT);
             const HWND control = reinterpret_cast<HWND>(lParam);
-            SetTextColor(dc, control && !IsWindowEnabled(control) ? kDisabledTextColor : kTextColor);
+            SetTextColor(dc, control && !IsWindowEnabled(control) ? kDisabledTextColor :
+                (control == state->alphaNotice || control == state->qualitySuffix ||
+                 control == state->maxLongEdgeSuffix || control == state->maxKilobytesSuffix
+                    ? kMutedTextColor : kTextColor));
             return reinterpret_cast<LRESULT>(state->cardBackground
                 ? state->cardBackground : state->background);
         }

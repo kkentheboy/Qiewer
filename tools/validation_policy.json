@@ -33,8 +33,8 @@
   },
   "tooling_tests": [
     {
-      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py"],
-      "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py"]
+      "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
+      "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"]
     },
     {
       "paths": ["tools/test_architecture_documentation_contract.py"],
@@ -140,6 +140,10 @@
       "tests": ["tools/test_async_navigation_contract.py"]
     },
     {
+      "paths": ["tools/test_compare_family_navigation_contract.py"],
+      "tests": ["tools/test_compare_family_navigation_contract.py"]
+    },
+    {
       "paths": ["tools/test_compare_version_strip_contract.py"],
       "tests": ["tools/test_compare_version_strip_contract.py"]
     },
@@ -185,8 +189,8 @@
       "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
     },
     {
-      "paths": ["tools/test_ui_interaction_contract.py"],
-      "tests": ["tools/test_ui_interaction_contract.py"]
+      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py"],
+      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py"]
     },
     {
       "paths": ["tools/test_split_mode_contract.py"],
