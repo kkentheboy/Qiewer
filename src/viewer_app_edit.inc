@@ -232,47 +232,28 @@
         input.inspectorWidthDip = qiewer::editorshell::kInspectorWidth;
         input.minimumInspectorWidthDip = qiewer::editorshell::kRightPanelMinimumWidth;
         input.bottomHeightDip = qiewer::editorshell::kBottomPanelHeight;
-        input.marginDip = qiewer::editorshell::kMargin;
         // Full Editor reserves the right side even before a tool is selected.
         // Toggling parameter content never changes the central opening.
         input.inspectorVisible = true;
         input.historyVisible = true;
         input.historyCollapsed = !editorHistoryVisible_;
         input.historyHeightDip = editorHistoryHeightDip_;
-        input.inspectorScrollOffset = editorInspectorScrollOffset_;
-        input.inspectorContentHeightDip = EditorInspectorContentHeightDip();
-        auto layout = fasticc::BuildEditorShellLayout(input);
-        if (EditorInspectorMaximumScroll(layout) > 0.0f)
-            layout.inspectorContent.right = std::max(layout.inspectorContent.left,
-                layout.inspectorContent.right - UiF(kEditorScrollbarReserveDip));
-        return layout;
+        return fasticc::BuildEditorShellLayout(input);
     }
 
-    float EditorInspectorContentHeightDip() const noexcept {
-        const auto cardHeight = [](int rows) {
-            return 8.0f * 2.0f + 20.0f + 6.0f + rows * static_cast<float>(kButtonSize) +
-                (rows - 1) * 6.0f + 12.0f;
-        };
-        switch (editActiveTool_) {
-            case fasticc::EditTool::ColorAdjustment: {
-                // Match the card padding/header, actual parameter rows, gaps,
-                // and final action row; an estimated row count can overscroll it.
-                return 44.0f + cardHeight(4) + cardHeight(2) + cardHeight(2) +
-                    cardHeight(3) + cardHeight(6) + static_cast<float>(kButtonSize) +
-                    EditorParameterCardExtraDip(0) + EditorParameterCardExtraDip(1) +
-                    EditorParameterCardExtraDip(2) + EditorParameterCardExtraDip(3) + EditorParameterCardExtraDip(4);
-            }
-            case fasticc::EditTool::AutoOptimize:
-                return 44.0f + cardHeight(1) + cardHeight(4) + EditorParameterCardExtraDip(1);
-            case fasticc::EditTool::CropTransform:
-                return 44.0f + cardHeight(1) * 2.0f + 2.0f * kButtonSize + 6.0f;
-            case fasticc::EditTool::Mask:
-                return 44.0f + cardHeight(2) + cardHeight(3) + kButtonSize;
-            case fasticc::EditTool::Annotation:
-                return 44.0f + cardHeight(1) * (redactTool_ == fasticc::RedactToolKind::Brush &&
-                    !editorAnnotationMoveMode_ ? 3.0f : 2.0f) + kButtonSize;
-            default: return 44.0f;
-        }
+    fasticc::EditorInspectorLayout CurrentEditorInspectorLayout(const fasticc::EditorShellLayout& shell) const {
+        fasticc::EditorInspectorLayoutInput input{};
+        input.shell = shell;
+        input.tool = editActiveTool_;
+        input.uiScale = UiF(1.0f);
+        input.scrollOffsetPx = editorInspectorScrollOffset_;
+        input.contentMarginDip = qiewer::editorshell::kMargin;
+        input.rowHeightDip = kButtonSize;
+        input.annotationBrushActive = redactTool_ == fasticc::RedactToolKind::Brush;
+        input.annotationMoveMode = editorAnnotationMoveMode_;
+        for (std::size_t i = 1; i < editorParameterWidgets_.size(); ++i)
+            input.expandedParameters[i] = editorParameterWidgets_[i].expanded;
+        return fasticc::BuildEditorInspectorLayout(input);
     }
 
     bool editorLayoutRedrawBarrierActive_ = false;
@@ -283,7 +264,7 @@
 
     void ScrollEditorInspector(float delta) {
         if (!FullEditorVisible()) return;
-        const float maximum = EditorInspectorMaximumScroll(CurrentEditorShellLayout());
+        const float maximum = CurrentEditorInspectorLayout(CurrentEditorShellLayout()).maximumScrollOffsetPx;
         const float next = std::clamp(editorInspectorScrollOffset_ + delta, 0.0f, maximum);
         if (std::fabs(next - editorInspectorScrollOffset_) < 0.01f) return;
         ScopedEditorLayoutRedraw redraw(this);
@@ -418,130 +399,131 @@
         return in(EditorToolRailAnimatedRect()) || in(EditorOptionPanelRect()) || in(EditorHistoryPanelRect()) || in(ToolbarPanelRect());
     }
 
-    struct EditorCardHeaderHit {
-        std::wstring title;
-        int cardIndex = -1;
-    };
-
-    EditorCardHeaderHit HitTestEditorCardHeader(float x, float y) const {
-        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None) {
-            return {};
-        }
-        const D2D1_RECT_F optionPanel = EditorOptionPanelRect();
-        if (optionPanel.right <= optionPanel.left || optionPanel.bottom <= optionPanel.top) return {};
-        if (y < optionPanel.top + UiF(40.0f) || y > optionPanel.bottom) return {};
-
-        const auto content = CurrentEditorShellLayout().inspectorContent;
-        const float ox = content.left;
-        const float width = std::max(1.0f, content.right - content.left);
-        if (x < ox || x > ox + width) return {};
-
-        float oy = content.top + UiF(44.0f);
-        const float cardPadY = UiF(8.0f);
-        const float headerH = UiF(20.0f);
-        const float headerGap = UiF(6.0f);
-        const float rowH = UiF(kButtonSize);
-        const float rowGap = UiF(6.0f);
-        const float cardGap = UiF(12.0f);
-
-        struct CardSpec { const wchar_t* title; int rows; };
-        std::vector<CardSpec> cards;
-        if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
-            cards = {{L"基础光影", 4}, {L"白平衡", 2}, {L"饱和度", 2}, {L"高级色彩 (HSL)", 3}, {L"效果 (Effects)", 6}};
-        } else if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
-            cards = {{L"功能开关", 1}, {L"优化参数", 4}};
-        } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-            cards = {{L"裁剪比例", 1}, {L"目标尺寸 (像素)", 1}};
-        } else if (editActiveTool_ == fasticc::EditTool::Mask) {
-            cards = {{L"取样设置", 2}, {L"微调参数", 3}};
-        } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
-            cards = {{L"标注工具", 1}, {L"遮盖样式与颜色", 1}};
-            if (redactTool_ == fasticc::RedactToolKind::Brush && !editorAnnotationMoveMode_) {
-                cards.push_back({L"画笔大小", 1});
-            }
-        }
-
-        for (int i = 0; i < static_cast<int>(cards.size()); ++i) {
-            const float cardHeight = cardPadY * 2.0f + headerH + headerGap +
-                static_cast<float>(cards[i].rows) * rowH +
-                static_cast<float>(std::max(0, cards[i].rows - 1)) * rowGap + UiF(EditorParameterCardExtraDip(i));
-            const D2D1_RECT_F tR = D2D1::RectF(ox, oy, ox + width, oy + cardPadY + headerH + headerGap);
-            if (x >= tR.left && x <= tR.right && y >= tR.top && y <= tR.bottom) {
-                return {cards[i].title, i};
-            }
-            oy += cardHeight + cardGap;
-        }
-        return {};
+    fasticc::EditorCardId HitTestEditorCardHeader(float x, float y) const {
+        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
+            return fasticc::EditorCardId::None;
+        const auto shell = CurrentEditorShellLayout();
+        if (!IsPointInsideRect(EditorRect(shell.inspectorViewport), x, y))
+            return fasticc::EditorCardId::None;
+        const auto inspector = CurrentEditorInspectorLayout(shell);
+        return fasticc::HitTestEditorCardHeader(inspector, x, y);
     }
 
-    bool ResetEditorCardParameters(const std::wstring& title) {
+    HWND EditorControlForInspectorAction(fasticc::EditorInspectorActionId action) const noexcept {
+        using fasticc::EditorInspectorActionId;
+        switch (action) {
+            case EditorInspectorActionId::AutoToggle: return editorAutoToggleButton_;
+            case EditorInspectorActionId::AutoReset: return editorAutoResetButton_;
+            case EditorInspectorActionId::ColorInvert: return editorColorInvertButton_;
+            case EditorInspectorActionId::ColorReset: return editorColorResetButton_;
+            case EditorInspectorActionId::CropAspect: return cropAspectButton_;
+            case EditorInspectorActionId::CropWidth: return cropPixelWidthEdit_;
+            case EditorInspectorActionId::CropAspectLock: return cropAspectLockButton_;
+            case EditorInspectorActionId::CropHeight: return cropPixelHeightEdit_;
+            case EditorInspectorActionId::CropReset: return editorCropResetButton_;
+            case EditorInspectorActionId::CropCancel: return editorCropCancelButton_;
+            case EditorInspectorActionId::CropConfirm: return editorCropConfirmButton_;
+            case EditorInspectorActionId::MaskGlobal: return chromaGlobalButton_;
+            case EditorInspectorActionId::MaskLocal: return chromaLocalButton_;
+            case EditorInspectorActionId::MaskAdd: return chromaAddButton_;
+            case EditorInspectorActionId::MaskSubtract: return chromaSubtractButton_;
+            case EditorInspectorActionId::MaskTolerance: return chromaToleranceScrubButton_;
+            case EditorInspectorActionId::MaskConnectivity: return chromaConnectivityScrubButton_;
+            case EditorInspectorActionId::MaskBackground: return chromaBackgroundButton_;
+            case EditorInspectorActionId::MaskReset: return editorMaskResetButton_;
+            case EditorInspectorActionId::AnnotationRect: return redactRectButton_;
+            case EditorInspectorActionId::AnnotationLasso: return redactLassoButton_;
+            case EditorInspectorActionId::AnnotationBrush: return redactBrushButton_;
+            case EditorInspectorActionId::AnnotationMove: return editorAnnotationMoveButton_;
+            case EditorInspectorActionId::AnnotationFill: return redactFillButton_;
+            case EditorInspectorActionId::AnnotationBrushSize: return redactBrushSizeButton_;
+            case EditorInspectorActionId::AnnotationDeleteLast: return editorAnnotationDeleteLastButton_;
+            default: return nullptr;
+        }
+    }
+
+    bool ResetEditorCardParameters(fasticc::EditorCardId card) {
         if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
         auto& session = editWorkspaceRuntime_.Session();
         auto& state = session.State();
 
-        if (title == L"基础光影") {
-            state.color.exposureEv = 0.0f;
-            state.color.contrast = 0.0f;
-            state.color.highlights = 0.0f;
-            state.color.shadows = 0.0f;
-            session.Checkpoint(L"重置基础光影");
-        } else if (title == L"白平衡") {
-            state.color.temperature = 0.0f;
-            state.color.tint = 0.0f;
-            session.Checkpoint(L"重置白平衡");
-        } else if (title == L"饱和度") {
-            state.color.vibrance = 0.0f;
-            state.color.saturation = 0.0f;
-            session.Checkpoint(L"重置饱和度");
-        } else if (title == L"高级色彩 (HSL)") {
-            state.color.hslHueDegrees = 0.0f;
-            state.color.hslSaturation = 0.0f;
-            state.color.hslLightness = 0.0f;
-            session.Checkpoint(L"重置高级色彩");
-        } else if (title == L"效果 (Effects)") {
-            state.color.texture = 0.0f;
-            state.color.clarity = 0.0f;
-            state.color.dehaze = 0.0f;
-            state.color.vignette = 0.0f;
-            state.color.grain = 0.0f;
-            state.color.grainSize = fasticc::kGrainSizeDefault;
-            session.Checkpoint(L"重置效果");
-        } else if (title == L"优化参数") {
-            state.autoOptimize.strength = 0.80f;
-            state.autoOptimize.luminanceStrength = 1.0f;
-            state.autoOptimize.colorStrength = 1.0f;
-            state.autoOptimize.intent = fasticc::AutoOptimizeIntent{state.autoOptimize.enabled, 0.80f, 1.0f, 1.0f};
-            state.autoOptimize.intentValid = true;
-            session.Checkpoint(L"重置优化参数");
-        } else if (title == L"裁剪比例") {
-            cropAspectSelection_ = CropAspectPreset::Free;
-            SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
-            if (currentImage_) {
-                cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-                cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
-                UpdateCropDimensionsDisplay();
-                InvalidateImageViewport();
-            }
-        } else if (title == L"目标尺寸 (像素)") {
-            if (currentImage_) {
-                cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-                cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
-                UpdateCropDimensionsDisplay();
-                InvalidateImageViewport();
-            }
-        } else if (title == L"取样设置" || title == L"微调参数") {
-            fasticc::ClearSessionMasks(session.State());
-            session.Checkpoint(L"恢复全部抠像");
-            InitializeEditorMaskTool();
-        } else if (title == L"画笔大小") {
-            SetRedactBrushDiameterPercent(60);
-        } else {
-            return false;
+        using fasticc::EditorCardId;
+        switch (card) {
+            case EditorCardId::BasicLighting:
+                state.color.exposureEv = 0.0f;
+                state.color.contrast = 0.0f;
+                state.color.highlights = 0.0f;
+                state.color.shadows = 0.0f;
+                session.Checkpoint(L"重置基础光影");
+                break;
+            case EditorCardId::WhiteBalance:
+                state.color.temperature = 0.0f;
+                state.color.tint = 0.0f;
+                session.Checkpoint(L"重置白平衡");
+                break;
+            case EditorCardId::Saturation:
+                state.color.vibrance = 0.0f;
+                state.color.saturation = 0.0f;
+                session.Checkpoint(L"重置饱和度");
+                break;
+            case EditorCardId::AdvancedColor:
+                state.color.hslHueDegrees = 0.0f;
+                state.color.hslSaturation = 0.0f;
+                state.color.hslLightness = 0.0f;
+                session.Checkpoint(L"重置高级色彩");
+                break;
+            case EditorCardId::Effects:
+                state.color.texture = 0.0f;
+                state.color.clarity = 0.0f;
+                state.color.dehaze = 0.0f;
+                state.color.vignette = 0.0f;
+                state.color.grain = 0.0f;
+                state.color.grainSize = fasticc::kGrainSizeDefault;
+                session.Checkpoint(L"重置效果");
+                break;
+            case EditorCardId::AutoOptimizeParameters:
+                state.autoOptimize.strength = 0.80f;
+                state.autoOptimize.luminanceStrength = 1.0f;
+                state.autoOptimize.colorStrength = 1.0f;
+                state.autoOptimize.intent = fasticc::AutoOptimizeIntent{state.autoOptimize.enabled, 0.80f, 1.0f, 1.0f};
+                state.autoOptimize.intentValid = true;
+                session.Checkpoint(L"重置优化参数");
+                break;
+            case EditorCardId::CropAspect:
+                cropAspectSelection_ = CropAspectPreset::Free;
+                SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
+                if (currentImage_) {
+                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                    UpdateCropDimensionsDisplay();
+                    InvalidateImageViewport();
+                }
+                break;
+            case EditorCardId::CropDimensions:
+                if (currentImage_) {
+                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                    UpdateCropDimensionsDisplay();
+                    InvalidateImageViewport();
+                }
+                break;
+            case EditorCardId::MaskSampling:
+            case EditorCardId::MaskRefinement:
+                fasticc::ClearSessionMasks(session.State());
+                session.Checkpoint(L"恢复全部抠像");
+                InitializeEditorMaskTool();
+                break;
+            case EditorCardId::BrushSize:
+                SetRedactBrushDiameterPercent(60);
+                break;
+            default:
+                return false;
         }
 
         dirty_ = session.HasUnsavedChanges();
         RefreshEditSessionPreview();
         UpdateEditorControlTexts();
+        editorCardResetFeedback_ = card;
         UpdateToolbarState();
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -628,7 +610,7 @@
             if (widget.value) continue;
             const auto kind = static_cast<EditorParameterKind>(i);
             widget.value = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | WS_BORDER |
-                ES_CENTER | ES_AUTOHSCROLL, 0, 0, 1, 1, hwnd_,
+                ES_RIGHT | ES_AUTOHSCROLL, 0, 0, 1, 1, hwnd_,
                 reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditorParameterValueBase + i)), instance_, nullptr);
             SendMessageW(widget.value, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), FALSE);
             SendMessageW(widget.value, EM_SETLIMITTEXT, 32, 0);
@@ -645,7 +627,7 @@
             SendMessageW(widget.slider, TBM_SETPAGESIZE, 0, 10);
             SetWindowSubclass(widget.slider, EditorParameterSliderSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
             widget.collapse = CreateOwnerButton(L"", kEditorParameterCollapseBase + static_cast<UINT>(i), 20);
-            AddToolbarTooltip(widget.collapse, L"收起滑轨；再次点击参数标题也可收起");
+            AddToolbarTooltip(widget.collapse, L"收起滑轨详情；再次点击参数名称也可收起");
             const auto boundText = [](float value) {
                 return std::to_wstring(static_cast<int>(value));
             };
@@ -737,7 +719,7 @@
         if (!preserveDraft) {
             if (forceText) widget.valueDraftDirty = false;
             widget.syncingValueText = true;
-            SetControlTextIfChanged(widget.value, std::to_wstring(static_cast<long long>(std::llround(value))));
+            SetControlTextIfChanged(widget.value, EditorParameterValueText(kind));
             widget.syncingValueText = false;
             if (scrubbing) {
                 widget.valueDraftDirty = false;
@@ -797,28 +779,6 @@
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    float EditorParameterCardExtraDip(int card) const noexcept {
-        EditorParameterKind first = EditorParameterKind::None, last = first;
-        if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
-            constexpr std::array<std::pair<EditorParameterKind, EditorParameterKind>, 5> ranges{{
-                {EditorParameterKind::Exposure, EditorParameterKind::Shadows},
-                {EditorParameterKind::Temperature, EditorParameterKind::Tint},
-                {EditorParameterKind::Vibrance, EditorParameterKind::Saturation},
-                {EditorParameterKind::Hue, EditorParameterKind::Lightness},
-                {EditorParameterKind::Texture, EditorParameterKind::GrainSize}}};
-            if (card >= 0 && card < static_cast<int>(ranges.size())) {
-                first = ranges[card].first; last = ranges[card].second;
-            }
-        } else if (editActiveTool_ == fasticc::EditTool::AutoOptimize && card == 1) {
-            first = EditorParameterKind::AutoStrength; last = EditorParameterKind::AutoColor;
-        }
-        float height = 0.0f;
-        if (first != EditorParameterKind::None)
-            for (int i = static_cast<int>(first); i <= static_cast<int>(last); ++i)
-                if (editorParameterWidgets_[i].expanded) height += kEditorParameterSliderRowDip;
-        return height;
-    }
-
     bool HandleEditorParameterWidgetCommand(UINT id, UINT notification) {
         // Native EDIT notifications must not fall through the toolbar's focus
         // restoration, otherwise EN_SETFOCUS immediately steals the caret.
@@ -869,15 +829,6 @@
         }
     }
 
-    float EditorInspectorMaximumScroll(const fasticc::EditorShellLayout& layout) const noexcept {
-        const auto& panel = layout.inspectorViewport;
-        // Match BuildEditorShellLayout's content clamp exactly. The history
-        // split has already reduced this viewport; it is not the full dock.
-        const float viewport = std::max(0.0f, panel.bottom - panel.top -
-            2.0f * UiF(qiewer::editorshell::kMargin));
-        return std::max(0.0f, UiF(EditorInspectorContentHeightDip()) - viewport);
-    }
-
     void EnsureEditorPaneScrollBars() {
         if (!editorInspectorScrollBar_)
             editorInspectorScrollBar_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
@@ -885,13 +836,6 @@
         if (!editorHistoryScrollBar_)
             editorHistoryScrollBar_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
                 0, 0, 1, 1, hwnd_, nullptr, instance_, nullptr);
-    }
-
-    void ClampEditorPaneScrollOffsets() {
-        const auto layout = CurrentEditorShellLayout();
-        editorInspectorScrollOffset_ = std::clamp(editorInspectorScrollOffset_, 0.0f, EditorInspectorMaximumScroll(layout));
-        editHistoryScrollOffset_ = std::clamp(editHistoryScrollOffset_, 0.0f,
-            EditHistoryMaximumScroll(EditorRect(layout.history), editWorkspaceRuntime_.Session().History().size()));
     }
 
     void UpdateEditorPaneScrollInfo(HWND control, float maximum, float position, float visibleHeight) {
@@ -914,12 +858,14 @@
         if (!inspector && (!control || control != editorHistoryScrollBar_)) return false;
         if (!FullEditorVisible()) return true;
         const auto layout = CurrentEditorShellLayout();
-        const auto panel = inspector ? layout.inspectorViewport : layout.history;
-        const float maximum = inspector ? EditorInspectorMaximumScroll(layout) :
-            EditHistoryMaximumScroll(EditorRect(panel), editWorkspaceRuntime_.Session().History().size());
+        const auto inspectorLayout = inspector ? CurrentEditorInspectorLayout(layout) : fasticc::EditorInspectorLayout{};
+        const auto historyPanel = EditorRect(layout.history);
+        const float maximum = inspector ? inspectorLayout.maximumScrollOffsetPx :
+            EditHistoryMaximumScroll(historyPanel, editWorkspaceRuntime_.Session().History().size());
         float& position = inspector ? editorInspectorScrollOffset_ : editHistoryScrollOffset_;
         float next = position;
-        const float page = std::max(UiF(30.0f), panel.bottom - panel.top - UiF(inspector ? 46.0f : 8.0f));
+        const float page = inspector ? inspectorLayout.scrollPagePx :
+            std::max(UiF(30.0f), historyPanel.bottom - historyPanel.top - UiF(8.0f));
         switch (code) {
             case SB_TOP: next = 0.0f; break;
             case SB_BOTTOM: next = maximum; break;

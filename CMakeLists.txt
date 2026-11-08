@@ -344,6 +344,7 @@ if(WIN32)
         src/atomic_file_writer.cpp
         src/context_popup_layout.cpp
         src/toolbar_layout.cpp
+        src/ui/editor_inspector_paint.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
         src/input_route_policy.cpp
@@ -404,9 +405,14 @@ if(WIN32)
     )
 
     target_compile_features(Qiewer PRIVATE cxx_std_17)
+    # Keep source provenance in diagnostics without changing the compiler flags
+    # of every Viewer translation unit when a single source file changes.
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/qiewer_source_fingerprint.h"
+        CONTENT "#pragma once\n#define QIEWER_SOURCE_FINGERPRINT \"${QIEWER_SOURCE_FINGERPRINT}\"\n")
     target_include_directories(Qiewer PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/resources"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
         "${QIEWER_LIBRAW_INCLUDE_DIR}")
     target_compile_definitions(Qiewer PRIVATE
         UNICODE
@@ -415,7 +421,7 @@ if(WIN32)
         NOMINMAX
         _WIN32_WINNT=0x0A00
         FASTICC_ENABLE_JPEG_TRACE=1
-        QIEWER_SOURCE_FINGERPRINT="${QIEWER_SOURCE_FINGERPRINT}"
+        QIEWER_HAS_GENERATED_SOURCE_FINGERPRINT=1
         QIEWER_VERSION_DEFINE="${QIEWER_VERSION}"
         QIEWER_VERSION_WIDE=L\"${QIEWER_VERSION}\"
     )

@@ -28,7 +28,7 @@ struct ID2D1Bitmap;
 namespace fasticc {
 enum class CompareRole : std::uint8_t { Compare1=0, Compare2=1, Compare3=2, Original=3 };
 enum class CompareLayout { TwoVertical, TwoHorizontal, ThreeColumns, FourGrid };
-enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation, Exclusion };
+enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation, Exclusion, FormatSwitch, CmykProof };
 enum class CompareQualityIntent : std::uint8_t { ProxyAcceptable, NativePreferred, NativeRequired };
 enum class CompareUpgradeState : std::uint8_t { Idle, Queued, Decoding, Ready, Failed };
 struct CompareLoadRequest {
@@ -332,16 +332,19 @@ public:
     CompareLoadStart BeginLoadRequest(std::size_t roleIndex,const ImageLoadSource& source,
                                       CompareLoadReason reason,std::wstring sourceIdentity) {
         if(roleIndex>=kPaneCount) return {};
-        actualSizePending_[roleIndex]=false;
         const std::uint64_t generation=++loadGeneration_[roleIndex];
         if(sourceIdentity.empty() && source.kind==ImageLoadSourceKind::Clipboard) {
             sourceIdentity=L"#clipboard:"+std::to_wstring(generation);
         }
         UiAsyncTicket ticket=async_.Begin(roleIndex,CompareAsyncLane::Load,std::move(sourceIdentity));
-        ++upgradeGeneration_[roleIndex];
-        async_.Cancel(roleIndex,CompareAsyncLane::Upgrade);
-        qualityIntent_[roleIndex]=CompareQualityIntent::ProxyAcceptable;
-        upgradeState_[roleIndex]=CompareUpgradeState::Idle;
+        if(reason!=CompareLoadReason::CmykProof) {
+            actualSizePending_[roleIndex]=false;
+            ++upgradeGeneration_[roleIndex];
+            async_.Cancel(roleIndex,CompareAsyncLane::Upgrade);
+            qualityIntent_[roleIndex]=CompareQualityIntent::ProxyAcceptable;
+            upgradeState_[roleIndex]=CompareUpgradeState::Idle;
+            if(reason!=CompareLoadReason::Navigation) failedNavigationPaths_[roleIndex].clear();
+        }
         pendingPathByPane_[roleIndex]=source.kind==ImageLoadSourceKind::File?source.path:std::wstring{};
         pendingDisplayNameByPane_[roleIndex]=source.displayName.empty()
             ? (source.kind==ImageLoadSourceKind::File?std::filesystem::path(source.path).filename().wstring():L"剪贴板图片")
@@ -373,6 +376,13 @@ public:
     const std::array<std::wstring,4>& PendingDisplayNameByPane() const noexcept { return pendingDisplayNameByPane_; }
     const std::array<std::optional<ImageLoadSource>,4>& PendingSourceByRole() const noexcept { return pendingSourceByRole_; }
     const std::array<CompareLoadReason,4>& PendingReasonByRole() const noexcept { return pendingReasonByRole_; }
+
+    const std::wstring& FailedNavigationPath(std::size_t index) const noexcept {
+        return failedNavigationPaths_[index];
+    }
+    void SetFailedNavigationPath(std::size_t index,std::wstring path) {
+        failedNavigationPaths_[index]=std::move(path);
+    }
 
     // Worker queue bookkeeping is private to the session runtime.
     void PublishLoadRequest(std::size_t roleIndex,CompareLoadRequest request) {
@@ -418,6 +428,7 @@ public:
     void CommitPaneSource(std::size_t index,std::shared_ptr<DecodedImage> image,const ImageLoadSource& source,
                           FileIdentityRecord identity={}) {
         if(index>=kPaneCount) return;
+        failedNavigationPaths_[index].clear();
         ClearReadyNativeImage(index);
         paneImage_[index]=std::move(image);
         if(paneImage_[index] && !paneImage_[index]->displayProxy && !paneImage_[index]->fromRawPreview) {
@@ -484,6 +495,7 @@ public:
     }
     void ClearPaneBusinessState(std::size_t index) {
         if(index>=kPaneCount) return;
+        failedNavigationPaths_[index].clear();
         ClearPendingLoad(index); paneImage_[index].reset(); panePath_[index].clear(); paneDisplayName_[index].clear();
         paneSourceKind_[index]=ImageLoadSourceKind::File; paneClipboardBytes_[index].reset(); paneFileBytes_[index]=0u;
         paneFileBytesKnown_[index]=false; paneIdentity_[index]={}; actualSizePending_[index]=false; ClearReadyNativeImage(index);
@@ -502,6 +514,7 @@ public:
         std::swap(readyNativeImage_[first],readyNativeImage_[second]);
         std::swap(readyNativeIdentity_[first],readyNativeIdentity_[second]);
         ClearPendingLoad(first); ClearPendingLoad(second);
+        failedNavigationPaths_[first].clear(); failedNavigationPaths_[second].clear();
         std::swap(qualityIntent_[first],qualityIntent_[second]);
         std::swap(upgradeState_[first],upgradeState_[second]);
         std::swap(zoomFactor_[first],zoomFactor_[second]);
@@ -754,6 +767,7 @@ private:
     std::array<std::wstring,4> pendingPathByPane_{}, pendingDisplayNameByPane_{};
     std::array<std::optional<ImageLoadSource>,4> pendingSourceByRole_{};
     std::array<CompareLoadReason,4> pendingReasonByRole_{CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen};
+    std::array<std::wstring,4> failedNavigationPaths_{};
     CompareFamilyNavigationPlan familyNavigationPlan_{};
     std::unordered_map<std::wstring,CompareSessionCacheEntry> sessionCache_;
     std::vector<std::wstring> candidatePool_;

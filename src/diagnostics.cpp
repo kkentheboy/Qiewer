@@ -20,6 +20,9 @@
 #define QIEWER_VERSION_WIDE L"unknown"
 #endif
 
+#if defined(QIEWER_HAS_GENERATED_SOURCE_FINGERPRINT)
+#include "qiewer_source_fingerprint.h"
+#endif
 #ifndef QIEWER_SOURCE_FINGERPRINT
 #define QIEWER_SOURCE_FINGERPRINT "unknown"
 #endif

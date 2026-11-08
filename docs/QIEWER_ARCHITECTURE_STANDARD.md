@@ -109,6 +109,13 @@ queue authority; no second folder, request or generation owner is introduced.
 Compression role badges and the output summary occupy separate rows; source
 identity, cancellation and publication authority remain unchanged.
 
+Compare puts the bold source name beside its role badge and keeps metadata and
+format on one row. The format button reuses the folder's existing RAW/JPEG
+projection for the selected pane, without changing the ordinary browse
+preference. A Compare CMYK proof uses that role's existing load ticket and
+source identity. ViewerApp presents the proof with the pane's transform and
+keeps it separate from the pane's decoded source and session cache.
+
 The ordinary image information HUD keeps its width, bottom edge and format
 badge anchored. Expansion replaces the compact summary with aligned field and
 value columns for dimensions, size, aspect ratio and local filesystem dates.
@@ -255,6 +262,11 @@ Raster C uses a lightweight ViewerApp presentation over the existing active
 EditWorkspaceRuntime. Full editor promotion changes only presentation and
 preserves the same Session; it cannot bypass commit ownership. Full rail,
 Inspector, History and Fit-safe geometry are pure presentation projections.
+The raster Inspector derives its card and row geometry, native control slots,
+header hit areas and scroll range from one layout. Card actions use stable IDs
+and the existing edit session and operation admission.
+Inspector card painting runs in a separate presentation unit. ViewerApp
+supplies the layout, render target, text format and existing brush cache.
 Full Editor uses fixed left/right docks with a full-height central image opening.
 Its shared icon rail contains bottom-aligned Undo/Redo/menu/exit; secondary file
 and view actions use native submenus. Inspector history stays at the bottom with
@@ -273,6 +285,11 @@ remain unchanged. Compare hover changes its existing active-pane authority
 without a click, while captured gestures retain their original pane.
 
 PSD and AI adapters can populate normalized `QiewerDocument` shadow/content representations without taking edit/session/save authority. Unsupported objects keep provenance/fallback rather than being silently flattened into a second model.
+
+The native OCR popup owns its card painting and four input-transparent
+corner surfaces. It creates and positions them with the card and releases
+them when the popup is hidden or destroyed. The native text and search
+controls handle focus and interaction.
 
 See `docs/QIEWER_DOCUMENT_MODEL.md`.
 

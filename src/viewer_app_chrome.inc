@@ -69,6 +69,8 @@
         }
         SafeRelease(imageInfoTextFormat_);
         SafeRelease(timelineTextFormat_);
+        SafeRelease(editorInspectorTitleFormat_);
+        SafeRelease(editorInspectorHintFormat_);
         const FLOAT dpiScale = static_cast<FLOAT>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
         const FLOAT size = fasticc::UiToastStyle::fontSize * dpiScale;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
@@ -96,6 +98,17 @@
             imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
+        const auto createInspectorFormat = [&](FLOAT sizeDip, IDWriteTextFormat** format) {
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                    fasticc::UiToastStyle::fontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, sizeDip * dpiScale, L"zh-CN", format)) &&
+                *format) {
+                (*format)->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                (*format)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+        };
+        createInspectorFormat(15.0f, &editorInspectorTitleFormat_);
+        createInspectorFormat(11.5f, &editorInspectorHintFormat_);
     }
 
 // PR01_MOVED: UpdateTooltipText

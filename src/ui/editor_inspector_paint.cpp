@@ -1,0 +1,68 @@
+#include "editor_inspector_paint.h"
+
+#include "toolbar_layout.h"
+
+#include <wrl/client.h>
+#include <cwchar>
+
+namespace fasticc {
+
+void DrawEditorInspectorCards(
+    ID2D1RenderTarget& target, IDWriteTextFormat& textFormat,
+    IDWriteTextFormat& hintFormat,
+    const EditorInspectorLayout& layout, float cornerRadius, EditorCardId resetFeedback,
+    const std::function<ID2D1SolidColorBrush*(const D2D1_COLOR_F&)>& acquireBrush) {
+    const auto rect = [](const ToolbarRectF& bounds) {
+        return D2D1::RectF(bounds.left, bounds.top, bounds.right, bounds.bottom);
+    };
+    const auto clip = rect(layout.clip);
+    if (clip.right <= clip.left || clip.bottom <= clip.top) return;
+
+    const auto brush = [&acquireBrush](const D2D1_COLOR_F& color) {
+        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> result;
+        result.Attach(acquireBrush(color));
+        return result;
+    };
+    target.PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    for (const auto& card : layout.cards) {
+        const auto bounds = rect(card.bounds);
+        if (bounds.bottom <= clip.top || bounds.top >= clip.bottom) continue;
+
+        const auto fill = brush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
+        const auto border = brush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+        const auto title = brush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
+        const auto divider = brush(D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f));
+        const auto rounded = D2D1::RoundedRect(bounds, cornerRadius, cornerRadius);
+        if (fill) target.FillRoundedRectangle(rounded, fill.Get());
+        if (border) target.DrawRoundedRectangle(rounded, border.Get(), 1.0f);
+        if (!title) continue;
+
+        const auto titleRect = rect(card.titleText);
+        target.DrawTextW(card.title, static_cast<UINT32>(std::wcslen(card.title)),
+            &textFormat, titleRect, title.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (card.canReset) {
+            const auto previousAlignment = hintFormat.GetTextAlignment();
+            const auto previousParagraph = hintFormat.GetParagraphAlignment();
+            hintFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            hintFormat.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            // Keep the smaller reset hint readable against the white card.
+            const bool reset = card.id == resetFeedback;
+            const auto hint = brush(reset ? D2D1::ColorF(0.16f, 0.43f, 0.30f)
+                : D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
+            if (hint) {
+                const wchar_t* resetHint = reset ? L"✓ 已重置" : L"双击重置";
+                target.DrawTextW(resetHint, static_cast<UINT32>(std::wcslen(resetHint)),
+                    &hintFormat, titleRect, hint.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            hintFormat.SetTextAlignment(previousAlignment);
+            hintFormat.SetParagraphAlignment(previousParagraph);
+        }
+        if (divider) {
+            target.DrawLine(D2D1::Point2F(card.divider.left, card.divider.top),
+                D2D1::Point2F(card.divider.right, card.divider.top), divider.Get(), 1.0f);
+        }
+    }
+    target.PopAxisAlignedClip();
+}
+
+}  // namespace fasticc

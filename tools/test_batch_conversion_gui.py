@@ -201,11 +201,25 @@ def bounds(hwnd):
 
 
 def check_layout(hwnd, empty=False):
-    clear = bounds(control(hwnd, 6208))
+    fields = [bounds(control(hwnd, ident)) for ident in (6201, 6202, 6203, 6217)]
+    assert all(left.right < right.left for left, right in zip(fields, fields[1:]))
+    output = bounds(control(hwnd, 6204))
     notice = bounds(control(hwnd, 6216))
-    assert notice.left > clear.right, "format explanation overlaps Clear"
-    header = send(control(hwnd, 6209), 0x101F)  # LVM_GETHEADER
+    assert max(field.bottom for field in fields) < output.top
+    assert output.bottom < notice.top
+
+    actions = [bounds(control(hwnd, ident)) for ident in (6206, 6207, 6208)]
+    table = control(hwnd, 6209)
+    table_bounds = bounds(table)
+    assert all(notice.bottom < action.top and action.bottom < table_bounds.top for action in actions)
+    assert all(left.right < right.left for left, right in zip(actions, actions[1:]))
+    header = send(table, 0x101F)  # LVM_GETHEADER
     assert send(header, 0x1200) == 8, "all eight task columns must remain visible in the header"
+    summary = bounds(control(hwnd, 6211))
+    start = bounds(control(hwnd, 1))
+    progress = bounds(control(hwnd, 6210))
+    assert table_bounds.bottom < summary.top and summary.bottom < start.top
+    assert progress.right < bounds(control(hwnd, 2)).left < start.left
     if empty:
         labels = []
         @Callback
@@ -463,6 +477,7 @@ def main():
         dpi = user.GetDpiForWindow(hwnd) or 96
         user.MoveWindow(hwnd, 50, 50, 900 * dpi // 96, 620 * dpi // 96, True)
         send(hwnd, 0x0F)
+        check_layout(hwnd)
         check_row_repaint(hwnd, 3, root)
         capture(hwnd, root / "panel-small.png")
         user.ShowWindow(hwnd, 3)  # Maximize and restore: both force native relayout.

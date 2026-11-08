@@ -23,7 +23,7 @@ need("std::wstring CompareRuleSuffixForFilename(const std::wstring& filename) co
      "current-pane suffix label helper missing")
 need("DescribeCompareFamilyPath(filename)" in MAIN,
      "pane suffix is not derived from the current filename itself")
-need("PrefixRuleActive()" not in MAIN[MAIN.index("std::wstring CompareRuleSuffixForFilename"):MAIN.index("struct CompareFilenamePresentation")],
+need("PrefixRuleActive()" not in MAIN[MAIN.index("std::wstring CompareRuleSuffixForFilename"):MAIN.index("std::wstring BuildCompareFilenamePresentation")],
      "pane suffix still depends on a version-group activation state")
 need("role = suffix.empty() ? paneLetter : paneLetter + L\"_\" + suffix;" in MAIN,
      "compare pane badge no longer exposes its own filename suffix")

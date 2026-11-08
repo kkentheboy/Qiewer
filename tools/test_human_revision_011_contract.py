@@ -3,6 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8-sig')
+EDIT = (ROOT / 'src' / 'viewer_app_edit.inc').read_text(encoding='utf-8-sig')
 FOLDER = (ROOT / 'src' / 'folder_browse_runtime.h').read_text(encoding='utf-8-sig')
 
 
@@ -152,10 +153,13 @@ require('editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN and
         'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN,
         'Edit Crop requires explicit Confirm/Cancel')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
-edit_crop = block(toolbar, '} else if (editActiveTool_ == fasticc::EditTool::CropTransform)',
-                  '} else if (editActiveTool_ == fasticc::EditTool::Mask)')
-require('editorCropCancelButton_' in edit_crop and 'editorCropConfirmButton_' in edit_crop and
-        all(token not in edit_crop for token in ('cropScaleLabelButton_', 'cropScaleEdit_', 'cropScaleUnitButton_')),
+inspector = block(toolbar, 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit)', 'finishLayout();')
+action_controls = block(EDIT, 'HWND EditorControlForInspectorAction(', 'bool ResetEditorCardParameters(')
+require('EditorControlForInspectorAction(action.id)' in inspector and
+        'EditorInspectorActionId::CropCancel: return editorCropCancelButton_' in action_controls and
+        'EditorInspectorActionId::CropConfirm: return editorCropConfirmButton_' in action_controls and
+        all(token not in inspector + action_controls
+            for token in ('cropScaleLabelButton_', 'cropScaleEdit_', 'cropScaleUnitButton_')),
         'crop option row must show Cancel/Confirm and no Output Scale controls')
 require('finishLayout();' in toolbar and 'SetWindowPos(control, HWND_TOP' in toolbar,
         'crop row must commit final placement/visibility before z-order repaint')

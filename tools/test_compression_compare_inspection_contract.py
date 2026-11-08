@@ -22,7 +22,7 @@ assert 'const bool showDifference = IsCompareVisualMode()' in draw, \
     'compression comparison must draw its generated heatmap bitmap'
 assert 'waitForOriginalEnter' in draw and 'CompressionResultVisualSide(finalSide)' in draw, \
     'compression result must keep its reserved right-pane presentation state'
-assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRightChrome &&' in draw and 'DrawComparePaneInfo(pane, side);' in draw, \
+assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRightChrome &&' in draw and 'DrawComparePaneInfo(pane, side, roleBox);' in draw, \
     'reserved compression result pane must remain fully blank before result commit'
 
 summary = section('void DrawCompressionSummary()', 'struct CompareEmptyPickerLayout')
@@ -52,7 +52,7 @@ summary_top_offset = ui_offset(
     'compression summary top')
 assert summary_top_offset >= role_top_offset + role_height, \
     'compression summary must start below the role badge footprint'
-assert draw.rfind('DrawCompressionSummary();') > draw.rfind('DrawComparePaneInfo(pane, side);'), \
+assert draw.rfind('DrawCompressionSummary();') > draw.rfind('DrawComparePaneInfo(pane, side, roleBox);'), \
     'compression summary must be painted after pane chrome so its reserved row is explicit'
 
 compare_side = section('D2D1_RECT_F CurrentCompareVisualSide', 'float CompareEnterVisualOpacity')

@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -81,12 +82,14 @@ def check_inspector_parent_paint(process, hwnd: int, root: Path) -> None:
     foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
     if not foreground:
         raise AssertionError("Inspector natural-paint fixture could not verify foreground")
-    enum_text = source.split("enum class EditorParameterKind {", 1)[1].split("};", 1)[0]
-    exposure_index = [part.strip() for part in enum_text.split(",")].index("Exposure")
+    layout_header = source_path.with_name("toolbar_layout.h").read_text(encoding="utf-8-sig")
+    parameter_enum = layout_header.split("enum class EditorParameterKind", 1)[1].split("};", 1)[0]
+    parameter_ids = {name: int(index) for name, index in re.findall(r"(\w+)\s*=\s*(\d+)", parameter_enum)}
     value_base = ui.resolve_const(source.replace("static constexpr", "constexpr"),
                                  "kEditorParameterValueBase", source_path)[0]
-    numeric = ui.user32.GetDlgItem(hwnd, value_base + exposure_index)
+    numeric = ui.user32.GetDlgItem(hwnd, value_base + parameter_ids["Exposure"])
     undo_id = ui.resolve_const(source, "kEditorUndo", source_path)[0]
+    color_reset_id = ui.resolve_const(source, "kEditorColorReset", source_path)[0]
     header_reference = None
     header_box = None
     try:
@@ -138,19 +141,28 @@ def check_inspector_parent_paint(process, hwnd: int, root: Path) -> None:
             raise AssertionError("Inspector does not own independent parameter/history scrollbar controls")
         inspector_bar = min(bars, key=lambda control: ui.window_rect_in_parent(control, hwnd)[1])
         ui.send_message_timeout(hwnd, ui.WM_VSCROLL, ui.SB_BOTTOM, inspector_bar, 1500)
-        kinds = [part.strip() for part in enum_text.split(",")]
         for name, kind, value in (("kEditorEffectsGrain", "Grain", "35"),
                                   ("kEditorEffectsGrainSize", "GrainSize", "70")):
             title_id = ui.resolve_const(source, name, source_path)[0]
             title = ui.user32.GetDlgItem(hwnd, title_id)
             ui.send_message_timeout(title, 0x0201, 1, (10 << 16) | 20, 1500)
             ui.send_message_timeout(title, 0x0202, 0, (10 << 16) | 20, 1500)
-            field = ui.user32.GetDlgItem(hwnd, value_base + kinds.index(kind))
+            field = ui.user32.GetDlgItem(hwnd, value_base + parameter_ids[kind])
             draft = ctypes.create_unicode_buffer(value)
             ui.send_message_timeout(field, ui.WM_SETTEXT, 0, ctypes.addressof(draft), 1500)
             ui.send_message_timeout(field, 0x0100, 13, 0, 1500)
         ui.send_message_timeout(hwnd, ui.WM_VSCROLL, ui.SB_BOTTOM, inspector_bar, 1500)
         time.sleep(0.3)
+        last_action = ui.user32.GetDlgItem(hwnd, color_reset_id)
+        if not last_action or not ui.user32.IsWindowVisible(last_action):
+            raise AssertionError("Inspector last action is hidden at the bottom of its scroll range")
+        left, top, right, bottom = ui.window_rect_in_parent(last_action, hwnd)
+        hit = ui.user32.ChildWindowFromPointEx
+        hit.argtypes = [wintypes.HWND, wintypes.POINT, wintypes.UINT]
+        hit.restype = wintypes.HWND
+        skip_invisible = 0x0001  # CWP_SKIPINVISIBLE
+        if hit(hwnd, wintypes.POINT((left + right) // 2, (top + bottom) // 2), skip_invisible) != last_action:
+            raise AssertionError("Inspector last action does not receive hits at its visible position")
         foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
         if not foreground:
             raise AssertionError("Inspector scrolled-paint capture could not regain verified foreground")

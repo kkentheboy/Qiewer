@@ -390,6 +390,14 @@ For the ordinary image pipeline, image generation and request ticket are separat
 
 ## 3. Generation vs GenerationTag
 
+Compare navigation keeps the last committed pane visible on a failed
+replacement. The session records the failed target for that role so the next
+navigation step can move past it without moving the committed browse cursor.
+Reversing back to the visible source clears that failed target. Successful
+replacement and pane teardown clear it as well. Family followers remain serial
+and failure advances the remaining followers. Superseding the in-flight follower
+retires its family plan through the existing Compare load authority.
+
 Generation is writable authority state. It belongs to the original Runtime/Session owner (`ImageLoadRuntime`, `PdfSessionRuntime`, `CompareSessionRuntime`, `AdvancedPreviewHost`, etc.).
 
 `GenerationTag` is immutable data copied into a request/result/Surface/IPC header. Workers, transport, render nodes and adapters may carry or compare it. They may not increment it, reset it to create a new session, or use it to become the owner.

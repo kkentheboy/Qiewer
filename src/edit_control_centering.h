@@ -14,17 +14,22 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
     WPARAM wParam,
     LPARAM lParam,
     UINT_PTR uIdSubclass,
-    DWORD_PTR /*dwRefData*/) {
+    DWORD_PTR drawFrame) {
     switch (message) {
         case WM_NCCALCSIZE: {
-            if (wParam) {
-                NCCALCSIZE_PARAMS* p = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+            if (wParam || drawFrame) {
+                RECT& client = wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
+                    : *reinterpret_cast<RECT*>(lParam);
                 const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
                 const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                const bool hasNativeBorder = (style & WS_BORDER) != 0 &&
+                const bool hasNativeBorder = !drawFrame && (style & WS_BORDER) != 0 &&
                     (exStyle & WS_EX_CLIENTEDGE) == 0;
                 const LRESULT nativeResult = hasNativeBorder
                     ? DefSubclassProc(hwnd, message, wParam, lParam) : 0;
+                if (drawFrame) {
+                    const int inset = std::max(1, MulDiv(2, GetDpiForWindow(hwnd), 96));
+                    InflateRect(&client, -inset, -inset);
+                }
                 HDC dc = GetDC(hwnd);
                 HFONT font = reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0));
                 HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
@@ -32,12 +37,12 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 GetTextMetricsW(dc, &tm);
                 if (old) SelectObject(dc, old);
                 ReleaseDC(hwnd, dc);
-                const int totalH = p->rgrc[0].bottom - p->rgrc[0].top;
+                const int totalH = client.bottom - client.top;
                 const int fontH = tm.tmHeight > 0 ? tm.tmHeight : 14;
                 if (totalH > fontH) {
                     const int padTop = (totalH - fontH) / 2;
-                    p->rgrc[0].top += padTop;
-                    p->rgrc[0].bottom = p->rgrc[0].top + fontH;
+                    client.top += padTop;
+                    client.bottom = client.top + fontH;
                 }
                 return nativeResult;
             }
@@ -56,7 +61,7 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             if ((exStyle & WS_EX_CLIENTEDGE) != 0)
                 return DefSubclassProc(hwnd, message, wParam, lParam);
             const bool hasNativeBorder = (style & WS_BORDER) != 0;
-            const LRESULT nativeResult = DefSubclassProc(hwnd, message, wParam, lParam);
+            const LRESULT nativeResult = drawFrame ? 0 : DefSubclassProc(hwnd, message, wParam, lParam);
 
             RECT windowRect{};
             RECT clientRect{};
@@ -86,6 +91,21 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                     reinterpret_cast<LPARAM>(hwnd)));
             }
             if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+
+            if (drawFrame) {
+                // Paint the complete padding and frame together. Native EDIT
+                // theme repainting must not overwrite one edge on focus changes.
+                ExcludeClipRect(dc, clientLeft, clientTop, clientRight, clientBottom);
+                RECT bounds{0, 0, windowWidth, windowHeight};
+                FillRect(dc, &bounds, brush);
+                const HBRUSH frame = reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                const COLORREF oldColor = SetDCBrushColor(dc,
+                    GetFocus() == hwnd ? RGB(92, 65, 42) : RGB(162, 162, 162));
+                FrameRect(dc, &bounds, frame);
+                SetDCBrushColor(dc, oldColor);
+                ReleaseDC(hwnd, dc);
+                return 0;
+            }
 
             UINT dpi = GetDpiForWindow(hwnd);
             if (dpi == 0u) dpi = 96u;
@@ -140,6 +160,14 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             InvalidateRect(hwnd, nullptr, TRUE);
             return res;
         }
+        case WM_SETFOCUS:
+        case WM_KILLFOCUS:
+            if (drawFrame) {
+                const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+                return result;
+            }
+            break;
         case WM_NCDESTROY:
             RemoveWindowSubclass(hwnd, CenteredEditSubclassProc, uIdSubclass);
             break;
@@ -147,11 +175,12 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-inline bool MakeEditControlVerticallyCentered(HWND hwnd) {
+inline bool MakeEditControlVerticallyCentered(HWND hwnd, bool drawFrame = false) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if ((style & ES_MULTILINE) != 0) return false;
-    SetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, 0);
+    if (!SetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, drawFrame))
+        return false;
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     InvalidateRect(hwnd, nullptr, TRUE);

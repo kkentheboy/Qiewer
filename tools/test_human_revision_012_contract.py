@@ -113,8 +113,11 @@ require('(id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown)' in draw_
 require('id == kEditorCropCancel' in draw_button and 'id == kEditorCropConfirm' in draw_button,
         'Edit Crop Cancel/Confirm must use cancel/confirm action styling')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
-option_row = block(toolbar, 'auto placeOptionRow =', 'if (editActiveTool_ == fasticc::EditTool::AutoOptimize)')
-require(0 <= option_row.find('place(entry.first, ox, oy, width, buttonSize);') < option_row.find('show(entry.first, presentationReady && fits);'),
+inspector = block(toolbar, 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit)', 'finishLayout();')
+place_inspector_control = block(inspector, 'const auto placeInspectorControl =', 'if (editorInspectorVisible_')
+require(0 <= place_inspector_control.find('place(control,') <
+        place_inspector_control.find('show(control, presentationReady && visible);') and
+        'placeInspectorControl(EditorControlForInspectorAction(action.id), action.bounds, action.visible)' in inspector,
         'native crop controls must be placed at final geometry before presentation barrier reveals them')
 require('editorCropCancelButton_' in toolbar and 'editorCropConfirmButton_' in toolbar,
         'crop row must contain visible Cancel and Confirm controls')
