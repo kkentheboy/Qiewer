@@ -120,6 +120,9 @@ successful pixel decode, or Native quality. SVG retains the existing Shell
 rendition path; its output cannot invent source-pixel dimensions or satisfy the
 ordinary raster ViewportReady/Native contract. Its browse route does not admit
 sequence detection; the shared catalogue carries that existing boundary.
+AI is also excluded from numbered file-sequence playback by the catalogue's
+`SequenceCandidate` feature. Folder indexing and direct sequence detection use
+the same catalogue-backed predicate, so neither path keeps a separate AI rule.
 
 The same catalogue now carries JPEG-family, editable and alpha-editable features.
 Host policy queries these features for both paths and bare extensions without
@@ -129,6 +132,26 @@ retain their distinct existing semantics; APNG is not admitted to browse merely
 because it appears in an animation exclusion. Thumbnail snapshots carry the exact
 shared payload, source identity, pixel provenance and alreadyBadged flag; taking a
 snapshot never promotes Shell pixels into clean main-view or Native authority.
+
+Compare decodes HDR, EXR and Radiance PIC through the shared PreviewCore decoder.
+TGA and DDS use the static PreviewCore browse presentation. Compare rejects
+these texture sources and targets because its bounded raster path requires CPU
+pixels for the pane.
+The pane receives an opaque, tone-mapped static raster with source dimensions and
+the existing monitor transform. Compare requests a bounded first frame and uses
+its ordinary detail upgrade path for a full-size rendition. Single-image
+browsing still presents the source through PreviewCore and exposes HDR observation
+from the browsing toolbar.
+The ordinary single-image gesture owner accepts the current flat PreviewCore
+presentation for browsing actions. Hit testing uses the renderer's displayed
+image bounds. Right-drag Compare reopens HDR, EXR and Radiance PIC through the
+Compare rendition path. Clipboard image copy and OCR prepare a tone-mapped
+static raster from the current, verified source. The running-window strip uses
+the same display transfer for its bounded card rendition. Mutation and source
+write operations keep their own capability checks.
+The flat PreviewCore canvas uses the same neutral gray as ordinary raster
+browsing. Canvas padding is encoded for the actual output surface separately
+from the source pixels, including linear scRGB output.
 
 For Sequence, a request's proxy route is not proof of pixel quality. Decoded
 dimensions and full/native provenance decide whether CPU/GPU pixels satisfy

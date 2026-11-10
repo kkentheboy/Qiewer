@@ -27,11 +27,12 @@ def wait_for(process, log: Path, token: str, timeout: float = 30.0) -> str:
 
 
 @contextmanager
-def viewer(exe: Path, image: Path):
+def viewer(exe: Path, image: Path | str, *additional_arguments: Path | str):
     # Keep the process handle before window discovery, so even startup failure
     # cannot leave a test-created Viewer running.
     process = gui.subprocess.Popen(
-        [str(exe), str(image)], stdout=gui.subprocess.DEVNULL, stderr=gui.subprocess.DEVNULL
+        [str(exe), str(image), *map(str, additional_arguments)],
+        stdout=gui.subprocess.DEVNULL, stderr=gui.subprocess.DEVNULL
     )
     hwnd = 0
     try:

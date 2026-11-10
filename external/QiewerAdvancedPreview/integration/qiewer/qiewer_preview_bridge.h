@@ -95,10 +95,15 @@ public:
     qiewer::preview::PreviewShape Shape() const noexcept { return session_.Shape(); }
 
     void LeaveAdvanced();
+    bool RestoreHdrBrowse2D() { return session_.RestoreHdrBrowse2D(); }
     void ClearForNavigation();
     bool SurfaceShouldBeVisible() const { return session_.SurfaceShouldBeVisible(); }
     bool HasEnvironment() const { return session_.Renderer().HasEnvironment(); }
     bool Browse2DActive() const { return session_.Browse2DActive(); }
+    bool Browse2DImageBounds(RECT& bounds) const {
+        return Browse2DActive() && session_.Renderer().Image2DBounds(bounds);
+    }
+    bool SetBrowse2DPresentationRect(const RECT& rect) { return session_.SetBrowse2DPresentationRect(rect); }
     bool InteractiveContentActive() const { return Browse2DActive() || AdvancedActive(); }
     bool AdvancedActive() const { return session_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::None; }
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return session_.ActiveMode(); }

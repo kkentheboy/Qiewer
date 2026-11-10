@@ -70,7 +70,7 @@ quick_layout = MAIN[MAIN.index('if (toolbarMode == fasticc::ToolbarLayoutMode::Q
 quick_layout = quick_layout[:quick_layout.index('if (toolbarMode == fasticc::ToolbarLayoutMode::Ocr) {')]
 assert 'show(editorExitButton_, hostExitVisible)' in quick_layout
 assert 'hostExitVisible = !ExternalEditorOwnsFooter()' in quick_layout
-assert 'if (hostExitVisible && editorExitButton_' in quick_layout
+assert 'if (!snapshotControls && hostExitVisible && editorExitButton_' in quick_layout
 assert 'if (!ExternalEditorOwnsFooter()) add(kEditorExit);' in MAIN
 ready = body('case qiewer::psdedit::kMessageQuickEditReady:', 'case qiewer::psdedit::kMessageQuickEditClosed:')
 assert 'SetWindowPos(editorExitButton_' not in ready
@@ -204,7 +204,8 @@ assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::Cr
 assert 'QuickAutoOptimize' not in MAIN
 shortcut_policy = (ROOT / 'src/settings.h').read_text(encoding='utf-8-sig')
 assert "binding == MakeShortcutBinding('O')" not in shortcut_policy and 'QuickAutoOptimize' not in shortcut_policy
-assert "binding == MakeShortcutBinding('C')" in shortcut_policy and 'ShortcutAction::QuickCrop' in shortcut_policy
+assert "shortcutQuickCrop = MakeShortcutBinding('C')" in shortcut_policy
+assert 'ShortcutAction::QuickCrop, &AppSettings::shortcutQuickCrop' in shortcut_policy
 assert 'case Action::QuickCrop: EnterQuickCrop();' in MAIN
 if 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN:
     assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN

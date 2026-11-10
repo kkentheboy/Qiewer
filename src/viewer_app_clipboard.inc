@@ -3,6 +3,9 @@
 
 // PR01_MOVED: CanCopyCurrentImage
     bool CanCopyCurrentImage() const {
+        if (advancedPreviewHost_.Browse2DActive()) {
+            return CurrentHdrBrowse2D() && displayedSourceIdentity_.valid;
+        }
         if (!currentImage_ || !bitmap_ || SequenceActive() || currentImage_->IsAnimated() ||
             currentImage_->width == 0u || currentImage_->height == 0u) {
             return false;
@@ -90,7 +93,7 @@
                 if (error) *error = L"原始文件已变化，无法安全准备复制图片。";
                 return HRESULT_FROM_WIN32(ERROR_RETRY);
             }
-            HRESULT hr = DecodePath(factory, path, L"", output, 0u, false, false, shouldCancel);
+            HRESULT hr = DecodeComparePath(factory, path, L"", output, 0u, shouldCancel);
             if (FAILED(hr) || !output || (shouldCancel && shouldCancel())) return FAILED(hr) ? hr : E_ABORT;
             const FileIdentityRecord after = QueryFileIdentity(
                 path, fasticc::FileIdentityQuerySite::DecodeAfter);
@@ -368,10 +371,11 @@
             return;
         }
         const std::wstring path = CurrentSourcePath();
-        if (!currentImage_) return;
+        const bool preview2D = CurrentHdrBrowse2D();
+        if (!currentImage_ && !preview2D) return;
         const bool sessionBacked = editWorkspaceRuntime_.Session().Active();
         const auto transientSource = sessionBacked
-            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
+            ? editWorkspaceRuntime_.OriginalPreview() : (preview2D ? nullptr : currentImage_);
         const auto transientBytes = currentClipboardEncodedBytes_;
         if (path.empty() &&
             ((!transientSource || transientSource->displayProxy) &&
@@ -508,7 +512,8 @@
     bool CopyCurrentImageToClipboard() {
         if (CaptureControlledInputAction(L"Copy")) return true;
         if (!CanCopyCurrentImage()) return false;
-        if (ShouldQueueClipboardCopy(currentImage_.get(), editWorkspaceRuntime_.Session().Active(),
+        if (CurrentHdrBrowse2D() ||
+            ShouldQueueClipboardCopy(currentImage_.get(), editWorkspaceRuntime_.Session().Active(),
                 editWorkspaceRuntime_.Recipe())) {
             QueueClipboardCopy();
             return true;

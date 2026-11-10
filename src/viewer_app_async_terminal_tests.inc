@@ -211,6 +211,132 @@
         return failures;
     }
 
+    template <typename Predicate>
+    bool WaitForControlledOwnerCompletion(Predicate ready, ULONGLONG timeout = 15000u) {
+        const ULONGLONG deadline = GetTickCount64() + timeout;
+        while (!ready() && GetTickCount64() < deadline) {
+            MSG timer{};
+            while (PeekMessageW(&timer, hwnd_, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&timer);
+            Sleep(10u);
+        }
+        return ready();
+    }
+
+    LRESULT RunControlledRetainedCompletionTests() {
+        if (pdfRuntime_.DocumentActive() && pdfRuntime_.Session()) {
+            settings_.ocrEngine = 0;
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_OCR_COMPLETION_POST", L"1");
+            StartPdfEntireDocumentOcr();
+            const bool recovered = ocrBusy_ &&
+                WaitForControlledOwnerCompletion([&]() { return !ocrBusy_; }) &&
+                ocrOverlay_.UsesSplitWorkspace();
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_OCR_COMPLETION_POST", nullptr);
+            CancelOcr();
+            if (!recovered) return 1;
+            fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST", L"PASS whole-document PDF OCR without a posted wake");
+            return 0;
+        }
+        if (!currentImage_ || !bitmap_ || imageLoad_.IsForegroundActive()) return -1;
+        settings_.ocrEngine = 0;
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_OCR_COMPLETION_POST", L"1");
+        RequestOcrForRegion({});
+        const bool ocrRecovered = ocrBusy_ &&
+            WaitForControlledOwnerCompletion([&]() { return !ocrBusy_; }) &&
+            ocrOverlay_.UsesSplitWorkspace();
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_OCR_COMPLETION_POST", nullptr);
+        CancelOcr();
+        if (!ocrRecovered) return 1;
+
+        const std::wstring source = CurrentSourcePath();
+        const std::wstring target = (std::filesystem::path(source).parent_path() / L"paired.jpg").wstring();
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_LOAD_POST", L"1");
+        PrepareRightCompareCandidateAsync();
+        const bool candidateRecovered = rightCompareCandidatePending_ &&
+            WaitForControlledOwnerCompletion([&]() { return !rightCompareCandidatePending_; }) &&
+            rightCompareCandidateReady_;
+        CancelRightCompareCandidatePreparation();
+        suppressAutoCompareOnEnter_ = true;
+        ToggleCompareMode();
+        suppressAutoCompareOnEnter_ = false;
+        if (!candidateRecovered || workspaceMode_ != WorkspaceMode::Compare) return 2;
+        const std::size_t index = CompareRoleIndex(CompareRole::Compare1);
+        const int pane = ComparePaneForRole(CompareRole::Compare1);
+        StartCompareLoadForRole(FileImageLoadSource(target), CompareRole::Compare1, CompareLoadReason::ManualOpen);
+        const bool paneRecovered = compareSession_.PendingSourceByRole()[index] &&
+            WaitForControlledOwnerCompletion([&]() { return !compareSession_.PendingSourceByRole()[index]; }) &&
+            compareSession_.PaneBitmap()[index] && SamePath(compareSession_.PanePath()[index], target);
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_LOAD_POST", nullptr);
+        if (!paneRecovered || pane < 0) return 3;
+
+        auto proxy = std::make_shared<DecodedImage>(*compareSession_.PaneImage()[index]);
+        proxy->displayProxy = true;
+        const auto identity = compareSession_.PaneIdentity()[index];
+        compareSession_.CommitPaneSource(index, proxy, FileImageLoadSource(target), identity);
+        auto invalidNative = std::make_shared<DecodedImage>();
+        compareSession_.SetReadyNativeImage(index, invalidNative, identity);
+        compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Ready);
+        compareSession_.SetActualSizePending(index, true);
+        auto& wall = compareThumbnailBrowserStates_[index];
+        wall.visible = wall.closing = true;
+        wall.selectedPath = target;
+        wall.transitionStartedAt = 0u;
+        if (PresentCachedCompareNative(pane) || wall.visible || wall.closing ||
+            compareSession_.ReadyNativeImage()[index] || compareSession_.ActualSizePending()[index] ||
+            compareSession_.PaneImage()[index] != proxy || !compareSession_.PaneBitmap()[index]) return 4;
+        fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST",
+            L"PASS local OCR preparation and recognition, right compare candidate, Compare load and Native upload failure");
+        return 0;
+    }
+
+    LRESULT RunControlledAdvancedCompletionTests() {
+        if (!CurrentBrowseContentIsModel() || !modelStaticPreviewActive_) return -1;
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_ADMISSION", L"1");
+        const bool refused = !ActivateModelRealtimeFromInteraction();
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_ADMISSION", nullptr);
+        if (!refused || modelRealtimeActivationPending_ || modelRealtimeRequestIssued_ ||
+            advancedPreviewActivationPending_ || imageLoad_.IsForegroundActive()) return 1;
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_POST", L"1");
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_ALLOCATION", L"1");
+        const bool allocationRetired = ActivateModelRealtimeFromInteraction() &&
+            WaitForControlledOwnerCompletion([&]() { return !modelRealtimeActivationPending_; }) &&
+            !modelRealtimeRequestIssued_ && !advancedPreviewHost_.AdvancedActive() && modelStaticPreviewActive_;
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_ALLOCATION", nullptr);
+        const bool activated = allocationRetired && ActivateModelRealtimeFromInteraction() &&
+            WaitForControlledOwnerCompletion([&]() { return !modelRealtimeActivationPending_; }) &&
+            !modelRealtimeRequestIssued_ && advancedPreviewHost_.AdvancedActive();
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_POST", nullptr);
+        if (!activated) return 2;
+        fasticc::AppendDiagnosticLog(L"ADVANCED_COMPLETION_TEST",
+            L"PASS realtime admission and allocation retire; retry commits real model with no posted wake");
+        return 0;
+    }
+
+    LRESULT RunControlledCompareTransferCompletionTest(HWND peer) {
+        const auto& windows = runningImagePanelWindows_;
+        const auto candidate = std::find_if(windows.begin(), windows.end(),
+            [&](const auto& item) { return !item.self && item.hwnd == peer; });
+        const auto self = std::find_if(windows.begin(), windows.end(),
+            [](const auto& item) { return item.self; });
+        if (candidate == windows.end() || self == windows.end() ||
+            !GetPropW(peer, L"Qiewer.ControlledRunningPanel")) return -1;
+        const std::vector<RunningImageWindowSnapshot> selected{*self, *candidate};
+        suppressAutoCompareOnEnter_ = true;
+        ToggleCompareMode();
+        suppressAutoCompareOnEnter_ = false;
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_COMPLETION_POST", L"1");
+        BeginAutoCompareFromOtherWindows(&selected);
+        const bool retired = autoCompareTransferActive_ &&
+            WaitForControlledOwnerCompletion([&]() { return !autoCompareTransferActive_; });
+        SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_COMPLETION_POST", nullptr);
+        if (!retired) return 1;
+        const bool imported = std::any_of(compareSession_.CandidatePool().begin(),
+            compareSession_.CandidatePool().end(), [&](const auto& path) { return SamePath(path, selected[1].path); });
+        fasticc::AppendDiagnosticLog(L"COMPARE_TRANSFER_COMPLETION_TEST",
+            imported ? L"PASS committed peer preserved without completion post" :
+                L"PASS rejected peer settled without completion post");
+        return imported ? 0 : 2;
+    }
+
     int RunControlledAsyncTerminalTests() {
         if (!ControlledGuiValidationMode()) return -1;
         if (clipboardCopyBusy_ || clipboardPasteBusy_ || compression_.busy ||

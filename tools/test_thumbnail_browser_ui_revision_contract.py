@@ -103,7 +103,10 @@ require('const bool ownsExpandedChrome = thumbnailChromeActiveComparePane_ == pa
         'compare popup/search must belong to one pane instead of duplicating in every pane')
 require('const auto& folders = ThumbnailBrowserChildFolders();', 'compare thumbnail grid/sidebar must share child-folder data')
 require('NavigateThumbnailBrowserToFolder(folders[item], true);', 'compare thumbnail folder cells must be navigable')
-require('QueueThumbnailDirectoryScan(directory, false, true);', 'opening a compare picker must hydrate the pane folder asynchronously')
+require('PrepareThumbnailBrowserForSource(panePath.empty()', 'opening a Compare picker must prepare its pane source directory')
+require('EnsureThumbnailDirectorySnapshot(directory);', 'pane directory preparation must reuse the existing snapshot path')
+require('if (!hasSnapshot || (pending && !samePendingDirectory)) QueueThumbnailDirectoryScan(directory);',
+        'directory preparation must reuse matching snapshots and supersede unrelated pending scans')
 
 # Similarity must be reference-dependent and richer than dHash-only ordering.
 require('std::array<std::uint8_t, 64> luminanceGrid{};', 'similarity signature needs coarse luminance geometry', FOLDER)

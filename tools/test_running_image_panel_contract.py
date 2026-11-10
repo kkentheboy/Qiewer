@@ -63,7 +63,9 @@ assert 'FullPath(displayedSourceIdentityPath_)' in query
 assert 'kRunningPreviewQueryCopyData' in query and 'kRunningPreviewStateCopyData' in query
 assert 'RunningImagePanelEligible() && !firstDrawPending_' in query
 assert 'currentImage_->srgbPixels' in query and 'kRunningPreviewEdge' in query
-assert 'item.self ? bitmap_ : item.previewBitmap.get()' in panel
+assert 'rasterSelf ? bitmap_ : item.previewBitmap.get()' in panel
+assert 'RetainedHdrPixels(selfPath, selfIdentity)' in panel
+assert 'RetainedHdrPixels(path, displayedSourceIdentity_)' in query
 assert '!item.self && !item.preview && !item.path.empty()' in apply
 assert 'payload.width > kRunningPreviewEdge' in MAIN and 'payload.height > kRunningPreviewEdge' in MAIN
 assert 'payload.state.requestId != state->pendingRequestId' in MAIN

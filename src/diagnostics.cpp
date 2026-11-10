@@ -51,7 +51,9 @@ bool IsControlledTimingCategory(const wchar_t* category) noexcept {
     if (!controlled || !category) return false;
     return std::wcsncmp(category, L"NAV_", 4u) == 0 ||
         std::wcscmp(category, L"VIEWPORT_READY") == 0 ||
-        std::wcscmp(category, L"NATIVE_COMMIT") == 0;
+        std::wcscmp(category, L"NATIVE_COMMIT") == 0 ||
+        std::wcscmp(category, L"HEAVY_ADMISSION_MEASURE") == 0 ||
+        std::wcscmp(category, L"HEAVY_ADMISSION_TEST") == 0;
 }
 
 void RetainTimingLine(std::string line) {

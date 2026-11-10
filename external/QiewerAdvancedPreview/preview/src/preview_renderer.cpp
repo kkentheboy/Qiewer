@@ -174,8 +174,8 @@ cbuffer CB : register(b0) {
     float4 params0; // yaw pitch fovRadians gainEV (environment background only; 0 for file preview)
     float4 params1; // screenAspect imageAspect mode imageHeight
     float4 params2; // x: HDR(1)/LDR(0), y: 2D zoom, zw: 2D source pan
-    float4 params3; // x: background mode, yzw: custom RGB
-    float4 params4; // x: scRGB Advanced Color output active
+    float4 params3; // background mode/custom RGB, or an explicit flat image rectangle in pixels
+    float4 params4; // x: scRGB output active, y: flat canvas gray, z: explicit flat rectangle active
 };
 Texture2D<float4> tex0 : register(t0);
 SamplerState samp0 : register(s0);
@@ -219,7 +219,9 @@ float4 PSMain(VSOut i):SV_TARGET {
     if (mode < 0.5) {
         float2 p=i.uv*2.0-1.0; if(screenAspect>imageAspect) p.x*=screenAspect/imageAspect; else p.y*=imageAspect/screenAspect;
         p = p / max(params2.y,0.01) + params2.zw;
-        float2 uv=p*0.5+0.5; if(any(uv<0.0)||any(uv>1.0)) return float4(0.055,0.058,0.065,1);
+        float2 uv=p*0.5+0.5;
+        if(params4.z>0.5) uv=(i.pos.xy-params3.xy)/params3.zw;
+        if(any(uv<0.0)||any(uv>1.0)) return float4(backgroundPresent(params4.yyy),1);
         return float4(present(tex0.SampleLevel(samp0,uv,0).rgb),1);
     }
     float2 ndc=i.uv*2.0-1.0; float t=tan(params0.z*0.5); float3 d=normalize(float3(ndc.x*screenAspect*t,-ndc.y*t,1.0));
@@ -507,7 +509,7 @@ void D3D11PreviewRenderer::ReleaseModelContent(){
     sourceModelFaces_ = {};
     materials_.shrink_to_fit();submeshes_.shrink_to_fit();
 }
-void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;}
+void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;image2DPresentationRect_={};}
 
 void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){
     ClearEnvironment();
@@ -518,6 +520,19 @@ void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){
 }
 void D3D11PreviewRenderer::CommitModelPreservingViewAndEnvironment(PreparedModel&&m){ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;sourceModelFaces_=m.sourceFaces;mode_=Mode::Model;}
 void D3D11PreviewRenderer::CommitImage(PreparedImage&&img){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();materialPreview_=false;imageTexture_=std::move(img.texture);imageSRV_=std::move(img.srv);imageWidth_=img.width;imageHeight_=img.height;imageSuggested360_=img.equirectangular||img.suggestedEquirectangular;image360_=false;imageHdr_=img.hdrImage;mode_=Mode::Image;environmentEnabled_=true;ResetView();}
+D3D11PreviewRenderer::FlatImagePresentation D3D11PreviewRenderer::CaptureFlatImage() const {
+    if (mode_ != Mode::Image || image360_ || !imageSRV_) return {};
+    return {{imageTexture_, imageSRV_, imageWidth_, imageHeight_, false, imageSuggested360_, imageHdr_},
+            imageZoom_, imagePanX_, imagePanY_};
+}
+
+void D3D11PreviewRenderer::RestoreFlatImage(FlatImagePresentation&& presentation) {
+    CommitImage(std::move(presentation.image));
+    imageZoom_ = presentation.zoom;
+    imagePanX_ = presentation.panX;
+    imagePanY_ = presentation.panY;
+    ClampImagePan();
+}
 void D3D11PreviewRenderer::CommitEnvironment(PreparedImage&&img){ClearEnvironment();if(!img.equirectangular&&!img.suggestedEquirectangular)return;envTexture_=std::move(img.texture);envSRV_=std::move(img.srv);envWidth_=img.width;envHeight_=img.height;}
 void D3D11PreviewRenderer::ApplyPbrPreviewState(const pbr::PreviewState& state) noexcept {
     pbrPreviewState_=state;
@@ -617,6 +632,30 @@ float D3D11PreviewRenderer::ModelVerticalFov() const noexcept {
 void D3D11PreviewRenderer::FitImage2D(){if(mode_!=Mode::Image||image360_)return;imageZoom_=1.0f;imagePanX_=0.0f;imagePanY_=0.0f;}
 void D3D11PreviewRenderer::SetImageActualSize(){if(mode_!=Mode::Image||image360_)return;imageZoom_=ImageActualZoom();ClampImagePan();}
 bool D3D11PreviewRenderer::Image2DAtFit() const noexcept{return mode_==Mode::Image&&!image360_&&std::abs(imageZoom_-1.0f)<0.001f&&std::abs(imagePanX_)<0.001f&&std::abs(imagePanY_)<0.001f;}
+
+bool D3D11PreviewRenderer::Image2DBounds(RECT& bounds) const noexcept {
+    if (mode_ != Mode::Image || image360_ || !imageSRV_ ||
+        imageWidth_ <= 0 || imageHeight_ <= 0 || width_ == 0 || height_ == 0) return false;
+    const float width = static_cast<float>(width_);
+    const float height = static_cast<float>(height_);
+    const float fit = std::min(width / imageWidth_, height / imageHeight_);
+    const float halfWidth = 0.5f * imageWidth_ * fit * imageZoom_;
+    const float halfHeight = 0.5f * imageHeight_ * fit * imageZoom_;
+    const float centerX = 0.5f * width - halfWidth * imagePanX_;
+    const float centerY = 0.5f * height - halfHeight * imagePanY_;
+    bounds = {static_cast<LONG>(std::floor(centerX - halfWidth)),
+              static_cast<LONG>(std::floor(centerY - halfHeight)),
+              static_cast<LONG>(std::ceil(centerX + halfWidth)),
+              static_cast<LONG>(std::ceil(centerY + halfHeight))};
+    return true;
+}
+
+bool D3D11PreviewRenderer::SetImage2DPresentationRect(const RECT& rect) noexcept {
+    if (EqualRect(&image2DPresentationRect_, &rect)) return false;
+    image2DPresentationRect_ = rect;
+    return true;
+}
+
 bool D3D11PreviewRenderer::ToggleImageFitAndActual(int x,int y){
     if(mode_!=Mode::Image||image360_||imageWidth_<=0||imageHeight_<=0)return false;
     if(!Image2DAtFit()){FitImage2D();return true;}
@@ -778,8 +817,38 @@ void D3D11PreviewRenderer::Render(bool present){
         ctx_->OMSetDepthStencilState(depthWriteState_.Get(),0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode!=AlphaMode::Blend)draw(sm);}
         std::vector<const SubmeshData*> transparent;for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode==AlphaMode::Blend)transparent.push_back(&sm);}std::sort(transparent.begin(),transparent.end(),[&](const SubmeshData*a,const SubmeshData*b){auto dist=[&](const SubmeshData*s){float x=s->center.x-eye3.x,y=s->center.y-eye3.y,z=s->center.z-eye3.z;return x*x+y*y+z*z;};return dist(a)>dist(b);});if(!transparent.empty()){const float blendFactor[4]={0,0,0,0};ctx_->OMSetDepthStencilState(depthReadState_.Get(),0);ctx_->OMSetBlendState(alphaBlendState_.Get(),blendFactor,0xffffffff);for(const auto*sm:transparent)draw(*sm);}
         ID3D11ShaderResourceView*nulls[8]={};ctx_->PSSetShaderResources(0,8,nulls);ID3D11ShaderResourceView* nullVs=nullptr;ctx_->VSSetShaderResources(5,1,&nullVs);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);
-    }else if(mode_==Mode::Image&&imageSRV_){
-        ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);ctx_->OMSetDepthStencilState(nullptr,0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(imagePS_.Get(),nullptr,0);ctx_->PSSetShaderResources(0,1,imageSRV_.GetAddressOf());ctx_->PSSetSamplers(0,1,environmentSampler_.GetAddressOf());ctx_->VSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ImageCB cb{};cb.params0={imageYaw_,imagePitch_,XMConvertToRadians(imageFov_),0.0f};cb.params1={(float)width_/(float)height_,(float)imageWidth_/(float)imageHeight_,image360_?1.0f:0.0f,(float)imageHeight_};cb.params2={imageHdr_?1.0f:0.0f,imageZoom_,imagePanX_,imagePanY_};cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};D3D11_MAPPED_SUBRESOURCE map{};if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}ctx_->Draw(3,0);ID3D11ShaderResourceView*nullSrv=nullptr;ctx_->PSSetShaderResources(0,1,&nullSrv);
+    } else if (mode_ == Mode::Image && imageSRV_) {
+        ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+        ctx_->OMSetDepthStencilState(nullptr, 0);
+        ctx_->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        ctx_->IASetInputLayout(nullptr);
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx_->VSSetShader(imageVS_.Get(), nullptr, 0);
+        ctx_->PSSetShader(imagePS_.Get(), nullptr, 0);
+        ctx_->PSSetShaderResources(0, 1, imageSRV_.GetAddressOf());
+        ctx_->PSSetSamplers(0, 1, environmentSampler_.GetAddressOf());
+        ctx_->VSSetConstantBuffers(0, 1, imageCB_.GetAddressOf());
+        ctx_->PSSetConstantBuffers(0, 1, imageCB_.GetAddressOf());
+        ImageCB cb{};
+        cb.params0 = {imageYaw_, imagePitch_, XMConvertToRadians(imageFov_), 0.0f};
+        cb.params1 = {static_cast<float>(width_) / height_, static_cast<float>(imageWidth_) / imageHeight_,
+            image360_ ? 1.0f : 0.0f, static_cast<float>(imageHeight_)};
+        cb.params2 = {imageHdr_ ? 1.0f : 0.0f, imageZoom_, imagePanX_, imagePanY_};
+        cb.params4 = {advancedColorOutput_ ? 1.0f : 0.0f, kFlatCanvasGray, 0.0f, 0.0f};
+        if (!image360_ && !IsRectEmpty(&image2DPresentationRect_)) {
+            const auto& rect = image2DPresentationRect_;
+            cb.params3 = {static_cast<float>(rect.left), static_cast<float>(rect.top),
+                static_cast<float>(rect.right - rect.left), static_cast<float>(rect.bottom - rect.top)};
+            cb.params4.z = 1.0f;
+        }
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx_->Map(imageCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+            std::memcpy(map.pData, &cb, sizeof(cb));
+            ctx_->Unmap(imageCB_.Get(), 0);
+        }
+        ctx_->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx_->PSSetShaderResources(0, 1, &nullSrv);
     }
     if(present) swap_->Present(1,0);
 }

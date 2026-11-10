@@ -98,14 +98,14 @@ Two-dimensional browser chrome reserves the existing floating toolbar's base
 footprint in both shown and hidden states, so thumbnail grids and source cards
 do not move during toolbar auto-hide. Short Compare panes use a compact source
 card; address ellipsis, empty-picker guidance and compression dimensions are
-presentation projections only. First Compare picker initialization reuses
+presentation projections only. Normal and Compare picker opening reuse
 FolderBrowseRuntime's navigation and bounded scan. A same-directory ordinary
-scan is retained for source indexing and prefix discovery; after it commits,
-the picker requests its directory/tree snapshot. Only a matching directory
-snapshot request is reused for that snapshot. A pending different directory
-is retired through the existing scan ticket, even if the committed directory
-already matches. Request kind is read from FolderBrowseRuntime's existing
-queue authority; no second folder, request or generation owner is introduced.
+scan keeps its generation for source indexing and prefix discovery, including
+when opening a picker dispatches a deferred request. Its completion can
+request a directory snapshot for the current picker target. A ready snapshot
+or in-flight directory request is reused for the matching directory. A
+superseded request cannot publish over the current target. Directory changes
+retain the committed address and directory rows until the current scan succeeds.
 Compression role badges and the output summary occupy separate rows; source
 identity, cancellation and publication authority remain unchanged.
 
@@ -321,6 +321,15 @@ Process isolation is an execution boundary, not a business-state boundary.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; the PDF worker executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work.
 - AI: AiElementEdit's PDFium/native recovery remains its object import/edit backend. It is not the ordinary PDF backend.
 
+Floating toolbar visibility and workspace changes share ViewerApp's completed
+frame presentation. Fixed editor rails keep their native preparation and
+command ownership.
+
+HDR opens as flat Browse2D with the normal canvas color. Entering observation
+can replace that presentation with a spherical view. Leaving observation
+restores the same source's flat frame through the existing PreviewCore session
+and host, using the Browse2D load path when a previous frame is unavailable.
+
 The model loading placeholder covers the complete client canvas behind the
 floating toolbar. Model3D uses the existing toolbar idle, hide and reveal
 behavior and restores native controls when reveal ends. During orbit, ViewerApp accumulates pointer
@@ -339,6 +348,11 @@ viewer. When visible, the HUD shows source triangles, quads and polygons with
 five or more corners, source file bytes and the focal length projected from
 accepted lens commands. The preview triangulates internally for rendering.
 Model3D opens its shading menu on a right click and orbits on a right drag.
+
+Expanding the ordinary image metadata HUD requests the current JPEG or RAW
+source's shooting parameters. ViewerApp owns the visible result and binds it
+to the displayed file version and image load generation. The request starts
+at the HUD click and runs independently of the first-frame decode and caches.
 
 The ordinary PDF in-process fallback extends its existing document executor's
 native lifetime when cancellation exceeds its drain grace. Facade shutdown can
@@ -365,7 +379,10 @@ generation, cache, edit or transaction ownership. The old companion preference
 and its default remain independent when grouping is explicitly disabled. Complete scan evidence establishes group
 eligibility; a bounded Explorer view can group only members whose order is known
 within that view. Member selection opens the real source through the existing
-load path. The single-line format HUD is a switch button only for a proven pair;
+load path. The single-line format HUD is a switch button only for a proven pair.
+The HUD, menu and configured browse shortcut use the same member-switch command.
+When a quick-edit preview still belongs to the displayed source, switching uses
+the ordinary navigation confirmation. Cancel keeps the edit and the session choice.
 JPG is the initial representative and an accepted switch shares the RAW/JPG
 choice across live viewer hosts until their last handle closes. Current-member
 operations retain source identity and transaction/

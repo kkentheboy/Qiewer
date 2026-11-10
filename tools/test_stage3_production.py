@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import sys
 import time
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 import test_gui_stress as gui
-from test_progressive_draft_delivery import viewer
+from test_progressive_draft_delivery import viewer, wait_for
 
 
 if sys.platform == "win32":
@@ -181,6 +182,131 @@ def check_inspector_parent_paint(process, hwnd: int, root: Path) -> None:
     print("PASS natural parent image/header remain painted across repeated Inspector child toggles")
 
 
+def check_ocr_scroll_capture(exe: Path, root: Path) -> None:
+    import test_pr66_settings_gui as ui
+
+    source = root / "ocr-scroll.png"
+    fixture = Image.new("RGB", (1050, 2220), "white")
+    draw = ImageDraw.Draw(fixture)
+    font = ImageFont.truetype("arial.ttf", 28)
+    for index in range(60):
+        draw.text((45, 30 + index * 36), f"Sample line {index + 1:02d} of the OCR test", "black", font)
+    fixture.save(source)
+
+    user = ui.user32
+    user.EnumThreadWindows.argtypes = [wintypes.DWORD, gui.EnumWindowsProc, wintypes.LPARAM]
+    user.EnumThreadWindows.restype = wintypes.BOOL
+    send = ui.send_message_timeout
+    source_code = Path(__file__).resolve().parents[1] / "src" / "main.cpp"
+    command = ui.resolve_const(source_code.read_text(encoding="utf-8-sig"), "kOperationOcr", source_code)[0]
+    with gui.input_protocol._input_desktop(gui.input_protocol.USER32), viewer(exe, source) as (process, owner):
+        wait_for(process, root / "Logs" / "Qiewer.log", "[NAV_FIRST_PRESENT]", timeout=15)
+        send(owner, ui.WM_COMMAND, command)
+        thread = user.GetWindowThreadProcessId(owner, None)
+        matches = []
+
+        @gui.EnumWindowsProc
+        def find_popup(hwnd, _):
+            if user.IsWindowVisible(hwnd) and ui.class_name(hwnd) == "QiewerOcrOverlay":
+                matches.append(hwnd)
+            return True
+
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            matches.clear()
+            user.EnumThreadWindows(thread, find_popup, 0)
+            if matches:
+                popup = matches[0]
+                edit = next((child for child in ui.enumerate_direct_children(popup)
+                             if ui.class_name(child).lower() == "edit" and user.IsWindowVisible(child)
+                             and send(child, 0x000E) > 500), None)  # WM_GETTEXTLENGTH
+                if edit:
+                    break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("Local OCR did not produce the long result")
+
+        foreground, _ = ui.request_owned_foreground(popup, process.pid)
+        if not foreground:
+            raise AssertionError("Could not acquire the test OCR window")
+        bounds = wintypes.RECT()
+        if not user.GetWindowRect(edit, ctypes.byref(bounds)):
+            raise ctypes.WinError()
+        top = wintypes.POINT(bounds.right, bounds.top)
+        bottom = wintypes.POINT(bounds.right, bounds.bottom)
+        if not user.ScreenToClient(popup, ctypes.byref(top)) or not user.ScreenToClient(popup, ctypes.byref(bottom)):
+            raise ctypes.WinError()
+        dpi = user.GetDpiForWindow(owner)
+        scale = lambda dip: gui.kernel32.MulDiv(dip, dpi, 96)
+        # The track is in the reserved gutter to the right of the native Edit.
+        x = top.x + scale(20) - scale(4) - max(scale(6), 4) // 2
+        start = (x & 0xffff) | (((top.y + scale(5)) & 0xffff) << 16)
+        end = (x & 0xffff) | (((bottom.y - scale(5)) & 0xffff) << 16)
+
+        def first_line():
+            return send(edit, 0x00CE)  # EM_GETFIRSTVISIBLELINE
+
+        def capture():
+            info = ui.GUITHREADINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if not user.GetGUIThreadInfo(thread, ctypes.byref(info)):
+                raise ctypes.WinError()
+            return info.hwndCapture
+
+        for label, release in (("mouse-up", 0x0202), ("cancel", 0x001F), ("redrag", 0x0202)):
+            send(edit, 0x00B6, 0, -1000)  # EM_LINESCROLL
+            initial = first_line()
+            send(popup, 0x0201, 1, start)  # WM_LBUTTONDOWN
+            if capture() != popup:
+                raise AssertionError(f"{label}: scrollbar did not take mouse capture")
+            send(popup, 0x0200, 1, end)  # WM_MOUSEMOVE with MK_LBUTTON
+            dragged = first_line()
+            if dragged <= initial:
+                raise AssertionError(f"{label}: active drag did not scroll: {initial} -> {dragged}")
+            send(popup, release, 0, end if release == 0x0202 else 0)  # WM_LBUTTONUP or WM_CANCELMODE
+            if capture():
+                raise AssertionError(f"{label}: mouse capture survived release")
+            released = first_line()
+            send(popup, 0x0200, 0, start)
+            moved = first_line()
+            if moved != released:
+                raise AssertionError(f"{label}: unpressed mouse move scrolled {released} -> {moved}")
+            print(f"PASS OCR scrollbar {label}: drag {initial} -> {dragged}, hover stayed at {moved}")
+
+
+def check_pdf_open_queue_recovery(process, hwnd, log, render_event):
+    def probe(mode, timeout):
+        result = gui.ULONG_PTR()
+        sent = gui.user32.SendMessageTimeoutW(
+            hwnd, 0x8000 + 77, 7, mode, gui.SMTO_ABORTIFHUNG, timeout, ctypes.byref(result))
+        return bool(sent), ctypes.c_ssize_t(result.value).value
+
+    gui.kernel32.ResetEvent(render_event)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        opening = executor.submit(probe, 1, 22000)
+        if gui.kernel32.WaitForSingleObject(render_event, 8000) != 0:
+            raise AssertionError("PDF reopen did not reach the renderer")
+        for queued in range(20_001):
+            if not gui.user32.PostMessageW(hwnd, 0, 0, 0):
+                queue_error = ctypes.get_last_error()
+                break
+        else:
+            raise AssertionError("owned window message queue did not reach quota")
+        if queued < 9000 or queue_error != 1816:
+            raise AssertionError(f"unexpected queue pressure: messages={queued} error={queue_error}")
+        if opening.result(timeout=22) != (True, 1):
+            raise AssertionError("PDF open unexpectedly posted to the saturated queue")
+    text = wait_for(process, log, "posted=0 pending=1", timeout=3)
+    assert "[PDF_OPEN_CLOSE_TEST]" in text
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if probe(0, 1500) == (True, 0):
+            print(f"PASS PDF OpenDocument survived queue quota ({queued} messages, error {queue_error})")
+            return
+        time.sleep(0.15)
+    raise AssertionError("PDF open did not reach the owner timer after the queue drained")
+
+
 def main() -> int:
     raster_mode = len(sys.argv) == 5 and sys.argv[3] == "--raster-fixture"
     raster_source = Path(sys.argv[4]).resolve() if raster_mode else None
@@ -191,13 +317,17 @@ def main() -> int:
     queued_result_close = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--queued-result-close"
     shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] in (
         "--shutdown", "--queued-open-close", "--queued-result-close")
-    pdf_start = len(sys.argv) == 4 and sys.argv[3] == "--pdf-start"
+    pdf_queue_recovery = len(sys.argv) == 4 and sys.argv[3] == "--pdf-open-queue-recovery"
+    pdf_ocr_recovery = len(sys.argv) == 4 and sys.argv[3] == "--pdf-ocr-recovery"
+    pdf_start = len(sys.argv) == 4 and (sys.argv[3] == "--pdf-start" or pdf_queue_recovery or pdf_ocr_recovery)
+    ocr_scroll = len(sys.argv) == 4 and sys.argv[3] == "--ocr-scroll-capture"
     pdf_caller = pdf_start or pdf_mode
-    if len(sys.argv) not in (3, 4, 5, 6) or (len(sys.argv) == 4 and not pdf_start) or (
+    if len(sys.argv) not in (3, 4, 5, 6) or (len(sys.argv) == 4 and not (pdf_start or ocr_scroll)) or (
             pdf_mode and (not Path(sys.argv[3]).is_file() or sys.argv[4] not in ("worker", "in-process") or
                           (len(sys.argv) == 6 and not shutdown_mode))):
         print("usage: test_stage3_production.py <Qiewer.exe> <project-artifact-directory> "
-              "[--raster-fixture <image> | --pdf-start | <PDF> <worker|in-process> "
+              "[--raster-fixture <image> | --ocr-scroll-capture | --pdf-start | --pdf-open-queue-recovery | "
+              "--pdf-ocr-recovery | <PDF> <worker|in-process> "
               "[--shutdown|--queued-open-close|--queued-result-close]]")
         return 2
     exe = Path(sys.argv[1]).resolve()
@@ -206,6 +336,17 @@ def main() -> int:
         raise ValueError("artifacts must stay in this project")
     pdf_source = Path(sys.argv[3]).resolve() if pdf_mode else None
     root.mkdir(parents=True, exist_ok=False)
+    (root / "settings.ini").write_text(
+        "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
+        "[Session]\nOpenLastOnStartup=0\n" + ("[OCR]\nEngine=0\n" if ocr_scroll else ""), encoding="utf-8"
+    )
+    os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
+    os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
+    os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(root)
+    os.environ["TEMP"] = os.environ["TMP"] = str(root)
+    if ocr_scroll:
+        check_ocr_scroll_capture(exe, root)
+        return 0
     for name, color in (("A.png", "red"), ("B.png", "green"), ("C.png", "blue"), ("Original.png", "red")):
         fixture = Image.new("RGB", (240, 160), color)
         if raster_source is not None and name in ("A.png", "Original.png"):
@@ -222,23 +363,17 @@ def main() -> int:
     elif pdf_start:
         source = root / "stage3.pdf"
         write_pdf_fixture(source)
-    (root / "settings.ini").write_text(
-        "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
-        "[Session]\nOpenLastOnStartup=0\n", encoding="utf-8"
-    )
-    os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
-    os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
-    os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(root)
-    os.environ["TEMP"] = os.environ["TMP"] = str(root)
     if pdf_caller:
         # These bounded delays make cancellation happen after the production
         # caller has entered the backend. They are read only when controlled
         # GUI mode is enabled and are cleared with this test process.
-        delay = "200" if pdf_mode else "120"
+        delay = "3000" if pdf_queue_recovery else ("200" if pdf_mode else "120")
         os.environ["QIEWER_PDF_TEST_RENDER_DELAY_MS"] = delay
         os.environ["QIEWER_PDF_TEST_INPROCESS_DELAY_MS"] = delay
     if pdf_mode:
         os.environ["QIEWER_PDF_WORKER"] = "0" if sys.argv[4] == "in-process" else "1"
+    if pdf_queue_recovery:
+        os.environ["QIEWER_PDF_WORKER"] = "0"
     render_event = None
     if pdf_caller:
         render_event_name = f"Local\\QiewerPdfRenderStarted-{os.getpid()}-{time.time_ns()}"
@@ -247,6 +382,14 @@ def main() -> int:
             raise ctypes.WinError(ctypes.get_last_error())
         os.environ["QIEWER_PDF_TEST_OPEN_POSTED_EVENT" if queued_open_close else
                    "QIEWER_PDF_TEST_RENDER_STARTED_EVENT"] = render_event_name
+    open_event = None
+    if pdf_queue_recovery:
+        open_event_name = render_event_name + "-OpenPosted"
+        open_event = gui.kernel32.CreateEventW(None, True, False, open_event_name)
+        if not open_event:
+            gui.kernel32.CloseHandle(render_event)
+            raise ctypes.WinError(ctypes.get_last_error())
+        os.environ["QIEWER_PDF_TEST_OPEN_POSTED_EVENT"] = open_event_name
     log = root / "Logs" / "Qiewer.log"
     try:
         with viewer(exe, source) as (process, hwnd):
@@ -264,6 +407,19 @@ def main() -> int:
                     time.sleep(0.1)
                 else:
                     raise AssertionError("PDF did not present within 45s")
+            if pdf_queue_recovery:
+                check_pdf_open_queue_recovery(process, hwnd, log, render_event)
+                return 0
+            if pdf_ocr_recovery:
+                recovered = gui.ULONG_PTR()
+                if not gui.user32.SendMessageTimeoutW(
+                        hwnd, 0x8000 + 77, 44, 0, gui.SMTO_ABORTIFHUNG, 25000,
+                        ctypes.byref(recovered)) or recovered.value:
+                    raise AssertionError(f"whole-document OCR did not recover: {recovered.value}")
+                text = wait_for(process, log, "PASS whole-document PDF OCR without a posted wake", timeout=4)
+                assert "[RETAINED_COMPLETION_TEST]" in text
+                print("PASS whole-document PDF OCR result retained until owner timer delivery")
+                return 0
             result = gui.ULONG_PTR()
             started = time.monotonic()
             request = 7 if shutdown_mode else (6 if pdf_caller else 2)
@@ -347,6 +503,8 @@ def main() -> int:
         print(f"PASS test-created Viewer exited; artifacts={root}")
         return 0
     finally:
+        if open_event:
+            gui.kernel32.CloseHandle(open_event)
         if render_event:
             gui.kernel32.CloseHandle(render_event)
         os.environ.pop("QIEWER_PDF_TEST_RENDER_STARTED_EVENT", None)

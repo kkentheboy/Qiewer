@@ -1,5 +1,14 @@
 # Qiewer Resource and Async Rules
 
+The ordinary image information panel admits a shooting-metadata read only
+when expanded for a JPEG or RAW file. ViewerApp allows one active read and
+drains it through its existing owner-completion timer and auxiliary-thread
+join. Closing the panel or window, a source version change or a new image
+generation invalidates the result. The worker checks the captured identity
+before and after metadata I/O. The UI checks the still-visible path, version
+and load generation before presenting the result. First-frame decode,
+prefetch and image caches never request shooting metadata.
+
 The running-image panel reuses its existing worker/query and generation. Each
 active peer row may retain at most 160x160 sRGB/display pixels and one small D2D
 bitmap; replacement/clear destroys that row's resources. Query responses validate
@@ -16,12 +25,14 @@ The self card projects existing tiled presentation rather than its marker bitmap
 The completed first raster paint broadcasts readiness through the existing
 window-change notification, avoiding the periodic refresh delay for new peers.
 
-Compare picker initialization reads the current scan kind from FolderBrowseRuntime.
-A same-directory ordinary scan keeps its ticket for source indexing and prefix
-discovery, then requests the picker directory snapshot on completion. A stale
-directory request is superseded through the existing scan generation/ticket;
-late results cannot overwrite the current picker. No additional executor or
-cancellation authority is introduced.
+Normal and Compare picker opening read the active scan kind and deferred scan
+generation from FolderBrowseRuntime. Same-directory ordinary scans keep their
+authority for source indexing and prefix discovery. Ordinary success, failure
+and terminal delivery can resume directory preparation for the still-current
+picker target. A newer directory request uses the existing generation and
+ticket to reject late results. The worker distinguishes a failed current-folder
+enumeration from a successful empty folder, and reports partial results when
+some entries are unreadable or a folder list exceeds 512 visible directories.
 
 Paired RAW/JPEG startup resolution carries the existing initial-path ticket,
 cancellation and captured session preference. It reuses FolderBrowseRuntime's
@@ -83,6 +94,20 @@ native-child layout. Startup and actual mode/geometry transitions retain their
 explicit layout paths; command eligibility and source-currentness checks still
 run on each refresh. Verbose NavigationUiTrace samples distinguish toolbar,
 bitmap commit and title work from background image execution.
+
+Floating toolbar transitions project the destination controls and their geometry
+before painting the snapshot. Snapshot preparation does not show those native
+controls. The complete toolbar animates as one frame, including Advanced HDR,
+model and material previews. Immediate reveals and the native-control handoff
+keep the completed visual in an input-transparent owned frame until the native
+children and parent panel have painted and reached the compositor. The frame
+and its pixels are released at that handoff.
+Live owner-drawn buttons compose their background and glyph in one local
+buffer before copying pixels to the child window.
+Toolbar and editor-rail layout own the help button's native visibility.
+The help painter owns the popup content and geometry. Flat PreviewCore
+browsing uses the ordinary help button and the existing parent-overlay region
+to display its popup above the image.
 
 Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
 by less than 180 ms retain the first image/screen anchor and accumulate the
@@ -454,8 +479,7 @@ join. Committed Split slices remain published files on failure,
 stale completion or close. Export reserves output accounting before publication
 and carries its source identity, load generation and content revision. The
 post-dialog continuation rechecks the original operation context.
-While an owner has an active PDF page/export/send, Split detection/export or editor-detection
-request, `ViewerApp` may arm its single local `kOwnerCompletionTimerId` at
+For retained completions, `ViewerApp` uses its single local `kOwnerCompletionTimerId` at
 100 ms. Each tick only invokes the existing owner mailbox drains; it is
 transport maintenance, not scheduling, currentness, or a second owner. The
 timer stops when no active request or retained terminal remains and is stopped
@@ -556,6 +580,11 @@ shutdown probe own cancellation; the page controller cancels and joins its
 executor before leaving the document task. A shared completion owns the page
 promise and temporary-input cleanup even after cancellation. Per-page cache
 entries remain per-page; the composed document result is presentation only.
+The preparation worker and both recognition paths retain their results in the
+Viewer's OCR mailboxes. The UI timer drains them through the same ticket,
+image generation and edit snapshot checks as a posted wake. Allocation failure
+retires only the current OCR generation. Stale or abandoned preparation
+deletes its owned staged image, including when closing the mailbox after join.
 
 Normal thumbnail completion and prefetch admission project validated cached
 source dimensions into FolderBrowseRuntime metadata, invalidate derived
@@ -584,13 +613,28 @@ when path, load generation, content revision and source identity still match.
 
 Chroma completion carries the existing request generation, source pointer and
 path into `HandleChromaReady`; only the current `DocumentSession` may capture a
-commit as semantic mask operations. A stale, failed or source-mismatched result
+commit as semantic mask operations. The Chroma worker keeps one completed
+result under its existing preview mutex. Its wake and the UI timer share the
+same drain. A new sample or shutdown releases the previous slot. A stale, failed or source-mismatched result
 is discarded and cannot create a legacy recipe writer. The result alpha is
 presentation data; the Session retains operation parameters for source-quality
 replay and keeps any auxiliary manual alpha separate. Late recipe quality
 callbacks validate generation, load generation, recipe revision and source
 path before presentation, then derive `dirty_` from the current Session so a
 clean or dirty state is unchanged by an accepted quality replacement.
+
+Compare pane loads retain their payload until the existing role load ticket
+accepts it. A failed mailbox admission records that ticket for owner-timer
+retirement. Right-gesture pre-pairing uses its own existing generation and
+retires only that request on failure. When Native upload fails, Compare clears
+the role's ready Native and actual-size wait, keeps the committed proxy and
+allows the thumbnail transition to finish.
+
+AutoCompare arms completion recovery before asking another window to close.
+The receiver acknowledges COMMIT only after queuing its close, and immediately
+releases its lease on a failed close post. The sender preallocates committed
+entry storage and retains the result until the UI checks the transfer
+generation, including when the notification fails.
 
 ## 5.1 Viewer presentation leases
 
@@ -653,6 +697,19 @@ When the thumbnail browser close animation finalizes from the UI ticker, the sam
 Successful atomic detail/native replacement also invokes that same readiness
 handoff, so a selected RAW can finish closing while the animation ticker is
 suspended for an inactive window. It does not bypass pending-target/upgrade checks.
+For a same-source close, a drawable DocumentSession preview can supply the
+selected canvas when the displayed and Session paths match the selection and
+their file identities agree. The preview supplies the transition geometry and
+pixels while the existing readiness checks still apply.
+Ordinary browse history can also restore an in-memory edit after disk Undo,
+and the editor can return a retained preview after its Session ends. These
+can supply the same-source canvas when its displayed file identity is valid,
+its displayed path matches the selection, and foreground navigation is idle.
+A committed progressive draft can also supply its own selected canvas after
+foreground and detail work settle. Its browse-only status remains unchanged.
+A terminal selected-target upload failure retires the close without assigning
+the retained canvas to the failed source. Deferred PreviewCore 2D uses its
+own request's terminal state for the handoff, independent of the raster bitmap.
 
 The grid-to-canvas closing transition may retain a selected thumbnail only when
 its existing thumbnail provenance says the pixels are clean. Explorer-cache
@@ -660,7 +717,8 @@ pixels marked alreadyBadged stay valid for the grid, but neither the frozen
 transition bitmap nor its live cache fallback may magnify them into the main
 canvas. Without a clean selected proxy, the transition retains the previous
 complete canvas (or the existing waiting background) until the normal target
-decoder commits. This does not strip/reconstruct image pixels, alter Provider
+decoder commits. A tiled canvas uses its existing tile resources and dimensions
+in the transition. This does not strip/reconstruct image pixels, alter Provider
 badge output, or confer RAW preview authority on a Shell thumbnail.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
@@ -759,8 +817,10 @@ results, including the interval between a successful PostMessage and dispatch.
 After joining producers, ViewerApp closes that mailbox before retiring rendering
 and COM. The controlled message-7 queued-open mode keeps the UI dispatcher
 occupied until the real open result is queued, then synchronously runs WM_CLOSE;
-the dropped notification cannot strand its session. Failed posts release their
-unpublished result, while ticket/generation checks remain with PdfSessionRuntime.
+the dropped notification cannot strand its session. Failed posts leave their
+result in the mailbox for the UI timer. If admission or worker execution
+fails, the UI retires the matching open generation. Ticket/generation checks
+remain with PdfSessionRuntime.
 
 Foreground page results remain in the existing PDF completion mailbox even when
 PostMessage fails. The already-armed owner timer consumes them through the normal
@@ -852,6 +912,13 @@ remain diagnostic and are not a scheduling or validation gate.
 
 ## 6.5 DeferredPreview2D retained CPU working set
 
+Foreground advanced preview activates only after PreviewCore admits the request
+and the Viewer arms its completion timer. The Host holds one Advanced result
+in its existing latest-work completion slot until the wake or timer consumes
+it. Allocation failure uses the same slot with the original serial, generation,
+mode and path. The Viewer clears the foreground and model-interaction waits on
+terminal failure, keeping the static model or using the existing HDR 2D fallback.
+
 Discrete and held-key navigation dispatch the selected DeferredPreview2D target
 immediately on the existing latest-wins PreviewCore worker. Tap-settle may defer
 raster quality work, but never this target's first frame; settling retains an
@@ -867,6 +934,24 @@ window placement, HALF/FLOAT RGB-layer selection and alpha are unchanged.
 Compression blocks may still require wider decompression; bounded output does
 not claim a native pyramid. The small frame is presentation-only and never a
 Viewport Ready retained record.
+
+The passive Browse2D renderer provides read-only image geometry for the
+ViewerApp's ordinary gesture dispatcher. ViewerApp checks that the shown source
+is the current target before using it for input. Right-drag Compare interpolates
+the same destination rectangle for raster and Browse2D. PreviewCore applies the
+temporary rectangle to the already uploaded image without changing its stored
+zoom, pan or color output. The ordinary divider, trail and result hint painters
+draw into an input-transparent overlay above the Browse2D surface. ViewerApp
+releases that overlay on pointer reset and retires the temporary transform on
+navigation or when the visual settles. In HDR-family Browse2D, ViewerApp owns
+the ordinary fit, cursor-anchored zoom, pan and overscroll transform. The
+PreviewCore completion supplies source dimensions and its renderer consumes
+the resulting destination rectangle. Right-drag, edge drop, direct Compare and
+Compare with a selected source use the existing CompareSession Original-role
+load, so request identity, cancellation and publication remain with that
+session. Clipboard and OCR prepare a static rendition through their existing
+identity-checked worker paths. Running-window cards may sample the identity-
+matched retained HDR payload at card resolution without re-opening the source.
 
 `AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
 
@@ -892,7 +977,8 @@ Embedded-animation browse cache separates frame coverage from playback completen
 An identity-validated speculative first frame may satisfy a repeated prefetch and
 serve the navigation handoff when its actual axes cover the existing Fit demand;
 it remains non-terminal for static Viewport Ready and still requests foreground
-playback after the first paint. A complete playable animation takes precedence
+playback after the first paint. Prefetch keeps that frame classified as a proxy
+even when its dimensions equal the source canvas. A complete playable animation takes precedence
 over a larger first-frame-only payload in the existing CPU slots. A late partial
 frame cannot demote that playback result, while identity changes still invalidate
 both slots. The stable quality commit retains the complete animation through
@@ -904,6 +990,12 @@ separate bitmap through a GPU copy before any frame mutation; cache acquisition
 never shares the object subsequently written by `CopyFromMemory`. The existing
 cache owner accounts for the retained bitmap and applies its normal byte quota;
 the current presentation owns the writable playback bitmap.
+Compare uses the same ViewerApp playback ticker with a separate presentation
+clock for each visible animated pane. Each clock follows the pane's writable
+bitmap and tiles through swaps, and resets when those resources are replaced.
+The existing Compare load and upgrade tickets still own payload admission.
+A native-quality fallback that would remove playback leaves the playable pane
+in place. Difference previews continue to compare the decoded first frames.
 Complete WebP timing is read from the source RIFF ANMF durations before publication,
 then normalized by the existing animation delay policy. GIF-specific WIC metadata
 must not manufacture WebP frame timing. A malformed WebP timing stream or cancelled

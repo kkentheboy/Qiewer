@@ -286,6 +286,9 @@ bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGen
             presentation_ = SessionPresentation::Advanced;
             break;
         case PreparedPreviewKind::AdvancedHdr360:
+            if (prepared.image.empty()) return false;
+            if (presentation_ == SessionPresentation::BrowsePreview2D && SamePath(committedPath_, currentPath))
+                hdrBrowseBeforeObservation_ = renderer_.CaptureFlatImage();
             renderer_.CommitImage(std::move(prepared.image));
             renderer_.SetHdr360(true);
             activeMode_ = AdvancedPreviewMode::Hdr360;
@@ -303,7 +306,16 @@ bool PreviewSession::Commit(PreparedPreview&& prepared, std::uint64_t currentGen
     return true;
 }
 
+bool PreviewSession::RestoreHdrBrowse2D() {
+    if (activeMode_ != AdvancedPreviewMode::Hdr360 || hdrBrowseBeforeObservation_.image.empty()) return false;
+    renderer_.RestoreFlatImage(std::exchange(hdrBrowseBeforeObservation_, {}));
+    activeMode_ = AdvancedPreviewMode::None;
+    presentation_ = SessionPresentation::BrowsePreview2D;
+    return true;
+}
+
 void PreviewSession::LeaveAdvanced(bool clearContent) {
+    hdrBrowseBeforeObservation_ = {};
     activeMode_ = AdvancedPreviewMode::None;
     if (clearContent) {
         renderer_.ClearContent();
@@ -317,6 +329,7 @@ void PreviewSession::LeaveAdvanced(bool clearContent) {
 }
 
 void PreviewSession::ClearForNavigation() {
+    hdrBrowseBeforeObservation_ = {};
     renderer_.ClearContent();
     activeMode_ = AdvancedPreviewMode::None;
     presentation_ = SessionPresentation::None;
@@ -335,6 +348,7 @@ bool PreviewSession::PromoteBrowse2DToHdr360() {
     // Promotion reuses the exact GPU image committed by Browse2D. Reset only
     // after Can360() succeeds so a rejected promotion cannot disturb the user's
     // current 2D zoom/pan state.
+    hdrBrowseBeforeObservation_ = renderer_.CaptureFlatImage();
     renderer_.ResetView();
     renderer_.SetHdr360(true);
     if (!renderer_.Hdr360()) return false;

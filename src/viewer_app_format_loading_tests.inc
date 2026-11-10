@@ -956,9 +956,192 @@ int RunControlledFormatLoadingTests() {
     return writeOk ? (overall == L"FAIL" ? 1 : 0) : -1;
 }
 
+template<typename Check, typename WaitFor>
+void RunControlledCompareDirectoryTests(const std::wstring& path, Check&& check, WaitFor&& waitFor) {
+    // Keep this regression on the existing native-navigation message path.
+    // The scan result is posted back to the UI thread, so queuing it and
+    // entering Compare in the same callback observes a real pending owner
+    // without adding a timing seam or a second scheduler.
+    wchar_t rootText[32768]{};
+    const DWORD rootLength = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+        static_cast<DWORD>(std::size(rootText)));
+    const std::filesystem::path controlledRoot = rootLength != 0u &&
+        rootLength < std::size(rootText) ? std::filesystem::path(rootText).lexically_normal() :
+        std::filesystem::path{};
+    const std::filesystem::path staleDirectory = controlledRoot / L"native-compare-pending-b";
+    const std::filesystem::path stalePath = staleDirectory /
+        std::filesystem::path(path).filename();
+    std::error_code fixtureError;
+    if (!controlledRoot.empty()) std::filesystem::create_directories(staleDirectory, fixtureError);
+    if (!controlledRoot.empty() && !fixtureError && !path.empty()) {
+        std::filesystem::copy_file(
+            path, stalePath, std::filesystem::copy_options::overwrite_existing, fixtureError);
+    }
+    std::error_code fixtureCheckError;
+    const bool fixtureReady = !controlledRoot.empty() &&
+        std::filesystem::is_directory(controlledRoot, fixtureCheckError) && !fixtureCheckError &&
+        std::filesystem::is_regular_file(stalePath, fixtureCheckError) && !fixtureCheckError;
+    check(fixtureReady, L"native Compare scan regression has a project-local stale directory fixture");
+    if (fixtureReady) {
+        const bool initialScanSettled = waitFor([&]() { return !InitialFolderScanOutstanding(); }, 15000u);
+        check(initialScanSettled, L"startup scan settles before replaying the deferred sequence");
+        if (!initialScanSettled) return;
+        const std::wstring sourceDirectory =
+            std::filesystem::path(path).parent_path().lexically_normal().wstring();
+        const bool previousSuppressAutoCompare = suppressAutoCompareOnEnter_;
+        suppressAutoCompareOnEnter_ = true;
+
+        // Clear only the already-derived picker projection. This makes the
+        // follow-up thumbnail scan observable while leaving FolderBrowseRuntime
+        // as the sole scan/generation owner.
+        normalThumbnailBrowseOverrideActive_ = false;
+        normalThumbnailBrowseFiles_.clear();
+        normalThumbnailBrowseFolders_.clear();
+        normalThumbnailBrowseTreeLevels_.clear();
+        normalThumbnailBrowseCommittedDirectory_.clear();
+        InvalidateNormalThumbnailBrowserCandidateCache();
+
+        folderBrowse_.SetPendingFolderPath(path);
+        const std::uint64_t ordinaryGeneration = folderBrowse_.NextScanGeneration();
+        DeferFolderScanUntilVisibleFrame(path, ordinaryGeneration);
+        check(HasCurrentDeferredFolderScan() && !folderBrowse_.FolderScanPending(),
+            L"same-folder ordinary scan is deferred before Compare entry");
+
+        ToggleCompareMode();
+        const bool prefixWaitWasArmed = compareSession_.PendingPrefixAfterFolderScan();
+        check(workspaceMode_ == WorkspaceMode::Compare &&
+            folderBrowse_.FolderScanPending() &&
+            folderBrowse_.CurrentScanGeneration() == ordinaryGeneration &&
+            folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary &&
+            SamePath(folderBrowse_.PendingFolderPath(), path),
+            L"Compare dispatches the deferred ordinary request without replacing its generation");
+        const int originalPane = ComparePaneForRole(CompareRole::Original);
+        ToggleCompareThumbnailBrowser(originalPane);
+        check(ComparePaneExplicitThumbnailBrowser(originalPane) &&
+            folderBrowse_.CurrentScanGeneration() == ordinaryGeneration &&
+            folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary,
+            L"explicit picker opening also retains the pending ordinary request");
+        check(!prefixWaitWasArmed || folderBrowse_.PendingScanKind() ==
+            fasticc::FolderBrowseRuntime::ScanKind::Ordinary,
+            L"prefix Compare wait remains attached to the ordinary scan");
+
+        const bool sameFolderPickerReady = waitFor([&]() {
+            return workspaceMode_ == WorkspaceMode::Compare &&
+                normalThumbnailBrowseOverrideActive_ &&
+                SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
+                !normalThumbnailBrowseTreeLevels_.empty();
+        }, 15000u);
+        check(sameFolderPickerReady,
+            L"ordinary completion schedules a thumbnail scan with a usable Compare tree");
+        check(!prefixWaitWasArmed || !compareSession_.PendingPrefixAfterFolderScan(),
+            L"ordinary completion retires the pending prefix Compare wait");
+
+        if (sameFolderPickerReady) {
+            const auto knownChild = std::filesystem::path(sourceDirectory) / L"visible-child";
+            if (std::filesystem::is_directory(knownChild, fixtureCheckError)) {
+                const auto& children = ThumbnailBrowserChildFolders();
+                check(std::any_of(children.begin(), children.end(), [&](const std::wstring& child) {
+                    return SamePath(child, knownChild.wstring());
+                }), L"real source directory projects its child folder into the picker grid");
+            }
+            const auto committedGeneration = folderBrowse_.CurrentScanGeneration();
+            CloseCompareThumbnailBrowser(originalPane, true);
+            ToggleCompareThumbnailBrowser(originalPane);
+            check(!folderBrowse_.FolderScanPending() && folderBrowse_.CurrentScanGeneration() == committedGeneration &&
+                !normalThumbnailBrowseTreeLevels_.empty(),
+                L"reopening a ready picker reuses its directory snapshot");
+
+            NavigateThumbnailBrowserToFolder(staleDirectory.wstring());
+            const bool alternateReady = waitFor([&]() {
+                return !folderBrowse_.FolderScanPending() &&
+                    SamePath(ThumbnailCommittedDirectory(), staleDirectory.wstring());
+            }, 15000u);
+            check(alternateReady, L"Compare picker commits the alternate directory");
+            if (alternateReady) {
+                CloseCompareThumbnailBrowser(originalPane, true);
+                ToggleCompareThumbnailBrowser(originalPane);
+                check(SamePath(folderBrowse_.ThumbnailDirectory(), sourceDirectory) &&
+                    SamePath(ThumbnailCommittedDirectory(), staleDirectory.wstring()),
+                    L"reopening resets the navigation target but retains the displayed snapshot until commit");
+                check(waitFor([&]() {
+                    return !folderBrowse_.FolderScanPending() &&
+                        SamePath(ThumbnailCommittedDirectory(), sourceDirectory);
+                }, 15000u), L"reopened picker address and refresh target converge on the source directory");
+            }
+            const auto missingDirectory = staleDirectory / L"missing-directory";
+            NavigateThumbnailBrowserToFolder(missingDirectory.wstring());
+            check(waitFor([&]() { return !folderBrowse_.FolderScanPending(); }, 15000u) &&
+                SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
+                toastText_.find(L"读取文件夹失败") != std::wstring::npos,
+                L"failed picker navigation reports failure and retains the displayed snapshot");
+
+            for (unsigned index = 0; index < 512u && !fixtureError; ++index) {
+                std::filesystem::create_directory(staleDirectory / std::to_wstring(index), fixtureError);
+            }
+            NavigateThumbnailBrowserToFolder(staleDirectory.wstring());
+            check(!fixtureError && waitFor([&]() { return !folderBrowse_.FolderScanPending(); }, 15000u) &&
+                normalThumbnailBrowseFolders_.size() == 512u &&
+                toastText_.find(L"512") == std::wstring::npos,
+                L"exactly 512 visible child folders are not reported as truncated");
+            std::filesystem::create_directory(staleDirectory / L"extra", fixtureError);
+            QueueThumbnailDirectoryScan(folderBrowse_.ThumbnailDirectory(), true);
+            check(!fixtureError && waitFor([&]() { return !folderBrowse_.FolderScanPending(); }, 15000u) &&
+                normalThumbnailBrowseFolders_.size() == 512u && toastText_.find(L"512") != std::wstring::npos,
+                L"513 visible child folders are reported as a partial directory snapshot");
+        }
+        if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+        if (workspaceMode_ == WorkspaceMode::Normal) {
+            // Queue a different-folder thumbnail request immediately before
+            // re-entering Compare. The source-folder thumbnail request must
+            // supersede it before its posted result can publish stale B data.
+            normalThumbnailBrowseOverrideActive_ = false;
+            normalThumbnailBrowseFiles_.clear();
+            normalThumbnailBrowseFolders_.clear();
+            normalThumbnailBrowseTreeLevels_.clear();
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            QueueThumbnailDirectoryScan(staleDirectory.wstring());
+            const std::uint64_t staleGeneration = folderBrowse_.CurrentScanGeneration();
+            const std::wstring stalePendingPath = folderBrowse_.PendingFolderPath();
+            check(folderBrowse_.FolderScanPending() &&
+                folderBrowse_.PendingScanKind() ==
+                    fasticc::FolderBrowseRuntime::ScanKind::ThumbnailDirectory &&
+                SamePath(std::filesystem::path(stalePendingPath).parent_path().wstring(),
+                    staleDirectory.wstring()),
+                L"different-folder thumbnail request is pending before Compare re-entry");
+            check(EnterEmptyCompareFromGesture(EdgeCompareBrowseDestination()),
+                L"right-swipe entry reaches Compare with a file-backed source");
+            const std::uint64_t replacedGeneration = folderBrowse_.CurrentScanGeneration();
+            const std::wstring replacedPendingDirectory =
+                std::filesystem::path(folderBrowse_.PendingFolderPath()).parent_path().wstring();
+            check(workspaceMode_ == WorkspaceMode::Compare &&
+                folderBrowse_.FolderScanPending() && replacedGeneration != staleGeneration &&
+                folderBrowse_.PendingScanKind() ==
+                    fasticc::FolderBrowseRuntime::ScanKind::ThumbnailDirectory &&
+                SamePath(replacedPendingDirectory, sourceDirectory),
+                L"different-folder pending scan is superseded by the source thumbnail request");
+
+            const bool sourcePickerStillWins = waitFor([&]() {
+                return workspaceMode_ == WorkspaceMode::Compare &&
+                    normalThumbnailBrowseOverrideActive_ &&
+                    SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
+                    !normalThumbnailBrowseTreeLevels_.empty();
+            }, 15000u);
+            check(sourcePickerStillWins,
+                L"a late different-folder result cannot replace the source Compare picker");
+            const bool stalePublished = std::any_of(
+                normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
+                [&](const std::wstring& candidate) { return SamePath(candidate, stalePath.wstring()); });
+            check(!stalePublished, L"stale different-folder files stay out of the Compare picker");
+            if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+        }
+        suppressAutoCompareOnEnter_ = previousSuppressAutoCompare;
+    }
+}
+
 // Real-window regression: ordinary owners/tickets and retained transforms are
 // exercised directly inside ViewerApp; the harness only launches and observes.
-int RunControlledNativeNavigationTests() {
+int RunControlledNativeNavigationTests(bool compareDirectoryOnly = false) {
     if (!ControlledGuiValidationMode()) return -1;
     int failures=0;
     const auto check=[&](bool ok,const wchar_t* name) {
@@ -982,6 +1165,12 @@ int RunControlledNativeNavigationTests() {
     check(ready,L"real source reaches a presented first frame");
     if (!ready) return failures;
     const auto path=CurrentSourcePath();
+    if (compareDirectoryOnly) {
+        if (workspaceMode_ != WorkspaceMode::Normal) return failures + 1;
+        RunControlledCompareDirectoryTests(path, check, waitFor);
+        fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST",L"COMPLETE failures="+std::to_wstring(failures));
+        return failures;
+    }
     if (IsRawExtension(path)) {
         check(ForegroundPreviewEdgeForPath(path)>=RasterViewportDecodeEdge(),L"RAW bounded request covers the actual viewport");
         check(waitFor([&]() {return currentImage_ && currentImageMatchesSource_ &&
@@ -1283,124 +1472,7 @@ int RunControlledNativeNavigationTests() {
         }
     }
     if (!IsRawExtension(path) && workspaceMode_ == WorkspaceMode::Normal) {
-        // Keep this regression on the existing native-navigation message path.
-        // The scan result is posted back to the UI thread, so queuing it and
-        // entering Compare in the same callback observes a real pending owner
-        // without adding a timing seam or a second scheduler.
-        wchar_t rootText[32768]{};
-        const DWORD rootLength = GetEnvironmentVariableW(
-            L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
-            static_cast<DWORD>(std::size(rootText)));
-        const std::filesystem::path controlledRoot = rootLength != 0u &&
-            rootLength < std::size(rootText) ? std::filesystem::path(rootText).lexically_normal() :
-            std::filesystem::path{};
-        const std::filesystem::path staleDirectory = controlledRoot / L"native-compare-pending-b";
-        const std::filesystem::path stalePath = staleDirectory /
-            std::filesystem::path(path).filename();
-        std::error_code fixtureError;
-        if (!controlledRoot.empty()) std::filesystem::create_directories(staleDirectory, fixtureError);
-        if (!controlledRoot.empty() && !fixtureError && !path.empty()) {
-            std::filesystem::copy_file(
-                path, stalePath, std::filesystem::copy_options::overwrite_existing, fixtureError);
-        }
-        std::error_code fixtureCheckError;
-        const bool fixtureReady = !controlledRoot.empty() &&
-            std::filesystem::is_directory(controlledRoot, fixtureCheckError) && !fixtureCheckError &&
-            std::filesystem::is_regular_file(stalePath, fixtureCheckError) && !fixtureCheckError;
-        check(fixtureReady, L"native Compare scan regression has a project-local stale directory fixture");
-        if (fixtureReady) {
-            const std::wstring sourceDirectory =
-                std::filesystem::path(path).parent_path().lexically_normal().wstring();
-            const bool previousSuppressAutoCompare = suppressAutoCompareOnEnter_;
-            suppressAutoCompareOnEnter_ = true;
-
-            // Clear only the already-derived picker projection. This makes the
-            // follow-up thumbnail scan observable while leaving FolderBrowseRuntime
-            // as the sole scan/generation owner.
-            normalThumbnailBrowseOverrideActive_ = false;
-            normalThumbnailBrowseFiles_.clear();
-            normalThumbnailBrowseFolders_.clear();
-            normalThumbnailBrowseTreeLevels_.clear();
-            normalThumbnailBrowseCommittedDirectory_.clear();
-            InvalidateNormalThumbnailBrowserCandidateCache();
-
-            folderBrowse_.SetPendingFolderPath(path);
-            const std::uint64_t ordinaryGeneration = folderBrowse_.NextScanGeneration();
-            QueueFolderScan(path, ordinaryGeneration);
-            check(folderBrowse_.FolderScanPending() &&
-                folderBrowse_.CurrentScanGeneration() == ordinaryGeneration &&
-                folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary,
-                L"same-folder ordinary scan is pending before Compare entry");
-
-            ToggleCompareMode();
-            const bool prefixWaitWasArmed = compareSession_.PendingPrefixAfterFolderScan();
-            check(workspaceMode_ == WorkspaceMode::Compare &&
-                folderBrowse_.FolderScanPending() &&
-                folderBrowse_.CurrentScanGeneration() == ordinaryGeneration &&
-                folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary &&
-                SamePath(folderBrowse_.PendingFolderPath(), path),
-                L"Compare preserves the same-folder ordinary request and generation");
-            check(!prefixWaitWasArmed || folderBrowse_.PendingScanKind() ==
-                fasticc::FolderBrowseRuntime::ScanKind::Ordinary,
-                L"prefix Compare wait remains attached to the ordinary scan");
-
-            const bool sameFolderPickerReady = waitFor([&]() {
-                return workspaceMode_ == WorkspaceMode::Compare &&
-                    normalThumbnailBrowseOverrideActive_ &&
-                    SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
-                    !normalThumbnailBrowseTreeLevels_.empty();
-            }, 15000u);
-            check(sameFolderPickerReady,
-                L"ordinary completion schedules a thumbnail scan with a usable Compare tree");
-            check(!prefixWaitWasArmed || !compareSession_.PendingPrefixAfterFolderScan(),
-                L"ordinary completion retires the pending prefix Compare wait");
-
-            if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
-            if (workspaceMode_ == WorkspaceMode::Normal) {
-                // Queue a different-folder thumbnail request immediately before
-                // re-entering Compare. The source-folder thumbnail request must
-                // supersede it before its posted result can publish stale B data.
-                normalThumbnailBrowseOverrideActive_ = false;
-                normalThumbnailBrowseFiles_.clear();
-                normalThumbnailBrowseFolders_.clear();
-                normalThumbnailBrowseTreeLevels_.clear();
-                InvalidateNormalThumbnailBrowserCandidateCache();
-                QueueThumbnailDirectoryScan(staleDirectory.wstring());
-                const std::uint64_t staleGeneration = folderBrowse_.CurrentScanGeneration();
-                const std::wstring stalePendingPath = folderBrowse_.PendingFolderPath();
-                check(folderBrowse_.FolderScanPending() &&
-                    folderBrowse_.PendingScanKind() ==
-                        fasticc::FolderBrowseRuntime::ScanKind::ThumbnailDirectory &&
-                    SamePath(std::filesystem::path(stalePendingPath).parent_path().wstring(),
-                        staleDirectory.wstring()),
-                    L"different-folder thumbnail request is pending before Compare re-entry");
-                ToggleCompareMode();
-                const std::uint64_t replacedGeneration = folderBrowse_.CurrentScanGeneration();
-                const std::wstring replacedPendingDirectory =
-                    std::filesystem::path(folderBrowse_.PendingFolderPath()).parent_path().wstring();
-                check(workspaceMode_ == WorkspaceMode::Compare &&
-                    folderBrowse_.FolderScanPending() && replacedGeneration != staleGeneration &&
-                    folderBrowse_.PendingScanKind() ==
-                        fasticc::FolderBrowseRuntime::ScanKind::ThumbnailDirectory &&
-                    SamePath(replacedPendingDirectory, sourceDirectory),
-                    L"different-folder pending scan is superseded by the source thumbnail request");
-
-                const bool sourcePickerStillWins = waitFor([&]() {
-                    return workspaceMode_ == WorkspaceMode::Compare &&
-                        normalThumbnailBrowseOverrideActive_ &&
-                        SamePath(ThumbnailCommittedDirectory(), sourceDirectory) &&
-                        !normalThumbnailBrowseTreeLevels_.empty();
-                }, 15000u);
-                check(sourcePickerStillWins,
-                    L"a late different-folder result cannot replace the source Compare picker");
-                const bool stalePublished = std::any_of(
-                    normalThumbnailBrowseFiles_.begin(), normalThumbnailBrowseFiles_.end(),
-                    [&](const std::wstring& candidate) { return SamePath(candidate, stalePath.wstring()); });
-                check(!stalePublished, L"stale different-folder files stay out of the Compare picker");
-                if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
-            }
-            suppressAutoCompareOnEnter_ = previousSuppressAutoCompare;
-        }
+        RunControlledCompareDirectoryTests(path, check, waitFor);
     }
     if (!IsRawExtension(path)) {
         const auto renderedPath=(std::filesystem::path(path).parent_path()/L"B.png").wstring();

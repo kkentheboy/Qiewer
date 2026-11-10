@@ -24,12 +24,12 @@ import time
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageGrab, ImageOps
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import test_gui_stress as gui
-from test_progressive_draft_delivery import viewer
+from test_progressive_draft_delivery import viewer, wait_for
 
 
 EXE = ROOT / "build" / "Qiewer.exe"
@@ -994,6 +994,27 @@ def run_animation_view_regression(root: Path) -> int:
             time.sleep(0.05)
         raise AssertionError(f"no current playback observation for {stage}: {target}; log={log}")
 
+    def observe_compare(animation: Path, anchor: Path, animated_pane: int) -> dict:
+        sources = (animation, anchor) if animated_pane == 0 else (anchor, animation)
+        with viewer(EXE, "--compare-files", *sources) as (process, hwnd):
+            time.sleep(1.5)
+            samples = [set(), set()]
+            for _ in range(20):
+                if process.poll() is not None:
+                    raise AssertionError("Viewer exited during Compare playback")
+                image = ImageGrab.grab(window=hwnd).convert("RGB")
+                width, height = image.size
+                for pane, frames in enumerate(samples):
+                    center_x = width * (1 + 2 * pane) // 4
+                    crop = image.crop((center_x - width // 8, height // 4,
+                                       center_x + width // 8, height * 3 // 4))
+                    frames.add(crop.resize((128, 128)).tobytes())
+                time.sleep(0.08)
+        frame_counts = [len(frames) for frames in samples]
+        if frame_counts[animated_pane] < 2 or frame_counts[1 - animated_pane] != 1:
+            raise AssertionError(f"unexpected Compare frame counts for pane {animated_pane}: {frame_counts}")
+        return dict(stage="compare", animatedPane=animated_pane, distinctFrames=frame_counts)
+
     for kind, suffix in (("gif", ".gif"), ("apng", ".png"), ("webp", ".webp")):
         for size in ("small", "large"):
             for preferences in ("auto-fit", "remember-actual"):
@@ -1014,6 +1035,30 @@ def run_animation_view_regression(root: Path) -> int:
                     encoding="utf-8")
                 log = case / "Logs/Qiewer.log"
                 with test_environment(case, animation, 12000):
+                    if kind == "gif" and size == "small" and preferences == "auto-fit":
+                        with viewer(EXE, anchor) as (process, hwnd):
+                            observe(process, hwnd, log, anchor, False, "before-prefetched-gif",
+                                expected_fit=True)
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline:
+                                text = log.read_text(encoding="utf-8", errors="replace")
+                                prefetched = [line for line in text.splitlines()
+                                              if "[NEIGHBOUR_READY]" in line and line.endswith(str(animation))]
+                                if prefetched:
+                                    break
+                                time.sleep(0.05)
+                            else:
+                                raise AssertionError(f"GIF was not prefetched: {log}")
+                            time.sleep(0.35)
+                            text = log.read_text(encoding="utf-8", errors="replace")
+                            later = [line for line in text.splitlines()
+                                     if "[NEIGHBOUR_READY]" in line and line.endswith(str(animation))]
+                            if later != prefetched:
+                                raise AssertionError(f"settled prefetch kept decoding the same GIF: {log}")
+                            key(hwnd, 0x27)
+                            observations.append(dict(case=case.name, records=[
+                                observe(process, hwnd, log, animation, True, "prefetched-gif")]))
+                        log.rename(case / "Logs/prefetched-gif.log")
                     with viewer(EXE, animation) as (process, hwnd):
                         records = [observe(process, hwnd, log, animation, True, "open")]
                         time.sleep(0.3)
@@ -1052,10 +1097,411 @@ def run_animation_view_regression(root: Path) -> int:
                         if not acks or str(animation).lower() not in acks[-1].lower():
                             key(hwnd, 0x27)
                         records.append(observe(process, hwnd, log, animation, True, "held-return"))
-                        observations.append(dict(case=case.name, records=records))
+                    if kind == "gif" and size == "small" and preferences == "auto-fit":
+                        records.extend(observe_compare(animation, anchor, pane) for pane in range(2))
+                    observations.append(dict(case=case.name, records=records))
                 print(f"PASS animation original-pixel view: {case.name}", flush=True)
     (root / "animation-view-result.json").write_text(
         json.dumps(observations, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+def run_hdr_view_regression(
+    root: Path, source: Path, deadline_ms: int, animations: bool, gestures_only: bool,
+) -> int:
+    """Exercise the real 2D, HDR observation, gesture and Compare routes."""
+    from ctypes import wintypes
+    import test_pr66_settings_gui as ui
+    from test_stage3_resource_routes import send_drop
+
+    root.mkdir(parents=True, exist_ok=False)
+    toolbar_auto_hide = not gestures_only
+    (root / "settings.ini").write_text(
+        "[Window]\nStartMaximized=0\n"
+        f"[Viewing]\nUiAnimations={int(animations)}\nToolbarAutoHideEnabled={int(toolbar_auto_hide)}\n"
+        f"ToolbarShowOnStartup={int(not toolbar_auto_hide)}\nToolbarAutoHideSeconds=1\n"
+        "[Interaction]\nRightMouseGestures=1\nShowGestureResultHint=1\nWheelBehavior=1\n"
+        "[Session]\nOpenLastOnStartup=0\n",
+        encoding="utf-8",
+    )
+    source_dir = root / "input"
+    source_dir.mkdir()
+    anchor = source_dir / "anchor.png"
+    Image.new("RGB", (640, 480), "magenta").save(anchor)
+    fixture = source_dir / source.name
+    shutil.copyfile(source, fixture)
+    screenshots = root / "screenshots"
+    screenshots.mkdir()
+    timeout = deadline_ms / 1000
+    user = ui.user32
+    main_source = ROOT / "src/main.cpp"
+    main_text = main_source.read_text(encoding="utf-8")
+    browse, exit_preview, toggle_360, exit_compare, settings, thumbnails = (
+        ui.resolve_const(main_text, name, main_source)[0]
+        for name in ("kButtonAdvancedPreview", "kButtonPreviewExit", "kButtonPreviewToggle360",
+                     "kButtonCompareExit", "kButtonSettings", "kButtonThumbnailList")
+    )
+    thumbnail_search = ui.resolve_const(main_text, "kThumbnailSearchEdit", main_source)[0]
+
+    def on_canvas(hwnd: int, control_id: int) -> bool:
+        control = user.GetDlgItem(hwnd, control_id)
+        if not control or not user.IsWindowVisible(control) or not user.IsWindowEnabled(control):
+            return False
+        _, top, _, bottom = ui.window_rect_in_parent(control, hwnd)
+        return 0 <= top < bottom <= ui.client_rect(hwnd)[3]
+
+    def screen_client(hwnd: int, pid: int) -> Image.Image:
+        _, _, width, height = ui.client_rect(hwnd)
+        origin = wintypes.POINT()
+        if not user.ClientToScreen(hwnd, ctypes.byref(origin)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user.WindowFromPoint.argtypes = [wintypes.POINT]
+        user.WindowFromPoint.restype = wintypes.HWND
+        def ensure_uncovered() -> None:
+            for x in (12, width // 2, width - 13):
+                for y in (12, height // 2, height - 13):
+                    hit = user.WindowFromPoint(wintypes.POINT(origin.x + x, origin.y + y))
+                    if not hit or ui.window_pid(hit) != pid:
+                        raise AssertionError("owned HDR Viewer is covered by another window")
+
+        ensure_uncovered()
+        frame = ImageGrab.grab(
+            bbox=(origin.x, origin.y, origin.x + width, origin.y + height), all_screens=True).convert("RGB")
+        ensure_uncovered()
+        return frame
+
+    def assert_toolbar_glyphs(hwnd: int, frame: Image.Image, *control_ids: int) -> None:
+        for control_id in control_ids:
+            rect = ui.window_rect_in_parent(user.GetDlgItem(hwnd, control_id), hwnd)
+            x0, y0, x1, y1 = rect
+            inset = min(x1 - x0, y1 - y0) // 5
+            control = np.asarray(frame.crop((x0 + inset, y0 + inset, x1 - inset, y1 - inset)))
+            if np.count_nonzero(np.max(control, axis=2) < 140) < 8:
+                raise AssertionError(f"toolbar control {control_id} showed a cell without its glyph")
+
+    with test_environment(root, fixture, deadline_ms):
+        with viewer(EXE, fixture) as (process, hwnd):
+            if (toolbar_auto_hide or animations) and not ui.request_owned_foreground(hwnd, process.pid)[0]:
+                raise AssertionError("could not foreground the owned HDR Viewer")
+            log = root / "Logs/Qiewer.log"
+            wait_for(process, log, "source=previewcore2d", timeout)
+            screen_width, screen_height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+            width, height = min(1120, screen_width - 64), min(770, screen_height - 128)
+            # Only this owned test window is raised, so another always-on-top
+            # window cannot enter the screen evidence.
+            if not user.SetWindowPos(hwnd, ctypes.c_void_p(-1), 24, 64,
+                                     width, height, 0x0010):  # NOACTIVATE
+                raise ctypes.WinError(ctypes.get_last_error())
+            original = wintypes.POINT()
+            if toolbar_auto_hide and not user.GetCursorPos(ctypes.byref(original)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                _, _, width, height = ui.client_rect(hwnd)
+                if toolbar_auto_hide:
+                    for y in (height // 2, height - 45):
+                        point = wintypes.POINT(width // 2, y)
+                        if not user.ClientToScreen(hwnd, ctypes.byref(point)) or not user.SetCursorPos(point.x, point.y):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        ui.send_message_timeout(hwnd, 0x0200, lparam=(width // 2) | (y << 16))
+                        time.sleep(0.15)
+                ui.wait_until(lambda: on_canvas(hwnd, browse), "HDR browse toolbar reveal", timeout, process)
+                flat_before = None
+
+                def capture_browse() -> bool:
+                    nonlocal flat_before
+                    frame = screen_client(hwnd, process.pid)
+                    try:
+                        assert_toolbar_glyphs(hwnd, frame, browse, settings, thumbnails)
+                    except AssertionError:
+                        return False
+                    flat_before = frame
+                    return True
+
+                if gestures_only:
+                    # This case resizes the already visible, pinned test toolbar.
+                    ui.wait_until(capture_browse, "resized HDR toolbar settles", timeout, process)
+                else:
+                    flat_before = screen_client(hwnd, process.pid)
+                    assert_toolbar_glyphs(hwnd, flat_before, browse, settings, thumbnails)
+                flat_before.save(screenshots / "browse.png")
+                corners = [flat_before.getpixel((x, y))
+                           for x in (12, width - 13) for y in (12, height - 13)]
+                if max(abs(channel - 214) for pixel in corners for channel in pixel[:3]) > 3:
+                    raise AssertionError(f"HDR canvas padding is not the ordinary gray: {corners}")
+                # Stay below the pinned selection basket at high DPI.
+                content = (width // 8, height * 3 // 10, width * 7 // 8, height * 3 // 4)
+                expected = np.asarray(flat_before.crop(content), dtype=np.int16)
+                if np.std(expected) < 10:
+                    raise AssertionError("pre-observation capture did not contain the static image")
+
+                def static_picture_restored(require_toolbar: bool = True) -> bool:
+                    if require_toolbar and (on_canvas(hwnd, toggle_360) or not on_canvas(hwnd, browse)):
+                        return False
+                    frame = screen_client(hwnd, process.pid)
+                    actual = np.asarray(frame.crop(content), dtype=np.int16)
+                    if np.mean(np.abs(expected - actual)) > 2:
+                        return False
+                    if require_toolbar:
+                        frame.save(screenshots / "restored.png")
+                        assert_toolbar_glyphs(hwnd, frame, browse, settings, thumbnails)
+                    else:
+                        frame.save(screenshots / "gesture-compare-exit.png")
+                    return True
+
+                if not gestures_only:
+                    ui.send_message_timeout(user.GetDlgItem(hwnd, browse), 0x00F5)  # BM_CLICK
+                    wait_for(process, log, "advanced=1 browse2D=0", timeout)
+                    ui.wait_until(lambda: on_canvas(hwnd, toggle_360) and on_canvas(hwnd, exit_preview),
+                                  "HDR observation toolbar", timeout, process)
+                    observation = screen_client(hwnd, process.pid)
+                    observation.save(screenshots / "observation.png")
+                    assert_toolbar_glyphs(hwnd, observation, exit_preview, toggle_360)
+                    ui.send_message_timeout(user.GetDlgItem(hwnd, exit_preview), 0x00F5)
+                    ui.wait_until(static_picture_restored, "same static HDR image after observation exit",
+                                  timeout, process)
+
+                def right_drag(start: tuple[int, int], end: tuple[int, int], while_held=None) -> None:
+                    def location(point: tuple[int, int]) -> int:
+                        return point[0] | (point[1] << 16)
+
+                    ui.send_message_timeout(hwnd, 0x0204, 0x0002, location(start))  # WM_RBUTTONDOWN
+                    try:
+                        ui.send_message_timeout(hwnd, 0x0200, 0x0002, location(end))  # WM_MOUSEMOVE
+                        if while_held:
+                            while_held()
+                    finally:
+                        ui.send_message_timeout(hwnd, 0x0205, 0, location(end))  # WM_RBUTTONUP
+
+                basket = root / "temporary-group/temporary_group.dat"
+                right_drag((width // 2, height * 2 // 3), (width // 2, height // 3))
+                ui.wait_until(lambda: basket.exists() and
+                              f"path={fixture}" in basket.read_text(encoding="utf-8").splitlines(),
+                              "right-swipe up pins the displayed HDR source", timeout, process)
+                def basket_painted() -> bool:
+                    frame = screen_client(hwnd, process.pid)
+                    top = (width * 45 // 100, 0, width * 55 // 100, height // 9)
+                    before = np.asarray(flat_before.crop(top))
+                    after = np.asarray(frame.crop(top))
+                    if np.count_nonzero((after.min(axis=2) > 236) & (before.min(axis=2) <= 236)) < 200:
+                        return False
+                    frame.save(screenshots / "gesture-basket.png")
+                    return True
+
+                ui.wait_until(basket_painted, "visible HDR selection basket", timeout, process)
+                # Compare restoration with the frame at gesture start, after the
+                # test window's startup resize and initial presentation settle.
+                expected = np.asarray(screen_client(hwnd, process.pid).crop(content), dtype=np.int16)
+
+                def press_key(key: str) -> None:
+                    ui.send_message_timeout(hwnd, 0x0100, ord(key), 1)
+                    ui.send_message_timeout(hwnd, 0x0101, ord(key), 1)
+
+                details = (width * 2 // 3, height * 4 // 5, width, height * 7 // 8)
+                details_before = np.asarray(screen_client(hwnd, process.pid).crop(details), dtype=np.int16)
+
+                def details_changed() -> bool:
+                    frame = screen_client(hwnd, process.pid).crop(details)
+                    return np.count_nonzero(np.any(np.abs(np.asarray(frame, dtype=np.int16) -
+                        details_before) > 10, axis=2)) > 500
+
+                press_key("H")
+                ui.wait_until(details_changed, "H hides the HDR metadata overlay", timeout, process)
+                press_key("H")
+                ui.wait_until(lambda: not details_changed(), "H restores the HDR metadata overlay",
+                              timeout, process)
+
+                press_key("F")
+                ui.wait_until(lambda: on_canvas(hwnd, thumbnail_search), "F opens the HDR thumbnail browser",
+                              timeout, process)
+                ui.wait_until(lambda: np.count_nonzero(np.all(
+                    np.asarray(screen_client(hwnd, process.pid)) == [255, 0, 255], axis=2)) > 500,
+                    "HDR surface uncovers the thumbnail browser", timeout, process)
+                ui.send_message_timeout(user.GetDlgItem(hwnd, thumbnails), 0x00F5)
+                ui.wait_until(lambda: not on_canvas(hwnd, thumbnail_search) and
+                              static_picture_restored(require_toolbar=False),
+                              "closing the thumbnail browser restores HDR browse", timeout, process)
+
+                point = wintypes.POINT(width * 2 // 3, height // 2)
+                if not user.ClientToScreen(hwnd, ctypes.byref(point)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                ui.send_message_timeout(hwnd, 0x020A, (120 << 16) | 0x0008,
+                                        (point.x & 0xFFFF) | ((point.y & 0xFFFF) << 16))
+                ui.wait_until(lambda: np.mean(np.abs(np.asarray(screen_client(hwnd, process.pid).crop(
+                    content), dtype=np.int16) - expected)) > 3,
+                    "Ctrl+wheel zooms the HDR picture even when wheel navigation is enabled", timeout, process)
+                press_key("0")
+                ui.wait_until(lambda: static_picture_restored(require_toolbar=False),
+                              "Fit restores the same HDR browse geometry", timeout, process)
+
+                loop = [(int(width * 0.48 + width * 0.10 * np.cos(angle)),
+                         int(height * 0.46 + height * 0.09 * np.sin(angle)))
+                        for angle in np.linspace(0.0, 2.0 * np.pi, 33)]
+                veil_region = (width // 5, height * 2 // 5, width // 4, height // 2)
+                before_veil = np.asarray(screen_client(hwnd, process.pid).crop(veil_region), dtype=np.int16)
+                position = lambda point: point[0] | (point[1] << 16)
+                ui.send_message_timeout(hwnd, 0x0204, 0x0002, position(loop[0]))
+                for step in loop[1:]:
+                    ui.send_message_timeout(hwnd, 0x0200, 0x0002, position(step))
+                ui.send_message_timeout(hwnd, 0x0205, 0, position(loop[-1]))
+
+                def own_region_menu() -> int:
+                    popup = 0
+
+                    @gui.EnumWindowsProc
+                    def find(candidate, _):
+                        nonlocal popup
+                        if (user.GetWindow(candidate, 4) == hwnd and user.IsWindowVisible(candidate) and
+                                ui.class_name(candidate) == "QiewerContextPopup"):
+                            popup = candidate
+                            return False
+                        return True
+
+                    user.EnumWindows(find, 0)
+                    return popup
+
+                def region_menu_painted() -> bool:
+                    if not own_region_menu():
+                        return False
+                    frame = screen_client(hwnd, process.pid)
+                    if np.mean(np.asarray(frame.crop(veil_region), dtype=np.int16) - before_veil) < 10:
+                        return False
+                    frame.save(screenshots / "ocr-region-menu.png")
+                    return True
+
+                ui.wait_until(region_menu_painted, "HDR circle gesture draws its region menu and selection veil",
+                              timeout, process)
+                # Close the owned menu without submitting an OCR request.
+                ui.send_message_timeout(own_region_menu(), 0x0100, 0x1B, 1)
+                ui.wait_until(lambda: not own_region_menu() and static_picture_restored(require_toolbar=False),
+                              "closing the circle gesture menu clears the HDR veil", timeout, process)
+
+                last_preview = None
+                last_preview_metrics = ()
+
+                def split_preview_painted() -> bool:
+                    nonlocal last_preview, last_preview_metrics
+                    frame = screen_client(hwnd, process.pid)
+                    pixels = np.asarray(frame, dtype=np.int16)
+                    red, green, blue = pixels.transpose(2, 0, 1)
+                    accent = (red - green > 18) & (green - blue > 12) & (red > 135)
+                    trail = accent[height // 2 - 8:height // 2 + 9, width * 3 // 5:width * 7 // 10]
+                    divider = accent[height // 5:height * 4 // 5, width // 2 - 10:width // 2 + 10]
+                    left = pixels[height // 3:height // 2 - 20, width // 8:width * 3 // 8]
+                    right = pixels[height // 3:height // 2 - 20, width * 9 // 10:width * 19 // 20]
+                    last_preview = frame
+                    last_preview_metrics = (trail.sum(), divider.sum(),
+                                            np.std(left.mean(axis=2)), np.std(right.mean(axis=2)))
+                    trail_pixels, divider_pixels, left_std, right_std = last_preview_metrics
+                    if trail_pixels < width // 12 or divider_pixels < height // 4 or left_std < 8 or right_std > 2:
+                        return False
+                    frame.save(screenshots / "gesture-split-preview.png")
+                    return True
+
+                def wait_for_split_preview() -> None:
+                    try:
+                        ui.wait_until(split_preview_painted, "live HDR split preview and gesture trail", timeout, process)
+                    except AssertionError as error:
+                        if last_preview:
+                            last_preview.save(screenshots / "gesture-split-preview-failed.png")
+                        raise AssertionError(f"{error}; last trail/divider/left/right={last_preview_metrics}") from error
+
+                right_drag((width * 2 // 5, height // 2), (width * 7 // 10, height // 2), wait_for_split_preview)
+                try:
+                    ui.wait_until(lambda: static_picture_restored(require_toolbar=False),
+                                  "cancelled right-swipe restores HDR browse geometry", timeout, process)
+                except AssertionError:
+                    screen_client(hwnd, process.pid).save(screenshots / "gesture-cancel-failed.png")
+                    raise
+                right_drag((width // 3, height // 2), (width * 3 // 4, height // 2), wait_for_split_preview)
+                ui.wait_until(lambda: on_canvas(hwnd, exit_compare), "right-swipe enters Compare",
+                              timeout, process)
+
+                def gesture_original_painted() -> bool:
+                    frame = screen_client(hwnd, process.pid)
+                    original_pane = np.asarray(frame.crop(
+                        (width // 8, height // 3, width * 3 // 8, height * 2 // 3)))
+                    levels, _ = np.histogram(original_pane.mean(axis=2), bins=32, range=(0, 256))
+                    if np.count_nonzero(levels > levels.sum() * 0.002) < 7:
+                        return False
+                    frame.save(screenshots / "gesture-compare.png")
+                    return True
+
+                ui.wait_until(gesture_original_painted, "HDR pixels in gesture Compare original pane",
+                              timeout, process)
+                ui.send_message_timeout(hwnd, 0x0111, exit_compare, user.GetDlgItem(hwnd, exit_compare))
+                ui.wait_until(lambda: static_picture_restored(require_toolbar=False),
+                              "HDR pixels restored after gesture Compare exit",
+                              timeout, process)
+                send_drop(hwnd, anchor, (width - 12, height // 2))
+                ui.wait_until(lambda: on_canvas(hwnd, exit_compare),
+                              "edge drop enters Compare from HDR browse", timeout, process)
+                ui.wait_until(gesture_original_painted, "HDR original is preserved after edge drop",
+                              timeout, process)
+                ui.send_message_timeout(hwnd, 0x0111, exit_compare, user.GetDlgItem(hwnd, exit_compare))
+                ui.wait_until(lambda: static_picture_restored(require_toolbar=False),
+                              "HDR pixels restored after edge-drop Compare exit", timeout, process)
+                point = wintypes.POINT(width // 2, height // 2)
+                if not user.ClientToScreen(hwnd, ctypes.byref(point)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                wheel_delta = 120 if anchor.name.casefold() < fixture.name.casefold() else -120
+                ui.send_message_timeout(hwnd, 0x020A, (wheel_delta & 0xFFFF) << 16,
+                                        (point.x & 0xFFFF) | ((point.y & 0xFFFF) << 16))
+                ui.wait_until(lambda: screen_client(hwnd, process.pid).getpixel(
+                              (width // 2, height // 2))[:3] == (255, 0, 255),
+                              "wheel navigation leaves HDR Browse2D for the next ordinary image",
+                              timeout, process)
+            finally:
+                if toolbar_auto_hide:
+                    user.SetCursorPos(original.x, original.y)
+
+        for hdr_pane in (0, 1):
+            sources = (fixture, anchor) if hdr_pane == 0 else (anchor, fixture)
+            with viewer(EXE, "--compare-files", *sources) as (process, hwnd):
+                def both_panes_painted() -> bool:
+                    if not user.IsWindowEnabled(hwnd):
+                        raise AssertionError("Compare opened a modal warning")
+                    image = ImageGrab.grab(window=hwnd).convert("RGB")
+                    width, height = image.size
+                    panes = [
+                        np.asarray(image.crop((width * (1 + 4 * pane) // 8, height // 3,
+                                               width * (3 + 4 * pane) // 8, height * 2 // 3)))
+                        for pane in (0, 1)
+                    ]
+                    magenta = [np.mean(np.all(pane == [255, 0, 255], axis=2)) for pane in panes]
+                    hdr = panes[hdr_pane]
+                    # An entering anchor can briefly extend across both panes.
+                    # Loading text and the uniform canvas alone lack these levels.
+                    levels, _ = np.histogram(hdr.mean(axis=2), bins=32, range=(0, 256))
+                    if magenta[1 - hdr_pane] < 0.25 or magenta[hdr_pane] > 0.01 or (
+                            np.count_nonzero(levels > levels.sum() * 0.002) < 7):
+                        return False
+                    image.save(screenshots / f"compare-{hdr_pane}.png")
+                    return True
+
+                ui.wait_until(both_panes_painted, f"static HDR pixels in Compare pane {hdr_pane + 1}",
+                              timeout, process)
+                if hdr_pane == 0:
+                    log_size = log.stat().st_size
+                    ui.send_message_timeout(hwnd, 0x0111, exit_compare, user.GetDlgItem(hwnd, exit_compare))
+
+                    def resumed_preview() -> bool:
+                        with log.open("rb") as stream:
+                            stream.seek(log_size)
+                            return b"source=previewcore2d" in stream.read()
+
+                    ui.wait_until(resumed_preview, "HDR browse restored after Compare exit", timeout, process)
+        invalid = root / "unreadable.hdr"
+        invalid.write_bytes(b"#?RADIANCE\n")
+        with viewer(EXE, "--compare-files", anchor, invalid) as (process, hwnd):
+            text = wait_for(process, log, "[COMPARE_LOAD_FAILED]", timeout)
+            if not any("[COMPARE_LOAD_FAILED]" in line and str(invalid) in line for line in text.splitlines()):
+                raise AssertionError("missing failure evidence for the malformed HDR source")
+            if not user.IsWindowEnabled(hwnd):
+                raise AssertionError("malformed HDR blocked the Compare window")
+    scope = "right gestures, wheel and static Compare"
+    if not gestures_only:
+        scope = "browse reveal, observation toolbar, " + scope
+    print(f"[PASS] {source.suffix} {scope}")
     return 0
 
 
@@ -1067,7 +1513,13 @@ def main() -> int:
     parser.add_argument("--artifact-root", type=Path, default=ARTIFACT_ROOT)
     parser.add_argument("--deadline-ms", type=int, default=12000)
     parser.add_argument("--animation-view-only", action="store_true",
-        help="run GIF/APNG/WebP open, playback, cached and held-navigation 100% regression")
+        help="run GIF/APNG/WebP playback, browsing and GIF Compare regressions")
+    parser.add_argument("--hdr-view", type=Path,
+        help="check toolbar reveal and static Compare with a real project-local HDR/EXR/PIC source")
+    parser.add_argument("--hdr-no-animation", action="store_true",
+        help="exercise the HDR Viewer with its UI animation preference disabled")
+    parser.add_argument("--hdr-gestures-only", action="store_true",
+        help="run HDR gestures and Compare with the toolbar pinned")
     parser.add_argument(
         "--include-apng-extension", action="store_true",
         help="also observe an APNG payload named .apng; route policy should SKIP it",
@@ -1112,6 +1564,12 @@ def main() -> int:
     if not EXE.is_file():
         raise FileNotFoundError(EXE)
     OUT.parent.mkdir(parents=True, exist_ok=True)
+    if args.hdr_view:
+        source = args.hdr_view.resolve()
+        if not source.is_relative_to(ROOT.resolve()) or source.suffix.lower() not in (".hdr", ".exr", ".pic"):
+            raise ValueError("HDR regression needs a real HDR/EXR/PIC source inside the project")
+        return run_hdr_view_regression(
+            OUT, source, args.deadline_ms, not args.hdr_no_animation, args.hdr_gestures_only)
     if args.animation_view_only:
         return run_animation_view_regression(OUT)
     cases = build_cases(OUT)

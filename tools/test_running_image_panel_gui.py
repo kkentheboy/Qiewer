@@ -13,9 +13,47 @@ import test_gui_stress as gui
 from test_progressive_draft_delivery import viewer, wait_for
 
 
+def check_transfer_completion(windows, fail_close_post):
+    sender, sender_hwnd, sender_root = windows[0]
+    peer, peer_hwnd, peer_root = windows[1]
+    deadline = time.monotonic() + 10
+    unavailable = ctypes.c_size_t(-1).value
+    while time.monotonic() < deadline:
+        result = gui.ULONG_PTR()
+        if not gui.user32.SendMessageTimeoutW(
+                sender_hwnd, 0x8000 + 77, 46, peer_hwnd, gui.SMTO_ABORTIFHUNG, 20_000, ctypes.byref(result)):
+            raise AssertionError("Compare transfer sender did not settle")
+        if result.value != unavailable:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("owned Compare peer was not discovered")
+    expected = 2 if fail_close_post else 0
+    if result.value != expected:
+        raise AssertionError(f"Compare transfer result={result.value}, expected={expected}")
+    wait_for(sender, sender_root / "Logs/Qiewer.log", "[COMPARE_TRANSFER_COMPLETION_TEST]", timeout=4)
+    if fail_close_post:
+        wait_for(peer, peer_root / "Logs/Qiewer.log", "event=close-post-failed lease=released", timeout=3)
+        if peer.poll() is not None or not gui.user32.IsWindowEnabled(peer_hwnd) or not gui.responsive(peer_hwnd):
+            raise AssertionError("peer did not immediately release its transfer lease after the failed close post")
+        print("PASS peer close post failed, lease released, and sender cleared busy without a posted completion")
+    else:
+        peer.wait(timeout=10)
+        if peer.returncode:
+            raise AssertionError(f"committed peer exited with {peer.returncode}")
+        print("PASS peer closed and sender imported the committed path without a posted completion")
+
+
 def main():
     project = Path(__file__).resolve().parents[1]
-    exe, root = (Path(p).resolve() for p in sys.argv[1:])
+    exe, root = (Path(p).resolve() for p in sys.argv[1:3])
+    mode = sys.argv[3] if len(sys.argv) == 4 else None
+    hdr_source = Path(sys.argv[4]).resolve() if len(sys.argv) == 5 and sys.argv[3] == "--hdr-source" else None
+    if hdr_source and (not hdr_source.is_relative_to(project) or
+                       hdr_source.suffix.lower() not in (".hdr", ".exr", ".pic") or not hdr_source.is_file()):
+        raise ValueError("HDR card testing requires a real HDR/EXR/PIC sample inside the project")
+    if mode not in (None, "--transfer", "--transfer-close-post-fail"):
+        raise ValueError(f"unsupported mode: {mode}")
     if not root.is_relative_to(project):
         raise ValueError("artifacts must stay in the project")
     root.mkdir(parents=True, exist_ok=False)
@@ -30,17 +68,23 @@ def main():
     observations = []
     windows = []
     with ExitStack() as stack:
-        for i, name in enumerate(("tools/test_assets/jpeg_exif/left01.jpg",
-                                  "tools/test_assets/batch_conversion/basketball1.png")):
+        for i, path in enumerate((hdr_source or project / "tools/test_assets/jpeg_exif/left01.jpg",
+                                  project / "tools/test_assets/batch_conversion/basketball1.png")):
             run = root / str(i)
             run.mkdir()
-            sample = run / Path(name).name
-            shutil.copy2(project / name, sample)
+            sample = run / path.name
+            shutil.copy2(path, sample)
             os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(run)
+            if i == 1 and mode == "--transfer-close-post-fail":
+                os.environ["QIEWER_TEST_FAIL_COMPARE_CLOSE_POST"] = "1"
             started = time.monotonic()
             process, hwnd = stack.enter_context(viewer(exe, sample))
             windows.append((process, hwnd, run))
-            wait_for(process, run / "Logs/Qiewer.log", "startup_initial_image", timeout=30)
+            ready = "source=previewcore2d" if i == 0 and hdr_source else "startup_initial_image"
+            wait_for(process, run / "Logs/Qiewer.log", ready, timeout=30)
+        if mode:
+            check_transfer_completion(windows, mode == "--transfer-close-post-fail")
+            return
         second_started = started
         for process, hwnd, run in reversed(windows):
             gui.user32.ShowWindow(hwnd, 9)
@@ -81,16 +125,24 @@ def main():
             assert probe(1) == uploads, "unchanged cards re-uploaded during periodic refresh"
             peer = cards[1]
             region = (peer[0] + 15, peer[1] + 15, peer[2] - 15, peer[3] - 15)
+            if hdr_source:
+                # Sample the opaque image at the card center. A panoramic
+                # preview has translucent letterbox padding above and below.
+                center_y = (peer[1] + peer[3]) // 2
+                region = (peer[0] + 30, center_y - 8, peer[2] - 30, center_y + 8)
             before = capture().crop(region)
             probe(2)  # The production receiver-local monochrome toggle.
-            time.sleep(0.2)
+            # Its 900 ms toast can overlap the cropped panoramic card.
+            time.sleep(1.1 if hdr_source else 0.2)
             after = capture().crop(region)
             from PIL import ImageChops
-            assert ImageChops.difference(before, after).getbbox() is None, \
-                "receiver monochrome mode changed peer card pixels"
+            if ImageChops.difference(before, after).getbbox() is not None:
+                before.save(run / "peer-before.png")
+                after.save(run / "peer-after.png")
+                raise AssertionError("receiver monochrome mode changed peer card pixels")
             probe(2)
             probe(3)  # Exercise the production bitmap recreation path.
-            time.sleep(0.2)
+            time.sleep(1.1 if hdr_source else 0.2)
             assert probe(0) == 0, "peer card failed bitmap recreation"
             frame = capture()
             frame.save(run / "actual-window.png")

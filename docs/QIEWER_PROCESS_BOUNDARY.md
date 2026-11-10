@@ -1,5 +1,12 @@
 # Qiewer Process Boundary
 
+HDR observation retains the same-source bounded 2D presentation and its view
+transform in the existing PreviewCore session. Explicit exit restores that
+static presentation on the same surface. If activation preceded a 2D commit,
+the existing Browse2D request prepares the flat result while the last complete
+preview remains visible. Navigation, terminal failure and shutdown retire the
+applicable presentation through the existing owners.
+
 Temporary-group store access keeps the existing bounded named-mutex wait.
 Lock contention is a typed `Busy` result, never a valid empty store. Read,
 parse and unsupported-version failures similarly prohibit mutation, so another
@@ -156,6 +163,11 @@ Current behavior:
 - prepared RawCore work may use optional CUDA acceleration and falls back to the frozen CPU implementation when CUDA is unavailable/fails;
 - RAW worker does not own Viewer navigation or display-generation authority.
 
+The same RAW worker handles explicit shooting metadata requests. It opens the
+source with LibRaw and returns bounded display text for the camera, lens and
+exposure fields without unpacking sensor pixels. The existing parent watch,
+job limit, timeout and cancellation transport apply.
+
 For a conservatively detected all-neutral ARW embedded JPEG, the same isolated
 LibRaw production worker may return a version-guarded `half_size` color draft.
 It is a bounded sensor development, not a second renderer and not a Full RAW
@@ -169,6 +181,13 @@ Host side:
 
 - `AdvancedPreviewHost` owns current path/generation, mode intent, pending request policy, UI/surface presentation and final `CompletionStillCurrent`/apply decision;
 - `ModelWorkerPreviewBridge` binds the worker and shared resource to the Host integration.
+
+For Deferred PreviewCore 2D, admission reports rejection to the Viewer before
+it can leave the foreground marked busy. An undelivered terminal completion
+uses one retained Host transport slot. The UI wake or owner completion timer drains it
+through the same serial, path, generation and file-identity checks as a posted
+completion. A speculative EXR stage follows its existing handoff to the
+foreground request. Shutdown and a newer queued request release obsolete payloads.
 
 Worker side:
 
@@ -256,8 +275,8 @@ ViewerApp still cancels and joins its PDF callers before its D2D/COM teardown;
 the retained backend executor has no references to those caller/UI resources.
 OpenDocument results also retain their backend in the existing PDF completion
 mailbox until UI consumption. Posted messages carry a mailbox id; destroying the
-HWND cannot orphan a raw result/session. A failed post releases the unpublished
-result, and shutdown closes the mailbox after producers join and before COM
+HWND cannot orphan a raw result/session. A failed post leaves the result for
+the existing UI owner timer. Shutdown closes the mailbox after producers join and before COM
 teardown. The normal PdfSessionRuntime ticket/generation checks still decide
 whether a delivered result can commit.
 

@@ -66,14 +66,14 @@ CompareAsyncRuntime::FailureSlots(CompareAsyncLane lane) const {
 bool CompareAsyncRuntime::RecordDeliveryFailure(
     std::size_t roleIndex,
     CompareAsyncLane lane,
-    const UiAsyncTicket& ticket) {
+    UiAsyncTicket ticket) {
     if (roleIndex >= kRoleCount || !CanCommit(roleIndex, lane, ticket)) return false;
     std::lock_guard<std::mutex> lock(failureMutex_);
     // Begin/Cancel release the gate lock before acquiring failureMutex_.
     // Recheck here so a delayed older producer cannot replace a newer failure
     // already waiting for owner settlement in the same slot.
     if (!CanCommit(roleIndex, lane, ticket)) return false;
-    FailureSlots(lane)[roleIndex] = ticket;
+    FailureSlots(lane)[roleIndex] = std::move(ticket);
     return true;
 }
 

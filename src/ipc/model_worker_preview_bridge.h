@@ -527,6 +527,8 @@ public:
         legacy_.LeaveAdvanced();
     }
 
+    bool RestoreHdrBrowse2D() { return legacy_.RestoreHdrBrowse2D(); }
+
     void ClearForNavigation() {
         ClearResizeRequests();
         client_.ResetForNavigation();
@@ -541,6 +543,8 @@ public:
             : legacy_.HasEnvironment();
     }
     bool Browse2DActive() const { return legacy_.Browse2DActive(); }
+    bool Browse2DImageBounds(RECT& bounds) const { return legacy_.Browse2DImageBounds(bounds); }
+    bool SetBrowse2DPresentationRect(const RECT& rect) { return legacy_.SetBrowse2DPresentationRect(rect); }
     bool InteractiveContentActive() const { return legacy_.InteractiveContentActive(); }
     bool AdvancedActive() const { return legacy_.AdvancedActive(); }
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return legacy_.ActiveMode(); }

@@ -970,8 +970,21 @@
         }
     }
 
+    bool SplitSourceHasVerifiablePixelDimensions(std::wstring* reason = nullptr) const {
+        if (!HasExtension(CurrentSourcePath(), {L".svg"})) return true;
+        if (reason) {
+            *reason = L"SVG 当前仅提供 Windows Shell 栅格预览，无法核实原矢量的像素尺寸，不能进行精确切割。请先另存为所需分辨率的 PNG 后再切割。";
+        }
+        return false;
+    }
+
     void EnterSplitMode() {
         if (workspaceMode_ != WorkspaceMode::Normal) return;
+        std::wstring sourceReason;
+        if (!SplitSourceHasVerifiablePixelDimensions(&sourceReason)) {
+            ShowToast(sourceReason);
+            return;
+        }
         std::wstring reason;
         if (!OperationAvailable(kOperationSplit, &reason)) {
             if (!reason.empty()) ShowToast(reason);

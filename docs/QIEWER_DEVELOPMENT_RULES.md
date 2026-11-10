@@ -87,6 +87,10 @@ path collection, item hit testing, selection gestures and chrome action mapping.
 FolderBrowseRuntime still owns candidate/filter/sort/history state; Normal keeps
 its navigation and transition, and Compare keeps pane-specific replacement and
 outline/transition ownership. The helpers cannot queue work or mint generations.
+Reopening an explicit Compare wall targets its pane's source directory, or the
+original pane's directory when the active pane is empty. The navigation target
+can differ from the displayed address while the scan is pending. A failed
+scan keeps the displayed snapshot and Refresh retries the navigation target.
 `tools/test_stage3_production.py` executes both production prefetch and selection
 call sites plus ViewerApp result handlers in the existing controlled-window mode.
 Its prefetch sink captures paths at the execution boundary; it does not substitute
@@ -97,7 +101,9 @@ distinct from human visual acceptance.
   commands. Thumbnail input is derived from the existing Normal wall or active
   Compare pane/picker; an applicable wall consumes unlisted browse/edit commands.
   `R`, paste, save, Undo/Redo, invert, fit/actual and zoom cannot affect its backing
-  image. Compare thumbnail input closes only its current pane wall.
+  image. In an automatic Compare picker, F opens the explicit pane wall. Esc
+  exits Compare after the existing popup, search and filter actions are exhausted.
+  With an explicit wall open, Esc closes that pane's wall.
   Embedded PSD/AI child Esc also leaves an expanded native ComboBox (including
   its inner Edit) to native dropdown cancellation before workspace close routing.
   After native IME/dropdown cancellation, AI color inputs cancel an uncommitted debounced color edit in the existing

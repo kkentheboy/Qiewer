@@ -268,46 +268,36 @@ OcrRequestStart OcrController::Start(
                     }
                 };
 
+                OcrResult result;
                 try {
-                    OcrResult result;
+                    if (localRecognize_) {
+                        result = localRecognize_(context.imagePath, *cancel);
+                    } else {
+                        result = RecognizeWindowsLocalSync(context.imagePath, *cancel);
+                    }
+                } catch (const std::bad_alloc&) {
+                    result.errorKind = OcrErrorKind::Internal;
                     try {
-                        if (localRecognize_) {
-                            result = localRecognize_(context.imagePath, *cancel);
-                        } else {
-                            result = RecognizeWindowsLocalSync(context.imagePath, *cancel);
-                        }
-                    } catch (const std::bad_alloc&) {
-                        result.errorKind = OcrErrorKind::Internal;
                         result.errorCode = L"OutOfMemory";
                         result.errorMessage = L"Windows 本地 OCR 请求内存不足。";
-                    } catch (...) {
-                        result.errorKind = OcrErrorKind::Internal;
+                    } catch (...) {}
+                } catch (...) {
+                    result.errorKind = OcrErrorKind::Internal;
+                    try {
                         result.errorCode = L"InternalError";
                         result.errorMessage = L"Windows 本地 OCR 初始化或识别失败。";
-                    }
+                    } catch (...) {}
+                }
 
-                    finishCurrentRequest();
-                    if (completion) {
-                        try {
-                            completion(id, std::move(context), std::move(result));
-                        } catch (...) {
-                            // A completion is a transport boundary.  Its
-                            // exception must not terminate this worker or
-                            // strand a temporary OCR image; the controller
-                            // performs the same cleanup the normal callback
-                            // owns, then marks the worker terminal below.
-                            cleanupTemporaryImage();
-                        }
-                    } else {
+                finishCurrentRequest();
+                if (completion) {
+                    try {
+                        completion(id, std::move(context), std::move(result));
+                    } catch (...) {
                         cleanupTemporaryImage();
                     }
-                } catch (...) {
-                    // Cover allocation and adapter exceptions that occur while
-                    // constructing a fallback result or invoking cleanup.
-                    // The worker still has to retire its request and become
-                    // joinable for the owner to reap safely.
+                } else {
                     cleanupTemporaryImage();
-                    finishCurrentRequest();
                 }
                 done->store(true, std::memory_order_release);
             });
@@ -337,12 +327,11 @@ OcrRequestStart OcrController::Start(
     }
 
     state_.store(OcrState::PreparingImage, std::memory_order_release);
-    client_.setCredentials(configuration.credentials);
-    // Keep the first-attempt budget short enough for the client-side fallback
-    // retry to recover a transiently stalled OCR connection.
-    client_.setTimeout(8000u);
-    state_.store(OcrState::Requesting, std::memory_order_release);
     try {
+        client_.setCredentials(configuration.credentials);
+        // Leave time for the existing fallback retry on a stalled connection.
+        client_.setTimeout(8000u);
+        state_.store(OcrState::Requesting, std::memory_order_release);
         // Keep the client input independent from the context moved into the
         // completion lambda. Function-argument evaluation order must not be
         // allowed to move context before its imagePath is copied.

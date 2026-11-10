@@ -863,11 +863,93 @@
         CloseThumbnailPopupPanels(false);
         // The current source uses the real Normal open/close handoff without
         // requiring asynchronous navigation to another fixture mid-suite.
+        settings_.uiAnimations = true;
         OpenNormalThumbnailBrowserItem(0u);
         check(normalThumbnailBrowserState_.closing &&
             SamePath(normalThumbnailBrowserState_.selectedPath, a),
             L"Normal production open transitions its selected source");
         normalThumbnailBrowserState_.Reset(true);
+        settings_.uiAnimations = false;
+        OpenNormalThumbnailBrowserItem(0u);
+        check(!ThumbnailInputActive() && normalThumbnailBrowserState_.transitionStartedAt == 0u,
+            L"Normal tile open returns to the same canvas immediately with animations off");
+        normalThumbnailBrowserState_.Reset(true);
+        const auto beginCloseProbe = [&](const std::wstring& path) {
+            normalThumbnailBrowserState_.visible = true;
+            normalThumbnailBrowserState_.closing = true;
+            normalThumbnailBrowserState_.selectedPath = path;
+        };
+        beginCloseProbe(b);
+        const auto resolverGeneration = folderBrowse_.NextInitialPathGeneration();
+        folderBrowse_.MarkInitialPathResolvePending(resolverGeneration);
+        normalThumbnailBrowserState_.transitionInitialPathGeneration = resolverGeneration;
+        check(!FinalizeNormalThumbnailBrowserCloseIfReady(false),
+            L"Normal close waits for the exact different-source resolver");
+        folderBrowse_.ClearInitialPathResolvePending();
+        check(FinalizeNormalThumbnailBrowserCloseIfReady(false),
+            L"Normal close releases input when the selected resolver is cancelled");
+
+        const auto oldBitmap = bitmap_;
+        const bool oldMatchesSource = currentImageMatchesSource_;
+        const auto draftImage = std::make_shared<DecodedImage>(*sourceImage);
+        draftImage->progressiveDraft = true;
+        beginCloseProbe(a);
+        currentImage_ = draftImage;
+        currentImageMatchesSource_ = false;
+        imageLoad_.MarkUpgradeWorkerStarted();
+        check(!NormalThumbnailBrowserSelectedContentReady(),
+            L"Normal close keeps covering a progressive draft while detail is active");
+        imageLoad_.MarkUpgradeWorkerFinished(false);
+        check(FinalizeNormalThumbnailBrowserCloseIfReady(false) &&
+            currentImage_ == draftImage && bitmap_ == oldBitmap && !currentImageMatchesSource_,
+            L"Normal close returns to the committed draft when detail is terminal");
+        currentImage_ = sourceImage;
+
+        auto savedBrowseFiles = std::exchange(files_, {a, b});
+        const std::size_t savedBrowseIndex = currentIndex_;
+        currentIndex_ = 1u;
+        beginCloseProbe(b);
+        const auto incompletePixels = std::make_shared<DecodedImage>();
+        incompletePixels->width = 4u;
+        incompletePixels->height = 4u;
+        DisplayLoadedImage(incompletePixels);
+        check(!ThumbnailInputActive() && currentImage_ == sourceImage && bitmap_ == oldBitmap &&
+            !currentImageMatchesSource_ && SamePath(displayedSourceIdentityPath_, a),
+            L"Normal close recovers from terminal target upload failure without relabelling the retained canvas");
+
+        const auto deferredPath = (root / L"controlled-preview.exr").wstring();
+        files_[currentIndex_] = deferredPath;
+        beginCloseProbe(deferredPath);
+        advancedPreviewBrowsePending_ = true;
+        check(!NormalThumbnailBrowserSelectedContentReady(),
+            L"Normal close waits for the deferred PreviewCore owner");
+        advancedPreviewBrowsePending_ = false;
+        check(FinalizeNormalThumbnailBrowserCloseIfReady(false) &&
+            currentImage_ == sourceImage && bitmap_ == oldBitmap && !currentImageMatchesSource_,
+            L"Normal close hands off to PreviewCore without requiring a new raster bitmap");
+        files_ = std::move(savedBrowseFiles);
+        currentIndex_ = savedBrowseIndex;
+        const auto retainedProxy = std::make_shared<DecodedImage>(*sourceImage);
+        retainedProxy->displayProxy = true;
+        currentImage_ = retainedProxy;
+        beginCloseProbe(a);
+        auto failedReload = std::make_unique<AsyncLoadResult>();
+        failedReload->path = a;
+        failedReload->generation = imageLoad_.CurrentGeneration();
+        failedReload->contentRevision = contentMutationRevision_;
+        failedReload->result = E_FAIL;
+        failedReload->ticket = viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Foreground,
+            ToLower(std::filesystem::path(a).lexically_normal().wstring()));
+        imageLoad_.BeginForegroundDecode(failedReload->ticket);
+        HandleAsyncImageReady(failedReload.release());
+        check(!ThumbnailInputActive() && currentImage_ == retainedProxy && bitmap_ == oldBitmap &&
+            !currentImageMatchesSource_,
+            L"Normal close recovers from failed same-source reload with a retained proxy");
+        currentImage_ = sourceImage;
+        currentImageMatchesSource_ = oldMatchesSource;
+        normalThumbnailBrowserState_.Reset(true);
+        RefreshCurrentImageFileInfo();
+        UpdateTitle();
         SetWorkspaceMode(WorkspaceMode::Compare);
         // Compare intentionally excludes its Original path. Give both callers
         // the same A/B/C candidate set without changing that production policy.

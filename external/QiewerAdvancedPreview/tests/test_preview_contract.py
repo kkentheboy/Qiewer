@@ -61,6 +61,25 @@ check('FormatRoute::HostRaster' in svg_entry and
       'FormatFeature::ViewportPrefetch' not in svg_entry and
       'FormatFeature::VectorShell' not in svg_entry,
       'SVG catalogue entry must keep vector/Shell semantics out of sequence/viewport policy')
+ai_entry = re.search(r'\{L"\.ai",\s*FormatRoute::HostRaster,([^}]+)\}', catalogue)
+check(ai_entry is not None and 'FormatFeature::Ai' in ai_entry.group(1) and
+      'FormatFeature::SequenceCandidate' not in ai_entry.group(1),
+      'AI must remain outside numbered file-sequence eligibility in the shared catalogue')
+host_file_scan = ROOT.parent.parent / 'src' / 'file_scan.cpp'
+if host_file_scan.is_file():
+    file_scan = host_file_scan.read_text(encoding='utf-8', errors='replace')
+    sequence_index_start = file_scan.index('// Pre-index sequence availability')
+    sequence_index_end = file_scan.index(
+        'std::unordered_map<LogicalPathKey, const FolderFileFingerprint*>', sequence_index_start)
+    sequence_index = file_scan[sequence_index_start:sequence_index_end]
+    sequence_detection_start = file_scan.index('SequenceDetection DetectImageSequence(')
+    sequence_detection = file_scan[sequence_detection_start:]
+    check('ShouldRunSequenceDetection(candidate.wstring())' in sequence_index and
+          'L".ai"' not in sequence_index,
+          'Folder indexing must use the catalogue-backed sequence predicate without an AI exception')
+    check('ShouldRunSequenceDetection(currentPath)' in sequence_detection and
+          'L".ai"' not in sequence_detection,
+          'Direct sequence detection must use the catalogue-backed predicate without an AI exception')
 for ext in ['L".exr"', 'L".hdr"', 'L".pic"', 'L".tga"', 'L".dds"']:
     check(re.search(rf'\{{{re.escape(ext)},\s*FormatRoute::DeferredPreview2D', catalogue) is not None,
           f'{ext} must remain DeferredPreview2D')

@@ -108,6 +108,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.pdfActive && ctx.isPdfTextEntryFocused && ctx.pdfSearchPanelActive)
         return EscapeActionTarget::PdfSearch;
     if (ctx.modeGuidancePopupVisible) return EscapeActionTarget::ModeGuidancePopup;
+    if (ctx.rightGestureActive) return EscapeActionTarget::RightGesture;
 
     if (ctx.pdfActive) {
         if (ctx.pdfPageScrubActive) return EscapeActionTarget::PdfPageScrub;
@@ -225,6 +226,7 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::CropDrag: return "CropDrag";
         case PointerInteractionOwner::SplitDrag: return "SplitDrag";
         case PointerInteractionOwner::ViewportPan: return "ViewportPan";
+        case PointerInteractionOwner::BrowseSideButton: return "BrowseSideButton";
     }
     return "Unknown";
 }

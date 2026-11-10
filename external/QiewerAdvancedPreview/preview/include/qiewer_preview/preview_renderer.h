@@ -15,6 +15,8 @@
 
 namespace qiewer::preview {
 
+inline constexpr float kFlatCanvasGray = 0.84f;
+
 // D3D11 renderer bound to a host-owned native surface (HWND on Windows).
 // PreviewCore never creates/destroys the surface, never runs a message loop,
 // and never navigates files. This makes the renderer safe to host from Qiewer.
@@ -49,6 +51,16 @@ public:
         bool hdrImage = true;
         bool empty() const { return !srv; }
     };
+
+    struct FlatImagePresentation {
+        PreparedImage image;
+        float zoom = 1.0f;
+        float panX = 0.0f;
+        float panY = 0.0f;
+    };
+
+    FlatImagePresentation CaptureFlatImage() const;
+    void RestoreFlatImage(FlatImagePresentation&& presentation);
 
     bool Initialize(NativeSurfaceHandle hostSurface, std::wstring& error);
     // Isolated Model3D worker backend: no HWND or presentation authority. The
@@ -241,6 +253,8 @@ public:
     void SetImageActualSize();
     bool ToggleImageFitAndActual(int x, int y);
     bool Image2DAtFit() const noexcept;
+    bool Image2DBounds(RECT& bounds) const noexcept;
+    bool SetImage2DPresentationRect(const RECT& rect) noexcept;
     void SetHdr360(bool enabled);
     void ToggleHdr360();
     bool FocusAtScreen(int x, int y);
@@ -346,6 +360,7 @@ private:
     float imageFov_ = 90.0f;
     float imageZoom_ = 1.0f;
     float imagePanX_ = 0.0f;
+    RECT image2DPresentationRect_{};
     float imagePanY_ = 0.0f;
     bool wireframe_ = false;
     bool smoothShading_ = true;

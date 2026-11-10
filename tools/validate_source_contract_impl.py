@@ -1224,7 +1224,10 @@ def main() -> int:
             failures.append(f"disk-undo safety regression: missing {token}")
 
     gif_start_body = extract_function(main_cpp, "void StartGifAnimation(")
-    if "if (!animationTicker_.Start" not in gif_start_body or "SetTimer(hwnd_, kGifTimerId" not in gif_start_body:
+    ticker_start_body = extract_function(main_cpp, "bool StartAnimationTicker(")
+    if ("StartAnimationTicker(" not in gif_start_body or
+        "animationTicker_.Start" not in ticker_start_body or
+        "SetTimer(hwnd_, kGifTimerId" not in ticker_start_body):
         failures.append("GIF playback has no fallback when the high-resolution ticker cannot start")
     wnd_body = extract_function(main_cpp, "LRESULT WndProc(")
     if "wParam == kGifTimerId" not in wnd_body:

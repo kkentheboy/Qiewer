@@ -15,6 +15,12 @@ namespace fasticc {
 namespace {
 constexpr wchar_t kPreviewSurfaceClass[] = L"QiewerAdvancedPreviewSurface";
 
+bool ControlledPreviewFailure(const wchar_t* setting) {
+    wchar_t mode[2]{};
+    return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", mode, 2u) == 1u &&
+        mode[0] == L'1' && GetEnvironmentVariableW(setting, nullptr, 0u) != 0u;
+}
+
 std::wstring NormalizePath(const std::wstring& path) {
     std::error_code ec;
     std::filesystem::path p(path);
@@ -474,6 +480,7 @@ void AdvancedPreviewHost::RequestStop() noexcept {
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
+        retainedWorkCompletion_.reset();
         pendingResizeWork_ = false;
     }
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
@@ -572,17 +579,19 @@ bool AdvancedPreviewHost::EnsureWorker() {
     }
 }
 
-void AdvancedPreviewHost::Queue(WorkRequest request) {
-    if (!initialized_ || stop_.load(std::memory_order_acquire) || request.path.empty()) return;
-    if (!EnsureWorker()) return;
+bool AdvancedPreviewHost::Queue(WorkRequest request) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) || request.path.empty()) return false;
+    if (!EnsureWorker()) return false;
     request.serial = workSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         // Latest wins: one pending slot, never an unbounded navigation queue.
         pending_ = std::move(request);
+        retainedWorkCompletion_.reset();
     }
     workCv_.notify_one();
+    return true;
 }
 
 void AdvancedPreviewHost::RequestProbe(const std::wstring& path, std::uint64_t generation) {
@@ -646,22 +655,26 @@ bool AdvancedPreviewHost::EnsureSurface(const RECT& viewport, std::wstring& erro
     return true;
 }
 
-void AdvancedPreviewHost::RequestBrowse2D(
+bool AdvancedPreviewHost::RequestBrowse2D(
     const std::wstring& path,
     std::uint64_t generation,
     const FileIdentityRecord& identity,
     std::uint32_t viewportWidth,
     std::uint32_t viewportHeight) {
-    if (!surfaceReady_) return;
-    FileIdentityRecord resolved = identity;
-    if (!resolved.valid && identityResolver_) {
-        resolved = identityResolver_(path);
+    if (!surfaceReady_ || ControlledPreviewFailure(L"QIEWER_TEST_FAIL_BROWSE2D_ADMISSION")) return false;
+    try {
+        FileIdentityRecord resolved = identity;
+        if (!resolved.valid && identityResolver_) {
+            resolved = identityResolver_(path);
+        }
+        WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
+        request.identity = std::move(resolved);
+        request.viewportWidth = viewportWidth;
+        request.viewportHeight = viewportHeight;
+        return Queue(std::move(request));
+    } catch (const std::bad_alloc&) {
+        return false;
     }
-    WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
-    request.identity = resolved;
-    request.viewportWidth = viewportWidth;
-    request.viewportHeight = viewportHeight;
-    Queue(std::move(request));
 }
 
 bool AdvancedPreviewHost::RequestBrowse2DStage(
@@ -703,7 +716,7 @@ bool AdvancedPreviewHost::RequestBrowse2DStage(
     request.viewportWidth = viewportWidth;
     request.viewportHeight = viewportHeight;
     request.stageOnly = true;
-    Queue(std::move(request));
+    if (!Queue(std::move(request))) return false;
     fasticc::AppendDiagnosticLogVerbose(
         L"DEFERRED_2D_PREFETCH",
         L"event=queued generation=" + std::to_wstring(generation) +
@@ -711,6 +724,26 @@ bool AdvancedPreviewHost::RequestBrowse2DStage(
             std::to_wstring(viewportHeight) +
         L" path=" + path);
     return true;
+}
+
+void AdvancedPreviewHost::RetainWorkCompletion(Completion completion) {
+    const bool failPost = completion.kind == CompletionKind::Browse2D
+        ? ControlledPreviewFailure(L"QIEWER_TEST_FAIL_BROWSE2D_POST")
+        : ControlledPreviewFailure(L"QIEWER_TEST_FAIL_ADVANCED_POST");
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        if (stop_.load(std::memory_order_acquire) ||
+            !CompletionSerialStillCurrent(completion)) return;
+        retainedWorkCompletion_.emplace(std::move(completion));
+    }
+    if (owner_ && !failPost) {
+        PostMessageW(owner_, completionMessage_, 2u, 0);
+    }
+}
+
+std::optional<AdvancedPreviewHost::Completion> AdvancedPreviewHost::TakeRetainedWorkCompletion() {
+    std::lock_guard<std::mutex> lock(workMutex_);
+    return std::exchange(retainedWorkCompletion_, std::nullopt);
 }
 
 bool AdvancedPreviewHost::Browse2DStageInFlight(const std::wstring& path) const {
@@ -968,14 +1001,17 @@ FileIdentityRecord AdvancedPreviewHost::ResolveWorkerIdentity(const WorkRequest&
     return QueryWorkerIdentity(request.path);
 }
 
-void AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_t generation,
+bool AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                                            qiewer::preview::AdvancedPreviewMode mode,
                                            bool forceSelectedAsBaseColor,
                                            qiewer::preview::PreviewShape pbrShape,
-                                           bool stageOnly) {
-    if (mode == qiewer::preview::AdvancedPreviewMode::None) return;
-    if (stageOnly && mode != qiewer::preview::AdvancedPreviewMode::Model3D) return;
-    if (!stageOnly && !surfaceReady_) return;
+                                           bool stageOnly) try {
+    if (mode == qiewer::preview::AdvancedPreviewMode::None) return false;
+    if (stageOnly && mode != qiewer::preview::AdvancedPreviewMode::Model3D) return false;
+    if (!stageOnly && (!surfaceReady_ ||
+            ControlledPreviewFailure(L"QIEWER_TEST_FAIL_ADVANCED_ADMISSION"))) return false;
+    if (path.empty() || !initialized_ || stop_.load(std::memory_order_acquire) || !EnsureWorker())
+        return false;
     if (mode == qiewer::preview::AdvancedPreviewMode::PbrMaterial) {
         pbrForceSelectedAsBaseColor_ = forceSelectedAsBaseColor;
     }
@@ -991,7 +1027,9 @@ void AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_
         request.stagedPrepared.emplace(std::move(stagedAdvanced_->prepared));
         stagedAdvanced_.reset();
     }
-    Queue(std::move(request));
+    return Queue(std::move(request));
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 void AdvancedPreviewHost::RequestEnvironment(const std::wstring& path, std::uint64_t generation) {
@@ -1036,19 +1074,39 @@ void AdvancedPreviewHost::WorkerMain() {
             continue;
         }
 
+        const bool advanced = request.kind == WorkKind::Advanced;
+        const bool browse2D = request.kind == WorkKind::Browse2D;
         std::unique_ptr<Completion> completion;
         try {
+            if ((browse2D && ControlledPreviewFailure(L"QIEWER_TEST_FAIL_BROWSE2D_ALLOCATION")) ||
+                (advanced && !request.stageOnly &&
+                    ControlledPreviewFailure(L"QIEWER_TEST_FAIL_ADVANCED_ALLOCATION"))) throw std::bad_alloc{};
             completion = std::make_unique<Completion>();
         } catch (...) {
-            // Do not allow allocation failure to escape the worker thread and terminate Qiewer.
+            if (browse2D || advanced) {
+                if (browse2D && request.stageOnly) {
+                    std::lock_guard<std::mutex> lock(workMutex_);
+                    activeBrowse2DStagePath_.clear();
+                }
+                Completion terminal;
+                terminal.kind = advanced ? CompletionKind::Advanced : CompletionKind::Browse2D;
+                terminal.requestedMode = request.mode;
+                terminal.path = std::move(request.path);
+                terminal.generation = request.generation;
+                terminal.serial = request.serial;
+                terminal.stageOnly = request.stageOnly;
+                RetainWorkCompletion(std::move(terminal));
+            }
             continue;
         }
-        completion->path = request.path;
         completion->generation = request.generation;
         completion->serial = request.serial;
         completion->requestedMode = request.mode;
         completion->stageOnly = request.stageOnly;
+        if (browse2D) completion->kind = CompletionKind::Browse2D;
+        if (advanced) completion->kind = CompletionKind::Advanced;
         try {
+            completion->path = request.path;
             completion->probe = bridge_.ProbeLightweight(request.path);
             completion->hasProbe = true;
 
@@ -1172,6 +1230,8 @@ void AdvancedPreviewHost::WorkerMain() {
                             break;
                         }
                         completion->identity = identityAfter;
+                        completion->sourceWidth = cached.sourceWidth;
+                        completion->sourceHeight = cached.sourceHeight;
                         fasticc::AppendDiagnosticLog(
                             L"DEFERRED_2D_CPU_HIT",
                             L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
@@ -1209,6 +1269,8 @@ void AdvancedPreviewHost::WorkerMain() {
                                         first->serial = request.serial;
                                         first->success = true;
                                         first->browseViewportReady = false;
+                                        first->sourceWidth = firstSourceWidth;
+                                        first->sourceHeight = firstSourceHeight;
                                         // Same fail-closed identity rule as the
                                         // authoritative cold decode: a request
                                         // that began with unknown identity may be
@@ -1266,6 +1328,8 @@ void AdvancedPreviewHost::WorkerMain() {
                             const bool constrained = ConstrainHdrBrowsePayloadToViewport(
                                 payload, request.viewportWidth, request.viewportHeight,
                                 retainedBudget, cancelled, sourceWidth, sourceHeight);
+                            completion->sourceWidth = sourceWidth;
+                            completion->sourceHeight = sourceHeight;
                             if (cancelled()) {
                                 completion->success = false;
                                 completion->error = L"二维预览已取消。";
@@ -1388,7 +1452,6 @@ void AdvancedPreviewHost::WorkerMain() {
                     break;
                 }
                 case WorkKind::Advanced:
-                    completion->kind = CompletionKind::Advanced;
                     if (request.stagedPrepared) {
                         completion->prepared = std::move(*request.stagedPrepared);
                         completion->success = bridge_.RealizePreparedForCommit(
@@ -1412,25 +1475,31 @@ void AdvancedPreviewHost::WorkerMain() {
             }
         } catch (const std::bad_alloc&) {
             completion->success = false;
-            completion->error = L"高级预览内存不足，已取消本次加载。";
+            completion->error.clear();
         } catch (const std::exception& ex) {
             completion->success = false;
-            completion->error = L"高级预览异常：" + Utf8ErrorToWide(ex.what());
+            try { completion->error = L"高级预览异常：" + Utf8ErrorToWide(ex.what()); } catch (...) {}
         } catch (...) {
             completion->success = false;
-            completion->error = L"高级预览发生未知异常，已取消本次加载。";
+            try { completion->error = L"高级预览发生未知异常，已取消本次加载。"; } catch (...) {}
         }
 
-        if (request.kind == WorkKind::Browse2D && request.stageOnly) {
+        if (browse2D && request.stageOnly) {
             std::lock_guard<std::mutex> lock(workMutex_);
-            if (activeBrowse2DStagePath_ == NormalizePath(request.path)) {
-                activeBrowse2DStagePath_.clear();
-            }
+            activeBrowse2DStagePath_.clear();
         }
         if (stop_.load(std::memory_order_acquire)) break;
-        Completion* raw = completion.release();
-        if (!owner_ || !PostMessageW(owner_, completionMessage_, 0, reinterpret_cast<LPARAM>(raw))) {
-            delete raw;
+        if (completion->path.empty()) completion->path = std::move(request.path);
+        if (advanced) {
+            RetainWorkCompletion(std::move(*completion));
+            continue;
+        }
+        const bool failPost = browse2D && ControlledPreviewFailure(L"QIEWER_TEST_FAIL_BROWSE2D_POST");
+        if (!failPost && owner_ &&
+            PostMessageW(owner_, completionMessage_, 0, reinterpret_cast<LPARAM>(completion.get()))) {
+            completion.release();
+        } else if (browse2D) {
+            RetainWorkCompletion(std::move(*completion));
         }
     }
     if (SUCCEEDED(comResult)) CoUninitialize();
@@ -1691,7 +1760,7 @@ void AdvancedPreviewHost::HideSurface() {
     if (surface_ && IsWindow(surface_)) ShowWindow(surface_, SW_HIDE);
 }
 
-void AdvancedPreviewHost::LeaveAdvanced() {
+void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
     // Exit is a hard presentation boundary. Invalidate any environment/preview
     // preparation still running for the same file so a late completion cannot
     // resurrect the D3D child after the user has already left realtime mode.
@@ -1702,13 +1771,46 @@ void AdvancedPreviewHost::LeaveAdvanced() {
     }
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     stagedAdvanced_.reset();
+    if (restoreHdrBrowse2D && bridge_.RestoreHdrBrowse2D()) {
+        preserveVisibleSurfaceUntilCommit_ = false;
+        Render();
+        return;
+    }
+    preserveVisibleSurfaceUntilCommit_ = restoreHdrBrowse2D && SurfaceVisible();
     bridge_.LeaveAdvanced();
+    if (preserveVisibleSurfaceUntilCommit_) return;
     SetParentOverlayOcclusion(nullptr);
     HideSurface();
 }
 
 bool AdvancedPreviewHost::SurfaceVisible() const noexcept {
     return surface_ && IsWindow(surface_) && IsWindowVisible(surface_);
+}
+
+std::shared_ptr<const qiewer::preview::HdrImageData> AdvancedPreviewHost::RetainedHdrPixels(
+    const std::wstring& path, const FileIdentityRecord& identity) const {
+    if (!identity.valid) return {};
+    const auto key = MakeKey(path);
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    const auto found = retained2D_.find(key);
+    return found != retained2D_.end() && SameFileIdentity(found->second.identity, identity)
+        ? found->second.payload.hdr : nullptr;
+}
+
+bool AdvancedPreviewHost::Browse2DImageBounds(RECT& bounds) const {
+    if (!SurfaceVisible() || !bridge_.Browse2DImageBounds(bounds)) return false;
+    POINT corners[]{{bounds.left, bounds.top}, {bounds.right, bounds.bottom}};
+    MapWindowPoints(surface_, owner_, corners, 2);
+    bounds = {corners[0].x, corners[0].y, corners[1].x, corners[1].y};
+    return true;
+}
+
+void AdvancedPreviewHost::PresentBrowse2DInRect(RECT rect) {
+    if (!SurfaceVisible() || !Browse2DActive()) return;
+    if (!IsRectEmpty(&rect)) {
+        MapWindowPoints(owner_, surface_, reinterpret_cast<POINT*>(&rect), 2);
+    }
+    if (bridge_.SetBrowse2DPresentationRect(rect)) Render();
 }
 
 void AdvancedPreviewHost::ApplyPbrPreviewState(const qiewer::preview::pbr::PreviewState& state) {

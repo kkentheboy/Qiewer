@@ -54,7 +54,21 @@ int main() {
     const AppSettings parsed = DecodeSettingsIni(document);
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
-    CHECK(parsed.toolbarAutoHideSeconds == 0.25);
+    CHECK(parsed.toolbarShowOnStartup && parsed.toolbarAutoHideEnabled && parsed.toolbarAutoHideSeconds == 1.5);
+    CHECK(parsed.confirmDelete);
+    const AppSettings fresh = DecodeSettingsIni(ParseSettingsIni(L""));
+    CHECK(fresh.toolbarShowOnStartup && fresh.toolbarAutoHideEnabled && fresh.toolbarAutoHideSeconds == 1.5);
+    CHECK(fresh.confirmDelete);
+    const AppSettings legacyInteraction = DecodeSettingsIni(ParseSettingsIni(
+        L"[General]\nDefaultsRevision=500\n"
+        L"[Viewing]\nToolbarShowOnStartup=0\nToolbarAutoHideEnabled=0\nToolbarAutoHideSeconds=1.0\n"
+        L"[Interaction]\nConfirmDelete=0\n"));
+    CHECK(!legacyInteraction.toolbarShowOnStartup && !legacyInteraction.toolbarAutoHideEnabled);
+    CHECK(legacyInteraction.toolbarAutoHideSeconds == 1.0 && !legacyInteraction.confirmDelete);
+    const AppSettings previousDefaults = DecodeSettingsIni(ParseSettingsIni(
+        L"[General]\nDefaultsRevision=540\n"
+        L"[Viewing]\nToolbarShowOnStartup=0\nToolbarAutoHideSeconds=0.25\n"));
+    CHECK(!previousDefaults.toolbarShowOnStartup && previousDefaults.toolbarAutoHideSeconds == 0.25);
     CHECK(!parsed.fileDetailsHidden && parsed.showModeHelpButton);
     const AppSettings invalidHelpValue = DecodeSettingsIni(ParseSettingsIni(
         L"[Viewing]\r\nShowModeHelpButton=not-a-number\r\n"));
@@ -84,10 +98,11 @@ int main() {
     CHECK(ShortcutActionAllowed(ShortcutAction::Open, ShortcutContext::Normal));
     CHECK(!ShortcutActionAllowed(ShortcutAction::Open, ShortcutContext::Thumbnail));
     CHECK(ShortcutActionAllowed(ShortcutAction::Fullscreen, ShortcutContext::Thumbnail));
-    CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Normal) == ShortcutAction::ToggleFileDetails);
-    CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Model3D) == ShortcutAction::ToggleFileDetails);
-    CHECK(FixedShortcutFallback(MakeShortcutBinding('H', kShortcutModifierCtrl), ShortcutContext::Model3D) == ShortcutAction::None);
-    CHECK(FixedShortcutFallback(MakeShortcutBinding('F'), ShortcutContext::Thumbnail) == ShortcutAction::ToggleThumbnailBrowser);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('H')) == ShortcutAction::ToggleFileDetails);
+    CHECK(ShortcutActionAllowed(ShortcutAction::ToggleFileDetails, ShortcutContext::Model3D));
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('H', kShortcutModifierCtrl)) == ShortcutAction::None);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('F')) == ShortcutAction::ToggleThumbnailBrowser);
+    CHECK(ShortcutActionAllowed(ShortcutAction::ToggleThumbnailBrowser, ShortcutContext::Thumbnail));
     CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Compare) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Normal) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Edit) == ShortcutAction::None);
@@ -97,13 +112,39 @@ int main() {
 
     AppSettings customShortcuts = defaultShortcuts;
     customShortcuts.shortcutOpen = MakeShortcutBinding('H');
+    customShortcuts.shortcutFileDetails = 0u;
     CHECK(ValidateShortcutSet(customShortcuts).valid);
     CHECK(ResolveConfiguredShortcut(customShortcuts, MakeShortcutBinding('H')) == ShortcutAction::Open);
 
     AppSettings reboundFullscreen = defaultShortcuts;
     reboundFullscreen.shortcutFullscreen = MakeShortcutBinding('H');
+    reboundFullscreen.shortcutFileDetails = 0u;
     CHECK(ResolveConfiguredShortcut(reboundFullscreen, MakeShortcutBinding('H')) == ShortcutAction::Fullscreen);
     CHECK(ResolveConfiguredShortcut(reboundFullscreen, MakeShortcutBinding(VK_F11)) == ShortcutAction::None);
+
+    bool migratedFallback = false;
+    const auto migrated = DecodeSettingsIni(ParseSettingsIni(L"[Shortcuts]\nOpen=72\nNext=74\n"), &migratedFallback);
+    CHECK(!migratedFallback && migrated.shortcutOpen == MakeShortcutBinding('H') &&
+        migrated.shortcutNext == MakeShortcutBinding('J'));
+    CHECK(migrated.shortcutFileDetails == 0u && migrated.shortcutSwitchRawJpeg == 0u &&
+        migrated.shortcutRotateLeft == 0u && migrated.shortcutRotateRight == 0u);
+    AppSettings configured = defaultShortcuts;
+    configured.shortcutRotateRight = MakeShortcutBinding('U');
+    CHECK(ValidateShortcutSet(configured).issue == ShortcutValidationIssue::ModifierRequired);
+    configured.shortcutRotateRight = MakeShortcutBinding(VK_DELETE, kShortcutModifierCtrl);
+    CHECK(ValidateShortcutSet(configured).issue == ShortcutValidationIssue::Reserved);
+    configured.shortcutRotateRight = MakeShortcutBinding('U', kShortcutModifierCtrl);
+    configured.shortcutZoomIn = MakeShortcutBinding('Q');
+    CHECK(ValidateShortcutSet(configured).valid);
+    CHECK(ViewportZoomShortcutDelta(defaultShortcuts, MakeShortcutBinding(VK_OEM_PLUS, kShortcutModifierShift)) == WHEEL_DELTA);
+    CHECK(ViewportZoomShortcutDelta(configured, MakeShortcutBinding(VK_ADD)) == 0 &&
+        ViewportZoomShortcutDelta(configured, MakeShortcutBinding(VK_OEM_PLUS)) == 0 &&
+        ViewportZoomShortcutDelta(configured, configured.shortcutZoomIn) == WHEEL_DELTA);
+    const AppSettings rotationRoundTrip = DecodeSettingsIni(EncodeSettingsIni(configured));
+    CHECK(rotationRoundTrip.shortcutRotateRight == configured.shortcutRotateRight &&
+        rotationRoundTrip.shortcutRotateLeft == 0u);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('J')) == ShortcutAction::SwitchRawJpeg);
+    CHECK(!ShortcutActionAllowed(ShortcutAction::SwitchRawJpeg, ShortcutContext::Compare));
 
     AppSettings duplicateShortcuts = defaultShortcuts;
     duplicateShortcuts.shortcutSave = duplicateShortcuts.shortcutOpen;
@@ -182,6 +223,8 @@ int main() {
     AppSettings currentShortcutGroup = baseline;
     diskShortcutGroup.shortcutCopy = MakeShortcutBinding('H');
     currentShortcutGroup.shortcutFullscreen = MakeShortcutBinding('H');
+    diskShortcutGroup.shortcutFileDetails = 0u;
+    currentShortcutGroup.shortcutFileDetails = 0u;
     CHECK(ValidateShortcutSet(diskShortcutGroup).valid && ValidateShortcutSet(currentShortcutGroup).valid);
     const auto mergedShortcutGroup = MergeSettings(currentShortcutGroup, &baseline, diskShortcutGroup);
     CHECK(ValidateShortcutSet(mergedShortcutGroup).valid);
@@ -439,6 +482,7 @@ int main() {
     validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
     validShortcutEdit.shortcutSave = MakeShortcutBinding('F');
     validShortcutEdit.shortcutCopy = MakeShortcutBinding('C');
+    validShortcutEdit.shortcutFileDetails = validShortcutEdit.shortcutThumbnail = validShortcutEdit.shortcutQuickCrop = 0u;
     CHECK(ValidateShortcutSet(validShortcutEdit).valid);
     CHECK(reader.Save(validShortcutEdit));
     SettingsPersistenceStore shortcutReader(options);
@@ -495,6 +539,7 @@ int main() {
     ordinaryMalformedSave.shortcutOpen = MakeShortcutBinding('H');
     ordinaryMalformedSave.shortcutSave = MakeShortcutBinding('F');
     ordinaryMalformedSave.shortcutCopy = MakeShortcutBinding('C');
+    ordinaryMalformedSave.shortcutFileDetails = ordinaryMalformedSave.shortcutThumbnail = ordinaryMalformedSave.shortcutQuickCrop = 0u;
     CHECK(ValidateShortcutSet(ordinaryMalformedSave).valid);
     CHECK(malformedStore.Save(ordinaryMalformedSave));
     SettingsPersistenceStore repairedShortcutReader(malformedOptions);

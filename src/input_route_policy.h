@@ -78,6 +78,7 @@ enum class EscapeActionTarget : unsigned char {
     PdfPageSelection,      // 取消 PDF 选页
     PdfSearch,             // 关闭 PDF 搜索
     PdfWorkspace,          // PDF 工作区消费 Esc，但无需其它动作
+    RightGesture,          // 取消当前右键手势
     AdvancedPreviewExit,   // 退出实时高级预览
     AdvancedBrowse2D,      // 被动 2D 高级预览消费 Esc
     QuickEditWorkspace,    // 退出 AI/PSD 快捷编辑
@@ -105,6 +106,7 @@ struct EscapeContext {
     bool isPdfTextEntryFocused = false;
     bool contextPopupVisible = false;
     bool modeGuidancePopupVisible = false;
+    bool rightGestureActive = false;
 
     bool ocrBoxSelectionActive = false;
     bool colorSamplerActive = false;
@@ -227,6 +229,7 @@ enum class PointerInteractionOwner : unsigned char {
     CropDrag,
     SplitDrag,
     ViewportPan,
+    BrowseSideButton,
 };
 
 constexpr bool IsPointerInteractionActive(PointerInteractionOwner owner) noexcept {

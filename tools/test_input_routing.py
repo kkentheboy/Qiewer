@@ -23,6 +23,7 @@ def main() -> int:
     if not root.is_relative_to(project):
         raise ValueError("artifacts must stay inside this project")
     root.mkdir(parents=True, exist_ok=False)
+    (root / "visible-child").mkdir()
     for name, color in (("A.png", "red"), ("B.png", "green"), ("C.png", "blue")):
         Image.new("RGB", (240, 160), color).save(root / name)
     (root / "settings.ini").write_text(
@@ -66,6 +67,15 @@ def main() -> int:
         if not gui.responsive(hwnd):
             raise AssertionError("window stopped responding after input suite")
         print(f"PASS production input suite; bounded window execution {time.monotonic() - started:.2f}s")
+    with viewer(exe, root / "A.png") as (_, hwnd):
+        compare_directory_result = gui.ULONG_PTR()
+        if not gui.user32.SendMessageTimeoutW(
+            hwnd, 0x8000 + 77, 47, 0, gui.SMTO_ABORTIFHUNG, 60000, ctypes.byref(compare_directory_result)
+        ) or compare_directory_result.value:
+            details = log.read_text(encoding="utf-8", errors="replace")
+            failures = [line for line in details.splitlines() if "[NATIVE_NAVIGATION_TEST]" in line and "FAIL " in line]
+            raise AssertionError(f"Compare directory regression failed: {compare_directory_result.value}\n" + "\n".join(failures))
+        print("PASS Compare directory preparation, snapshot reuse, failure and truncation")
     for name in ("A.png", "B.png", "C.png"):
         if not (root / name).is_file():
             raise AssertionError(f"Delete sink did not preserve fixture {name}")

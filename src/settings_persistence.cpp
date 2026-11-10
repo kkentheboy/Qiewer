@@ -153,14 +153,15 @@ int ClampInt(const SettingsIniDocument& document, const wchar_t* section, const 
 }
 
 std::uint16_t DecodeShortcutBinding(const SettingsIniDocument& document,
-    const wchar_t* key, std::uint16_t fallback, bool& malformed) {
+    const ShortcutDefinition& definition, std::uint16_t fallback, bool& malformed, bool& present) {
     // A missing key is an ordinary first-run/older-version case.  A present but
     // malformed or reserved value is different: it invalidates the complete
     // effective shortcut group below, so one bad field cannot silently create a
     // new collision with another user value.
     constexpr wchar_t kMissing[] = L"\x01QIEWER_SHORTCUT_MISSING";
-    const std::wstring rawText = document.Get(L"Shortcuts", key, kMissing);
-    if (rawText == kMissing) return fallback;
+    const std::wstring rawText = document.Get(L"Shortcuts", definition.iniKey, kMissing);
+    present = rawText != kMissing;
+    if (!present) return fallback;
     const std::wstring value = Trim(rawText);
     if (value.empty()) {
         malformed = true;
@@ -173,6 +174,7 @@ std::uint16_t DecodeShortcutBinding(const SettingsIniDocument& document,
         return fallback;
     }
     const auto binding = static_cast<std::uint16_t>(parsed);
+    if (binding == 0u && definition.optional) return binding;
     if (ValidateShortcutBinding(binding) != ShortcutBindingStatus::Valid) {
         malformed = true;
         return fallback;
@@ -471,30 +473,42 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.thumbnailRecentFolders = document.Get(L"Viewing", L"ThumbnailRecentFolders");
     settings.thumbnailFrequentFolders = document.Get(L"Viewing", L"ThumbnailFrequentFolders");
     settings.thumbnailFavoriteFolders = document.Get(L"Viewing", L"ThumbnailFavoriteFolders");
-    settings.toolbarShowOnStartup = defaultsRevision >= 510 &&
-        document.GetInt(L"Viewing", L"ToolbarShowOnStartup", 0) != 0;
+    settings.toolbarShowOnStartup =
+        document.GetInt(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup) != 0;
     settings.toolbarAutoHideEnabled = document.GetInt(L"Viewing", L"ToolbarAutoHideEnabled", 1) != 0;
-    const std::wstring autoHide = document.Get(L"Viewing", L"ToolbarAutoHideSeconds", L"0.25");
+    const std::wstring autoHide = document.Get(L"Viewing", L"ToolbarAutoHideSeconds");
     wchar_t* end = nullptr;
     const double parsedAutoHide = std::wcstod(autoHide.c_str(), &end);
-    settings.toolbarAutoHideSeconds = (end && end != autoHide.c_str() && std::isfinite(parsedAutoHide))
-        ? std::clamp(std::round(parsedAutoHide * 100.0) / 100.0, 0.1, 10.0) : 0.25;
-    if (defaultsRevision < 520 && std::fabs(settings.toolbarAutoHideSeconds - 1.0) < 0.0001) {
-        settings.toolbarAutoHideSeconds = 0.25;
+    if (end != autoHide.c_str() && std::isfinite(parsedAutoHide)) {
+        settings.toolbarAutoHideSeconds = std::clamp(std::round(parsedAutoHide * 100.0) / 100.0, 0.1, 10.0);
     }
     settings.rightMouseGestures = document.GetInt(L"Interaction", L"RightMouseGestures", 1) != 0;
     settings.showGestureResultHint = document.GetInt(L"Interaction", L"ShowGestureResultHint", 1) != 0;
     settings.preserveTemporaryGroup = document.GetInt(L"Interaction", L"PreserveTemporaryGroup", 1) != 0;
     settings.compareDefaultSync = document.GetInt(L"Interaction", L"CompareDefaultSync", 1) != 0;
     settings.rememberZoomMode = document.GetInt(L"Viewing", L"RememberZoomMode", 0) != 0;
-    settings.confirmDelete = document.GetInt(L"Interaction", L"ConfirmDelete", 0) != 0;
+    settings.confirmDelete = document.GetInt(L"Interaction", L"ConfirmDelete", settings.confirmDelete) != 0;
     settings.autoRefreshExternalChanges = document.GetInt(L"Interaction", L"AutoRefreshExternalChanges", 1) != 0;
     settings.uiAnimations = document.GetInt(L"Viewing", L"UiAnimations", 1) != 0;
     settings.showModeHelpButton = document.GetInt(L"Viewing", L"ShowModeHelpButton", 1) != 0;
     bool malformedShortcutGroup = false;
-    for (const auto& definition : kShortcutDefinitions) {
-        settings.*definition.member = DecodeShortcutBinding(document, definition.iniKey,
-            settings.*definition.member, malformedShortcutGroup);
+    std::array<bool, kShortcutDefinitions.size()> storedShortcuts{};
+    for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
+        const auto& definition = kShortcutDefinitions[index];
+        settings.*definition.member = DecodeShortcutBinding(document, definition,
+            settings.*definition.member, malformedShortcutGroup, storedShortcuts[index]);
+    }
+    for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
+        const auto& definition = kShortcutDefinitions[index];
+        auto& binding = settings.*definition.member;
+        if (storedShortcuts[index] || !definition.optional || binding == 0u) continue;
+        // An upgrade must keep the user's previously saved combination when a
+        // newly introduced action would otherwise take the same default key.
+        for (std::size_t existing = 0u; existing < kShortcutDefinitions.size(); ++existing) {
+            if (!storedShortcuts[existing] || ShortcutBindingAt(settings, existing) != binding) continue;
+            binding = 0u;
+            break;
+        }
     }
     if (!ValidateShortcutSet(settings).valid) malformedShortcutGroup = true;
     if (malformedShortcutGroup) {

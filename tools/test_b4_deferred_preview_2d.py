@@ -121,6 +121,31 @@ def check_main_wiring() -> None:
     must_contain(main_cpp, "advancedPreviewHost_.SetIdentityResolver", "main.cpp")
     must_contain(main_cpp, "advancedPreviewHost_.SetKeyResolver", "main.cpp")
 
+    # DDS/TGA remain PreviewCore-owned static previews. Compare routes must use
+    # one extension-probe predicate at source, target, candidate, and transfer
+    # boundaries while the raster thumbnail workers keep their existing bounds.
+    must_contain(main_cpp, "bool IsPreviewCoreTexturePath(const std::wstring& path)", "main.cpp")
+    must_contain(main_cpp, "ProbeExtensionOnly(path).sourceKind", "main.cpp")
+    must_contain(main_cpp, "PreviewSourceKind::PreviewTexture2D", "main.cpp")
+    must_contain(main_cpp, "if (!IsCompareRasterPath(sourceFiles[i])) continue;", "main.cpp")
+    must_contain(main_cpp, "if (!IsCompareRasterPath(snapshot.path))", "main.cpp")
+    must_contain(main_cpp, "if (source.kind == ImageLoadSourceKind::File && IsPreviewCoreTexturePath(source.path))", "main.cpp")
+    must_contain(main_cpp, "return !IsPreviewCoreTexturePath(CurrentSourcePath()) &&", "main.cpp")
+
+    operation_start = main_cpp.index("bool OperationAvailable(")
+    texture_reason = main_cpp.index(
+        "if (id == kOperationCompare && IsPreviewCoreTexturePath(CurrentSourcePath()))",
+        operation_start)
+    no_bitmap = main_cpp.index("if (!currentImage_ || !bitmap_)", operation_start)
+    if texture_reason >= no_bitmap:
+        fail("DDS/TGA Compare explanation must be available before the generic missing-raster rejection")
+
+    transfer_start = main_cpp.index("bool IsEligibleForCompareTransfer(")
+    transfer_texture_check = main_cpp.index("IsPreviewCoreTexturePath(path)", transfer_start)
+    transfer_success = main_cpp.index("return true;", transfer_start)
+    if transfer_texture_check >= transfer_success:
+        fail("DDS/TGA must be rejected before Compare transfer can close the source window")
+
 
 def check_behavior_tests() -> None:
     path = ROOT / "tools/tests/test_deferred_preview_2d.cpp"

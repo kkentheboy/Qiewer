@@ -1466,10 +1466,12 @@ def main() -> int:
         39: "RASTER_PREVIEW_TEST",
         40: "HEAVY_ADMISSION_TEST",
         41: "SESSION_ROTATION_TEST",
+        44: "RETAINED_COMPLETION_TEST",
+        45: "ADVANCED_COMPLETION_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41, 44-45")
         return 2
     if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39, 41):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
@@ -1496,6 +1498,12 @@ def main() -> int:
     if structured_case:
         fixture_sources = {}
         fixtures = ("structured_input",)
+    elif case == 44:
+        fixture_sources = {"fruits.jpg": "fruits.jpg", "paired.jpg": "aloeL.jpg"}
+        fixtures = ("fruits.jpg",)
+    elif case == 45:
+        fixture_sources = {"model.fbx": str(project / "tools/test_assets/model_stream_fixture.fbx")}
+        fixtures = ("model.fbx",)
     elif case == 40:
         fixture_sources = {
             "fruits.jpg": "fruits.jpg",
@@ -1634,7 +1642,9 @@ def main() -> int:
             os.environ["QIEWER_BENCHMARK_DIRECT_NATIVE"] = "1"
         if case in (12, 13):
             os.environ["QIEWER_TEST_SKIP_STARTUP_PREDECODE"] = "1"
-        if case == 40:
+        if case == 45:
+            os.environ["QIEWER_TEST_FAIL_ADVANCED_ADMISSION"] = "1"
+        if case in (40, 44, 45):
             temp_root = run / "temp"
             temp_root.mkdir()
             os.environ["TEMP"] = str(temp_root)
@@ -1657,6 +1667,13 @@ def main() -> int:
             os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS"] = "65000"
         with viewer(exe, source) as (process, hwnd):
             time.sleep(2)
+            if case in (44, 45):
+                result = _send_controlled_message(hwnd, case, timeout_ms=40_000)
+                if not result["sent"] or result["return_code"] != 0:
+                    raise AssertionError(f"case {case} result={result}: " + _read_log(log)[-5000:])
+                text = wait_for(process, log, f"[{tags[case]}]", timeout=5)
+                print(next(line for line in text.splitlines() if f"[{tags[case]}]" in line and " PASS " in line))
+                continue
             if case == 22:
                 import test_pr66_settings_gui as ui
                 foreground, _ = ui.request_owned_foreground(hwnd, process.pid)
