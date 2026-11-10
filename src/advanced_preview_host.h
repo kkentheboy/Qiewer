@@ -47,6 +47,8 @@ public:
         // Browse2D may publish a real low-resolution target frame first and
         // then atomically upgrade the same generation to viewport quality.
         bool browseViewportReady = true;
+        UINT sourceWidth = 0u;
+        UINT sourceHeight = 0u;
         std::uint64_t serial = 0;
         std::wstring error;
         // Captured by the background owner. The UI compares this with its
@@ -73,7 +75,7 @@ public:
         bool preserveVisibleSurface = false);
     void RequestProbe(const std::wstring& path, std::uint64_t generation);
     bool EnsureSurface(const RECT& viewport, std::wstring& error);
-    void RequestBrowse2D(
+    bool RequestBrowse2D(
         const std::wstring& path,
         std::uint64_t generation,
         const FileIdentityRecord& identity = {},
@@ -89,6 +91,7 @@ public:
         std::uint32_t viewportWidth = 0u,
         std::uint32_t viewportHeight = 0u);
     bool Browse2DStageInFlight(const std::wstring& path) const;
+    std::optional<Completion> TakeRetainedWorkCompletion();
     void CancelBrowse2DStage();
 
     struct Browse2DRetainedRecord {
@@ -114,6 +117,8 @@ public:
     LogicalPathKey MakeKey(const std::wstring& path) const;
     std::size_t Retained2DCpuBytes() const;
     std::size_t Retained2DRecordCount() const;
+    std::shared_ptr<const qiewer::preview::HdrImageData> RetainedHdrPixels(
+        const std::wstring& path, const FileIdentityRecord& identity) const;
     void SetMaxRetained2DRecords(std::size_t count);
     void SetMaxRetained2DCpuBytes(std::size_t bytes);
     void InvalidateRetained2D(const std::wstring& path);
@@ -124,7 +129,7 @@ public:
     void StoreRetained2DForTest(const std::wstring& path, const FileIdentityRecord& identity,
                                 const qiewer::preview::Browse2DCpuPayload& payload);
 #endif
-    void RequestAdvanced(const std::wstring& path, std::uint64_t generation,
+    bool RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                          qiewer::preview::AdvancedPreviewMode mode,
                          bool forceSelectedAsBaseColor = false,
                          qiewer::preview::PreviewShape pbrShape = qiewer::preview::PreviewShape::Sphere,
@@ -154,12 +159,14 @@ public:
     void SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx = 0);
     void RefreshSurfaceVisibility();
     void HideSurface();
-    void LeaveAdvanced();
+    void LeaveAdvanced(bool restoreHdrBrowse2D = false);
 
     qiewer::preview::PreviewButtonState ButtonState() const { return bridge_.ButtonState(); }
     qiewer::preview::PreviewToolbarProfile ToolbarProfile() const { return bridge_.ToolbarProfile(); }
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return bridge_.ActiveMode(); }
     bool Browse2DActive() const { return bridge_.Browse2DActive(); }
+    bool Browse2DImageBounds(RECT& bounds) const;
+    void PresentBrowse2DInRect(RECT rect);
     bool PromoteBrowse2DToHdr360();
     bool InteractiveContentActive() const { return bridge_.InteractiveContentActive(); }
     bool AdvancedActive() const { return bridge_.AdvancedActive(); }
@@ -240,7 +247,8 @@ private:
 
     static LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     bool EnsureWorker();
-    void Queue(WorkRequest request);
+    bool Queue(WorkRequest request);
+    void RetainWorkCompletion(Completion completion);
     void WorkerMain();
     bool SameCurrent(const std::wstring& path, std::uint64_t generation) const;
     void ApplyParentOverlayOcclusion();
@@ -275,6 +283,7 @@ private:
     mutable std::mutex workMutex_;
     std::condition_variable workCv_;
     std::optional<WorkRequest> pending_;
+    std::optional<Completion> retainedWorkCompletion_;
     bool pendingResizeWork_ = false; // existing executor, coalesced independently of navigation work
     // Protected by workMutex_. Prevent the 180 ms settled timer from restarting
     // the exact same speculative PreviewCore decode while it is still running.

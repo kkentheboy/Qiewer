@@ -44,6 +44,11 @@ enum class ShortcutAction : std::uint8_t {
     ToggleFileDetails,
     ToggleThumbnailBrowser,
     QuickCrop,
+    RotateLeft,
+    RotateRight,
+    ZoomIn,
+    ZoomOut,
+    SwitchRawJpeg,
     Reload,
     Delete,
     Paste,
@@ -72,7 +77,8 @@ enum class ShortcutValidationIssue : std::uint8_t {
     Empty,
     InvalidEncoding,
     Reserved,
-    Duplicate
+    Duplicate,
+    ModifierRequired
 };
 
 struct AppSettings;
@@ -164,9 +170,9 @@ struct AppSettings {
     std::wstring thumbnailRecentFolders;
     std::wstring thumbnailFrequentFolders;
     std::wstring thumbnailFavoriteFolders;
-    bool toolbarShowOnStartup = false;
+    bool toolbarShowOnStartup = true;
     bool toolbarAutoHideEnabled = true;
-    double toolbarAutoHideSeconds = 0.25;
+    double toolbarAutoHideSeconds = 1.5;
     bool startMaximized = true;
     bool openLastSessionOnStartup = false;
     bool rightMouseGestures = true;
@@ -174,7 +180,7 @@ struct AppSettings {
     bool preserveTemporaryGroup = true;
     bool compareDefaultSync = true;
     bool rememberZoomMode = false;
-    bool confirmDelete = false;
+    bool confirmDelete = true;
     bool autoRefreshExternalChanges = true;
     bool uiAnimations = true;
     bool showModeHelpButton = true;
@@ -193,6 +199,14 @@ struct AppSettings {
     std::uint16_t shortcutColorSampler = MakeShortcutBinding('I');
     std::uint16_t shortcutPrevious = MakeShortcutBinding(VK_LEFT);
     std::uint16_t shortcutNext = MakeShortcutBinding(VK_RIGHT);
+    std::uint16_t shortcutRotateLeft = 0u;
+    std::uint16_t shortcutRotateRight = 0u;
+    std::uint16_t shortcutZoomIn = MakeShortcutBinding(VK_ADD);
+    std::uint16_t shortcutZoomOut = MakeShortcutBinding(VK_SUBTRACT);
+    std::uint16_t shortcutThumbnail = MakeShortcutBinding('F');
+    std::uint16_t shortcutFileDetails = MakeShortcutBinding('H');
+    std::uint16_t shortcutQuickCrop = MakeShortcutBinding('C');
+    std::uint16_t shortcutSwitchRawJpeg = MakeShortcutBinding('J');
     bool autoSaveEdits = false;
     bool replaceSourceAfterFormatChange = false;
     bool editorAutoDetectionCompleted = false;
@@ -229,8 +243,10 @@ struct ShortcutDefinition {
     ShortcutMember member;
     const wchar_t* iniKey;
     const wchar_t* label;
+    bool optional = false;
+    bool requiresModifier = false;
 };
-inline constexpr std::array<ShortcutDefinition, 12> kShortcutDefinitions = {{
+inline constexpr std::array<ShortcutDefinition, 20> kShortcutDefinitions = {{
     {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开"},
     {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存"},
     {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片"},
@@ -243,6 +259,14 @@ inline constexpr std::array<ShortcutDefinition, 12> kShortcutDefinitions = {{
     {ShortcutAction::ColorSampler, &AppSettings::shortcutColorSampler, L"ColorSampler", L"取色"},
     {ShortcutAction::Previous, &AppSettings::shortcutPrevious, L"Previous", L"上一张"},
     {ShortcutAction::Next, &AppSettings::shortcutNext, L"Next", L"下一张"},
+    {ShortcutAction::RotateLeft, &AppSettings::shortcutRotateLeft, L"RotateLeft", L"向左旋转", true, true},
+    {ShortcutAction::RotateRight, &AppSettings::shortcutRotateRight, L"RotateRight", L"向右旋转", true, true},
+    {ShortcutAction::ZoomIn, &AppSettings::shortcutZoomIn, L"ZoomIn", L"放大", true},
+    {ShortcutAction::ZoomOut, &AppSettings::shortcutZoomOut, L"ZoomOut", L"缩小", true},
+    {ShortcutAction::ToggleThumbnailBrowser, &AppSettings::shortcutThumbnail, L"ThumbnailBrowser", L"缩略图", true},
+    {ShortcutAction::ToggleFileDetails, &AppSettings::shortcutFileDetails, L"FileDetails", L"文件信息", true},
+    {ShortcutAction::QuickCrop, &AppSettings::shortcutQuickCrop, L"QuickCrop", L"快速裁剪", true},
+    {ShortcutAction::SwitchRawJpeg, &AppSettings::shortcutSwitchRawJpeg, L"SwitchRawJpeg", L"RAW/JPEG", true},
 }};
 
 inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept {
@@ -253,6 +277,8 @@ inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) no
     ShortcutSetValidation result{};
     for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
         const std::uint16_t binding = ShortcutBindingAt(settings, index);
+        const auto& definition = kShortcutDefinitions[index];
+        if (binding == 0u && definition.optional) continue;
         switch (ValidateShortcutBinding(binding)) {
         case ShortcutBindingStatus::Valid:
             break;
@@ -275,6 +301,13 @@ inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) no
             result.binding = binding;
             return result;
         }
+        if (definition.optional &&
+            (binding == MakeShortcutBinding('R') || ShortcutVirtualKey(binding) == VK_DELETE)) {
+            return {false, ShortcutValidationIssue::Reserved, index, index, binding};
+        }
+        if (definition.requiresModifier && ShortcutModifiers(binding) == 0u) {
+            return {false, ShortcutValidationIssue::ModifierRequired, index, index, binding};
+        }
         for (std::size_t previous = 0u; previous < index; ++previous) {
             if (binding != ShortcutBindingAt(settings, previous)) continue;
             result.valid = false;
@@ -286,6 +319,21 @@ inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) no
         }
     }
     return result;
+}
+
+inline short ViewportZoomShortcutDelta(const AppSettings& settings, std::uint16_t binding) noexcept {
+    const auto action = ResolveConfiguredShortcut(settings, binding);
+    if (action == ShortcutAction::ZoomIn) return WHEEL_DELTA;
+    if (action == ShortcutAction::ZoomOut) return -WHEEL_DELTA;
+    if (action != ShortcutAction::None ||
+        (ShortcutModifiers(binding) & (kShortcutModifierCtrl | kShortcutModifierAlt))) return 0;
+    // The main keyboard's + / = and - remain aliases for the original keypad
+    // bindings until that action is rebound. Shift produces '+' on many layouts.
+    if (ShortcutVirtualKey(binding) == VK_OEM_PLUS && settings.shortcutZoomIn == MakeShortcutBinding(VK_ADD))
+        return WHEEL_DELTA;
+    if (ShortcutVirtualKey(binding) == VK_OEM_MINUS && settings.shortcutZoomOut == MakeShortcutBinding(VK_SUBTRACT))
+        return -WHEEL_DELTA;
+    return 0;
 }
 
 inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
@@ -318,7 +366,8 @@ inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context
         return action == ShortcutAction::Copy || action == ShortcutAction::Fit ||
             action == ShortcutAction::Actual || action == ShortcutAction::Fullscreen ||
             action == ShortcutAction::ColorSampler || action == ShortcutAction::ToggleFileDetails ||
-            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Paste;
+            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Paste ||
+            action == ShortcutAction::ZoomIn || action == ShortcutAction::ZoomOut;
     case ShortcutContext::Edit:
         return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
             action == ShortcutAction::Fullscreen;
@@ -343,14 +392,7 @@ inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context
 inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
     ShortcutContext context) noexcept {
     ShortcutAction action = ShortcutAction::None;
-    if (binding == MakeShortcutBinding('H')) {
-        action = ShortcutAction::ToggleFileDetails;
-    } else if (binding == MakeShortcutBinding('F')) {
-        action = ShortcutAction::ToggleThumbnailBrowser;
-    } else if (binding == MakeShortcutBinding('C')) {
-        action = ShortcutAction::QuickCrop;
-
-    } else if (binding == MakeShortcutBinding('R')) {
+    if (binding == MakeShortcutBinding('R')) {
         action = ShortcutAction::Reload;
     } else if (binding == MakeShortcutBinding('I')) {
         action = ShortcutAction::ColorSampler;
@@ -359,14 +401,7 @@ inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
     } else if (binding == MakeShortcutBinding('V', kShortcutModifierCtrl)) {
         action = ShortcutAction::Paste;
     }
-    if (action == ShortcutAction::ToggleFileDetails) {
-        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
-    }
-    if (action == ShortcutAction::ToggleThumbnailBrowser) {
-        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
-    }
-    if (action == ShortcutAction::QuickCrop ||
-        action == ShortcutAction::Reload) {
+    if (action == ShortcutAction::Reload) {
         return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
     }
     if (action == ShortcutAction::ColorSampler) {

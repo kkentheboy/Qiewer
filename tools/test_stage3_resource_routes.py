@@ -15,7 +15,7 @@ import test_gui_stress as gui
 from test_progressive_draft_delivery import viewer
 
 
-def send_drop(hwnd: int, path: Path) -> int:
+def send_drop(hwnd: int, path: Path, point: tuple[int, int] | None = None) -> int:
     class CopyData(ctypes.Structure):
         _fields_ = [("dwData", ctypes.c_size_t), ("cbData", wintypes.DWORD),
                     ("lpData", ctypes.c_void_p)]
@@ -24,7 +24,8 @@ def send_drop(hwnd: int, path: Path) -> int:
     result = gui.ULONG_PTR()
     # WM_COPYDATA marshals bytes; the controlled Viewer dispatches through the
     # actual HandleDroppedImagePath used by both Shell/OLE drop callers.
-    if not gui.user32.SendMessageTimeoutW(hwnd, 0x004A, 0, ctypes.addressof(data),
+    location = 0 if point is None else (point[0] & 0xFFFF) | ((point[1] & 0xFFFF) << 16)
+    if not gui.user32.SendMessageTimeoutW(hwnd, 0x004A, location, ctypes.addressof(data),
             gui.SMTO_ABORTIFHUNG, 5000, ctypes.byref(result)) or not result.value:
         raise AssertionError(f"drop-path handler timed out or rejected request: {path}")
     return result.value

@@ -75,7 +75,9 @@ else:
 
 if 'void HandleCompareKeyRoute(WPARAM key, bool control)' in main:
     compare_keys = block(main, 'void HandleCompareKeyRoute(WPARAM key, bool control) {', 'void HandleNormalKeyRoute(')
-    require('FitActiveComparePane();' in compare_keys and 'ZoomCompare(' in compare_keys,
+    compare_zoom = block(main, 'void ZoomCompareFromKey(', 'void HandleCompareKeyRoute(')
+    require('FitActiveComparePane();' in compare_keys and 'ZoomCompareFromKey(delta);' in compare_keys and
+            'ZoomCompare(delta, center);' in compare_zoom,
             'compare keyboard routing is not self-contained')
 else:
     compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', "if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V')")
@@ -356,7 +358,7 @@ require('clientHeight * 0.32f' in reveal_zone and 'UiF(220.0f)' in reveal_zone a
         'toolbar reveal zone does not match the reduced-height / 110%-width contract')
 require('toolbarRevealWaitsForMovement_' in main and 'genuinelyMoved' in
         block(main, 'void UpdateToolbarAutoHideFromCursor()',
-              'void CaptureToolbarControlsForAnimation()'),
+              'void CaptureToolbarControlsForAnimation('),
         'idle-hidden toolbar can reappear without genuine pointer movement')
 require('justLeftRevealZone' in main and
         'ScheduleToolbarAutoHideAfterIdle(justLeftRevealZone)' in main,
@@ -822,7 +824,7 @@ require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
         'mode help needs an accessible tab-stop and Enter/Space button owner')
 require('void HideModeGuidanceHelpControl()' in main and
         'if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);' in main and
-        main.count('HideModeGuidanceHelpControl();') >= 5,
+        '(FullEditorVisible() || control == modeHelpButton_) && GetFocus() == control' in main,
         'hidden mode help button must retire child keyboard focus')
 help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void EnsureUiFeedbackTickerRunning()')
 require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
@@ -830,6 +832,10 @@ require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker a
         'manual-help open/close animation is still gated by obsolete 60s expiry')
 help_text = block(main, '    std::wstring BuildModeGuidanceText()', '    void DrawModeGuidanceOverlay()')
 help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
+require('HideModeGuidanceHelpControl();' not in help_draw and
+        'SetControlVisibleIfChanged(modeHelpButton_' not in help_draw and
+        'toolbarRow && ModeGuidancePopupAvailable()' in main,
+        'the help painter must not override toolbar help visibility')
 guidance_text = help_text or help_draw
 viewport_bindings = block(main, '    void AppendModeGuidanceViewportBindings(',
                          '    std::wstring BuildModeGuidanceText()')
@@ -837,8 +843,8 @@ require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in guidance_text
         'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in guidance_text and
         'settings_.wheelBehavior' in guidance_text and
         'ShortcutActionAllowed(action, context)' in main and
-        'FixedShortcutFallback(binding, context)' in main,
-        'manual-help text must project real bindings, action context and fallback policy')
+        'ModeGuidanceBoundAction(fasticc::ShortcutAction::QuickCrop' in guidance_text,
+        'manual-help text must project configured bindings and action context')
 
 require('key == VK_F1 && settings_.showModeHelpButton' in main and
         'fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key))' in main,

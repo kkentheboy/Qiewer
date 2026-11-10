@@ -93,7 +93,7 @@ constexpr UINT kIdSettingsTabHelp = 2039;
 constexpr UINT kIdShowModeHelpButton = 2087;
 constexpr UINT kIdRawJpegGroupBrowse = 2088;
 constexpr UINT kIdShortcutBase = 2200;
-constexpr UINT kIdShortcutReset = 2215;
+constexpr UINT kIdShortcutReset = 2224;
 constexpr UINT kIdSettingsSearch = 2220;
 constexpr UINT kIdSettingsSearchClear = 2221;
 constexpr UINT kIdSettingsSearchCount = 2222;
@@ -203,7 +203,7 @@ constexpr wchar_t kHelpText[] =
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
     L"• 普通浏览优先执行当前自定义组合；C 未被其他绑定占用时才进入快速裁剪；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
     L"• 普通浏览的快速裁剪使用未被自定义绑定占用的 C；确认保存或退出后返回浏览。\r\n"
-    L"• 对比：按住 D——黑白差异热力图，松开恢复；未被自定义绑定占用的 H 可统一隐藏/显示浏览与对比画面的文件信息；缩略图侧栏由边缘箭头独立展开或收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+    L"• 对比：按住 D——黑白差异热力图，松开恢复；文件信息快捷键默认 H，可在设置中修改；缩略图侧栏由边缘箭头独立展开或收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
 // Performance/storage tuning is a product runtime policy (runtime_tuning.h),
 // not a user preference. Legacy INI keys are simply ignored by this UI.
@@ -519,8 +519,11 @@ bool ValidateShortcutControls(SettingsWindowState& state) {
         break;
     case ShortcutValidationIssue::Reserved:
         message = std::wstring(L"“") + kShortcutLabels[index] +
-            L"”不能使用 Esc、Enter 或 Alt+F4；这些组合由模式安全边界或 Windows 保留。";
+            L"”使用了保留按键。Esc、Enter、Alt+F4 由模式或 Windows 使用，新增动作也保留 R 和 Delete。";
         title = L"快捷键冲突";
+        break;
+    case ShortcutValidationIssue::ModifierRequired:
+        message = std::wstring(L"“") + kShortcutLabels[index] + L"”需要带 Ctrl、Alt 或 Shift 的组合。";
         break;
     case ShortcutValidationIssue::Duplicate:
         if (validation.conflictingIndex < kShortcutLabels.size()) {
@@ -2544,17 +2547,18 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.autoFit = isChecked(state.autoFit, true);
     state.edited.startMaximized = isChecked(state.startMaximized, true);
     state.edited.openLastSessionOnStartup = isChecked(state.openLastSessionOnStartup, false);
-    state.edited.toolbarShowOnStartup = isChecked(state.toolbarShowOnStartup, false);
+    state.edited.toolbarShowOnStartup = isChecked(state.toolbarShowOnStartup, state.edited.toolbarShowOnStartup);
     state.edited.toolbarAutoHideEnabled = isChecked(state.toolbarAutoHideEnabled, true);
-    state.edited.toolbarAutoHideSeconds = ParseAutoHideSeconds(state.toolbarAutoHideSeconds, 0.25, 0.1, 10.0);
-    // Persist/display hundredths so the 250 ms default remains exact and editable.
+    state.edited.toolbarAutoHideSeconds = ParseAutoHideSeconds(
+        state.toolbarAutoHideSeconds, state.edited.toolbarAutoHideSeconds, 0.1, 10.0);
+    // Persist/display hundredths so saved delays such as 0.25 stay exact.
     state.edited.toolbarAutoHideSeconds = std::round(state.edited.toolbarAutoHideSeconds * 100.0) / 100.0;
     state.edited.rightMouseGestures = isChecked(state.rightMouseGestures, true);
     state.edited.showGestureResultHint = isChecked(state.showGestureResultHint, true);
     state.edited.preserveTemporaryGroup = isChecked(state.preserveTemporaryGroup, true);
     state.edited.compareDefaultSync = isChecked(state.compareDefaultSync, true);
     state.edited.rememberZoomMode = isChecked(state.rememberZoomMode, false);
-    state.edited.confirmDelete = isChecked(state.confirmDelete, false);
+    state.edited.confirmDelete = isChecked(state.confirmDelete, state.edited.confirmDelete);
     state.edited.autoRefreshExternalChanges = isChecked(state.autoRefreshExternalChanges, true);
     state.edited.uiAnimations = isChecked(state.uiAnimations, true);
     if (state.wheelBehavior) {
@@ -2807,26 +2811,29 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Section 4: 快捷键 (Shortcuts)
             state->creationTab = kSettingsShortcutTab;
-            AddSectionCard(*state, L"普通浏览快捷键 — 点击输入新的组合", 184, 12, 696, 274, kSettingsShortcutTab);
             constexpr std::array<int, 3> shortcutColumns{200, 420, 640};
-            constexpr std::array<int, 4> shortcutRows{42, 98, 154, 210};
+            constexpr int shortcutRowCount = static_cast<int>(
+                (kShortcutMembers.size() + shortcutColumns.size() - 1u) / shortcutColumns.size());
+            constexpr int shortcutCardHeight = 50 + shortcutRowCount * 48;
+            AddSectionCard(*state, L"快捷键 — 点击输入新的组合", 184, 12, 696, shortcutCardHeight, kSettingsShortcutTab);
             for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
-                const int column = static_cast<int>(index % 3u);
-                const int row = static_cast<int>(index / 3u);
+                const auto column = index % shortcutColumns.size();
+                const int rowY = 42 + static_cast<int>(index / shortcutColumns.size()) * 48;
                 AddControl(*state, L"STATIC", kShortcutLabels[index],
-                    SS_LEFT | SS_CENTERIMAGE, 0, shortcutColumns[column], shortcutRows[row], 72, 28, 0);
+                    SS_LEFT | SS_CENTERIMAGE, 0, shortcutColumns[column], rowY, 72, 28, 0);
                 state->shortcutControls[index] = AddControl(*state, HOTKEY_CLASSW, L"",
-                    WS_TABSTOP, 0, shortcutColumns[column] + 76, shortcutRows[row], 110, 28,
+                    WS_TABSTOP, 0, shortcutColumns[column] + 76, rowY, 110, 28,
                     kIdShortcutBase + static_cast<UINT>(index));
             }
 
-            AddSectionCard(*state, L"模式内安全键", 184, 298, 696, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"浏览：自定义组合优先；未命中时支持 C 快速裁剪。Esc、Enter、Alt+F4 保留；F11 可重设。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
-                200, 324, 668);
-            AddLabel(*state, L"对比：D 按住差异热力图；H 切换浏览/对比的照片信息；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
-                200, 356, 668);
+            constexpr int safetyCardY = shortcutCardHeight + 24;
+            AddSectionCard(*state, L"模式内安全键", 184, safetyCardY, 696, 148, kSettingsShortcutTab);
+            AddLabel(*state, L"旋转默认留空，录入时需加 Ctrl、Alt 或 Shift。Esc、Enter、Alt+F4 保留。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
+                200, safetyCardY + 26, 668);
+            AddLabel(*state, L"对比：按住 D 显示差异热力图，Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+                200, safetyCardY + 58, 668);
             AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 396, 146, 30, kIdShortcutReset);
+                0, 200, safetyCardY + 98, 146, 30, kIdShortcutReset);
 
             // Section 5: 帮助 (Help)
             state->creationTab = kSettingsHelpTab;

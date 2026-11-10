@@ -90,7 +90,7 @@ inline constexpr std::array<FormatDescriptor, 63> kFormats = {{
     {L".svg",  FormatRoute::HostRaster, FormatFeature::ImageExtension},
     {L".psd",  FormatRoute::HostRaster, kCommonHostRaster | FormatFeature::Psd},
     {L".psb",  FormatRoute::HostRaster, kCommonHostRaster | FormatFeature::Psd},
-    {L".ai",   FormatRoute::HostRaster, kCommonHostRaster | FormatFeature::Ai},
+    {L".ai",   FormatRoute::HostRaster, FormatFeature::ImageExtension | FormatFeature::Ai},
 
     {L".3fr", FormatRoute::HostRaster, kCommonHostRaster | FormatFeature::Raw},
     {L".ari", FormatRoute::HostRaster, kCommonHostRaster | FormatFeature::Raw},

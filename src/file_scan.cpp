@@ -1904,7 +1904,6 @@ FolderScanSnapshot ScanImageFolder(
         const std::filesystem::path candidate(result.files[index]);
         if (!qiewer::integration::ShouldRunSequenceDetection(candidate.wstring())) continue;
         const std::wstring extension = ToLower(candidate.extension().wstring());
-        if (extension == L".ai") continue;
         const std::wstring stem = candidate.stem().wstring();
         for (const DigitRun& run : FindDigitRuns(stem)) {
             std::uint64_t number = 0u;
@@ -1979,7 +1978,7 @@ SequenceDetection DetectImageSequence(
     const std::filesystem::path currentFile(currentPath);
     const std::wstring currentStem = currentFile.stem().wstring();
     const std::wstring currentExtension = ToLower(currentFile.extension().wstring());
-    if (currentExtension == L".ai") return best;
+    if (!qiewer::integration::ShouldRunSequenceDetection(currentPath)) return best;
     const std::vector<DigitRun> runs = FindDigitRuns(currentStem);
     if (runs.empty()) {
         return best;

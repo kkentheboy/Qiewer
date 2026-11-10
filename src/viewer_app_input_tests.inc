@@ -306,7 +306,8 @@
             L"native Combo Esc closes dropdown without changing selection");
         SetFocus(hwnd_);
         if (escapeComboHost) DestroyWindow(escapeComboHost);
-        const auto key = [&](HWND focus, WPARAM vk, bool control = false, bool shift = false, bool alt = false) {
+        const auto key = [&](HWND focus, WPARAM vk, bool control = false, bool shift = false, bool alt = false,
+            bool repeat = false) {
             BYTE saved[256]{}; GetKeyboardState(saved);
             BYTE state[256]{};
             if (control) state[VK_CONTROL] = 0x80;
@@ -316,7 +317,8 @@
             SetKeyboardState(state);
             if (focus != hwnd_) { EnableWindow(focus, TRUE); ShowWindow(focus, SW_SHOW); }
             SetFocus(focus);
-            SendMessageW(focus, alt ? WM_SYSKEYDOWN : WM_KEYDOWN, vk, 0);
+            SendMessageW(focus, alt ? WM_SYSKEYDOWN : WM_KEYDOWN, vk,
+                repeat ? static_cast<LPARAM>(std::uintptr_t{1} << 30u) : 0);
             SendMessageW(focus, alt ? WM_SYSKEYUP : WM_KEYUP, vk, 0);
             SetKeyboardState(saved);
         };
@@ -853,6 +855,7 @@
         settings_.shortcutFullscreen = fasticc::MakeShortcutBinding('H');
         settings_.shortcutPrevious = fasticc::MakeShortcutBinding('F');
         settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
+        settings_.shortcutFileDetails = settings_.shortcutThumbnail = settings_.shortcutQuickCrop = 0u;
         check(fasticc::ValidateShortcutSet(settings_).valid, L"H F C remap group valid");
         key(hwnd_, 'H'); key(hwnd_, 'F'); key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen",L"Navigate",L"Copy"} && !fileDetailsToggleKeyDown_, L"configured H F C execute intended actions without H latch");
@@ -896,6 +899,29 @@
         settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
         key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
+
+        normal(); compare();
+        const int emptyPane = ComparePaneForRole(CompareRole::Compare1);
+        ClearCompareRoleContent(CompareRole::Compare1);
+        compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare1)].Reset(true);
+        compareSession_.SetActivePane(emptyPane);
+        settings_.shortcutPrevious = fasticc::AppSettings{}.shortcutPrevious;
+        settings_.shortcutThumbnail = fasticc::AppSettings{}.shortcutThumbnail;
+        check(ComparePaneShowsThumbnailBrowser(emptyPane) && !ComparePaneExplicitThumbnailBrowser(emptyPane),
+            L"empty Compare pane starts with an automatic picker");
+        key(hwnd_, 'F');
+        check(ComparePaneExplicitThumbnailBrowser(emptyPane), L"F opens the explicit wall from the automatic picker");
+        key(hwnd_, VK_ESCAPE);
+        check(workspaceMode_ == WorkspaceMode::Compare, L"Esc closes the explicit wall before leaving Compare");
+        CloseCompareThumbnailBrowser(emptyPane, true);
+        key(hwnd_, VK_ESCAPE);
+        check(workspaceMode_ == WorkspaceMode::Normal, L"Esc exits Compare when only the automatic picker remains");
+
+        normal();
+        folderBrowse_.ThumbnailFilter().extension = L".jpg";
+        check(ThumbnailMetadataPassesFilter((root / L"sample.jfif").wstring()) &&
+            !ThumbnailMetadataPassesFilter((root / L"sample.png").wstring()),
+            L"thumbnail JPG filter accepts JFIF via the shared JPEG family");
         // Exercise the production rail hit-test and pointer teardown with a
         // multi-page descriptor. No backend is installed: this is an input
         // lifecycle test, not PDF rendering or visual acceptance.
@@ -1396,6 +1422,148 @@
             normalWheelRemainder_ = 0;
             dirty_ = false;
             LayoutToolbarButtons();
+        }
+        // Exercise the actual Win32 right-button owner at both DIP scales.
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            settings_.rightMouseGestures = true;
+            const auto savedDpi = currentDpi_;
+            for (const auto dpi : {96u, 144u}) {
+                currentDpi_ = dpi;
+                const auto image = DestinationRect();
+                const POINT start{static_cast<LONG>((image.left + image.right) * 0.5f),
+                    static_cast<LONG>((image.top + image.bottom) * 0.5f)};
+                const auto send = [&](UINT message, int dx = 0, int dy = 0) {
+                    SendMessageW(hwnd_, message, message == WM_RBUTTONUP ? 0 : MK_RBUTTON,
+                        MAKELPARAM(start.x + dx, start.y + dy));
+                };
+                const auto contextMenu = [&](bool expected = true) {
+                    if (!contextPopupWindow_ && (expected || suppressNextContextMenu_)) {
+                        POINT screen = start;
+                        ClientToScreen(hwnd_, &screen);
+                        SendMessageW(hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd_),
+                            MAKELPARAM(screen.x, screen.y));
+                    }
+                    return contextPopupWindow_ != nullptr;
+                };
+                for (const POINT delta : {POINT{0, 0}, POINT{Ui(12), 0}, POINT{Ui(24), 0},
+                        POINT{-Ui(20), 0}, POINT{0, Ui(20)}, POINT{-Ui(16), -Ui(18)}}) {
+                    send(WM_RBUTTONDOWN);
+                    send(WM_MOUSEMOVE, delta.x, delta.y);
+                    check(temporaryGroupRightTracking_ && !edgeCompareGestureTracking_ &&
+                        temporaryGroupGestureCandidate_ == RightMouseGestureCandidate::ContextMenu,
+                        L"short right-button movement preserves ordinary click and never previews Compare");
+                    send(WM_RBUTTONUP, delta.x, delta.y);
+                    check(!temporaryGroupRightTracking_ && contextMenu() && !contextPopupGestureLoopMode_,
+                        L"short right-button release opens the normal context menu");
+                    CloseContextPopup();
+                }
+                const int preview = Ui(24) + 1;
+                send(WM_RBUTTONDOWN);
+                send(WM_MOUSEMOVE, preview);
+                check(edgeCompareGestureTracking_ && !RightCompareGestureCommitReady(start.x + preview, start.y),
+                    L"rightward Compare preview starts just beyond click slop, below commit distance");
+                send(WM_RBUTTONUP, preview);
+                check(!edgeCompareGestureTracking_ && workspaceMode_ == WorkspaceMode::Normal &&
+                    !contextMenu(false), L"subthreshold Compare release cancels without opening the context menu");
+                send(WM_RBUTTONDOWN);
+                send(WM_MOUSEMOVE, -preview);
+                send(WM_MOUSEMOVE);
+                send(WM_RBUTTONUP);
+                check(!contextMenu(false), L"committed drag intent survives moving back into click slop");
+                for (const bool cancelWithEscape : {true, false}) {
+                    send(WM_RBUTTONDOWN);
+                    send(WM_MOUSEMOVE, preview);
+                    if (cancelWithEscape) key(hwnd_, VK_ESCAPE);
+                    else ReleaseCapture();
+                    check(!temporaryGroupRightTracking_ && !edgeCompareGestureTracking_ &&
+                        GetCapture() != hwnd_, L"Escape and capture loss retire right-gesture owner and preview");
+                    SendMessageW(hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(-1, -1));
+                    check(contextPopupWindow_ != nullptr, L"keyboard context menu remains available after gesture cancellation");
+                    CloseContextPopup();
+                    send(WM_RBUTTONUP, preview);
+                    check(!contextMenu(false), L"cancelled gesture mouse release cannot reopen the menu");
+                    send(WM_RBUTTONDOWN);
+                    send(WM_RBUTTONUP);
+                    check(contextMenu(), L"next ordinary right-click still opens a menu");
+                    CloseContextPopup();
+                }
+                send(WM_RBUTTONDOWN);
+                send(WM_MOUSEMOVE, 0, -Ui(58));
+                check(temporaryGroupGestureCandidate_ == RightMouseGestureCandidate::AddTemporaryGroup,
+                    L"the existing upward swipe still recognizes the selection basket");
+                key(hwnd_, VK_ESCAPE);
+                send(WM_RBUTTONUP, 0, -Ui(58));
+                check(!contextMenu(false), L"cancelled selection-basket swipe has no menu fallback");
+
+                const int loop = Ui(44);
+                send(WM_RBUTTONDOWN);
+                send(WM_MOUSEMOVE, loop);
+                send(WM_MOUSEMOVE, loop, loop);
+                send(WM_MOUSEMOVE, 0, loop);
+                send(WM_RBUTTONUP);
+                check(contextPopupWindow_ && contextPopupGestureLoopMode_ &&
+                    workspaceMode_ == WorkspaceMode::Normal,
+                    L"closed loop wins over its initial rightward Compare preview");
+                CloseContextPopup();
+
+                const RECT viewport = ImageViewportRect();
+                const int commit = std::max(Ui(77), static_cast<int>(
+                    std::lround((viewport.right - viewport.left) * 0.32)));
+                send(WM_RBUTTONDOWN);
+                send(WM_MOUSEMOVE, commit);
+                check(RightCompareGestureCommitReady(start.x + commit, start.y) &&
+                    workspaceMode_ == WorkspaceMode::Normal, L"Compare threshold arms a release-only commit");
+                send(WM_RBUTTONUP, commit);
+                check(workspaceMode_ == WorkspaceMode::Compare && !contextMenu(false),
+                    L"threshold release enters Compare with no second action");
+                ExitCompareWorkspace();
+            }
+            currentDpi_ = savedDpi;
+        }
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            settings_ = fasticc::AppSettings{};
+            settings_.uiAnimations = false;
+            settings_.shortcutRotateRight = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierAlt);
+            key(hwnd_, 'U', false, false, true);
+            key(hwnd_, 'U', false, false, true, true);
+            check(controlledInputActions_ == std::vector<std::wstring>{L"RotateRight"},
+                L"an Alt rotation binding admits one action and rejects native autorepeat");
+            controlledInputActions_.clear();
+            key(thumbnailSearchEdit_, 'U', false, false, true);
+            check(controlledInputActions_.empty(), L"rotation never crosses native text focus");
+            SetFocus(hwnd_);
+            settings_.shortcutZoomIn = fasticc::MakeShortcutBinding('Q');
+            key(hwnd_, VK_ADD);
+            key(hwnd_, 'Q');
+            key(hwnd_, 'Q', false, false, false, true);
+            check(controlledInputActions_ == std::vector<std::wstring>{L"Zoom", L"Zoom"},
+                L"rebound continuous zoom retires the old key and accepts autorepeat");
+            controlledInputActions_.clear();
+            const RECT canvas = ImageViewportRect();
+            const LPARAM position = MAKELPARAM((canvas.left + canvas.right) / 2, (canvas.top + canvas.bottom) / 2);
+            for (const WORD button : {WORD{XBUTTON1}, WORD{XBUTTON2}}) {
+                SendMessageW(hwnd_, WM_XBUTTONDOWN, MAKEWPARAM(0, button), position);
+                check(controlledInputActions_.empty(), L"side button press does not navigate");
+                SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, button), position);
+                SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, button), position);
+                check(controlledInputActions_ == std::vector<std::wstring>{L"Navigate"},
+                    L"matching side button release navigates exactly once");
+                controlledInputActions_.clear();
+            }
+            SendMessageW(hwnd_, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON1), position);
+            ReleaseCapture();
+            SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), position);
+            check(controlledInputActions_.empty(), L"side button capture loss retires pending navigation");
+            SetWorkspaceMode(WorkspaceMode::Compare);
+            key(hwnd_, 'U', false, false, true);
+            SendMessageW(hwnd_, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), position);
+            SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), position);
+            check(controlledInputActions_.empty(), L"Compare consumes rotation and side buttons without browse actions");
+            SetWorkspaceMode(WorkspaceMode::Normal);
         }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.

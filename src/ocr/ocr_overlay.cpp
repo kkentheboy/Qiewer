@@ -395,6 +395,8 @@ bool OcrOverlay::ShowResult(const std::wstring& text) {
     SetWindowPos(popup_, HWND_TOP, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     UpdateCornerArtwork();
+    RedrawWindow(popup_, nullptr, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     SetForegroundWindow(popup_);
     SetFocus(edit_);
     SendMessageW(edit_, EM_SETSEL, 0, 0);
@@ -1601,13 +1603,13 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
                     overlay->ScrollThumbTo(pointY - thumbHeight / 2);
                 }
                 overlay->UpdateScrollbarMetrics();
-                overlay->scrollbarDragging_ = true;
+                if (GetCapture() != hwnd) SetCapture(hwnd);
+                overlay->scrollbarDragging_ = GetCapture() == hwnd;
                 overlay->scrollbarHovered_ = true;
                 overlay->scrollbarDragOffsetY_ = std::clamp(
                     pointY - static_cast<int>(overlay->scrollbarThumbRect_.top), 0,
                     std::max(0, static_cast<int>(
                         overlay->scrollbarThumbRect_.bottom - overlay->scrollbarThumbRect_.top)));
-                SetCapture(hwnd);
                 overlay->InvalidateScrollbar();
             } else if (!overlay->pending_ && PtInRect(&overlay->copyButtonRect_, point)) {
                 overlay->copyButtonPressed_ = true;
@@ -1630,6 +1632,14 @@ LRESULT CALLBACK OcrOverlay::PopupWndProc(
             }
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            if (overlay->scrollbarDragging_) {
+                overlay->scrollbarDragging_ = false;
+                overlay->scrollbarHovered_ = false;
+                overlay->scrollbarDragOffsetY_ = 0;
+                overlay->InvalidateScrollbar();
+            }
+            return 0;
         case WM_LBUTTONUP: {
             const bool copyWasPressed = overlay->copyButtonPressed_;
             const bool searchWasPressed = overlay->searchButtonPressed_;

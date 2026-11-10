@@ -53,10 +53,10 @@ def click_format(hwnd: int) -> None:
             raise AssertionError("format-button pointer delivery failed")
 
 
-def next_image(hwnd: int) -> None:
+def press_key(hwnd: int, key: int) -> None:
     for message in (0x0100, 0x0101):
-        if not gui.user32.PostMessageW(hwnd, message, 0x27, 0):
-            raise AssertionError("navigation key delivery failed")
+        if not gui.user32.PostMessageW(hwnd, message, key, 0):
+            raise AssertionError("viewer key delivery failed")
 
 
 def main() -> int:
@@ -107,17 +107,17 @@ def main() -> int:
         a.close()  # The host that selected RAW exits first.
         wait_state(pb, hb, 30, lb)
         since = len(lb.read_text(encoding="utf-8", errors="replace"))
-        next_image(hb)
+        press_key(hb, 0x27)
         wait_state(pb, hb, 30, lb, str(rb / ("bravo" + raw.suffix)), since)
 
         pc, hc, lc, rc = open_view(c, "c", False)
         wait_state(pc, hc, 30, lc)
-        click_format(hb)
+        press_key(hb, ord("J"))
         wait_state(pb, hb, 25, lb)
         # C keeps its visible RAW, then follows the new JPG preference on navigation.
         wait_state(pc, hc, 26, lc)
         since = len(lc.read_text(encoding="utf-8", errors="replace"))
-        next_image(hc)
+        press_key(hc, 0x27)
         wait_state(pc, hc, 25, lc, str(rc / "bravo.jpg"), since)
         click_format(hc)
         wait_state(pc, hc, 30, lc)  # End the session on RAW, then prove reset below.
@@ -127,7 +127,7 @@ def main() -> int:
     with ExitStack() as d:
         pd, hd, ld, _ = open_view(d, "d", True)
         wait_state(pd, hd, 25, ld)
-    print("PASS: real pointer switch, RAW/JPG startup substitution, paired navigation, "
+    print("PASS: real pointer and J shortcut switches, RAW/JPG startup substitution, paired navigation, "
           "multi-host inheritance, originator exit, shared JPG switch, all-host exit reset")
     return 0
 

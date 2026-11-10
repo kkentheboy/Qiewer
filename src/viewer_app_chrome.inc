@@ -149,6 +149,7 @@
     bool ToolbarAutoHideEligible() const noexcept {
         return startupControlsVisible_ && (currentImage_ || IsCompareVisualMode() ||
             pdfRuntime_.DocumentActive() ||
+            advancedPreviewHost_.Browse2DActive() ||
             advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
             CurrentBrowseContentIsModel() ||

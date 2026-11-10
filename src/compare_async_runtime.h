@@ -37,7 +37,7 @@ public:
     bool RecordDeliveryFailure(
         std::size_t roleIndex,
         CompareAsyncLane lane,
-        const UiAsyncTicket& ticket);
+        UiAsyncTicket ticket);
     std::optional<UiAsyncTicket> TakeDeliveryFailure(
         std::size_t roleIndex,
         CompareAsyncLane lane);

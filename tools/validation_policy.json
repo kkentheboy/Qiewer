@@ -73,6 +73,10 @@
       "tests": ["tools/test_exr_behavior_contract.py"]
     },
     {
+      "paths": ["tools/test_b4_deferred_preview_2d.py"],
+      "tests": ["tools/test_b4_deferred_preview_2d.py"]
+    },
+    {
       "paths": ["tools/test_pr13_pdf_worker_contract.py"],
       "tests": ["tools/test_pr13_pdf_worker_contract.py"]
     },
@@ -83,6 +87,11 @@
     {
       "paths": ["tools/test_user_corpus_browse.py"],
       "reason": "Controlled browsing measurements require an interactive desktop and an explicit user corpus; Auto checks syntax only.",
+      "tests": []
+    },
+    {
+      "paths": ["tools/test_all_format_loading.py", "tools/test_stage3_resource_routes.py"],
+      "reason": "Controlled playback and file-drop regressions require an interactive desktop. Real-format checks also require an explicit sample. Auto checks syntax only.",
       "tests": []
     },
     {
@@ -99,7 +108,7 @@
     },
     {
       "paths": ["tools/test_running_image_panel_gui.py"],
-      "reason": "Manual two-process in-app preview regression requires an interactive desktop; Auto checks syntax only.",
+      "reason": "Controlled multi-window preview and Compare transfer tests require an interactive desktop; Auto checks syntax only.",
       "tests": []
     },
     {
@@ -207,12 +216,18 @@
     },
     {
       "paths": ["tools/test_stage3_production.py"],
-      "reason": "Controlled Viewer production and PDF cancellation/shutdown tests require an interactive desktop and an explicit PDF corpus; Auto checks syntax only. Run PDF caller, active shutdown and queued-open-close modes with the task corpus for behavior evidence.",
+      "reason": "Controlled Viewer and PDF queue recovery tests need an interactive desktop. Auto checks syntax. Run the relevant production modes with the task fixtures for behavior evidence.",
       "tests": []
     },
     {
       "paths": ["tools/test_other_path_production.py", "tools/thread_context_switch_pdh.py", "tools/test_progressive_draft_delivery.py"],
-      "tests": [{"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]}, {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]}]
+      "tests": [
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "44"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "45"]}
+      ]
     },
     {
       "paths": ["tools/run_validation.ps1", "tools/validation_policy.json", "tools/validation_scope.py", "tools/tests/test_validation_scope.py", "tools/tests/test_validation_policy.ps1"],

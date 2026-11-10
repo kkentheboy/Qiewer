@@ -64,6 +64,10 @@ state/source currentness stays with EditWorkspaceRuntime, while ViewerApp owns
 its copy request/mailbox. PDF page failed-post results and scalar terminals are
 consumed by ViewerApp's existing completion timer; only its UI thread invokes
 PdfSessionRuntime page completion and queued-page continuation.
+File-backed HDR clipboard and OCR jobs use those same request and identity
+owners. They request a static rendition and leave the browse pixels with
+`AdvancedPreviewHost`. ViewerApp's ordinary viewport owns fit, zoom and pan
+for static HDR, and PreviewCore receives the destination rectangle for display.
 
 Full Editor and QuickOverlay keep the same EditWorkspaceRuntime source and
 DocumentSession until the existing workspace exit completes. OperationGate
@@ -77,6 +81,8 @@ request id, source HWND/PID and file identity; panel generation/current-self
 checks admit results. Pixels never enter the ordinary thumbnail/source caches,
 so unsaved peer pixels cannot replace the disk-image authority. Device loss
 releases peer GPU resources and reconstructs them from the retained row pixels.
+An HDR self card also keeps a bounded row rendition sampled from the
+identity-matched PreviewCore payload.
 
 ViewerApp performs rendering/transactions and owns transport mailboxes; neither
 the mailbox nor `FileCommitTransaction` becomes a generation or save authority.

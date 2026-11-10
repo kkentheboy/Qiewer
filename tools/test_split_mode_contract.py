@@ -38,6 +38,18 @@ need('editorToolCropButton_ = CreateOwnerButton(L"裁剪"' in main,
      "裁剪 is missing from the independent 编辑 workspace")
 need("WorkspaceMode::Split" in main and '#include "split_ui.inc"' in main,
      "Split workspace/UI integration is missing")
+enter_split = section(ui, "void EnterSplitMode()", "void HandleSplitReady(")
+split_source_admission = section(ui, "bool SplitSourceHasVerifiablePixelDimensions(", "void EnterSplitMode()")
+need('HasExtension(CurrentSourcePath(), {L".svg"})' in split_source_admission and
+     "Windows Shell 栅格预览" in split_source_admission and
+     "无法核实原矢量的像素尺寸" in split_source_admission and
+     "SplitSourceHasVerifiablePixelDimensions(&sourceReason)" in enter_split and
+     enter_split.index("SplitSourceHasVerifiablePixelDimensions(&sourceReason)") < enter_split.index("SetWorkspaceMode(WorkspaceMode::Split)"),
+     "SVG Split admission must refuse Shell raster pixels whose vector source dimensions are unverified")
+operation_available = section(main, "bool OperationAvailable(UINT id", "const wchar_t* OperationHelpText(")
+split_admission_case = section(operation_available, "case kOperationSplit:", "case kOperationCompress:")
+need("SplitSourceHasVerifiablePixelDimensions(&sourceReason)" in split_admission_case,
+     "Split operation menu must expose the same SVG source-dimension refusal")
 for source in ("src/split_detector.cpp", "src/split_session.cpp", "src/split_ui.inc"):
     need(source in cmake, f"CMake target missing {source}")
 

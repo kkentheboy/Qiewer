@@ -270,7 +270,7 @@ int main() {
         qiewer::integration::BrowseRoute::QiewerRaster);
     assert(!qiewer::integration::ShouldRunSequenceDetection(L"logo.SVG"));
     assert(qiewer::integration::ShouldRunSequenceDetection(L"layout.PSD"));
-    assert(qiewer::integration::ShouldRunSequenceDetection(L"illustration.AI"));
+    assert(!qiewer::integration::ShouldRunSequenceDetection(L"illustration.AI"));
     TestBrowse2DCpuPayloadBasics();
     TestLoaderMetricsAndDecodeBrowse2D();
     TestRetainedCacheBudgetAndEviction();

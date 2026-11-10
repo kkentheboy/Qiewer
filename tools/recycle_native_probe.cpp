@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <shobjidl_core.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 
 #include "../src/file_commit_transaction.h"
 #include "../src/file_identity.h"
@@ -687,44 +688,64 @@ int RunHold(const std::wstring& fixtureArgument) {
         : 0;
 }
 
-bool ValidReturnedIdList(const std::vector<unsigned char>& bytes) {
-    std::size_t offset = 0u;
-    while (offset + sizeof(USHORT) <= bytes.size()) {
-        USHORT length = 0u;
-        std::memcpy(&length, bytes.data() + offset, sizeof(length));
-        if (length == 0u) return offset + sizeof(length) == bytes.size();
-        if (length < sizeof(length) || length > bytes.size() - offset) return false;
-        offset += length;
+HRESULT RestoreReturnedItem(const std::wstring& recyclePath, const std::wstring& originalPath,
+    const fasticc::FileIdentityRecord& expected) {
+    if (!IsRegularFile(recyclePath) || !fasticc::SameFileIdentityIgnoringChangeTime(
+            expected, fasticc::QueryFileIdentity(recyclePath, false))) {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
-    return false;
-}
 
-HRESULT RestoreReturnedItem(const std::vector<unsigned char>& bytes) {
-    // Only the exact PIDL returned by this invocation's PostDeleteItem is
-    // eligible. No enumeration of the user's Recycle Bin is performed.
-    if (!ValidReturnedIdList(bytes)) return E_INVALIDARG;
-    const auto* absolute = reinterpret_cast<PCIDLIST_ABSOLUTE>(bytes.data());
-    IShellFolder* parent = nullptr;
-    PCUITEMID_CHILD child = nullptr;
-    HRESULT hr = SHBindToParent(absolute, IID_PPV_ARGS(&parent), &child);
+    // PostDeleteItem can return a filesystem item. Its folder menu has no
+    // Restore verb. Parse the exact, identity-verified path through the virtual
+    // Recycle Bin folder so Windows supplies its own undelete command.
+    PIDLIST_ABSOLUTE binId = nullptr;
+    HRESULT hr = SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0u, nullptr, &binId);
+    const std::unique_ptr<void, decltype(&CoTaskMemFree)> binIdOwner(binId, CoTaskMemFree);
     if (FAILED(hr)) return hr;
-    IContextMenu* context = nullptr;
-    hr = parent->GetUIObjectOf(nullptr, 1u, &child, IID_IContextMenu, nullptr,
-        reinterpret_cast<void**>(&context));
-    parent->Release();
+    Microsoft::WRL::ComPtr<IShellFolder> bin;
+    hr = SHBindToObject(nullptr, binId, nullptr, IID_PPV_ARGS(&bin));
+    if (FAILED(hr)) return hr;
+    std::wstring parsingName = recyclePath;
+    PIDLIST_RELATIVE relative = nullptr;
+    hr = bin->ParseDisplayName(nullptr, nullptr, parsingName.data(), nullptr, &relative, nullptr);
+    const std::unique_ptr<void, decltype(&CoTaskMemFree)> relativeOwner(relative, CoTaskMemFree);
+    if (FAILED(hr) || !relative) return FAILED(hr) ? hr : E_INVALIDARG;
+    const auto* child = ILFindLastID(relative);
+    if (!child || child->mkid.cb == 0u ||
+        static_cast<const void*>(child) != static_cast<const void*>(relative)) return E_INVALIDARG;
+
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    hr = SHCreateItemWithParent(binId, bin.Get(), child, IID_PPV_ARGS(&item));
+    if (FAILED(hr)) return hr;
+    const auto matchesName = [&](SIGDN nameKind, const std::wstring& path) {
+        PWSTR value = nullptr;
+        const HRESULT nameHr = item->GetDisplayName(nameKind, &value);
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> valueOwner(value, CoTaskMemFree);
+        return SUCCEEDED(nameHr) && value && SamePath(value, path);
+    };
+    if (!matchesName(SIGDN_FILESYSPATH, recyclePath) ||
+        !matchesName(SIGDN_NORMALDISPLAY, originalPath)) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+
+    Microsoft::WRL::ComPtr<IContextMenu> context;
+    hr = bin->GetUIObjectOf(nullptr, 1u, &child, IID_IContextMenu, nullptr,
+        reinterpret_cast<void**>(context.GetAddressOf()));
     if (FAILED(hr) || !context) return FAILED(hr) ? hr : E_NOINTERFACE;
     HMENU menu = CreatePopupMenu();
-    if (!menu) { context->Release(); return HRESULT_FROM_WIN32(GetLastError()); }
+    if (!menu) return HRESULT_FROM_WIN32(GetLastError());
     hr = context->QueryContextMenu(menu, 0u, 1u, 0x1000u, CMF_NORMAL);
     UINT restoreOffset = 0u;
     bool found = false;
     if (SUCCEEDED(hr)) {
         const UINT count = LOWORD(hr);
         for (UINT offset = 0u; offset < count; ++offset) {
-            char verb[256]{};
-            if (SUCCEEDED(context->GetCommandString(offset, GCS_VERBA, nullptr,
-                    verb, static_cast<UINT>(std::size(verb)))) &&
-                std::strcmp(verb, "undelete") == 0) {
+            wchar_t wideVerb[256]{};
+            char ansiVerb[256]{};
+            const bool wideMatch = SUCCEEDED(context->GetCommandString(offset, GCS_VERBW, nullptr,
+                reinterpret_cast<char*>(wideVerb), static_cast<UINT>(std::size(wideVerb)))) &&
+                std::wcscmp(wideVerb, L"undelete") == 0;
+            if (wideMatch || (SUCCEEDED(context->GetCommandString(offset, GCS_VERBA, nullptr,
+                    ansiVerb, static_cast<UINT>(std::size(ansiVerb)))) &&
+                std::strcmp(ansiVerb, "undelete") == 0)) {
                 restoreOffset = offset;
                 found = true;
                 break;
@@ -734,6 +755,16 @@ HRESULT RestoreReturnedItem(const std::vector<unsigned char>& bytes) {
     }
     DestroyMenu(menu);
     if (found) {
+        if (!fasticc::SameFileIdentityIgnoringChangeTime(
+                expected, fasticc::QueryFileIdentity(recyclePath, false))) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        if (GetFileAttributesW(originalPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        }
+        const DWORD originalError = GetLastError();
+        if (originalError != ERROR_FILE_NOT_FOUND && originalError != ERROR_PATH_NOT_FOUND)
+            return HRESULT_FROM_WIN32(originalError);
         CMINVOKECOMMANDINFOEX invoke{};
         invoke.cbSize = sizeof(invoke);
         invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI;
@@ -742,7 +773,6 @@ HRESULT RestoreReturnedItem(const std::vector<unsigned char>& bytes) {
         invoke.nShow = SW_HIDE;
         hr = context->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
     }
-    context->Release();
     return hr;
 }
 
@@ -773,7 +803,7 @@ int RunNativeRoundtrip() {
 
     std::wstring fixture;
     std::wstring error;
-    if (!ValidateFixturePath(root, std::wstring{}, fixture, error)) {
+    if (!ValidateFixturePath(root, kFixtureRelativePath, fixture, error)) {
         std::wcerr << error << L"\n";
         return kUsageError;
     }
@@ -843,7 +873,7 @@ int RunNativeRoundtrip() {
         std::wcout << L"native_restore_com=" << FormatHresult(com) << L"\n";
         return kExecutionError;
     }
-    const HRESULT restore = RestoreReturnedItem(result.nativeRecycleItemIdList);
+    const HRESULT restore = RestoreReturnedItem(result.nativeRecycleFilePath, paths.copy, expected);
     CoUninitialize();
     std::wcout << L"native_restore_hr=" << FormatHresult(restore) << L"\n";
     if (FAILED(restore)) {

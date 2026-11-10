@@ -164,6 +164,7 @@ public:
                 const std::wstring& currentPath);
 
     void LeaveAdvanced(bool clearContent = true);
+    bool RestoreHdrBrowse2D();
     void ClearForNavigation();
     void RetireGpuPipeline() noexcept { renderer_.RetireGpuPipeline(); }
     bool ChangeShape(PreviewShape shape, std::wstring& error);
@@ -187,6 +188,9 @@ public:
     // 360 presentation without decoding/uploading the same image a second time.
     bool PromoteBrowse2DToHdr360();
     bool FocusAtScreen(int x, int y) { return renderer_.FocusAtScreen(x, y); }
+    bool SetBrowse2DPresentationRect(const RECT& rect) {
+        return Browse2DActive() && renderer_.SetImage2DPresentationRect(rect);
+    }
     void Render() { renderer_.Render(); }
     void DrawExternalFrame() { renderer_.Render(false); }
     void PresentExternalFrame() { renderer_.PresentExternalFrame(); }
@@ -204,6 +208,7 @@ private:
     static bool SamePath(const std::wstring& a, const std::wstring& b);
 
     D3D11PreviewRenderer renderer_;
+    D3D11PreviewRenderer::FlatImagePresentation hdrBrowseBeforeObservation_;
     AdvancedPreviewMode activeMode_ = AdvancedPreviewMode::None;
     PreviewShape shape_ = PreviewShape::Sphere;
     SessionPresentation presentation_ = SessionPresentation::None;

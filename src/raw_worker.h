@@ -64,6 +64,8 @@ RawWorkerResult DecodeRawFullIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
     const std::function<bool()>& shouldCancel = {});
+std::wstring ReadRawShootingMetadataIsolated(
+    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel = {});
 bool ClearRawPreviewCache();
 
 }  // namespace fasticc

@@ -5,6 +5,7 @@
 #include "raw_core/raw_core_libraw_adapter.h"
 #include "raw_orientation.h"
 #include "raw_white_balance.h"
+#include "shooting_metadata.h"
 #pragma warning(push)
 // The shipped LibRaw SDK exposes C++ stream helper classes marked dllexport.
 // Qiewer dynamically loads its C ABI and only needs libraw_data_t here for
@@ -43,6 +44,7 @@ namespace {
 
 constexpr std::size_t kMaximumPreviewBytes = 128u * 1024u * 1024u;
 constexpr std::size_t kMaximumFullRawBytes = 768u * 1024u * 1024u;
+constexpr std::size_t kMaximumShootingMetadataBytes = 4096u;
 constexpr std::size_t kFastHeadBytes = 48u * 1024u * 1024u;
 constexpr std::size_t kFastTailBytes = 16u * 1024u * 1024u;
 
@@ -1122,6 +1124,23 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     return DecodeLibRawToFile(source, outputPath, LibRawRenderProfile::Full);
 }
 
+bool ReadLibRawShootingMetadataToFile(const std::wstring& source, const std::wstring& outputPath) {
+    LibRawApi api;
+    if (!api.Load()) return false;
+    std::unique_ptr<LibRawDataOpaque, LibRawApi::CloseFn> raw(api.init(0u), api.close);
+    if (!raw || api.openWFile(raw.get(), source.c_str()) != 0) return false;
+    const auto text = [](const auto& field) {
+        return ShootingMetadataText(std::string_view(field, strnlen_s(field, std::size(field))));
+    };
+    const auto& fields = raw->other;
+    const ShootingMetadata info{
+        ShootingCameraName(text(raw->idata.make), text(raw->idata.model)),
+        text(raw->lens.Lens), fields.focal_len, fields.aperture, fields.shutter, fields.iso_speed};
+    const auto display = FormatShootingMetadata(info);
+    return WriteBytes(outputPath, reinterpret_cast<const BYTE*>(display.data()),
+        display.size() * sizeof(wchar_t));
+}
+
 HRESULT DecodeLibRawColorDraftToFile(const std::wstring& source, const std::wstring& outputPath) {
     return DecodeLibRawToFile(source, outputPath, LibRawRenderProfile::BoundedColorDraft);
 }
@@ -1277,6 +1296,7 @@ bool IsRawWorkerInvocation(int argc, wchar_t** argv) {
     if (!argv || argc < 4) return false;
     return wcscmp(argv[1], L"--raw-worker") == 0 ||
         wcscmp(argv[1], L"--raw-worker-draft") == 0 ||
+        wcscmp(argv[1], L"--raw-worker-metadata") == 0 ||
         wcscmp(argv[1], L"--raw-worker-full") == 0;
 }
 
@@ -1284,13 +1304,14 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     if (!IsRawWorkerInvocation(argc, argv)) return 2;
     const bool fullResolution = wcscmp(argv[1], L"--raw-worker-full") == 0;
     const bool colorDraft = wcscmp(argv[1], L"--raw-worker-draft") == 0;
+    const bool metadata = wcscmp(argv[1], L"--raw-worker-metadata") == 0;
     const std::wstring source = argv[2];
     const std::wstring output = argv[3];
     const bool allowShell = !fullResolution && argc >= 5 && wcstol(argv[4], nullptr, 10) != 0;
     const UINT edge = !fullResolution && argc >= 6
         ? static_cast<UINT>(std::max<long>(512, wcstol(argv[5], nullptr, 10)))
         : 2048u;
-    const DWORD parentPid = (fullResolution || colorDraft)
+    const DWORD parentPid = (fullResolution || colorDraft || metadata)
         ? (argc >= 5 ? static_cast<DWORD>(wcstoul(argv[4], nullptr, 10)) : 0u)
         : (argc >= 7 ? static_cast<DWORD>(wcstoul(argv[6], nullptr, 10)) : 0u);
 
@@ -1360,7 +1381,9 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     };
     bool ok = false;
     HRESULT fullResolutionHr = E_FAIL;
-    if (fullResolution) {
+    if (metadata) {
+        ok = ReadLibRawShootingMetadataToFile(source, output);
+    } else if (fullResolution) {
         // LibRaw ships with Qiewer and is the primary full-resolution RAW path.
         // WIC remains only a secondary fallback for unusual vendor codecs.
         fullResolutionHr = decodeFullRaster();
@@ -1587,10 +1610,12 @@ RawWorkerResult DecodeRawPreviewIsolated(
     return result;
 }
 
+enum class LibRawWorkerRequest { Full, Draft, ShootingMetadata };
+
 RawWorkerResult DecodeRawLibRawIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
-    bool boundedColorDraft,
+    LibRawWorkerRequest request,
     const std::function<bool()>& shouldCancel) {
     RawWorkerResult result;
     if (shouldCancel && shouldCancel()) {
@@ -1602,8 +1627,11 @@ RawWorkerResult DecodeRawLibRawIsolated(
     const std::wstring output = TemporaryPreviewPath();
     if (executable.empty() || output.empty()) return result;
 
+    const bool boundedColorDraft = request == LibRawWorkerRequest::Draft;
+    const bool metadata = request == LibRawWorkerRequest::ShootingMetadata;
     std::wstring command = QuoteArgument(executable) +
-        (boundedColorDraft ? L" --raw-worker-draft " : L" --raw-worker-full ") +
+        (metadata ? L" --raw-worker-metadata " :
+            boundedColorDraft ? L" --raw-worker-draft " : L" --raw-worker-full ") +
         QuoteArgument(sourcePath) + L" " + QuoteArgument(output) + L" " +
         std::to_wstring(GetCurrentProcessId());
     std::vector<wchar_t> mutableCommand(command.begin(), command.end());
@@ -1632,7 +1660,7 @@ RawWorkerResult DecodeRawLibRawIsolated(
         // because LibRaw produces a half-size sensor development. Full RAW
         // retains its existing ceiling and quality path.
         limits.ProcessMemoryLimit = static_cast<SIZE_T>(
-            (boundedColorDraft ? 1024ull : 2048ull) * 1024ull * 1024ull);
+            (metadata ? 256ull : boundedColorDraft ? 1024ull : 2048ull) * 1024ull * 1024ull);
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                 &limits, sizeof(limits)) ||
             !AssignProcessToJobObject(job, process.hProcess)) {
@@ -1669,9 +1697,8 @@ RawWorkerResult DecodeRawLibRawIsolated(
     if (!result.cancelled && !result.timedOut && wait == WAIT_OBJECT_0) {
         DWORD exitCode = 3u;
         GetExitCodeProcess(process.hProcess, &exitCode);
-        const std::uintmax_t maximumOutputBytes = boundedColorDraft
-            ? kMaximumPreviewBytes
-            : kMaximumFullRawBytes;
+        const std::uintmax_t maximumOutputBytes = metadata ? kMaximumShootingMetadataBytes :
+            boundedColorDraft ? kMaximumPreviewBytes : kMaximumFullRawBytes;
         if (exitCode == 0u && ReadFileLimited(output, result.encodedPreview, maximumOutputBytes)) {
             result.result = S_OK;
         } else if (exitCode == 10u) {
@@ -1697,14 +1724,25 @@ RawWorkerResult DecodeRawColorDraftIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
     const std::function<bool()>& shouldCancel) {
-    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, true, shouldCancel);
+    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, LibRawWorkerRequest::Draft, shouldCancel);
 }
 
 RawWorkerResult DecodeRawFullIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
     const std::function<bool()>& shouldCancel) {
-    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, false, shouldCancel);
+    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, LibRawWorkerRequest::Full, shouldCancel);
+}
+
+std::wstring ReadRawShootingMetadataIsolated(
+    const std::wstring& sourcePath, const std::function<bool()>& shouldCancel) {
+    const auto result = DecodeRawLibRawIsolated(
+        sourcePath, 4000, LibRawWorkerRequest::ShootingMetadata, shouldCancel);
+    const auto& bytes = result.encodedPreview;
+    if (FAILED(result.result) || bytes.empty() || bytes.size() % sizeof(wchar_t) != 0u) return {};
+    std::wstring text(bytes.size() / sizeof(wchar_t), L'\0');
+    std::memcpy(text.data(), bytes.data(), bytes.size());
+    return text;
 }
 
 bool ClearRawPreviewCache() {

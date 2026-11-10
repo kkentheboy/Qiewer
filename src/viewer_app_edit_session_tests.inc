@@ -1664,7 +1664,15 @@
             }
             check(RecordSuccessfulRecycle(*completed, closeSource, receipt),
                 L"successful recycle records physical effect separately from close proof");
+            const auto originalUndoShortcut = settings_.shortcutUndo;
+            settings_.shortcutUndo = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierCtrl);
+            completed->deletingCurrentNormalPhoto = true;  // The view is already on a different source.
             HandleDeletePhotoReady(completed.release());
+            settings_.shortcutUndo = originalUndoShortcut;
+            check(toastText_.find(L"original.bin") != std::wstring::npos &&
+                toastText_.find(L"Ctrl+U") != std::wstring::npos &&
+                deleteVisualState_ != DeleteVisualState::AwaitingReplacement,
+                L"late delete receipt reports its own file and rebound Undo without replacing the current view");
             check(!deletedAssetUndoStack_.empty() &&
                 deletedAssetUndoStack_.back().sessionUndoOnly == (variant != 4),
                 L"only identity-proven delivered recycle accepts session close cleanup");
@@ -2535,6 +2543,30 @@
             DrainRestorePreviewCompletions();
             return !editWorkspaceRuntime_.RestoreRequestActive();
         };
+        const auto closeThumbnailWallOverCurrentCanvas = [&]() {
+            const auto image = currentImage_;
+            const bool wasDirty = dirty_;
+            const auto generation = imageLoad_.CurrentGeneration();
+            const bool animations = settings_.uiAnimations;
+            settings_.uiAnimations = false;
+            HandleKey('F');
+            const bool opened = normalThumbnailBrowserState_.visible &&
+                !normalThumbnailBrowserState_.closing;
+            if (opened) HandleKey('F');
+            const bool returnedToCanvas = opened && !ThumbnailInputActive() &&
+                currentImage_ == image && dirty_ == wasDirty && imageLoad_.CurrentGeneration() == generation;
+            if (ThumbnailInputActive()) {
+                normalThumbnailBrowserState_.Reset(true);
+                UpdateToolbarState();
+            }
+            settings_.uiAnimations = animations;
+            return returnedToCanvas;
+        };
+        const auto editedCanvasClosesThumbnailWall = [&](const std::shared_ptr<DecodedImage>& previous) {
+            return waitRestoreIdleForEditTest(10000u) && currentImage_ && currentImage_ != previous &&
+                currentImage_->editPreview && bitmap_ && !currentImageMatchesSource_ &&
+                closeThumbnailWallOverCurrentCanvas();
+        };
 
         // Each card reset must stay within its visible parameter group.
         SelectEditTool(fasticc::EditTool::ColorAdjustment);
@@ -2550,7 +2582,11 @@
         groupedColorSession.State().color.saturation = 35.0f;
         groupedColorSession.State().color.vibrance = 42.0f;
         groupedColorSession.Checkpoint(L"card reset test setup");
-        const auto groupedColorState = groupedColorSession.State();
+        const auto groupedColorState = CurrentEditSessionState();
+        RefreshEditSessionPreview();
+        HandleKey('F');
+        check(editWorkspaceRuntime_.Active() && !ThumbnailInputActive(),
+            L"Full Color Adjustment keeps F inside the editor while its preview is pending");
 
         // Use the shared layout's actual header hit rectangle, then send the
         // same double-click message handled by the production window procedure.
@@ -2688,6 +2724,9 @@
                 L"optimization-card reset keeps legacy .8/1/1 values and intent values identical");
             check(waitRestoreIdleForEditTest(10000u),
                 L"optimization-card reset settles its Restore preview before Mask selection");
+            HandleKey('F');
+            check(editWorkspaceRuntime_.Active() && !ThumbnailInputActive(),
+                L"Restore-backed Auto Optimize keeps F inside the editor after rendering");
 
             SelectEditTool(fasticc::EditTool::Annotation);
             const auto optimizedAnnotationState = CurrentEditSessionState();
@@ -2787,6 +2826,7 @@
 
             const std::size_t maskOperationsBefore = CurrentEditSessionState().mask.chromaOperations.size();
             const auto maskCommitNodeBefore = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_CHROMA_COMPLETION_POST", L"1");
             if (maskReady) StartChromaPreview(0u, 0u, false, true, true);
             bool maskCommitted = false;
             const ULONGLONG chromaDeadline = GetTickCount64() + 15000u;
@@ -2801,12 +2841,13 @@
                 Sleep(5u);
             }
             editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_CHROMA_COMPLETION_POST", nullptr);
             pumpEditorMessages();
             DrainRestorePreviewCompletions();
             check(maskCommitted && chromaSessionChanged_ &&
                 CurrentEditSessionState().mask.chromaOperations.size() == maskOperationsBefore + 1u &&
                 editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != maskCommitNodeBefore && dirty_,
-                L"actual Mask StartChromaPreview commit reaches DocumentSession through the worker message");
+                L"actual Mask StartChromaPreview commit reaches DocumentSession through owner timer after failed post");
         }
 
         // Undo the temporary branch through the production handler, cancel and
@@ -2850,6 +2891,7 @@
         // canonicalize to the original state and become clean again.
         const std::size_t initialHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         const auto beforeFlipContentRevision = contentMutationRevision_;
+        const auto beforeFlipImage = currentImage_;
         FlipCurrent(true);
         check(contentMutationRevision_ > beforeFlipContentRevision,
             L"quick flip invalidates older native/source results");
@@ -2858,12 +2900,43 @@
             L"quick flip creates DocumentSession from direct handler");
         check(editWorkspaceRuntime_.Session().CurrentHistoryIndex() > initialHistory,
             L"quick flip checkpoints through production handler");
-        check(currentImage_ != nullptr, L"quick flip renders a preview");
+        const bool flipPreviewReady = waitRestoreIdleForEditTest(3000u) && currentImage_ &&
+            currentImage_ != beforeFlipImage && currentImage_->editPreview && bitmap_;
+        check(flipPreviewReady, L"quick flip renders a preview");
+        check(flipPreviewReady && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close retains the quick flip canvas");
         FlipCurrent(true);
         check(editWorkspaceRuntime_.Session().State().crop.IsIdentity(),
             L"two horizontal flips restore crop identity");
         check(!editWorkspaceRuntime_.Session().HasUnsavedChanges() && !dirty_,
             L"two horizontal flips restore saved state");
+
+        const auto beforeVerticalFlip = currentImage_;
+        controlledRestoreDelayMs_.store(80u);
+        FlipCurrent(false);
+        check(editWorkspaceRuntime_.RestoreRequestActive() && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close hands back the last canvas while a flip preview is in flight");
+        controlledRestoreDelayMs_.store(0u);
+        check(CurrentEditSessionState().crop.flipVertical && dirty_ &&
+            editedCanvasClosesThumbnailWall(beforeVerticalFlip),
+            L"thumbnail close retains the vertical flip canvas");
+        UndoEditSessionState();
+        RedoEditSessionState();
+        check(CurrentEditSessionState().crop.flipVertical && dirty_ &&
+            waitRestoreIdleForEditTest(10000u) && currentImage_ &&
+            currentImage_->editPreview && bitmap_ && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close retains a redone Session canvas");
+        UndoEditSessionState();
+        check(waitRestoreIdleForEditTest(10000u) && !dirty_,
+            L"vertical flip regression returns to the clean Session state");
+        const auto beforeRotation = currentImage_;
+        RotateCurrent(true);
+        check(CurrentEditSessionState().crop.quarterTurns == 1 && dirty_ &&
+            editedCanvasClosesThumbnailWall(beforeRotation),
+            L"thumbnail close retains the unsaved Session rotation canvas");
+        UndoEditSessionState();
+        check(!dirty_ && CurrentEditSessionState().crop.IsIdentity(),
+            L"rotation regression returns to the clean Session state");
 
         // Existing crop geometry must survive an inverse pair.  Undo/Redo are
         // exercised through the ViewerApp session handlers, not by mutating a
@@ -2907,13 +2980,58 @@
         check(HistoryEquivalent(blockedInvertState, editWorkspaceRuntime_.Session().State()),
             L"quick invert obeys the existing mutation gate during clipboard replacement");
         const auto beforeInvertContentRevision = contentMutationRevision_;
+        const auto beforeInvertImage = currentImage_;
         InvertCurrentImage();
         check(contentMutationRevision_ > beforeInvertContentRevision,
             L"quick invert invalidates older native/source results");
-        const auto stateAfterFirstInvert = editWorkspaceRuntime_.Session().State();
+        const auto stateAfterFirstInvert = CurrentEditSessionState();
         check(stateAfterFirstInvert.color.invert && dirty_ &&
             editWorkspaceRuntime_.Session().HasUnsavedChanges(),
             L"quick invert writes Session color state");
+        const bool invertedPreviewReady = waitRestoreIdleForEditTest(3000u) &&
+            currentImage_ && currentImage_ != beforeInvertImage && bitmap_ && !currentImageMatchesSource_;
+        check(invertedPreviewReady, L"quick invert publishes a drawable in-memory preview");
+        if (invertedPreviewReady) {
+            const bool animationsBeforeWall = settings_.uiAnimations;
+            const auto invertedImage = currentImage_;
+            const auto loadGeneration = imageLoad_.CurrentGeneration();
+            for (const bool animate : {false, true}) {
+                settings_.uiAnimations = animate;
+                HandleKey('F');
+                check(normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing,
+                    L"F opens the thumbnail wall over a quick edit");
+                HandleKey(animate ? VK_ESCAPE : 'F');
+                if (animate) {
+                    check(normalThumbnailBrowserState_.closing &&
+                        normalThumbnailBrowserState_.transitionUsesCommittedBitmap,
+                        L"animated close uses the inverted canvas instead of a thumbnail proxy");
+                    auto displayedIdentity = displayedSourceIdentity_;
+                    ++displayedSourceIdentity_.fileSize;
+                    check(!NormalThumbnailBrowserSelectedContentReady(),
+                        L"an edit of a different source version cannot finish the close");
+                    displayedSourceIdentity_ = displayedIdentity;
+                }
+                const ULONGLONG deadline = GetTickCount64() + 2000u;
+                while (ThumbnailInputActive() && GetTickCount64() < deadline) {
+                    pumpEditorMessages();
+                    // An inactive test window can suspend its animation ticker.
+                    // Run the same feedback handler once the duration has elapsed.
+                    if (animate && ThumbnailInputActive() && !NormalThumbnailBrowserTransitionAnimating()) {
+                        AdvanceUiFeedbackFrame(GetTickCount64());
+                    }
+                    Sleep(5u);
+                }
+                check(!ThumbnailInputActive() && !normalThumbnailBrowserState_.closing &&
+                    currentImage_ == invertedImage && dirty_ &&
+                    imageLoad_.CurrentGeneration() == loadGeneration,
+                    L"thumbnail close returns input to the same edited canvas without reloading");
+                if (ThumbnailInputActive()) {
+                    normalThumbnailBrowserState_.Reset(true);
+                    UpdateToolbarState();
+                }
+            }
+            settings_.uiAnimations = animationsBeforeWall;
+        }
         // Reproduce the full-size path from a real file while a proxy is the
         // visible image. The production loader must decode the captured file
         // object, then preparation must replay the legacy adapter and the
@@ -3051,6 +3169,20 @@
             BuildOcrImageCacheKey(sourcePath, ocrImageGeneration, false, 0u, legacyRecipeOcrV1) !=
                 BuildOcrImageCacheKey(sourcePath, ocrImageGeneration, false, 0u, legacyRecipeOcrV2),
             L"real small supported raster bypasses edits only when neither Session nor Recipe is active");
+        for (const auto effect : {fasticc::RedactEffectKind::Mosaic, fasticc::RedactEffectKind::Blur}) {
+            const auto beforeRedact = currentImage_;
+            EnterRedactMode();
+            SetEditorAnnotationEffect(effect);
+            redactGesturePoints_ = {{0.45f, 0.45f}};
+            ApplyCurrentRedactGesture();
+            ConfirmRedactMode();
+            const bool applied = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != redactBaselineNode;
+            check(applied && !IsRedactMode() && editedCanvasClosesThumbnailWall(beforeRedact),
+                effect == fasticc::RedactEffectKind::Mosaic
+                    ? L"thumbnail close retains the Mosaic brush canvas"
+                    : L"thumbnail close retains the Blur brush canvas");
+            if (applied) UndoEditSessionState();
+        }
         EnterRedactMode();
         check(IsRedactMode() && redactSessionUsesDocument_,
             L"quick redact enters shared DocumentSession");
@@ -3113,6 +3245,10 @@
         check(!IsRedactMode() && !CurrentEditSessionState().annotation.Empty() && dirty_ &&
             IsOcrEditInputSnapshotCurrent(ocrAfterRedact, sourcePath),
             L"confirmed redaction remains the current OCR input without saving the Session");
+        check(waitRestoreIdleForEditTest(10000u) && currentImage_ && currentImage_->editPreview &&
+            ocrAfterRedactImage && currentImage_->srgbPixels == ocrAfterRedactImage->srgbPixels &&
+            bitmap_ && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close retains the confirmed Redact canvas");
 
         // Drive the real OCR preparation path for the just-confirmed Session,
         // but take its prepared message before HandleOcrPrepared can start the
@@ -3128,7 +3264,7 @@
             MSG priorPreparedMessage{};
             while (PeekMessageW(&priorPreparedMessage, hwnd_, kMessageOcrPrepared,
                     kMessageOcrPrepared, PM_REMOVE)) {
-                HandleOcrPrepared(reinterpret_cast<OcrPrepareAsyncResult*>(priorPreparedMessage.lParam));
+                HandleOcrPrepared(ocrPrepareMailbox_.Take(static_cast<std::uintptr_t>(priorPreparedMessage.lParam)).release());
             }
             settings_.ocrEngine = 0;
             {
@@ -3162,7 +3298,7 @@
                 MSG preparedMessage{};
                 while (PeekMessageW(&preparedMessage, hwnd_, kMessageOcrPrepared,
                         kMessageOcrPrepared, PM_REMOVE)) {
-                    auto* payload = reinterpret_cast<OcrPrepareAsyncResult*>(preparedMessage.lParam);
+                    auto* payload = ocrPrepareMailbox_.Take(static_cast<std::uintptr_t>(preparedMessage.lParam)).release();
                     if (!payload) continue;
                     if (payload->generation == productionOcrGeneration) {
                         if (!preparedResult) preparedResult = payload;
@@ -3291,7 +3427,7 @@
             MSG latePreparedMessage{};
             while (PeekMessageW(&latePreparedMessage, hwnd_, kMessageOcrPrepared,
                     kMessageOcrPrepared, PM_REMOVE)) {
-                auto* payload = reinterpret_cast<OcrPrepareAsyncResult*>(latePreparedMessage.lParam);
+                auto* payload = ocrPrepareMailbox_.Take(static_cast<std::uintptr_t>(latePreparedMessage.lParam)).release();
                 if (payload && payload->generation == productionOcrGeneration &&
                     !payload->requestImagePath.empty()) {
                     if (preparedRequestPath.empty()) preparedRequestPath = payload->requestImagePath;
@@ -3422,8 +3558,12 @@
             replay->srgbPixels == expectedChroma->srgbPixels,
             L"production Chroma handler preserves exact crop-space RGB/alpha pixels");
         FinishChromaMode();
-        check(!IsChromaMode() && !editWorkspaceRuntime_.Session().State().mask.chromaOperations.empty() && dirty_,
+        check(!IsChromaMode() && !CurrentEditSessionState().mask.chromaOperations.empty() && dirty_,
             L"chroma finish retains shared session state");
+        check(waitRestoreIdleForEditTest(10000u) && expectedChroma && currentImage_ &&
+            currentImage_->editPreview && currentImage_->srgbPixels == expectedChroma->srgbPixels &&
+            bitmap_ && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close retains the finished Chroma canvas");
 
         // P1 regression: a browse-mode quick Session has no workspace to exit.
         // Its overwrite save keeps the disk-Undo contract but must settle in place.
@@ -3565,6 +3705,10 @@
         // This is an explicit discard boundary for the in-memory controlled
         // test.  It must not invoke the interactive save/discard dialog.
         LeaveEditWorkspaceNow();
+        const bool retainedPreview = !editWorkspaceRuntime_.Session().Active() &&
+            !currentImageMatchesSource_ && currentImage_ && currentImage_->editPreview && bitmap_;
+        check(retainedPreview && closeThumbnailWallOverCurrentCanvas(),
+            L"thumbnail close retains the browse preview after editor exit");
 
         // Q08/Q09: a real Quick OneShot owns the workspace while its immutable
         // snapshot is queued.  Exercise every known late mutation/exit entry
@@ -3607,6 +3751,9 @@
         check(oneShotQuickEntered,
             L"OneShot regression enters Quick Crop through the production entry");
         if (oneShotQuickEntered) {
+            HandleKey('F');
+            check(editWorkspaceRuntime_.Active() && !ThumbnailInputActive(),
+                L"Quick Crop keeps F inside the editor before confirmation");
             const float imageWidth = static_cast<float>(currentImage_->width);
             const float imageHeight = static_cast<float>(currentImage_->height);
             const float insetX = imageWidth >= 4.0f ? imageWidth * 0.1f : 0.0f;
@@ -3705,6 +3852,21 @@
                     L"queued disk Undo restores isolated source bytes exactly once");
                 check(oneShotOriginalIdentity.valid && QueryFileIdentity(sourcePath).valid,
                     L"queued disk Undo leaves a valid source identity");
+                const bool diskRedoReady = restoredRead && restoredBytes == oneShotOriginalBytes &&
+                    !editWorkspaceRuntime_.Session().Active() && !redoStack_.empty();
+                check(diskRedoReady, L"disk Undo leaves a replayable browse edit");
+                if (diskRedoReady) {
+                    RedoLastEdit();
+                    check(dirty_ && !currentImageMatchesSource_ && currentImage_ && bitmap_,
+                        L"Redo after disk Undo restores an in-memory edit without a Session");
+                    check(closeThumbnailWallOverCurrentCanvas(),
+                        L"thumbnail close retains the Redo canvas after disk Undo");
+                    std::vector<BYTE> bytesAfterRedo;
+                    check(ReadImageFileBytes(sourcePath, bytesAfterRedo) &&
+                        bytesAfterRedo == oneShotOriginalBytes,
+                        L"Redo and thumbnail close leave the restored file bytes intact");
+                    UndoLastEdit();
+                }
                 // Cleanup follows the assertion so a failed production exit
                 // cannot be hidden by the controlled test's discard boundary.
                 if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
@@ -4072,6 +4234,11 @@
         check(files_.empty() && CurrentSourcePath().empty() && !transientSourceDisplayName_.empty() &&
             currentClipboardEncodedBytes_ && *currentClipboardEncodedBytes_ == *clipboardSource.encodedBytes,
             L"clipboard state retains transient display name and encoded copy bytes");
+        const auto clipboardLoadGeneration = imageLoad_.CurrentGeneration();
+        HandleKey('F');
+        check(!ThumbnailInputActive() && currentImage_ == clipboardImage &&
+            imageLoad_.CurrentGeneration() == clipboardLoadGeneration,
+            L"F leaves the transient clipboard canvas in ordinary view without a wall");
         const ImageLoadSource roundTripClipboard = CurrentCompareOriginalSource(
             CurrentSourcePath(), transientSourceDisplayName_);
         check(roundTripClipboard.kind == ImageLoadSourceKind::Clipboard && roundTripClipboard.Valid() &&
@@ -4513,6 +4680,9 @@
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         const bool clickWasPending = pendingEditorParameterClickKind_ == EditorParameterKind::Exposure;
         SelectEditTool(fasticc::EditTool::CropTransform);
+        HandleKey('F');
+        check(editWorkspaceRuntime_.Active() && !ThumbnailInputActive(),
+            L"Full Crop keeps F inside the editor");
         SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
         const bool toolSwitchRetiredClick = clickWasPending &&
             pendingEditorParameterClickKind_ == EditorParameterKind::None && !exposureWidgets.expanded &&
@@ -5736,11 +5906,20 @@
         if (std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal() !=
             std::filesystem::path(rootText).lexically_normal()) return -1;
         int failures = 0;
-        controlledSplitDialogAction_ = 1;
         const auto check = [&](bool ok, const wchar_t* label) {
             if (!ok) ++failures;
             fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
         };
+        if (HasExtension(CurrentSourcePath(), {L".svg"})) {
+            std::wstring reason;
+            check(!OperationAvailable(kOperationSplit, &reason) && reason.find(L"SVG") != std::wstring::npos,
+                L"SVG rendition has an explicit exact-Split menu denial");
+            EnterSplitMode();
+            check(!IsSplitMode() && toastText_ == reason, L"direct SVG Split entry rejects the same rendition");
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+            return failures;
+        }
+        controlledSplitDialogAction_ = 1;
         const auto waitFor = [&](const auto& ready) {
             const auto deadline = GetTickCount64() + 10000u;
             while (!ready() && GetTickCount64() < deadline) Sleep(10u);
@@ -6312,6 +6491,20 @@
             fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST", L"refused source outside test root");
             return 1;
         }
+        if (ai) {
+            const std::filesystem::path aiSource(CurrentSourcePath());
+            const std::wstring extension = aiSource.extension().wstring();
+            const auto firstFrame = (sourceParent / (aiSource.stem().wstring() + L"001" + extension)).wstring();
+            const auto secondFrame = (sourceParent / (aiSource.stem().wstring() + L"002" + extension)).wstring();
+            const std::vector<std::wstring> numberedAiPaths{firstFrame, secondFrame};
+            const auto detected = fasticc::DetectImageSequence(numberedAiPaths, firstFrame);
+            const bool aiExcluded = !qiewer::integration::ShouldRunSequenceDetection(firstFrame) &&
+                detected.frames.empty();
+            fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST",
+                std::wstring(L"ai_sequence_candidate=") + (aiExcluded ? L"0" : L"1") +
+                L" detected_frames=" + std::to_wstring(detected.frames.size()));
+            if (!aiExcluded) return 1;
+        }
         const auto stage = ai ? fasticc::PerformanceStage::AiEditEntry : fasticc::PerformanceStage::PsdEditEntry;
         std::wstring context;
         try {
@@ -6478,6 +6671,15 @@
                     !toolbarRotationAutoSave_.deferredTarget,
                     L"busy format click keeps the member/preference and queues no deferred switch");
                 toolbarRotationAutoSave_ = savedRotationState;
+                if (check(EnsureQuickRasterEditSession(), L"start a quick edit bound to the presented JPG")) {
+                    currentImageMatchesSource_ = false;
+                    check(CanSwitchRawJpegGroupMember(), L"a source-bound quick preview can request the ordinary navigation prompt");
+                    editWorkspaceRuntime_.SetSourceIdentity({});
+                    check(!CanSwitchRawJpegGroupMember(), L"a quick preview without the current source identity cannot switch");
+                    const auto checkpoint = editWorkspaceRuntime_.ResetWorkspace();
+                    if (!checkpoint.empty()) DeleteUndoBackupFile(checkpoint);
+                    currentImageMatchesSource_ = true;
+                }
                 const bool jpgFormatLabel = lastMetadataHudFormat_ == DisplayRasterCompanionFormatName(jpgPath) &&
                     lastMetadataHudFormat_.find_first_of(L"\r\n") == std::wstring::npos;
                 check(jpgFormatLabel,
@@ -6485,19 +6687,22 @@
                 const bool badgeDrawn = currentImageFormatBadgeRect_.right > currentImageFormatBadgeRect_.left &&
                     currentImageFormatBadgeRect_.bottom > currentImageFormatBadgeRect_.top;
                 check(badgeDrawn, L"phase 1 has a drawn RAW/JPG format badge hit target");
-                if (badgeDrawn) {
-                    const int badgeCenterX = static_cast<int>(
-                        (currentImageFormatBadgeRect_.left + currentImageFormatBadgeRect_.right) * 0.5f);
-                    const int badgeCenterY = static_cast<int>(
-                        (currentImageFormatBadgeRect_.top + currentImageFormatBadgeRect_.bottom) * 0.5f);
-                    check(HandleCurrentImageInfoClick(badgeCenterX, badgeCenterY),
-                        L"format badge center click is handled by the current-image info entry");
-                }
+                SetFocus(hwnd_);
+                const bool savedCapture = gControlledFileSafetyDialogCapture;
+                gControlledFileSafetyDialogCapture = true;
+                dirty_ = true;
+                SendMessageW(hwnd_, WM_KEYDOWN, 'J', 0);
+                check(dirty_ && SamePath(CurrentSourcePath(), jpgPath) && !folderBrowse_.RawJpegPreferRaw(),
+                    L"cancelling unsaved edits from the format key preserves source and preference");
+                dirty_ = false;
+                gControlledFileSafetyDialogCapture = savedCapture;
+                SendMessageW(hwnd_, WM_KEYDOWN, 'J', 0);
+                SendMessageW(hwnd_, WM_KEYUP, 'J', 0);
                 const bool switchedToRaw = rawIndex && currentIndex_ == *rawIndex &&
                     IsRawExtension(CurrentSourcePath()) && SamePath(CurrentSourcePath(), rawPath);
-                check(switchedToRaw, L"format badge click requests the real RAW source");
+                check(switchedToRaw, L"the default J shortcut requests the real RAW source");
                 check(switchedToRaw && folderBrowse_.RawJpegPreferRaw(),
-                    L"successful format badge click publishes the RAW browse preference");
+                    L"the shortcut publishes the same RAW browse preference as the format badge");
             }
             break;
         }
@@ -6533,6 +6738,10 @@
             const bool nextPresented = nextIndex && currentIndex_ == *nextIndex &&
                 currentImageMatchesSource_ && SamePath(CurrentSourcePath(), nextPath);
             check(nextPresented, L"phase 3 starts with the next group image presented");
+            SendMessageW(hwnd_, WM_KEYDOWN, 'J', 0);
+            SendMessageW(hwnd_, WM_KEYUP, 'J', 0);
+            check(SamePath(CurrentSourcePath(), nextPath) && folderBrowse_.RawJpegPreferRaw(),
+                L"format shortcut on an unpaired photo preserves source and preference");
             const auto expectedLast = folderBrowse_.LastGroupRepresentative();
             check(expectedLast && lastIndex && *expectedLast == *lastIndex && *expectedLast < files_.size(),
                 L"last group representative is available from the committed projection");
@@ -6627,9 +6836,15 @@
             check(rawIndex && currentIndex_ == *rawIndex && SamePath(CurrentSourcePath(), rawPath),
                 L"order replay setup starts from the real RAW member");
             if (jpgIndex && *jpgIndex < files_.size()) {
-                NavigateTo(*jpgIndex, true);
-                check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath),
-                    L"order replay setup presents the real JPG member");
+                const auto savedBinding = settings_.shortcutSwitchRawJpeg;
+                settings_.shortcutSwitchRawJpeg = fasticc::MakeShortcutBinding('K');
+                SendMessageW(hwnd_, WM_KEYDOWN, 'J', 0);
+                check(SamePath(CurrentSourcePath(), rawPath), L"the old format key is retired after rebinding");
+                SendMessageW(hwnd_, WM_KEYDOWN, 'K', 0);
+                SendMessageW(hwnd_, WM_KEYUP, 'K', 0);
+                settings_.shortcutSwitchRawJpeg = savedBinding;
+                check(currentIndex_ == *jpgIndex && SamePath(CurrentSourcePath(), jpgPath) &&
+                    !folderBrowse_.RawJpegPreferRaw(), L"the rebound key switches RAW back to the real JPG member");
             }
             break;
         }
@@ -7205,6 +7420,39 @@
         settings_.uiAnimations = animations;
         check(SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
             L"session rotation and Undo never modify the original source file");
+        if (fasticc::IsJpegFamilyExtension(path)) {
+            const auto isReady = [&] {
+                return !editWorkspaceRuntime_.Active() && !imageLoad_.IsForegroundActive() &&
+                    currentImage_ && bitmap_ && currentImageMatchesSource_;
+            };
+            check(waitFor(isReady, 15000u), L"ordinary JPEG view is ready for guarded keyboard rotation");
+            const auto savedBinding = settings_.shortcutRotateRight;
+            settings_.shortcutRotateRight = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierCtrl);
+            BYTE savedKeys[256]{};
+            GetKeyboardState(savedKeys);
+            BYTE rotationKeys[256]{};
+            rotationKeys[VK_CONTROL] = rotationKeys['U'] = 0x80;
+            SetKeyboardState(rotationKeys);
+            SetFocus(hwnd_);
+            const auto historyBeforeKey = undoActionSequence_;
+            SendMessageW(hwnd_, WM_KEYDOWN, 'U', 0);
+            SetKeyboardState(savedKeys);
+            const bool committed = waitFor([&] {
+                return isReady() && undoActionSequence_ > historyBeforeKey &&
+                    !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
+            }, 15000u);
+            check(committed, L"configured key uses existing protected JPEG rotation publication");
+            const auto committedIdentity = QueryFileIdentity(path);
+            const auto historyAfterKey = undoActionSequence_;
+            SetKeyboardState(rotationKeys);
+            SendMessageW(hwnd_, WM_KEYDOWN, 'U', static_cast<LPARAM>(std::uintptr_t{1} << 30u));
+            SendMessageW(hwnd_, WM_KEYUP, 'U', 0);
+            SetKeyboardState(savedKeys);
+            settings_.shortcutRotateRight = savedBinding;
+            check(committedIdentity.valid && SameFileIdentity(committedIdentity, QueryFileIdentity(path)) &&
+                undoActionSequence_ == historyAfterKey,
+                L"held rotation key cannot publish a second disk edit even after the first has settled");
+        }
         fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
