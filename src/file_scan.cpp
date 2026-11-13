@@ -166,7 +166,7 @@ int CompareNaturalFileNames(const std::wstring& left, const std::wstring& right,
     return _wcsicmp(left.c_str(), right.c_str());
 }
 
-void SortImagePathsNaturally(std::vector<std::wstring>& files) {
+void SortImagePathsNaturallyInternal(std::vector<std::wstring>& files) {
     std::sort(files.begin(), files.end(), [](const std::wstring& left, const std::wstring& right) {
         return CompareNaturalFileNames(left, right, false) < 0;
     });
@@ -809,6 +809,50 @@ std::vector<DigitRun> FindDigitRuns(const std::wstring& stem) {
     return runs;
 }
 
+std::vector<std::uint8_t> IndexFolderSequenceCandidatesInternal(
+    const std::vector<std::wstring>& files,
+    const std::function<bool()>& shouldCancel) {
+    std::vector<std::uint8_t> candidates(files.size(), 0u);
+    struct SequenceGroup {
+        std::unordered_map<std::uint64_t, std::vector<std::size_t>> indicesByNumber;
+    };
+    std::unordered_map<std::wstring, SequenceGroup> sequenceGroups;
+    sequenceGroups.reserve(files.size());
+    for (std::size_t index = 0; index < files.size(); ++index) {
+        if (shouldCancel && shouldCancel()) return {};
+        const std::filesystem::path candidate(files[index]);
+        if (!qiewer::integration::ShouldRunSequenceDetection(candidate.wstring())) continue;
+        const std::wstring extension = ToLower(candidate.extension().wstring());
+        const std::wstring stem = candidate.stem().wstring();
+        for (const DigitRun& run : FindDigitRuns(stem)) {
+            std::uint64_t number = 0u;
+            if (!ParseNumber(stem.substr(run.start, run.length), number)) continue;
+            std::wstring key;
+            key.reserve(extension.size() + stem.size() + 3u);
+            key.append(extension);
+            key.push_back(L'\x1f');
+            key.append(ToLower(stem.substr(0, run.start)));
+            key.push_back(L'\x1f');
+            key.append(ToLower(stem.substr(run.start + run.length)));
+            sequenceGroups[key].indicesByNumber[number].push_back(index);
+        }
+    }
+    for (const auto& groupEntry : sequenceGroups) {
+        const auto& numbers = groupEntry.second.indicesByNumber;
+        for (const auto& numberEntry : numbers) {
+            const std::uint64_t number = numberEntry.first;
+            const bool hasPrevious = number > 0u && numbers.find(number - 1u) != numbers.end();
+            const bool hasNext = number < std::numeric_limits<std::uint64_t>::max() &&
+                numbers.find(number + 1u) != numbers.end();
+            if (!hasPrevious && !hasNext) continue;
+            for (std::size_t index : numberEntry.second) {
+                if (index < candidates.size()) candidates[index] = 1u;
+            }
+        }
+    }
+    return candidates;
+}
+
 struct ExplorerViewHandles {
     std::uintptr_t windowHandle = 0u;
     IDispatch* dispatch = nullptr;
@@ -1237,6 +1281,16 @@ bool ReadExplorerOrderRange(
 }
 
 }  // namespace
+
+void SortImagePathsNaturally(std::vector<std::wstring>& files) {
+    SortImagePathsNaturallyInternal(files);
+}
+
+std::vector<std::uint8_t> IndexFolderSequenceCandidates(
+    const std::vector<std::wstring>& files,
+    const std::function<bool()>& shouldCancel) {
+    return IndexFolderSequenceCandidatesInternal(files, shouldCancel);
+}
 
 bool IsDesktopPhysicalDirectory(const std::wstring& directory) {
     return IsDesktopDirectoryInternal(directory);
@@ -1887,49 +1941,12 @@ FolderScanSnapshot ScanImageFolder(
     // a candidate when at least one numeric token has an immediately adjacent
     // number with the same extension/prefix/suffix. That is exactly the minimum
     // condition DetectImageSequence() needs to produce more than one frame.
-    result.sequenceCandidates.assign(result.files.size(), 0u);
-    struct SequenceGroup {
-        std::unordered_map<std::uint64_t, std::vector<std::size_t>> indicesByNumber;
-    };
-    std::unordered_map<std::wstring, SequenceGroup> sequenceGroups;
-    sequenceGroups.reserve(result.files.size());
-    for (std::size_t index = 0; index < result.files.size(); ++index) {
-        if (shouldCancel && shouldCancel()) {
-            result.cancelled = true;
-            result.scanSucceeded = false;
-            result.files.clear();
-            result.sequenceCandidates.clear();
-            return result;
-        }
-        const std::filesystem::path candidate(result.files[index]);
-        if (!qiewer::integration::ShouldRunSequenceDetection(candidate.wstring())) continue;
-        const std::wstring extension = ToLower(candidate.extension().wstring());
-        const std::wstring stem = candidate.stem().wstring();
-        for (const DigitRun& run : FindDigitRuns(stem)) {
-            std::uint64_t number = 0u;
-            if (!ParseNumber(stem.substr(run.start, run.length), number)) continue;
-            std::wstring key;
-            key.reserve(extension.size() + stem.size() + 3u);
-            key.append(extension);
-            key.push_back(L'\x1f');
-            key.append(ToLower(stem.substr(0, run.start)));
-            key.push_back(L'\x1f');
-            key.append(ToLower(stem.substr(run.start + run.length)));
-            sequenceGroups[key].indicesByNumber[number].push_back(index);
-        }
-    }
-    for (const auto& groupEntry : sequenceGroups) {
-        const auto& numbers = groupEntry.second.indicesByNumber;
-        for (const auto& numberEntry : numbers) {
-            const std::uint64_t number = numberEntry.first;
-            const bool hasPrevious = number > 0u && numbers.find(number - 1u) != numbers.end();
-            const bool hasNext = number < std::numeric_limits<std::uint64_t>::max() &&
-                numbers.find(number + 1u) != numbers.end();
-            if (!hasPrevious && !hasNext) continue;
-            for (std::size_t index : numberEntry.second) {
-                if (index < result.sequenceCandidates.size()) result.sequenceCandidates[index] = 1u;
-            }
-        }
+    result.sequenceCandidates = IndexFolderSequenceCandidates(result.files, shouldCancel);
+    if (!result.files.empty() && result.sequenceCandidates.empty()) {
+        result.cancelled = true;
+        result.scanSucceeded = false;
+        result.files.clear();
+        return result;
     }
 
     std::unordered_map<LogicalPathKey, const FolderFileFingerprint*> fingerprintIndex;

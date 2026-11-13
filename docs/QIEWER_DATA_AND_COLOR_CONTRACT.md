@@ -314,15 +314,28 @@ filtering, rather than becoming export pixel authority.
 
 ## 7. Existing ordinary raster path
 
-Batch conversion reuses DecodeImageFile with no monitor profile to obtain the
-existing normalized sRGB pixel representation, and ResizeForCustomCompression
-for optional aspect-preserving reduction. Export uses EncodeImageToFile, so
-orientation normalization, metadata handling and JPEG alpha flattening onto
-white stay in the established encoder. The dialog's thumbnail is a projection,
-never the authority for exported pixels. Source dimensions describe the real
-source; requested output dimensions are a plan, and byte size is reported only
-from the actual completed output. Target formats are defined once by
-`kBatchConversionFormats`; encoder GUID selection is an execution mapping.
+Batch conversion prefers a source-native WIC pixel surface when the selected
+encoder can preserve its color model. This carries CMYK JPEG/TIFF samples into
+CMYK-capable JPEG/TIFF outputs, Gray samples into compatible grayscale outputs,
+and RGB samples with a valid embedded RGB profile into compatible outputs with
+that same profile. Supported lower- and higher-bit-depth or indexed inputs are
+normalized to a compatible 8-bit format without changing their color model.
+Orientation is applied before export; resizing stays in the source model. The
+emitted color model and any source ICC profile are verified before publication.
+A profile may accompany only samples that remain in that profile's color space;
+normalized sRGB pixels must not be tagged with the old source profile. JPEG
+alpha is still composited onto white in the source RGB color space when that
+profile can be retained; compatible PNG/TIFF paths keep alpha. Unsupported
+source/target combinations use the established normalized-sRGB `DecodeImageFile`
+/ `ResizeForCustomCompression` path.
+
+Both paths export through `EncodeImageToFile`, preserving its identity-bound
+staging and metadata behavior. Animated inputs remain rejected. The dialog's
+thumbnail is a projection, never the authority for exported pixels. Source dimensions
+describe the real source; requested output dimensions are a plan, and byte size
+is reported only from the actual completed output. Target formats are defined
+once by `kBatchConversionFormats`; encoder GUID selection is an execution
+mapping.
 
 Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
 

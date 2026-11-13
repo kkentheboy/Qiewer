@@ -28,7 +28,7 @@
         };
 
         struct BatchStageGuard final {
-            explicit BatchStageGuard(std::wstring value) : path(std::move(value)) {}
+            BatchStageGuard() = default;
             BatchStageGuard(const BatchStageGuard&) = delete;
             BatchStageGuard& operator=(const BatchStageGuard&) = delete;
 
@@ -349,28 +349,51 @@
             }
 
             std::shared_ptr<DecodedImage> source;
-            HRESULT hr = options.psdAutoExport
-                ? DecodePsdComposite(com.factory, sourcePath, L"", source, 0u, false, shouldCancel)
-                : DecodeImageFile(com.factory, sourcePath, L"", source, 0u, false, false, shouldCancel);
+            std::unique_ptr<BatchNativeColorInput> nativeSource;
+            HRESULT hr = S_FALSE;
+            if (!options.psdAutoExport) {
+                BatchNativeColorInput native{};
+                const HRESULT nativeHr = DecodeBatchNativeColorInput(
+                    com.factory, sourcePath, shouldCancel, native);
+                if (nativeHr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || cancelled()) {
+                    result.cancelled = true;
+                    result.error = L"已取消。";
+                    return result;
+                }
+                if (nativeHr == S_OK &&
+                    BatchNativeFormatSupportedByTarget(container, native.model,
+                        native.meaningfulAlpha)) {
+                    nativeSource = std::make_unique<BatchNativeColorInput>(std::move(native));
+                    hr = S_OK;
+                }
+            }
+            if (!nativeSource) {
+                hr = options.psdAutoExport
+                    ? DecodePsdComposite(com.factory, sourcePath, L"", source, 0u, false, shouldCancel)
+                    : DecodeImageFile(com.factory, sourcePath, L"", source, 0u, false, false, shouldCancel);
+            }
             if (cancelled() || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
                 result.cancelled = true;
                 result.error = L"已取消。";
                 return result;
             }
-            if (FAILED(hr) || !source || source->width == 0u || source->height == 0u ||
-                source->srgbPixels.empty()) {
-                result.error = FAILED(hr)
-                    ? formatError(hr, L"读取源文件失败：")
-                    : L"读取源文件失败。";
-                return result;
-            }
-            if (source->IsAnimated() || source->animationSource) {
-                result.error = L"动画图像暂不支持批量静态转换。";
-                return result;
+            if (!nativeSource) {
+                if (FAILED(hr) || !source || source->width == 0u || source->height == 0u ||
+                    source->srgbPixels.empty()) {
+                    result.error = FAILED(hr)
+                        ? formatError(hr, L"读取源文件失败：")
+                        : L"读取源文件失败。";
+                    return result;
+                }
+                if (source->IsAnimated() || source->animationSource) {
+                    result.error = L"动画图像暂不支持批量静态转换。";
+                    return result;
+                }
             }
 
-            // Use the full viewer composite in normalized sRGB, before monitor
-            // preparation. Never choose the format from a thumbnail/channel count.
+            // PSD composites and unsupported target/color combinations use the
+            // established normalized-sRGB path. Compatible raster inputs retain
+            // their source samples and ICC only through the native color seam.
             if (options.psdAutoExport) {
                 if (source->firstFrameOnly ||
                     (source->sourceWidth && source->width != source->sourceWidth) ||
@@ -392,21 +415,37 @@
                 return result;
             }
 
-            UINT targetWidth = source->width;
-            UINT targetHeight = source->height;
+            const UINT sourceWidth = nativeSource ? nativeSource->width : source->width;
+            const UINT sourceHeight = nativeSource ? nativeSource->height : source->height;
+            UINT targetWidth = sourceWidth;
+            UINT targetHeight = sourceHeight;
             fasticc::ComputeScaledDimensions(
-                source->width, source->height, options.psdAutoExport ? 0u : options.maxLongEdge,
+                sourceWidth, sourceHeight, options.psdAutoExport ? 0u : options.maxLongEdge,
                 targetWidth, targetHeight);
             std::shared_ptr<DecodedImage> working = source;
-            if (targetWidth != source->width || targetHeight != source->height) {
+            if (nativeSource && (targetWidth != sourceWidth || targetHeight != sourceHeight)) {
+                BatchNativeColorInput resized{};
+                const HRESULT resizeHr = ResizeBatchNativeColorInput(
+                    *nativeSource, targetWidth, targetHeight, shouldCancel, resized);
+                if (resizeHr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || cancelled()) {
+                    result.cancelled = true;
+                    result.error = L"已取消。";
+                    return result;
+                }
+                if (FAILED(resizeHr)) {
+                    result.error = formatError(resizeHr, L"缩放源图像失败：");
+                    return result;
+                }
+                *nativeSource = std::move(resized);
+            } else if (!nativeSource && (targetWidth != sourceWidth || targetHeight != sourceHeight)) {
                 working = ResizeForCustomCompression(
                     com.factory, *source, targetWidth, targetHeight, shouldCancel);
-                if (!working || working->width == 0u || working->height == 0u ||
-                    working->srgbPixels.empty()) {
+            }
+            if (!nativeSource && (!working || working->width == 0u || working->height == 0u ||
+                    working->srgbPixels.empty())) {
                     result.cancelled = cancelled();
                     result.error = result.cancelled ? L"已取消。" : L"缩放源图像失败。";
                     return result;
-                }
             }
             if (cancelled()) {
                 result.cancelled = true;
@@ -470,16 +509,23 @@
                     return result;
                 }
 
-                const std::wstring stage = BuildSiblingTemporaryPath(destination, L".batch");
-                BatchStageGuard stageGuard(stage);
+                BatchStageGuard stageGuard;
+                const std::wstring& stage = stageGuard.path;
                 const std::uint64_t maximumBytes = options.psdAutoExport ? 0u
-                    : static_cast<std::uint64_t>(options.maxKilobytes) * 1000ull;
+                    : options.maxOutputBytes;
                 const int maximumQuality = std::clamp(options.quality, 1, 100);
                 const bool jpeg = IsEqualGUID(container, GUID_ContainerFormatJpeg);
                 const auto discardCandidate = [&] {
                     if (stageGuard.Cleanup()) return true;
                     result.error += L" 暂存文件仍保留：" + stage;
                     return false;
+                };
+                const auto beginCandidate = [&] {
+                    if (!discardCandidate()) return false;
+                    // Windows can defer removal while another handle is open.
+                    // Give each retry an independent, exclusively created stage.
+                    stageGuard.path = BuildSiblingTemporaryPath(destination, L".batch");
+                    return true;
                 };
                 const auto encodeCandidate = [&](int quality) {
                     if (cancelled()) {
@@ -490,12 +536,47 @@
                     }
                     // The encoder exclusively creates its stage. Retire the previous
                     // candidate through its creator identity before each retry.
-                    if (!discardCandidate()) return false;
+                    if (!beginCandidate()) return false;
                     FileIdentityRecord encoded{};
-                    const HRESULT encodeHr = EncodeImageToFile(
-                        stage, container, *working, quality, sourcePath, com.factory,
-                        false, 0u, &encoded);
+                    const DecodedImage emptyNormalizedImage{};
+                    const DecodedImage& encodeImage = working ? *working : emptyNormalizedImage;
+                    HRESULT encodeHr = EncodeImageToFile(
+                        stage, container, encodeImage, quality, sourcePath, com.factory,
+                        false, 0u, &encoded, nativeSource.get());
                     stageGuard.Adopt(encoded);
+                    if (encodeHr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT && nativeSource) {
+                        // A WIC encoder may advertise the source model but still
+                        // negotiate an incompatible frame pixel format. Retain
+                        // the established normalized-sRGB fallback in that case.
+                        const UINT fallbackWidth = nativeSource->width;
+                        const UINT fallbackHeight = nativeSource->height;
+                        if (!beginCandidate()) return false;
+                        nativeSource.reset();
+                        if (!source) {
+                            hr = DecodeImageFile(com.factory, sourcePath, L"", source,
+                                0u, false, false, shouldCancel);
+                        }
+                        if (FAILED(hr) || !source || source->width == 0u || source->height == 0u ||
+                            source->srgbPixels.empty()) {
+                            result.error = FAILED(hr)
+                                ? formatError(hr, L"读取源文件失败：")
+                                : L"读取源文件失败。";
+                            return false;
+                        }
+                        working = source;
+                        if (working->width != fallbackWidth || working->height != fallbackHeight) {
+                            working = ResizeForCustomCompression(com.factory, *working,
+                                fallbackWidth, fallbackHeight, shouldCancel);
+                        }
+                        if (!working || working->srgbPixels.empty()) {
+                            result.error = cancelled() ? L"已取消。" : L"缩放源图像失败。";
+                            result.cancelled = cancelled();
+                            return false;
+                        }
+                        encodeHr = EncodeImageToFile(stage, container, *working, quality,
+                            sourcePath, com.factory, false, 0u, &encoded);
+                        stageGuard.Adopt(encoded);
+                    }
                     if (FAILED(encodeHr)) {
                         result.error = formatError(encodeHr, L"编码目标文件失败：");
                         discardCandidate();
@@ -540,13 +621,24 @@
                     }
 
                     if (step == kMaxShrinkSteps || cancelled()) break;
-                    const UINT nextWidth = static_cast<UINT>(working->width * 0.85);
-                    const UINT nextHeight = static_cast<UINT>(working->height * 0.85);
+                    const UINT currentWidth = nativeSource ? nativeSource->width : working->width;
+                    const UINT currentHeight = nativeSource ? nativeSource->height : working->height;
+                    const UINT nextWidth = static_cast<UINT>(currentWidth * 0.85);
+                    const UINT nextHeight = static_cast<UINT>(currentHeight * 0.85);
                     if (nextWidth < 16u || nextHeight < 16u) break;
-                    auto resized = ResizeForCustomCompression(
-                        com.factory, *working, nextWidth, nextHeight, shouldCancel);
-                    if (!resized || resized->srgbPixels.empty()) break;
-                    working = std::move(resized);
+                    if (nativeSource) {
+                        BatchNativeColorInput resized{};
+                        const HRESULT resizeHr = ResizeBatchNativeColorInput(
+                            *nativeSource, nextWidth, nextHeight, shouldCancel, resized);
+                        if (resizeHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) break;
+                        if (FAILED(resizeHr)) break;
+                        *nativeSource = std::move(resized);
+                    } else {
+                        auto resized = ResizeForCustomCompression(
+                            com.factory, *working, nextWidth, nextHeight, shouldCancel);
+                        if (!resized || resized->srgbPixels.empty()) break;
+                        working = std::move(resized);
+                    }
                 }
                 if (cancelled() || !fits()) {
                     result.cancelled = cancelled();
@@ -556,11 +648,12 @@
                 }
                 const FileIdentityRecord& stagedIdentity = stageGuard.identity;
 
-                const bool requireAlpha =
-                    !IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
-                    HasMeaningfulAlpha(*working);
+                const UINT outputWidth = nativeSource ? nativeSource->width : working->width;
+                const UINT outputHeight = nativeSource ? nativeSource->height : working->height;
+                const bool requireAlpha = !IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
+                    (nativeSource ? nativeSource->meaningfulAlpha : HasMeaningfulAlpha(*working));
                 if (!verifyOutput(
-                        stage, working->width, working->height, requireAlpha,
+                        stage, outputWidth, outputHeight, requireAlpha,
                         container, com.factory, shouldCancel)) {
                     const bool wasCancelled = cancelled();
                     const bool cleaned = stageGuard.Cleanup();
@@ -568,6 +661,15 @@
                     result.error = wasCancelled
                         ? L"已取消。"
                         : L"目标文件编码校验失败，原文件未修改。";
+                    if (!cleaned) result.error += L" 暂存文件仍保留：" + stage;
+                    return result;
+                }
+                if (nativeSource && !VerifyBatchNativeColorOutput(
+                        stage, *nativeSource, com.factory, shouldCancel)) {
+                    const bool wasCancelled = cancelled();
+                    const bool cleaned = stageGuard.Cleanup();
+                    result.cancelled = wasCancelled;
+                    result.error = wasCancelled ? L"已取消。" : L"目标文件未保留源颜色空间或 ICC，原文件未修改。";
                     if (!cleaned) result.error += L" 暂存文件仍保留：" + stage;
                     return result;
                 }
@@ -603,8 +705,8 @@
                     result.success = true;
                     result.outputPath = publication.committedPath.empty()
                         ? destination : publication.committedPath;
-                    result.width = working->width;
-                    result.height = working->height;
+                    result.width = outputWidth;
+                    result.height = outputHeight;
                     result.bytes = publication.committedIdentity.fileSize;
                     if (result.bytes == 0u) {
                         const FileIdentityRecord committed = QueryFileIdentity(
@@ -619,8 +721,8 @@
                     // unknown stage; surface the exact path for inspection.
                     stageGuard.Disarm();
                     result.outputPath = publication.committedPath;
-                    result.width = working->width;
-                    result.height = working->height;
+                    result.width = outputWidth;
+                    result.height = outputHeight;
                     result.error = publication.error.empty()
                         ? L"目标文件已发布但身份无法确认，请人工核对：" + publication.committedPath
                         : publication.error;

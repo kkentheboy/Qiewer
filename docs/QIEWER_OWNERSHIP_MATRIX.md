@@ -154,7 +154,10 @@ Explorer order clarification:
   Invalid or closed sources stop extension without rolling back accepted presentation.
 
 RAW/JPEG browse-group membership, physical-index mapping and representatives are
-rebuildable FolderBrowseRuntime projections of the committed full scan. ViewerApp
+rebuildable FolderBrowseRuntime projections of the complete directory list.
+The list can come from a committed full scan or that scan plus a current Split
+publication, save, delete or restore with known paths and identities and
+unchanged RAW companion stems. ViewerApp
 adapts that projection to existing navigation and bounded Explorer order; it does
 not own a second directory list. Pending/provisional/truncated or expanded unknown
 inputs invalidate eligibility until complete scan evidence is committed again.

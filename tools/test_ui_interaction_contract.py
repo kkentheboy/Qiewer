@@ -427,9 +427,9 @@ require('SetWindowTextW(GetDlgItem(hwnd, kIdThumbnailRepair), L"已修复")' not
         'thumbnail repair button still becomes a stale success state')
 
 # Batch conversion / export: size cap control and validation.
-require('std::uint32_t maxKilobytes' in batch_h and 'kMaxKilobytesEdit' in batch_ui and
-        'options.maxKilobytes' in batch_inc,
-        'batch conversion / export must expose and handle maxKilobytes size cap')
+require('std::uint64_t maxOutputBytes' in batch_h and 'kSizeLimitUnit' in batch_ui and
+        'options.maxOutputBytes' in batch_inc,
+        'batch conversion must expose the size unit selector and enforce the byte limit')
 nc_paint = block(edit_centering, 'case WM_NCPAINT:', 'case WM_ERASEBKGND:')
 require('DefSubclassProc(hwnd, message, wParam, lParam)' in nc_paint and
         'WS_BORDER' in nc_paint and 'WS_EX_CLIENTEDGE' in nc_paint and

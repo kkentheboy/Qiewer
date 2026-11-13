@@ -1270,6 +1270,8 @@ The dialog explains that cancellation stops remaining tasks and retains outputs
 already published, including a current transaction that finished committing.
 The callbacks capture no ViewerApp or HWND and own no viewer generation/cache.
 Per-row thumbnails belong to the dialog; full conversion pixels are transient.
+Each encoder retry uses a fresh sibling stage. The prior stage is retired
+through its captured file identity before another candidate is encoded.
 File execution checks cancellation before publication, while a submitted
 transaction settles and returns its success/uncertainty independently of later
 cancel requests. Failed rows do not stop unrelated rows, and retry skips success.
@@ -1469,6 +1471,37 @@ existing delete worker. Published slice identities are protected against writes
 and replacement until source removal finishes. The existing file-commit admission,
 delete generation/mailbox/close drain and durable Undo retention cover this work;
 stale view completion may retain disk effects/Undo but cannot navigate another view.
+For a complete current ordinary directory projection, the existing Split export
+worker prepares local path order and Sequence candidates from captured paths and
+the published outputs. The result carries the captured folder generation. The
+UI accepts the change only for the same complete projection and compatible
+companion stems. Keep retains the displayed source and adds the published
+members. Remove commits the new list only after the existing delete completion
+checks. The right-click command can navigate directly to an identity-matched
+first output already in that list. Other sources use ordinary Open.
+The folder owner retires older scan/order work, then reconciles local file
+identity and Explorer order independently. A usable Explorer result may guide
+the next input. Otherwise navigation uses the accepted local list while the
+reconcile is pending. Reconcile matches the latest target path and preserves
+newer edits, unrelated cache entries and accepted input. Removed and changed
+paths follow normal invalidation. Output pixels enter ordinary decode and
+prefetch only through the published files.
+
+Normal thumbnail selection, including the first item in a selection sent to
+Compare, navigates to the exact accepted member when the current source can
+handoff directly. Compare waits for the requested first item's presentation.
+On exit, Compare matches the retained Normal path and payload to detect a
+return to the same view. An adopted Compare file with a matching directory
+identity can reuse the existing browse projection and its prepared presentation.
+Explicit ordered inputs preserve their membership and order for these handoffs.
+
+Verified save, delete and Undo results can update the current complete
+same-directory projection with the confirmed additions and removals. Existing
+members retain their relative order until background reconciliation. A retained
+source remains a member after publishing a copy. The existing file operation
+owns identity checks, checkpoints, and recovery, and the folder owner controls
+reconciliation. Uncertain versions or changed RAW companion stems continue
+through the existing full scan and recovery paths.
 OperationGate exposes that capability before DeletePhotoAsset handles editing,
 OCR, checkpoints or task admission. Unavailable deletion changes presentation
 only. Save post-actions carry the captured source/member versions; completion

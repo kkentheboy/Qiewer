@@ -1032,6 +1032,7 @@ struct FolderScanAsyncResult {
     uint64_t generation = 0;
     fasticc::UiAsyncTicket ticket;
     bool refresh = false;
+    bool reconcile = false;
     std::optional<fasticc::PostDeleteBrowseSelection> postDeleteSelection;
     bool thumbnailOnly = false;
     bool thumbnailRecursiveSearch = false;
@@ -1566,6 +1567,12 @@ struct SplitAsyncResult {
     std::wstring error;
 };
 
+struct SplitFolderProjection {
+    std::uint64_t scanGeneration = 0u;
+    std::vector<std::wstring> files;
+    std::vector<std::uint8_t> sequenceCandidates;
+};
+
 struct SplitExportAsyncResult {
     bool removeSourceAfterExport = false;
     std::size_t skippedBlank = 0u;
@@ -1577,6 +1584,7 @@ struct SplitExportAsyncResult {
     std::wstring sourcePath;
     std::vector<std::wstring> outputs;
     std::vector<FileIdentityRecord> outputIdentities;
+    std::shared_ptr<SplitFolderProjection> folderProjection;
     HRESULT result = E_FAIL;
     std::wstring error;
 };
@@ -1856,6 +1864,7 @@ struct DeletePhotoAsyncResult {
     FileIdentityRecord splitSourceIdentity{};
     FileIdentityRecord splitFirstOutputIdentity{};
     std::vector<std::pair<std::wstring, FileIdentityRecord>> splitOutputVersions;
+    std::shared_ptr<SplitFolderProjection> splitFolderProjection;
     std::uint64_t generation = 0u;
     bool success = false;
     bool fromComparePane = false;
@@ -9758,6 +9767,10 @@ private:
 
             case WM_SYSCOMMAND: {
                 const UINT command = static_cast<UINT>(wParam & 0xFFF0u);
+                // There is no native menu bar for a bare Alt press to activate.
+                if (command == SC_KEYMENU && lParam == 0) {
+                    return 0;
+                }
                 if (command == SC_MAXIMIZE &&
                     !fullscreen_ && !IsIconic(hwnd_) && !IsZoomed(hwnd_)) {
                     // Save exactly once immediately before leaving the normal state.
@@ -22020,7 +22033,7 @@ void RefreshUiFeedbackTicker() {
                 FlipCurrent(false);
                 return true;
             case kContextOpenLastSplitOutput:
-                if (!lastSplitOutputPath_.empty()) OpenPath(lastSplitOutputPath_);
+                OpenLastSplitOutput();
                 return true;
             case kContextRecoveryRecords:
                 ReviewRecoveryRecords();
@@ -26788,13 +26801,13 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailBrowserState_.transitionStartedAt, kThumbnailBrowserTransitionDurationMs);
     }
 
-    bool NormalThumbnailBrowserHasSelectedPresentation() const {
-        const auto& path = normalThumbnailBrowserState_.selectedPath;
-        if (path.empty() || !currentImage_ || !bitmap_ || !SamePath(path, CurrentSourcePath())) {
+    bool CurrentImageActuallyDisplays(const std::wstring& path) const {
+        const auto key = LogicalCacheKey(path);
+        if (key.empty() || !currentImage_ || !bitmap_ || key != LogicalCacheKey(CurrentSourcePath())) {
             return false;
         }
         if (currentImageMatchesSource_) return true;
-        if (!displayedSourceIdentity_.valid || !SamePath(path, displayedSourceIdentityPath_)) {
+        if (!displayedSourceIdentity_.valid || key != LogicalCacheKey(displayedSourceIdentityPath_)) {
             return false;
         }
         // A committed progressive draft belongs to the selected source. The
@@ -26802,7 +26815,7 @@ void RefreshUiFeedbackTicker() {
         if (currentImage_->progressiveDraft) return true;
         if (editWorkspaceRuntime_.Session().Active()) {
             return currentImage_->editPreview &&
-                SamePath(path, editWorkspaceRuntime_.SourcePath()) &&
+                key == LogicalCacheKey(editWorkspaceRuntime_.SourcePath()) &&
                 SameFileIdentity(displayedSourceIdentity_, editWorkspaceRuntime_.SourceIdentity());
         }
         // Ordinary history can restore an in-memory edit after a disk Undo,
@@ -26810,6 +26823,10 @@ void RefreshUiFeedbackTicker() {
         // the displayed source only once foreground navigation has settled.
         return !imageLoad_.IsForegroundActive() && !navigationAwaitingNewFrame_ &&
             (dirty_ || currentImage_->editPreview);
+    }
+
+    bool NormalThumbnailBrowserHasSelectedPresentation() const {
+        return CurrentImageActuallyDisplays(normalThumbnailBrowserState_.selectedPath);
     }
 
     bool NormalThumbnailBrowserSelectedContentReady() const {
@@ -26820,7 +26837,7 @@ void RefreshUiFeedbackTicker() {
         // longer matches the selected path, no foreground completion can ever make
         // this stale close request ready.  Retire it instead of leaving the browser
         // visible forever and permanently disabling the normal toolbar controls.
-        if (!SamePath(normalThumbnailBrowserState_.selectedPath, CurrentSourcePath())) {
+        if (LogicalCacheKey(normalThumbnailBrowserState_.selectedPath) != LogicalCacheKey(CurrentSourcePath())) {
             // The selected B path is resolved asynchronously, so A remains the
             // current logical source for a short interval. Keep B's final proxy
             // frame covering A until that exact resolver request commits/fails;
@@ -27360,7 +27377,7 @@ void RefreshUiFeedbackTicker() {
             thumbnailRecursiveSearchScanGeneration_ != 0u &&
             thumbnailRecursiveSearchScanGeneration_ == folderBrowse_.CurrentScanGeneration()) {
             folderBrowse_.CancelScanAuthority();
-            folderBrowse_.NextScanGeneration(); // terminal messages carry generation, not a ticket
+            folderBrowse_.NextThumbnailScanGeneration(); // terminal messages carry generation, not a ticket
             folderBrowse_.SetFolderScanPending(false);
             folderBrowse_.ClearPendingFolderPath();
         }
@@ -27479,6 +27496,7 @@ void RefreshUiFeedbackTicker() {
         if (!result.deletingCurrentNormalPhoto) {
             const auto currentPath = CurrentSourcePath();
             removeDeleted(files_);
+            folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
             const auto current = std::find_if(files_.begin(), files_.end(), [&](const auto& path) { return SamePath(path, currentPath); });
             if (current != files_.end()) currentIndex_ = static_cast<std::size_t>(current - files_.begin());
         }
@@ -30259,13 +30277,16 @@ void RefreshUiFeedbackTicker() {
         RefreshUiFeedbackTicker();
         UpdateToolbarState();
         suppressViewportDoubleClickUntil_ = GetTickCount64() + static_cast<ULONGLONG>(GetDoubleClickTime()) + 80u;
-        if (!SamePath(selectedPath, CurrentSourcePath())) {
+        pendingThumbnailComparePaths_.clear();
+        if (LogicalCacheKey(selectedPath) != LogicalCacheKey(CurrentSourcePath())) {
             try { folderBrowse_.RecordThumbnailFolderFileOpen(std::filesystem::path(selectedPath).parent_path().wstring()); } catch (...) {}
             PersistThumbnailFolderLists();
             normalThumbnailBrowserState_.transitionInitialPathGeneration = 0u;
-            OpenPath(selectedPath);
-            if (folderBrowse_.InitialPathResolvePending()) {
-                normalThumbnailBrowserState_.transitionInitialPathGeneration = folderBrowse_.CurrentInitialPathGeneration();
+            if (!TryNavigateToBrowseMember(selectedPath)) {
+                OpenPath(selectedPath);
+                if (folderBrowse_.InitialPathResolvePending()) {
+                    normalThumbnailBrowserState_.transitionInitialPathGeneration = folderBrowse_.CurrentInitialPathGeneration();
+                }
             }
         }
         // Bind any asynchronous target before snapping the geometry. A different
@@ -30283,13 +30304,19 @@ void RefreshUiFeedbackTicker() {
         std::vector<std::wstring> paths = normalThumbnailSelection_;
         if (workspaceMode_ == WorkspaceMode::Normal) {
             const std::wstring first = paths.front();
-            if (!SamePath(first, CurrentSourcePath()) || !currentImage_ || !bitmap_) {
+            if (!CurrentImageActuallyDisplays(first)) {
                 pendingThumbnailComparePaths_ = std::move(paths);
                 normalThumbnailBrowserState_.visible = false;
                 normalThumbnailBrowserState_.closing = false;
                 CloseThumbnailPopupPanels(false);
                 HideThumbnailSearchEdit();
-                OpenPath(first);
+                const bool firstIsLoading = LogicalCacheKey(first) == LogicalCacheKey(CurrentSourcePath()) &&
+                    (imageLoad_.IsForegroundActive() || advancedPreviewBrowsePending_);
+                if (!firstIsLoading) {
+                    if (!TryNavigateToBrowseMember(first)) OpenPath(first);
+                    else if (LogicalCacheKey(CurrentSourcePath()) != LogicalCacheKey(first))
+                        pendingThumbnailComparePaths_.clear();
+                }
                 return;
             }
             normalThumbnailBrowserState_.visible = false;
@@ -30313,7 +30340,11 @@ void RefreshUiFeedbackTicker() {
     void TryResumePendingThumbnailCompareOpen() {
         if (pendingThumbnailComparePaths_.size() < 2u || workspaceMode_ != WorkspaceMode::Normal ||
             !currentImage_ || !bitmap_) return;
-        if (!SamePath(pendingThumbnailComparePaths_.front(), CurrentSourcePath())) return;
+        if (LogicalCacheKey(pendingThumbnailComparePaths_.front()) != LogicalCacheKey(CurrentSourcePath())) {
+            if (!folderBrowse_.InitialPathResolvePending()) pendingThumbnailComparePaths_.clear();
+            return;
+        }
+        if (!CurrentImageActuallyDisplays(pendingThumbnailComparePaths_.front())) return;
         normalThumbnailSelection_ = pendingThumbnailComparePaths_;
         pendingThumbnailComparePaths_.clear();
         OpenNormalThumbnailSelectionInCompare();
@@ -32549,7 +32580,7 @@ void RefreshUiFeedbackTicker() {
         RECT viewport{};
         GetClientRect(hwnd_, &viewport);
         const float margin = UiF(10.0f);
-        const float horizontalPadding = UiF(shootingSection ? 10.0f : 6.0f);
+        const float horizontalPadding = UiF((shootingSection && expansionProgress > 0.001f) ? 10.0f : 6.0f);
         const float verticalPadding = UiF(3.0f);
         const float formatGap = UiF(4.0f);
         const float formatHorizontalPadding = UiF(8.0f);
@@ -32588,7 +32619,7 @@ void RefreshUiFeedbackTicker() {
         if (dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateTextLayout(
                 text.c_str(), static_cast<UINT32>(text.size()), imageInfoTextFormat_,
                 maximumTextWidth, UiF(42.0f), &layout)) && layout) {
-            layout->SetTextAlignment(shootingSection ? DWRITE_TEXT_ALIGNMENT_LEADING :
+            layout->SetTextAlignment((shootingSection && expansionProgress > 0.001f) ? DWRITE_TEXT_ALIGNMENT_LEADING :
                 hasFormatLabel ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER);
             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             layout->GetMetrics(&metrics);
@@ -32600,9 +32631,16 @@ void RefreshUiFeedbackTicker() {
         const float minBoxWidth = hasFormatLabel ? UiF(modelActive ? 108.0f : 166.0f) : UiF(60.0f);
         const float maximumBoxWidth = std::min(UiF(374.0f),
             std::max(minBoxWidth, availableWidth - formatBadgeWidth - activeFormatGap));
-        const float boxWidth = std::clamp(shootingSection ? UiF(322.0f) :
+        const float collapsedBoxWidth = std::clamp(
             layoutMeasuredWidth + horizontalPadding * 2.0f,
             minBoxWidth, maximumBoxWidth);
+        const float expandedBoxWidth = shootingSection
+            ? std::clamp(UiF(322.0f), collapsedBoxWidth, maximumBoxWidth)
+            : collapsedBoxWidth;
+        const float widthProgress = shootingSection
+            ? std::min(1.0f, expansionProgress * 1.35f)
+            : expansionProgress;
+        const float boxWidth = collapsedBoxWidth + (expandedBoxWidth - collapsedBoxWidth) * widthProgress;
         if (layout) {
             layout->SetMaxWidth(std::max(UiF(1.0f), boxWidth - horizontalPadding * 2.0f));
             layout->SetMaxHeight(std::max(UiF(1.0f), measuredHeight));
@@ -37129,7 +37167,7 @@ void RefreshUiFeedbackTicker() {
         }
         std::filesystem::path anchor = std::filesystem::path(directory) / L".qiewer-thumbnail-browser-anchor.jpg";
         const std::wstring requestedPath = anchor.wstring();
-        const std::uint64_t generation = folderBrowse_.NextScanGeneration();
+        const std::uint64_t generation = folderBrowse_.NextThumbnailScanGeneration();
         RetireExplorerOrderPending(false);
         folderBrowse_.SetPendingFolderPath(requestedPath);
         folderBrowse_.SetFolderScanPending(true);
@@ -37187,7 +37225,7 @@ void RefreshUiFeedbackTicker() {
 
         const std::wstring requestedPath =
             (std::filesystem::path(directory) / L".qiewer-recursive-search-anchor.jpg").wstring();
-        const std::uint64_t generation = folderBrowse_.NextScanGeneration();
+        const std::uint64_t generation = folderBrowse_.NextThumbnailScanGeneration();
         RetireExplorerOrderPending(false);
         folderBrowse_.SetPendingFolderPath(requestedPath);
         folderBrowse_.SetFolderScanPending(true);
@@ -37257,14 +37295,15 @@ void RefreshUiFeedbackTicker() {
 
     void QueueFolderScan(const std::wstring& path, uint64_t generation,
         bool includeCurrentIfMissing = true, bool refresh = false,
-        std::optional<fasticc::PostDeleteBrowseSelection> postDeleteSelection = std::nullopt) {
+        std::optional<fasticc::PostDeleteBrowseSelection> postDeleteSelection = std::nullopt,
+        bool reconcile = false) {
         if (folderBrowse_.HasExplicitInputSource()) {
             // File operations already update the existing navigation projection.
             // Keep that ordered source instead of expanding it to a directory.
             folderBrowse_.InstallExplicitInputSource(files_);
             return;
         }
-        folderBrowse_.ClearRawJpegGroupProjection();
+        if (!reconcile) folderBrowse_.ClearRawJpegGroupProjection();
         if (!refresh) folderBrowse_.SetFolderRefreshInProgress(false);
         folderBrowse_.SetFolderScanPending(true);
         if (!EnsureFolderScanWorkerStarted()) {
@@ -37284,6 +37323,7 @@ void RefreshUiFeedbackTicker() {
         request.preferRasterCompanion = settings_.preferRasterCompanion && !settings_.rawJpegGroupBrowse;
         request.includeCurrentIfMissing = includeCurrentIfMissing;
         request.refresh = refresh;
+        request.reconcile = reconcile;
         request.postDeleteSelection = std::move(postDeleteSelection);
         request.sortMode = fasticc::BrowseSortMode::FollowExplorer;
         const bool preservePendingNavigation =
@@ -37313,7 +37353,7 @@ void RefreshUiFeedbackTicker() {
             IsWindow(reinterpret_cast<HWND>(candidateSource));
         if (!retainedDirectoryMatches) folderBrowse_.OrderWindow() = {};
         order.request.sourceWindowHandle = candidateWindowAlive ? candidateSource : 0u;
-        order.request.refreshCurrent = refresh;
+        order.request.refreshCurrent = refresh || reconcile;
         order.request.sourceAnchorPath = explorerSourceAnchorPath_.empty() ? path : explorerSourceAnchorPath_;
         order.request.sourceAnchorIndex = explorerSourceAnchorIndex_;
         order.request.previousSortSignature = retainedDirectoryMatches && folderBrowse_.OrderWindow().usable()
@@ -37327,7 +37367,7 @@ void RefreshUiFeedbackTicker() {
             (order.request.sourceWindowHandle != 0u || order.request.discoverDirectorySource)) {
             QueueExplorerOrderWork(std::move(order));
         }
-        if (refresh) {
+        if (refresh || reconcile) {
             std::unordered_map<LogicalPathKey, std::pair<std::wstring, FileIdentityRecord>> baselines;
             const LogicalPathKey refreshFolderKey = LogicalCacheKey(std::filesystem::path(path).parent_path().wstring());
             const auto remember = [&](const std::wstring& candidate, const FileIdentityRecord& identity) {
@@ -37432,6 +37472,7 @@ void RefreshUiFeedbackTicker() {
         } else if (normalThumbnailBrowserState_.visible) {
             InvalidateImageViewport();
         }
+        if (folderBrowse_.IsLiveFolderReconcile()) return;
         ShowToast(!ordinary ? L"读取文件夹中断，请点击刷新重试" :
             (refresh ? L"文件夹刷新中断，已保留当前列表" : L"文件夹扫描中断，可继续浏览当前图片"));
     }
@@ -37495,6 +37536,7 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetFolderScanPending(false);
         const bool folderIndexTruncated = result->snapshot.truncated;
         const bool refresh = result->refresh;
+        const bool reconcile = result->reconcile;
         if (refresh) {
             folderBrowse_.SetFolderRefreshInProgress(false);
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
@@ -37642,11 +37684,44 @@ void RefreshUiFeedbackTicker() {
                 ? result->snapshot.requestedPath
                 : files_[currentIndex_]);
         const bool replacingDeletedPhoto = refresh && result->postDeleteSelection.has_value();
+        bool reconcileCurrentChanged = false;
+        if (reconcile) {
+            // A quiet reconcile follows the latest target. A scan anchored on the
+            // first slice must not replace a newer target or discard its edits.
+            if (folderIndexTruncated || result->snapshot.pathCasePolicy !=
+                    folderBrowse_.CompleteFolderProjectionPolicy()) {
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+                folderBrowse_.OrderWindow() = {};
+                RetireExplorerOrderPending(false);
+                return;
+            }
+            const auto key = LogicalCacheKey(visiblePath);
+            const auto oldFingerprint = folderBrowse_.FindFolderFingerprint(key);
+            const auto currentFingerprint = newFingerprints.find(key);
+            const auto previousIdentity = displayedSourceIdentity_.valid &&
+                LogicalCacheKey(displayedSourceIdentityPath_) == key ? displayedSourceIdentity_ :
+                (oldFingerprint ? oldFingerprint->identity : FileIdentityRecord{});
+            reconcileCurrentChanged = currentFingerprint == newFingerprints.end() ||
+                (previousIdentity.valid && !SameFileIdentity(previousIdentity, currentFingerprint->second.identity));
+            if (reconcileCurrentChanged && (dirty_ || workspaceMode_ != WorkspaceMode::Normal ||
+                    !CanReplaceCurrentSource() || folderBrowse_.InitialPathResolvePending())) {
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+                folderBrowse_.OrderWindow() = {};
+                RetireExplorerOrderPending(false);
+                InvalidateCachedPaths(result->refreshChangedCachePaths);
+                return;
+            }
+        }
         const auto deleteReplacementIndex = replacingDeletedPhoto
             ? ImageIndexAfterDeletion(result->snapshot.files, result->postDeleteSelection->deletedPath, visiblePath)
             : std::nullopt;
         if (result->snapshot.files.empty() || (replacingDeletedPhoto && !deleteReplacementIndex)) {
-            if (!refresh) return;
+            if (!refresh && !reconcile) return;
+            if (reconcile) {
+                folderBrowse_.OrderWindow() = {};
+                RetireExplorerOrderPending(false);
+                InvalidateCachedPaths(result->refreshChangedCachePaths);
+            }
             CancelForegroundLoadOverlays();
             imageLoad_.AdvanceGeneration();
             imageLoad_.SetForegroundActive(false);
@@ -37658,10 +37733,12 @@ void RefreshUiFeedbackTicker() {
             sequenceSession_.ClearFrameCatalog();
             ResetEmbeddedAnimationSequenceState();
             files_.clear();
+            folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+            RebuildNavigationIndex();
             InvalidateNormalThumbnailBrowserCandidateCache();
             sequenceSession_.ClearCandidateFlags();
             folderBrowse_.ReplaceFolderFingerprints(std::move(newFingerprints));
-                photoAssets_.clear();
+            photoAssets_.clear();
             folderBrowse_.ClearCompanionIndex();
             currentIndex_ = 0u;
             currentImage_.reset();
@@ -37684,22 +37761,26 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         const bool visibleChangedOnDisk = refresh;
-        if (refresh) {
+        if (refresh || reconcile) {
             // Full identity validation already happened on the scan worker. Add the
             // visible source unconditionally so explicit Refresh always re-reads the
             // file even after a same-size/same-mtime rewrite, then invalidate all
             // changed warm entries in one UI-thread cache pass.
             std::vector<std::wstring> invalidatedPaths = std::move(result->refreshChangedCachePaths);
-            if (!replacingDeletedPhoto) {
+            if ((refresh && !replacingDeletedPhoto) || reconcileCurrentChanged) {
                 invalidatedPaths.push_back(visiblePath);
             }
             InvalidateCachedPaths(invalidatedPaths);
         }
+        const bool completeProjection = !folderIndexTruncated &&
+            result->snapshot.files.size() == newFingerprints.size();
         folderBrowse_.ReplaceFolderFingerprints(std::move(newFingerprints));
         folderBrowse_.ReplaceCompanionIndex(
             std::move(result->rawRasterCompanionPaths), std::move(result->rasterCompanionByStem));
         photoAssets_ = std::move(result->snapshot.assets);
         files_ = std::move(result->snapshot.files);
+        folderBrowse_.SetCompleteFolderProjection(completeProjection
+            ? result->snapshot.pathCasePolicy : fasticc::PathCasePolicy::Unknown);
         RebuildNavigationIndex();
         if (settings_.rawJpegGroupBrowse) {
             folderBrowse_.RebuildRawJpegGroupProjection(files_, result->snapshot.pathCasePolicy,
@@ -37723,7 +37804,7 @@ void RefreshUiFeedbackTicker() {
         }
         const bool visibleStillExists = LogicalCacheKey(files_[currentIndex_]) == LogicalCacheKey(visiblePath);
         bool preferredMemberChanged = false;
-        if (RawJpegGroupNavigationActive() && !dirty_) {
+        if (!reconcile && RawJpegGroupNavigationActive() && !dirty_) {
             if (const auto preferred = folderBrowse_.PreferredRawJpegMember(currentIndex_)) {
                 preferredMemberChanged = *preferred != currentIndex_;
                 currentIndex_ = *preferred;
@@ -37738,7 +37819,8 @@ void RefreshUiFeedbackTicker() {
         RefreshSequenceAvailability();
         if (HasPendingNavigationSteps() && files_.size() > 1) {
             ProcessPendingNavigationIntent();
-        } else if (preferredMemberChanged || (refresh && (!visibleStillExists || visibleChangedOnDisk))) {
+        } else if (preferredMemberChanged || reconcileCurrentChanged ||
+            (refresh && (!visibleStillExists || visibleChangedOnDisk))) {
             // Only the changed current file is re-decoded. Unchanged files and
             // thumbnails remain warm; if the old current file disappeared the
             // deterministic fallback is the first image in the refreshed sort.
@@ -43903,7 +43985,11 @@ void RefreshUiFeedbackTicker() {
         // their own Qiewer windows and never participate in Next/Previous.
         if (CurrentFileUsesStandaloneViewer()) return;
         const BrowseContentKind targetKind = BrowseContentKind::Image2D;
-        if ((files_.size() <= 1 || (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable())) &&
+        const bool reconcilePending = folderBrowse_.IsLiveFolderReconcile() &&
+            (folderBrowse_.FolderScanPending() || (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable()));
+        const bool useLocalReconcile = reconcilePending && !folderBrowse_.OrderWindow().usable();
+        if (!useLocalReconcile &&
+            (files_.size() <= 1 || (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable())) &&
             InitialFolderScanOutstanding() && !shuttingDown_.load()) {
             // During startup the browse list is intentionally seeded with only
             // the requested file.  Never drop the first navigation merely
@@ -43931,15 +44017,17 @@ void RefreshUiFeedbackTicker() {
                 *toolbarRotationAutoSave_.deferredTarget < files_.size()
             ? *toolbarRotationAutoSave_.deferredTarget
             : currentIndex_;
-        if (explorerOrderPending_ && (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
+        if (!reconcilePending && explorerOrderPending_ &&
+            (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
             (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
             QueuePendingNavigationStep(direction);
             return;
         }
-        MaybeExtendExplorerOrder(direction);
-        const auto explorerTarget = ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
-        if (explorerTarget && explorerTarget->empty() && explorerOrderPending_) {
+        if (!reconcilePending) MaybeExtendExplorerOrder(direction);
+        const auto explorerTarget = useLocalReconcile ? std::nullopt :
+            ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
+        if (explorerTarget && explorerTarget->empty() && explorerOrderPending_ && !reconcilePending) {
             QueuePendingNavigationStep(direction);
             return;
         }
@@ -43949,7 +44037,8 @@ void RefreshUiFeedbackTicker() {
         }
         size_t target = navigationBase;
         bool targetResolved = false;
-        if (const auto grouped = RawJpegGroupNeighbour(navigationBase, direction)) {
+        if (const auto grouped = useLocalReconcile ? std::nullopt :
+                RawJpegGroupNeighbour(navigationBase, direction)) {
             target = *grouped;
             targetResolved = true;
         }
@@ -44394,8 +44483,17 @@ void RefreshUiFeedbackTicker() {
         if (DeferToolbarRotationNavigation(index)) return;
         if (index == currentIndex_) return;
         CloseModeGuidancePopup();
-        const int navigationDirection = index > currentIndex_ ? 1 : -1;
+        const auto targetPath = files_[index];
+        const auto openGeneration = folderBrowse_.CurrentInitialPathGeneration();
         if (!ConfirmSaveOrDiscardEdits()) return;
+        // A save or modal prompt can allow a directory reconciliation or a new
+        // open to run before this call resumes. Resolve the exact member again.
+        if (openGeneration != folderBrowse_.CurrentInitialPathGeneration() ||
+            !CurrentOperationGate().CanNavigate().allowed) return;
+        const auto acceptedIndex = NavigationIndexForPath(targetPath);
+        if (!acceptedIndex || *acceptedIndex >= files_.size() || *acceptedIndex == currentIndex_) return;
+        index = *acceptedIndex;
+        const int navigationDirection = index > currentIndex_ ? 1 : -1;
         ClearDirectCompareRecall();
         const size_t previousIndex = currentIndex_;
         const ULONGLONG navigationNow = GetTickCount64();
@@ -51709,6 +51807,374 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    enum class BatchNativeColorModel : std::uint8_t {
+        Unsupported,
+        Gray,
+        Rgb,
+        Cmyk,
+    };
+
+    struct BatchNativeColorInput {
+        UINT width = 0u;
+        UINT height = 0u;
+        UINT bytesPerPixel = 0u;
+        WICPixelFormatGUID pixelFormat{};
+        BatchNativeColorModel model = BatchNativeColorModel::Unsupported;
+        bool hasAlpha = false;
+        bool meaningfulAlpha = false;
+        std::vector<BYTE> pixels;
+        std::vector<BYTE> iccProfile;
+    };
+
+    static BatchNativeColorModel BatchColorModelForPixelFormat(
+        const WICPixelFormatGUID& format) noexcept {
+        if (format == GUID_WICPixelFormatBlackWhite || format == GUID_WICPixelFormat2bppGray ||
+            format == GUID_WICPixelFormat4bppGray || format == GUID_WICPixelFormat8bppGray ||
+            format == GUID_WICPixelFormat16bppGray) {
+            return BatchNativeColorModel::Gray;
+        }
+        if (IsWicCmykPixelFormat(format)) return BatchNativeColorModel::Cmyk;
+        if (format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat32bppBGR ||
+            format == GUID_WICPixelFormat32bppBGRA || format == GUID_WICPixelFormat32bppPBGRA ||
+            format == GUID_WICPixelFormat48bppRGB || format == GUID_WICPixelFormat64bppRGBA ||
+            format == GUID_WICPixelFormat64bppPRGBA ||
+            format == GUID_WICPixelFormat1bppIndexed || format == GUID_WICPixelFormat2bppIndexed ||
+            format == GUID_WICPixelFormat4bppIndexed || format == GUID_WICPixelFormat8bppIndexed) {
+            return BatchNativeColorModel::Rgb;
+        }
+        return BatchNativeColorModel::Unsupported;
+    }
+
+    static BatchNativeColorModel BatchColorModelForIcc(
+        const std::vector<BYTE>& profile) noexcept {
+        if (!ValidateIccProfile(profile) || profile.size() < 20u)
+            return BatchNativeColorModel::Unsupported;
+        if (std::memcmp(profile.data() + 16u, "GRAY", 4u) == 0)
+            return BatchNativeColorModel::Gray;
+        if (std::memcmp(profile.data() + 16u, "RGB ", 4u) == 0)
+            return BatchNativeColorModel::Rgb;
+        if (std::memcmp(profile.data() + 16u, "CMYK", 4u) == 0)
+            return BatchNativeColorModel::Cmyk;
+        return BatchNativeColorModel::Unsupported;
+    }
+
+    static bool BatchNativeFormatSupportedByTarget(
+        const GUID& container,
+        BatchNativeColorModel model,
+        bool meaningfulAlpha) noexcept {
+        if (IsEqualGUID(container, GUID_ContainerFormatJpeg)) {
+            return model == BatchNativeColorModel::Rgb || (!meaningfulAlpha &&
+                (model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Cmyk));
+        }
+        if (IsEqualGUID(container, GUID_ContainerFormatPng)) {
+            return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb;
+        }
+        if (IsEqualGUID(container, GUID_ContainerFormatTiff)) {
+            return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb ||
+                model == BatchNativeColorModel::Cmyk;
+        }
+        // BMP does not have the established embedded-profile path used by the
+        // color-aware JPEG, PNG and TIFF encoders.
+        return false;
+    }
+
+    static HRESULT ReadBatchFrameIccProfile(
+        IWICImagingFactory* factory,
+        IWICBitmapFrameDecode* frame,
+        std::vector<BYTE>& profile,
+        bool& profileWasPresent) noexcept {
+        profile.clear();
+        profileWasPresent = false;
+        if (!factory || !frame) return E_INVALIDARG;
+        UINT count = 0u;
+        const HRESULT countHr = frame->GetColorContexts(0u, nullptr, &count);
+        if (FAILED(countHr) || count == 0u) return S_OK;
+        std::array<Microsoft::WRL::ComPtr<IWICColorContext>, 16> owners;
+        std::array<IWICColorContext*, 16> contexts{};
+        if (count > contexts.size()) return S_FALSE;
+        for (UINT index = 0; index < count; ++index) {
+            const HRESULT hr = factory->CreateColorContext(owners[index].GetAddressOf());
+            if (FAILED(hr)) return hr;
+            contexts[index] = owners[index].Get();
+        }
+        UINT actual = 0u;
+        const HRESULT hr = frame->GetColorContexts(count, contexts.data(), &actual);
+        if (FAILED(hr)) return hr;
+        for (UINT index = 0u; index < (std::min)(count, actual); ++index) {
+            IWICColorContext* context = contexts[index];
+            WICColorContextType type = WICColorContextUninitialized;
+            if (FAILED(context->GetType(&type)) || type != WICColorContextProfile) continue;
+            profileWasPresent = true;
+            UINT bytes = 0u;
+            if (FAILED(context->GetProfileBytes(0u, nullptr, &bytes)) ||
+                bytes < 128u || bytes > fasticc::kMaximumIccProfileBytes) continue;
+            std::vector<BYTE> candidate;
+            try { candidate.resize(bytes); }
+            catch (...) { return E_OUTOFMEMORY; }
+            if (FAILED(context->GetProfileBytes(bytes, candidate.data(), &bytes)) ||
+                bytes > candidate.size()) continue;
+            candidate.resize(bytes);
+            if (!ValidateIccProfile(candidate)) continue;
+            profile = std::move(candidate);
+            return S_OK;
+        }
+        return profileWasPresent ? S_FALSE : S_OK;
+    }
+
+    static HRESULT CopyBatchNativePixels(
+        IWICBitmapSource* source,
+        UINT width,
+        UINT height,
+        UINT bytesPerPixel,
+        std::vector<BYTE>& pixels,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel) {
+        pixels.clear();
+        const std::uint64_t stride64 = static_cast<std::uint64_t>(width) * bytesPerPixel;
+        const std::uint64_t bytes64 = stride64 * height;
+        if (!source || width == 0u || height == 0u || width > INT_MAX || height > INT_MAX ||
+            bytesPerPixel == 0u ||
+            stride64 > UINT_MAX || bytes64 > UINT_MAX || bytes64 > SIZE_MAX) {
+            return E_INVALIDARG;
+        }
+        try { pixels.resize(static_cast<std::size_t>(bytes64)); }
+        catch (...) { return E_OUTOFMEMORY; }
+        constexpr UINT kRowsPerChunk = 64u;
+        for (UINT y = 0u; y < height; y += kRowsPerChunk) {
+            if (shouldCancel && shouldCancel()) {
+                pixels.clear();
+                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
+            const UINT rows = (std::min)(kRowsPerChunk, height - y);
+            const UINT chunkBytes = static_cast<UINT>(stride64 * rows);
+            WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), static_cast<INT>(rows)};
+            const HRESULT hr = source->CopyPixels(&rect, static_cast<UINT>(stride64),
+                chunkBytes, pixels.data() + static_cast<std::size_t>(stride64) * y);
+            if (FAILED(hr)) {
+                pixels.clear();
+                return hr;
+            }
+        }
+        return S_OK;
+    }
+
+    static HRESULT DecodeBatchNativeColorInput(
+        IWICImagingFactory* factory,
+        const std::wstring& path,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel,
+        BatchNativeColorInput& output) {
+        output = BatchNativeColorInput{};
+        if (!factory || path.empty()) return E_INVALIDARG;
+        if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+        Microsoft::WRL::ComPtr<IWICBitmapSource> oriented;
+        HRESULT hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf());
+        GUID sourceContainer{};
+        if (SUCCEEDED(hr)) hr = decoder->GetContainerFormat(&sourceContainer);
+        if (FAILED(hr)) return hr;
+        if (sourceContainer == GUID_ContainerFormatPng) {
+            if (HasAnimatedPngControlChunk(path)) return S_FALSE;
+        } else if (sourceContainer != GUID_ContainerFormatJpeg &&
+                   sourceContainer != GUID_ContainerFormatTiff &&
+                   sourceContainer != GUID_ContainerFormatBmp) {
+            return S_FALSE;
+        }
+        UINT frameCount = 0u;
+        hr = decoder->GetFrameCount(&frameCount);
+        if (FAILED(hr)) return hr;
+        if (frameCount != 1u) return S_FALSE;
+        hr = decoder->GetFrame(0u, frame.GetAddressOf());
+        WICPixelFormatGUID sourceFormat{};
+        if (SUCCEEDED(hr)) hr = frame->GetPixelFormat(&sourceFormat);
+        if (FAILED(hr)) return hr;
+        BatchNativeColorInput candidate{};
+        candidate.model = BatchColorModelForPixelFormat(sourceFormat);
+        if (candidate.model == BatchNativeColorModel::Unsupported) return S_FALSE;
+        bool profilePresent = false;
+        hr = ReadBatchFrameIccProfile(factory, frame.Get(), candidate.iccProfile, profilePresent);
+        if (hr != S_OK) return hr;
+        if ((candidate.iccProfile.empty() && candidate.model == BatchNativeColorModel::Rgb) ||
+            (!candidate.iccProfile.empty() &&
+                BatchColorModelForIcc(candidate.iccProfile) != candidate.model)) {
+            return S_FALSE;
+        }
+
+        hr = fasticc::CreateOrientedSource(factory, frame.Get(), oriented.GetAddressOf());
+        if (SUCCEEDED(hr)) hr = oriented->GetSize(&candidate.width, &candidate.height);
+        if (FAILED(hr)) return hr;
+        if (candidate.width == 0u || candidate.height == 0u ||
+            candidate.width > INT_MAX || candidate.height > INT_MAX) return S_FALSE;
+
+        if (candidate.model == BatchNativeColorModel::Cmyk) {
+            candidate.pixelFormat = GUID_WICPixelFormat32bppCMYK;
+            candidate.bytesPerPixel = 4u;
+            std::vector<BYTE> alpha;
+            hr = CopyCanonicalCmyk8(oriented.Get(), candidate.width, candidate.height,
+                candidate.pixels, alpha, shouldCancel);
+            if (FAILED(hr)) return hr;
+            if (std::any_of(alpha.begin(), alpha.end(), [](BYTE value) { return value != 255u; })) {
+                return S_FALSE;
+            }
+        } else {
+            WICPixelFormatGUID orientedFormat{};
+            hr = oriented->GetPixelFormat(&orientedFormat);
+            if (FAILED(hr)) return hr;
+            if (BatchColorModelForPixelFormat(orientedFormat) != candidate.model) return S_FALSE;
+            candidate.pixelFormat = candidate.model == BatchNativeColorModel::Gray
+                ? GUID_WICPixelFormat8bppGray
+                : (orientedFormat == GUID_WICPixelFormat24bppBGR ||
+                    orientedFormat == GUID_WICPixelFormat32bppBGR ||
+                    orientedFormat == GUID_WICPixelFormat48bppRGB
+                        ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA);
+            candidate.hasAlpha = candidate.pixelFormat == GUID_WICPixelFormat32bppBGRA;
+            candidate.bytesPerPixel = candidate.model == BatchNativeColorModel::Gray ? 1u
+                : (candidate.hasAlpha ? 4u : 3u);
+            Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+            IWICBitmapSource* pixels = oriented.Get();
+            if (orientedFormat != candidate.pixelFormat) {
+                hr = factory->CreateFormatConverter(converter.GetAddressOf());
+                if (SUCCEEDED(hr)) hr = converter->Initialize(pixels, candidate.pixelFormat,
+                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+                if (FAILED(hr)) return hr;
+                pixels = converter.Get();
+            }
+            hr = CopyBatchNativePixels(pixels, candidate.width, candidate.height,
+                candidate.bytesPerPixel, candidate.pixels, shouldCancel);
+            if (FAILED(hr)) return hr;
+            if (candidate.hasAlpha) {
+                for (std::size_t offset = 3u; offset < candidate.pixels.size(); offset += 4u) {
+                    if (candidate.pixels[offset] != 255u) {
+                        candidate.meaningfulAlpha = true;
+                        break;
+                    }
+                }
+            }
+        }
+        output = std::move(candidate);
+        return S_OK;
+    }
+
+    static HRESULT ResizeBatchNativeColorInput(
+        const BatchNativeColorInput& source,
+        UINT targetWidth,
+        UINT targetHeight,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel,
+        BatchNativeColorInput& output) {
+        output = BatchNativeColorInput{};
+        if (source.width == 0u || source.height == 0u || targetWidth == 0u || targetHeight == 0u ||
+            source.bytesPerPixel == 0u) return E_INVALIDARG;
+        if (targetWidth == source.width && targetHeight == source.height) {
+            try { output = source; }
+            catch (...) { return E_OUTOFMEMORY; }
+            return S_OK;
+        }
+        const std::uint64_t stride64 = static_cast<std::uint64_t>(targetWidth) * source.bytesPerPixel;
+        const std::uint64_t bytes64 = stride64 * targetHeight;
+        const std::uint64_t sourceBytes64 = static_cast<std::uint64_t>(source.width) *
+            source.height * source.bytesPerPixel;
+        if (stride64 > UINT_MAX || bytes64 > UINT_MAX || bytes64 > SIZE_MAX ||
+            sourceBytes64 > source.pixels.size()) return E_OUTOFMEMORY;
+        try {
+            output.iccProfile = source.iccProfile;
+            output.pixels.resize(static_cast<std::size_t>(bytes64));
+        } catch (...) {
+            output = BatchNativeColorInput{};
+            return E_OUTOFMEMORY;
+        }
+
+        output.width = targetWidth;
+        output.height = targetHeight;
+        output.bytesPerPixel = source.bytesPerPixel;
+        output.pixelFormat = source.pixelFormat;
+        output.model = source.model;
+        output.hasAlpha = source.hasAlpha;
+        output.meaningfulAlpha = false;
+        const UINT channels = source.bytesPerPixel;
+        const bool straightAlpha = IsEqualGUID(source.pixelFormat, GUID_WICPixelFormat32bppBGRA);
+        constexpr UINT kRowsPerChunk = 32u;
+        for (UINT y = 0u; y < targetHeight; ++y) {
+            if ((y % kRowsPerChunk) == 0u && shouldCancel && shouldCancel()) {
+                output = BatchNativeColorInput{};
+                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            }
+            const double sourceY = ((static_cast<double>(y) + 0.5) * source.height / targetHeight) - 0.5;
+            const double clampedY = (std::max)(0.0, (std::min)(sourceY, static_cast<double>(source.height - 1u)));
+            const UINT y0 = static_cast<UINT>(clampedY);
+            const UINT y1 = (std::min)(y0 + 1u, source.height - 1u);
+            const double fy = clampedY - y0;
+            for (UINT x = 0u; x < targetWidth; ++x) {
+                const double sourceX = ((static_cast<double>(x) + 0.5) * source.width / targetWidth) - 0.5;
+                const double clampedX = (std::max)(0.0, (std::min)(sourceX, static_cast<double>(source.width - 1u)));
+                const UINT x0 = static_cast<UINT>(clampedX);
+                const UINT x1 = (std::min)(x0 + 1u, source.width - 1u);
+                const double fx = clampedX - x0;
+                const std::size_t sampleOffsets[4] = {
+                    (static_cast<std::size_t>(y0) * source.width + x0) * channels,
+                    (static_cast<std::size_t>(y0) * source.width + x1) * channels,
+                    (static_cast<std::size_t>(y1) * source.width + x0) * channels,
+                    (static_cast<std::size_t>(y1) * source.width + x1) * channels,
+                };
+                const double weights[4] = {
+                    (1.0 - fx) * (1.0 - fy), fx * (1.0 - fy),
+                    (1.0 - fx) * fy, fx * fy,
+                };
+                const std::size_t destination = (static_cast<std::size_t>(y) * targetWidth + x) * channels;
+                double values[4]{};
+                for (UINT sample = 0u; sample < 4u; ++sample) {
+                    const double alpha = straightAlpha
+                        ? source.pixels[sampleOffsets[sample] + 3u] / 255.0 : 1.0;
+                    for (UINT channel = 0u; channel < channels; ++channel) {
+                        double component = source.pixels[sampleOffsets[sample] + channel];
+                        if (channel < 3u) component *= alpha;
+                        values[channel] += component * weights[sample];
+                    }
+                }
+                for (UINT channel = 0u; channel < channels; ++channel) {
+                    double value = values[channel];
+                    if (straightAlpha && channel < 3u)
+                        value = values[3] > 0.0 ? value * 255.0 / values[3] : 0.0;
+                    output.pixels[destination + channel] = static_cast<BYTE>(std::clamp(
+                        static_cast<int>(std::lround(value)), 0, 255));
+                }
+                if (output.hasAlpha && output.pixels[destination + 3u] != 255u)
+                    output.meaningfulAlpha = true;
+            }
+        }
+        if (IsEqualGUID(source.pixelFormat, GUID_WICPixelFormat32bppBGR)) {
+            for (std::size_t offset = 3u; offset < output.pixels.size(); offset += 4u)
+                output.pixels[offset] = 255u;
+        }
+        return S_OK;
+    }
+
+    static bool VerifyBatchNativeColorOutput(
+        const std::wstring& path,
+        const BatchNativeColorInput& expected,
+        IWICImagingFactory* factory,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel) noexcept {
+        if (!factory || path.empty() || (shouldCancel && shouldCancel())) return false;
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        HRESULT hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad, &decoder);
+        if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
+        WICPixelFormatGUID outputFormat{};
+        if (SUCCEEDED(hr)) hr = frame->GetPixelFormat(&outputFormat);
+        if (SUCCEEDED(hr) && BatchColorModelForPixelFormat(outputFormat) != expected.model) hr = E_FAIL;
+        if (SUCCEEDED(hr) && !expected.iccProfile.empty()) {
+            std::vector<BYTE> actualProfile;
+            bool profilePresent = false;
+            hr = ReadBatchFrameIccProfile(factory, frame, actualProfile, profilePresent);
+            if (SUCCEEDED(hr) && (hr != S_OK || !profilePresent || actualProfile != expected.iccProfile))
+                hr = E_FAIL;
+        }
+        SafeRelease(frame);
+        SafeRelease(decoder);
+        return SUCCEEDED(hr);
+    }
+
     static HRESULT EncodeImageToFile(
         const std::wstring& path,
         const GUID& container,
@@ -51718,7 +52184,8 @@ void RefreshUiFeedbackTicker() {
         IWICImagingFactory* factory = nullptr,
         bool preservePngColorSemantics = false,
         unsigned int densityDpi = 0u,
-        FileIdentityRecord* encodedIdentity = nullptr) {
+        FileIdentityRecord* encodedIdentity = nullptr,
+        const BatchNativeColorInput* nativeColorInput = nullptr) {
         if (encodedIdentity) *encodedIdentity = {};
         if (!factory) {
             return E_FAIL;
@@ -51737,20 +52204,40 @@ void RefreshUiFeedbackTicker() {
         IWICMetadataBlockWriter* metadataWriter = nullptr;
         IWICMetadataQueryWriter* metadataQueryWriter = nullptr;
         IWICColorContext* outputColorContext = nullptr;
+        IWICColorContext* nativeColorContext = nullptr;
         std::vector<BYTE> encodedPixels;
         const wchar_t* encodeStage = L"create-stream";
-        const std::vector<BYTE>* pixelsForEncoding = &image.srgbPixels;
+        const UINT encodeWidth = nativeColorInput ? nativeColorInput->width : image.width;
+        const UINT encodeHeight = nativeColorInput ? nativeColorInput->height : image.height;
+        const std::vector<BYTE>* pixelsForEncoding = nativeColorInput
+            ? &nativeColorInput->pixels : &image.srgbPixels;
+        if (nativeColorInput && (nativeColorInput->width == 0u || nativeColorInput->height == 0u ||
+            nativeColorInput->bytesPerPixel == 0u ||
+            BatchColorModelForPixelFormat(nativeColorInput->pixelFormat) != nativeColorInput->model ||
+            !BatchNativeFormatSupportedByTarget(container, nativeColorInput->model,
+                nativeColorInput->meaningfulAlpha))) {
+            return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        }
         // Opaque JPEGs are by far the common case. Avoid copying the complete
         // full-resolution BGRA buffer unless alpha actually needs flattening.
-        if (IsEqualGUID(container, GUID_ContainerFormatJpeg) && HasMeaningfulAlpha(image)) {
-            encodedPixels = image.srgbPixels;
+        const bool jpeg = IsEqualGUID(container, GUID_ContainerFormatJpeg);
+        const bool outputNeedsAlpha = nativeColorInput
+            ? nativeColorInput->meaningfulAlpha : HasMeaningfulAlpha(image);
+        if (jpeg && outputNeedsAlpha) {
+            encodedPixels = *pixelsForEncoding;
+            // Native RGB pixels are straight BGRA. The ordinary sRGB path
+            // supplies premultiplied BGRA. Matte in each input's own space.
+            const bool straightAlpha = nativeColorInput != nullptr;
             for (std::size_t offset = 0; offset + 3 < encodedPixels.size(); offset += 4) {
                 const UINT alpha = encodedPixels[offset + 3];
                 if (alpha == 255u) continue;
                 const UINT background = 255u - alpha;
-                encodedPixels[offset + 0] = static_cast<BYTE>(std::min<UINT>(255u, encodedPixels[offset + 0] + background));
-                encodedPixels[offset + 1] = static_cast<BYTE>(std::min<UINT>(255u, encodedPixels[offset + 1] + background));
-                encodedPixels[offset + 2] = static_cast<BYTE>(std::min<UINT>(255u, encodedPixels[offset + 2] + background));
+                for (std::size_t channel = 0u; channel < 3u; ++channel) {
+                    const UINT value = encodedPixels[offset + channel];
+                    const UINT foreground = straightAlpha ? (value * alpha + 127u) / 255u : value;
+                    encodedPixels[offset + channel] =
+                        static_cast<BYTE>((std::min)(255u, foreground + background));
+                }
                 encodedPixels[offset + 3] = 255u;
             }
             pixelsForEncoding = &encodedPixels;
@@ -51818,23 +52305,27 @@ void RefreshUiFeedbackTicker() {
         }
         if (SUCCEEDED(hr)) {
             encodeStage = L"set-size";
-            hr = frame->SetSize(image.width, image.height);
+            hr = frame->SetSize(encodeWidth, encodeHeight);
         }
         if (SUCCEEDED(hr) && densityDpi > 0u) {
             const double dpi = static_cast<double>(densityDpi);
             hr = frame->SetResolution(dpi, dpi);
         }
 
-        const bool outputNeedsAlpha = HasMeaningfulAlpha(image);
-        WICPixelFormatGUID targetFormat =
-            (IsEqualGUID(container, GUID_ContainerFormatJpeg) ||
-             (IsEqualGUID(container, GUID_ContainerFormatPng) && !outputNeedsAlpha))
-                ? GUID_WICPixelFormat24bppBGR
-                : GUID_WICPixelFormat32bppBGRA;
+        WICPixelFormatGUID targetFormat = nativeColorInput
+            ? (jpeg && nativeColorInput->model == BatchNativeColorModel::Rgb
+                ? GUID_WICPixelFormat24bppBGR : nativeColorInput->pixelFormat)
+            : ((jpeg ||
+                (IsEqualGUID(container, GUID_ContainerFormatPng) && !outputNeedsAlpha))
+                    ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA);
         const WICPixelFormatGUID requestedTargetFormat = targetFormat;
         if (SUCCEEDED(hr)) {
             encodeStage = L"set-pixel-format";
             hr = frame->SetPixelFormat(&targetFormat);
+        }
+        if (SUCCEEDED(hr) && nativeColorInput &&
+            BatchColorModelForPixelFormat(targetFormat) != nativeColorInput->model) {
+            hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         }
         if (SUCCEEDED(hr) && IsEqualGUID(container, GUID_ContainerFormatPng) &&
             !IsEqualGUID(targetFormat, requestedTargetFormat)) {
@@ -51865,14 +52356,31 @@ void RefreshUiFeedbackTicker() {
             if (SUCCEEDED(metadataHr) && metadataWriter) {
                 metadataWriter->InitializeFromBlockReader(metadataReader);
 
-                // The edited pixels are already in their final visual orientation.
-                // Reset copied EXIF/TIFF orientation to prevent a second rotation.
                 const HRESULT metadataQueryWriterHr = frame->GetMetadataQueryWriter(&metadataQueryWriter);
                 if (SUCCEEDED(metadataQueryWriterHr) && metadataQueryWriter) {
-                // Normal edited saves are normalized to sRGB. PNG storage-only
-                // compression is different: it must preserve the source file's color
-                // interpretation, including the absence of an sRGB tag.
-                    if (!(preservePngColorSemantics && IsEqualGUID(container, GUID_ContainerFormatPng))) {
+                    if (nativeColorInput) {
+                        // Preserve non-color metadata from the source, but let the
+                        // original ICC bytes be written through WIC's color-context
+                        // path. This prevents stale/duplicate PNG ICC and gamma chunks.
+                        if (!nativeColorInput->iccProfile.empty()) {
+                            metadataQueryWriter->RemoveMetadataByName(L"/iCCP");
+                            metadataQueryWriter->RemoveMetadataByName(L"/sRGB/RenderingIntent");
+                            metadataQueryWriter->RemoveMetadataByName(L"/gAMA");
+                            metadataQueryWriter->RemoveMetadataByName(L"/cHRM");
+                            metadataQueryWriter->RemoveMetadataByName(L"/ifd/{ushort=34675}");
+                            metadataQueryWriter->RemoveMetadataByName(L"/app1/ifd/{ushort=34675}");
+                        }
+                        // The copied EXIF orientation describes the input raster,
+                        // while native pixels have already been normalized.
+                        PROPVARIANT orientation{};
+                        orientation.vt = VT_UI2;
+                        orientation.uiVal = 1u;
+                        metadataQueryWriter->SetMetadataByName(L"/app1/ifd/{ushort=274}", &orientation);
+                        metadataQueryWriter->SetMetadataByName(L"/ifd/{ushort=274}", &orientation);
+                    } else if (!(preservePngColorSemantics &&
+                        IsEqualGUID(container, GUID_ContainerFormatPng))) {
+                        // Normal edited saves are normalized to sRGB. PNG
+                        // storage-only compression instead keeps the source tags.
                         metadataQueryWriter->RemoveMetadataByName(L"/iCCP");
                         metadataQueryWriter->RemoveMetadataByName(L"/ifd/{ushort=34675}");
                         metadataQueryWriter->RemoveMetadataByName(L"/app1/ifd/{ushort=34675}");
@@ -51899,7 +52407,7 @@ void RefreshUiFeedbackTicker() {
         // source metadata. Do not use SetColorContexts on PNG: the WIC PNG
         // encoder path is intentionally kept free of the known WritePixels
         // failure triggered by that call.
-        if (SUCCEEDED(hr) && IsEqualGUID(container, GUID_ContainerFormatPng) &&
+        if (SUCCEEDED(hr) && !nativeColorInput && IsEqualGUID(container, GUID_ContainerFormatPng) &&
             !preservePngColorSemantics) {
             if (!metadataQueryWriter) {
                 frame->GetMetadataQueryWriter(&metadataQueryWriter);
@@ -51922,34 +52430,48 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
-        if (SUCCEEDED(hr) && fasticc::policy::kPreserveIcc &&
+        if (SUCCEEDED(hr) && nativeColorInput && !nativeColorInput->iccProfile.empty()) {
+            hr = CreateValidatedIccContextFromBytes(factory, nativeColorInput->iccProfile,
+                &nativeColorContext);
+            if (SUCCEEDED(hr) && nativeColorContext) {
+                IWICColorContext* contexts[] = {nativeColorContext};
+                hr = frame->SetColorContexts(1u, contexts);
+            }
+        } else if (SUCCEEDED(hr) && !nativeColorInput && fasticc::policy::kPreserveIcc &&
             !IsEqualGUID(container, GUID_ContainerFormatPng) &&
             SUCCEEDED(CreateSrgbContext(factory, &outputColorContext)) && outputColorContext) {
             IWICColorContext* contexts[] = {outputColorContext};
             // Best effort: not every WIC encoder accepts a color context.
-            frame->SetColorContexts(1, contexts);
+            frame->SetColorContexts(1u, contexts);
         }
 
         if (SUCCEEDED(hr)) {
             encodeStage = L"create-source-bitmap";
-            if (!pixelsForEncoding || pixelsForEncoding->empty() || pixelsForEncoding->size() > UINT_MAX) {
+            const UINT sourceBytesPerPixel = nativeColorInput ? nativeColorInput->bytesPerPixel : 4u;
+            const std::uint64_t sourceStride64 = static_cast<std::uint64_t>(encodeWidth) *
+                sourceBytesPerPixel;
+            const std::uint64_t sourceBytes64 = sourceStride64 * encodeHeight;
+            if (!pixelsForEncoding || pixelsForEncoding->empty() ||
+                sourceStride64 > UINT_MAX || sourceBytes64 > UINT_MAX ||
+                sourceBytes64 > pixelsForEncoding->size()) {
                 hr = E_INVALIDARG;
             } else {
                 hr = factory->CreateBitmapFromMemory(
-                    image.width,
-                    image.height,
-                    GUID_WICPixelFormat32bppPBGRA,
-                    image.width * 4u,
-                    static_cast<UINT>(pixelsForEncoding->size()),
+                    encodeWidth,
+                    encodeHeight,
+                    nativeColorInput ? nativeColorInput->pixelFormat : GUID_WICPixelFormat32bppPBGRA,
+                    static_cast<UINT>(sourceStride64),
+                    static_cast<UINT>(sourceBytes64),
                     const_cast<BYTE*>(pixelsForEncoding->data()),
                     &sourceBitmap);
             }
         }
-        if (SUCCEEDED(hr)) {
+        const bool needsConverter = !nativeColorInput || nativeColorInput->pixelFormat != targetFormat;
+        if (SUCCEEDED(hr) && needsConverter) {
             encodeStage = L"create-format-converter";
             hr = factory->CreateFormatConverter(&converter);
         }
-        if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(hr) && needsConverter) {
             encodeStage = L"initialize-format-converter";
             hr = converter->Initialize(
                 sourceBitmap,
@@ -51961,7 +52483,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (SUCCEEDED(hr)) {
             encodeStage = L"write-pixels";
-            hr = frame->WriteSource(converter, nullptr);
+            hr = frame->WriteSource(needsConverter
+                ? static_cast<IWICBitmapSource*>(converter) : sourceBitmap, nullptr);
         }
         if (SUCCEEDED(hr)) {
             encodeStage = L"commit-frame";
@@ -51995,13 +52518,14 @@ void RefreshUiFeedbackTicker() {
         FileIdentityRecord stripIdentity{};
         if (identityHandle != INVALID_HANDLE_VALUE)
             stripIdentity = fasticc::QueryFileHandleIdentity(identityHandle);
-        if (SUCCEEDED(hr) && IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
+        if (SUCCEEDED(hr) && !nativeColorInput && IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
             !StripAllJpegIccBlocksFileInPlace(path, &stripIdentity)) {
             encodeStage = L"normalize-jpeg-icc";
             hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         }
 
         SafeRelease(outputColorContext);
+        SafeRelease(nativeColorContext);
         SafeRelease(metadataQueryWriter);
         SafeRelease(metadataWriter);
         SafeRelease(metadataReader);
@@ -54008,9 +54532,16 @@ void RefreshUiFeedbackTicker() {
             result->record.files.clear();
             result->record.backupIdentities.clear();
         }
+        const auto restoredVersions = result->record.restoredIdentities;
         DeleteDeletedAssetUndoRecord(result->record);
         ClearSnapshotDeque(redoStack_);
-        if (!refreshTarget.empty()) {
+        const auto currentPath = CurrentSourcePath();
+        const bool reconciled = !partial && !dirty_ && CanReplaceCurrentSource() &&
+            ApplyVerifiedBrowseChange(currentPath, {}, restoredVersions, refreshTarget);
+        if (reconciled) {
+            ResetEditSession();
+            LoadCurrent();
+        } else if (!refreshTarget.empty()) {
             folderBrowse_.SetPendingFolderPath(refreshTarget);
             folderBrowse_.SetFolderRefreshInProgress(true);
             const std::uint64_t undoScanGen = folderBrowse_.NextScanGeneration();
@@ -54481,11 +55012,17 @@ void RefreshUiFeedbackTicker() {
             if (!snapshot.replacementPath.empty()) InvalidateCachedPath(snapshot.replacementPath);
 
             if (!snapshot.replacementPath.empty()) {
-                for (std::wstring& file : files_) {
-                    if (SamePath(file, snapshot.replacementPath)) file = snapshot.originalPath;
+                const std::vector<std::wstring> removed = replacementRemoved
+                    ? std::vector<std::wstring>{snapshot.replacementPath} : std::vector<std::wstring>{};
+                const auto restoredIdentity = QueryFileIdentity(snapshot.originalPath);
+                if (!ApplyVerifiedBrowseChange(snapshot.replacementPath, removed,
+                        {{snapshot.originalPath, restoredIdentity}}, snapshot.originalPath)) {
+                    for (std::wstring& file : files_) {
+                        if (SamePath(file, snapshot.replacementPath)) file = snapshot.originalPath;
+                    }
+                    folderBrowse_.SetPendingFolderPath(snapshot.originalPath);
+                    QueueFolderScan(snapshot.originalPath, folderBrowse_.NextScanGeneration());
                 }
-                folderBrowse_.SetPendingFolderPath(snapshot.originalPath);
-                QueueFolderScan(snapshot.originalPath, folderBrowse_.NextScanGeneration());
             }
             // The original on-disk file now corresponds to the snapshot being
             // restored. Keep this independent of the current undo/redo cursor.
@@ -54858,6 +55395,12 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         const std::wstring& scanTarget = result.neighbor.empty() ? result.displayPath : result.neighbor;
+        if (result.success && LogicalCacheKey(CurrentSourcePath()) == LogicalCacheKey(result.displayPath) &&
+            ApplyVerifiedBrowseChange(result.displayPath, result.paths, {}, scanTarget)) {
+            ResetEditSession();
+            LoadCurrent();
+            return;
+        }
         folderBrowse_.SetPendingFolderPath(scanTarget);
         folderBrowse_.SetFolderRefreshInProgress(true);
         const auto generation = folderBrowse_.NextScanGeneration();
@@ -55055,6 +55598,7 @@ void RefreshUiFeedbackTicker() {
                         result->splitContentRevision = splitRemoval->contentRevision;
                         result->splitSourceIdentity = splitRemoval->sourceIdentity;
                         result->splitFirstOutputIdentity = splitRemoval->outputIdentities.front();
+                        result->splitFolderProjection = std::move(splitRemoval->folderProjection);
                         result->splitOutputVersions.reserve(splitRemoval->outputs.size());
                         for (std::size_t i = 0u; i < splitRemoval->outputs.size(); ++i)
                             result->splitOutputVersions.emplace_back(splitRemoval->outputs[i], splitRemoval->outputIdentities[i]);
@@ -55293,6 +55837,7 @@ void RefreshUiFeedbackTicker() {
             if (result->success && displayWasRecycled && !shuttingDown_.load() &&
                 result->splitLoadGeneration == imageLoad_.CurrentGeneration() &&
                 result->splitContentRevision == contentMutationRevision_ &&
+                !folderBrowse_.InitialPathResolvePending() &&
                 SamePath(displayedSourceIdentityPath_, result->displayPath) &&
                 SameFileIdentity(displayedSourceIdentity_, result->splitSourceIdentity) &&
                 CurrentOperationGate().CanReplaceSource().allowed &&
@@ -55302,7 +55847,9 @@ void RefreshUiFeedbackTicker() {
                 // This explicit target must not be filtered by a retained
                 // explicit-input list or replaced with an ordinary neighbor.
                 dirty_ = false;
-                OpenPath(result->neighbor);
+                if (!ApplySplitFolderMutation(result->displayPath, result->splitOutputVersions,
+                        result->splitFolderProjection.get(), true))
+                    OpenPath(result->neighbor);
             }
             ShowToast(L"切片已保存，原图已移除；关闭前可用 Ctrl+Z 恢复原图", 6000u);
             UpdateToolbarState();
@@ -55361,14 +55908,18 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState();
             InvalidateImageViewport();
         } else if (!originalNormalViewMoved && displayWasRecycled && !result->neighbor.empty()) {
-            folderBrowse_.SetPendingFolderPath(result->neighbor);
-            QueueFolderScan(result->neighbor, folderBrowse_.NextScanGeneration());
+            if (!result->success || !ApplyVerifiedBrowseChange(currentPath, result->paths, {}, currentPath)) {
+                folderBrowse_.SetPendingFolderPath(result->neighbor);
+                QueueFolderScan(result->neighbor, folderBrowse_.NextScanGeneration());
+            }
         } else if (originalNormalViewMoved && displayWasRecycled && workspaceMode_ == WorkspaceMode::Normal &&
             !currentPath.empty() && !folderBrowse_.FolderScanPending() &&
             SamePath(std::filesystem::path(currentPath).parent_path().wstring(),
                 std::filesystem::path(result->displayPath).parent_path().wstring())) {
-            folderBrowse_.SetPendingFolderPath(currentPath);
-            QueueFolderScan(currentPath, folderBrowse_.NextScanGeneration());
+            if (!result->success || !ApplyVerifiedBrowseChange(currentPath, result->paths, {}, currentPath)) {
+                folderBrowse_.SetPendingFolderPath(currentPath);
+                QueueFolderScan(currentPath, folderBrowse_.NextScanGeneration());
+            }
         }
     }
 
@@ -56399,6 +56950,8 @@ void RefreshUiFeedbackTicker() {
         const bool stillCurrentSource = SamePath(CurrentSourcePath(), result->sourcePath) &&
             (!toolbarPendingResult || toolbarPendingDisplayed);
         const bool convertedPath = !output.empty() && !SamePath(output, result->sourcePath);
+        const bool adoptSavedSource = stillCurrentSource && !editWorkspaceRuntime_.Session().Active() &&
+            editWorkspaceRuntime_.Recipe().revision == result->recipeRevision;
         const auto reloadSavedSource = [&]() {
             const auto before = imageLoad_.CurrentGeneration();
             LoadCurrent();
@@ -56416,15 +56969,17 @@ void RefreshUiFeedbackTicker() {
         // render before starting any UI reload or folder scan.
         result->rendered.reset();
         if (stillCurrentSource) RefreshCurrentImageFileInfo();
-        if (convertedPath) {
-            // Keep the in-memory folder list consistent even when an auto-save
-            // completes after the user has navigated away and back.
+        const bool reconciledConversion = convertedPath && (adoptSavedSource || !stillCurrentSource) &&
+            ApplyVerifiedBrowseChange(result->sourcePath,
+                result->sourceRecycledAfterConversion ? std::vector<std::wstring>{result->sourcePath}
+                    : std::vector<std::wstring>{},
+                {{output, result->committedIdentity}}, adoptSavedSource ? output : CurrentSourcePath());
+        if (convertedPath && adoptSavedSource && !reconciledConversion) {
             for (std::wstring& file : files_) {
                 if (SamePath(file, result->sourcePath)) file = output;
             }
         }
-        if (stillCurrentSource && !editWorkspaceRuntime_.Session().Active() &&
-            editWorkspaceRuntime_.Recipe().revision == result->recipeRevision) {
+        if (adoptSavedSource) {
             dirty_ = false;
             // An overwrite/replace is a disk-commit boundary. Preserve exactly
             // one pre-commit snapshot so Ctrl+Z restores both the pixels and the
@@ -56455,9 +57010,13 @@ void RefreshUiFeedbackTicker() {
             editOutputKind_ = EditOutputKind::General;
             if (convertedPath) {
                 if (!result->overwriteRequested) diskBaselineImage_ = currentImage_;
-                folderBrowse_.SetPendingFolderPath(output);
-                const uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
-                QueueFolderScan(output, scanGeneration);
+                if (reconciledConversion) {
+                    reloadSavedSource();
+                } else {
+                    folderBrowse_.SetPendingFolderPath(output);
+                    const uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
+                    QueueFolderScan(output, scanGeneration);
+                }
             } else {
                 reloadSavedSource();
             }
@@ -57104,13 +57663,16 @@ void RefreshUiFeedbackTicker() {
                     }
                 }
             }
-            if (!files_.empty() && currentIndex_ < files_.size()) files_[currentIndex_] = output;
+            InvalidateCachedPath(output);
+            const bool reconciledConversion = ApplyVerifiedBrowseChange(source,
+                sourceRecycled ? std::vector<std::wstring>{source} : std::vector<std::wstring>{},
+                {{output, committedIdentity}}, output);
+            if (!reconciledConversion && currentIndex_ < files_.size()) files_[currentIndex_] = output;
             currentImageMatchesSource_ = true;
             diskBaselineImage_ = currentImage_;
             displayedSourceIdentity_ = committedIdentity;
             displayedSourceIdentityPath_ = output;
             BeginImagePresentationEpoch(L"save-format-conversion");
-            InvalidateCachedPath(output);
             StoreCachedImage(output, currentImage_);
             // Format conversion changes the backing path. If the user asked
             // for overwrite semantics, Ctrl+Z returns to the original source and
@@ -57124,9 +57686,11 @@ void RefreshUiFeedbackTicker() {
                 // Exporting a copy is not a destructive disk commit. Preserve the
                 // current edit history; Ctrl+Z must never delete the exported file.
             }
-            folderBrowse_.SetPendingFolderPath(output);
-            const uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
-            QueueFolderScan(output, scanGeneration);
+            if (!reconciledConversion) {
+                folderBrowse_.SetPendingFolderPath(output);
+                const uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
+                QueueFolderScan(output, scanGeneration);
+            }
         }
         UpdateToolbarState();
         UpdateTitle();
@@ -58229,32 +58793,42 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(preparedBitmap);
             return false;
         }
-        folderBrowse_.NextInitialPathGeneration();
+        const auto browseIndex = NavigationIndexForPath(path);
+        const bool reuseBrowse = browseIndex && *browseIndex < files_.size() &&
+            (folderBrowse_.HasExplicitInputSource() ||
+                folderBrowse_.CompleteFolderProjectionPolicy() != fasticc::PathCasePolicy::Unknown) &&
+            SameFileIdentity(knownIdentity, CachedFolderIdentity(path));
+        RetireInitialPathForBrowseHandoff();
         CancelForegroundLoadOverlays();
         imageLoad_.AdvanceGeneration();
         imageLoad_.SetForegroundActive(false);
         imageLoad_.ClearForegroundQueue();
         ResetEditSession();
-        ClearThumbnailBitmaps();
-        ClearThumbnailImageCache();
         transientSourceDisplayName_.clear();
         transientSourceFileSize_ = 0u;
         transientSourceFileSizeKnown_ = false;
         transientSourceFormat_.clear();
         currentClipboardEncodedBytes_.reset();
-        folderBrowse_.ClearCompanionIndex();
-        photoAssets_.clear();
-        folderBrowse_.ReplaceFolderFingerprints({});
-        imageCache_.ClearCurrentCachePath();
-        folderBrowse_.ClearExplicitInputSource();
-        files_.assign(1u, path);
-        InvalidateNormalThumbnailBrowserCandidateCache();
-        sequenceSession_.ResetCandidateFlags(1u);
-        currentIndex_ = 0u;
+        imageCache_.SetCurrentCachePath(LogicalCacheKey(path));
+        currentRawAliasPath_.clear();
+        if (reuseBrowse) {
+            currentIndex_ = *browseIndex;
+        } else {
+            ClearThumbnailBitmaps();
+            ClearThumbnailImageCache();
+            folderBrowse_.ClearCompanionIndex();
+            photoAssets_.clear();
+            folderBrowse_.ReplaceFolderFingerprints({});
+            folderBrowse_.ClearExplicitInputSource();
+            files_.assign(1u, path);
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            sequenceSession_.ResetCandidateFlags(1u);
+            currentIndex_ = 0u;
+            ClearGpuFrameCache();
+        }
         sequenceSession_.SetAvailability(false);
         sequenceSession_.ClearFrameCatalog();
         ResetEmbeddedAnimationSequenceState();
-        ClearGpuFrameCache();
         ResetViewForNewImage();
         currentImage_ = image;
         currentImageMatchesSource_ = true;
@@ -58279,9 +58853,11 @@ void RefreshUiFeedbackTicker() {
         RefreshCurrentImageFileInfo();
         RefreshSequenceAvailability();
         StartGifAnimation();
-        const std::uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
-        folderBrowse_.SetPendingFolderPath(path);
-        QueueFolderScan(path, scanGeneration);
+        if (!reuseBrowse) {
+            const std::uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
+            folderBrowse_.SetPendingFolderPath(path);
+            QueueFolderScan(path, scanGeneration);
+        }
         QueueAdjacentPrefetch();
         QueueTemporaryGroupPrefetch();
         UpdateToolbarState();
@@ -58740,10 +59316,12 @@ void RefreshUiFeedbackTicker() {
         const ImageLoadSourceKind originalSourceKind = originalSnapshot.sourceKind;
         const auto originalClipboardBytes = originalSnapshot.clipboardBytes;
         const FileIdentityRecord originalIdentity = originalSnapshot.identity;
-        const std::wstring previousNormalPath = CurrentSourcePath();
+        const std::wstring previousNormalPath = currentIndex_ < files_.size() ? files_[currentIndex_] : std::wstring{};
         const bool sameUnderlyingNormal = originalImage && originalImage == currentImage_ &&
             ((originalSourceKind == ImageLoadSourceKind::File && !originalPath.empty() &&
-                SamePath(previousNormalPath, originalPath)) ||
+                LogicalCacheKey(previousNormalPath) == LogicalCacheKey(originalPath) &&
+                (!originalIdentity.valid || !displayedSourceIdentity_.valid ||
+                    SameFileIdentity(originalIdentity, displayedSourceIdentity_))) ||
              (originalSourceKind == ImageLoadSourceKind::Clipboard && previousNormalPath.empty()));
         const int originalPane = ComparePaneForRole(CompareRole::Original);
         if (originalImage && originalPane >= 0) {
@@ -61601,6 +62179,7 @@ void RefreshUiFeedbackTicker() {
 
         bool committed = false;
         bool sourceRemovedByCommit = false;
+        FileIdentityRecord outputIdentity;
         std::wstring error;
         if (SamePath(source, finalPath)) {
             committed = ReplaceOriginalFile(
@@ -61614,6 +62193,7 @@ void RefreshUiFeedbackTicker() {
                 error = publish.error;
             } else {
                 committed = true;
+                outputIdentity = publish.committedIdentity;
                 // A format-changing Save follows the existing source-retention
                 // preference. Create Copy always leaves the captured source alone.
                 if (createCopy || !replaceSourceAfterFormatChange) {
@@ -61666,9 +62246,13 @@ void RefreshUiFeedbackTicker() {
         InvalidateCachedPath(source);
         InvalidateCachedPath(finalPath);
         if (!SamePath(source, finalPath) && !files_.empty() && currentIndex_ < files_.size()) {
-            files_[currentIndex_] = finalPath;
-            folderBrowse_.SetPendingFolderPath(finalPath);
-            QueueFolderScan(finalPath, folderBrowse_.NextScanGeneration());
+            if (!ApplyVerifiedBrowseChange(source,
+                    sourceRemovedByCommit ? std::vector<std::wstring>{source} : std::vector<std::wstring>{},
+                    {{finalPath, outputIdentity}}, finalPath)) {
+                files_[currentIndex_] = finalPath;
+                folderBrowse_.SetPendingFolderPath(finalPath);
+                QueueFolderScan(finalPath, folderBrowse_.NextScanGeneration());
+            }
         }
         compression_.Clear();
         RefreshCurrentImageFileInfo();
@@ -65275,7 +65859,8 @@ void RefreshUiFeedbackTicker() {
                 // enrichment pass. This makes the browse list usable after one
                 // cheap directory enumeration instead of waiting for PBR, sequence
                 // and shell-order work. The full result remains authoritative.
-                if (!request.refresh && !request.thumbnailOnly && !request.ticket.cancellation.IsCancelled()) {
+                if (!request.refresh && !request.reconcile && !request.thumbnailOnly &&
+                    !request.ticket.cancellation.IsCancelled()) {
                     const bool fastPassForeground = backgroundMode &&
                         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) != FALSE;
                     try {
@@ -65330,6 +65915,7 @@ void RefreshUiFeedbackTicker() {
                 result->generation = request.generation;
                 result->ticket = request.ticket;
                 result->refresh = request.refresh;
+                result->reconcile = request.reconcile;
                 result->postDeleteSelection = std::move(request.postDeleteSelection);
                 result->thumbnailOnly = request.thumbnailOnly;
                 result->thumbnailRecursiveSearch = request.thumbnailRecursiveSearch;
@@ -65497,9 +66083,9 @@ void RefreshUiFeedbackTicker() {
                             });
                     } else result->snapshot = fasticc::ScanImageFolder(
                         request.path,
-                        request.preferRasterCompanion,
+                        request.preferRasterCompanion && !request.reconcile,
                         request.includeCurrentIfMissing,
-                        request.sortMode,
+                        request.reconcile ? fasticc::BrowseSortMode::NameAscending : request.sortMode,
                         [this, ticket = request.ticket, generation = request.generation]() {
                             return ticket.cancellation.IsCancelled() || shuttingDown_.load() ||
                                 folderBrowse_.CurrentScanGeneration() != generation;
@@ -65623,7 +66209,7 @@ void RefreshUiFeedbackTicker() {
                                 result->rasterCompanionByStem[stem] = companion;
                             }
                         }
-                        if (request.refresh && !request.refreshCacheBaselines.empty()) {
+                        if (!request.refreshCacheBaselines.empty()) {
                             result->refreshChangedCachePaths.reserve(request.refreshCacheBaselines.size());
                             for (const auto& baseline : request.refreshCacheBaselines) {
                                 if (request.ticket.cancellation.IsCancelled() ||
@@ -68885,6 +69471,7 @@ private:
     fasticc::OverlayLease aggregateRecipeSaveLease_{};
     fasticc::OverlayLease closeDrainOverlayLease_{};
     std::wstring lastSplitOutputPath_;
+    FileIdentityRecord lastSplitOutputIdentity_{};
     std::wstring toastText_;
     ULONGLONG toastStartedAt_ = 0u;
     UINT toastDurationMs_ = 0u;

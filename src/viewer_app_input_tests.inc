@@ -38,6 +38,89 @@
         const auto c = (root / L"C.png").wstring();
         const auto model = (root / L"nearby.obj").wstring();
         const auto pdf = (root / L"nearby.pdf").wstring();
+        const auto pumpUntil = [&](const auto& ready) {
+            const auto deadline = GetTickCount64() + 2000u;
+            while (!ready() && GetTickCount64() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0u, 0u, PM_REMOVE)) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            return ready();
+        };
+        // Input routing also injects provisional, explicit and thumbnail-only
+        // sources. Start this scenario with a real ordinary folder commit.
+        OpenResolvedPath(a);
+        DispatchDeferredFolderScan();
+        if (!pumpUntil([&] { return CurrentImageActuallyDisplays(a) && !folderBrowse_.FolderScanPending() &&
+                folderBrowse_.CompleteFolderProjectionPolicy() != fasticc::PathCasePolicy::Unknown; })) return 7;
+        const auto originalFiles = files_;
+        QueueThumbnailDirectoryScan(root.wstring());
+        if (!pumpUntil([&] { return !folderBrowse_.FolderScanPending(); }) ||
+            folderBrowse_.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown) return 18;
+        const auto folderGeneration = folderBrowse_.CurrentScanGeneration();
+        const auto itemCount = ThumbnailBrowserChildFolders().size() + NormalThumbnailBrowserCandidateIndices().size();
+        for (std::size_t item = ThumbnailBrowserChildFolders().size(); item < itemCount; ++item) {
+            const auto path = NormalThumbnailBrowserImagePathForItem(item);
+            if (path && LogicalCacheKey(*path) == LogicalCacheKey(b)) {
+                OpenNormalThumbnailBrowserItem(item);
+                break;
+            }
+        }
+        if (!SamePath(CurrentSourcePath(), b) || folderBrowse_.InitialPathResolvePending() ||
+            !pumpUntil([&] { return CurrentImageActuallyDisplays(b); }) ||
+            files_ != originalFiles || folderBrowse_.CurrentScanGeneration() != folderGeneration) return 8;
+
+        normalThumbnailSelection_ = {c, a};
+        OpenNormalThumbnailSelectionInCompare();
+        if (!pumpUntil([&] { return workspaceMode_ == WorkspaceMode::Compare &&
+                SamePath(CurrentSourcePath(), c); }) || files_ != originalFiles ||
+            folderBrowse_.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown) return 9;
+        StartCompareLoadForRole(FileImageLoadSource(b), CompareRole::Original, CompareLoadReason::ManualOpen);
+        if (!pumpUntil([&] {
+                const auto original = compareSession_.SnapshotPane(CompareRoleIndex(CompareRole::Original));
+                return SamePath(original.path, b) && original.image && original.identity.valid;
+            })) return 10;
+        const auto compareFolderGeneration = folderBrowse_.CurrentScanGeneration();
+        ExitCompareWorkspace();
+        if (!CurrentImageActuallyDisplays(b) || files_ != originalFiles ||
+            folderBrowse_.CurrentScanGeneration() != compareFolderGeneration) return 11;
+
+        compression_.Clear();
+        compression_.sourcePath = b;
+        compression_.sourceIdentity = QueryFileIdentity(b);
+        compression_.temporaryPath = (root / L"verified-browse-stage.tmp").wstring();
+        compression_.finalPath = b;
+        if (!SaveImageToChosenPath(*currentImage_, compression_.temporaryPath, GUID_ContainerFormatPng, {},
+                nullptr, nullptr, nullptr, {}, nullptr, -1, false, 0u, {}, &compression_.stagedIdentity)) return 12;
+        const auto added = CompressionCopyFinalPath(b, compression_.finalPath);
+        SetWorkspaceMode(WorkspaceMode::CompressionCompare);
+        CreateCompressionCopy();
+        const auto addedIdentity = QueryFileIdentity(added);
+        if (!addedIdentity.valid || !SamePath(CurrentSourcePath(), added) ||
+            !folderBrowse_.IsLiveFolderReconcile() || !folderBrowse_.FolderScanPending() ||
+            !NavigationIndexForPath(added) || !NavigationIndexForPath(b)) return 13;
+        const auto serial = navigationActiveSerial_;
+        Navigate(-1);
+        if (!SamePath(CurrentSourcePath(), b) || navigationActiveSerial_ != serial + 1u ||
+            HasPendingNavigationSteps()) return 14;
+        NavigateTo(*NavigationIndexForPath(added), true);
+        if (!pumpUntil([&] { return !folderBrowse_.FolderScanPending() &&
+                CurrentImageActuallyDisplays(added); })) return 15;
+        if (!fasticc::FileCommitTransaction::DeleteOwnedFile(added, addedIdentity)) return 16;
+        InvalidateCachedPath(added);
+        DeletePhotoAsyncResult verifiedDeletion{};
+        verifiedDeletion.success = true;
+        verifiedDeletion.displayPath = added;
+        verifiedDeletion.paths = {added};
+        verifiedDeletion.neighbor = b;
+        RefreshFolderAfterImageDeletion(verifiedDeletion);
+        if (!SamePath(CurrentSourcePath(), b) || NavigationIndexForPath(added) ||
+            !folderBrowse_.IsLiveFolderReconcile() || !folderBrowse_.FolderScanPending() ||
+            !pumpUntil([&] { return !folderBrowse_.FolderScanPending(); })) return 17;
+
         const auto refresh = [&](const std::wstring& deleted, const std::wstring& preferred,
                                  std::vector<std::wstring> files, bool resetAnimation = false) {
             BeginDeleteReplacement(deleted, 1);

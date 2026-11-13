@@ -26,6 +26,15 @@ with ordinary session Undo. Every captured slice is protected and verified befor
 cleanup; history eviction does not create a second cleanup authority, and starting
 Undo revokes the prior close acceptance. Unknown recovery data is never swept.
 
+On a complete current ordinary directory projection, Split also transports the
+published path identities and prepares local order and Sequence candidates on
+its existing export worker. The current folder authority admits that update
+and reconciles it on the existing scan and Explorer order workers. Ordinary
+navigation can use the accepted directory projection while they run.
+The same folder authority admits verified same-directory save, delete and
+restore changes. Thumbnail selection and Compare adoption can select an
+existing member of the committed navigation source with its order intact.
+
 Principal production owners are:
 
 - ordinary request eligibility: `ViewerPipelineRuntime`;

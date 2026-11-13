@@ -1409,6 +1409,19 @@
             pending->sourceIdentity = sourceIdentity;
             pending->outputs.reserve(exportRects.size());
             pending->outputIdentities.reserve(exportRects.size());
+            if (!folderBrowse_.HasExplicitInputSource() && !folderBrowse_.FolderScanPending() &&
+                !folderBrowse_.InitialPathResolvePending() && currentIndex_ < files_.size() &&
+                folderBrowse_.CompleteFolderProjectionPolicy() != fasticc::PathCasePolicy::Unknown) {
+                try {
+                    pending->folderProjection = std::make_shared<SplitFolderProjection>();
+                    pending->folderProjection->scanGeneration = folderBrowse_.CurrentScanGeneration();
+                    pending->folderProjection->files = files_;
+                    if (pending->removeSourceAfterExport)
+                        pending->folderProjection->files.erase(pending->folderProjection->files.begin() + currentIndex_);
+                } catch (const std::bad_alloc&) {
+                    pending->folderProjection.reset();
+                }
+            }
             auxiliaryThreads_.emplace_back([this, requestId, generation, loadGeneration, contentRevision,
                     sourcePath, source, exportRects,
                     result = std::move(pending)]() mutable {
@@ -1478,6 +1491,17 @@
                 } catch (...) {
                     result->result = E_FAIL;
                     result->error = L"切片导出发生内部错误。";
+                }
+                if (SUCCEEDED(result->result) && result->folderProjection && !result->outputs.empty() && !cancelled()) {
+                    try {
+                        auto& projection = *result->folderProjection;
+                        projection.files.insert(projection.files.end(), result->outputs.begin(), result->outputs.end());
+                        fasticc::SortImagePathsNaturally(projection.files);
+                        projection.sequenceCandidates = fasticc::IndexFolderSequenceCandidates(projection.files, cancelled);
+                    } catch (...) {
+                        // Optional browse preparation cannot change the export's disk result.
+                        result->folderProjection.reset();
+                    }
                 }
                 if (cancelled()) result->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 SafeRelease(factory);
@@ -1554,6 +1578,99 @@
             false, &exported.sourceIdentity, &members, &exported);
     }
 
+    bool ApplySplitFolderMutation(
+        const std::wstring& source,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>& outputs,
+        SplitFolderProjection* projection, bool sourceRemoved) {
+        const auto casePolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+        if (!projection || projection->scanGeneration != folderBrowse_.CurrentScanGeneration() ||
+            casePolicy == fasticc::PathCasePolicy::Unknown || folderBrowse_.HasExplicitInputSource() ||
+            folderBrowse_.InitialPathResolvePending() || workspaceMode_ != WorkspaceMode::Normal ||
+            folderBrowse_.FolderScanPending() || currentIndex_ >= files_.size() || outputs.empty()) return false;
+        const auto sourceKey = LogicalCacheKey(source);
+        if (sourceKey.empty() || LogicalCacheKey(files_[currentIndex_]) != sourceKey) return false;
+        const std::wstring& target = sourceRemoved ? outputs.front().first : source;
+        const auto targetPosition = std::find(projection->files.begin(), projection->files.end(), target);
+        if (targetPosition == projection->files.end()) return false;
+        const auto targetIndex = static_cast<std::size_t>(targetPosition - projection->files.begin());
+        const auto directory = std::filesystem::path(source).parent_path();
+        const auto directoryKey = LogicalCacheKey(directory.wstring());
+        const auto stemKey = [&](const std::wstring& path) {
+            const std::filesystem::path value(path);
+            return LogicalCacheKey((value.parent_path() / value.stem()).wstring());
+        };
+        std::unordered_set<LogicalPathKey> affectedStems;
+        if (sourceRemoved) affectedStems.insert(stemKey(source));
+        std::vector<std::wstring> outputPaths;
+        outputPaths.reserve(outputs.size());
+        for (const auto& [path, identity] : outputs) {
+            const auto key = LogicalCacheKey(path);
+            if (key.empty() || !identity.valid ||
+                (!identity.logicalPathKey.empty() && identity.logicalPathKey != key) ||
+                LogicalCacheKey(std::filesystem::path(path).parent_path().wstring()) != directoryKey ||
+                folderBrowse_.FindNavigationIndex(key)) return false;
+            affectedStems.insert(stemKey(path));
+            outputPaths.push_back(path);
+        }
+        // Only unchanged companion relationships can be carried forward. The
+        // full scan remains the authority when a changed stem can affect RAW.
+        if (std::any_of(files_.begin(), files_.end(), [&](const std::wstring& path) {
+                return IsRawExtension(path) && affectedStems.count(stemKey(path)) != 0u;
+            })) return false;
+
+        if (sourceRemoved) {
+            photoAssets_.erase(std::remove_if(photoAssets_.begin(), photoAssets_.end(),
+                [&](const fasticc::PhotoAsset& asset) { return asset.displayKey == sourceKey; }), photoAssets_.end());
+            folderBrowse_.EraseFolderFingerprint(sourceKey);
+        }
+        InvalidateCachedPaths(outputPaths);
+        for (const auto& [path, identity] : outputs)
+            UpsertPublishedBrowsePath(path, identity, casePolicy, true);
+        files_ = std::move(projection->files);
+        RebuildNavigationIndex();
+        currentIndex_ = targetIndex;
+        if (settings_.rawJpegGroupBrowse)
+            folderBrowse_.RebuildRawJpegGroupProjection(files_, casePolicy, true, false, false);
+        sequenceSession_.SetCandidateFlags(std::move(projection->sequenceCandidates), files_.size());
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        PruneThumbnailInputSelection();
+
+        QueueVerifiedBrowseReconcile(target, casePolicy);
+        if (sourceRemoved) {
+            ResetEditSession();
+            ClearDirectCompareRecall();
+            currentRawAliasPath_.clear();
+            sequenceSession_.ClearFrameCatalog();
+            ResetEmbeddedAnimationSequenceState();
+            LoadCurrent();
+        } else {
+            QueueAdjacentPrefetch();
+        }
+        RefreshSequenceAvailability();
+        UpdateTitle();
+        UpdateToolbarState();
+        return true;
+    }
+
+    void OpenLastSplitOutput() {
+        if (lastSplitOutputPath_.empty()) return;
+        const auto path = lastSplitOutputPath_;
+        if (lastSplitOutputIdentity_.valid && workspaceMode_ == WorkspaceMode::Normal &&
+            !dirty_ && !folderBrowse_.HasExplicitInputSource() &&
+            folderBrowse_.CompleteFolderProjectionPolicy() != fasticc::PathCasePolicy::Unknown &&
+            CanReplaceCurrentSource() && CurrentOperationGate().CanNavigate().allowed) {
+            const auto key = LogicalCacheKey(path);
+            const auto index = folderBrowse_.FindNavigationIndex(key);
+            if (index && *index < files_.size() && LogicalCacheKey(files_[*index]) == key &&
+                SameFileIdentity(lastSplitOutputIdentity_, QueryFileIdentity(path, fasticc::FileIdentityQuerySite::Ui))) {
+                RetireInitialPathForBrowseHandoff();
+                NavigateTo(*index, true);
+                return;
+            }
+        }
+        OpenPath(path);
+    }
+
     void HandleSplitExportReady(SplitExportAsyncResult* rawResult) {
         std::unique_ptr<SplitExportAsyncResult> result(rawResult);
         if (!result || result->requestId == 0u) return;
@@ -1587,6 +1704,7 @@
         }
         if (result->outputs.empty()) {
             lastSplitOutputPath_.clear();
+            lastSplitOutputIdentity_ = {};
             ShowToast(result->skippedBlank != 0u
                     ? L"全部切片均为纯白或纯黑，已自动跳过；原图已保留。"
                     : L"切片导出未生成输出文件，原图已保留。",
@@ -1603,6 +1721,8 @@
             result->loadGeneration != imageLoad_.CurrentGeneration() || result->contentRevision != contentMutationRevision_ ||
             !SamePath(sourcePath, CurrentSourcePath())) return;
         lastSplitOutputPath_ = firstOutput;
+        lastSplitOutputIdentity_ = result->outputIdentities.empty()
+            ? FileIdentityRecord{} : result->outputIdentities.front();
         CancelSplitMode();
 
         if (result->removeSourceAfterExport) {
@@ -1613,6 +1733,13 @@
 
         // The pre-export Keep choice retains this source view. Report once and
         // expose the first output through the existing context-menu command.
+        if (result->outputIdentities.size() == count) {
+            std::vector<std::pair<std::wstring, FileIdentityRecord>> versions;
+            versions.reserve(count);
+            for (std::size_t index = 0; index < count; ++index)
+                versions.emplace_back(result->outputs[index], result->outputIdentities[index]);
+            ApplySplitFolderMutation(sourcePath, versions, result->folderProjection.get(), false);
+        }
         std::wstring message = L"切片已保存到原文件夹：" + outputFolder +
             L"（共 " + std::to_wstring(count) + L" 张，跳过 " +
             std::to_wstring(result->skippedBlank) + L" 张；原图已保留）";

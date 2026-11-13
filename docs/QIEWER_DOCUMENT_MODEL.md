@@ -416,6 +416,14 @@ originating current view opens the identity-checked first slice after removal.
 Load generation, content revision and displayed source identity must still match,
 and the source-replacement policy must allow navigation. Newer edits or another
 workspace retain their UI state rather than being cleared by a late completion.
+When the current ordinary directory projection can accept the published
+members, Keep adds them without replacing the displayed source, and Remove
+selects the first slice through the ordinary load owner with the remaining
+directory context. The explicit first-slice command can use the current
+directory list when the published identity still matches.
+Verified same-directory deletion and restoration can update the existing
+browse list before the folder scan completes. The accepted Undo result retains
+its existing display target, checkpoint and recovery semantics.
 Failure/empty/partial/stale completion retains the source. This explicit user
 choice remains the Split-specific behavior; ordinary deletion now follows the
 standard native policy described above. The native-recycle setting is enabled
