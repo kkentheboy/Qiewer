@@ -26,6 +26,11 @@ struct DecodedImage {
     // Zero means unknown. Full-resolution images keep these equal to width/height.
     UINT sourceWidth = 0;
     UINT sourceHeight = 0;
+    // True when this pixel buffer is known to span the full, oriented source
+    // image. A reduced preview may have integer-rounded dimensions whose ratio
+    // differs slightly from the source; ordinary JPEG browsing can still use
+    // the verified source geometry for Fit and view-coordinate mapping.
+    bool sourceGeometryVerified = false;
     // The edge actually decoded into this object. Zero means that the object
     // is a full-resolution result; a non-zero value is the bounded decoded
     // level used by the viewer. This is intentionally separate from the

@@ -415,32 +415,48 @@
         const auto cacheOriginalPixels = cachePixels;
         const UINT cacheOriginalWidth = cacheWidth;
         const UINT cacheOriginalHeight = cacheHeight;
+        UINT cacheSourceWidth = 0u;
+        UINT cacheSourceHeight = 0u;
+        bool cacheSourceGeometryVerified = false;
         const bool cacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight,
+            &cacheSourceWidth, &cacheSourceHeight, &cacheSourceGeometryVerified);
         const bool cacheShape = (cacheWidth == 160u && cacheHeight == 106u) ||
             (cacheWidth == 106u && cacheHeight == 160u);
         const bool cacheNativeShape = (cacheOriginalWidth == 160u && cacheOriginalHeight == 120u) ||
             (cacheOriginalWidth == 120u && cacheOriginalHeight == 160u);
         check(cacheSourceReady && cacheNativeShape && cacheCrop && cacheShape &&
+            cacheSourceGeometryVerified && cacheSourceWidth > 0u && cacheSourceHeight > 0u &&
             cachePixels.size() == static_cast<std::size_t>(cacheWidth) * cacheHeight * 4u,
             L"real WIC oriented thumbnail repairs the Explorer-cache payload to 160x106 or 106x160");
 
         const auto repairedPixels = cachePixels;
         const UINT repairedWidth = cacheWidth;
         const UINT repairedHeight = cacheHeight;
+        UINT secondSourceWidth = 0u;
+        UINT secondSourceHeight = 0u;
+        bool secondSourceGeometryVerified = false;
         const bool secondCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight,
+            &secondSourceWidth, &secondSourceHeight, &secondSourceGeometryVerified);
         check(cacheSourceReady && !secondCacheCrop && cacheWidth == repairedWidth &&
-            cacheHeight == repairedHeight && cachePixels == repairedPixels,
+            cacheHeight == repairedHeight && cachePixels == repairedPixels &&
+            secondSourceGeometryVerified && secondSourceWidth == cacheSourceWidth &&
+            secondSourceHeight == cacheSourceHeight,
             L"second cache repair retains the already source-ratio-matched payload");
 
         std::vector<BYTE> unknownSourcePixels = cacheOriginalPixels;
         UINT unknownSourceWidth = cacheOriginalWidth;
         UINT unknownSourceHeight = cacheOriginalHeight;
+        UINT unknownVerifiedWidth = 0u;
+        UINT unknownVerifiedHeight = 0u;
+        bool unknownGeometryVerified = false;
         const bool unknownSourceCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, L"", unknownSourcePixels, unknownSourceWidth, unknownSourceHeight);
+            thumbnailFactory, L"", unknownSourcePixels, unknownSourceWidth, unknownSourceHeight,
+            &unknownVerifiedWidth, &unknownVerifiedHeight, &unknownGeometryVerified);
         check(cacheSourceReady && !unknownSourceCrop && unknownSourceWidth == cacheOriginalWidth &&
-            unknownSourceHeight == cacheOriginalHeight && unknownSourcePixels == cacheOriginalPixels,
+            unknownSourceHeight == cacheOriginalHeight && unknownSourcePixels == cacheOriginalPixels &&
+            unknownVerifiedWidth == 0u && unknownVerifiedHeight == 0u && !unknownGeometryVerified,
             L"unknown source metadata retains the original cache payload");
 
         std::vector<BYTE> darkPixels(cacheOriginalPixels.size(), 0u);
@@ -448,8 +464,12 @@
         const auto darkOriginalPixels = darkPixels;
         UINT darkWidth = cacheOriginalWidth;
         UINT darkHeight = cacheOriginalHeight;
+        UINT darkSourceWidth = 0u;
+        UINT darkSourceHeight = 0u;
+        bool darkGeometryVerified = false;
         const bool darkCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, darkPixels, darkWidth, darkHeight);
+            thumbnailFactory, aliasJpeg, darkPixels, darkWidth, darkHeight,
+            &darkSourceWidth, &darkSourceHeight, &darkGeometryVerified);
         check(cacheSourceReady && !darkCrop && darkWidth == cacheOriginalWidth &&
             darkHeight == cacheOriginalHeight && darkPixels == darkOriginalPixels,
             L"pure-dark cache payload retains its original geometry and pixels");
@@ -457,9 +477,13 @@
         std::vector<BYTE> cancelledCachePixels = cacheOriginalPixels;
         UINT cancelledCacheWidth = cacheOriginalWidth;
         UINT cancelledCacheHeight = cacheOriginalHeight;
+        UINT cancelledSourceWidth = 0u;
+        UINT cancelledSourceHeight = 0u;
+        bool cancelledGeometryVerified = false;
         const bool cancelledCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
             thumbnailFactory, aliasJpeg, cancelledCachePixels, cancelledCacheWidth,
-            cancelledCacheHeight, [] { return true; });
+            cancelledCacheHeight, &cancelledSourceWidth, &cancelledSourceHeight,
+            &cancelledGeometryVerified, [] { return true; });
         check(cacheSourceReady && !cancelledCacheCrop && cancelledCacheWidth == cacheOriginalWidth &&
             cancelledCacheHeight == cacheOriginalHeight && cancelledCachePixels == cacheOriginalPixels,
             L"cache repair cancellation preserves the original payload");

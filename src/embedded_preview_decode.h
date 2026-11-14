@@ -21,17 +21,18 @@ bool ExtractAiXmpThumbnail(const std::vector<BYTE>& bytes, std::vector<BYTE>& ou
 bool ExtractLargestEmbeddedJpeg(const std::vector<BYTE>& bytes, std::vector<BYTE>& output);
 bool StripAllJpegIccBlocks(const std::vector<BYTE>& bytes, std::vector<BYTE>& sanitized);
 
-// A crop rectangle uses half-open pixel coordinates.  The detector only
-// reports a crop when an oriented PBGRA preview contains symmetric, opaque,
-// near-black edge bars whose resulting aspect ratio agrees with the real
-// oriented source dimensions.  Otherwise this is the full preview rectangle
-// with cropped == false.
+// A crop rectangle uses half-open pixel coordinates. The detector only reports
+// a crop when an oriented PBGRA preview contains symmetric, opaque, near-black
+// edge bars whose resulting aspect ratio agrees with the real oriented source
+// dimensions. sourceGeometryVerified is also true when the uncropped preview's
+// aspect ratio already agrees within thumbnail rounding tolerance.
 struct EmbeddedPreviewCropRect final {
     UINT left = 0u;
     UINT top = 0u;
     UINT right = 0u;
     UINT bottom = 0u;
     bool cropped = false;
+    bool sourceGeometryVerified = false;
 };
 
 EmbeddedPreviewCropRect DetectEmbeddedPreviewCrop(

@@ -300,6 +300,7 @@ int main() {
     const auto corpusSizedCrop = fasticc::DetectEmbeddedPreviewCrop(
         corpusSizedBars, 160u, 120u, 6192u, 4128u);
     CHECK(corpusSizedCrop.cropped);
+    CHECK(corpusSizedCrop.sourceGeometryVerified);
     CHECK(corpusSizedCrop.left == 0u && corpusSizedCrop.top == 7u);
     CHECK(corpusSizedCrop.right == 160u && corpusSizedCrop.bottom == 113u);
 
@@ -361,8 +362,10 @@ int main() {
     auto realLetterbox = MakePbgra(landscapeWidth, landscapeHeight, 96u);
     PaintBlackRows(realLetterbox, landscapeWidth, 0u, 16u);
     PaintBlackRows(realLetterbox, landscapeWidth, 284u, landscapeHeight);
-    CheckNoEmbeddedPreviewCrop(
+    const auto realLetterboxGeometry = fasticc::DetectEmbeddedPreviewCrop(
         realLetterbox, landscapeWidth, landscapeHeight, 4000u, 3000u);
+    CHECK(!realLetterboxGeometry.cropped);
+    CHECK(realLetterboxGeometry.sourceGeometryVerified);
 
     // A transparent edge is not evidence of an opaque artificial bar.
     auto unreadableAlpha = MakePbgra(landscapeWidth, landscapeHeight, 96u);

@@ -73,7 +73,8 @@ assert 'result->outputWidth = sourceDimensions.first;' in quick_start and \
     'quick compression must publish the source output dimensions for the summary'
 
 ready = section('void HandleCompressionReady(', 'void CancelCompression()')
-assert 'if (!compareEnterVisualActive_) StartCompressionResultRevealAnimation();' in ready, \
+finished_preview = section('void FinishCompressionPreview(', 'void StepCompressionPreviewUpload()')
+assert 'if (!compareEnterVisualActive_) StartCompressionResultRevealAnimation();' in finished_preview, \
     'a completed result must enter only after the original transition is complete'
 assert 'ExitCompressionCompareTransition();' in ready, \
     'no-savings and error paths must leave the staged compression comparison cleanly'

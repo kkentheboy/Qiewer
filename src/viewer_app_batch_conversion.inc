@@ -380,6 +380,10 @@
             if (!nativeSource) {
                 if (FAILED(hr) || !source || source->width == 0u || source->height == 0u ||
                     source->srgbPixels.empty()) {
+                    if (options.psdAutoExport && hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT) {
+                        result.error = L"无法导出此 PSD / PSB 的像素格式。合成图导出支持 8 位和 16 位的灰度、RGB 或 CMYK。";
+                        return result;
+                    }
                     result.error = FAILED(hr)
                         ? formatError(hr, L"读取源文件失败：")
                         : L"读取源文件失败。";

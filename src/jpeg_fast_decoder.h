@@ -69,7 +69,8 @@ bool DecodeJpegFast(
     const ProgressivePreviewCallback& onProgressiveDraft,
     UINT fitViewportWidth,
     UINT fitViewportHeight,
-    bool rejectPathologicalProgressiveCmyk = false);
+    bool rejectPathologicalProgressiveCmyk = false,
+    const std::function<bool()>& canSkipProgressiveDraft = {});
 
 bool DecodeJpegFastMemory(
     const std::vector<BYTE>& encodedJpeg,

@@ -40,6 +40,14 @@ struct CompareLoadRequest {
     bool dropFeedback = false;
     std::uint8_t loadReason = 0u;
     UiAsyncTicket ticket;
+    std::uint32_t fitWidth = 0u;
+    std::uint32_t fitHeight = 0u;
+};
+struct ComparePendingWheelEvent {
+    std::int32_t wheelDelta = 0;
+    float paneU = 0.5f;
+    float paneV = 0.5f;
+    bool targetHadImage = false;
 };
 struct CompareUpgradeThreadEntry { std::size_t roleIndex=0u; std::thread worker; };
 struct CompareLoadStart { std::uint64_t generation=0u; UiAsyncTicket ticket; };
@@ -198,10 +206,14 @@ public:
     void SetPaneCenter(std::size_t index,float u,float v) noexcept {
         if(index<kPaneCount){ centerU_[index]=u; centerV_[index]=v; }
     }
-    void ResetPaneView(std::size_t index) noexcept { SetPaneView(index,1.0f,0.5f,0.5f); }
+    void ResetPaneView(std::size_t index) noexcept {
+        ClearPendingLoadWheelEvents(index);
+        SetPaneView(index,1.0f,0.5f,0.5f);
+    }
     void SetActualSizePending(std::size_t index,bool value) noexcept { if(index<kPaneCount) actualSizePending_[index]=value; }
     void ResetTransforms() noexcept {
         zoomFactor_.fill(1.0f); centerU_.fill(0.5f); centerV_.fill(0.5f); actualSizePending_.fill(false);
+        for(std::size_t index=0u;index<kPaneCount;++index) ClearPendingLoadWheelEvents(index);
     }
     void ApplyPan(std::size_t sourceIndex,float u,float v,
                   const std::array<std::size_t,4>& visibleIndices,std::size_t visibleCount) noexcept {
@@ -231,6 +243,7 @@ public:
     }
     void ApplyFitActualView(std::size_t index,float zoom,bool requestActual) noexcept {
         if(index>=kPaneCount) return;
+        ClearPendingLoadWheelEvents(index);
         zoomFactor_[index]=std::clamp(zoom,0.05f,64.0f); centerU_[index]=0.5f; centerV_[index]=0.5f;
         actualSizePending_[index]=requestActual;
         if(requestActual) qualityIntent_[index]=CompareQualityIntent::NativeRequired;
@@ -333,6 +346,8 @@ public:
                                       CompareLoadReason reason,std::wstring sourceIdentity) {
         if(roleIndex>=kPaneCount) return {};
         const std::uint64_t generation=++loadGeneration_[roleIndex];
+        ClearPendingLoadWheelEvents(roleIndex);
+        pendingWheelGeneration_[roleIndex]=generation;
         if(sourceIdentity.empty() && source.kind==ImageLoadSourceKind::Clipboard) {
             sourceIdentity=L"#clipboard:"+std::to_wstring(generation);
         }
@@ -355,8 +370,44 @@ public:
     }
     void ClearPendingLoad(std::size_t roleIndex) {
         if(roleIndex>=kPaneCount) return;
+        ClearPendingLoadWheelEvents(roleIndex);
+        pendingWheelGeneration_[roleIndex]=0u;
         pendingPathByPane_[roleIndex].clear(); pendingDisplayNameByPane_[roleIndex].clear();
         pendingSourceByRole_[roleIndex].reset();
+    }
+    bool HasCurrentPendingReplacementLoad(std::size_t roleIndex,std::uint64_t generation) const noexcept {
+        return roleIndex<kPaneCount && generation!=0u &&
+            IsLoadGenerationCurrent(roleIndex,generation) && pendingWheelGeneration_[roleIndex]==generation &&
+            pendingSourceByRole_[roleIndex].has_value() &&
+            pendingReasonByRole_[roleIndex]!=CompareLoadReason::CmykProof;
+    }
+    bool RecordPendingLoadWheelEvent(std::size_t roleIndex,std::uint64_t generation,
+                                     std::int32_t wheelDelta,float paneU,float paneV,
+                                     bool targetHadImage) noexcept {
+        if(!HasCurrentPendingReplacementLoad(roleIndex,generation)) return false;
+        auto& events=pendingWheelEvents_[roleIndex];
+        constexpr std::size_t kMaximumPendingWheelEvents=256u;
+        try {
+            if(events.size()>=kMaximumPendingWheelEvents) events.erase(events.begin());
+            events.push_back(ComparePendingWheelEvent{
+                wheelDelta,std::clamp(paneU,0.0f,1.0f),std::clamp(paneV,0.0f,1.0f),targetHadImage});
+            return true;
+        } catch(...) {
+            return false;
+        }
+    }
+    std::vector<ComparePendingWheelEvent> TakePendingLoadWheelEvents(
+        std::size_t roleIndex,std::uint64_t generation,const ImageLoadSource& source) {
+        std::vector<ComparePendingWheelEvent> events;
+        if(!HasCurrentPendingReplacementLoad(roleIndex,generation) ||
+           !PendingLoadSourceMatches(roleIndex,source)) return events;
+        events=std::move(pendingWheelEvents_[roleIndex]);
+        pendingWheelEvents_[roleIndex].clear();
+        pendingWheelGeneration_[roleIndex]=0u;
+        return events;
+    }
+    void ClearPendingLoadWheelGesture(std::size_t roleIndex) noexcept {
+        ClearPendingLoadWheelEvents(roleIndex);
     }
     std::optional<ComparePendingLoad> TakePendingLoad(std::size_t roleIndex) {
         if(roleIndex>=kPaneCount || !pendingSourceByRole_[roleIndex]) return std::nullopt;
@@ -458,15 +509,20 @@ public:
     void CommitPaneImage(std::size_t index,std::shared_ptr<DecodedImage> image) {
         if(index<kPaneCount) paneImage_[index]=std::move(image);
     }
-    void SetReadyNativeImage(std::size_t index,std::shared_ptr<DecodedImage> image,FileIdentityRecord identity={}) {
+    void SetReadyNativeImage(std::size_t index,std::shared_ptr<DecodedImage> image,FileIdentityRecord identity={},
+                             UiAsyncTicket ticket={}) {
         if(index>=kPaneCount) return;
         readyNativeImage_[index]=std::move(image);
         readyNativeIdentity_[index]=identity;
+        readyNativeTicket_[index]=std::move(ticket);
     }
     const std::array<std::shared_ptr<DecodedImage>,4>& ReadyNativeImage() const noexcept { return readyNativeImage_; }
     const std::array<FileIdentityRecord,4>& ReadyNativeIdentity() const noexcept { return readyNativeIdentity_; }
+    const UiAsyncTicket& ReadyNativeTicket(std::size_t index) const noexcept { return readyNativeTicket_[index]; }
     void ClearReadyNativeImage(std::size_t index) noexcept {
-        if(index<kPaneCount){ readyNativeImage_[index].reset(); readyNativeIdentity_[index]={}; }
+        if(index<kPaneCount){
+            readyNativeImage_[index].reset(); readyNativeIdentity_[index]={}; readyNativeTicket_[index]={};
+        }
     }
     void CommitLoadedPane(std::size_t index,std::shared_ptr<DecodedImage> image,const ImageLoadSource& source,
                           FileIdentityRecord identity={}) {
@@ -513,6 +569,9 @@ public:
         std::swap(paneImage_[first],paneImage_[second]);
         std::swap(readyNativeImage_[first],readyNativeImage_[second]);
         std::swap(readyNativeIdentity_[first],readyNativeIdentity_[second]);
+        // Promoted pixels may be reused, but their old role tickets were retired.
+        readyNativeTicket_[first]={};
+        readyNativeTicket_[second]={};
         ClearPendingLoad(first); ClearPendingLoad(second);
         failedNavigationPaths_[first].clear(); failedNavigationPaths_[second].clear();
         std::swap(qualityIntent_[first],qualityIntent_[second]);
@@ -721,6 +780,18 @@ public:
     void MarkPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=true; }
     void ClearPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=false; }
 private:
+    void ClearPendingLoadWheelEvents(std::size_t roleIndex) noexcept {
+        if(roleIndex<kPaneCount) pendingWheelEvents_[roleIndex].clear();
+    }
+
+    bool PendingLoadSourceMatches(std::size_t roleIndex,const ImageLoadSource& source) const noexcept {
+        if(roleIndex>=kPaneCount || !pendingSourceByRole_[roleIndex]) return false;
+        const ImageLoadSource& pending=*pendingSourceByRole_[roleIndex];
+        if(pending.kind!=source.kind) return false;
+        if(pending.kind==ImageLoadSourceKind::File) return pending.path==source.path;
+        return pending.encodedBytes==source.encodedBytes;
+    }
+
     static std::wstring CandidateKey(const std::wstring& path) {
         std::wstring key = std::filesystem::path(path).lexically_normal().wstring();
         std::transform(key.begin(), key.end(), key.begin(), [](wchar_t ch) {
@@ -761,12 +832,15 @@ private:
     std::array<std::shared_ptr<DecodedImage>,4> paneImage_{};
     std::array<std::shared_ptr<DecodedImage>,4> readyNativeImage_{};
     std::array<FileIdentityRecord,4> readyNativeIdentity_{};
+    std::array<UiAsyncTicket,4> readyNativeTicket_{};
     std::array<ID2D1Bitmap*,4> paneBitmap_{nullptr,nullptr,nullptr,nullptr};
     std::array<std::shared_ptr<DecodedImage>,4> interactiveProxyImage_{};
     std::array<ID2D1Bitmap*,4> interactiveProxyBitmap_{nullptr,nullptr,nullptr,nullptr};
     std::array<std::wstring,4> pendingPathByPane_{}, pendingDisplayNameByPane_{};
     std::array<std::optional<ImageLoadSource>,4> pendingSourceByRole_{};
     std::array<CompareLoadReason,4> pendingReasonByRole_{CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen};
+    std::array<std::uint64_t,4> pendingWheelGeneration_{};
+    std::array<std::vector<ComparePendingWheelEvent>,4> pendingWheelEvents_{};
     std::array<std::wstring,4> failedNavigationPaths_{};
     CompareFamilyNavigationPlan familyNavigationPlan_{};
     std::unordered_map<std::wstring,CompareSessionCacheEntry> sessionCache_;

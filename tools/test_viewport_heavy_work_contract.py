@@ -19,7 +19,7 @@ assert 'kViewportUpgradeTimerId' not in MAIN
 # one useful demand-driven detail decode alive. Full/proxy demotion remains an
 # explicit navigation/Fit boundary rather than happening on every wheel notch.
 zoom = section('void StartSmoothZoom(', 'void FinishSmoothZoomImmediately(')
-for token in ('PauseSpeculativePrefetchForViewportInteraction();',
+for token in ('PauseSpeculativePrefetchForViewportInteraction(',
               'RequestZoomDetailForTarget(zoomTarget_);'):
     assert token in zoom, token
 for token in ('CancelPendingFullUpgrade();',

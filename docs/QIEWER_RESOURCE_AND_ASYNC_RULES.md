@@ -374,11 +374,12 @@ A soft four-millisecond turn budget is checked between uploads, and input
 is dispatched between turns. The marker and tiles are installed only after
 the whole set is ready. Native CPU cache eligibility is unchanged and the
 marker stays out of the single-bitmap GPU cache.
-View changes retain reusable pixels and restart the existing 400 ms stable-view
-window; a fully uploaded bitmap still waits for that qualification. Every
-WM_MOUSEWHEEL extends a separate 400 ms interaction leeway even if damping has
-already stopped. Its bounded timer wakes retained quality work without a new
-input event. Newly active interaction pauses quality GPU copies and the final
+View changes retain reusable pixels and ordinarily restart the 400 ms stable-view
+window; a fully uploaded bitmap still waits for that qualification. Wheel
+input normally extends a separate 400 ms leeway even if damping has already
+stopped. The ordinary JPEG wheel policy below shares one 200 ms deadline.
+A bounded timer wakes retained quality work without a new input event.
+Newly active interaction pauses quality GPU copies and the final
 swap. After a stability wait the upload timer restores its short interval for
 subsequent copies. First-frame presentation remains exempt. Every turn
 and final publication rechecks currentness and the captured display context.
@@ -629,6 +630,27 @@ retirement. Right-gesture pre-pairing uses its own existing generation and
 retires only that request on failure. When Native upload fails, Compare clears
 the role's ready Native and actual-size wait, keeps the committed proxy and
 allows the thumbnail transition to finish.
+
+Large static Compare Native replacements stage one role's GPU resources at a
+time in ViewerApp. The existing Compare upgrade ticket admits each turn and the
+complete swap. Cache reuse uses the same role upgrade authority as decoded
+results. Upload turns share the ordinary row-copy and guttered tile preparation
+and yield during Compare gestures. The committed proxy and the current pane
+transform remain authoritative during staging. Replacing or promoting a role,
+changing display context, losing the target or closing Compare retires staged
+resources. A hidden role retains its decoded Native for later reuse.
+The first file-backed RGB JPEG decode in a stacked Compare layout uses both
+axes of its visible pane with the existing oversampling allowance. The curtain,
+other layouts and unverified source types use the existing requests. A session
+cache hit can reuse the rendition already available for the same file identity.
+The existing Native scheduler retains its quality intent, memory admission
+and sequential decode and presentation.
+
+Compression compare stages large preview pairs with the shared D2D row and
+tile operations. The compression request retains its generation and owns the
+staged file while ViewerApp prepares both bitmaps. The pair becomes visible
+together after checking the source and staged file identities. Cancellation,
+display context changes and upload failure use the compression cleanup path.
 
 AutoCompare arms completion recovery before asking another window to close.
 The receiver acknowledges COMMIT only after queuing its close, and immediately
@@ -943,9 +965,12 @@ temporary rectangle to the already uploaded image without changing its stored
 zoom, pan or color output. The ordinary divider, trail and result hint painters
 draw into an input-transparent overlay above the Browse2D surface. ViewerApp
 releases that overlay on pointer reset and retires the temporary transform on
-navigation or when the visual settles. In HDR-family Browse2D, ViewerApp owns
-the ordinary fit, cursor-anchored zoom, pan and overscroll transform. The
-PreviewCore completion supplies source dimensions and its renderer consumes
+navigation or when the visual settles. The circle gesture's selection veil
+clears immediately when its popup closes without an eligible UI animation
+ticker, including with animations disabled. If external focus leaves during
+the fade, ViewerApp clears the veil as part of deactivation. In HDR-family
+Browse2D, ViewerApp owns the ordinary fit, cursor-anchored zoom, pan and
+overscroll transform. The PreviewCore completion supplies source dimensions and its renderer consumes
 the resulting destination rectangle. Right-drag, edge drop, direct Compare and
 Compare with a selected source use the existing CompareSession Original-role
 load, so request identity, cancellation and publication remain with that
@@ -1148,6 +1173,48 @@ publishes; a failed/invalid-window post erases the pending payload. `Take` moves
 ownership to the UI handler once, which retains its final foreground ticket,
 image generation, content revision, path and already-presented-quality checks.
 Transport acceptance never implies commit eligibility.
+
+For an ordinary foreground progressive JPEG, ViewerApp can skip the draft
+output when the discrete navigation fallback has already drawn its embedded
+thumbnail through a successful full D2D paint. ViewerApp records that paint
+for the accepted presentation serial, load generation, content revision and
+file identity. The decoder checks this evidence after the first input scan,
+using the source identity captured before foreground decode. Replacing the
+presentation or invalidating its source revision clears the evidence. A miss,
+failed paint or identity mismatch retains normal draft generation. CMYK keeps
+its existing path. Skipping draft output still uses buffered input, consumes
+the remaining scans with existing cancellation checks and returns complete
+pixels through the original foreground ticket and quality commit path.
+
+The successful full thumbnail paint also records the UI's Fit snapshot and
+time when the view is idle. A complete foreground JPEG Fit proxy for that
+same presentation and file version may use the paint as the start of the
+170 ms window if the viewport, transform and interaction revision still
+match. An active gesture, changed snapshot or replaced presentation falls
+back to the applicable interaction timing. Early Fit output stages through the
+existing cooperative slot using bounded row copies and keeps the visible thumbnail until the
+replacement bitmap is complete. The in-flight upload holds its original
+ticket, suppresses duplicate Fit promotion, and yields to navigation and view
+interaction. The existing pending slot rechecks ticket, generation, revision,
+current view and interaction before the atomic replacement.
+
+For an ordinary JPEG navigation still awaiting target pixels, ViewerApp
+holds the wheel zoom delta and its first pointer position in the pending
+view. The target thumbnail, draft or foreground commit applies it through
+the normal wheel transform after establishing the target's initial view.
+The intent survives retries for the same navigation and requires the same
+navigation serial, content revision and target path at commit. A superseding
+navigation or terminal decode failure drops it. Applying the transform
+starts wheel protection from the target frame's commit.
+
+For an ordinary non-CMYK JPEG quality result, the latest wheel zoom starts
+a 200 ms quiet period bound to the same load generation and view-interaction
+revision. A later pan, resize or other view interaction uses the usual 400 ms
+timing. An active zoom animation or other direct interaction blocks the
+upload and swap even after the wheel quiet period expires. An eligible result
+that arrives after the view has settled can stage without a second quiet
+period. JPEG wheel quality uploads use bounded 2 MiB row slices and continue
+through the existing cooperative presentation slot with the original ticket.
 
 After close/save protection permits actual window shutdown, the mailbox closes
 before requesting worker stop/window destruction. `WM_DESTROY` and the destructor

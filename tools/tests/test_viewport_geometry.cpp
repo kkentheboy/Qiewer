@@ -1,4 +1,5 @@
 #include "../../src/viewport_geometry.h"
+#include "../../src/raster_viewport_geometry.h"
 
 #include <cmath>
 #include <cstdio>
@@ -135,6 +136,32 @@ void TestPdfSearchPanelFitSpace() {
     }
 }
 
+void TestVerifiedRasterSourceGeometry() {
+    const auto preview = fasticc::ResolveRasterViewDimensions(
+        160u, 106u, 6000u, 4000u, true);
+    const auto decoded = fasticc::ResolveRasterViewDimensions(
+        3000u, 2000u, 6000u, 4000u, true);
+    const auto unverified = fasticc::ResolveRasterViewDimensions(
+        160u, 106u, 6000u, 4000u, false);
+    CHECK(Nearly(preview.cx, 160.0f) && Nearly(preview.cy, 106.666664f));
+    CHECK(Nearly(decoded.cx, 3000.0f) && Nearly(decoded.cy, 2000.0f));
+    CHECK(Nearly(unverified.cx, 160.0f) && Nearly(unverified.cy, 106.0f));
+    CHECK(Nearly(preview.cx / decoded.cx, preview.cy / decoded.cy));
+
+    auto input = BaseInput();
+    input.client = {0.0f, 0.0f, 3840.0f, 2054.0f};
+    input.toolbarBase = {{0.0f, 0.0f, 0.0f, 0.0f}, 0.0f};
+    input.fitMode = true;
+    input.image = {preview.cx, preview.cy};
+    const auto previewGeometry = fasticc::BuildViewportGeometry(input);
+    input.image = {decoded.cx, decoded.cy};
+    const auto decodedGeometry = fasticc::BuildViewportGeometry(input);
+    CHECK(Nearly(previewGeometry.destination.left, decodedGeometry.destination.left));
+    CHECK(Nearly(previewGeometry.destination.top, decodedGeometry.destination.top));
+    CHECK(Nearly(previewGeometry.destination.right, decodedGeometry.destination.right));
+    CHECK(Nearly(previewGeometry.destination.bottom, decodedGeometry.destination.bottom));
+}
+
 }  // namespace
 
 int main() {
@@ -143,6 +170,7 @@ int main() {
     TestOverlayStabilityAndMap();
     TestDpiAndMissingBitmap();
     TestPdfSearchPanelFitSpace();
+    TestVerifiedRasterSourceGeometry();
     if (failures != 0) {
         std::fprintf(stderr, "%d viewport geometry checks failed\n", failures);
         return 1;

@@ -618,6 +618,64 @@
                 check(!browseWheelZoomGroupActive_,
                     L"resize clears the browse wheel group");
 
+                const auto savedDisplayedPath = displayedSourceIdentityPath_;
+                const bool savedAwaitingNewFrame = navigationAwaitingNewFrame_;
+                const auto savedWheelTime = lastWheelInteractionTime_;
+                const auto jpegTarget = (root / L"pending-wheel.jpg").wstring();
+                files_[currentIndex_] = jpegTarget;
+                navigationAwaitingNewFrame_ = true;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                fitMode_ = true;
+                actualZoom_ = zoomTarget_ = 1.0f;
+                wheelAt(firstClient, WHEEL_DELTA);
+                wheelAt(secondClient, WHEEL_DELTA);
+                check(fitMode_ && !zoomAnimating_ && zoomTarget_ == 1.0f,
+                    L"wheel while awaiting JPEG leaves the retained frame at its original zoom");
+
+                displayedSourceIdentityPath_ = jpegTarget;
+                currentImageMatchesSource_ = true;
+                navigationAwaitingNewFrame_ = false;
+                const float expectedZoom = FitScale() * WheelZoomFactor(2 * WHEEL_DELTA);
+                ApplyNavigationWheelZoom();
+                check(!fitMode_ && zoomAnimating_ &&
+                    std::fabs(zoomTarget_ - expectedZoom) <= 0.0001f &&
+                    zoomAnchorScreen_.x == firstClient.x && zoomAnchorScreen_.y == firstClient.y,
+                    L"first JPEG frame applies the pending wheel delta and first pointer anchor");
+                AsyncLoadResult wheelQuality{};
+                wheelQuality.path = jpegTarget;
+                wheelQuality.generation = imageLoad_.CurrentGeneration();
+                wheelQuality.image = std::make_shared<DecodedImage>();
+                check(JpegWheelQualityDeadline(&wheelQuality) ==
+                    lastWheelInteractionTime_ + kJpegWheelStableCommitMs &&
+                    FullResolutionCommitDirectInteractionActive(),
+                    L"JPEG wheel quiet time is bound to the last input and retains the active zoom guard");
+                wheelQuality.image->sourceCmyk = true;
+                check(JpegWheelQualityDeadline(&wheelQuality) == 0u,
+                    L"CMYK quality retains the ordinary stable window");
+                wheelQuality.image->sourceCmyk = false;
+                --wheelQuality.generation;
+                check(JpegWheelQualityDeadline(&wheelQuality) == 0u,
+                    L"the JPEG wheel window cannot apply to another load generation");
+
+                navigationAwaitingNewFrame_ = true;
+                currentImageMatchesSource_ = false;
+                wheelAt(firstClient, -WHEEL_DELTA);
+                ++navigationActiveSerial_;
+                navigationAwaitingNewFrame_ = false;
+                currentImageMatchesSource_ = true;
+                ApplyNavigationWheelZoom();
+                check(std::fabs(zoomTarget_ - expectedZoom) <= 0.0001f,
+                    L"a superseding navigation cannot consume the previous target's pending wheel");
+                --navigationActiveSerial_;
+                displayedSourceIdentityPath_ = savedDisplayedPath;
+                navigationAwaitingNewFrame_ = savedAwaitingNewFrame;
+                lastWheelInteractionTime_ = savedWheelTime;
+                currentImageMatchesSource_ = false;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                ResetBrowseWheelZoomGroup();
+
                 normal();
                 normalThumbnailBrowserState_.visible = false;
                 const auto compareRects = ComparePaneRects();
@@ -1587,9 +1645,14 @@
                 send(WM_MOUSEMOVE, 0, loop);
                 send(WM_RBUTTONUP);
                 check(contextPopupWindow_ && contextPopupGestureLoopMode_ &&
-                    workspaceMode_ == WorkspaceMode::Normal,
+                    rightLoopSelectionVeilActive_ && workspaceMode_ == WorkspaceMode::Normal,
                     L"closed loop wins over its initial rightward Compare preview");
+                const bool animationsBeforeDismissal = settings_.uiAnimations;
+                settings_.uiAnimations = false;
                 CloseContextPopup();
+                check(!rightLoopSelectionVeilActive_ && !rightLoopSelectionVeilFading_,
+                    L"closing a region popup clears its veil when animations are disabled");
+                settings_.uiAnimations = animationsBeforeDismissal;
 
                 const RECT viewport = ImageViewportRect();
                 const int commit = std::max(Ui(77), static_cast<int>(

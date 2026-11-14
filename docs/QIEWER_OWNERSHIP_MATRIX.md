@@ -14,7 +14,7 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
-| ordinary browse wheel-group anchor / target / animation clock / wheel interaction leeway | existing `ViewerApp` view transform | production wheel and transform handlers | existing zoom animation / quality request path | none; load/runtime generation is unchanged | ViewerApp navigation, mode/view changes, pan, resize and close | none | `ViewerApp` | Host |
+| ordinary browse wheel-group anchor / target / animation clock / wheel interaction leeway | existing `ViewerApp` view transform | production wheel and transform handlers | existing zoom animation / quality request path | carries the existing generation and interaction revision for JPEG quality timing | ViewerApp navigation, mode/view changes, pan, resize and close | none | `ViewerApp` | Host |
 | Loading/status presentation leases | `ViewerApp` local `OverlayLeaseManager` | ViewerApp begin/update/exact completion | title/viewport projection | carries existing request id; local sequence owns presentation lifetime only | originating task cancellation through ViewerApp | none | ViewerApp closes admission and clears leases | Host |
 | ordinary foreground/upgrade/prefetch eligibility | `ViewerPipelineRuntime` | `ViewerPipelineRuntime` | load/decode/presentation integration | existing viewer pipeline/load authority | pipeline/load runtime | none | owning ViewerApp/runtime | Host |
 | ordinary image load lifecycle | `ImageLoadRuntime` | `ImageLoadRuntime` methods | ViewerApp/pipeline | `ImageLoadRuntime` | `ImageLoadRuntime` | no separate cache | owning ViewerApp/runtime | Host |
@@ -58,6 +58,14 @@ one mutex; an older completion cannot erase a newer generation's registration.
 Compare role swaps retire old tickets while preserving the content's quality and
 pending actual-size intent. Failed upgrade delivery records the exact ticket in
 the existing async owner; only UI-owner consumption settles the pane state.
+Compare wheel input received during a pane replacement is retained per role with
+the current load generation and pending source. The accepted result must still
+match both before the input is consumed. A Sync-off commit starts the new pane at
+Fit, then replays the captured wheel events on that pane only. With Sync on,
+events already applied to a committed pane are not repeated; events received
+while the target was empty are replayed on the accepted pane without propagating
+to peers again. Explicit Fit/Actual clears this pending input, and supersede,
+failure, role swap or shutdown retires it with the load.
 
 Clipboard copy transports a captured DocumentSession rendition: Session
 state/source currentness stays with EditWorkspaceRuntime, while ViewerApp owns
@@ -206,6 +214,10 @@ This table is part of the same ownership Authority. It expands executor/request 
 | ordinary foreground/upgrade/prefetch | `ImageLoadRuntime` + `ViewerPipelineRuntime` | load/pipeline runtime | `ViewerPipelineRuntime`/current load generation | existing decode lanes | ViewerApp/runtime lifecycle |
 | rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated Win32 NORMAL feedback worker; shared-pool work at `Interactive` | `ViewerApp` |
 | Compare pane loads / sequential Native warm-up | `CompareSessionRuntime` / Compare async runtime | Compare runtime | Compare generation/ticket + pane identity; quality intent remains separate from queued/decoding state | shared decode infrastructure, one admitted Native upgrade at a time | Compare runtime/ViewerApp |
+
+ViewerApp stages the GPU resources for one large Compare Native replacement at
+a time. CompareSessionRuntime retains the accepted CPU result and its role
+upgrade ticket until the atomic presentation swap.
 | Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
 | PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |
 | PDF text/search/gallery/export | `PdfSessionRuntime` | corresponding PdfSession generation/token | matching PdfSession generation and UI state | PDF worker/backend async | PdfSessionRuntime + worker client |

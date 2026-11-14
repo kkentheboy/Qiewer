@@ -1468,15 +1468,19 @@ def main() -> int:
         41: "SESSION_ROTATION_TEST",
         44: "RETAINED_COMPLETION_TEST",
         45: "ADVANCED_COMPLETION_TEST",
+        49: "COMPARE_NATIVE_UPLOAD_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41, 44-45")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41, 44-45, 49")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39, 41):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39, 41, 49):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
+    if case == 49 and sample_path is None:
+        print("NOT RUN case=49 reason=a real RGB JPEG of at least 12 megapixels is required")
+        return 3
     if case in (13, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37) and sample_path is None:
         print(f"NOT RUN case={case} reason=an explicit real sample is required")
         return 3
@@ -1500,6 +1504,9 @@ def main() -> int:
         fixtures = ("structured_input",)
     elif case == 44:
         fixture_sources = {"fruits.jpg": "fruits.jpg", "paired.jpg": "aloeL.jpg"}
+        fixtures = ("fruits.jpg",)
+    elif case == 49:
+        fixture_sources = {"fruits.jpg": "fruits.jpg", "paired.jpg": str(sample_path)}
         fixtures = ("fruits.jpg",)
     elif case == 45:
         fixture_sources = {"model.fbx": str(project / "tools/test_assets/model_stream_fixture.fbx")}

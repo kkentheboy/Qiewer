@@ -1821,8 +1821,10 @@ def main() -> int:
     if "result->sourcePreview" not in compression_4519 or "previewEdge" not in compression_4519 or "8192u" not in compression_4519:
         failures.append("4.5.20 compression compare does not build matched high-resolution source/candidate previews")
     compression_ready_4520 = extract_function(main_cpp, "void HandleCompressionReady(")
-    if ("compareSession_.CommitPaneFilePreview(" not in compression_ready_4520 or
-            "result->sourcePreview" not in compression_ready_4520):
+    compression_preview_4520 = extract_function(main_cpp, "void FinishCompressionPreview(")
+    if ("compareSession_.CommitPaneFilePreview(" not in compression_preview_4520 or
+            "result->sourcePreview" not in compression_preview_4520 or
+            "FinishCompressionPreview(" not in compression_ready_4520):
         failures.append("4.5.20 compression original pane still reuses browsing proxy")
 
     # 4.5.21 Qiewer interaction-consistency upgrade.
