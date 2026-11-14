@@ -36,6 +36,7 @@ user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user.GetDpiForWindow.argtypes = [wintypes.HWND]
 user.GetDpiForWindow.restype = wintypes.UINT
 user.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user.IsWindow.argtypes = [wintypes.HWND]
 user.IsWindow.restype = wintypes.BOOL
@@ -200,6 +201,17 @@ def bounds(hwnd):
     return rect
 
 
+def resize_to_minimum_client_width(hwnd):
+    window = bounds(hwnd)
+    client = wintypes.RECT()
+    assert user.GetClientRect(hwnd, ctypes.byref(client))
+    frame_width = window.right - window.left - (client.right - client.left)
+    dpi = user.GetDpiForWindow(hwnd) or 96
+    width = 820 * dpi // 96 + frame_width
+    assert user.MoveWindow(hwnd, window.left, window.top, width,
+                           window.bottom - window.top, True)
+
+
 def check_layout(hwnd, empty=False):
     fields = [bounds(control(hwnd, ident)) for ident in (6201, 6202, 6203, 6217)]
     assert all(left.right < right.left for left, right in zip(fields, fields[1:]))
@@ -214,7 +226,12 @@ def check_layout(hwnd, empty=False):
     assert all(notice.bottom < action.top and action.bottom < table_bounds.top for action in actions)
     assert all(left.right < right.left for left, right in zip(actions, actions[1:]))
     header = send(table, 0x101F)  # LVM_GETHEADER
-    assert send(header, 0x1200) == 8, "all eight task columns must remain visible in the header"
+    assert send(header, 0x1200) == 9, "all nine task columns must remain visible in the header"
+    client = wintypes.RECT()
+    assert user.GetClientRect(table, ctypes.byref(client))
+    column_widths = [send(table, 0x101D, index) for index in range(9)]  # LVM_GETCOLUMNWIDTH
+    assert sum(column_widths) <= client.right - client.left, (
+        "operation column must remain inside the list view at its minimum width")
     summary = bounds(control(hwnd, 6211))
     start = bounds(control(hwnd, 1))
     progress = bounds(control(hwnd, 6210))
@@ -402,7 +419,11 @@ def check_size_capped_outputs(exe, source, root):
     from PIL import Image
 
     original = source.read_bytes()
-    for format_index, suffix, maximum_kb in ((0, ".jpg", 12), (1, ".png", 30), (2, ".bmp", 30)):
+    for format_index, suffix, limit, unit, maximum_bytes in (
+        (0, ".jpg", "12", 0, 12_000),
+        (1, ".png", "0.02", 1, 20_000),
+        (2, ".bmp", "30", 0, 30_000),
+    ):
         output_dir = root / f"size-cap-{format_index}"
         output_dir.mkdir()
         with dialog(exe, ["--batch-convert", source], root) as (process, hwnd):
@@ -410,12 +431,16 @@ def check_size_capped_outputs(exe, source, root):
             set_format(hwnd, format_index)
             set_text(control(hwnd, 6203), "240")
             set_text(control(hwnd, 6204), str(output_dir))
-            set_text(control(hwnd, 6217), str(maximum_kb))
+            size_unit = control(hwnd, 6218)
+            assert send(size_unit, 0x146) == 2  # CB_GETCOUNT
+            assert send(size_unit, 0x14E, unit) == unit  # CB_SETCURSEL
+            send(hwnd, 0x111, 6218 | (1 << 16), size_unit)  # CBN_SELCHANGE
+            set_text(control(hwnd, 6217), limit)
             command(hwnd, 1)
             finished(process, hwnd, "已完成 1；失败 0")
         outputs = list(output_dir.iterdir())
         assert len(outputs) == 1 and outputs[0].suffix == suffix, outputs
-        assert 0 < outputs[0].stat().st_size <= maximum_kb * 1000, outputs[0]
+        assert 0 < outputs[0].stat().st_size <= maximum_bytes, outputs[0]
         with Image.open(outputs[0]) as image:
             image.load()
             if format_index == 0:
@@ -423,7 +448,130 @@ def check_size_capped_outputs(exe, source, root):
             else:
                 assert max(image.size) < 240, f"{suffix} should shrink to reach the cap"
         assert source.read_bytes() == original
-    print("PASS: JPEG quality retry and PNG/BMP shrink meet the size cap without leaving stages")
+    print("PASS: JPEG quality retry and PNG/BMP shrink meet KB and fractional MB limits")
+
+
+def check_color_preserving_outputs(exe, source, root):
+    from PIL import Image, ImageCms, ImageOps
+
+    cmyk_path = root / "cmyk-photo.jpg"
+    gray_path = root / "gray-photo.png"
+    tagged_path = root / "tagged-photo.png"
+    tagged_jpeg = root / "tagged-photo.jpg"
+    tagged_alpha = root / "tagged-alpha.png"
+    tagged_animation = root / "tagged-animation.png"
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    with Image.open(source) as image:
+        photo = ImageOps.exif_transpose(image).convert("RGB")
+        photo.thumbnail((320, 320))
+        photo.convert("CMYK").save(cmyk_path)
+        photo.convert("L").save(gray_path)
+        photo.save(tagged_path, icc_profile=profile)
+        photo.save(tagged_jpeg, icc_profile=profile)
+        transparent = photo.convert("RGBA")
+        transparent.putalpha(0)
+        transparent.paste(photo.crop((photo.width // 2, 0, photo.width, photo.height)),
+                          (photo.width // 2, 0))
+        transparent.save(tagged_alpha, icc_profile=profile)
+        photo.save(tagged_animation, save_all=True, append_images=[ImageOps.mirror(photo)],
+                   duration=100, loop=0, icc_profile=profile)
+
+    for name, input_path, format_index, mode, icc in (
+        ("cmyk-jpg", cmyk_path, 0, "CMYK", None),
+        ("cmyk-tiff", cmyk_path, 3, "CMYK", None),
+        ("cmyk-png", cmyk_path, 1, "RGB", None),
+        ("gray-jpg", gray_path, 0, "L", None),
+        ("tagged-jpg", tagged_path, 0, "RGB", profile),
+        ("tagged-png", tagged_path, 1, "RGB", profile),
+        ("tagged-jpg-recompress", tagged_jpeg, 0, "RGB", profile),
+        ("tagged-alpha-to-jpg", tagged_alpha, 0, "RGB", profile),
+        ("tagged-alpha-to-png", tagged_alpha, 1, "RGBA", profile),
+    ):
+        output_dir = root / name
+        output_dir.mkdir()
+        with dialog(exe, ["--batch-convert", input_path], root) as (process, hwnd):
+            wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "color-preserving inspection")
+            set_format(hwnd, format_index)
+            set_text(control(hwnd, 6203), "160")
+            set_text(control(hwnd, 6204), str(output_dir))
+            command(hwnd, 1)
+            finished(process, hwnd, "已完成 1；失败 0")
+        outputs = list(output_dir.iterdir())
+        assert len(outputs) == 1, outputs
+        with Image.open(outputs[0]) as image:
+            image.load()
+            assert image.mode == mode, (name, image.mode)
+            assert image.info.get("icc_profile") == icc, name
+            assert max(image.size) == 160, (name, image.size)
+            if name == "tagged-alpha-to-jpg":
+                assert min(image.getpixel((4, 4))) >= 250, "JPEG must matte to white"
+            if name == "tagged-alpha-to-png":
+                assert image.getchannel("A").getextrema() == (0, 255), "PNG must retain alpha"
+
+    animation_output = root / "tagged-animation-output"
+    animation_output.mkdir()
+    with dialog(exe, ["--batch-convert", tagged_animation], root) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "APNG inspection")
+        set_text(control(hwnd, 6204), str(animation_output))
+        command(hwnd, 1)
+        finished(process, hwnd, "已完成 0；失败 1")
+    assert not list(animation_output.iterdir()), "APNG must not publish a static first frame"
+    print("PASS: color model, RGB ICC, JPEG matte, PNG alpha and APNG rejection")
+
+
+def click_output_action(hwnd, row=0):
+    table = control(hwnd, 6209)
+    header = send(table, 0x101F)  # LVM_GETHEADER
+    origin = client_origin(table)
+    dpi = user.GetDpiForWindow(hwnd) or 96
+    widths = [send(table, 0x101D, index) for index in range(9)]
+    x = sum(widths[:-1]) + widths[-1] // 2
+    row_height = 64 * dpi // 96
+    y = bounds(header).bottom - origin.y + row * row_height + row_height // 2
+    point = x | (y << 16)
+    assert user.PostMessageW(table, 0x0200, 0, point)
+    assert user.PostMessageW(table, 0x0201, 1, point)
+    assert user.PostMessageW(table, 0x0202, 0, point)
+
+
+def wait_for_output_error_dialog(process, output_path):
+    dialog_hwnd = wait(process,
+        lambda: next((window for window in windows(process.pid, "#32770")
+                      if text(window) == "转换与导出"), 0),
+        "missing output warning")
+    labels = []
+    @Callback
+    def collect_text(child, _):
+        value = text(child)
+        if value:
+            labels.append(value)
+        return True
+    user.EnumChildWindows(dialog_hwnd, collect_text, 0)
+    assert any("输出文件已不存在" in label and str(output_path) in label for label in labels), labels
+    send(dialog_hwnd, 0x0010)  # WM_CLOSE for the single-button warning.
+    wait(process, lambda: not user.IsWindow(dialog_hwnd), "close missing output warning")
+
+
+def check_open_output_missing_guard(exe, source, root):
+    output_dir = root / "open-output-missing"
+    output_dir.mkdir()
+    with dialog(exe, ["--batch-convert", source], root) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "open-action inspection")
+        set_format(hwnd, 1)
+        set_text(control(hwnd, 6204), str(output_dir))
+        command(hwnd, 1)
+        finished(process, hwnd, "已完成 1；失败 0")
+        outputs = list(output_dir.iterdir())
+        assert len(outputs) == 1 and outputs[0].is_file(), outputs
+        outputs[0].rename(output_dir / "moved-output.png")
+
+        click_output_action(hwnd)
+        wait_for_output_error_dialog(process, outputs[0])
+
+        table = control(hwnd, 6209)
+        assert user.PostMessageW(table, 0x0100, 0x0D, 0), "Enter key was not queued"
+        wait_for_output_error_dialog(process, outputs[0])
+    print("PASS: row Open click and Enter report a missing output without launching a shell app")
 
 
 def main():
@@ -474,8 +622,7 @@ def main():
         assert not list(out.glob(".qiewer_*")), "owned stages leaked after normal work"
         snapshot = {path: path.read_bytes() for path in outputs}
         capture(hwnd, root / "panel-after.png")
-        dpi = user.GetDpiForWindow(hwnd) or 96
-        user.MoveWindow(hwnd, 50, 50, 900 * dpi // 96, 620 * dpi // 96, True)
+        resize_to_minimum_client_width(hwnd)
         send(hwnd, 0x0F)
         check_layout(hwnd)
         check_row_repaint(hwnd, 3, root)
@@ -532,6 +679,8 @@ def main():
             assert len(files) == 1 and files[0].read_bytes().startswith(signature)
 
     check_size_capped_outputs(exe, jpg, root)
+    check_color_preserving_outputs(exe, jpg, root)
+    check_open_output_missing_guard(exe, jpg, root)
 
     # Enough independent real inputs to cancel before the whole serial run can finish.
     cancellation_sources = []

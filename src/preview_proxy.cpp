@@ -113,6 +113,7 @@ std::shared_ptr<DecodedImage> BuildPreviewProxy(
     result->height = height;
     result->sourceWidth = source.sourceWidth ? source.sourceWidth : source.width;
     result->sourceHeight = source.sourceHeight ? source.sourceHeight : source.height;
+    result->sourceGeometryVerified = source.sourceGeometryVerified;
     result->maximumDecodedEdge = sourceEdge <= maximumEdge
         ? (source.displayProxy
             ? (source.maximumDecodedEdge ? source.maximumDecodedEdge : sourceEdge) : 0u)

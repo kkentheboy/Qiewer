@@ -13,7 +13,7 @@
 - 任何情况下不得调用、消耗、兑换、购买或建议使用 Codex reset。
 
 ## Worker 委派
-- 主 Agent 可自动委派 worker，无需额外确认；固定 `worker=gpt-5.6-luna`、`reasoning=max`。委派不得扩大原请求的范围、权限或风险，worker 同样遵守本文件。
+- 主 Agent 可自动委派 worker，无需额外确认。常规任务固定使用 `worker=gpt-6-luna`、`reasoning=max`。Computer use 相关任务优先使用 `worker=gpt-6.1-terra`、`reasoning=high`。委派不得扩大原请求的范围、权限或风险，worker 同样遵守本文件。
 - Worker 可做只读检查、代码分析、测试、模拟及项目目录内低风险修改；不得自行删除、不可逆覆盖、修改系统/注册表、安装卸载、下载、Git 写操作、发布部署、读取凭据/隐私文件或执行超授权高风险操作。
 - 主 Agent 必须复核 worker 的结论、命令、测试、修改和风险判断，不能直接用 worker 结果作为最终结论。高风险操作只由主 Agent 按授权与确认流程执行。
 

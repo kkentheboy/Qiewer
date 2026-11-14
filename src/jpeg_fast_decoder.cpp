@@ -182,6 +182,7 @@ struct JpegDecodeTrace {
     bool progressiveStreaming = false;
     bool cmyk = false;
     bool draftCallback = false;
+    bool draftSkipped = false;
     double headerMs = 0.0;
     double metadataMs = 0.0;
     double startDecompressMs = 0.0;
@@ -228,6 +229,7 @@ void EmitJpegDecodeTrace(
             L" streaming=" + std::to_wstring(trace.progressiveStreaming ? 1 : 0) +
             L" cmyk=" + std::to_wstring(trace.cmyk ? 1 : 0) +
             L" draftCallback=" + std::to_wstring(trace.draftCallback ? 1 : 0) +
+            L" draftSkipped=" + std::to_wstring(trace.draftSkipped ? 1 : 0) +
             L" headerMs=" + std::to_wstring(trace.headerMs) +
             L" metadataMs=" + std::to_wstring(trace.metadataMs) +
             L" startMs=" + std::to_wstring(trace.startDecompressMs) +
@@ -583,6 +585,7 @@ bool DecodeOpenedJpeg(
     UINT fitViewportWidth,
     UINT fitViewportHeight,
     bool rejectPathologicalProgressiveCmyk,
+    const std::function<bool()>& canSkipProgressiveDraft,
     JpegDecodeTrace* trace) {
     ScopedPerformanceStage timing(PerformanceStage::JpegDecode);
     if (trace) {
@@ -758,7 +761,13 @@ bool DecodeOpenedJpeg(
             }
         }
 
-        if (info.input_scan_number >= 1 && jpeg_start_output(&info, info.input_scan_number)) {
+        // The foreground may already have painted a verified thumbnail while
+        // this worker was consuming the first scan. Keep the buffered input
+        // loop for cancellation even when its intermediate output is redundant.
+        const bool skipDraft = !sourceIsCmyk && info.progressive_mode &&
+            canSkipProgressiveDraft && canSkipProgressiveDraft();
+        if (trace) trace->draftSkipped = skipDraft;
+        if (!skipDraft && info.input_scan_number >= 1 && jpeg_start_output(&info, info.input_scan_number)) {
             std::vector<BYTE> draftBuffer;
             try { draftBuffer.resize(unrotatedBytes); } catch (...) { draftBuffer.clear(); }
             if (!draftBuffer.empty()) {
@@ -1195,11 +1204,13 @@ bool DecodeJpegFast(
     const ProgressivePreviewCallback& onProgressiveDraft,
     UINT fitViewportWidth,
     UINT fitViewportHeight,
-    bool rejectPathologicalProgressiveCmyk) {
+    bool rejectPathologicalProgressiveCmyk,
+    const std::function<bool()>& canSkipProgressiveDraft) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)path; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
     (void)fitViewportWidth; (void)fitViewportHeight; (void)rejectPathologicalProgressiveCmyk;
+    (void)canSkipProgressiveDraft;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -1242,7 +1253,7 @@ bool DecodeJpegFast(
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
         onProgressiveDraft, fitViewportWidth, fitViewportHeight,
-        rejectPathologicalProgressiveCmyk, &trace);
+        rejectPathologicalProgressiveCmyk, canSkipProgressiveDraft, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
@@ -1317,7 +1328,7 @@ bool DecodeJpegFastMemory(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, fitViewportWidth, fitViewportHeight, false, &trace);
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight, false, {}, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);

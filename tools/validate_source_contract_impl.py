@@ -1821,8 +1821,10 @@ def main() -> int:
     if "result->sourcePreview" not in compression_4519 or "previewEdge" not in compression_4519 or "8192u" not in compression_4519:
         failures.append("4.5.20 compression compare does not build matched high-resolution source/candidate previews")
     compression_ready_4520 = extract_function(main_cpp, "void HandleCompressionReady(")
-    if ("compareSession_.CommitPaneFilePreview(" not in compression_ready_4520 or
-            "result->sourcePreview" not in compression_ready_4520):
+    compression_preview_4520 = extract_function(main_cpp, "void FinishCompressionPreview(")
+    if ("compareSession_.CommitPaneFilePreview(" not in compression_preview_4520 or
+            "result->sourcePreview" not in compression_preview_4520 or
+            "FinishCompressionPreview(" not in compression_ready_4520):
         failures.append("4.5.20 compression original pane still reuses browsing proxy")
 
     # 4.5.21 Qiewer interaction-consistency upgrade.
@@ -2421,11 +2423,11 @@ def main() -> int:
     batch_ui = (SRC / "batch_conversion_ui.cpp").read_text(encoding="utf-8")
     batch_h = (SRC / "batch_conversion_ui.h").read_text(encoding="utf-8")
     batch_inc = (SRC / "viewer_app_batch_conversion.inc").read_text(encoding="utf-8")
-    for token in ('maxKilobytes', 'kMaxKilobytesEdit', 'L"体积上限"'):
+    for token in ('maxOutputBytes', 'kSizeLimitEdit', 'kSizeLimitUnit', 'L"体积上限"'):
         if token not in batch_ui and token not in batch_h:
             failures.append(f"batch conversion size-cap limit missing: {token}")
-    if 'options.maxKilobytes) * 1000ull' not in batch_inc:
-        failures.append("batch conversion size cap must use decimal 1000-byte calculation")
+    if 'options.maxOutputBytes' not in batch_inc:
+        failures.append("batch conversion encoder must enforce the byte limit from the UI")
 
 
     # 4.5.34 architecture reduction, lazy runtimes, compression hardening and help text.

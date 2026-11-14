@@ -26,6 +26,7 @@ struct ImageDecodeRequest {
     UINT fitViewportWidth = 0u;
     UINT fitViewportHeight = 0u;
     bool boundedFirstFrame = false;
+    std::function<bool()> canSkipProgressiveDraft;
 };
 
 struct ImageDecodeResult {

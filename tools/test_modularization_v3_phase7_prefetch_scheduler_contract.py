@@ -73,7 +73,7 @@ assert "StoreCpuImageLocked" in admission
 
 # Scheduler cancellation must preserve old in-flight ownership until the worker
 # unwinds, while clearing queued/retry state for the new epoch.
-cancel = section("void CancelSpeculativePrefetch()", "void PauseSpeculativePrefetchForViewportInteraction()")
+cancel = section("void CancelSpeculativePrefetch()", "void PauseSpeculativePrefetchForViewportInteraction(")
 assert "imageCache_.ResetPrefetchForNewEpoch(" in cancel
 assert "Preserve in-flight ownership until the cancelled worker unwinds" in CACHE
 assert "prefetchInFlight_.clear();" not in CACHE[CACHE.find("void ResetPrefetchForNewEpoch"):CACHE.find("void ClearCpuAndPrefetchBookkeepingForContextChange")]

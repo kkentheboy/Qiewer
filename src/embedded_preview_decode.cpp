@@ -488,6 +488,7 @@ EmbeddedPreviewCropRect TryHorizontalCrop(
     candidate.right = width;
     candidate.bottom = height - symmetricBars;
     candidate.cropped = true;
+    candidate.sourceGeometryVerified = true;
     const UINT candidateHeight = candidate.bottom - candidate.top;
     if (!RetainsEnoughImage(width, candidateHeight, width, height) ||
         !IsAspectClose(width, candidateHeight, sourceWidth, sourceHeight) ||
@@ -527,6 +528,7 @@ EmbeddedPreviewCropRect TryVerticalCrop(
     candidate.right = width - symmetricBars;
     candidate.bottom = height;
     candidate.cropped = true;
+    candidate.sourceGeometryVerified = true;
     const UINT candidateWidth = candidate.right - candidate.left;
     if (!RetainsEnoughImage(candidateWidth, height, width, height) ||
         !IsAspectClose(candidateWidth, height, sourceWidth, sourceHeight) ||
@@ -558,6 +560,11 @@ EmbeddedPreviewCropRect DetectEmbeddedPreviewCrop(
         static_cast<double>(sourceHeight);
     if (!std::isfinite(thumbnailAspect) || !std::isfinite(sourceAspect) || sourceAspect <= 0.0) {
         return full;
+    }
+    if (IsAspectClose(thumbnailWidth, thumbnailHeight, sourceWidth, sourceHeight)) {
+        auto verified = full;
+        verified.sourceGeometryVerified = true;
+        return verified;
     }
     if (sourceAspect > thumbnailAspect) {
         return TryHorizontalCrop(

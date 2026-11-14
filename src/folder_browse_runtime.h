@@ -97,6 +97,7 @@ struct FolderScanRequest {
     bool preferRasterCompanion = true;
     bool includeCurrentIfMissing = true;
     bool refresh = false;
+    bool reconcile = false;
     std::optional<PostDeleteBrowseSelection> postDeleteSelection;
     bool thumbnailOnly = false;
     // Reuse the existing folder-scan worker for optional recursive filename search.
@@ -161,6 +162,29 @@ public:
     bool FolderRefreshInProgress() const noexcept { return folderRefreshInProgress_; }
     void SetFolderRefreshInProgress(bool value) noexcept { folderRefreshInProgress_ = value; }
     bool FolderScanPending() const noexcept { return folderScanPending_; }
+    PathCasePolicy CompleteFolderProjectionPolicy() const noexcept {
+        return completeFolderProjectionGeneration_ == CurrentScanGeneration()
+            ? completeFolderProjectionPolicy_ : PathCasePolicy::Unknown;
+    }
+    void SetCompleteFolderProjection(PathCasePolicy policy) noexcept {
+        completeFolderProjectionGeneration_ = CurrentScanGeneration();
+        completeFolderProjectionPolicy_ = policy;
+    }
+    std::uint64_t NextThumbnailScanGeneration() noexcept {
+        const auto policy = CompleteFolderProjectionPolicy();
+        const auto generation = NextScanGeneration();
+        // A picker request advances the shared worker ticket, while the
+        // committed ordinary browse list and its membership stay in place.
+        SetCompleteFolderProjection(policy);
+        return generation;
+    }
+    void SetLiveFolderReconcile(std::uint64_t generation) noexcept {
+        liveFolderReconcileGeneration_ = generation;
+    }
+    bool IsLiveFolderReconcile() const noexcept {
+        return liveFolderReconcileGeneration_ != 0u &&
+            liveFolderReconcileGeneration_ == CurrentScanGeneration();
+    }
     // UI-thread projection of the current request, including after worker take.
     ScanKind PendingScanKind() const noexcept { return pendingScanKind_; }
     void SetFolderScanPending(bool value) noexcept { folderScanPending_ = value; }
@@ -1006,6 +1030,10 @@ public:
         const auto found = folderFileFingerprints_.find(key);
         if (found != folderFileFingerprints_.end()) found->second.identity = {};
     }
+    void EraseFolderFingerprint(const LogicalPathKey& key) {
+        std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        folderFileFingerprints_.erase(key);
+    }
 
     void SetWindowAlive(bool alive) {
         scanGate_.SetWindowAlive(alive);
@@ -1168,6 +1196,9 @@ private:
     bool deferredFolderScanMessageQueued_ = false;
     bool folderRefreshInProgress_ = false;
     bool folderScanPending_ = false;
+    std::uint64_t completeFolderProjectionGeneration_ = 0u;
+    PathCasePolicy completeFolderProjectionPolicy_ = PathCasePolicy::Unknown;
+    std::uint64_t liveFolderReconcileGeneration_ = 0u;
     ScanKind pendingScanKind_ = ScanKind::Ordinary;
 
     std::unordered_set<LogicalPathKey> rawRasterCompanionPaths_;

@@ -68,6 +68,64 @@ int main(){
     assert(!s.PendingSourceByRole()[1]);
 
     {
+        fasticc::CompareSessionRuntime wheel;
+        fasticc::ImageLoadSource requested=file;
+        requested.path=L"wheel-target.jpg";
+        const auto load=wheel.BeginLoadRequest(
+            0u,requested,fasticc::CompareLoadReason::ManualOpen,L"wheel-target.jpg");
+        assert(wheel.HasCurrentPendingReplacementLoad(0u,load.generation));
+        assert(wheel.RecordPendingLoadWheelEvent(0u,load.generation,120,0.25f,0.75f,true));
+        // Sync changes affect only subsequent propagation. They do not discard
+        // the role-local input being held for this exact target generation.
+        wheel.SetSyncOperations(false);
+        assert(wheel.RecordPendingLoadWheelEvent(0u,load.generation,-120,0.8f,0.2f,false));
+        fasticc::ImageLoadSource wrongSource=requested;
+        wrongSource.path=L"other.jpg";
+        assert(wheel.TakePendingLoadWheelEvents(0u,load.generation,wrongSource).empty());
+        const auto events=wheel.TakePendingLoadWheelEvents(0u,load.generation,requested);
+        assert(events.size()==2u);
+        assert(events[0].wheelDelta==120 && events[0].targetHadImage);
+        assert(events[1].wheelDelta==-120 && !events[1].targetHadImage);
+        assert(wheel.TakePendingLoadWheelEvents(0u,load.generation,requested).empty());
+
+        const auto superseded=wheel.BeginLoadRequest(
+            0u,requested,fasticc::CompareLoadReason::ManualOpen,L"wheel-target.jpg");
+        assert(wheel.RecordPendingLoadWheelEvent(0u,superseded.generation,120,0.5f,0.5f,true));
+        const auto latest=wheel.BeginLoadRequest(
+            0u,file,fasticc::CompareLoadReason::ManualOpen,L"a.jpg");
+        assert(!wheel.HasCurrentPendingReplacementLoad(0u,superseded.generation));
+        assert(!wheel.RecordPendingLoadWheelEvent(0u,superseded.generation,120,0.5f,0.5f,true));
+        assert(wheel.TakePendingLoadWheelEvents(0u,latest.generation,file).empty());
+
+        const auto bounded=wheel.BeginLoadRequest(
+            1u,requested,fasticc::CompareLoadReason::ManualOpen,L"wheel-target.jpg");
+        for(std::int32_t i=0;i<300;++i) {
+            assert(wheel.RecordPendingLoadWheelEvent(1u,bounded.generation,i,0.5f,0.5f,false));
+        }
+        const auto boundedEvents=wheel.TakePendingLoadWheelEvents(1u,bounded.generation,requested);
+        assert(boundedEvents.size()==256u);
+        assert(boundedEvents.front().wheelDelta==44 && boundedEvents.back().wheelDelta==299);
+
+        const auto fitPending=wheel.BeginLoadRequest(
+            2u,requested,fasticc::CompareLoadReason::ManualOpen,L"wheel-target.jpg");
+        assert(wheel.RecordPendingLoadWheelEvent(2u,fitPending.generation,120,0.5f,0.5f,false));
+        wheel.ApplyFitActualView(2u,1.0f,false);
+        assert(wheel.TakePendingLoadWheelEvents(2u,fitPending.generation,requested).empty());
+
+        const auto cancelled=wheel.BeginLoadRequest(
+            3u,requested,fasticc::CompareLoadReason::ManualOpen,L"wheel-target.jpg");
+        assert(wheel.RecordPendingLoadWheelEvent(3u,cancelled.generation,120,0.5f,0.5f,false));
+        wheel.InvalidateLoad(3u);
+        assert(!wheel.HasCurrentPendingReplacementLoad(3u,cancelled.generation));
+        assert(wheel.TakePendingLoadWheelEvents(3u,cancelled.generation,requested).empty());
+
+        const auto proof=wheel.BeginLoadRequest(
+            3u,requested,fasticc::CompareLoadReason::CmykProof,L"wheel-target.jpg");
+        assert(!wheel.HasCurrentPendingReplacementLoad(3u,proof.generation));
+        assert(!wheel.RecordPendingLoadWheelEvent(3u,proof.generation,120,0.5f,0.5f,false));
+    }
+
+    {
         fasticc::CompareSessionRuntime navigation;
         navigation.CommitPaneSource(0u,qualityProxy,file,identity);
         navigation.SetFailedNavigationPath(0u,L"unreadable.jpg");

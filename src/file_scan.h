@@ -94,6 +94,15 @@ enum class BrowseSortMode : int {
     SizeAscending = 6,
 };
 
+// Shared deterministic name ordering used by folder scans and derived path lists.
+void SortImagePathsNaturally(std::vector<std::wstring>& files);
+
+// Returns one candidate flag per input path. An empty result for a non-empty
+// input means the supplied scan was cancelled before indexing completed.
+std::vector<std::uint8_t> IndexFolderSequenceCandidates(
+    const std::vector<std::wstring>& files,
+    const std::function<bool()>& shouldCancel = {});
+
 // Explorer order is a transient navigation aid.  It is deliberately kept
 // separate from FolderScanSnapshot: the latter is the Qiewer-owned directory
 // index, while this value-only record is a bounded copy of one verified Shell

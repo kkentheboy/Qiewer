@@ -82,6 +82,136 @@
         return folderBrowse_.FindNavigationIndex(key);
     }
 
+    void RetireInitialPathForBrowseHandoff() {
+        folderBrowse_.NextInitialPathGeneration();
+        folderBrowse_.CancelInitialPathAuthority();
+        CancelInitialPathResolveFeedback();
+    }
+
+    bool TryNavigateToBrowseMember(const std::wstring& path) {
+        if (workspaceMode_ != WorkspaceMode::Normal ||
+            ToolbarRotationAutoSaveDisplayedSourceMatches() || !CanReplaceCurrentSource() ||
+            !CurrentOperationGate().CanNavigate().allowed || CurrentFileUsesStandaloneViewer() ||
+            BrowseContentKindForPath(path) != BrowseContentKind::Image2D ||
+            (!folderBrowse_.HasExplicitInputSource() &&
+                folderBrowse_.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown)) return false;
+        const auto index = NavigationIndexForPath(path);
+        if (!index || *index >= files_.size() || *index == currentIndex_) return false;
+        RetireInitialPathForBrowseHandoff();
+        NavigateTo(*index, true);
+        return true;
+    }
+
+    void QueueVerifiedBrowseReconcile(const std::wstring& target, fasticc::PathCasePolicy policy) {
+        const auto generation = folderBrowse_.NextScanGeneration();
+        folderBrowse_.SetCompleteFolderProjection(policy);
+        folderBrowse_.SetLiveFolderReconcile(generation);
+        folderBrowse_.SetPendingFolderPath(target);
+        QueueFolderScan(target, generation, false, false, std::nullopt, true);
+        if (!folderBrowse_.FolderScanPending()) RetireExplorerOrderPending();
+    }
+
+    void UpsertPublishedBrowsePath(const std::wstring& path, const FileIdentityRecord& identity,
+                                  fasticc::PathCasePolicy policy, bool newMember) {
+        const auto key = LogicalCacheKey(path);
+        fasticc::FolderFileFingerprint fingerprint;
+        fingerprint.path = path;
+        fingerprint.logicalPathKey = key;
+        fingerprint.identity = identity;
+        fingerprint.identity.logicalPathKey = key;
+        fingerprint.fileSize = identity.fileSize;
+        fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
+            identity.lastWrite.dwLowDateTime;
+        fingerprint.created = (static_cast<std::uint64_t>(identity.creationTime.dwHighDateTime) << 32u) |
+            identity.creationTime.dwLowDateTime;
+        folderBrowse_.UpsertFolderFingerprint(key, std::move(fingerprint));
+        if (newMember) {
+            fasticc::PhotoAsset asset;
+            asset.displayPath = path;
+            asset.displayKey = key;
+            asset.casePolicy = policy;
+            photoAssets_.push_back(std::move(asset));
+        }
+    }
+
+    bool ApplyVerifiedBrowseChange(
+        const std::wstring& anchor, const std::vector<std::wstring>& removed,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>& published,
+        const std::wstring& target) {
+        const auto policy = folderBrowse_.CompleteFolderProjectionPolicy();
+        if (policy == fasticc::PathCasePolicy::Unknown || folderBrowse_.HasExplicitInputSource() ||
+            folderBrowse_.InitialPathResolvePending() || workspaceMode_ != WorkspaceMode::Normal ||
+            shuttingDown_.load() || anchor.empty() || target.empty()) return false;
+
+        const auto anchorIndex = NavigationIndexForPath(anchor);
+        if (!anchorIndex || *anchorIndex >= files_.size()) return false;
+        const auto directoryKey = LogicalCacheKey(std::filesystem::path(anchor).parent_path().wstring());
+        const auto inFolder = [&](const std::wstring& path) {
+            return !path.empty() && !IsRawExtension(path) &&
+                LogicalCacheKey(std::filesystem::path(path).parent_path().wstring()) == directoryKey;
+        };
+        std::unordered_set<LogicalPathKey> removedKeys;
+        std::unordered_set<LogicalPathKey> affectedStems;
+        for (const auto& path : removed) {
+            if (!inFolder(path)) return false;
+            removedKeys.insert(LogicalCacheKey(path));
+            affectedStems.insert(ThumbnailAssetKey(path));
+        }
+        std::vector<std::wstring> additions;
+        bool targetPublished = false;
+        const auto targetKey = LogicalCacheKey(target);
+        for (const auto& [path, identity] : published) {
+            const auto key = LogicalCacheKey(path);
+            if (!inFolder(path) || key.empty() || !identity.valid || removedKeys.count(key) != 0u ||
+                (!identity.logicalPathKey.empty() && identity.logicalPathKey != key)) return false;
+            affectedStems.insert(ThumbnailAssetKey(path));
+            if (!folderBrowse_.FindNavigationIndex(key)) additions.push_back(path);
+            if (key == targetKey) targetPublished = true;
+        }
+        const auto existingTarget = folderBrowse_.FindNavigationIndex(targetKey);
+        if (targetKey.empty() || removedKeys.count(targetKey) != 0u ||
+            (!targetPublished && (!existingTarget || !CachedFolderIdentity(target).valid))) return false;
+        if (std::any_of(files_.begin(), files_.end(), [&](const std::wstring& path) {
+                return IsRawExtension(path) && affectedStems.count(ThumbnailAssetKey(path)) != 0u;
+            })) return false;
+
+        std::vector<std::wstring> paths;
+        std::vector<std::uint8_t> sequenceFlags;
+        paths.reserve(files_.size() + additions.size());
+        sequenceFlags.reserve(paths.capacity());
+        std::optional<std::size_t> targetIndex;
+        const auto append = [&](const std::wstring& path, const LogicalPathKey& key, bool sequenceCandidate) {
+            if (key == targetKey) targetIndex = paths.size();
+            paths.push_back(path);
+            sequenceFlags.push_back(sequenceCandidate ? 1u : 0u);
+        };
+        for (std::size_t i = 0u; i < files_.size(); ++i) {
+            const auto key = LogicalCacheKey(files_[i]);
+            if (removedKeys.count(key) == 0u)
+                append(files_[i], key, sequenceSession_.CandidateAvailable(i));
+            if (i == *anchorIndex) {
+                for (const auto& path : additions) append(path, LogicalCacheKey(path), false);
+            }
+        }
+        if (!targetIndex) return false;
+        for (const auto& key : removedKeys) folderBrowse_.EraseFolderFingerprint(key);
+        photoAssets_.erase(std::remove_if(photoAssets_.begin(), photoAssets_.end(),
+            [&](const fasticc::PhotoAsset& asset) { return removedKeys.count(asset.displayKey) != 0u; }),
+            photoAssets_.end());
+        for (const auto& [path, identity] : published)
+            UpsertPublishedBrowsePath(path, identity, policy, !folderBrowse_.FindNavigationIndex(LogicalCacheKey(path)));
+        files_ = std::move(paths);
+        currentIndex_ = *targetIndex;
+        RebuildNavigationIndex();
+        if (settings_.rawJpegGroupBrowse)
+            folderBrowse_.RebuildRawJpegGroupProjection(files_, policy, true, false, false);
+        sequenceSession_.SetCandidateFlags(std::move(sequenceFlags), files_.size());
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        PruneThumbnailInputSelection();
+        QueueVerifiedBrowseReconcile(target, policy);
+        return true;
+    }
+
     bool HasPendingNavigationSteps() const noexcept {
         return !pendingNavigationIntent_.Empty() &&
             pendingNavigationIntent_.generation == folderBrowse_.CurrentScanGeneration();
@@ -244,36 +374,46 @@
         } else if (!result->window.usable()) {
             window = {};
         } else {
-            for (std::size_t i = 0; i < result->identities.size(); ++i) {
-                const auto& identity = result->identities[i];
-                if (!identity.valid) continue;
-                const auto& item = result->window.items[i];
-                fasticc::FolderFileFingerprint fingerprint;
-                fingerprint.path = item.displayPath;
-                fingerprint.logicalPathKey = identity.logicalPathKey;
-                fingerprint.identity = identity;
-                fingerprint.fileSize = identity.fileSize;
-                fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
-                    identity.lastWrite.dwLowDateTime;
-                folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
+            const bool reconcileOrder = folderBrowse_.IsLiveFolderReconcile() &&
+                result->work.request.refreshCurrent && !result->work.request.extend &&
+                !result->work.request.validateOnly;
+            if (!reconcileOrder) {
+                for (std::size_t i = 0; i < result->identities.size(); ++i) {
+                    const auto& identity = result->identities[i];
+                    if (!identity.valid) continue;
+                    const auto& item = result->window.items[i];
+                    fasticc::FolderFileFingerprint fingerprint;
+                    fingerprint.path = item.displayPath;
+                    fingerprint.logicalPathKey = identity.logicalPathKey;
+                    fingerprint.identity = identity;
+                    fingerprint.fileSize = identity.fileSize;
+                    fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
+                        identity.lastWrite.dwLowDateTime;
+                    folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
+                }
             }
             // Keep one canonical navigation identity, aligned to the local index by B1 keys.
             RebuildNavigationIndex();
             bool appendedNavigationFile = false;
-            for (const auto& item : result->window.items) {
-                if (!item.regularFile || !fasticc::IsBrowseableFileExtension(item.displayPath) ||
-                    BrowseContentKindForPath(item.displayPath) != BrowseContentKind::Image2D) continue;
-                if (!folderBrowse_.FindNavigationIndex(LogicalCacheKey(item.displayPath))) {
-                    files_.push_back(item.displayPath);
-                    appendedNavigationFile = true;
+            if (!reconcileOrder) {
+                for (const auto& item : result->window.items) {
+                    if (!item.regularFile || !fasticc::IsBrowseableFileExtension(item.displayPath) ||
+                        BrowseContentKindForPath(item.displayPath) != BrowseContentKind::Image2D) continue;
+                    if (!folderBrowse_.FindNavigationIndex(LogicalCacheKey(item.displayPath))) {
+                        files_.push_back(item.displayPath);
+                        appendedNavigationFile = true;
+                    }
                 }
             }
             // An Explorer extension can append paths that were outside the
             // committed full-scan source.  Until a new full scan rebuilds the
             // projection, its complete-list uniqueness is no longer proven.
-            if (appendedNavigationFile) folderBrowse_.ClearRawJpegGroupProjection();
-            RebuildNavigationIndex();
-            sequenceSession_.ResetCandidateFlags(files_.size());
+            if (appendedNavigationFile) {
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                RebuildNavigationIndex();
+                sequenceSession_.ResetCandidateFlags(files_.size());
+            }
             if (result->work.request.extend && window.usable()) {
                 window.items.insert(window.items.end(), result->window.items.begin(), result->window.items.end());
                 std::sort(window.items.begin(), window.items.end(), [](const auto& a, const auto& b) {

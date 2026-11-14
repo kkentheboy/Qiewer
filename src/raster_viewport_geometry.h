@@ -5,6 +5,35 @@
 
 namespace fasticc {
 
+struct RasterViewDimensions final {
+    // The logical width stays in decoded-buffer pixels so actualZoom remains
+    // raster-relative. Verified source aspect supplies a stable, potentially
+    // fractional height across rounded embedded previews and detail rasters.
+    float cx = 0.0f;
+    float cy = 0.0f;
+};
+
+// Resolve the logical coordinate extent used by Fit, zoom and image anchors.
+// Source aspect is used only when a decoder verified that the pixel buffer spans
+// the complete oriented source; otherwise a thumbnail keeps its own dimensions.
+inline RasterViewDimensions ResolveRasterViewDimensions(
+    std::uint32_t bitmapWidth,
+    std::uint32_t bitmapHeight,
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    bool sourceGeometryVerified) noexcept {
+    if (bitmapWidth == 0u || bitmapHeight == 0u) {
+        return {static_cast<float>(bitmapWidth), static_cast<float>(bitmapHeight)};
+    }
+    if (sourceGeometryVerified && sourceWidth != 0u && sourceHeight != 0u) {
+        const float width = static_cast<float>(bitmapWidth);
+        const float height = width * static_cast<float>(sourceHeight) /
+            static_cast<float>(sourceWidth);
+        return {width, height};
+    }
+    return {static_cast<float>(bitmapWidth), static_cast<float>(bitmapHeight)};
+}
+
 // Single authority for turning an aspect ratio + the real Fit viewport into
 // the minimum long edge needed to fill that viewport without cropping.
 constexpr std::uint32_t FitViewportAspectTargetEdge(

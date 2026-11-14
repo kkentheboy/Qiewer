@@ -288,6 +288,95 @@
         return 0;
     }
 
+    LRESULT RunControlledCompareNativeUploadTests() {
+        if (workspaceMode_ != WorkspaceMode::Normal || !currentImage_ || !bitmap_ ||
+            imageLoad_.IsForegroundActive()) return -1;
+        const auto target = (std::filesystem::path(CurrentSourcePath()).parent_path() / L"paired.jpg").wstring();
+        const auto identity = QueryFileIdentity(target);
+        std::shared_ptr<DecodedImage> native;
+        if (!identity.valid || FAILED(DecodePath(wicFactory_, target, monitorProfilePath_, native)) ||
+            !native || static_cast<std::uint64_t>(native->width) * native->height < 12000000u) return 1;
+        auto proxy = fasticc::BuildPreviewProxy(*native, 960u);
+        if (!proxy || !proxy->displayProxy) return 2;
+
+        suppressAutoCompareOnEnter_ = true;
+        ToggleCompareMode();
+        suppressAutoCompareOnEnter_ = false;
+        const auto role = CompareRole::Compare1;
+        const auto index = CompareRoleIndex(role);
+        const int pane = ComparePaneForRole(role);
+        if (workspaceMode_ != WorkspaceMode::Compare || pane < 0) return 3;
+        const auto source = FileImageLoadSource(target);
+        const auto setProxy = [&]() {
+            ReleaseComparePanePresentation(index);
+            compareSession_.CommitPaneSource(index, proxy, source, identity);
+            return SUCCEEDED(CreateBitmapForImage(*proxy, &compareSession_.PaneBitmap()[index]));
+        };
+        if (!setProxy()) return 4;
+
+        const auto oldTotal = controlledTotalPhysBytes_;
+        const auto oldAvailable = controlledAvailablePhysBytes_;
+        controlledTotalPhysBytes_ = 8ull * 1024 * 1024 * 1024;
+        controlledAvailablePhysBytes_ = 384ull * 1024 * 1024;
+        MaybeUpgradeComparePane(pane);
+        const bool deniedUnderPressure = !compareNativeUpload_ && !compareSession_.AnyUpgradeInFlight() &&
+            compareSession_.PaneImage()[index] == proxy;
+        controlledTotalPhysBytes_ = oldTotal;
+        controlledAvailablePhysBytes_ = oldAvailable;
+        if (!deniedUnderPressure) return 5;
+
+        compareSession_.StoreSessionImage(target, native, identity);
+        const auto begin = [&](bool cached) {
+            if (!cached) compareSession_.SetReadyNativeImage(index, native, identity);
+            const bool started = PresentCachedCompareNative(pane);
+            KillTimer(hwnd_, kCompareNativeUploadTimerId);
+            return started && compareNativeUpload_ && compareNativeUpload_->roleIndex == index;
+        };
+        ID2D1Bitmap* oldBitmap = compareSession_.PaneBitmap()[index];
+        if (!begin(true)) return 6;
+        StepCompareNativeUpload();
+        if (!compareNativeUpload_ || !compareNativeUpload_->uploadedRows ||
+            compareSession_.PaneBitmap()[index] != oldBitmap) return 7;
+        compareCurtainDragging_ = true;
+        const auto rows = compareNativeUpload_->uploadedRows;
+        StepCompareNativeUpload();
+        compareCurtainDragging_ = false;
+        if (!compareNativeUpload_ || compareNativeUpload_->uploadedRows != rows ||
+            compareSession_.PaneBitmap()[index] != oldBitmap) return 8;
+        controlledCooperativeUploadFailure_ = true;
+        StepCompareNativeUpload();
+        controlledCooperativeUploadFailure_ = false;
+        if (compareNativeUpload_ || compareSession_.PaneBitmap()[index] != oldBitmap ||
+            compareSession_.ReadyNativeImage()[index] ||
+            compareSession_.UpgradeState()[index] != fasticc::CompareUpgradeState::Failed) return 9;
+
+        if (!begin(false)) return 10;
+        StepCompareNativeUpload();
+        if (!compareNativeUpload_) return 11;
+        compareNativeUpload_->target = nullptr;
+        StepCompareNativeUpload();
+        // Cancel the scheduled retry before checking the retired resources.
+        CancelCompareNativeUpload();
+        if (compareSession_.PaneBitmap()[index] != oldBitmap ||
+            compareSession_.PaneImage()[index] != proxy) return 12;
+
+        // This artificial wide raster reaches the real D2D texture limit.
+        // Real JPEG pixels above already exercised both cache and row copies.
+        const UINT maximum = renderTarget_->GetMaximumBitmapSize();
+        auto wide = std::make_shared<DecodedImage>();
+        wide->width = maximum + 1u;
+        wide->height = (2u * 1024u * 1024u + wide->width - 1u) / wide->width;
+        wide->srgbPixels.resize(static_cast<std::size_t>(wide->width) * wide->height * 4u, 0xFF);
+        native = std::move(wide);
+        if (!begin(false) || compareNativeUpload_->layout.empty()) return 13;
+        for (int turn = 0; compareNativeUpload_ && turn < 64; ++turn) StepCompareNativeUpload();
+        if (compareNativeUpload_ || compareSession_.PaneImage()[index] != native ||
+            !compareTiledPresentation_[index].Matches(native.get())) return 14;
+        fasticc::AppendDiagnosticLog(L"COMPARE_NATIVE_UPLOAD_TEST",
+            L"COMPLETE failures=0 real cached rows, curtain pause, partial failure, target retirement, low memory, guttered tiles");
+        return 0;
+    }
+
     LRESULT RunControlledAdvancedCompletionTests() {
         if (!CurrentBrowseContentIsModel() || !modelStaticPreviewActive_) return -1;
         SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_ADVANCED_ADMISSION", L"1");

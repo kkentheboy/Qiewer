@@ -132,6 +132,10 @@
       "tests": [{"path": "tools/test_input_routing.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}"]}]
     },
     {
+      "paths": ["tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py", "tools/test_viewport_heavy_work_contract.py"],
+      "tests": ["tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py", "tools/test_viewport_heavy_work_contract.py"]
+    },
+    {
       "paths": ["tools/audit_test_reachability.py"],
       "tests": ["tools/audit_test_reachability.py"]
     },
@@ -147,6 +151,10 @@
     {
       "paths": ["tools/test_async_navigation_contract.py"],
       "tests": ["tools/test_async_navigation_contract.py"]
+    },
+    {
+      "paths": ["tools/test_compare_replace_sync_contract.py"],
+      "tests": ["tools/test_compare_replace_sync_contract.py"]
     },
     {
       "paths": ["tools/test_compare_family_navigation_contract.py"],

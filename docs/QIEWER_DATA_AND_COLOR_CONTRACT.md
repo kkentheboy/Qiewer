@@ -314,15 +314,28 @@ filtering, rather than becoming export pixel authority.
 
 ## 7. Existing ordinary raster path
 
-Batch conversion reuses DecodeImageFile with no monitor profile to obtain the
-existing normalized sRGB pixel representation, and ResizeForCustomCompression
-for optional aspect-preserving reduction. Export uses EncodeImageToFile, so
-orientation normalization, metadata handling and JPEG alpha flattening onto
-white stay in the established encoder. The dialog's thumbnail is a projection,
-never the authority for exported pixels. Source dimensions describe the real
-source; requested output dimensions are a plan, and byte size is reported only
-from the actual completed output. Target formats are defined once by
-`kBatchConversionFormats`; encoder GUID selection is an execution mapping.
+Batch conversion prefers a source-native WIC pixel surface when the selected
+encoder can preserve its color model. This carries CMYK JPEG/TIFF samples into
+CMYK-capable JPEG/TIFF outputs, Gray samples into compatible grayscale outputs,
+and RGB samples with a valid embedded RGB profile into compatible outputs with
+that same profile. Supported lower- and higher-bit-depth or indexed inputs are
+normalized to a compatible 8-bit format without changing their color model.
+Orientation is applied before export; resizing stays in the source model. The
+emitted color model and any source ICC profile are verified before publication.
+A profile may accompany only samples that remain in that profile's color space;
+normalized sRGB pixels must not be tagged with the old source profile. JPEG
+alpha is still composited onto white in the source RGB color space when that
+profile can be retained; compatible PNG/TIFF paths keep alpha. Unsupported
+source/target combinations use the established normalized-sRGB `DecodeImageFile`
+/ `ResizeForCustomCompression` path.
+
+Both paths export through `EncodeImageToFile`, preserving its identity-bound
+staging and metadata behavior. Animated inputs remain rejected. The dialog's
+thumbnail is a projection, never the authority for exported pixels. Source dimensions
+describe the real source; requested output dimensions are a plan, and byte size
+is reported only from the actual completed output. Target formats are defined
+once by `kBatchConversionFormats`; encoder GUID selection is an execution
+mapping.
 
 Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
 
@@ -350,7 +363,9 @@ composite used by the viewer, including its existing embedded/default CMYK ICC
 and fallback transforms. Monitor-prepared pixels and embedded-thumbnail fallback
 cannot authorize export. The full composite's actual alpha pixels select PNG
 when any pixel is nonopaque, otherwise JPEG (quality 95). An unused extra channel
-alone does not select PNG. The source PSD/PSB is retained.
+alone does not select PNG. Composite export supports 8- and 16-bit grayscale,
+RGB and CMYK. The export dialog reports unsupported pixel formats on the input
+row. The source PSD/PSB is retained.
 
 `CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
 
@@ -430,6 +445,17 @@ logical path, trusted identity and owner budgets; a late smaller ordinary proxy
 cannot downgrade a larger resident proxy for that source version. Eviction still
 permits a cold decode and the existing 720-pixel FastView fallback.
 
+Ordinary JPEG browse geometry may use source aspect only when the decoder verifies
+that the preview pixels span the complete oriented source. The logical view width
+stays equal to the decoded buffer width, preserving raster-relative zoom and
+pixel-local callers; its logical height is that width multiplied by the verified
+oriented source height/width ratio, including fractional heights. Fit, destination
+and zoom anchors use this logical extent. Screen-to-raster pointer mapping continues
+to use the actual buffer dimensions. Proxy-to-detail conversion uses the resolved
+logical dimensions on both axes, so verified preview and detail share one aspect;
+unverified Shell thumbnails retain their own bitmap geometry and never inherit
+guessed source dimensions.
+
 A trusted, resident Fit rendition that already proves Viewport Ready supplies the
 first accepted frame on navigation, including a Native cache hit with no GPU bitmap.
 Large uploads keep the previous complete presentation until the existing cooperative
@@ -444,8 +470,9 @@ and color refresh generation qualify every slice and final swap. Incomplete
 staging stays off screen. The existing proxy-to-native scale/center/anchor conversion
 occurs once, only when the complete current bitmap is accepted. Both ease
 start/target scales move into the new raster space with the current/target zoom;
-image anchors use independent width and height ratios so rounded embedded
-preview dimensions cannot move the vertical anchor on the following frame.
+image anchors use the resolved logical width and height ratios. Verified JPEG
+geometry uses one source aspect on both axes, preventing rounded embedded-preview
+dimensions from moving the vertical anchor on the following frame.
 
 Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
 percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure

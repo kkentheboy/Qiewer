@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 import sys
@@ -11,6 +12,59 @@ from PIL import Image
 
 import test_gui_stress as gui
 from test_progressive_draft_delivery import viewer, wait_for
+
+
+class GuiThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def check_keyboard_menu_routing(hwnd: int) -> None:
+    wm_syscommand = 0x0112
+    wm_cancelmode = 0x001F
+    sc_keymenu = 0xF100
+    gui_inmenumode = 0x0004
+    thread = gui.user32.GetWindowThreadProcessId(hwnd, None)
+    get_thread_info = gui.user32.GetGUIThreadInfo
+    get_thread_info.argtypes = [wintypes.DWORD, ctypes.POINTER(GuiThreadInfo)]
+    get_thread_info.restype = wintypes.BOOL
+
+    def menu_is_active() -> bool:
+        info = GuiThreadInfo()
+        info.cbSize = ctypes.sizeof(info)
+        if not get_thread_info(thread, ctypes.byref(info)):
+            raise ctypes.WinError()
+        return bool(info.flags & gui_inmenumode) and info.hwndMenuOwner == hwnd
+
+    try:
+        # DefWindowProc sends this command with no mnemonic after standalone Alt.
+        result = gui.ULONG_PTR()
+        if not gui.user32.SendMessageTimeoutW(
+            hwnd, wm_syscommand, sc_keymenu, 0, gui.SMTO_ABORTIFHUNG, 1000, ctypes.byref(result)
+        ) or menu_is_active():
+            raise AssertionError("standalone Alt entered the native menu loop")
+
+        if not gui.user32.PostMessageW(hwnd, wm_syscommand, sc_keymenu, ord(" ")):
+            raise ctypes.WinError()
+        deadline = time.monotonic() + 2
+        while not menu_is_active():
+            if time.monotonic() >= deadline:
+                raise AssertionError("Alt+Space did not open the native system menu")
+            time.sleep(0.02)
+    finally:
+        gui.user32.SendMessageTimeoutW(
+            hwnd, wm_cancelmode, 0, 0, gui.SMTO_ABORTIFHUNG, 1000, ctypes.byref(gui.ULONG_PTR())
+        )
+    print("PASS standalone Alt bypasses the menu loop; Alt+Space opens the system menu")
 
 
 def main() -> int:
@@ -39,6 +93,7 @@ def main() -> int:
     with viewer(exe, root / "A.png") as (process, hwnd):
         # Let actual initialization/load/scan lanes settle before seeding cases.
         time.sleep(2)
+        check_keyboard_menu_routing(hwnd)
         result = gui.ULONG_PTR()
         started = time.monotonic()
         ok = gui.user32.SendMessageTimeoutW(
@@ -59,10 +114,11 @@ def main() -> int:
             raise AssertionError("draft/query/debounce state changed after the actual debounce interval")
         delete_result = gui.ULONG_PTR()
         if not gui.user32.SendMessageTimeoutW(
-            hwnd, 0x8000 + 77, 42, 0, gui.SMTO_ABORTIFHUNG, 5000, ctypes.byref(delete_result)
+            hwnd, 0x8000 + 77, 42, 0, gui.SMTO_ABORTIFHUNG, 15000, ctypes.byref(delete_result)
         ) or delete_result.value:
-            raise AssertionError(f"browse quality or post-delete refresh failed: {delete_result.value}")
+            raise AssertionError(f"browse quality, context reuse, or post-delete refresh failed: {delete_result.value}")
         print("PASS foreground quality retains the viewport transform after a cheap first frame")
+        print("PASS thumbnail and Compare handoffs reuse the directory; verified file changes allow immediate navigation")
         print("PASS post-delete refresh retains image-only selection after animation reset")
         if not gui.responsive(hwnd):
             raise AssertionError("window stopped responding after input suite")

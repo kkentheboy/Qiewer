@@ -2003,6 +2003,33 @@ void TestFastJpegDecoder() {
     CHECK(stagedIdentity.valid && stagedIdentity.hasStableFileId);
     CHECK(std::filesystem::exists(encodePath));
 
+    fasticc::FastJpegDecodeResult progressiveWithDraft;
+    fasticc::FastJpegDecodeResult progressiveFinalOnly;
+    int draftCount = 0;
+    const auto onDraft = [&](fasticc::FastJpegDecodeResult&& draft) {
+        CHECK(draft.progressiveDraft && !draft.bgraPixels.empty());
+        ++draftCount;
+    };
+    CHECK(fasticc::DecodeJpegFast(
+        encodePath.wstring(), 0u, {}, progressiveWithDraft, nullptr, onDraft, 0u, 0u));
+    CHECK(draftCount == 1);
+    bool checkedThumbnail = false;
+    const auto canSkipDraft = [&]() {
+        checkedThumbnail = true;
+        return true;
+    };
+    CHECK(fasticc::DecodeJpegFast(encodePath.wstring(), 0u, {},
+        progressiveFinalOnly, nullptr, onDraft, 0u, 0u, false, canSkipDraft));
+    CHECK(checkedThumbnail && draftCount == 1);
+    CHECK(progressiveWithDraft.bgraPixels == progressiveFinalOnly.bgraPixels);
+
+    fasticc::FastJpegDecodeResult cancelledProgressive;
+    checkedThumbnail = false;
+    CHECK(!fasticc::DecodeJpegFast(encodePath.wstring(), 0u,
+        [&]() { return checkedThumbnail; }, cancelledProgressive, nullptr,
+        onDraft, 0u, 0u, false, canSkipDraft));
+    CHECK(cancelledProgressive.cancelled && draftCount == 1);
+
     // The path query is test-only evidence after the creator has closed. The
     // production publication path receives stagedIdentity directly from the
     // creator handle rather than re-accepting the path.

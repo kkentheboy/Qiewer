@@ -415,32 +415,48 @@
         const auto cacheOriginalPixels = cachePixels;
         const UINT cacheOriginalWidth = cacheWidth;
         const UINT cacheOriginalHeight = cacheHeight;
+        UINT cacheSourceWidth = 0u;
+        UINT cacheSourceHeight = 0u;
+        bool cacheSourceGeometryVerified = false;
         const bool cacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight,
+            &cacheSourceWidth, &cacheSourceHeight, &cacheSourceGeometryVerified);
         const bool cacheShape = (cacheWidth == 160u && cacheHeight == 106u) ||
             (cacheWidth == 106u && cacheHeight == 160u);
         const bool cacheNativeShape = (cacheOriginalWidth == 160u && cacheOriginalHeight == 120u) ||
             (cacheOriginalWidth == 120u && cacheOriginalHeight == 160u);
         check(cacheSourceReady && cacheNativeShape && cacheCrop && cacheShape &&
+            cacheSourceGeometryVerified && cacheSourceWidth > 0u && cacheSourceHeight > 0u &&
             cachePixels.size() == static_cast<std::size_t>(cacheWidth) * cacheHeight * 4u,
             L"real WIC oriented thumbnail repairs the Explorer-cache payload to 160x106 or 106x160");
 
         const auto repairedPixels = cachePixels;
         const UINT repairedWidth = cacheWidth;
         const UINT repairedHeight = cacheHeight;
+        UINT secondSourceWidth = 0u;
+        UINT secondSourceHeight = 0u;
+        bool secondSourceGeometryVerified = false;
         const bool secondCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight);
+            thumbnailFactory, aliasJpeg, cachePixels, cacheWidth, cacheHeight,
+            &secondSourceWidth, &secondSourceHeight, &secondSourceGeometryVerified);
         check(cacheSourceReady && !secondCacheCrop && cacheWidth == repairedWidth &&
-            cacheHeight == repairedHeight && cachePixels == repairedPixels,
+            cacheHeight == repairedHeight && cachePixels == repairedPixels &&
+            secondSourceGeometryVerified && secondSourceWidth == cacheSourceWidth &&
+            secondSourceHeight == cacheSourceHeight,
             L"second cache repair retains the already source-ratio-matched payload");
 
         std::vector<BYTE> unknownSourcePixels = cacheOriginalPixels;
         UINT unknownSourceWidth = cacheOriginalWidth;
         UINT unknownSourceHeight = cacheOriginalHeight;
+        UINT unknownVerifiedWidth = 0u;
+        UINT unknownVerifiedHeight = 0u;
+        bool unknownGeometryVerified = false;
         const bool unknownSourceCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, L"", unknownSourcePixels, unknownSourceWidth, unknownSourceHeight);
+            thumbnailFactory, L"", unknownSourcePixels, unknownSourceWidth, unknownSourceHeight,
+            &unknownVerifiedWidth, &unknownVerifiedHeight, &unknownGeometryVerified);
         check(cacheSourceReady && !unknownSourceCrop && unknownSourceWidth == cacheOriginalWidth &&
-            unknownSourceHeight == cacheOriginalHeight && unknownSourcePixels == cacheOriginalPixels,
+            unknownSourceHeight == cacheOriginalHeight && unknownSourcePixels == cacheOriginalPixels &&
+            unknownVerifiedWidth == 0u && unknownVerifiedHeight == 0u && !unknownGeometryVerified,
             L"unknown source metadata retains the original cache payload");
 
         std::vector<BYTE> darkPixels(cacheOriginalPixels.size(), 0u);
@@ -448,8 +464,12 @@
         const auto darkOriginalPixels = darkPixels;
         UINT darkWidth = cacheOriginalWidth;
         UINT darkHeight = cacheOriginalHeight;
+        UINT darkSourceWidth = 0u;
+        UINT darkSourceHeight = 0u;
+        bool darkGeometryVerified = false;
         const bool darkCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
-            thumbnailFactory, aliasJpeg, darkPixels, darkWidth, darkHeight);
+            thumbnailFactory, aliasJpeg, darkPixels, darkWidth, darkHeight,
+            &darkSourceWidth, &darkSourceHeight, &darkGeometryVerified);
         check(cacheSourceReady && !darkCrop && darkWidth == cacheOriginalWidth &&
             darkHeight == cacheOriginalHeight && darkPixels == darkOriginalPixels,
             L"pure-dark cache payload retains its original geometry and pixels");
@@ -457,9 +477,13 @@
         std::vector<BYTE> cancelledCachePixels = cacheOriginalPixels;
         UINT cancelledCacheWidth = cacheOriginalWidth;
         UINT cancelledCacheHeight = cacheOriginalHeight;
+        UINT cancelledSourceWidth = 0u;
+        UINT cancelledSourceHeight = 0u;
+        bool cancelledGeometryVerified = false;
         const bool cancelledCacheCrop = cacheSourceReady && TryRepairExplorerCachedJpegPreviewPixels(
             thumbnailFactory, aliasJpeg, cancelledCachePixels, cancelledCacheWidth,
-            cancelledCacheHeight, [] { return true; });
+            cancelledCacheHeight, &cancelledSourceWidth, &cancelledSourceHeight,
+            &cancelledGeometryVerified, [] { return true; });
         check(cacheSourceReady && !cancelledCacheCrop && cancelledCacheWidth == cacheOriginalWidth &&
             cancelledCacheHeight == cacheOriginalHeight && cancelledCachePixels == cacheOriginalPixels,
             L"cache repair cancellation preserves the original payload");
@@ -5925,6 +5949,32 @@
             while (!ready() && GetTickCount64() < deadline) Sleep(10u);
             return ready();
         };
+        const auto pumpMessagesUntil = [&](const auto& ready, ULONGLONG timeoutMs) {
+            const auto deadline = GetTickCount64() + timeoutMs;
+            while (!ready() && GetTickCount64() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    if (message.message == WM_QUIT) return false;
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            return ready();
+        };
+        const auto localBrowseNeighbour = [&](std::size_t from, int direction)
+            -> std::optional<std::size_t> {
+            if (files_.empty() || from >= files_.size() || direction == 0) return std::nullopt;
+            if (RawJpegGroupNavigationActive()) {
+                if (const auto grouped = RawJpegGroupLocalNeighbour(from, direction)) return grouped;
+            }
+            std::size_t target = from;
+            for (std::size_t attempt = 0u; attempt < files_.size(); ++attempt) {
+                target = fasticc::WrapBrowseIndex(target, files_.size(), direction);
+                if (BrowseContentKindForPath(files_[target]) == BrowseContentKind::Image2D) return target;
+            }
+            return std::nullopt;
+        };
         const auto sourceIdentity = QueryFileIdentity(CurrentSourcePath());
         const bool originalAnimations = settings_.uiAnimations;
         const bool originalToolbarAutoHide = settings_.toolbarAutoHideEnabled;
@@ -6313,25 +6363,157 @@
         const auto preservedSource = CurrentSourcePath();
         const auto deleteGenerationBeforeChoices = deletePhotoGeneration_.load();
         const auto deletedUndoBeforeChoices = deletedAssetUndoStack_.size();
-        const auto completeKeepingSource = [&]() {
-            auto completed = std::make_unique<SplitExportAsyncResult>();
-            completed->requestId = splitExportRequest_ = ++splitRequestSequence_;
-            completed->generation = splitGeneration_.load();
-            completed->loadGeneration = imageLoad_.CurrentGeneration();
-            completed->contentRevision = contentMutationRevision_;
-            completed->sourcePath = preservedSource;
-            completed->sourceIdentity = sourceIdentity;
-            completed->outputs = completeOutputs;
-            completed->result = S_OK;
-            splitExporting_ = true;
-            HandleSplitExportReady(completed.release());
+        // The earlier controlled exports intentionally stop at the completion
+        // capture seam. Refresh once after those project-owned files exist so
+        // this final real Keep export starts from a current complete directory
+        // projection and its newly published identities are genuinely new.
+        CancelSplitMode();
+        folderBrowse_.SetPendingFolderPath(preservedSource);
+        QueueFolderScan(preservedSource, folderBrowse_.NextScanGeneration(), true, false);
+        const bool completeScanReady = pumpMessagesUntil(
+            [&] { return !folderBrowse_.FolderScanPending(); }, 15000u);
+        const auto indexedPaths = [&](const auto& paths) {
+            return std::all_of(paths.begin(), paths.end(), [&](const auto& path) {
+                const auto index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(path));
+                return index && *index < files_.size() && SamePath(files_[*index], path);
+            });
         };
-        completeKeepingSource();
+        const auto sourceIndexBeforeKeep = folderBrowse_.FindNavigationIndex(LogicalCacheKey(preservedSource));
+        const bool completeFolderListReady = completeScanReady && !folderBrowse_.FolderScanPending() &&
+            folderBrowse_.CompleteFolderProjectionPolicy() != fasticc::PathCasePolicy::Unknown &&
+            sourceIndexBeforeKeep && *sourceIndexBeforeKeep < files_.size() &&
+            SamePath(files_[*sourceIndexBeforeKeep], preservedSource) &&
+            indexedPaths(completeOutputs) && indexedPaths(partialOutputs);
+        check(completeFolderListReady,
+            L"real Keep setup has a complete current-folder projection containing all prior controlled outputs");
+        controlledSplitPostFailure_.store(true);
+        EnterSplitMode();
+        const bool keepDetectionReady = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(keepDetectionReady && IsSplitMode() && !splitPreparing_ && splitSourceImage_,
+            L"real Keep export starts from a ready production Split session");
+        splitSession_.Reset(fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2));
+        controlledSplitDialogAction_ = 1;
+        ConfirmSplitExport();
+        const bool keepExportReady = splitExporting_ &&
+            waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; });
+        check(keepExportReady, L"real Keep export publishes output identities to the existing mailbox");
+        if (keepExportReady) SendMessageW(hwnd_, WM_NULL, 0, 0);
+        const auto firstKeptSlice = lastSplitOutputPath_;
+        const auto firstKeptIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(firstKeptSlice));
         check(!IsSplitMode() && SamePath(CurrentSourcePath(), preservedSource) &&
             SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
             deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
-            deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
-            L"production successful completion keep-and-stay preserves original and slices without delete admission");
+            deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_ &&
+            !firstKeptSlice.empty() && QueryFileIdentity(firstKeptSlice).valid &&
+            folderBrowse_.FolderScanPending() && folderBrowse_.IsLiveFolderReconcile() &&
+            firstKeptIndex && *firstKeptIndex < files_.size() && SamePath(files_[*firstKeptIndex], firstKeptSlice) &&
+            SameFileIdentity(lastSplitOutputIdentity_, QueryFileIdentity(firstKeptSlice)),
+            L"real Keep retains the source, admits no delete, and indexes the identity-verified first slice during reconcile");
+        if (!firstKeptSlice.empty() && firstKeptIndex && *firstKeptIndex < files_.size()) {
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kContextOpenLastSplitOutput, 0u), 0);
+            check(SamePath(CurrentSourcePath(), firstKeptSlice) && currentIndex_ == *firstKeptIndex &&
+                folderBrowse_.FolderScanPending() && folderBrowse_.IsLiveFolderReconcile(),
+                L"right-click Open Last Split Output uses the indexed first slice while folder reconcile is pending");
+
+            auto orderWork = folderBrowse_.OrderContext();
+            orderWork.generation = folderBrowse_.CurrentScanGeneration();
+            orderWork.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            orderWork.request.directory = std::filesystem::path(preservedSource).parent_path().wstring();
+            orderWork.request.currentPath = firstKeptSlice;
+            orderWork.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            orderWork.request.discoverDirectorySource = true;
+            orderWork.request.refreshCurrent = true;
+            const bool orderTicketCurrent = folderBrowse_.CanCommitScan(orderWork.ticket);
+            folderBrowse_.SetOrderContext(orderWork);
+            explorerOrderPending_ = true;
+            explorerOrderPendingGeneration_ = orderWork.generation;
+            explorerOrderPendingSerial_ = orderWork.serial;
+            check(orderTicketCurrent && folderBrowse_.FolderScanPending() &&
+                folderBrowse_.IsLiveFolderReconcile() && explorerOrderPending_ &&
+                !folderBrowse_.OrderWindow().usable(),
+                L"controlled Explorer order reply is held under the live reconcile ticket without Shell access");
+
+            const auto expectedPageIndex = localBrowseNeighbour(currentIndex_, 1);
+            const std::wstring expectedPagePath = expectedPageIndex && *expectedPageIndex < files_.size()
+                ? files_[*expectedPageIndex] : std::wstring{};
+            const auto generationBeforePage = imageLoad_.CurrentGeneration();
+            const auto serialBeforePage = navigationActiveSerial_;
+            LARGE_INTEGER qpcFrequency{};
+            QueryPerformanceFrequency(&qpcFrequency);
+            const std::int64_t inputQpc = fasticc::QueryPerformanceTicks();
+            const bool scanPendingAtInput = folderBrowse_.FolderScanPending();
+            const bool orderPendingAtInput = explorerOrderPending_;
+            Navigate(1);
+            const std::int64_t navigateReturnQpc = fasticc::QueryPerformanceTicks();
+            const ULONGLONG callToAckUpperBoundMs = qpcFrequency.QuadPart > 0 && navigateReturnQpc >= inputQpc
+                ? static_cast<ULONGLONG>((navigateReturnQpc - inputQpc) * 1000 / qpcFrequency.QuadPart) : 0u;
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST",
+                L"MEASURE event=local-Navigate-call-return-ack-upper-bound elapsedMs=" +
+                std::to_wstring(callToAckUpperBoundMs) + L" scanPending=" +
+                std::to_wstring(scanPendingAtInput ? 1u : 0u) + L" orderPending=" +
+                std::to_wstring(orderPendingAtInput ? 1u : 0u) + L" target=" + CurrentSourcePath());
+            const bool pageAccepted = expectedPageIndex && !expectedPagePath.empty() &&
+                SamePath(CurrentSourcePath(), expectedPagePath) && currentIndex_ == *expectedPageIndex &&
+                navigationActiveSerial_ == serialBeforePage + 1u &&
+                imageLoad_.CurrentGeneration() > generationBeforePage && !HasPendingNavigationSteps();
+            check(pageAccepted,
+                L"page turn is accepted once through local order while directory scan and Explorer order remain pending");
+            const auto acceptedTarget = CurrentSourcePath();
+            const auto acceptedIndex = currentIndex_;
+            const auto acceptedSerial = navigationActiveSerial_;
+
+            auto lateOrder = std::make_unique<ExplorerOrderAsyncResult>();
+            lateOrder->work = orderWork;
+            lateOrder->window.directory = orderWork.request.directory;
+            lateOrder->window.currentPath = acceptedTarget;
+            lateOrder->window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            lateOrder->window.totalItemCount = files_.size();
+            lateOrder->window.windowStartIndex = 0u;
+            lateOrder->window.windowEndIndex = files_.size();
+            lateOrder->window.currentExplorerIndex = acceptedIndex;
+            lateOrder->window.currentWindowOffset = acceptedIndex;
+            lateOrder->window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+            lateOrder->window.authoritative = true;
+            for (std::size_t index = 0u; index < files_.size(); ++index) {
+                fasticc::ExplorerOrderWindowItem item;
+                item.displayPath = files_[index];
+                item.explorerIndex = index;
+                item.logicalPathKey = LogicalCacheKey(files_[index]);
+                item.regularFile = true;
+                lateOrder->window.items.push_back(std::move(item));
+            }
+            const auto replayWork = lateOrder->work;
+            HandleExplorerOrderReady(std::move(lateOrder));
+            check(!explorerOrderPending_ && SamePath(CurrentSourcePath(), acceptedTarget) &&
+                currentIndex_ == acceptedIndex && navigationActiveSerial_ == acceptedSerial &&
+                !HasPendingNavigationSteps(),
+                L"late order completion keeps the accepted current target and does not replay the consumed input");
+            auto staleOrder = std::make_unique<ExplorerOrderAsyncResult>();
+            staleOrder->work = replayWork;
+            HandleExplorerOrderReady(std::move(staleOrder));
+            check(SamePath(CurrentSourcePath(), acceptedTarget) && currentIndex_ == acceptedIndex &&
+                navigationActiveSerial_ == acceptedSerial && !HasPendingNavigationSteps(),
+                L"duplicate old order reply cannot roll back or reapply the accepted navigation");
+
+            const bool reconcileSettled = pumpMessagesUntil(
+                [&] { return !folderBrowse_.FolderScanPending() && !explorerOrderPending_; }, 15000u);
+            check(reconcileSettled && SamePath(CurrentSourcePath(), acceptedTarget) &&
+                currentIndex_ < files_.size() && SamePath(files_[currentIndex_], acceptedTarget) &&
+                navigationActiveSerial_ == acceptedSerial && !HasPendingNavigationSteps(),
+                L"released folder scan preserves the page target and does not replay input");
+            folderBrowse_.OrderWindow() = {};
+            folderBrowse_.SetOrderSource(0u);
+            folderBrowse_.SetOrderContext({});
+            (void)folderBrowse_.TakeDirectoryOrderSource();
+        }
+        const auto sourceIndexAfterKeep = folderBrowse_.FindNavigationIndex(LogicalCacheKey(preservedSource));
+        if (sourceIndexAfterKeep && *sourceIndexAfterKeep < files_.size()) {
+            NavigateTo(*sourceIndexAfterKeep, true);
+            check(pumpMessagesUntil([&] { return SamePath(CurrentSourcePath(), preservedSource) &&
+                IsCurrentImageReadyForEditing() && !folderBrowse_.FolderScanPending(); }, 15000u),
+                L"return to the retained original source before the removal scenario");
+        }
         EnterSplitMode();
         const bool choiceDetectionReady = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
         SendMessageW(hwnd_, WM_NULL, 0, 0);
@@ -6344,19 +6526,12 @@
                 L"native remove-source choice starts actual export only after confirmation");
             SendMessageW(hwnd_, WM_NULL, 0, 0);
             const auto firstSlice = lastSplitOutputPath_;
-            const auto pumpUntil = [&](const auto& ready) {
-              const auto deadline = GetTickCount64() + 10000u;
-              while (!ready() && GetTickCount64() < deadline) {
-                MSG message{};
-                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&message); DispatchMessageW(&message);
-                }
-                Sleep(5u);
-              }
-              return ready();
-            };
-            const bool removedAndOpened = pumpUntil([&] { return !deletePhotoBusy_ &&
-                SamePath(CurrentSourcePath(), firstSlice) && !folderBrowse_.FolderRefreshInProgress(); });
+            const bool deleteReady = waitFor([&] { return deletePhotoMailbox_.PendingCount() != 0u; });
+            auto removedResult = deleteReady ? deletePhotoMailbox_.TakeOldest() : nullptr;
+            const bool removedResultDelivered = removedResult != nullptr;
+            if (removedResult) HandleDeletePhotoReady(removedResult.release());
+            const bool removedAndOpened = removedResultDelivered && !deletePhotoBusy_ &&
+                SamePath(CurrentSourcePath(), firstSlice) && !folderBrowse_.FolderRefreshInProgress();
             if (!removedAndOpened) {
                 const auto replaceDecision = CurrentOperationGate().CanReplaceSource();
                 const auto currentPath = CurrentSourcePath();
@@ -6380,12 +6555,60 @@
                 deletedAssetUndoStack_.size() == deletedUndoBeforeChoices + 1u,
                 L"confirmed full split removes exact original and opens first slice with existing Undo record");
             if (removedAndOpened) {
+                check(folderBrowse_.IsLiveFolderReconcile() && folderBrowse_.FolderScanPending(),
+                    L"remove-and-open first slice retains its trusted directory list while reconciliation is pending");
+                const auto expectedAfterRemovalPage = localBrowseNeighbour(currentIndex_, 1);
+                const std::wstring expectedAfterRemovalPath = expectedAfterRemovalPage &&
+                    *expectedAfterRemovalPage < files_.size() ? files_[*expectedAfterRemovalPage] : std::wstring{};
+                const auto removePageSerialBefore = navigationActiveSerial_;
+                const auto removePageGenerationBefore = imageLoad_.CurrentGeneration();
+                LARGE_INTEGER removeQpcFrequency{};
+                QueryPerformanceFrequency(&removeQpcFrequency);
+                const std::int64_t removeInputQpc = fasticc::QueryPerformanceTicks();
+                const bool removeScanPendingAtInput = folderBrowse_.FolderScanPending();
+                const bool removeOrderPendingAtInput = explorerOrderPending_;
+                Navigate(1);
+                const std::int64_t removeNavigateReturnQpc = fasticc::QueryPerformanceTicks();
+                const ULONGLONG removeCallToAckUpperBoundMs = removeQpcFrequency.QuadPart > 0 &&
+                    removeNavigateReturnQpc >= removeInputQpc
+                    ? static_cast<ULONGLONG>((removeNavigateReturnQpc - removeInputQpc) * 1000 /
+                        removeQpcFrequency.QuadPart) : 0u;
+                fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST",
+                    L"MEASURE event=remove-local-Navigate-call-return-ack-upper-bound elapsedMs=" +
+                    std::to_wstring(removeCallToAckUpperBoundMs) + L" scanPending=" +
+                    std::to_wstring(removeScanPendingAtInput ? 1u : 0u) + L" orderPending=" +
+                    std::to_wstring(removeOrderPendingAtInput ? 1u : 0u) + L" target=" + CurrentSourcePath());
+                const bool removePageAccepted = expectedAfterRemovalPage && !expectedAfterRemovalPath.empty() &&
+                    SamePath(CurrentSourcePath(), expectedAfterRemovalPath) &&
+                    currentIndex_ == *expectedAfterRemovalPage &&
+                    navigationActiveSerial_ == removePageSerialBefore + 1u &&
+                    imageLoad_.CurrentGeneration() > removePageGenerationBefore && !HasPendingNavigationSteps();
+                check(removePageAccepted,
+                    L"immediate page turn after source removal is accepted once from the live local list");
+                const auto removedPageTarget = CurrentSourcePath();
+                const auto removedPageSerial = navigationActiveSerial_;
+                check(pumpMessagesUntil([&] { return !folderBrowse_.FolderScanPending(); }, 15000u) &&
+                    SamePath(CurrentSourcePath(), removedPageTarget) && currentIndex_ < files_.size() &&
+                    SamePath(files_[currentIndex_], removedPageTarget) &&
+                    navigationActiveSerial_ == removedPageSerial && !HasPendingNavigationSteps(),
+                    L"post-removal reconcile preserves the accepted page target without replay");
+                folderBrowse_.OrderWindow() = {};
+                folderBrowse_.SetOrderSource(0u);
+                folderBrowse_.SetOrderContext({});
+                (void)folderBrowse_.TakeDirectoryOrderSource();
+                const auto firstSliceIndex = folderBrowse_.FindNavigationIndex(LogicalCacheKey(firstSlice));
+                if (firstSliceIndex && *firstSliceIndex < files_.size()) {
+                    NavigateTo(*firstSliceIndex, true);
+                    check(pumpMessagesUntil([&] { return SamePath(CurrentSourcePath(), firstSlice) &&
+                        IsCurrentImageReadyForEditing() && !folderBrowse_.FolderScanPending(); }, 15000u),
+                        L"return to the accepted first slice before exercising its Undo record");
+                } else check(false, L"first split slice remains indexed after reconcile");
                 check(UndoLastDeletedAsset(), L"split source removal admits existing deleted-asset Undo");
-                check(pumpUntil([&] { return !deletedAssetUndoBusy_ && QueryFileIdentity(preservedSource).valid; }) &&
+                check(pumpMessagesUntil([&] { return !deletedAssetUndoBusy_ && QueryFileIdentity(preservedSource).valid; }, 10000u) &&
                     GetFileAttributesW(firstSlice.c_str()) != INVALID_FILE_ATTRIBUTES,
                     L"split removal Undo restores original without deleting any slices");
-                check(pumpUntil([&] { return SamePath(CurrentSourcePath(), preservedSource) &&
-                    IsCurrentImageReadyForEditing() && !folderBrowse_.FolderRefreshInProgress(); }),
+                check(pumpMessagesUntil([&] { return SamePath(CurrentSourcePath(), preservedSource) &&
+                    IsCurrentImageReadyForEditing() && !folderBrowse_.FolderRefreshInProgress(); }, 10000u),
                     L"restored source becomes ready for pending-completion edit regression");
                 EnterSplitMode();
                 const bool redetected = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
@@ -6409,8 +6632,8 @@
                         L"late split removal completion preserves newer edits and cannot auto-navigate");
                     FlipCurrent(true);
                     check(!dirty_, L"inverse quick flip returns test source to clean state");
-                    check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_ &&
-                        QueryFileIdentity(preservedSource).valid; }),
+                    check(UndoLastDeletedAsset() && pumpMessagesUntil([&] { return !deletedAssetUndoBusy_ &&
+                        QueryFileIdentity(preservedSource).valid; }, 10000u),
                         L"late completion retains a working original-file Undo checkpoint");
                 } else check(false, L"second real Split detection completes");
             }
