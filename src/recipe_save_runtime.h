@@ -32,6 +32,7 @@ struct RecipeSaveAsyncResult {
     std::wstring renderSourcePath;
     std::shared_ptr<DecodedImage> recipeSource;
     std::shared_ptr<DecodedImage> undoPreview;
+    std::shared_ptr<DecodedImage> pendingPreview;
     EditRecipe recipe;
     bool editSessionSave = false;
     std::uint64_t editCommitId = 0u;
@@ -63,6 +64,12 @@ struct FailedRecipeSaveSnapshot {
     FileIdentityRecord sourceFileIdentity{};
     bool cropOutput = false;
     bool overwriteRequested = false;
+    bool editSessionSave = false;
+    std::wstring renderSourcePath;
+    EditSessionState editSessionState{};
+    EditCommitRequest editCommitRequest{};
+    std::shared_ptr<DecodedImage> previewImage;
+    std::wstring lastError;
 };
 
 struct RecipeSaveSubmissionAuthority {
@@ -163,6 +170,8 @@ private:
         bool terminalQueued = false;
         bool accounted = false;
         bool enqueued = false;
+        FileIdentityRecord sourceFileIdentity{};
+        std::shared_ptr<DecodedImage> pendingPreview;
     };
 
     std::atomic<std::uint64_t> generation_{0u};
@@ -387,6 +396,29 @@ public:
             queuedRevisions_.end();
     }
 
+    std::shared_ptr<DecodedImage> PendingPreviewForSource(
+        const std::wstring& source,
+        const FileIdentityRecord& currentIdentity,
+        const LogicalPathKey& knownKey = {}) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const LogicalPathKey sourceKey = ResolveSourceKey(source, &knownKey);
+        const auto latest = latestGenerationBySource_.find(sourceKey);
+        if (latest == latestGenerationBySource_.end() || latest->second == 0u) {
+            return nullptr;
+        }
+        const auto found = requests_.find(latest->second);
+        if (found == requests_.end() || IsTerminalState(found->second.state) ||
+            found->second.cancellationRequested || !found->second.pendingPreview) {
+            return nullptr;
+        }
+        if (currentIdentity.valid && found->second.sourceFileIdentity.valid &&
+            !SameFileIdentity(
+                currentIdentity, found->second.sourceFileIdentity)) {
+            return nullptr;
+        }
+        return found->second.pendingPreview;
+    }
+
     std::optional<RecipeSaveRequestSnapshot> RequestSnapshot(
         std::uint64_t generation) const {
         std::lock_guard<std::mutex> lock(stateMutex_);
@@ -556,6 +588,8 @@ public:
             // Allocate the queue node before claiming pending ownership or
             // dropping older work. A failed admission leaves a cancellable,
             // unqueued reservation and cannot decrement another request.
+            request->second.sourceFileIdentity = result->sourceFileIdentity;
+            request->second.pendingPreview = result->pendingPreview;
             queue_.push_back(std::move(result));
             request->second.enqueued = true;
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
@@ -965,6 +999,14 @@ public:
             ? ResolveSourceKey(snapshot.sourcePath)
             : snapshot.sourceFileIdentity.logicalPathKey;
         failedSaves_[sourceKey] = std::move(snapshot);
+    }
+    std::optional<FailedRecipeSaveSnapshot> FindFailedSave(
+        const std::wstring& source,
+        const LogicalPathKey& knownKey = {}) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = failedSaves_.find(ResolveSourceKey(source, &knownKey));
+        if (found == failedSaves_.end()) return std::nullopt;
+        return found->second;
     }
     std::vector<FailedRecipeSaveSnapshot> FailedSaveSnapshots() const {
         std::lock_guard<std::mutex> lock(stateMutex_);

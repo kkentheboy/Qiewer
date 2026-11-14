@@ -107,10 +107,12 @@ assert ('ConfirmEditorCrop(); return;' in MAIN or 'ConfirmEditorCrop();' in MAIN
 assert 'editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN
 assert 'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN
 assert 'CommitEditorCropState' not in MAIN
+render_payload = body('bool RenderRecipeSavePayload(', 'void StartRecipeSaveWorker()')
 worker = body('void StartRecipeSaveWorker()', 'void RequestRecipeSaveWorkerStop()')
-assert 'result->editSessionSave' in worker
-assert 'fasticc::RenderEditSession(' in worker
-assert 'result->renderSourcePath' in worker
+assert 'RenderRecipeSavePayload(' in worker
+assert 'result.editSessionSave' in render_payload
+assert 'fasticc::RenderEditSession(' in render_payload
+assert 'result.renderSourcePath' in render_payload
 queue = body('bool QueueEditCommit(', 'bool QueueRecipeSave(')
 assert 'CurrentEditSessionState()' in queue and 'editWorkspaceRuntime_.Session().Revision()' in queue
 assert 'const fasticc::EditSessionState& CurrentEditSessionState() const noexcept' in MAIN

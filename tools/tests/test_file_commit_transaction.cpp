@@ -1305,6 +1305,7 @@ int RunTransactionParentTest() {
     auto stale = fasticc::FileCommitTransaction::ReplaceSource(
         source.wstring(), staleStage.wstring(), &initial, false);
     assert(!stale.committed);
+    assert(stale.stage == L"source-version");
     assert(ReadBytes(source) == "after");
     // Unsafe cleanup-by-path is not required; prepared output may be retained.
     assert(!stale.committed);
@@ -1321,12 +1322,14 @@ int RunTransactionParentTest() {
     const auto blockedReplace = fasticc::FileCommitTransaction::ReplaceSource(
         heldSource.wstring(), heldStage.wstring(), &heldIdentity, false);
     assert(!blockedReplace.committed);
+    assert(blockedReplace.stage == L"source-open");
     assert(ReadBytes(heldSource) == "protected-original");
     CloseHandle(heldReader);
 
     const auto successfulReplace = fasticc::FileCommitTransaction::ReplaceSource(
         heldSource.wstring(), heldStage.wstring(), &heldIdentity, false);
     assert(successfulReplace.committed);
+    assert(successfulReplace.stage.empty());
     assert(ReadBytes(heldSource) == "prepared-version");
     assert(fasticc::SameFileIdentity(successfulReplace.committedIdentity,
         fasticc::QueryFileIdentity(heldSource.wstring())));
@@ -1342,7 +1345,10 @@ int RunTransactionParentTest() {
     const auto readonlyReplace = fasticc::FileCommitTransaction::ReplaceSource(
         readonlySource.wstring(), readonlyStage.wstring(), &readonlyIdentity, false);
     assert(!readonlyReplace.committed);
+    assert(readonlyReplace.stage == L"stage-metadata");
+    assert(readonlyReplace.errorCode == ERROR_NOT_SUPPORTED);
     assert(readonlyReplace.error.find(L"只读") != std::wstring::npos);
+    assert(readonlyReplace.error.find(L"stage-metadata") != std::wstring::npos);
     assert(ReadBytes(readonlySource) == "readonly-original");
     assert(ReadBytes(readonlyStage) == "readonly-prepared");
     assert(SetFileAttributesW(readonlySource.c_str(), FILE_ATTRIBUTE_NORMAL) != FALSE);
@@ -1363,6 +1369,8 @@ int RunTransactionParentTest() {
     const auto aclReplace = fasticc::FileCommitTransaction::ReplaceSource(
         aclSource.wstring(), aclStage.wstring(), &aclSourceIdentity, false);
     assert(!aclReplace.committed);
+    assert(aclReplace.stage == L"stage-metadata");
+    assert(aclReplace.errorCode == ERROR_INVALID_DATA);
     assert(aclReplace.error.find(L"所有者/DACL") != std::wstring::npos);
     assert(ReadBytes(aclSource) == "acl-original");
     assert(ReadBytes(aclStage) == "acl-prepared");
@@ -1382,6 +1390,8 @@ int RunTransactionParentTest() {
     const auto hardlinkReplace = fasticc::FileCommitTransaction::ReplaceSource(
         hardlinkSource.wstring(), hardlinkStage.wstring(), &hardlinkIdentity, false);
     assert(!hardlinkReplace.committed);
+    assert(hardlinkReplace.stage == L"stage-metadata");
+    assert(hardlinkReplace.errorCode == ERROR_INVALID_DATA);
     assert(ReadBytes(hardlinkSource) == "hardlink-original");
     assert(ReadBytes(hardlinkAlias) == "hardlink-original");
     assert(ReadBytes(hardlinkStage) == "hardlink-prepared");
@@ -1436,6 +1446,8 @@ int RunTransactionParentTest() {
     const auto adsReplace = fasticc::FileCommitTransaction::ReplaceSource(
         adsSource.wstring(), adsStage.wstring(), &adsIdentity, false);
     assert(!adsReplace.committed);
+    assert(adsReplace.stage == L"source-streams");
+    assert(adsReplace.errorCode == ERROR_INVALID_DATA);
     assert(ReadBytes(adsSource) == "ads-original");
     assert(ReadBytes(adsStage) == "ads-prepared");
     assert(DeleteFileW(adsPath.c_str()) != FALSE);
@@ -1521,6 +1533,7 @@ int RunTransactionParentTest() {
     const auto deniedReplace = fasticc::FileCommitTransaction::ReplaceSource(
         deniedSource.wstring(), deniedStage.wstring(), &deniedSourceIdentity, false, &deniedStageIdentity);
     assert(!deniedReplace.committed && deniedReplace.errorCode == ERROR_ACCESS_DENIED);
+    assert(deniedReplace.stage == L"journal-create");
     assert(deniedReplace.recoveryPath.empty());
     assert(ReadBytes(deniedSource) == "original");
     assert(ReadBytes(deniedStage.wstring() + L":Zone.Identifier") == "zone");
@@ -1549,6 +1562,8 @@ int RunTransactionParentTest() {
         const auto refusedReplace = fasticc::FileCommitTransaction::ReplaceSource(
             zoneSource.wstring(), zoneStage.wstring(), &identity, false);
         assert(!refusedReplace.committed);
+        assert(refusedReplace.stage == (variant == 2u ? L"zone-copy" : L"source-streams"));
+        assert(refusedReplace.errorCode == ERROR_INVALID_DATA);
         assert(ReadBytes(zoneSource) == "protected-original");
         assert(ReadBytes(zoneStage) == "prepared-output");
         if (variant == 2u) assert(ReadBytes(zoneStage.wstring() + L":Zone.Identifier") == "other-zone");
@@ -1647,6 +1662,8 @@ int RunTransactionParentTest() {
             foreignOwnerSource.wstring(), foreignOwnerBadStage.wstring(),
             &foreignSourceIdentity, true, &foreignBadStageIdentity);
         assert(!foreignBadReplace.committed);
+        assert(foreignBadReplace.stage == L"stage-metadata");
+        assert(foreignBadReplace.errorCode == ERROR_INVALID_DATA);
         assert(foreignBadReplace.error.find(L"所有者/DACL") != std::wstring::npos);
         assert(ReadBytes(foreignOwnerSource) == "foreign-owner-original");
         assert(DeleteFileW(foreignOwnerBadStage.c_str()) != FALSE);
@@ -1674,6 +1691,8 @@ int RunTransactionParentTest() {
             foreignOwnerSource.wstring(), foreignOwnerStage.wstring(),
             &foreignSourceIdentity, true, &foreignStageIdentity);
         assert(!foreignReplace.committed);
+        assert(foreignReplace.stage == L"stage-metadata");
+        assert(foreignReplace.errorCode == ERROR_INVALID_DATA);
         assert(foreignReplace.error.find(L"所有者/DACL") != std::wstring::npos);
         assert(fasticc::SameFileIdentity(foreignSourceIdentity,
             fasticc::QueryFileIdentity(foreignOwnerSource.wstring())));

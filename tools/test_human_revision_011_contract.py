@@ -136,9 +136,13 @@ require('displayedSourceIdentity_ = restoredIdentity;' in undo and 'RefreshCurre
 ready = block(MAIN, 'bool IsCurrentImageReadyForEditing() const', 'bool SequenceBufferingInteractionLocked()')
 require('displayProxy' in ready and 'Requiring !displayProxy here would' in ready,
         'editing must remain available on the already-present same-source proxy')
-save_worker = block(MAIN, '// Interactive edits keep only a bounded proxy.',
-                    'if (result->error.empty() && renderSource)')
-require('DecodePath(' in save_worker and '0u, false, false' in save_worker and 'fullSource->displayProxy' in save_worker,
+save_payload = block(MAIN, 'bool RenderRecipeSavePayload(',
+                     'if (result.error.empty() && renderSource)')
+save_worker = block(MAIN, 'void StartRecipeSaveWorker()',
+                    'void RequestRecipeSaveWorkerStop()')
+require('RenderRecipeSavePayload(' in save_worker and
+        'DecodePath(' in save_payload and '0u, false, false' in save_payload and
+        'fullSource->displayProxy' in save_payload,
         'final EditSession save must independently reopen the immutable full-resolution source')
 confirm_crop = block(MAIN, 'bool ConfirmEditorCrop()', 'void CancelEditorCrop()')
 require('next.scale = 1.0;' in confirm_crop and 'ReadCropScaleFactor' not in confirm_crop,

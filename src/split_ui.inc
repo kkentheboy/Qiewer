@@ -38,7 +38,31 @@
 
     bool SplitPointInsideImage(int x, int y) const noexcept {
         if (!IsSplitMode() || splitPreparing_ || !splitSourceImage_) return false;
+        if (ToolbarPanelContainsPoint(x, y)) return false;
         return IsPointInsideRect(DestinationRect(), static_cast<float>(x), static_cast<float>(y));
+    }
+
+    bool ClearSplitHoverFeedback(bool invalidate = true) noexcept {
+        if (splitInteractionState_ == SplitInteractionState::DraggingBoundary) return false;
+        const bool hadHover = splitHoverBoundary_.has_value() || splitCandidateVisible_ ||
+            splitLensBitmap_ != nullptr ||
+            splitInteractionState_ == SplitInteractionState::HoverCandidate ||
+            splitInteractionState_ == SplitInteractionState::HoverBoundary ||
+            SplitPointInsideImage(splitLastMouse_.x, splitLastMouse_.y);
+        splitHoverBoundary_.reset();
+        splitCandidateVisible_ = false;
+        SafeRelease(splitLensBitmap_);
+        if (splitInteractionState_ == SplitInteractionState::HoverCandidate ||
+            splitInteractionState_ == SplitInteractionState::HoverBoundary) {
+            splitInteractionState_ = SplitInteractionState::Idle;
+        }
+        if (splitInteractionState_ == SplitInteractionState::Idle) {
+            splitLastMouse_ = POINT{-1, -1};
+        }
+        if (hadHover && invalidate) {
+            InvalidateMouseDrivenViewport();
+        }
+        return hadHover;
     }
 
     std::optional<std::size_t> HitTestSplitBoundary(int x, int y) const {
@@ -265,12 +289,7 @@
                 ? static_cast<int>(std::lround(point.y)) : static_cast<int>(std::lround(point.x));
             UpdateSplitLensBitmap(static_cast<int>(std::lround(point.x)), static_cast<int>(std::lround(point.y)));
         } else {
-            splitHoverBoundary_.reset();
-            splitCandidateVisible_ = false;
-            if (splitInteractionState_ == SplitInteractionState::HoverCandidate ||
-                splitInteractionState_ == SplitInteractionState::HoverBoundary) {
-                splitInteractionState_ = SplitInteractionState::Idle;
-            }
+            ClearSplitHoverFeedback(false);
         }
         InvalidateMouseDrivenViewport();
     }
@@ -548,7 +567,10 @@
             DrawSplitBoundary(preview, destination, candidate, nullptr, UiF(1.2f));
         }
 
-        if (SplitPointInsideImage(splitLastMouse_.x, splitLastMouse_.y) &&
+        if ((splitCandidateVisible_ || splitHoverBoundary_.has_value() ||
+             splitInteractionState_ == SplitInteractionState::DraggingBoundary ||
+             splitInteractionState_ == SplitInteractionState::PendingClick) &&
+            SplitPointInsideImage(splitLastMouse_.x, splitLastMouse_.y) &&
             splitInteractionState_ != SplitInteractionState::Panning) {
             ID2D1SolidColorBrush* pointerOuterStroke = GetCachedSolidColorBrush(
                 D2D1::ColorF(0.18f, 0.12f, 0.08f, 0.94f));
@@ -708,7 +730,7 @@
         const bool rowsEmpty = rowsText[0] == L'\0';
         const bool colsEmpty = colsText[0] == L'\0';
         if (rowsEmpty && colsEmpty) {
-            return splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid;
+            return true;
         }
         const auto rows = ReadSplitDimension(splitRowsEdit_);
         const auto cols = ReadSplitDimension(splitColsEdit_);
@@ -740,21 +762,57 @@
         WPARAM wParam, LPARAM lParam, UINT_PTR subclass, DWORD_PTR owner) {
         auto* app = reinterpret_cast<ViewerApp*>(owner);
         TrackEditImeComposition(edit, message);
-        if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE) &&
-            !EditImeComposing(edit)) {
-            app->HandleKey(wParam);
+        if (message == WM_KEYDOWN && !EditImeComposing(edit)) {
+            if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
+                app->HandleKey(wParam);
+                return 0;
+            }
+            if (wParam == VK_TAB &&
+                (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                HWND target = edit == app->splitRowsEdit_ ? app->splitColsEdit_ : app->splitRowsEdit_;
+                if (target && IsWindowVisible(target) && IsWindowEnabled(target)) {
+                    SetFocus(target);
+                    SendMessageW(target, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            }
+            if (wParam == 'A' &&
+                (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+                return 0;
+            }
+        }
+        if (message == WM_CHAR &&
+            (wParam == 1 || wParam == VK_TAB || wParam == VK_RETURN || wParam == VK_ESCAPE)) {
             return 0;
         }
-        if (message == WM_GETDLGCODE && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        if (message == WM_GETDLGCODE &&
+            (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB)) {
             return DefSubclassProc(edit, message, wParam, lParam) | DLGC_WANTALLKEYS;
         }
-        if (message == WM_NCDESTROY) RemoveWindowSubclass(edit, SplitDimensionEditSubclassProc, subclass);
+        if (message == WM_NCDESTROY) {
+            RemovePropW(edit, L"QiewerSplitEditMouseDown");
+            RemoveWindowSubclass(edit, SplitDimensionEditSubclassProc, subclass);
+        }
+        const bool isMouseButtonDown = (message == WM_LBUTTONDOWN);
+        if (isMouseButtonDown) {
+            SetPropW(edit, L"QiewerSplitEditMouseDown", reinterpret_cast<HANDLE>(1));
+        }
         const LRESULT result = DefSubclassProc(edit, message, wParam, lParam);
+        if (isMouseButtonDown) {
+            RemovePropW(edit, L"QiewerSplitEditMouseDown");
+        }
         if (message == WM_SETFOCUS || message == WM_LBUTTONDOWN) {
             app->splitSession_.ClearSelection();
-            app->splitHoverBoundary_.reset();
-            SendMessageW(edit, EM_SETSEL, 0, -1);
+            app->ClearSplitHoverFeedback(false);
+            if (message == WM_SETFOCUS && GetPropW(edit, L"QiewerSplitEditMouseDown") == nullptr) {
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+            }
             app->InvalidateImageViewport();
+        } else if (message == WM_MOUSEMOVE) {
+            app->ClearSplitHoverFeedback(true);
         }
         return result;
     }
@@ -787,13 +845,13 @@
             SendMessageW(splitRowsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitRowsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
-            fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_, true);
+            fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_, true, 2);
         }
         if (splitColsEdit_) {
             SendMessageW(splitColsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitColsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
-            fasticc::MakeEditControlVerticallyCentered(splitColsEdit_, true);
+            fasticc::MakeEditControlVerticallyCentered(splitColsEdit_, true, 2);
         }
         ApplyToolbarFonts();
         AddToolbarTooltip(splitLongButton_, L"切换为长图模式并重新识别横向切线");

@@ -200,10 +200,15 @@ with the same two-unit stroke and supersampled GDI path. Text labels, live value
 color swatches and sliders remain native presentation rather than icon data.
 
 Ordinary browse-wheel input within 180 ms of the preceding event continues one
-gesture around its first anchor. Moving the cursor between those events does not
-reselect the anchor. Retargeting retains the active animation frame clock and
-uses the existing detail debounce; navigation, pan, resize and view/mode changes
-retire gesture state. Other workspaces keep their own existing input policies.
+gesture: cursor movement within 10 DIP keeps the group's anchor, while movement
+beyond 10 DIP resamples the anchor from the live zoom/pan without jumping the
+current frame. Starting a new smooth wheel zoom advances its initial nominal
+frame immediately; retargeting an active group retains the animation frame clock
+and uses the existing detail debounce. Each axis centers (`pan = 0`) when its
+scaled extent is within the viewport and clamps to `[-maxPan, maxPan]` when
+overflowing, recomputing the clamped axis's image anchor. Navigation, pan, resize
+and view/mode changes retire gesture state. Other workspaces keep their own
+existing input policies.
 
 ## Validation timing
 

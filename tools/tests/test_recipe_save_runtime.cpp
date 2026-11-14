@@ -696,13 +696,55 @@ int main() {
 
     fasticc::FailedRecipeSaveSnapshot failure;
     failure.sourcePath = L"failed.jpg";
+    failure.editSessionSave = true;
+    failure.overwriteRequested = true;
+    failure.editSessionState.crop.quarterTurns = 1;
     runtime.StoreFailedSave(failure);
     Check(runtime.HasFailedSaves() && runtime.FailedSaveCount() == 1u,
           "failed save snapshot must be runtime-owned");
+    const auto foundFailed = runtime.FindFailedSave(L"failed.jpg");
+    Check(foundFailed.has_value() && foundFailed->editSessionSave &&
+              foundFailed->editSessionState.crop.quarterTurns == 1,
+          "FindFailedSave must expose detached EditSession failure metadata");
     Check(runtime.FailedSaveSnapshots().size() == 1u,
           "failed save snapshots must be readable without exposing the map");
     runtime.EraseFailedSave(L"failed.jpg");
-    Check(!runtime.HasFailedSaves(), "failed save erase must update runtime state");
+    Check(!runtime.HasFailedSaves() && !runtime.FindFailedSave(L"failed.jpg").has_value(),
+          "failed save erase must update runtime state");
+
+    {
+        fasticc::RecipeSaveRuntime previewRuntime;
+        const auto authority = previewRuntime.BeginSubmission(L"pending-preview.jpg", 99u);
+        auto pending = MakeResult(L"pending-preview.jpg", 99u, authority);
+        const auto makeIdentity = [](DWORD volume, std::uint64_t index) {
+            fasticc::FileIdentityRecord id{};
+            id.valid = true;
+            id.volumeSerialNumber = volume;
+            id.hasStableFileId = true;
+            id.fileIndex = index;
+            id.fileSize = 1024u;
+            id.hasChangeTime = true;
+            id.changeTime = 1000;
+            return id;
+        };
+        pending->sourceFileIdentity = makeIdentity(101u, 202u);
+        auto preview = std::make_shared<fasticc::DecodedImage>();
+        preview->width = 16u;
+        preview->height = 12u;
+        pending->pendingPreview = preview;
+        Check(previewRuntime.EnqueueLatest(std::move(pending), SamePath),
+              "pending preview test must enqueue");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(101u, 202u)) == preview,
+              "PendingPreviewForSource must return exact pending preview for matching identity");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(999u, 202u)) == nullptr,
+              "PendingPreviewForSource must reject mismatched file identity");
+        previewRuntime.CancelSubmission(L"pending-preview.jpg", authority.generation, 99u);
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(101u, 202u)) == nullptr,
+              "PendingPreviewForSource must reject cancelled request");
+    }
 
     const auto queuedA = runtime.BeginSubmission(L"b.jpg", 10u);
     const auto queuedB = runtime.BeginSubmission(L"c.jpg", 11u);

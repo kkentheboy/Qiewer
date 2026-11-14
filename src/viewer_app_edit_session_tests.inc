@@ -6045,7 +6045,8 @@
             const int windowHeight = windowRect.bottom - windowRect.top;
             UINT dpi = GetDpiForWindow(edit);
             if (dpi == 0u) dpi = 96u;
-            const int frameTop = std::max(1, GetSystemMetricsForDpi(SM_CYBORDER, dpi));
+            const int frameTop = fasticc::CenteredEditFrameThicknessPx(
+                dpi, GetFocus() == edit, fasticc::GetCenteredEditFocusedFrameDip(edit));
             const int frameBottom = frameTop;
             const int topPaddingHeight = clientTop - frameTop;
             const int bottomPaddingStart = clientTop + clientHeight;
@@ -6058,7 +6059,9 @@
                     samples.border != RGB(255, 255, 255) &&
                     GetPixel(dc, windowWidth / 2, windowHeight - 1) == samples.border &&
                     GetPixel(dc, 0, windowHeight / 2) == samples.border &&
-                    GetPixel(dc, windowWidth - 1, windowHeight / 2) == samples.border;
+                    GetPixel(dc, windowWidth - 1, windowHeight / 2) == samples.border &&
+                    GetPixel(dc, windowWidth / 2, std::max(0, frameTop - 1)) == samples.border &&
+                    GetPixel(dc, std::max(0, frameTop - 1), windowHeight / 2) == samples.border;
                 if (topPaddingHeight > 0) {
                     samples.topPadding = GetPixel(dc, windowWidth / 2,
                         frameTop + topPaddingHeight / 2);
@@ -6201,6 +6204,122 @@
         SendMessageW(hwnd_, WM_NULL, 0, 0);
         check(!splitPreparing_ && splitSession_.Detection().rows == 3 && !splitSession_.HasSelectedBoundary(),
             L"redetection commits draft and clears selection");
+
+        // F-27 & F-28 production checks: single-axis forced redetection, axis deletion
+        // transition, hover/lens cleanup, native Edit click/drag/Tab/focus retention,
+        // and ~2 DIP focused frame scaling.
+        const auto controlShowsText = [](HWND control, const wchar_t* expected) {
+            if (!control || !expected) return false;
+            wchar_t text[32]{};
+            GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+            return std::wstring(text) == expected;
+        };
+        SetWindowTextW(splitRowsEdit_, L"1");
+        SetWindowTextW(splitColsEdit_, L"3");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"1x3 field Enter queues forced redetection");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ &&
+            splitSession_.Detection().kind == fasticc::SplitLayoutKind::WideImage &&
+            splitSession_.Detection().rows == 1 && splitSession_.Detection().cols == 3 &&
+            controlShowsText(splitModeLabel_, L"横图") &&
+            ResolveSplitCandidateOrientation(x, y) == fasticc::SplitOrientation::Vertical,
+            L"1x3 redetection resolves to WideImage mode label and vertical candidate orientation");
+
+        SetWindowTextW(splitRowsEdit_, L"3");
+        SetWindowTextW(splitColsEdit_, L"1");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"3x1 field Enter queues forced redetection");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ &&
+            splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage &&
+            splitSession_.Detection().rows == 3 && splitSession_.Detection().cols == 1 &&
+            controlShowsText(splitModeLabel_, L"长图") &&
+            ResolveSplitCandidateOrientation(x, y) == fasticc::SplitOrientation::Horizontal,
+            L"3x1 redetection resolves to LongImage mode label and horizontal candidate orientation");
+
+        splitSession_.Reset(grid);
+        SyncSplitControlsAfterSessionChange(true);
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid &&
+            controlShowsText(splitModeLabel_, L"宫格"),
+            L"2x2 reset restores Grid mode label");
+        mouse(WM_MOUSEMOVE, x, y);
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage &&
+            splitSession_.Detection().rows == 2 && splitSession_.Detection().cols == 1 &&
+            controlShowsText(splitModeLabel_, L"长图"),
+            L"deleting last vertical boundary in 2x2 Grid transitions session and label to LongImage");
+        UndoSplitEdit();
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid &&
+            splitSession_.Detection().rows == 2 && splitSession_.Detection().cols == 2 &&
+            controlShowsText(splitModeLabel_, L"宫格"),
+            L"Undo restores 2x2 Grid session and label");
+
+        // Canvas hover/candidate/lens cleanup when moving onto toolbar or child controls.
+        const auto canvasHoverPoint = SplitSourceToScreen(
+            static_cast<float>(grid.sourceWidth) / 4.0f,
+            static_cast<float>(grid.sourceHeight) / 4.0f);
+        mouse(WM_MOUSEMOVE,
+            static_cast<int>(std::lround(canvasHoverPoint.x)),
+            static_cast<int>(std::lround(canvasHoverPoint.y)));
+        check(splitCandidateVisible_ && splitLensBitmap_ != nullptr,
+            L"canvas hover activates candidate line and magnifying lens");
+        const D2D1_RECT_F toolbarPanel = ToolbarPanelRect();
+        const int toolbarBlankX = static_cast<int>(std::lround(toolbarPanel.left + UiF(8.0f)));
+        const int toolbarBlankY = static_cast<int>(std::lround((toolbarPanel.top + toolbarPanel.bottom) * 0.5f));
+        mouse(WM_MOUSEMOVE, toolbarBlankX, toolbarBlankY);
+        check(!splitCandidateVisible_ && !splitHoverBoundary_ && splitLensBitmap_ == nullptr,
+            L"moving pointer onto toolbar panel clears candidate line, boundary hover, and lens");
+        mouse(WM_MOUSEMOVE,
+            static_cast<int>(std::lround(canvasHoverPoint.x)),
+            static_cast<int>(std::lround(canvasHoverPoint.y)));
+        check(splitCandidateVisible_ && splitLensBitmap_ != nullptr,
+            L"moving back onto canvas restores candidate line and lens");
+        SendMessageW(splitRowsEdit_, WM_MOUSEMOVE, 0, MAKELPARAM(4, 4));
+        check(!splitCandidateVisible_ && !splitHoverBoundary_ && splitLensBitmap_ == nullptr,
+            L"entering child Edit clears canvas hover and lens");
+
+        // Native Edit click caret vs drag selection vs Tab focus switch vs toolbar click focus retention.
+        SetFocus(hwnd_);
+        SetWindowTextW(splitRowsEdit_, L"12");
+        SendMessageW(splitRowsEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 10));
+        SendMessageW(splitRowsEdit_, WM_LBUTTONUP, 0, MAKELPARAM(2, 10));
+        DWORD selStart = 0u, selEnd = 0u;
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == selEnd,
+            L"mouse click on Split Edit places caret without forcing select-all");
+        SendMessageW(splitRowsEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 10));
+        SendMessageW(splitRowsEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(38, 10));
+        SendMessageW(splitRowsEdit_, WM_LBUTTONUP, 0, MAKELPARAM(38, 10));
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(selStart == 0u && selEnd == 2u,
+            L"mouse drag across Split Edit preserves native character selection");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        SendMessageW(splitColsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitColsEdit_ && selStart == 0u && selEnd >= 1u,
+            L"Tab switches focus from rows to cols Edit and selects draft");
+        RECT multiplyRect{};
+        GetWindowRect(splitMultiplyLabel_, &multiplyRect);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&multiplyRect), 2);
+        const int multiplyX = (multiplyRect.left + multiplyRect.right) / 2;
+        const int multiplyY = (multiplyRect.top + multiplyRect.bottom) / 2;
+        mouse(WM_LBUTTONDOWN, multiplyX, multiplyY, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, multiplyX, multiplyY);
+        mouse(WM_LBUTTONDOWN, toolbarBlankX, toolbarBlankY, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, toolbarBlankX, toolbarBlankY);
+        check(GetFocus() == splitColsEdit_,
+            L"clicking multiply label or toolbar blank area preserves Split Edit focus");
+        check(fasticc::GetCenteredEditFocusedFrameDip(splitRowsEdit_) == 2 &&
+            fasticc::GetCenteredEditFocusedFrameDip(splitColsEdit_) == 2 &&
+            fasticc::CenteredEditFrameThicknessPx(96u, true, 2) == 2 &&
+            fasticc::CenteredEditFrameThicknessPx(120u, true, 2) == 3 &&
+            fasticc::CenteredEditFrameThicknessPx(144u, true, 2) == 3 &&
+            fasticc::CenteredEditFrameThicknessPx(192u, true, 2) == 4 &&
+            fasticc::CenteredEditFrameThicknessPx(192u, false, 2) == 1,
+            L"Split Edit focused frame thickness scales ~2 DIP across 96/120/144/192 DPI");
+        SyncSplitControlsAfterSessionChange(true);
 
         // A request id remains required even if a synthetic late completion
         // carries the current generation and path.
@@ -7657,24 +7776,60 @@
             rotationKeys[VK_CONTROL] = rotationKeys['U'] = 0x80;
             SetKeyboardState(rotationKeys);
             SetFocus(hwnd_);
-            const auto historyBeforeKey = undoActionSequence_;
             SendMessageW(hwnd_, WM_KEYDOWN, 'U', 0);
             SetKeyboardState(savedKeys);
-            const bool committed = waitFor([&] {
-                return isReady() && undoActionSequence_ > historyBeforeKey &&
-                    !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
+            const bool enteredQuickSession = waitFor([&] {
+                return !editWorkspaceRuntime_.Active() &&
+                    editWorkspaceRuntime_.Session().Active() &&
+                    SamePath(editWorkspaceRuntime_.SourcePath(), path) &&
+                    dirty_ &&
+                    CurrentEditSessionState().crop.quarterTurns == 1 &&
+                    !editWorkspaceRuntime_.RestoreRequestActive() &&
+                    currentImage_ && currentImage_->width != source->width;
             }, 15000u);
-            check(committed, L"configured key uses existing protected JPEG rotation publication");
-            const auto committedIdentity = QueryFileIdentity(path);
-            const auto historyAfterKey = undoActionSequence_;
+            check(enteredQuickSession && SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
+                L"configured browse rotation enters quick DocumentSession without immediately touching disk");
+
+            // Held repeat must not queue a second rotation.
             SetKeyboardState(rotationKeys);
             SendMessageW(hwnd_, WM_KEYDOWN, 'U', static_cast<LPARAM>(std::uintptr_t{1} << 30u));
             SendMessageW(hwnd_, WM_KEYUP, 'U', 0);
             SetKeyboardState(savedKeys);
             settings_.shortcutRotateRight = savedBinding;
-            check(committedIdentity.valid && SameFileIdentity(committedIdentity, QueryFileIdentity(path)) &&
-                undoActionSequence_ == historyAfterKey,
-                L"held rotation key cannot publish a second disk edit even after the first has settled");
+            check(CurrentEditSessionState().crop.quarterTurns == 1,
+                L"held rotation key cannot enqueue a second session turn");
+
+            // Quick DocumentSession supports in-memory Undo before any save.
+            UndoLastEdit();
+            check(editWorkspaceRuntime_.Session().Active() && !dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 0 &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
+                L"UndoLastEdit reverts unsaved browse rotation inside quick DocumentSession");
+
+            // Rotate again and exercise detached background lossless JPEG overwrite save
+            // (as triggered when confirming overwrite save on navigation away).
+            const bool savedOverwriteOriginal = settings_.overwriteOriginal;
+            settings_.overwriteOriginal = true;
+            RotateCurrent(true);
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1,
+                L"re-rotating inside quick DocumentSession marks session dirty");
+            const bool queuedSave = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            settings_.overwriteOriginal = savedOverwriteOriginal;
+            check(queuedSave && recipeSave_.HasPending() &&
+                recipeSave_.HasQueuedSource(path, LogicalCacheKey(path)),
+                L"confirming quick DocumentSession queues background lossless save");
+            ResetEditSession();
+            check(!dirty_ && !editWorkspaceRuntime_.Session().Active() && !editCommitCoordinator_.Active(),
+                L"detaching quick DocumentSession on navigation clears workspace/commit busy state for next file");
+            const bool detachedCommitted = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() &&
+                    !recipeSave_.HasQueuedSource(path, LogicalCacheKey(path)) &&
+                    !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
+            }, 15000u);
+            check(detachedCommitted &&
+                VerifySavedImageFile(path, 0, 0, false, &GUID_ContainerFormatJpeg, wicFactory_),
+                L"detached background save commits lossless JPEG rotation to disk");
         }
         fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

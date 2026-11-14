@@ -336,18 +336,31 @@ cleanup. A matching live Session may accept the checkpoint through its existing
 disk boundary. Otherwise the checkpoint stays on disk with an explicit
 diagnostic path for recovery, while stale navigation/editor post actions retire.
 SplitSession exclusively owns the explicit selected boundary as well as its
-geometry/history. Click selects a line; blank clicks,
-numeric-field focus, reset and redetection clear it. Normalization remaps the
-selected visual line after editing; Undo uses exact identity and clears a
-selection absent from the restored snapshot. Delete resolves a current hovered
-line first, then the valid selected line; mouse leave/focus loss retires hover.
-Both actions mutate through SplitSession and never fall through to deleting the
-file. Numeric fields hold
-drafts: focus/click selects the value for replacement, Enter strictly accepts
-one digit 1–8 in both fields and calls existing redetection, while Esc restores
-the committed values without leaving Split. Native text/IME input retains
-priority. Boundary movement begins after the Windows drag threshold, so click
-jitter does not create a history entry before double-click deletion.
+geometry/history. Both initial/forced detection and `SplitSession::Normalize`
+resolve `SplitLayoutKind` from the effective split lines on each axis:
+horizontal + vertical lines resolve to `Grid`, horizontal-only lines to
+`LongImage`, and vertical-only lines to `WideImage`; when zero effective lines
+remain, an explicit single-axis `LongImage` / `WideImage` fallback is retained,
+while `1×1` or collapsed `Grid` layouts fall back to `WideImage` for
+`sourceWidth > sourceHeight` and `LongImage` otherwise. Click selects a line;
+blank clicks, numeric-field focus, reset and redetection clear it. Normalization
+remaps the selected visual line after editing; Undo uses exact identity and
+clears a selection absent from the restored snapshot. Delete resolves a current
+hovered line first, then the valid selected line; mouse leave, moving onto the
+toolbar or child controls, and focus loss retire hover, candidate-line, and
+magnifying-lens feedback. Both actions mutate through SplitSession and never
+fall through to deleting the file. Numeric fields hold drafts: keyboard `Tab`
+(or non-mouse focus) selects the field draft for replacement and switches
+between the row and column fields, whereas mouse click places the caret
+(`start == end`), drag selects a character range (`start != end`), and
+double-click selects the token natively; clicking toolbar blank space or the `×`
+label preserves active numeric-field focus, and focused row/column fields draw
+an ~2 DIP frame. Enter strictly accepts one digit 1–8 in both fields and calls
+existing redetection (or re-runs the current layout's automatic detector when
+both fields are empty), while Esc restores the committed values without leaving
+Split. Native text/IME input retains priority. Boundary movement begins after
+the Windows drag threshold, so click jitter does not create a history entry
+before double-click deletion.
 After initial detection completes, the row and column fields project the accepted
 detection's actual values for Grid, Long Image and Wide Image modes. The source
 choice places “不保留原图并切割” on the left and “保留原图并切割” on the right,
@@ -738,3 +751,17 @@ AI adjustment/isolation/export visibility includes every ancestor. Missing, cycl
 or out-of-range parent chains fail closed; a hidden group cannot schedule isolated
 rendering for a visible-marked child. Index adoption remains before editable-element
 admission in the existing UI, without a second action history.
+
+### Ordinary browse rotation via quick DocumentSession (Plan A / F-26)
+
+Ordinary browse-mode rotation (`RotateCurrent`) enters the existing quick
+`DocumentSession` (`EnsureQuickRasterEditSession`) instead of writing directly to
+disk on the UI thread. Rotation mutates `CropTransformState::quarterTurns` and
+creates a Session checkpoint (`hasUnsavedChanges`), keeping the source file untouched
+until explicit Save, close confirmation, or navigation confirmation. Navigating away
+after confirming save submits an immutable `EditSessionState` snapshot to
+`RecipeSaveRuntime` and resets/detaches the UI workspace (`EditWorkspaceRuntime`
+and `EditCommitCoordinator`) so subsequent images are never blocked by the in-flight
+background save. Pure quarter-turn JPEG saves stage losslessly via
+`RotateJpegLosslesslyQuarterTurns` (falling back to full decode/render + encode with
+a user warning only if lossless staging fails before commit).

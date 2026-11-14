@@ -58,4 +58,37 @@ ViewportGeometry BuildViewportGeometry(const ViewportGeometryInput& input) noexc
 // Equivalent to ScreenToImagePoint: coordinates are clamped to image bounds.
 PointF MapScreenToImage(const ViewportGeometry& geometry, SizeF image, PointF screen) noexcept;
 
+inline constexpr float kBrowseWheelZoomReanchorThresholdDip = 10.0f;
+
+struct WheelZoomPanAnchorResult {
+    PointF unclampedPan;
+    PointF pan;
+    PointF maxPan;
+    PointF anchorImage;
+    bool clampedX = false;
+    bool clampedY = false;
+};
+
+// Pure per-axis wheel-zoom pan calculation, centering/clamping, and clamped-axis
+// anchor recalculation. An axis whose scaled extent is <= the viewport extent is
+// strictly centered (maxPan == 0, pan == 0); an overflowing axis is clamped to
+// [-maxPan, maxPan]. Any clamped axis recomputes its image-space anchor so
+// subsequent zoom steps remain anchored under anchorScreen without jumping.
+WheelZoomPanAnchorResult StepWheelZoomPanAndAnchor(
+    const RectF& panViewport,
+    SizeF image,
+    float scale,
+    PointF anchorScreen,
+    PointF anchorImage,
+    PointF extraOverscrollMaxPan = {}) noexcept;
+
+// Within an active 180 ms browse-wheel group, keep the group's screen/image
+// anchor when cursor drift is within thresholdDip (10 DIP); re-sample when the
+// cursor moves farther than thresholdDip.
+bool ShouldReuseWheelZoomGroupAnchor(
+    PointF previousAnchorScreen,
+    PointF candidateAnchorScreen,
+    float uiScale,
+    float thresholdDip = kBrowseWheelZoomReanchorThresholdDip) noexcept;
+
 }  // namespace fasticc

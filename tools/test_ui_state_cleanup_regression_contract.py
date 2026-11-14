@@ -78,7 +78,7 @@ for token, label in (
     ('state.hoverItem.reset()', 'compare F hover'),
     ('temporaryGroupHoverIndex_.reset()', 'temporary group hover'),
     ('temporaryGroupHoverControl_ = TemporaryGroupControl::None', 'temporary group control hover'),
-    ('splitHoverBoundary_.reset()', 'split hover'),
+    ('ClearSplitHoverFeedback(false)', 'split hover'),
 ):
     checks[f'clears {label}'] = token in hover_clear
 checks['workspace boundary clears guidance popup'] = (

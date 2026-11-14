@@ -154,10 +154,84 @@ bool CheckOuterMarginSafety() {
     }
     return true;
 }
+
+bool CheckForcedGridLayoutClassificationAndSmallImages() {
+    Image landscape(320, 200);
+    Image portrait(200, 320);
+    Image square(240, 240);
+
+    const auto land1x1 = DetectForcedGridSplit(landscape.view(), 1, 1);
+    if (land1x1.kind != SplitLayoutKind::WideImage || land1x1.rows != 1 || land1x1.cols != 1 ||
+        !land1x1.boundaries.empty()) {
+        std::cerr << "landscape 1x1 forced split classification failed\n";
+        return false;
+    }
+    const auto port1x1 = DetectForcedGridSplit(portrait.view(), 1, 1);
+    if (port1x1.kind != SplitLayoutKind::LongImage || port1x1.rows != 1 || port1x1.cols != 1 ||
+        !port1x1.boundaries.empty()) {
+        std::cerr << "portrait 1x1 forced split classification failed\n";
+        return false;
+    }
+    const auto sq1x1 = DetectForcedGridSplit(square.view(), 1, 1);
+    if (sq1x1.kind != SplitLayoutKind::LongImage || sq1x1.rows != 1 || sq1x1.cols != 1 ||
+        !sq1x1.boundaries.empty()) {
+        std::cerr << "square 1x1 forced split classification failed\n";
+        return false;
+    }
+
+    for (int cols : {2, 8}) {
+        const auto wide = DetectForcedGridSplit(portrait.view(), 1, cols);
+        if (wide.kind != SplitLayoutKind::WideImage || wide.rows != 1 || wide.cols != cols ||
+            wide.boundaries.size() != static_cast<std::size_t>(cols - 1) ||
+            !std::all_of(wide.boundaries.begin(), wide.boundaries.end(), [](const SplitBoundary& b) {
+                return b.orientation == SplitOrientation::Vertical;
+            })) {
+            std::cerr << "forced 1x" << cols << " did not resolve to WideImage\n";
+            return false;
+        }
+    }
+
+    for (int rows : {2, 8}) {
+        const auto longImg = DetectForcedGridSplit(landscape.view(), rows, 1);
+        if (longImg.kind != SplitLayoutKind::LongImage || longImg.rows != rows || longImg.cols != 1 ||
+            longImg.boundaries.size() != static_cast<std::size_t>(rows - 1) ||
+            !std::all_of(longImg.boundaries.begin(), longImg.boundaries.end(), [](const SplitBoundary& b) {
+                return b.orientation == SplitOrientation::Horizontal;
+            })) {
+            std::cerr << "forced " << rows << "x1 did not resolve to LongImage\n";
+            return false;
+        }
+    }
+
+    for (const auto& [rows, cols] : {std::pair{2, 2}, std::pair{3, 4}}) {
+        const auto grid = DetectForcedGridSplit(landscape.view(), rows, cols);
+        if (grid.kind != SplitLayoutKind::Grid || grid.rows != rows || grid.cols != cols ||
+            grid.boundaries.size() != static_cast<std::size_t>((rows - 1) + (cols - 1)) ||
+            BuildSplitRects(grid.sourceWidth, grid.sourceHeight, grid.boundaries, 0).size() !=
+                static_cast<std::size_t>(rows * cols)) {
+            std::cerr << "forced " << rows << "x" << cols << " grid failed\n";
+            return false;
+        }
+    }
+
+    // Tiny images must normalize duplicate/adjacent cuts without leaving phantom
+    // boundaries or mismatched rows/cols vs PreviewRects.
+    Image tiny(3, 3);
+    const auto tinyGrid = DetectForcedGridSplit(tiny.view(), 8, 8);
+    const auto tinyRects = BuildSplitRects(tinyGrid.sourceWidth, tinyGrid.sourceHeight, tinyGrid.boundaries, 0);
+    if (tinyGrid.kind != SplitLayoutKind::Grid || tinyGrid.rows != 2 || tinyGrid.cols != 2 ||
+        tinyGrid.boundaries.size() != 2u ||
+        tinyRects.size() != static_cast<std::size_t>(tinyGrid.rows * tinyGrid.cols)) {
+        std::cerr << "tiny image forced grid normalization failed\n";
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 int main() {
-    if (!CheckApproximateSeparatorRefinement() || !CheckOuterMarginSafety()) return 1;
+    if (!CheckApproximateSeparatorRefinement() || !CheckOuterMarginSafety() ||
+        !CheckForcedGridLayoutClassificationAndSmallImages()) return 1;
     std::cout << "split detector export regression tests passed\n";
     return 0;
 }

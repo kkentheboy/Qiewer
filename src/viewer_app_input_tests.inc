@@ -530,6 +530,9 @@
                 const POINT firstClient{
                     canvas.left + canvasWidth / 3,
                     canvas.top + canvasHeight / 3};
+                const POINT nearbyClient{
+                    firstClient.x + 6,
+                    firstClient.y + 4};
                 const POINT secondClient{
                     canvas.left + (canvasWidth * 2) / 3,
                     canvas.top + canvasHeight / 3};
@@ -548,36 +551,53 @@
                 const D2D1_POINT_2F firstAnchorImage = zoomAnchorImage_;
                 const D2D1_POINT_2F firstAnchorScreen = zoomAnchorScreen_;
                 const float firstTarget = zoomTarget_;
+                const float firstStepActual = actualZoom_;
                 check(browseWheelZoomGroupActive_ &&
                     static_cast<int>(zoomAnchorScreen_.x) == firstClient.x &&
                     static_cast<int>(zoomAnchorScreen_.y) == firstClient.y,
                     L"first browse wheel captures its viewport anchor");
                 check(std::fabs(firstTarget - 1.17f) <= 0.0001f,
                     L"first browse wheel establishes the expected target");
+                check(firstStepActual > 1.0f && firstStepActual < firstTarget,
+                    L"first browse wheel advances its initial nominal frame immediately");
 
                 // A nonzero sentinel makes an accidental frame-clock restart
                 // observable without waiting for a timer or sleeping in the
                 // controlled suite.
                 const std::int64_t qpcSentinel = 1;
                 zoomLastQpc_ = qpcSentinel;
-                wheelAt(secondClient, static_cast<short>(WHEEL_DELTA));
+                wheelAt(nearbyClient, static_cast<short>(WHEEL_DELTA));
                 const float secondTarget = firstTarget * 1.17f;
                 check(browseWheelZoomGroupActive_ &&
                     std::fabs(zoomAnchorImage_.x - firstAnchorImage.x) <= 0.0001f &&
                     std::fabs(zoomAnchorImage_.y - firstAnchorImage.y) <= 0.0001f &&
                     std::fabs(zoomAnchorScreen_.x - firstAnchorScreen.x) <= 0.0001f &&
                     std::fabs(zoomAnchorScreen_.y - firstAnchorScreen.y) <= 0.0001f,
-                    L"same browse wheel group keeps the first anchor");
+                    L"same browse wheel group within 10 DIP keeps the first anchor");
                 check(std::fabs(zoomTarget_ - secondTarget) <= 0.0001f,
                     L"same browse wheel group accumulates its target");
                 check(zoomLastQpc_ == qpcSentinel,
                     L"same browse wheel retarget keeps the smooth frame clock");
 
+                const float actualBeforeReanchor = actualZoom_;
+                const float panXBeforeReanchor = panX_;
+                const float panYBeforeReanchor = panY_;
+                wheelAt(secondClient, static_cast<short>(WHEEL_DELTA));
+                const float reanchoredTarget = secondTarget * 1.17f;
+                check(browseWheelZoomGroupActive_ &&
+                    static_cast<int>(zoomAnchorScreen_.x) == secondClient.x &&
+                    static_cast<int>(zoomAnchorScreen_.y) == secondClient.y &&
+                    std::fabs(actualZoom_ - actualBeforeReanchor) <= 0.0001f &&
+                    std::fabs(panX_ - panXBeforeReanchor) <= 0.0001f &&
+                    std::fabs(panY_ - panYBeforeReanchor) <= 0.0001f &&
+                    zoomLastQpc_ == qpcSentinel,
+                    L"same browse wheel group beyond 10 DIP resamples the anchor without jumping the live frame");
+
                 browseWheelZoomGroupLastInputAt_ =
                     GetTickCount64() > static_cast<ULONGLONG>(kBrowseWheelZoomGroupGapMs)
                         ? GetTickCount64() - kBrowseWheelZoomGroupGapMs - 1u : 1u;
                 wheelAt(timeoutClient, static_cast<short>(WHEEL_DELTA));
-                const float thirdTarget = secondTarget * 1.17f;
+                const float thirdTarget = reanchoredTarget * 1.17f;
                 check(browseWheelZoomGroupActive_ &&
                     static_cast<int>(zoomAnchorScreen_.x) == timeoutClient.x &&
                     static_cast<int>(zoomAnchorScreen_.y) == timeoutClient.y,
@@ -621,9 +641,31 @@
                 const auto savedDisplayedPath = displayedSourceIdentityPath_;
                 const bool savedAwaitingNewFrame = navigationAwaitingNewFrame_;
                 const auto savedWheelTime = lastWheelInteractionTime_;
+                const auto pngTarget = (root / L"pending-wheel.png").wstring();
+                files_[currentIndex_] = pngTarget;
+                navigationAwaitingNewFrame_ = true;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                fitMode_ = true;
+                actualZoom_ = zoomTarget_ = 1.0f;
+                wheelAt(firstClient, WHEEL_DELTA);
+                check(fitMode_ && !zoomAnimating_ && zoomTarget_ == 1.0f,
+                    L"wheel while awaiting ordinary PNG leaves the retained frame at its original zoom");
+                displayedSourceIdentityPath_ = pngTarget;
+                currentImageMatchesSource_ = true;
+                navigationAwaitingNewFrame_ = false;
+                const float expectedPngZoom = FitScale() * WheelZoomFactor(WHEEL_DELTA);
+                ApplyNavigationWheelZoom();
+                check(!fitMode_ && zoomAnimating_ &&
+                    std::fabs(zoomTarget_ - expectedPngZoom) <= 0.0001f &&
+                    actualZoom_ > FitScale() &&
+                    zoomAnchorScreen_.x == firstClient.x && zoomAnchorScreen_.y == firstClient.y,
+                    L"first ordinary PNG frame applies the pending wheel delta and advances immediately");
+
                 const auto jpegTarget = (root / L"pending-wheel.jpg").wstring();
                 files_[currentIndex_] = jpegTarget;
                 navigationAwaitingNewFrame_ = true;
+                currentImageMatchesSource_ = false;
                 StopSmoothZoomTicker();
                 zoomAnimating_ = false;
                 fitMode_ = true;
@@ -1257,6 +1299,10 @@
         check(splitSession_.Detection().boundaries.size() == 1u && !splitHoverBoundary_ &&
               GetFocus() == splitRowsEdit_,
             L"Split dimension Edit retains Delete for native text editing");
+        const LRESULT childCursorHandled = SendMessageW(
+            hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(splitRowsEdit_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        check(childCursorHandled == FALSE,
+            L"Split parent WM_SETCURSOR delegates child Edit cursor to native I-beam");
         SetFocus(hwnd_);
         CancelSplitMode();
         controlledInputActions_.clear();

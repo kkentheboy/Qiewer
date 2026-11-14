@@ -23,12 +23,26 @@ bool SameBoundaryLine(const SplitBoundary& a, const SplitBoundary& b) noexcept {
 
 void NormalizeBoundary(SplitBoundary& boundary, int width, int height) noexcept {
     const int extent = boundary.orientation == SplitOrientation::Horizontal ? height : width;
+    if (boundary.type == SplitBoundaryType::DirectCut) {
+        const int clamped = extent > 1 ? std::clamp(boundary.start, 1, extent - 1) : 0;
+        boundary.start = clamped;
+        boundary.end = clamped;
+        return;
+    }
     const bool isOuterStart = boundary.start <= 0 && boundary.type == SplitBoundaryType::SeparatorBand;
     const bool isOuterEnd = boundary.end >= extent && boundary.type == SplitBoundaryType::SeparatorBand;
     if (!isOuterStart) boundary.start = std::clamp(boundary.start, 0, extent);
     if (!isOuterEnd) boundary.end = std::clamp(boundary.end, 0, extent);
     if (boundary.start > boundary.end) std::swap(boundary.start, boundary.end);
-    if (boundary.type == SplitBoundaryType::DirectCut) boundary.end = boundary.start;
+}
+
+bool BoundaryCanSplitAxis(const SplitBoundary& boundary, int width, int height) noexcept {
+    const int extent = boundary.orientation == SplitOrientation::Horizontal ? height : width;
+    if (extent <= 1) return false;
+    if (boundary.type == SplitBoundaryType::DirectCut) {
+        return boundary.start > 0 && boundary.start < extent;
+    }
+    return !(boundary.start <= 0 && boundary.end >= extent);
 }
 
 std::vector<std::pair<int, int>> AxisSegments(
@@ -243,20 +257,67 @@ std::optional<SplitBoundary> SplitSession::SelectedBoundaryValue() const noexcep
     return detection_.boundaries[*selected];
 }
 
+SplitLayoutKind ResolveSplitLayoutKind(
+    int effectiveRows,
+    int effectiveCols,
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    std::optional<SplitLayoutKind> singleAxisFallback) noexcept {
+    if (effectiveRows > 1 && effectiveCols > 1) return SplitLayoutKind::Grid;
+    if (effectiveRows > 1) return SplitLayoutKind::LongImage;
+    if (effectiveCols > 1) return SplitLayoutKind::WideImage;
+    if (singleAxisFallback && *singleAxisFallback != SplitLayoutKind::Grid) {
+        return *singleAxisFallback;
+    }
+    return sourceWidth > sourceHeight ? SplitLayoutKind::WideImage : SplitLayoutKind::LongImage;
+}
+
+void NormalizeSplitDetectionResult(
+    SplitDetectionResult& detection,
+    std::optional<SplitLayoutKind> singleAxisFallback) {
+    const int width = static_cast<int>(std::min<std::uint32_t>(
+        detection.sourceWidth, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
+    const int height = static_cast<int>(std::min<std::uint32_t>(
+        detection.sourceHeight, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
+    for (auto& boundary : detection.boundaries) {
+        NormalizeBoundary(boundary, width, height);
+    }
+    detection.boundaries.erase(
+        std::remove_if(detection.boundaries.begin(), detection.boundaries.end(),
+            [width, height](const SplitBoundary& boundary) {
+                return !BoundaryCanSplitAxis(boundary, width, height);
+            }),
+        detection.boundaries.end());
+    std::sort(detection.boundaries.begin(), detection.boundaries.end(), BoundaryLess);
+    detection.boundaries.erase(std::unique(
+        detection.boundaries.begin(), detection.boundaries.end(), [](const SplitBoundary& a, const SplitBoundary& b) {
+            return a.orientation == b.orientation && std::abs(a.Center() - b.Center()) <= 1;
+        }), detection.boundaries.end());
+
+    const auto xs = AxisSegments(width, SplitOrientation::Vertical, detection.boundaries);
+    const auto ys = AxisSegments(height, SplitOrientation::Horizontal, detection.boundaries);
+    detection.rows = std::max<int>(1, static_cast<int>(ys.size()));
+    detection.cols = std::max<int>(1, static_cast<int>(xs.size()));
+    detection.kind = ResolveSplitLayoutKind(
+        detection.rows,
+        detection.cols,
+        detection.sourceWidth,
+        detection.sourceHeight,
+        singleAxisFallback);
+}
+
 void SplitSession::Normalize(std::optional<SplitBoundary> selectionHint, bool allowMergedSelection) {
     const int width = static_cast<int>(std::min<std::uint32_t>(
         detection_.sourceWidth, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
     const int height = static_cast<int>(std::min<std::uint32_t>(
         detection_.sourceHeight, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
-    if (selectionHint) NormalizeBoundary(*selectionHint, width, height);
-    for (auto& boundary : detection_.boundaries) {
-        NormalizeBoundary(boundary, width, height);
+    if (selectionHint) {
+        NormalizeBoundary(*selectionHint, width, height);
+        if (!BoundaryCanSplitAxis(*selectionHint, width, height)) {
+            selectionHint.reset();
+        }
     }
-    std::sort(detection_.boundaries.begin(), detection_.boundaries.end(), BoundaryLess);
-    detection_.boundaries.erase(std::unique(
-        detection_.boundaries.begin(), detection_.boundaries.end(), [](const SplitBoundary& a, const SplitBoundary& b) {
-            return a.orientation == b.orientation && std::abs(a.Center() - b.Center()) <= 1;
-        }), detection_.boundaries.end());
+    NormalizeSplitDetectionResult(detection_, detection_.kind);
 
     selectedBoundary_.reset();
     if (selectionHint) {
@@ -278,16 +339,6 @@ void SplitSession::Normalize(std::optional<SplitBoundary> selectionHint, bool al
             }
         }
     }
-
-    const auto xs = AxisSegments(width, SplitOrientation::Vertical, detection_.boundaries);
-    const auto ys = AxisSegments(height, SplitOrientation::Horizontal, detection_.boundaries);
-    detection_.rows = std::max<int>(1, static_cast<int>(ys.size()));
-    detection_.cols = std::max<int>(1, static_cast<int>(xs.size()));
-    if (detection_.kind == SplitLayoutKind::Grid) return;
-    if (ys.size() <= 1 && xs.size() <= 1) return;
-    if (ys.size() > 1 && xs.size() > 1) detection_.kind = SplitLayoutKind::Grid;
-    else if (xs.size() > 1) detection_.kind = SplitLayoutKind::WideImage;
-    else detection_.kind = SplitLayoutKind::LongImage;
 }
 
 }  // namespace fasticc

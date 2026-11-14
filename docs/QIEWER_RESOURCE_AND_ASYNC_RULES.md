@@ -1198,7 +1198,7 @@ ticket, suppresses duplicate Fit promotion, and yields to navigation and view
 interaction. The existing pending slot rechecks ticket, generation, revision,
 current view and interaction before the atomic replacement.
 
-For an ordinary JPEG navigation still awaiting target pixels, ViewerApp
+For an ordinary static raster navigation still awaiting target pixels, ViewerApp
 holds the wheel zoom delta and its first pointer position in the pending
 view. The target thumbnail, draft or foreground commit applies it through
 the normal wheel transform after establishing the target's initial view.
@@ -1613,3 +1613,13 @@ an interrupted inspection remains unfinished and can be explicitly retried. Canc
 never re-arms the automatic inspection timer. Valid option fields stay synchronized
 when another field is temporarily invalid; conversion still validates the complete
 controls before launch.
+
+`RecipeSaveRuntime` completions are also serviced by ViewerApp's existing owner
+completion timer (`OwnerCompletionTransportActive` / `MaintainOwnerCompletions`)
+alongside `PostMessageW` delivery so detached background saves cannot stall pending
+accounting or close drains if message delivery drops. Detached `EditSession` save
+failures retain their `EditSessionState` and bounded preview inside
+`FailedRecipeSaveSnapshot`; revisiting the source while queued presents its
+identity-checked pending preview while holding `sourceSavePending`, and revisiting
+or closing after failure restores the quick `DocumentSession` or retries through
+`RetryFailedRecipeSaves`.
