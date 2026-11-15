@@ -927,7 +927,9 @@ public:
             return false;
         }
         auto& request = found->second;
-        if (!request.enqueued || request.cancellationRequested || IsTerminalState(request.state) ||
+        // An unpublished reservation cannot receive worker progress.
+        if (!request.enqueued) return false;
+        if (request.cancellationRequested || IsTerminalState(request.state) ||
             (request.token && request.token->load(std::memory_order_acquire) != generation)) {
             request.state = RecipeSaveRequestState::Cancelled;
             request.cancellationRequested = true;
@@ -1129,8 +1131,8 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = requests_.find(generation);
         if (found == requests_.end() || !RequestMatchesSource(found->second, source) ||
-            found->second.recipeRevision != recipeRevision || found->second.accounted ||
-            found->second.terminalQueued) {
+            found->second.recipeRevision != recipeRevision || !found->second.enqueued ||
+            found->second.accounted || found->second.terminalQueued) {
             return false;
         }
         const RecipeSaveRequestState previousState = found->second.state;
