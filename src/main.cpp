@@ -10381,6 +10381,7 @@ private:
                         // reveal animation merely because another Qiewer HWND activated.
                         CancelToolbarAutoHideIdleTimer();
                     }
+                    const bool wasBrowseKeyHeldOnDeactivate = navigationHeldKey_ != 0;
                     navigationHeldKey_ = 0;
                     navigationKeyDownTick_ = 0u;
                     // Key-up may go to another HWND. Clearing heldKey without
@@ -10404,6 +10405,8 @@ private:
                     // Finalize the current settled target before leaving focus so
                     // the viewer can never remain on an unloaded placeholder.
                     DispatchDeferredAdvancedPreviewBrowse();
+                    if (wasBrowseKeyHeldOnDeactivate)
+                        ResumeSettledBrowseAfterHeldKeyRelease(false);
                     CancelDelayedLoadOverlay();
                     CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                     if (toolbarAutoHideAnimating_) {
@@ -35301,6 +35304,35 @@ void RefreshUiFeedbackTicker() {
         QueueCurrentDecode(path, generation, requestedEdge, false, false, false);
     }
 
+    // A cheap proxy can finish its first paint and post-paint housekeeping while
+    // the navigation key is still held. That one-shot handler declines settled
+    // promotion under held-key admission; releasing the key must resume it.
+    // When paint/housekeeping or current-target work is pending, leave the
+    // continuation with the existing first-paint handler instead of racing it.
+    void ResumeSettledBrowseAfterHeldKeyRelease(bool warmNeighbours) {
+        if (navigationHeldKey_ != 0 || navigationState_.fast ||
+            navigationTapSettlePending_ || workspaceMode_ != WorkspaceMode::Normal ||
+            SequenceActive()) return;
+        const bool currentTargetWorkRunning = IsCurrentPendingForeground() ||
+            IsCurrentForegroundDecode() || NavigationPrefetchHandoffCurrent();
+        if (currentTargetWorkRunning || firstDrawPending_ ||
+            postPaintBrowsePrefetchPending_) return;
+        const std::wstring path = CurrentSourcePath();
+        if (path.empty() || !currentImage_ || !currentImageMatchesSource_ ||
+            displayedSourceIdentityPath_.empty() ||
+            !SamePath(displayedSourceIdentityPath_, path) ||
+            presentationSerial_ == 0u ||
+            fullyPaintedPresentationSerial_ != presentationSerial_) return;
+
+        if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();
+        // Focus loss may swallow WM_KEYUP. Complete the current target, but do
+        // not speculate over neighbours or warm GPU resources while inactive.
+        if (warmNeighbours) {
+            QueueAdjacentPrefetch();
+            ArmSettledBrowseGpuHotRingWarm();
+        }
+    }
+
     void EndBrowseKeyHold(WPARAM key) {
         if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return;
         const bool wasFastNavigation = navigationState_.fast;
@@ -35317,7 +35349,9 @@ void RefreshUiFeedbackTicker() {
         // short latest-only settle timer alive across WM_KEYUP; this is not FastView.
         if (!wasFastNavigation) {
             navigationState_.visualBurst = false;
-            if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);
+            if (navigationTapSettlePending_) return;
+            KillTimer(hwnd_, kBrowseSettleTimerId);
+            ResumeSettledBrowseAfterHeldKeyRelease(true);
             return;
         }
         KillTimer(hwnd_, kBrowseSettleTimerId);

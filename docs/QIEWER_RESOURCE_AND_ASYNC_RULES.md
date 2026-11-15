@@ -354,6 +354,16 @@ The tap-settle callback retains this completed target instead of creating a new
 generation or restarting foreground decode. After its first paint and idle input,
 the existing upgrade timer/worker requests exact Fit dimensions; subsequent input
 cancels that work through the existing generation, upgrade epoch and ticket.
+An embedded PSD/PSB preview can finish first paint and the one-shot post-paint
+housekeeping while a browse key is still held. Ordinary key release resumes
+settled quality and neighbour warming only after the exact current source and
+presentation serial have completed EndDraw and housekeeping, with no current
+foreground decode, cooperative presentation or prefetch handoff. Earlier key
+release leaves continuation to the existing post-paint message; rapid discrete
+taps retain their existing 95 ms settle timer. Focus-loss cleanup that consumes
+WM_KEYUP uses the same current-target gate to resume quality only, without
+background neighbour/GPU warming. No new generation, timer or worker owner is
+created.
 Proxy edit/export operations retain their existing authoritative-source upgrade
 requirements. Exact-path first-frame cache hits may show the retained proxy before
 its Fit upgrade; source identity must still match the folder snapshot.

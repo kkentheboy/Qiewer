@@ -398,8 +398,9 @@ else:
          'key release still treats manual cadence as held-key fast navigation')
     need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in release,
          'key release still adds the 340 ms held-key settle delay')
-    need('navigationTapSettlePending_' in release and
-         'if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);' in release,
+    need('if (navigationTapSettlePending_) return;' in release and
+         release.find('if (navigationTapSettlePending_) return;') <
+             release.find('ResumeSettledBrowseAfterHeldKeyRelease(true);'),
          'manual key-up destroys the short discrete-tap settle timer')
     need('InvalidateFastBrowseFeedbackSession();' in release and
          'LoadCurrent(true);' in release and
@@ -411,6 +412,57 @@ else:
          'QueueAdjacentPrefetch();' not in release[:release_safe_prefetch] and
          'QueueAdjacentPrefetch();' in release[release_safe_prefetch:],
          'held-key release restarts neighbour prefetch before a requested final target first paint')
+
+
+# PSD/PSB can commit a 160x43 embedded preview and complete first-paint
+# housekeeping before the physical navigation key is released. The one-shot
+# housekeeping is blocked by navigationHeldKey_; WM_KEYUP must then resume
+# settled quality without reopening the navigation generation.
+resume_start = main.find('void ResumeSettledBrowseAfterHeldKeyRelease(bool warmNeighbours)')
+resume_end = main.find('void EndBrowseKeyHold(WPARAM key)', resume_start)
+resume = main[resume_start:resume_end] if resume_start >= 0 and resume_end > resume_start else ''
+need(resume and all(marker in resume for marker in (
+         'navigationHeldKey_ != 0', 'navigationState_.fast',
+         'navigationTapSettlePending_', 'workspaceMode_ != WorkspaceMode::Normal',
+         'IsCurrentPendingForeground()', 'IsCurrentForegroundDecode()',
+         'NavigationPrefetchHandoffCurrent()', 'firstDrawPending_',
+         'postPaintBrowsePrefetchPending_', 'currentImageMatchesSource_',
+         'SamePath(displayedSourceIdentityPath_, path)',
+         'fullyPaintedPresentationSerial_ != presentationSerial_',
+         'PromoteSettledBrowsePreviewIfNeeded();',
+         'if (warmNeighbours)', 'QueueAdjacentPrefetch();',
+         'ArmSettledBrowseGpuHotRingWarm();'
+     )),
+     'held-key release lacks current-target/first-paint-gated settled promotion')
+need(resume and resume.find('currentTargetWorkRunning || firstDrawPending_') <
+     resume.find('PromoteSettledBrowsePreviewIfNeeded();') and
+     resume.find('fullyPaintedPresentationSerial_ != presentationSerial_') <
+     resume.find('PromoteSettledBrowsePreviewIfNeeded();'),
+     'release can promote a stale or not-yet-painted target')
+need(release_start >= 0 and release_end > release_start and
+     'ResumeSettledBrowseAfterHeldKeyRelease(true);' in release and
+     release.find('ResumeSettledBrowseAfterHeldKeyRelease(true);') <
+         release.find('if (fastBrowseFeedbackSessionActive_)'),
+     'ordinary WM_KEYUP still loses settled promotion after housekeeping was blocked')
+deactivate_start = main.find('case WM_ACTIVATE:')
+deactivate_end = main.find('case WM_ACTIVATEAPP:', deactivate_start)
+if deactivate_end <= deactivate_start:
+    deactivate_end = main.find('case WM_', deactivate_start + len('case WM_ACTIVATE:'))
+deactivate = main[deactivate_start:deactivate_end] if deactivate_start >= 0 else ''
+need('const bool wasBrowseKeyHeldOnDeactivate = navigationHeldKey_ != 0;' in deactivate and
+     'if (wasBrowseKeyHeldOnDeactivate)' in deactivate and
+     'ResumeSettledBrowseAfterHeldKeyRelease(false);' in deactivate and
+     deactivate.find('navigationHeldKey_ = 0;') <
+         deactivate.find('ResumeSettledBrowseAfterHeldKeyRelease(false);'),
+     'focus loss that consumes WM_KEYUP does not resume settled current-target quality')
+postpaint_start = main.find('case kMessagePostPaintBrowseHousekeeping:')
+postpaint_end = main.find('case kMessageCmykProofReady:', postpaint_start)
+postpaint = main[postpaint_start:postpaint_end] if postpaint_start >= 0 and postpaint_end > postpaint_start else ''
+need('postPaintBrowsePrefetchPending_ = false;' in postpaint and
+     'PromoteSettledBrowsePreviewIfNeeded();' in postpaint and
+     'if (navigationTapSettlePending_) return;' in release and
+     'if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();' in resume,
+     'key-up-before-paint must leave continuation with post-paint housekeeping and preserve rapid tap settle')
 
 settle_timer_start = main.find('if (wParam == kBrowseSettleTimerId)')
 settle_timer_end = main.find('if (wParam == kInitialPathFeedbackTimerId)', settle_timer_start)
