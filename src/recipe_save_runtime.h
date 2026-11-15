@@ -727,7 +727,8 @@ public:
         std::unique_ptr<RecipeSaveAsyncResult> result,
         SamePath&& samePath,
         RecipeSaveSubmissionAuthority* outAuthority = nullptr) {
-        if (!result || snapshot.sourcePath.empty() || !snapshot.sourceFileIdentity.valid) {
+        if (!result || snapshot.sourcePath.empty() || !snapshot.sourceFileIdentity.valid ||
+            snapshot.failureId == 0u) {
             return false;
         }
         const LogicalPathKey sourceKey = snapshot.sourceFileIdentity.logicalPathKey.empty()
@@ -741,9 +742,8 @@ public:
             std::lock_guard<std::mutex> queueLock(queueMutex_);
             std::lock_guard<std::mutex> stateLock(stateMutex_);
             const auto existingFailed = failedSaves_.find(sourceKey);
-            if (snapshot.failureId != 0u &&
-                (existingFailed == failedSaves_.end() ||
-                 existingFailed->second.failureId != snapshot.failureId)) {
+            if (existingFailed == failedSaves_.end() ||
+                existingFailed->second.failureId != snapshot.failureId) {
                 return false;
             }
 
@@ -854,14 +854,8 @@ public:
                     DecrementPendingCount();
                 } else ++iterator;
             }
-            if (snapshot.failureId != 0u) {
-                if (existingFailed != failedSaves_.end() &&
-                    existingFailed->second.failureId == snapshot.failureId) {
-                    failedSaves_.erase(existingFailed);
-                }
-            } else {
-                failedSaves_.erase(sourceKey);
-            }
+            // Only the exact failure record validated above can be consumed.
+            failedSaves_.erase(existingFailed);
         }
         if (outAuthority) *outAuthority = authority;
         queueCondition_.notify_one();
