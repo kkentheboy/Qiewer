@@ -1126,6 +1126,19 @@ else:
          'recipeSave_.EraseFailedSave(' not in restore,
          'failed detached Session restoration must validate identity/history and retire only its exact failure ID')
 
+# Failed-save retries must translate admission exceptions into UI failure,
+# leaving the exact retained snapshot in the save owner.
+retry_begin = main.find('bool QueueFailedRecipeSaveSnapshot(')
+retry_end = main.find('void RetryFailedRecipeSaves()', retry_begin)
+if retry_begin < 0 or retry_end < 0:
+    failures.append('missing retained failure retry UI entry point')
+else:
+    retry_body = main[retry_begin:retry_end]
+    need('recipeSave_.EnqueueFailedSessionRetry(' in retry_body and
+         'catch (...)' in retry_body and
+         'ShowToast(' in retry_body,
+         'retry allocation failure can escape the Win32 callback without recovery feedback')
+
 # Successful save admission must return authority without a fallible copy.
 for signature, end_marker in (
     ('bool QueueRecipeSaveSnapshot(', 'bool QueueEditCommit('),

@@ -56911,15 +56911,22 @@ void RefreshUiFeedbackTicker() {
             ShowToast(L"无法启动后台保存任务");
             return false;
         }
-        auto result = std::make_unique<RecipeSaveAsyncResult>();
-        result->notifyUser = false;
-        if (!snapshot.hasSaveSettings) {
-            result->saveSettings = settings_;
-        }
-        if (!recipeSave_.EnqueueFailedSessionRetry(
-                snapshot,
-                std::move(result),
-                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
+        try {
+            auto result = std::make_unique<RecipeSaveAsyncResult>();
+            result->notifyUser = false;
+            if (!snapshot.hasSaveSettings) {
+                result->saveSettings = settings_;
+            }
+            if (!recipeSave_.EnqueueFailedSessionRetry(
+                    snapshot,
+                    std::move(result),
+                    [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
+                return false;
+            }
+        } catch (...) {
+            // Admission owns the rollback. Never let an allocation failure in
+            // a retry escape the UI callback or discard its retained snapshot.
+            ShowToast(L"无法准备后台重试，失败编辑快照仍已保留");
             return false;
         }
         RetireSupersededPostActionForSource(
