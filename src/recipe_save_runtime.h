@@ -726,7 +726,8 @@ public:
         const FailedRecipeSaveSnapshot& snapshot,
         std::unique_ptr<RecipeSaveAsyncResult> result,
         SamePath&& samePath,
-        RecipeSaveSubmissionAuthority* outAuthority = nullptr) {
+        RecipeSaveSubmissionAuthority* outAuthority = nullptr,
+        RecipeSaveAdmissionFault fault = RecipeSaveAdmissionFault::None) {
         if (!result || snapshot.sourcePath.empty() || !snapshot.sourceFileIdentity.valid ||
             snapshot.failureId == 0u) {
             return false;
@@ -760,7 +761,11 @@ public:
 
             authority.generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
             authority.sourceKey = sourceKey;
-            auto& token = generationTokens_[sourceKey];
+            // Prepare a token locally; a failed retry cannot leave a source
+            // map entry behind or change an existing publication token.
+            const auto existingToken = generationTokens_.find(sourceKey);
+            auto token = existingToken != generationTokens_.end()
+                ? existingToken->second : nullptr;
             if (!token) token = std::make_shared<std::atomic<std::uint64_t>>(0u);
             // Do not invalidate the previous generation until all fallible
             // allocations and map insertions have succeeded.  A failed retry
@@ -801,27 +806,38 @@ public:
                 RecipeSaveRequestState::Queued, false, false, false, true,
                 snapshot.sourceFileIdentity, result->pendingPreview};
 
+            if (fault == RecipeSaveAdmissionFault::BeforeQueueInsert) throw std::bad_alloc();
             queue_.push_back(std::move(result));
             bool insertedRequest = false;
             bool insertedRevision = false;
+            bool insertedLatest = false;
+            bool insertedToken = false;
             try {
+                if (fault == RecipeSaveAdmissionFault::AfterQueueInsert) throw std::bad_alloc();
                 insertedRequest = requests_.emplace(
                     authority.generation, std::move(newRecord)).second;
                 if (!insertedRequest) {
                     queue_.pop_back();
                     return false;
                 }
-                // Reserve both source-map entries before changing any live
-                // source authority.  Existing entries retain their old values
-                // until the non-throwing publication below.
+                // Reserve every source-map entry before changing any live
+                // source authority, including a newly needed generation token.
                 insertedRevision = queuedRevisions_.try_emplace(sourceKey, revision).second;
-                latestGenerationBySource_.try_emplace(sourceKey, authority.generation);
+                if (fault == RecipeSaveAdmissionFault::AfterRevisionReservation) throw std::bad_alloc();
+                insertedLatest = latestGenerationBySource_.try_emplace(sourceKey, authority.generation).second;
+                if (fault == RecipeSaveAdmissionFault::AfterLatestReservation) throw std::bad_alloc();
+                insertedToken = generationTokens_.try_emplace(sourceKey, token).second;
             } catch (...) {
+                if (insertedToken) generationTokens_.erase(sourceKey);
+                if (insertedLatest) latestGenerationBySource_.erase(sourceKey);
                 if (insertedRevision) queuedRevisions_.erase(sourceKey);
                 if (insertedRequest) requests_.erase(authority.generation);
                 queue_.pop_back();
                 throw;
             }
+            // Previous null slots can only be upgraded after every
+            // fallible reservation has succeeded.
+            generationTokens_.find(sourceKey)->second = token;
 
             const auto previous = latestGenerationBySource_.find(sourceKey);
             if (previous != latestGenerationBySource_.end() && previous->second != authority.generation) {
@@ -837,8 +853,6 @@ public:
             }
             queuedRevisions_[sourceKey] = revision;
             latestGenerationBySource_[sourceKey] = authority.generation;
-            // Publishing the shared token is the final authority handoff.
-            token->store(authority.generation, std::memory_order_release);
             pendingPostActions_.erase(sourceKey);
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
 
@@ -856,6 +870,9 @@ public:
             }
             // Only the exact failure record validated above can be consumed.
             failedSaves_.erase(existingFailed);
+            // The queue, source maps, accounting and failure handoff are now
+            // consistent; publish the token as the final authority transfer.
+            token->store(authority.generation, std::memory_order_release);
         }
         // The request is already published: returning authority to the UI
         // must not perform a fallible LogicalPathKey copy after commit.

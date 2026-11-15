@@ -1252,6 +1252,11 @@ int main() {
         Check(admission.EnqueueLatest(
                   MakeResult(L"retry-owned.jpg", 17u, oldAuthority), SamePath),
               "older request must be enqueued before retry admission test");
+        fasticc::EditCommitPostAction oldPostAction;
+        oldPostAction.kind = fasticc::EditCommitPostActionKind::Navigate;
+        Check(admission.AttachPostActionToLatest(
+                  L"retry-owned.jpg", 17u, oldPostAction, 1700u),
+              "S1 retains a post action while retry admission is prepared");
         fasticc::FailedRecipeSaveSnapshot failed;
         failed.sourcePath = L"retry-owned.jpg";
         failed.sourceFileIdentity.valid = true;
@@ -1286,6 +1291,28 @@ int main() {
                   admission.PendingCount() == 1u &&
                   oldAuthority.token->load(std::memory_order_acquire) == previousToken,
               "untracked retry preserves S1 and the exact existing failure record");
+        for (auto fault : {
+                fasticc::RecipeSaveAdmissionFault::BeforeQueueInsert,
+                fasticc::RecipeSaveAdmissionFault::AfterQueueInsert,
+                fasticc::RecipeSaveAdmissionFault::AfterRevisionReservation,
+                fasticc::RecipeSaveAdmissionFault::AfterLatestReservation}) {
+            bool injected = false;
+            try {
+                admission.EnqueueFailedSessionRetry(
+                    *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
+                    SamePath, nullptr, fault);
+            } catch (const std::bad_alloc&) {
+                injected = true;
+            }
+            const auto preserved = admission.FindFailedSave(
+                L"retry-owned.jpg", oldAuthority.sourceKey);
+            Check(injected && preserved &&
+                      preserved->failureId == retained->failureId &&
+                      admission.PendingCount() == 1u &&
+                      admission.PendingPostActionAuthority(L"retry-owned.jpg") == 1700u &&
+                      oldAuthority.token->load(std::memory_order_acquire) == previousToken,
+                  "retry allocation fault preserves old request, post action, token and failure");
+        }
         fasticc::RecipeSaveSubmissionAuthority newAuthority;
         Check(admission.EnqueueFailedSessionRetry(
                   *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
@@ -1293,8 +1320,9 @@ int main() {
               "valid retry must atomically replace old queued request");
         Check(newAuthority.generation != oldAuthority.generation &&
                   oldAuthority.token->load(std::memory_order_acquire) == newAuthority.generation &&
-                  admission.PendingCount() == 1u && !admission.HasFailedSaves(),
-              "successful retry publishes new token and retires old queue once");
+                  admission.PendingCount() == 1u && !admission.HasFailedSaves() &&
+                  !admission.PendingPostActionAuthority(L"retry-owned.jpg"),
+              "successful retry publishes new token and retires old queue/action once");
         const auto taken = admission.WaitTakeNext();
         Check(taken && taken->generation == newAuthority.generation &&
                   taken->recipeRevision == 18u,
