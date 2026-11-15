@@ -53340,198 +53340,26 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!editWorkspaceRuntime_.Session().Active() && !EnsureQuickRasterEditSession()) return;
-        if (editWorkspaceRuntime_.Session().Active() &&
+        if (!editWorkspaceRuntime_.Session().Active() ||
             !SamePath(editWorkspaceRuntime_.SourcePath(), rotateSourcePath)) return;
-        if (editWorkspaceRuntime_.Session().Active() &&
-            SamePath(editWorkspaceRuntime_.SourcePath(), rotateSourcePath)) {
-            InvalidateSourceReplacementCommitAuthority(L"RotateCurrent");
-            auto& crop = editWorkspaceRuntime_.Session().State().crop;
-            crop.RotateQuarterTurn(clockwise);
-            editWorkspaceRuntime_.Session().Checkpoint(clockwise ? L"顺时针旋转" : L"逆时针旋转");
-            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-            pendingRotationVisualDirection_ = clockwise ? 1 : -1;
-            pendingRotationVisualPath_ = rotateSourcePath;
-            RefreshEditSessionPreview();
-            UpdateToolbarState();
-            UpdateTitle();
-            if (!hadActiveSession && !rotateCanOverwrite && dirty_) {
-                ShowToast(rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
-            }
-            return;
-        }
-        const bool mayUseLosslessSource = fasticc::CanUseLosslessSourceTransform(currentImageMatchesSource_);
-        // Toolbar rotation is an immediate-persistence command for sources that
-        // Qiewer can safely overwrite. It must never fall through to the generic
-        // "save current edits?" prompt merely because a legacy preference was
-        // disabled. Unsafe RAW/PSD/animated/transparency combinations still obey
-        // the central overwrite safety policy and are never destructively forced.
-        bool rotateSourceUnchanged = true;
-        FileIdentityRecord rotateExpectedSourceIdentity{};
-        if (rotateCanOverwrite) {
-            const FileIdentityRecord rotateSourceIdentity = QueryFileIdentity(
-                rotateSourcePath, fasticc::FileIdentityQuerySite::WriteBoundary);
-            rotateSourceUnchanged =
-                DisplayedSourceStillMatchesDisk(rotateSourcePath, rotateSourceIdentity);
-            if (rotateSourceUnchanged) {
-                // Keep the edit anchored to the identity that produced the pixels.
-                // Later backup/commit checks use this exact record rather than a
-                // fresh identity that could already belong to an external rewrite.
-                rotateExpectedSourceIdentity = displayedSourceIdentity_;
-            } else {
-                ShowToast(L"原文件已被外部修改，旋转未保存");
-                return;
-            }
-        }
-        const auto preEditImage = currentImage_;
-        PushUndoSnapshot();
 
-        // Browsing proxies are never promoted to a full UI image just to rotate.
-        // JPEG can still use the lossless source transform directly; every other
-        // format records a normalized recipe and rotates only the bounded preview.
-        if (currentImage_ && !editWorkspaceRuntime_.RecipeSourceImage()) {
-            const std::wstring original = CurrentSourcePath();
-            if (rotateCanOverwrite && rotateSourceUnchanged && mayUseLosslessSource &&
-                fasticc::IsJpegFamilyExtension(original)) {
-                const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;
-                FileIdentityRecord commitIdentity{};
-                const std::wstring backup = CreateUndoBackup(
-                    original, &commitIdentity, &expectedIdentity);
-                const bool canCommit = expectedIdentity.valid && !backup.empty() &&
-                    commitIdentity.valid;
-                bool saved = canCommit &&
-                    RotateCurrentJpegLosslessly(clockwise, &commitIdentity);
-                if (saved) {
-                    AttachBackupToLatestUndo(backup, original);
-                    InvalidateCachedPath(original);
-                    dirty_ = false;
-                    pendingRotationVisualDirection_ = clockwise ? 1 : -1;
-                    pendingRotationVisualPath_ = CurrentSourcePath();
-                    LoadCurrent();
-                    UpdateToolbarState();
-                    return;
-                }
-                if (!backup.empty()) DeleteUndoBackupFile(backup);
-                ShowToast(L"旋转未保存");
-                RollbackLatestUndoSnapshotIfImage(preEditImage);
-                return;
-            }
-            if (!EnsureRecipeSource()) {
-                RollbackLatestUndoSnapshotIfImage(preEditImage);
-                return;
-            }
-        }
-
-        // Once a non-destructive recipe exists, geometry is appended to it and
-        // applied only to the bounded preview. Otherwise preserve the fast
-        // legacy/lossless path for a simple source rotation.
-        if (editWorkspaceRuntime_.RecipeSourceImage()) {
-            if (!BoundCurrentImageForInteractiveEdit()) {
-                RollbackLatestUndoSnapshotIfImage(preEditImage);
-                return;
-            }
-            fasticc::EditOperation operation;
-            operation.kind = fasticc::EditOperationKind::Rotate90;
-            operation.quarterTurns = clockwise ? 1 : -1;
-            editWorkspaceRuntime_.AppendRecipeOperation(operation);
-            auto rotated = MakeRotatedImage(clockwise);
-            if (!rotated) {
-                RollbackLatestUndoSnapshotIfImage(preEditImage);
-                return;
-            }
-            RefreshDisplayPixels(*rotated);
-            CompactLatestUndoSourceForInteractiveEdit(preEditImage, currentImage_);
-            InvalidateSourceReplacementCommitAuthority(L"RotateCurrent");
-            const auto rotateUndoImage = CurrentDiskBaselineImage();
-            currentImage_ = rotated;
-            const bool recipeEmpty = editWorkspaceRuntime_.Recipe().Empty();
-            if (recipeEmpty) {
-                dirty_ = false;
-                currentImageMatchesSource_ = true;
-            } else {
-                currentImageMatchesSource_ = false;
-                dirty_ = true;
-            }
-            if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            ReleaseCurrentImagePresentation();
-            RecreateD2DBitmap();
-            StartRotationVisualAnimation(clockwise);
-            UpdateToolbarState();
-            UpdateTitle();
-            InvalidateImageViewport();
-            if (rotateCanOverwrite && rotateSourceUnchanged &&
-                rotateExpectedSourceIdentity.valid) {
-                RecipeSaveSubmissionAuthority authority;
-                const bool queued = QueueRecipeSaveSnapshot(
-                    rotateSourcePath, editWorkspaceRuntime_.RecipeSourceImage(), rotateUndoImage,
-                    editWorkspaceRuntime_.Recipe(), false, false, true, rotateExpectedSourceIdentity,
-                    &authority);
-                if (queued && authority.generation != 0u) {
-                    // Keep dirty_ asserted until the exact save completion
-                    // commits the baseline and recipe state.
-                    dirty_ = true;
-                    BeginToolbarRotationAutoSave(
-                        rotateSourcePath, rotateExpectedSourceIdentity,
-                        editWorkspaceRuntime_.Recipe().revision, authority);
-                } else {
-                    // This is still the ordinary direct-disk rotate path. If
-                    // its async transaction cannot even be queued, restore the
-                    // clean browse snapshot instead of leaving a recipe-owned
-                    // unsaved writer behind.
-                    RollbackLatestUndoSnapshotIfImage(rotateUndoImage);
-                    ShowToast(L"旋转未保存");
-                }
-            } else if (!rotateCanOverwrite) {
-                ShowToast(rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
-            }
-            return;
-        }
-
-        auto rotated = MakeRotatedImage(clockwise);
-        if (!rotated) {
-            RollbackLatestUndoSnapshotIfImage(preEditImage);
-            return;
-        }
-        RefreshDisplayPixels(*rotated);
-
-        bool saved = false;
-        const std::wstring original = CurrentSourcePath();
-        if (rotateCanOverwrite && rotateSourceUnchanged) {
-            const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;
-            FileIdentityRecord commitIdentity{};
-            const std::wstring backup = CreateUndoBackup(
-                original, &commitIdentity, &expectedIdentity);
-            if (expectedIdentity.valid && !backup.empty() && commitIdentity.valid) {
-                saved = (mayUseLosslessSource &&
-                    RotateCurrentJpegLosslessly(clockwise, &commitIdentity)) ||
-                    SaveImageOverOriginal(*rotated, &commitIdentity);
-            }
-            if (saved) {
-                AttachBackupToLatestUndo(backup, original);
-            } else if (!backup.empty()) {
-                DeleteUndoBackupFile(backup);
-            }
-        }
-        if (!saved) {
-            // A failed ordinary browse transaction must roll back before any
-            // generic image fallback can manufacture a legacy unsaved writer.
-            // The unsafe branch was promoted to DocumentSession above.
-            RollbackLatestUndoSnapshotIfImage(preEditImage);
-            ShowToast(rotateCanOverwrite ? L"旋转未保存"
-                : rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
-            return;
-        }
-        ApplyEditedImage(rotated);
-        StartRotationVisualAnimation(clockwise);
-        dirty_ = false;
-        const std::wstring source = CurrentSourcePath();
-        currentImageMatchesSource_ = true;
-        diskBaselineImage_ = rotated;
-        displayedSourceIdentity_ = QueryFileIdentity(
-            source, fasticc::FileIdentityQuerySite::WriteBoundary);
-        displayedSourceIdentityPath_ = source;
-        InvalidateCachedPath(source);
-        StoreCachedImage(source, rotated);
+        // The Quick DocumentSession is the only writer for browse rotation.
+        // The old immediate JPEG/recipe save fallback below this branch was
+        // unreachable after EnsureQuickRasterEditSession succeeded, and keeping
+        // it here obscured the real save/Undo ownership boundary.
+        InvalidateSourceReplacementCommitAuthority(L"RotateCurrent");
+        auto& crop = editWorkspaceRuntime_.Session().State().crop;
+        crop.RotateQuarterTurn(clockwise);
+        editWorkspaceRuntime_.Session().Checkpoint(clockwise ? L"顺时针旋转" : L"逆时针旋转");
+        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        pendingRotationVisualDirection_ = clockwise ? 1 : -1;
+        pendingRotationVisualPath_ = rotateSourcePath;
+        RefreshEditSessionPreview();
         UpdateToolbarState();
+        UpdateTitle();
+        if (!hadActiveSession && !rotateCanOverwrite && dirty_) {
+            ShowToast(rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
+        }
     }
 
     void FlipCurrent(bool horizontal) {
