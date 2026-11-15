@@ -1146,7 +1146,48 @@ void CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory() {
           "only the exact retained failure owner can explicitly retire history");
 }
 
+void CheckTerminalRecordAdmissionFailureKeepsWorkerState() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"terminal-queue-fault.jpg";
+    const auto authority = runtime.BeginSubmission(source, 122u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 122u, authority), SamePath),
+          "completion fault fixture must publish a normal save");
+    auto running = runtime.WaitTakeNext();
+    Check(running && runtime.MarkReadyToCommit(source, authority.generation, 122u),
+          "worker must enter ReadyToCommit before terminal fault injection");
+
+    Check(!runtime.RecordUndeliveredCompletion(
+              source, authority.generation, 122u,
+              fasticc::RecipeSaveTerminalKind::Undelivered,
+              fasticc::RecipeSaveTerminalFault::BeforeQueueInsert),
+          "terminal allocation failure must reject the terminal record");
+    const auto ready = runtime.RequestSnapshot(authority.generation);
+    Check(ready && ready->state == fasticc::RecipeSaveRequestState::ReadyToCommit &&
+              !ready->cancellationRequested && !runtime.HasTerminalRecords() &&
+              runtime.PendingCount() == 1u,
+          "failed terminal publication cannot poison request state or accounting");
+
+    Check(runtime.TryBeginCommit(source, authority.generation, 122u) ==
+              fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, authority.generation, 122u, true),
+          "worker must still commit after rejected terminal publication");
+    Check(runtime.RecordUndeliveredCompletion(
+              source, authority.generation, 122u) &&
+              !runtime.RecordUndeliveredCompletion(
+                  source, authority.generation, 122u),
+          "successful terminal publication must reject duplicate records");
+    const auto records = runtime.TakeTerminalRecords();
+    Check(records.size() == 1u && !runtime.HasTerminalRecords(),
+          "one terminal record is delivered to the owner");
+    const auto completion = runtime.AccountTerminalRecord(records.front());
+    Check(completion.accounted && completion.remaining == 0u &&
+              !runtime.AccountTerminalRecord(records.front()).accounted &&
+              runtime.PendingCount() == 0u,
+          "terminal completion accounts exactly once after injected allocation failure");
+}
+
 int main() {
+    CheckTerminalRecordAdmissionFailureKeepsWorkerState();
     CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory();
     fasticc::RecipeSaveRuntime runtime;
 

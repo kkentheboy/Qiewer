@@ -179,6 +179,13 @@ enum class RecipeSaveAdmissionFault {
     AfterPostActionReservation
 };
 
+// Per-call deterministic injection for completion queue allocation failures.
+// No persistent fault state is carried into production.
+enum class RecipeSaveTerminalFault {
+    None,
+    BeforeQueueInsert
+};
+
 // Owns asynchronous edit-recipe disk-save scheduling/accounting. ViewerApp still
 // performs the actual full-resolution render and Win32/WIC disk commit, but it
 // no longer receives mutable queue/thread/generation/failure containers.
@@ -1116,7 +1123,8 @@ public:
         const std::wstring& source,
         std::uint64_t generation,
         std::uint64_t recipeRevision,
-        RecipeSaveTerminalKind kind = RecipeSaveTerminalKind::Undelivered) {
+        RecipeSaveTerminalKind kind = RecipeSaveTerminalKind::Undelivered,
+        RecipeSaveTerminalFault fault = RecipeSaveTerminalFault::None) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = requests_.find(generation);
         if (found == requests_.end() || !RequestMatchesSource(found->second, source) ||
@@ -1124,17 +1132,20 @@ public:
             found->second.accounted || found->second.terminalQueued) {
             return false;
         }
+        // Append before changing request ownership. A failed record allocation
+        // cannot strand the worker in a terminal state without a completion
+        // that the UI/closing owner can drain.
+        try {
+            if (fault == RecipeSaveTerminalFault::BeforeQueueInsert) throw std::bad_alloc();
+            terminalRecords_.push_back(RecipeSaveTerminalRecord{
+                source, generation, recipeRevision, kind});
+        } catch (...) {
+            return false;
+        }
         found->second.terminalQueued = true;
         if (kind != RecipeSaveTerminalKind::Undelivered ||
             !IsTerminalState(found->second.state)) {
             found->second.state = StateForTerminal(kind);
-        }
-        try {
-            terminalRecords_.push_back(RecipeSaveTerminalRecord{
-                source, generation, recipeRevision, kind});
-        } catch (...) {
-            found->second.terminalQueued = false;
-            return false;
         }
         return true;
     }
