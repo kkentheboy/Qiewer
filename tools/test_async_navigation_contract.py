@@ -1126,6 +1126,24 @@ else:
          'recipeSave_.EraseFailedSave(' not in restore,
          'failed detached Session restoration must validate identity/history and retire only its exact failure ID')
 
+# Successful save admission must return authority without a fallible copy.
+for signature, end_marker in (
+    ('bool QueueRecipeSaveSnapshot(', 'bool QueueEditCommit('),
+    ('bool QueueEditCommit(', 'bool QueueRecipeSave('),
+):
+    first = main.find(signature)
+    last = main.find(end_marker, first)
+    if first < 0 or last < 0:
+        failures.append('save UI submission path missing for exception-safety contract')
+        continue
+    submit = main[first:last]
+    need('if (queuedAuthority) *queuedAuthority = std::move(authority);' in submit and
+         'auto preparedAuthority = TryPrepareRecipeSaveAdmission(' in submit,
+         'UI authority transfer after admission must be nothrow-movable')
+edit_submit = main[main.find('bool QueueEditCommit('):main.find('bool QueueRecipeSave(')]
+need('catch (...)' in edit_submit and 'editCommitCoordinator_.Prepare(' in edit_submit,
+     'ticket preparation exceptions must not escape the Win32 save entry point')
+
 # A success completion must not erase an unrelated newer failure snapshot.
 # Superseding failure records is the admission owner's job, not a late UI callback.
 success_handler_start = main.find('void HandleRecipeSaveReadyResult(')

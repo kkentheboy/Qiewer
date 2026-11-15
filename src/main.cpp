@@ -56699,13 +56699,13 @@ void RefreshUiFeedbackTicker() {
         result->saveSettings.overwriteOriginal = overwriteRequested;
         const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
             source, sourceFileIdentity.logicalPathKey);
-        const auto preparedAuthority = TryPrepareRecipeSaveAdmission(
+        auto preparedAuthority = TryPrepareRecipeSaveAdmission(
             source, recipe.revision, sourceFileIdentity.logicalPathKey);
         if (!preparedAuthority) {
             ShowToast(L"无法准备后台保存任务，已保留原有保存请求");
             return false;
         }
-        const fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
+        fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
             recipeSave_.CancelSubmission(source, authority.generation, recipe.revision);
         };
@@ -56736,7 +56736,7 @@ void RefreshUiFeedbackTicker() {
         if (previousPostActionAuthority) {
             RetirePostCommitActionAuthority(*previousPostActionAuthority);
         }
-        if (queuedAuthority) *queuedAuthority = authority;
+        if (queuedAuthority) *queuedAuthority = std::move(authority);
         if (hwnd_) ArmOwnerCompletionTimer();
         UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), L"正在后台生成完整质量保存结果…");
         UpdateTitle();
@@ -56821,20 +56821,26 @@ void RefreshUiFeedbackTicker() {
         const std::wstring submissionSource = result->sourcePath;
         const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
             submissionSource, identity.logicalPathKey);
-        const auto preparedAuthority = TryPrepareRecipeSaveAdmission(
+        auto preparedAuthority = TryPrepareRecipeSaveAdmission(
             submissionSource, revision, identity.logicalPathKey);
         if (!preparedAuthority) {
             ShowToast(L"无法准备后台保存任务，当前编辑仍已保留");
             return false;
         }
-        const fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
+        fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
             recipeSave_.CancelSubmission(submissionSource, authority.generation, revision);
         };
         std::unique_ptr<const RecipeSaveSubmissionAuthority, decltype(cancelReservation)>
             reservation(&authority, cancelReservation);
-        auto ticket = editCommitCoordinator_.Prepare(
-            request, result->sourcePath, identity, revision, authority.generation);
+        fasticc::EditCommitTicket ticket;
+        try {
+            ticket = editCommitCoordinator_.Prepare(
+                request, result->sourcePath, identity, revision, authority.generation);
+        } catch (...) {
+            ShowToast(L"无法准备编辑提交事务，当前编辑仍已保留");
+            return false;
+        }
         if (!ticket.Valid()) {
             ShowToast(L"无法建立编辑提交事务，保存已取消");
             return false;
@@ -56864,7 +56870,7 @@ void RefreshUiFeedbackTicker() {
         if (previousPostActionAuthority) {
             RetirePostCommitActionAuthority(*previousPostActionAuthority);
         }
-        if (queuedAuthority) *queuedAuthority = authority;
+        if (queuedAuthority) *queuedAuthority = std::move(authority);
         if (hwnd_) ArmOwnerCompletionTimer();
         editWorkspaceRuntime_.MarkSaveQueued();
         UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), safeOverwrite
