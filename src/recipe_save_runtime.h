@@ -358,7 +358,8 @@ private:
         accounting.remaining = pendingCount_.load(std::memory_order_acquire);
         const auto found = requests_.find(generation);
         if (found == requests_.end() || !RequestMatchesSource(found->second, source) ||
-            found->second.recipeRevision != recipeRevision || found->second.accounted) {
+            found->second.recipeRevision != recipeRevision || !found->second.enqueued ||
+            found->second.accounted) {
             return accounting;
         }
 
@@ -1094,8 +1095,8 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = requests_.find(generation);
         if (found == requests_.end() || !RequestMatchesSource(found->second, source) ||
-            found->second.recipeRevision != recipeRevision || found->second.accounted ||
-            found->second.terminalQueued) {
+            found->second.recipeRevision != recipeRevision || !found->second.enqueued ||
+            found->second.accounted || found->second.terminalQueued) {
             return false;
         }
         found->second.terminalQueued = true;

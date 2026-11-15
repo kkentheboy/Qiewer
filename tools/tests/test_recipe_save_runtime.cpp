@@ -992,9 +992,35 @@ void CheckShutdownDropAndRepeatedCancellation() {
           "late terminal and cancelled reservation cannot decrement twice");
 }
 
+void CheckUnpublishedCompletionCannotAccountAdmittedTask() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"unpublished-terminal.jpg";
+    const auto first = runtime.BeginSubmission(source, 80u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 80u, first), SamePath),
+          "initial save must be admitted");
+    const auto reserved = runtime.BeginSubmission(source, 81u);
+    Check(!runtime.AccountCompletion(source, reserved.generation, 81u).accounted &&
+              !runtime.RecordUndeliveredCompletion(source, reserved.generation, 81u) &&
+              runtime.PendingCount() == 1u,
+          "unpublished S2 cannot consume S1 count or publish completion");
+    Check(runtime.CancelSubmission(source, reserved.generation, 81u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled,
+          "stray completion cannot block S2 rollback");
+    auto next = runtime.WaitTakeNext();
+    Check(next && runtime.MarkReadyToCommit(source, first.generation, 80u) &&
+              runtime.TryBeginCommit(source, first.generation, 80u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 retains commit authority after stray S2 terminal event");
+    Check(runtime.CompleteCommit(source, first.generation, 80u, true) &&
+              runtime.AccountCompletion(source, first.generation, 80u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S1 must settle exactly once");
+}
+
 int main() {
     fasticc::RecipeSaveRuntime runtime;
 
+    CheckUnpublishedCompletionCannotAccountAdmittedTask();
     CheckPreparationFailureDoesNotMutateOldRequest();
     CheckShutdownDropAndRepeatedCancellation();
     CheckOrdinaryAdmissionAtomicity();
