@@ -545,11 +545,6 @@ public:
         drainPostAction_.reset();
     }
 
-    RecipeSaveSubmissionAuthority BeginSubmission(
-        const std::wstring& source, std::uint64_t revision) {
-        return BeginSubmission(source, revision, LogicalPathKey{});
-    }
-
     // BeginSubmission is a preparation-only reservation. In particular it must
     // not publish the token, cancel an older task or consume its post action.
     // Ownership transfers only when EnqueueLatest has allocated all containers.
