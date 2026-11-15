@@ -5927,7 +5927,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             if (PtInRect(&g_inspectorSplit.divider,chromePoint)) {
                 g_historyCollapsed=false; g_historyDividerDragging=true; SetCapture(hwnd); SetCursor(LoadCursorW(nullptr,IDC_SIZENS)); return 0;
             }
-            if (!g_doc) return 0;
+            if (g_psdInitialPreviewPending || !g_doc) return 0;
             const POINT pt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top &&
                 !PtInRect(&g_canvasRect, pt)) return 0;
@@ -8874,6 +8874,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DROPFILES: {
             HDROP drop = reinterpret_cast<HDROP>(wParam);
+            if (g_psdInitialPreviewPending) {
+                DragFinish(drop);
+                return 0;
+            }
             wchar_t path[32768]{};
             if (DragQueryFileW(drop, 0, path, static_cast<UINT>(std::size(path))) > 0) {
                 std::filesystem::path p(path);
@@ -8905,6 +8909,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (ScrollPropertyWheel(wParam, lParam)) return 0;
             break;
         case WM_VSCROLL: {
+            if (g_psdInitialPreviewPending) return 0;
             if (reinterpret_cast<HWND>(lParam) != g_propertyScrollBar) break;
             const int code = LOWORD(wParam);
             SCROLLINFO info{sizeof(SCROLLINFO), SIF_TRACKPOS}; GetScrollInfo(g_propertyScrollBar, SB_CTL, &info);
@@ -8918,6 +8923,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             Layout(hwnd); return 0;
         }
         case WM_HSCROLL: {
+            if (g_psdInitialPreviewPending) return 0;
             if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi &&
                 g_doc && g_selectedImageLayer >= 0) {
                 auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
@@ -9366,6 +9372,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
+            if (g_psdInitialPreviewPending && wParam != VK_ESCAPE && wParam != VK_F1)
+                return 0;
             const bool ctrl = g_controlledSaveSequenceActive && PsdControlledGuiValidationMode()
                 ? g_controlledSaveCtrl : (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = g_controlledSaveSequenceActive && PsdControlledGuiValidationMode()
