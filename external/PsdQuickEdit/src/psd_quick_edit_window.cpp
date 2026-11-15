@@ -215,6 +215,7 @@ bool g_psdDocumentViewportReady = false;
 // document and first bounded editor preview are both ready. This prevents the
 // user from ever seeing a partially assembled PSD workspace.
 bool g_deferShowUntilReady = false;
+bool g_psdInitialPreviewPending = false;
 bool g_readyNotified = false;
 // Set only while the controlled save sequence is running on the UI thread.
 // It provides a deterministic capture seam for save/close dialogs without
@@ -6718,9 +6719,9 @@ void NotifyHostPsdReady(bool success) {
 }
 
 void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
-    if (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) == FALSE) {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    }
+    // Interactive document metadata loading should not suffer background-mode
+    // I/O throttling; still yield to the active Viewer thread.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     const auto stale = [&]() noexcept {
         return g_psdOpenGeneration.load(std::memory_order_relaxed) != job.requestGeneration;
     };
@@ -8704,6 +8705,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imagePreviewBgra.clear();
             g_imagePreviewSourceNote = L"正在生成 PSD 编辑预览…";
             g_psdDocumentViewportReady = false;
+            g_psdInitialPreviewPending = true;
             InvalidateFastInteractionBackdrop();
             UpdateImagePreviewHint();
 
@@ -8724,6 +8726,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UpdateDirtyStatus();
             Layout(hwnd);
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+            // The editor shell/layer index is ready; the exact merged
+            // preview can replace the bounded host frame asynchronously.
+            NotifyHostPsdReady(true);
             EmitPsdMetricsOutcome(
                 fasticc::PerformanceStage::PsdOpen, metricsContext, L"received");
             return 0;
@@ -8746,6 +8751,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
                 return 0;
             }
+            g_psdInitialPreviewPending = false;
             const bool previewReady =
                 !result->preview.rgb.empty() && result->preview.width && result->preview.height;
             if (previewReady) {
@@ -8950,6 +8956,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
+            // The initial preview worker still reads the structured document.
+            // Expose the shell early, but defer all mutating commands until it
+            // finishes so edits cannot race its shared document reads.
+            if (g_psdInitialPreviewPending && id != IDC_CLOSE_BUTTON &&
+                id != IDC_LAYER_SEARCH_EDIT) return 0;
 
             if (id==IDC_MORE_COMMANDS && code==BN_CLICKED) {
                 HMENU menu=CreatePopupMenu(),file=CreatePopupMenu(),edit=CreatePopupMenu();
@@ -9451,6 +9462,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_openIdentity = {};
             g_openVersion = {};
             g_deferShowUntilReady = false;
+            g_psdInitialPreviewPending = false;
             g_readyNotified = false;
             g_hostEntryPreviewBgra.clear();
             g_hostEntryPreviewWidth = 0;
@@ -9534,6 +9546,7 @@ HWND Open(const OpenOptions& options) {
     g_entryAnimationStartedAt=0u;g_animateEntry=options.animateEntry;
     g_historyHeight=qiewer::editorshell::kHistoryHeight;g_historyScroll=0;g_historyCollapsed=false;g_historyDividerDragging=false;
     g_psdDocumentViewportReady = false;
+    g_psdInitialPreviewPending = false;
     g_deferShowUntilReady = options.deferShowUntilReady;
     g_compositePreviewDecoder = options.compositePreviewDecoder;
     g_readyNotified = false;

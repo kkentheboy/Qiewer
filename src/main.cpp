@@ -6863,7 +6863,9 @@ HRESULT DecodeEmbeddedPreview(
     if (preview.empty() && IsAiExtension(path)) {
         ExtractAiXmpThumbnail(path, preview);
     }
-    if (preview.empty()) {
+    // PSD already has a bounded Image Resources thumbnail parser. Do not
+    // scan multi-hundred-MB layer payloads for arbitrary embedded JPEGs.
+    if (preview.empty() && !psd) {
         ExtractLargestEmbeddedJpeg(path, preview);
     }
     if (preview.empty()) {
@@ -34970,6 +34972,13 @@ void RefreshUiFeedbackTicker() {
         // request; browse/prefetch owns only the common ViewportReady target.
         // SVG uses the existing vector/Shell rendition route. Its raster output
         // has no native source-pixel dimensions and cannot prove this contract.
+        // Big layered documents can monopolize the only general raster
+        // prefetch lane. Their accurate composite stays foreground-driven.
+        if (IsPsdExtension(path)) {
+            constexpr std::uint64_t kLargePsdPrefetchLimit = 128ull * 1024ull * 1024ull;
+            const FileIdentityRecord identity = CachedFolderIdentity(path);
+            if (identity.valid && identity.fileSize > kLargePsdPrefetchLimit) return false;
+        }
         return !SequenceActive() && !HasExtension(path, {L".gif", L".apng", L".svg"}) &&
             !fasticc::IsPdfDocumentPath(path) &&
             qiewer::integration::DecideBrowseRoute(path, false).route ==
@@ -44494,6 +44503,9 @@ void RefreshUiFeedbackTicker() {
 
     void MaybeWarmCmykProof() {
         RetireStaleCmykProof();
+        // PSD/PSB paper proof is available by explicit badge click. Avoid
+        // an automatic second composite read immediately after navigation.
+        if (IsPsdExtension(displayedSourceIdentityPath_)) return;
         if (cmykProof_ || cmykProofPending_ || !CanSwitchCmykProof() ||
             fileDetailsHidden_ || firstDrawPending_ || windowMinimized_ ||
             navigationState_.fast || navigationHeldKey_ != 0 || navigationTapSettlePending_ ||
@@ -65068,10 +65080,45 @@ void RefreshUiFeedbackTicker() {
         options.generation = imageLoad_.CurrentGeneration();
         options.hostImageRectValid = EmbeddedEditorImageRect(options.hostImageRect);
         options.animateEntry = settings_.uiAnimations;
-        options.hostPreviewBgra = nullptr;
-        options.hostPreviewBytes = 0;
-        options.hostPreviewWidth = 0;
-        options.hostPreviewHeight = 0;
+        // The editor's Open() copies these borrowed pixels synchronously.
+        // Bound the handoff to a 1536px edge instead of allocating a second
+        // full 4K/8K buffer on the UI thread.
+        std::vector<BYTE> hostPreviewBgra;
+        if (currentImageMatchesSource_ && currentImage_ &&
+            currentImage_->width && currentImage_->height && !currentImage_->IsAnimated()) {
+            const UINT sw = currentImage_->width, sh = currentImage_->height;
+            const std::uint64_t sourcePixels = static_cast<std::uint64_t>(sw) * sh;
+            if (sourcePixels <= (std::numeric_limits<std::size_t>::max)() / 4u) {
+                const std::size_t sourceBytes = static_cast<std::size_t>(sourcePixels) * 4u;
+                const auto& display = currentImage_->displayPixels;
+                const auto& pixels = display.size() >= sourceBytes
+                    ? display : currentImage_->srgbPixels;
+                if (pixels.size() >= sourceBytes) {
+                    constexpr UINT kHostEdge = 1536u;
+                    const double scale = std::min(1.0,
+                        static_cast<double>(kHostEdge) / std::max(sw, sh));
+                    const UINT tw = std::max<UINT>(1u,
+                        static_cast<UINT>(std::lround(sw * scale)));
+                    const UINT th = std::max<UINT>(1u,
+                        static_cast<UINT>(std::lround(sh * scale)));
+                    hostPreviewBgra.resize(static_cast<std::size_t>(tw) * th * 4u);
+                    for (UINT y = 0u; y < th; ++y) {
+                        const UINT sy = static_cast<UINT>(static_cast<std::uint64_t>(y) * sh / th);
+                        for (UINT x = 0u; x < tw; ++x) {
+                            const UINT sx = static_cast<UINT>(static_cast<std::uint64_t>(x) * sw / tw);
+                            std::memcpy(hostPreviewBgra.data() +
+                                    (static_cast<std::size_t>(y) * tw + x) * 4u,
+                                pixels.data() + (static_cast<std::size_t>(sy) * sw + sx) * 4u,
+                                4u);
+                        }
+                    }
+                    options.hostPreviewBgra = hostPreviewBgra.data();
+                    options.hostPreviewBytes = hostPreviewBgra.size();
+                    options.hostPreviewWidth = tw;
+                    options.hostPreviewHeight = th;
+                }
+            }
+        }
         options.deferShowUntilReady = true;
         const auto compositeSourceIdentity = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeBefore);
         options.compositePreviewDecoder = [compositeSourceIdentity](const std::wstring& source, std::uint32_t edge,
@@ -69462,6 +69509,7 @@ void RefreshUiFeedbackTicker() {
             // prefetch lane. Current-target feedback is cache/embedded-only and the
             // settled foreground target retains the established quality path.
             if (navigationState_.fast && IsPsdExtension(candidate)) continue;
+            if (IsPsdExtension(candidate) && !ViewportPrefetchPolicy(candidate)) continue;
             if (IsRawExtension(candidate)) {
                 if (settled && std::abs(offset) > 2 &&
                     rawExtendedUsed++ >= rawAheadLimit) {
