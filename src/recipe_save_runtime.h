@@ -708,7 +708,11 @@ public:
                     DecrementPendingCount();
                 } else ++iterator;
             }
-            failedSaves_.erase(sourceKey);
+            // Ordinary admission does not own an earlier detached
+            // failure snapshot. A different Session may have unpublished
+            // Undo/Redo history for this same source key. Only an exact
+            // failureId retry or successful snapshot restoration can retire
+            // that record; gaining queue ownership is not sufficient.
             // Publish only after the new request actually owns the queue.
             request->second.token->store(generation, std::memory_order_release);
         }

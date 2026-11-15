@@ -1095,7 +1095,59 @@ void CheckLateReadyCannotRegressCommitting() {
           "S2 must remain independently settleable");
 }
 
+void CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"detached-failed-history.jpg";
+    // S2 is merely preparing when a detached older Session's failure
+    // reaches its owner. The failure snapshot has an independent authority.
+    const auto second = runtime.BeginSubmission(source, 44u);
+    fasticc::FailedRecipeSaveSnapshot detached;
+    detached.sourcePath = source;
+    detached.sourceFileIdentity.valid = true;
+    detached.sourceFileIdentity.logicalPathKey = second.sourceKey;
+    detached.editSessionSave = true;
+    detached.sessionRevision = 43u;
+    detached.saveSettings.quickJpegQuality = 71;
+    detached.hasSaveSettings = true;
+    runtime.StoreFailedSave(detached);
+    const auto failure = runtime.FindFailedSave(source, second.sourceKey);
+    Check(failure && failure->failureId != 0u &&
+              failure->sessionRevision == 43u,
+          "independent failed Session must retain an exact failure owner");
+
+    Check(runtime.EnqueueLatest(MakeResult(source, 44u, second), SamePath),
+          "ordinary new Session may publish while older failure is retained");
+    const auto retainedAfterAdmission = runtime.FindFailedSave(source, second.sourceKey);
+    Check(retainedAfterAdmission &&
+              retainedAfterAdmission->failureId == failure->failureId &&
+              retainedAfterAdmission->saveSettings.quickJpegQuality == 71 &&
+              runtime.PendingCount() == 1u,
+          "normal admission cannot discard an independent failed edit history");
+
+    auto inFlight = runtime.WaitTakeNext();
+    Check(inFlight && runtime.MarkReadyToCommit(source, second.generation, 44u) &&
+              runtime.TryBeginCommit(source, second.generation, 44u) ==
+                  fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, second.generation, 44u, true),
+          "new Session's independent physical commit must complete");
+    const auto accounting = runtime.AccountCompletion(
+        source, second.generation, 44u, fasticc::RecipeSaveTerminalKind::Success);
+    Check(accounting.accounted && accounting.remaining == 0u &&
+              !runtime.AccountCompletion(source, second.generation, 44u).accounted,
+          "normal Session completes exactly once without affecting failure owner");
+    const auto retainedAfterCommit = runtime.FindFailedSave(source, second.sourceKey);
+    Check(retainedAfterCommit && retainedAfterCommit->failureId == failure->failureId,
+          "committing another Session cannot imply detached history recovery");
+    runtime.EraseFailedSaveIfId(source, second.sourceKey, failure->failureId + 1u);
+    Check(runtime.FindFailedSave(source, second.sourceKey).has_value(),
+          "an unrelated failure authority cannot erase detached recovery data");
+    runtime.EraseFailedSaveIfId(source, second.sourceKey, failure->failureId);
+    Check(!runtime.HasFailedSaves(),
+          "only the exact retained failure owner can explicitly retire history");
+}
+
 int main() {
+    CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory();
     fasticc::RecipeSaveRuntime runtime;
 
     CheckLateReadyCannotRegressCommitting();
