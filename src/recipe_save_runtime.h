@@ -929,6 +929,9 @@ public:
         auto& request = found->second;
         // An unpublished reservation cannot receive worker progress.
         if (!request.enqueued) return false;
+        // Once the file transaction owns commit, a late readiness callback
+        // must never regress the request to Cancelled after supersession.
+        if (request.state == RecipeSaveRequestState::Committing) return false;
         if (request.cancellationRequested || IsTerminalState(request.state) ||
             (request.token && request.token->load(std::memory_order_acquire) != generation)) {
             request.state = RecipeSaveRequestState::Cancelled;
