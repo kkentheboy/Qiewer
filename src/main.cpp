@@ -53289,10 +53289,8 @@ void RefreshUiFeedbackTicker() {
         if (!editWorkspaceRuntime_.Session().Active() ||
             !SamePath(editWorkspaceRuntime_.SourcePath(), rotateSourcePath)) return;
 
-        // The Quick DocumentSession is the only writer for browse rotation.
-        // The old immediate JPEG/recipe save fallback below this branch was
-        // unreachable after EnsureQuickRasterEditSession succeeded, and keeping
-        // it here obscured the real save/Undo ownership boundary.
+        // Browse rotation updates only the Quick DocumentSession. The save
+        // worker owns disk publication and the corresponding Undo boundary.
         InvalidateSourceReplacementCommitAuthority(L"RotateCurrent");
         auto& crop = editWorkspaceRuntime_.Session().State().crop;
         crop.RotateQuarterTurn(clockwise);
@@ -57189,12 +57187,12 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        // An immediate detached failure has no retained failureId. It cannot
+        // delete a newer stored failure by path alone; only the exact owner
+        // record may be consumed after successful history restoration.
         if (snapshot.failureId != 0u) {
             recipeSave_.EraseFailedSaveIfId(
                 snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey, snapshot.failureId);
-        } else {
-            recipeSave_.EraseFailedSave(
-                snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey);
         }
         if (snapshot.previewImage) {
             PresentEditSessionPreview(snapshot.previewImage, L"", false);

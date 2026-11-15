@@ -1122,8 +1122,9 @@ else:
     need('snapshot.editSessionSnapshot.IsValid()' in restore and
          'fasticc::MatchesStableFileIdentity(' in restore and
          'editWorkspaceRuntime_.Session().RestoreSnapshot(snapshot.editSessionSnapshot)' in restore and
-         'recipeSave_.EraseFailedSaveIfId(' in restore,
-         'failed detached Session is restored without validating file identity and full Undo/Redo history')
+         'recipeSave_.EraseFailedSaveIfId(' in restore and
+         'recipeSave_.EraseFailedSave(' not in restore,
+         'failed detached Session restoration must validate identity/history and retire only its exact failure ID')
 
 request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
 request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)
