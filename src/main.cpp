@@ -34966,19 +34966,19 @@ void RefreshUiFeedbackTicker() {
                 qiewer::integration::BrowseRoute::QiewerRaster;
     }
 
+    bool LargePsdSpeculativeWork(const std::wstring& path) const {
+        if (!IsPsdExtension(path)) return false;
+        constexpr std::uint64_t kLargePsdPrefetchLimit = 128ull * 1024ull * 1024ull;
+        const FileIdentityRecord identity = CachedFolderIdentity(path);
+        return identity.valid && identity.fileSize > kLargePsdPrefetchLimit;
+    }
+
     bool ViewportPrefetchPolicy(const std::wstring& path) const {
         // PDF owns a separate document worker/cache and never enters this lane.
         // Format-specific decoders remain responsible for HOW they satisfy the
         // request; browse/prefetch owns only the common ViewportReady target.
         // SVG uses the existing vector/Shell rendition route. Its raster output
         // has no native source-pixel dimensions and cannot prove this contract.
-        // Big layered documents can monopolize the only general raster
-        // prefetch lane. Their accurate composite stays foreground-driven.
-        if (IsPsdExtension(path)) {
-            constexpr std::uint64_t kLargePsdPrefetchLimit = 128ull * 1024ull * 1024ull;
-            const FileIdentityRecord identity = CachedFolderIdentity(path);
-            if (identity.valid && identity.fileSize > kLargePsdPrefetchLimit) return false;
-        }
         return !SequenceActive() && !HasExtension(path, {L".gif", L".apng", L".svg"}) &&
             !fasticc::IsPdfDocumentPath(path) &&
             qiewer::integration::DecideBrowseRoute(path, false).route ==
@@ -35083,7 +35083,7 @@ void RefreshUiFeedbackTicker() {
             const auto& path = ordered ? *ordered : files_[*localIndex];
             // Native/detail work yields to every neighbour that participates in
             // the shared ViewportReady contract, regardless of decoder format.
-            if (!ViewportPrefetchPolicy(path)) continue;
+            if (!ViewportPrefetchPolicy(path) || LargePsdSpeculativeWork(path)) continue;
             // Use the same ViewportReady authority as navigation, prefetch
             // scheduling and GPU warming. An oversized Native payload is not
             // enough to open the idle-Native gate when the bounded neighbour
@@ -35103,7 +35103,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = CurrentSourcePath();
         if (workspaceMode_ != WorkspaceMode::Normal || !fitMode_ || dirty_ ||
             !currentImageMatchesSource_ || !currentImage_ || !currentImage_->displayProxy ||
-            !ViewportPrefetchPolicy(path) || IsAiExtension(path) ||
+            !ViewportPrefetchPolicy(path) || IsAiExtension(path) || LargePsdSpeculativeWork(path) ||
             imageCache_.IsViewportPrefetchPaused() ||
             imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() ||
             imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty() ||
@@ -69509,7 +69509,7 @@ void RefreshUiFeedbackTicker() {
             // prefetch lane. Current-target feedback is cache/embedded-only and the
             // settled foreground target retains the established quality path.
             if (navigationState_.fast && IsPsdExtension(candidate)) continue;
-            if (IsPsdExtension(candidate) && !ViewportPrefetchPolicy(candidate)) continue;
+            if (LargePsdSpeculativeWork(candidate)) continue;
             if (IsRawExtension(candidate)) {
                 if (settled && std::abs(offset) > 2 &&
                     rawExtendedUsed++ >= rawAheadLimit) {
