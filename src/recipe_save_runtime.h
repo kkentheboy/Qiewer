@@ -677,7 +677,9 @@ public:
             authority.sourceKey = sourceKey;
             auto& token = generationTokens_[sourceKey];
             if (!token) token = std::make_shared<std::atomic<std::uint64_t>>(0u);
-            token->store(authority.generation, std::memory_order_release);
+            // Do not invalidate the previous generation until all fallible
+            // allocations and map insertions have succeeded.  A failed retry
+            // admission must leave the previous request and failure record live.
             authority.token = token;
 
             result->generation = authority.generation;
@@ -713,12 +715,24 @@ public:
                 snapshot.sourceFileIdentity, result->pendingPreview};
 
             queue_.push_back(std::move(result));
+            bool insertedRequest = false;
+            bool insertedRevision = false;
             try {
-                requests_[authority.generation] = std::move(newRecord);
-                queuedRevisions_[sourceKey] = revision;
+                insertedRequest = requests_.emplace(
+                    authority.generation, std::move(newRecord)).second;
+                if (!insertedRequest) {
+                    queue_.pop_back();
+                    return false;
+                }
+                // Reserve both source-map entries before changing any live
+                // source authority.  Existing entries retain their old values
+                // until the non-throwing publication below.
+                insertedRevision = queuedRevisions_.try_emplace(sourceKey, revision).second;
+                latestGenerationBySource_.try_emplace(sourceKey, authority.generation);
             } catch (...) {
+                if (insertedRevision) queuedRevisions_.erase(sourceKey);
+                if (insertedRequest) requests_.erase(authority.generation);
                 queue_.pop_back();
-                requests_.erase(authority.generation);
                 throw;
             }
 
@@ -734,7 +748,10 @@ public:
                     }
                 }
             }
+            queuedRevisions_[sourceKey] = revision;
             latestGenerationBySource_[sourceKey] = authority.generation;
+            // Publishing the shared token is the final authority handoff.
+            token->store(authority.generation, std::memory_order_release);
             pendingPostActions_.erase(sourceKey);
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
 

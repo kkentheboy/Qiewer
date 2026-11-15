@@ -7907,17 +7907,45 @@
                 FILE_ATTRIBUTE_NORMAL,
                 nullptr);
             check(lockHandleA != INVALID_HANDLE_VALUE, L"locked fixture A against rename while allowing read");
-            const bool queuedFailA = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
-            check(queuedFailA && recipeSave_.HasPending(), L"queued multi-step save on A");
-            ResetEditSession();
+            // P1-7: test the actual dirty-source navigation admission, not a
+            // manually queued SaveCurrentEdits + ResetEditSession surrogate.
+            const auto beforeNavigationNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            NavigateTo(files_.size(), true);
+            check(SamePath(CurrentSourcePath(), failPath) && dirty_ &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNavigationNode,
+                L"P1-7 invalid target preserves dirty source and history");
+
+            const bool savedAutoSavePref = settings_.autoSaveEdits;
+            settings_.autoSaveEdits = false;
+            gControlledFileSafetyDialogCapture = true;
             NavigateTo(indexB, true);
+            Navigate(1);
+            gControlledFileSafetyDialogCapture = false;
+            check(SamePath(CurrentSourcePath(), failPath) && dirty_ &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNavigationNode &&
+                !recipeSave_.HasPending(),
+                L"P1-7 cancelling dirty-source navigation retains A with unchanged history");
+
+            settings_.autoSaveEdits = true;
+            NavigateTo(indexB, true);
+            settings_.autoSaveEdits = savedAutoSavePref;
+            const bool queuedFailA = recipeSave_.HasPending();
             const bool loadedB = waitFor([&] {
                 return SamePath(CurrentSourcePath(), otherPath) &&
                     !imageLoad_.IsForegroundActive() &&
                     currentImage_ && bitmap_ && currentImageMatchesSource_;
             }, 15000u);
-            check(loadedB && !dirty_ && saveStatusWarning_.empty(),
-                L"P1-5 switched to B while A save is pending with clean B foreground status");
+            check(queuedFailA && loadedB && !dirty_ && saveStatusWarning_.empty(),
+                L"P1-7 real dirty A navigation queues save and loads B before A worker is released");
+
+            // Exercise a real B mutation while the A worker is still blocked.
+            RotateCurrent(true);
+            const bool bEditedWhileAPending = editWorkspaceRuntime_.Session().Active() &&
+                SamePath(editWorkspaceRuntime_.SourcePath(), otherPath) &&
+                CurrentEditSessionState().crop.quarterTurns == 1 && dirty_ &&
+                recipeSave_.HasPending();
+            check(bEditedWhileAPending,
+                L"P1-7 B stays editable during A's queued background commit");
             heavyHold.unlock();
 
             const bool failedWhileOnB = waitFor([&] {
@@ -7926,8 +7954,10 @@
             }, 15000u);
             check(failedWhileOnB &&
                 SamePath(CurrentSourcePath(), otherPath) &&
-                !dirty_ && saveStatusWarning_.empty(),
-                L"P1-5 detached A save failure does not clobber foreground B state");
+                editWorkspaceRuntime_.Session().Active() &&
+                CurrentEditSessionState().crop.quarterTurns == 1 &&
+                dirty_ && saveStatusWarning_.empty(),
+                L"P1-5 A save failure does not change B's active dirty Session");
 
             auto storedFailA = recipeSave_.FindFailedSave(failPath, LogicalCacheKey(failPath));
             check(storedFailA.has_value() &&
@@ -7962,6 +7992,9 @@
                 lockHandleA = INVALID_HANDLE_VALUE;
             }
 
+            // Discard the controlled B fixture edit before returning to A.
+            // The A -> B transition above used the real save-confirm/navigation path.
+            ResetEditSession();
             // P1-1: navigate back to A and verify full multi-step Undo/Redo restoration.
             NavigateTo(indexA, true);
             const bool restoredOnReturn = waitFor([&] {

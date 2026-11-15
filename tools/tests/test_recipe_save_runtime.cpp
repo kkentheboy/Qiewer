@@ -866,6 +866,51 @@ int main() {
               "PendingPreviewForSource must reject cancelled request");
     }
 
+    // A failed retry admission must not publish a new generation token or
+    // cancel an older queued request for the same logical source.  Successful
+    // admission performs the token switch and queue replacement together.
+    {
+        fasticc::RecipeSaveRuntime admission;
+        const auto oldAuthority = admission.BeginSubmission(L"retry-owned.jpg", 17u);
+        Check(admission.EnqueueLatest(
+                  MakeResult(L"retry-owned.jpg", 17u, oldAuthority), SamePath),
+              "older request must be enqueued before retry admission test");
+        fasticc::FailedRecipeSaveSnapshot failed;
+        failed.sourcePath = L"retry-owned.jpg";
+        failed.sourceFileIdentity.valid = true;
+        failed.sourceFileIdentity.logicalPathKey = oldAuthority.sourceKey;
+        failed.sessionRevision = 18u;
+        failed.editSessionSave = true;
+        admission.StoreFailedSave(failed);
+        const auto retained = admission.FindFailedSave(
+            L"retry-owned.jpg", oldAuthority.sourceKey);
+        Check(retained.has_value() && retained->failureId != 0u,
+              "retained retry fixture must have generation-independent failure ID");
+        const auto previousToken = oldAuthority.token->load(std::memory_order_acquire);
+        auto stale = *retained;
+        stale.failureId += 1u;
+        Check(!admission.EnqueueFailedSessionRetry(
+                  stale, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "stale retry must fail before generation publication");
+        Check(oldAuthority.token->load(std::memory_order_acquire) == previousToken &&
+                  admission.PendingCount() == 1u &&
+                  admission.HasFailedSaves(),
+              "rejected retry retains old queue, token, and failure record");
+        fasticc::RecipeSaveSubmissionAuthority newAuthority;
+        Check(admission.EnqueueFailedSessionRetry(
+                  *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
+                  SamePath, &newAuthority),
+              "valid retry must atomically replace old queued request");
+        Check(newAuthority.generation != oldAuthority.generation &&
+                  oldAuthority.token->load(std::memory_order_acquire) == newAuthority.generation &&
+                  admission.PendingCount() == 1u && !admission.HasFailedSaves(),
+              "successful retry publishes new token and retires old queue once");
+        const auto taken = admission.WaitTakeNext();
+        Check(taken && taken->generation == newAuthority.generation &&
+                  taken->recipeRevision == 18u,
+              "the replacement retry is the only remaining queue item");
+    }
+
     const auto queuedA = runtime.BeginSubmission(L"b.jpg", 10u);
     const auto queuedB = runtime.BeginSubmission(L"c.jpg", 11u);
     runtime.EnqueueLatest(MakeResult(L"b.jpg", 10u, queuedA), SamePath);
