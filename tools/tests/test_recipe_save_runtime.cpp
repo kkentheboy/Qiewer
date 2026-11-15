@@ -1273,6 +1273,19 @@ int main() {
                   admission.PendingCount() == 1u &&
                   admission.HasFailedSaves(),
               "rejected retry retains old queue, token, and failure record");
+        // A zero ID must not be treated as wildcard authority for the
+        // current source's failure record, even when its other fields match.
+        auto untracked = *retained;
+        untracked.failureId = 0u;
+        Check(!admission.EnqueueFailedSessionRetry(
+                  untracked, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "retry without a tracked failureId cannot consume retained snapshot");
+        const auto stillRetained = admission.FindFailedSave(
+            L"retry-owned.jpg", oldAuthority.sourceKey);
+        Check(stillRetained && stillRetained->failureId == retained->failureId &&
+                  admission.PendingCount() == 1u &&
+                  oldAuthority.token->load(std::memory_order_acquire) == previousToken,
+              "untracked retry preserves S1 and the exact existing failure record");
         fasticc::RecipeSaveSubmissionAuthority newAuthority;
         Check(admission.EnqueueFailedSessionRetry(
                   *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
