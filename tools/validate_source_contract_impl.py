@@ -1185,11 +1185,22 @@ def main() -> int:
     compare_toggle = extract_function(main_cpp, "void ToggleCompareMode()")
 
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
+    # Browse rotation is now an in-memory Quick DocumentSession operation. The
+    # old immediate JPEG/disk fallback was unreachable after session admission;
+    # requiring those tokens would actively reward dead code.
     for token in (
-        "CanUseLosslessSourceTransform", "CurrentSaveOverwriteBlockReason(rotateSourcePath)",
-        "SaveImageOverOriginal(*rotated, &commitIdentity)", "currentImageMatchesSource_ = true"):
+        "EnsureQuickRasterEditSession()", "CurrentSaveOverwriteBlockReason(rotateSourcePath)",
+        "Session().State().crop", "crop.RotateQuarterTurn(clockwise)",
+        "Session().Checkpoint(", "Session().HasUnsavedChanges()",
+        "RefreshEditSessionPreview()"):
         if token not in rotate_body:
-            failures.append(f"rotate/source-consistency regression: missing {token}")
+            failures.append(f"rotate/session-authority regression: missing {token}")
+    for retired in (
+        "SaveImageOverOriginal(*rotated, &commitIdentity)",
+        "RotateCurrentJpegLosslessly(", "QueueRecipeSaveSnapshot(",
+        "BeginToolbarRotationAutoSave(", "PushUndoSnapshot()"):
+        if retired in rotate_body:
+            failures.append(f"rotate/session-authority regression: old immediate-save route remains: {retired}")
 
     display_body = extract_function(main_cpp, "void DisplayLoadedImage(")
     apply_body = extract_function(main_cpp, "void ApplyEditedImage(")
