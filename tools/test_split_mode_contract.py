@@ -54,6 +54,9 @@ need("canSwitchSplitDimension" in edit_subclass and
      "IsWindowVisible(tabTarget)" in edit_subclass and
      "IsWindowEnabled(tabTarget)" in edit_subclass and
      "return DefSubclassProc(edit, message, wParam, lParam);" in edit_subclass and
+     "GetNextDlgTabItem(" in edit_subclass and
+     "GetKeyState(VK_SHIFT)" in edit_subclass and
+     "SetFocus(next);" in edit_subclass and
      "wParam == VK_TAB && canSwitchSplitDimension" in edit_subclass,
      "Split Tab must delegate unavailable-target focus traversal and preserve IME input")
 need("SplitSourceHasVerifiablePixelDimensions(&sourceReason)" in split_admission_case,
