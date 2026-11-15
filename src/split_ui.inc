@@ -778,7 +778,17 @@
                     SendMessageW(tabTarget, EM_SETSEL, 0, -1);
                     return 0;
                 }
-                // Delegate unavailable-target traversal to the native focus chain.
+                // The main viewer is not a dialog: default EDIT handling alone
+                // cannot guarantee Tab traversal if the other dimension is hidden.
+                // Prefer the next enabled tab-stop control, and let native
+                // handling take over only when there is no valid destination.
+                const HWND parent = GetParent(edit);
+                const HWND next = parent ? GetNextDlgTabItem(
+                    parent, edit, (GetKeyState(VK_SHIFT) & 0x8000) != 0) : nullptr;
+                if (next && next != edit && IsWindowVisible(next) && IsWindowEnabled(next)) {
+                    SetFocus(next);
+                    return 0;
+                }
                 return DefSubclassProc(edit, message, wParam, lParam);
             }
             if (wParam == 'A' &&
