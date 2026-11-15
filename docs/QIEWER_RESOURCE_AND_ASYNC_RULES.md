@@ -1619,8 +1619,13 @@ controls before launch.
 completion timer (`OwnerCompletionTransportActive` / `MaintainOwnerCompletions`)
 alongside `PostMessageW` delivery so detached background saves cannot stall pending
 accounting or close drains if message delivery drops. Detached `EditSession` save
-failures retain their `EditSessionState` and bounded preview inside
+failures retain the complete `DocumentSessionSnapshot` (including Undo/Redo
+history, node IDs, saved revision), frozen save settings and bounded preview inside
 `FailedRecipeSaveSnapshot`; revisiting the source while queued presents its
 identity-checked pending preview while holding `sourceSavePending`, and revisiting
 or closing after failure restores the quick `DocumentSession` or retries through
-`RetryFailedRecipeSaves`.
+`RetryFailedRecipeSaves`. Both legacy recipe and detached Session retries enter
+`RecipeSaveRuntime::EnqueueFailedSessionRetry`, retiring the matching failure ID
+only after admission and publishing the new generation token after fallible queue
+and bookkeeping allocations succeed. Ordinary new submissions continue through
+`BeginSubmission` / `EnqueueLatest`.

@@ -196,9 +196,11 @@ dirty flag of its own: Flip/Invert write the existing crop/color state, while
 Redact and Chroma write Annotation/Mask state and checkpoint through this
 session. A later `EnterEditWorkspace()` reuses the same source/path session, so
 the preview, Undo/Redo cursor and unsaved state survive the surface transition.
-The runtime may still retain the legacy recipe adapter for an already-active
-legacy transaction and for ordinary browse operations that persist a rotation
-directly; those routes do not create a competing Session authority.
+The runtime may still retain the legacy recipe adapter for already-active
+legacy transactions, but ordinary browse rotation enters the same
+`DocumentSession` as other quick edits. `RotateCurrent()` no longer contains
+an immediate disk-save/legacy recipe fallback; the immutable save request
+and its Undo ownership are established by `QueueEditCommit()`.
 
 Raster `MaskState` keeps Chroma commits as semantic `chromaOperations` in this
 same Session. The start of a Chroma entry captures an immutable prior
