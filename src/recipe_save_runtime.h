@@ -169,7 +169,8 @@ enum class RecipeSaveAdmissionFault {
     BeforeQueueInsert,
     AfterQueueInsert,
     AfterRevisionReservation,
-    AfterLatestReservation
+    AfterLatestReservation,
+    AfterPostActionReservation
 };
 
 // Owns asynchronous edit-recipe disk-save scheduling/accounting. ViewerApp still
@@ -585,8 +586,16 @@ public:
     bool EnqueueLatest(
         std::unique_ptr<RecipeSaveAsyncResult> result,
         SamePath&& samePath,
-        RecipeSaveAdmissionFault fault = RecipeSaveAdmissionFault::None) {
+        RecipeSaveAdmissionFault fault = RecipeSaveAdmissionFault::None,
+        const RecipeSavePostActionRegistration* postAction = nullptr) {
         if (!result) return false;
+        if (postAction && (postAction->generation != result->generation ||
+            postAction->revision != result->recipeRevision ||
+            postAction->authority == 0u ||
+            postAction->action.kind == EditCommitPostActionKind::None)) return false;
+        // Copy the action before entering the admission critical section.
+        std::optional<RecipeSavePostActionRegistration> preparedAction;
+        if (postAction) preparedAction = *postAction;
         const auto generation = result->generation;
         {
             // Always take queueMutex_ before stateMutex_, like the retry path.
@@ -625,6 +634,7 @@ public:
             queue_.push_back(std::move(result));
             bool insertedRevision = false;
             bool insertedLatest = false;
+            bool insertedAction = false;
             try {
                 if (fault == RecipeSaveAdmissionFault::AfterQueueInsert) throw std::bad_alloc();
                 insertedRevision = queuedRevisions_.try_emplace(
@@ -633,7 +643,12 @@ public:
                 insertedLatest = latestGenerationBySource_.try_emplace(
                     sourceKey, generation).second;
                 if (fault == RecipeSaveAdmissionFault::AfterLatestReservation) throw std::bad_alloc();
+                if (preparedAction) {
+                    insertedAction = pendingPostActions_.try_emplace(sourceKey).second;
+                }
+                if (fault == RecipeSaveAdmissionFault::AfterPostActionReservation) throw std::bad_alloc();
             } catch (...) {
+                if (insertedAction) pendingPostActions_.erase(sourceKey);
                 if (insertedLatest) latestGenerationBySource_.erase(sourceKey);
                 if (insertedRevision) queuedRevisions_.erase(sourceKey);
                 queue_.pop_back();
@@ -659,6 +674,13 @@ public:
             queuedRevisions_.find(sourceKey)->second = request->second.recipeRevision;
             latestGenerationBySource_.find(sourceKey)->second = generation;
             request->second.enqueued = true;
+            // Post action ownership changes in the same admission critical
+            // section as the queue, and never during BeginSubmission.
+            if (preparedAction) {
+                pendingPostActions_.find(sourceKey)->second = std::move(*preparedAction);
+            } else {
+                pendingPostActions_.erase(sourceKey);
+            }
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
             for (auto iterator = queue_.begin(); iterator != queue_.end();) {
                 if (*iterator && std::find(dropped.begin(), dropped.end(),
@@ -673,7 +695,6 @@ public:
                     DecrementPendingCount();
                 } else ++iterator;
             }
-            pendingPostActions_.erase(sourceKey);
             failedSaves_.erase(sourceKey);
             // Publish only after the new request actually owns the queue.
             request->second.token->store(generation, std::memory_order_release);

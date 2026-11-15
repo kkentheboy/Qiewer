@@ -741,11 +741,12 @@ void CheckOrdinaryAdmissionAtomicity() {
 
     // Each injected failure happens after progressively more fallible work.
     // None is allowed to cancel the previously admitted save or its action.
-    const std::array<RecipeSaveAdmissionFault, 4> faults = {
+    const std::array<RecipeSaveAdmissionFault, 5> faults = {
         RecipeSaveAdmissionFault::BeforeQueueInsert,
         RecipeSaveAdmissionFault::AfterQueueInsert,
         RecipeSaveAdmissionFault::AfterRevisionReservation,
-        RecipeSaveAdmissionFault::AfterLatestReservation
+        RecipeSaveAdmissionFault::AfterLatestReservation,
+        RecipeSaveAdmissionFault::AfterPostActionReservation
     };
     for (const auto fault : faults) {
         fasticc::RecipeSaveRuntime runtime;
@@ -769,9 +770,12 @@ void CheckOrdinaryAdmissionAtomicity() {
         Check(runtime.PendingCount() == 1u && runtime.IsRevisionQueued(source, 1u) &&
                   first.token->load(std::memory_order_acquire) == first.generation,
               "preparing S2 must not publish generation or queued revision");
+        fasticc::RecipeSavePostActionRegistration newAction{
+            second.generation, 2u, 7002u, action};
         bool injected = false;
         try {
-            runtime.EnqueueLatest(MakeResult(source, 2u, second), SamePath, fault);
+            runtime.EnqueueLatest(MakeResult(source, 2u, second), SamePath,
+                fault, &newAction);
         } catch (const std::bad_alloc&) {
             injected = true;
         }

@@ -56772,7 +56772,8 @@ void RefreshUiFeedbackTicker() {
         result->cropOutput = cropOutput;
         result->overwriteRequested = overwriteRequested;
         result->saveSettings.overwriteOriginal = overwriteRequested;
-        RetireSupersededPostActionForSource(source, sourceFileIdentity.logicalPathKey);
+        const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
+            source, sourceFileIdentity.logicalPathKey);
         const fasticc::RecipeSaveSubmissionAuthority authority =
             recipeSave_.BeginSubmission(source, recipe.revision, sourceFileIdentity.logicalPathKey);
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
@@ -56786,22 +56787,28 @@ void RefreshUiFeedbackTicker() {
         result->sourceToken.sourceIdentity = sourceFileIdentity;
         result->sourceToken.sessionRevision = recipe.revision;
         result->sourceToken.submissionGeneration = authority.generation;
-        if (postAction.kind != fasticc::EditCommitPostActionKind::None) {
-            const std::uint64_t postActionAuthority = postCommitActionAuthority_.Begin();
-            BindPendingThumbnailDeletePresentationAuthority(postAction, postActionAuthority, source);
-            if (!recipeSave_.AttachPostActionToLatest(
-                    source, recipe.revision, postAction, postActionAuthority, sourceFileIdentity.logicalPathKey)) {
-                CancelPostCommitActionAuthority();
-                return false;
-            }
+        const std::uint64_t postActionAuthority =
+            postAction.kind == fasticc::EditCommitPostActionKind::None
+                ? 0u : postCommitActionAuthority_.Reserve();
+        fasticc::RecipeSavePostActionRegistration actionRegistration;
+        if (postActionAuthority != 0u) {
+            actionRegistration = {authority.generation, recipe.revision, postActionAuthority, postAction};
         }
         if (!recipeSave_.EnqueueLatest(
-            std::move(result),
-            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
-            CancelPostCommitActionAuthority();
+                std::move(result),
+                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
+                fasticc::RecipeSaveAdmissionFault::None,
+                postActionAuthority ? &actionRegistration : nullptr)) {
             return false;
         }
         reservation.release();
+        if (postActionAuthority != 0u) {
+            postCommitActionAuthority_.Activate(postActionAuthority);
+            BindPendingThumbnailDeletePresentationAuthority(postAction, postActionAuthority, source);
+        }
+        if (previousPostActionAuthority) {
+            RetirePostCommitActionAuthority(*previousPostActionAuthority);
+        }
         if (queuedAuthority) *queuedAuthority = authority;
         if (hwnd_) ArmOwnerCompletionTimer();
         UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), L"正在后台生成完整质量保存结果…");
@@ -56885,7 +56892,8 @@ void RefreshUiFeedbackTicker() {
         result->editCommitRequest = request;
 
         const std::wstring submissionSource = result->sourcePath;
-        RetireSupersededPostActionForSource(submissionSource, identity.logicalPathKey);
+        const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
+            submissionSource, identity.logicalPathKey);
         const fasticc::RecipeSaveSubmissionAuthority authority =
             recipeSave_.BeginSubmission(submissionSource, revision, identity.logicalPathKey);
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
@@ -56893,10 +56901,9 @@ void RefreshUiFeedbackTicker() {
         };
         std::unique_ptr<const RecipeSaveSubmissionAuthority, decltype(cancelReservation)>
             reservation(&authority, cancelReservation);
-        const fasticc::EditCommitTicket ticket = editCommitCoordinator_.Begin(
+        auto ticket = editCommitCoordinator_.Prepare(
             request, result->sourcePath, identity, revision, authority.generation);
         if (!ticket.Valid()) {
-            editCommitCoordinator_.Reset();
             ShowToast(L"无法建立编辑提交事务，保存已取消");
             return false;
         }
@@ -56904,26 +56911,30 @@ void RefreshUiFeedbackTicker() {
         result->sourceToken = ticket.source;
         result->generation = authority.generation;
         result->latestGenerationToken = authority.token;
-        if (request.postAction.kind != fasticc::EditCommitPostActionKind::None) {
-            const std::uint64_t postActionAuthority = postCommitActionAuthority_.Begin();
-            BindPendingThumbnailDeletePresentationAuthority(
-                request.postAction, postActionAuthority, result->sourcePath);
-            if (!recipeSave_.AttachPostActionToLatest(
-                    result->sourcePath, revision, request.postAction, postActionAuthority, identity.logicalPathKey)) {
-                CancelPostCommitActionAuthority();
-                editCommitCoordinator_.Reset();
-                ShowToast(L"无法建立保存后的继续操作，保存已取消");
-                return false;
-            }
+        const std::uint64_t postActionAuthority =
+            request.postAction.kind == fasticc::EditCommitPostActionKind::None
+                ? 0u : postCommitActionAuthority_.Reserve();
+        fasticc::RecipeSavePostActionRegistration actionRegistration;
+        if (postActionAuthority != 0u) {
+            actionRegistration = {authority.generation, revision, postActionAuthority, request.postAction};
         }
         if (!recipeSave_.EnqueueLatest(
-            std::move(result),
-            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
-            CancelPostCommitActionAuthority();
-            editCommitCoordinator_.Reset();
+                std::move(result),
+                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
+                fasticc::RecipeSaveAdmissionFault::None,
+                postActionAuthority ? &actionRegistration : nullptr)) {
             return false;
         }
         reservation.release();
+        editCommitCoordinator_.PublishPrepared(std::move(ticket));
+        if (postActionAuthority != 0u) {
+            postCommitActionAuthority_.Activate(postActionAuthority);
+            BindPendingThumbnailDeletePresentationAuthority(
+                request.postAction, postActionAuthority, submissionSource);
+        }
+        if (previousPostActionAuthority) {
+            RetirePostCommitActionAuthority(*previousPostActionAuthority);
+        }
         if (queuedAuthority) *queuedAuthority = authority;
         if (hwnd_) ArmOwnerCompletionTimer();
         editWorkspaceRuntime_.MarkSaveQueued();
@@ -57882,11 +57893,11 @@ void RefreshUiFeedbackTicker() {
             closeLease = closeDrainOverlayLease_;
             closeDrainOverlayLease_ = {};
         }
+        if (pendingThumbnailDeletePresentation_ &&
+            pendingThumbnailDeletePresentation_->authority == authority) {
+            pendingThumbnailDeletePresentation_.reset();
+        }
         if (postCommitActionAuthority_.Matches(authority)) {
-            if (pendingThumbnailDeletePresentation_ &&
-                pendingThumbnailDeletePresentation_->authority == authority) {
-                pendingThumbnailDeletePresentation_.reset();
-            }
             postCommitActionAuthority_.Cancel();
         }
         // Presentation can synchronously dispatch completions. Cancel the
