@@ -320,6 +320,103 @@ void TestExactBlankSliceClassification() {
     CHECK(!IsSolidBlackOrWhiteSplitRect({4u, 3u, 15u, pixels.data()}, rect));
 }
 
+void TestSplitLayoutTransitionsAndBoundaryNormalization() {
+    using namespace fasticc;
+
+    SplitDetectionResult gridInit;
+    gridInit.kind = SplitLayoutKind::Grid;
+    gridInit.sourceWidth = 200u;
+    gridInit.sourceHeight = 300u;
+    gridInit.boundaries = {
+        {SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 150, 150},
+        {SplitOrientation::Vertical, SplitBoundaryType::DirectCut, 100, 100},
+    };
+
+    SplitSession session;
+    session.Reset(gridInit);
+    CHECK(session.Detection().kind == SplitLayoutKind::Grid);
+    CHECK(session.Detection().rows == 2);
+    CHECK(session.Detection().cols == 2);
+
+    // Deleting the last vertical boundary collapses Grid -> LongImage (2x1).
+    const auto verticalIdx = FindBoundary(session, SplitOrientation::Vertical, 100);
+    CHECK(verticalIdx.has_value());
+    CHECK(session.DeleteBoundary(*verticalIdx));
+    CHECK(session.Detection().kind == SplitLayoutKind::LongImage);
+    CHECK(session.Detection().rows == 2);
+    CHECK(session.Detection().cols == 1);
+    CHECK(session.ManualEdited());
+
+    // Undo restores the 2x2 Grid.
+    CHECK(session.Undo());
+    CHECK(session.Detection().kind == SplitLayoutKind::Grid);
+    CHECK(session.Detection().rows == 2);
+    CHECK(session.Detection().cols == 2);
+    CHECK(!session.ManualEdited());
+
+    // Deleting the last horizontal boundary collapses Grid -> WideImage (1x2).
+    const auto horizontalIdx = FindBoundary(session, SplitOrientation::Horizontal, 150);
+    CHECK(horizontalIdx.has_value());
+    CHECK(session.DeleteBoundary(*horizontalIdx));
+    CHECK(session.Detection().kind == SplitLayoutKind::WideImage);
+    CHECK(session.Detection().rows == 1);
+    CHECK(session.Detection().cols == 2);
+
+    // Adding a horizontal boundary back transitions WideImage -> Grid (2x2).
+    CHECK(session.AddBoundary({SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 120, 120}));
+    CHECK(session.Detection().kind == SplitLayoutKind::Grid);
+    CHECK(session.Detection().rows == 2);
+    CHECK(session.Detection().cols == 2);
+
+    // Dragging a boundary preserves layout and updates coordinates.
+    const auto draggedIdx = FindBoundary(session, SplitOrientation::Horizontal, 120);
+    CHECK(draggedIdx.has_value());
+    const SplitBoundary beforeDrag = session.Boundaries()[*draggedIdx];
+    const SplitBoundary afterDrag{SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 140, 140};
+    CHECK(session.CommitDraggedBoundary(*draggedIdx, beforeDrag, afterDrag));
+    CHECK(session.Detection().kind == SplitLayoutKind::Grid);
+    CHECK(FindBoundary(session, SplitOrientation::Horizontal, 140).has_value());
+
+    // Out-of-bounds and duplicate DirectCut boundaries clamp to [1, extent - 1]
+    // and deduplicate so PreviewRects matches rows * cols.
+    SplitDetectionResult noisy;
+    noisy.kind = SplitLayoutKind::Grid;
+    noisy.sourceWidth = 120u;
+    noisy.sourceHeight = 80u;
+    noisy.boundaries = {
+        {SplitOrientation::Vertical, SplitBoundaryType::DirectCut, -10, -10},
+        {SplitOrientation::Vertical, SplitBoundaryType::DirectCut, 1, 1},
+        {SplitOrientation::Vertical, SplitBoundaryType::DirectCut, 999, 999},
+    };
+    session.ReplaceDetection(noisy, true);
+    CHECK(session.Detection().kind == SplitLayoutKind::WideImage);
+    CHECK(session.Detection().rows == 1);
+    CHECK(session.Detection().cols == 3);
+    CHECK(session.Boundaries().size() == 2u);
+    CHECK(session.Boundaries()[0].Center() == 1);
+    CHECK(session.Boundaries()[1].Center() == 119);
+    CHECK(session.PreviewRects().size() == 3u);
+
+    // A 0-boundary Grid result resolves by aspect ratio (120 > 80 -> WideImage, 80 <= 120 -> LongImage).
+    SplitDetectionResult emptyLandscape;
+    emptyLandscape.kind = SplitLayoutKind::Grid;
+    emptyLandscape.sourceWidth = 120u;
+    emptyLandscape.sourceHeight = 80u;
+    session.Reset(emptyLandscape);
+    CHECK(session.Detection().kind == SplitLayoutKind::WideImage);
+    CHECK(session.Detection().rows == 1);
+    CHECK(session.Detection().cols == 1);
+
+    SplitDetectionResult emptySquare;
+    emptySquare.kind = SplitLayoutKind::Grid;
+    emptySquare.sourceWidth = 100u;
+    emptySquare.sourceHeight = 100u;
+    session.Reset(emptySquare);
+    CHECK(session.Detection().kind == SplitLayoutKind::LongImage);
+    CHECK(session.Detection().rows == 1);
+    CHECK(session.Detection().cols == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -331,5 +428,6 @@ int main() {
     TestSplitLensHysteresis();
     TestSplitSessionSelectionLifecycle();
     TestSelectionDoesNotJumpAcrossAdjacentUndoLines();
+    TestSplitLayoutTransitionsAndBoundaryNormalization();
     return gFailures == 0 ? 0 : 1;
 }

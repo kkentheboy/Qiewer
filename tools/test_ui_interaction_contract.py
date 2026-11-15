@@ -506,6 +506,14 @@ require('!currentImage_ || !bitmap_ || !currentImageMatchesSource_' in compare_t
         '!displayedSourceIdentity_.valid' in compare_transfer and
         '!SamePath(displayedSourceIdentityPath_, path)' in compare_transfer,
         'Compare transfer can accept stale retained pixels after logical navigation moved to a new source')
+unlocked_pan = block(main, 'PanBounds ComputeUnlockedPanBounds() const',
+                     'void ClampPanToBounds(')
+wheel_pan = block(main, 'void ApplyWheelZoomPanAndAnchor(', 'void StartSmoothZoom(')
+require('bounds.maxX += viewportWidth * kUnlockedOverscrollViewportFraction;' in unlocked_pan and
+        'bounds.maxY += viewportHeight * kUnlockedOverscrollViewportFraction;' in unlocked_pan and
+        'imageSize.cx * actualZoom_ > viewportWidth' not in unlocked_pan and
+        'StepWheelZoomPanAndAnchor(' in wheel_pan,
+        'ordinary wheel axis clamp has leaked into shared canvas-drag overscroll bounds')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
 require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_queue and
@@ -513,18 +521,30 @@ require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_que
         'result.sourceToken.MatchesSubmission(' in recipe_save,
         'background recipe save is not anchored to the source revision token that produced the displayed pixels')
 rotate = block(main, 'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
-require('rotateExpectedSourceIdentity = displayedSourceIdentity_;' in rotate and
-        rotate.count('const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;') == 2,
-        'rotate auto-save can reacquire a newer external file identity after the edit starts')
+quick_session = block(main, 'bool EnsureQuickRasterEditSession()', 'void CompactLatestUndoSourceForInteractiveEdit(')
+edit_commit = block(main, 'bool QueueEditCommit(', 'bool QueueRecipeSave(')
+require('EnsureQuickRasterEditSession()' in rotate and
+        'SamePath(editWorkspaceRuntime_.SourcePath(), rotateSourcePath)' in rotate and
+        '!displayedSourceIdentity_.valid' in quick_session and
+        'SamePath(displayedSourceIdentityPath_, source)' in quick_session and
+        'source.empty() ? FileIdentityRecord{} : displayedSourceIdentity_;' in quick_session and
+        'CachedFolderIdentity(source)' not in quick_session and
+        'const FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity();' in edit_commit and
+        'result->sourceFileIdentity = identity;' in edit_commit and
+        'result->sourceToken = ticket.source;' in edit_commit and
+        'result.sourceToken.MatchesFile(source, currentSourceIdentity)' in recipe_save,
+        'quick rotation can reacquire an external file identity instead of freezing the displayed source')
 require('settings_.rotateAutoSave' not in rotate and
         'CurrentSaveOverwriteBlockReason(rotateSourcePath)' in rotate,
-        'toolbar rotation is still gated by the legacy opt-in setting instead of its immediate-persistence rule')
+        'toolbar rotation unexpectedly uses the retired rotate-auto-save setting or lost overwrite eligibility')
 require('L"旋转后立即保存"' not in settings,
         'settings still exposes a rotate-auto-save switch even though toolbar rotation is always persistent when safe')
 require('CurrentSaveOverwriteBlockReason(rotateSourcePath)' in rotate and
         'rotateCanOverwrite' in rotate and
-        '旋转已保留为未保存修改' in rotate,
-        'rotate auto-save does not share the central safe-overwrite policy')
+        '旋转已保留为未保存修改' in rotate and
+        'CurrentSaveCanOverwrite(editWorkspaceRuntime_.SourcePath())' in edit_commit and
+        'result->overwriteRequested = safeOverwrite;' in edit_commit,
+        'Quick Session rotation and later save do not share safe-overwrite policy')
 require('image->width > std::numeric_limits<UINT>::max() / 4u' in
         block(main, 'HRESULT CreateBitmapForImage', 'void ResetCompareTransforms') and
         'currentImage_->width > std::numeric_limits<UINT>::max() / 4u' in
@@ -633,7 +653,8 @@ require('controlledSaveWritePrompt_' in save_prompt and
         'ControlledGuiValidationMode()' in save_prompt,
         'save prompt lacks the controlled production callback seam')
 require('const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);' in save_current and
-        'if (writeChoice == SaveWriteChoice::Cancel) return false;' in save_current,
+        re.search(r'if \(writeChoice == SaveWriteChoice::Cancel(?:\s*\|\|[^;]+)?\)\s*return false;',
+                  save_current) is not None,
         'SaveCurrentEdits does not stop at the explicit save-choice cancellation result')
 require(re.search(
             r'if\s*\(FAILED\(hr\)\s*\|\|\s*\(pressed\s*!=\s*kSavePromptCopy\s*&&\s*'

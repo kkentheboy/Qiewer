@@ -1185,11 +1185,22 @@ def main() -> int:
     compare_toggle = extract_function(main_cpp, "void ToggleCompareMode()")
 
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
+    # Browse rotation is now an in-memory Quick DocumentSession operation. The
+    # old immediate JPEG/disk fallback was unreachable after session admission;
+    # requiring those tokens would actively reward dead code.
     for token in (
-        "CanUseLosslessSourceTransform", "CurrentSaveOverwriteBlockReason(rotateSourcePath)",
-        "SaveImageOverOriginal(*rotated, &commitIdentity)", "currentImageMatchesSource_ = true"):
+        "EnsureQuickRasterEditSession()", "CurrentSaveOverwriteBlockReason(rotateSourcePath)",
+        "Session().State().crop", "crop.RotateQuarterTurn(clockwise)",
+        "Session().Checkpoint(", "Session().HasUnsavedChanges()",
+        "RefreshEditSessionPreview()"):
         if token not in rotate_body:
-            failures.append(f"rotate/source-consistency regression: missing {token}")
+            failures.append(f"rotate/session-authority regression: missing {token}")
+    for retired in (
+        "SaveImageOverOriginal(*rotated, &commitIdentity)",
+        "RotateCurrentJpegLosslessly(", "QueueRecipeSaveSnapshot(",
+        "BeginToolbarRotationAutoSave(", "PushUndoSnapshot()"):
+        if retired in rotate_body:
+            failures.append(f"rotate/session-authority regression: old immediate-save route remains: {retired}")
 
     display_body = extract_function(main_cpp, "void DisplayLoadedImage(")
     apply_body = extract_function(main_cpp, "void ApplyEditedImage(")
@@ -1204,11 +1215,13 @@ def main() -> int:
     if "currentImageMatchesSource_ = false" not in reset_body:
         failures.append("edit reset leaves stale source identity")
 
-    for signature in (
-        "void ReloadCurrentFromDisk()", "void OpenResolvedPath(",
-        "void Navigate(int direction)", "void NavigateTo(size_t index,"):
+    for signature, guard in (
+        ("void ReloadCurrentFromDisk()", "ConfirmSaveOrDiscardEdits()"),
+        ("void OpenResolvedPath(", "ConfirmSaveOrDiscardEdits()"),
+        ("void Navigate(int direction)", "ConfirmBrowseNavigationTarget(target)"),
+        ("void NavigateTo(size_t index,", "ConfirmBrowseNavigationTarget(index)")):
         body = extract_function(main_cpp, signature)
-        confirm = body.find("ConfirmSaveOrDiscardEdits()")
+        confirm = body.find(guard)
         reset = body.find("ResetEditSession()")
         if confirm < 0 or reset < 0 or confirm > reset:
             failures.append(f"unsaved-edit guard regression in {signature}")
@@ -1338,10 +1351,16 @@ def main() -> int:
             "result.sourceToken.MatchesFile(source, currentSourceIdentity)" not in recipe_save_body or
             "result.sourceToken.MatchesSubmission(" not in recipe_save_body):
         failures.append("background recipe save is not anchored to the displayed source revision token")
+    # Rotation now captures source identity through the Quick DocumentSession
+    # and QueueEditCommit, and the worker verifies that immutable identity
+    # again before disk publication. There is no immediate overwrite branch.
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
-    if ("rotateExpectedSourceIdentity = displayedSourceIdentity_" not in rotate_body or
-            rotate_body.count("const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;") != 2):
-        failures.append("rotate auto-save can reacquire an externally replaced source identity")
+    session_queue_body = extract_function(main_cpp, "bool QueueEditCommit(")
+    if ("EnsureQuickRasterEditSession()" not in rotate_body or
+            "editWorkspaceRuntime_.SourceIdentity()" not in session_queue_body or
+            "result->sourceFileIdentity = identity" not in session_queue_body or
+            "result.sourceToken.MatchesFile(source, currentSourceIdentity)" not in recipe_save_body):
+        failures.append("rotate session save can reacquire an externally replaced source identity")
     if ("image->width > std::numeric_limits<UINT>::max() / 4u" not in main_cpp or
             "currentImage_->width > std::numeric_limits<UINT>::max() / 4u" not in main_cpp):
         failures.append("D2D bitmap stride lacks checked-width overflow protection")

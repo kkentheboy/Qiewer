@@ -17,6 +17,17 @@ std::vector<SplitRect> BuildSplitRects(
 // True only for a valid, fully opaque, exactly black or white export rectangle.
 bool IsSolidBlackOrWhiteSplitRect(const SplitImageView& image, const SplitRect& rect) noexcept;
 
+SplitLayoutKind ResolveSplitLayoutKind(
+    int effectiveRows,
+    int effectiveCols,
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    std::optional<SplitLayoutKind> singleAxisFallback = std::nullopt) noexcept;
+
+void NormalizeSplitDetectionResult(
+    SplitDetectionResult& detection,
+    std::optional<SplitLayoutKind> singleAxisFallback = std::nullopt);
+
 class SplitSession {
 public:
     void Reset(const SplitDetectionResult& result);

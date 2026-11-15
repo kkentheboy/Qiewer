@@ -1,6 +1,7 @@
 #include "recipe_save_runtime.h"
 #include "file_commit_transaction.h"
 
+#include <array>
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
@@ -225,9 +226,9 @@ void CheckUnqueuedReservationIsRetired() {
     const auto authority = runtime.BeginSubmission(L"unqueued-reservation.jpg", 44u);
     fasticc::EditCommitPostAction action;
     action.kind = fasticc::EditCommitPostActionKind::DeleteSource;
-    Check(runtime.AttachPostActionToLatest(
+    Check(!runtime.AttachPostActionToLatest(
               L"unqueued-reservation.jpg", 44u, action, 4401u),
-          "an unqueued reservation must be able to own its post action");
+          "an unqueued reservation must not claim the current post action");
     Check(runtime.RequestSnapshot(authority.generation).has_value(),
           "the reservation must be visible before cancellation");
 
@@ -244,9 +245,9 @@ void CheckUnqueuedReservationIsRetired() {
     fasticc::RecipeSaveRuntime rollbackRuntime;
     const auto rollback = rollbackRuntime.BeginSubmission(
         L"begin-rollback.jpg", 440u);
-    Check(rollbackRuntime.AttachPostActionToLatest(
+    Check(!rollbackRuntime.AttachPostActionToLatest(
               L"begin-rollback.jpg", 440u, action, 4402u),
-          "a pre-enqueue failure must be able to own its post action before rollback");
+          "a pre-enqueue reservation has no published post-action authority");
     Check(rollbackRuntime.CancelSubmission(
               L"begin-rollback.jpg", rollback.generation, 440u) ==
               fasticc::RecipeSaveCancellationDecision::Cancelled,
@@ -436,12 +437,124 @@ void CheckLogicalPathKeyControlsSourceAliasing() {
           "failed snapshots must retain display spelling while using the logical key");
     const auto retryAuthority = failedRuntime.BeginSubmission(
         L"C:\\QiewerCase\\photo.jpg", 49u, insensitiveKey);
-    Check(!failedRuntime.HasFailedSaves(),
-          "a same-logical-path submission must clear an aliased failed snapshot");
+    Check(failedRuntime.HasFailedSaves(),
+          "reserving a retry submission before enqueue must keep the failed snapshot intact");
     Check(failedRuntime.CancelSubmission(
               L"C:\\QiewerCase\\photo.jpg", retryAuthority.generation, 49u) ==
               fasticc::RecipeSaveCancellationDecision::Cancelled,
           "the failed alias retry reservation must be cancellable before enqueue");
+    Check(failedRuntime.HasFailedSaves(),
+          "cancelling an unqueued submission must not drop the failed snapshot");
+
+    // Atomic retry handoff tests (P1-1, P1-2, P1-3):
+    // 1. Frozen saveSettings, sessionRevision, and full DocumentSessionSnapshot roundtrip.
+    // 2. Failed enqueue (null payload / stale failureId) keeps failedSaves_ intact.
+    // 3. Atomic retry retires ONLY matching old failureId, assigns fresh generation,
+    //    and a fast failure storing a newer failureId cannot be erased by stale cleanup.
+    {
+        fasticc::DocumentSession::DocumentSessionSnapshot sessionSnapshot;
+        sessionSnapshot.valid = true;
+        sessionSnapshot.sourceWidth = 320u;
+        sessionSnapshot.sourceHeight = 240u;
+        fasticc::DocumentSession::HistorySnapshotEntry e0{
+            fasticc::EditSessionState{}, L"原始状态", 0u, 1u};
+        fasticc::DocumentSession::HistorySnapshotEntry e1 = e0;
+        e1.state.crop.quarterTurns = 1;
+        e1.state.crop.enabled = true;
+        e1.label = L"rotate-1";
+        e1.revision = 1u;
+        e1.historyNodeId = 2u;
+        fasticc::DocumentSession::HistorySnapshotEntry e2 = e1;
+        e2.state.crop.quarterTurns = 2;
+        e2.label = L"rotate-2";
+        e2.revision = 2u;
+        e2.historyNodeId = 3u;
+        fasticc::DocumentSession::HistorySnapshotEntry e3 = e2;
+        e3.state.color.exposureEv = 1.25f;
+        e3.label = L"brightness";
+        e3.revision = 3u;
+        e3.historyNodeId = 4u;
+        sessionSnapshot.undo = {e0, e1, e2, e3};
+        sessionSnapshot.currentState = e3.state;
+        sessionSnapshot.savedState = e0.state;
+        sessionSnapshot.revision = 3u;
+        sessionSnapshot.savedRevision = 0u;
+        sessionSnapshot.currentHistoryNodeId = 4u;
+        sessionSnapshot.nextHistoryNodeId = 5u;
+        sessionSnapshot.stateVersion = 4u;
+        Check(sessionSnapshot.IsValid(), "snapshot fixture must satisfy DocumentSessionSnapshot::IsValid");
+
+        fasticc::FailedRecipeSaveSnapshot retrySnapshot;
+        retrySnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
+        retrySnapshot.sourceFileIdentity.valid = true;
+        retrySnapshot.sourceFileIdentity.hasStableFileId = true;
+        retrySnapshot.sourceFileIdentity.volumeSerialNumber = 55u;
+        retrySnapshot.sourceFileIdentity.fileIndex = 88u;
+        retrySnapshot.sourceFileIdentity.logicalPathKey = insensitiveKey;
+        retrySnapshot.editSessionSave = true;
+        retrySnapshot.overwriteRequested = false;
+        retrySnapshot.sessionRevision = sessionSnapshot.revision;
+        retrySnapshot.saveSettings.quickJpegQuality = 73;
+        retrySnapshot.saveSettings.cropJpegQuality = 81;
+        retrySnapshot.saveSettings.overwriteOriginal = false;
+        retrySnapshot.hasSaveSettings = true;
+        retrySnapshot.editSessionState = sessionSnapshot.currentState;
+        retrySnapshot.editSessionSnapshot = sessionSnapshot;
+        failedRuntime.StoreFailedSave(retrySnapshot);
+
+        const auto storedOpt = failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey);
+        Check(storedOpt.has_value() && storedOpt->failureId != 0u,
+              "stored retry snapshot must carry a valid failureId");
+        const auto stored = *storedOpt;
+
+        // Failed retry enqueue (null result) leaves failed snapshot intact.
+        Check(!failedRuntime.EnqueueFailedSessionRetry(stored, nullptr, SamePath),
+              "null retry payload must fail cleanly");
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "failed enqueue must preserve existing failed snapshot");
+
+        // Stale retry with wrong failureId must fail without touching newer snapshot.
+        auto staleStored = stored;
+        staleStored.failureId = stored.failureId + 999u;
+        Check(!failedRuntime.EnqueueFailedSessionRetry(
+                  staleStored, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "stale failureId retry must be rejected");
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "stale retry rejection must preserve stored failure snapshot");
+
+        // Successful retry handoff atomically retires failed snapshot and freezes S1 params.
+        fasticc::RecipeSaveSubmissionAuthority handoffAuth;
+        Check(failedRuntime.EnqueueFailedSessionRetry(
+                  stored, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath, &handoffAuth),
+              "EnqueueFailedSessionRetry must enqueue valid retry snapshot");
+        Check(handoffAuth.generation != retryAuthority.generation,
+              "retry handoff must allocate a new generation");
+        Check(!failedRuntime.HasFailedSaves(),
+              "successful atomic retry handoff must retire the previous failed snapshot");
+
+        auto dequeued = failedRuntime.WaitTakeNext();
+        Check(dequeued != nullptr, "queued retry payload must be dequeued");
+        Check(dequeued->recipeRevision == sessionSnapshot.revision &&
+                  dequeued->saveSettings.quickJpegQuality == 73 &&
+                  dequeued->saveSettings.cropJpegQuality == 81 &&
+                  !dequeued->saveSettings.overwriteOriginal &&
+                  dequeued->editSessionSnapshot.IsValid() &&
+                  dequeued->editSessionSnapshot.undo.size() == 4u &&
+                  dequeued->sourceToken.MatchesSubmission(
+                      handoffAuth.generation, sessionSnapshot.revision, L"C:\\QiewerCase\\Photo.JPG"),
+              "retry payload must inherit frozen settings, session revision, and full history snapshot");
+
+        // Fast worker failure stores new failure record; stale cleanup by old failureId cannot erase it.
+        failedRuntime.StoreFailedSave(retrySnapshot);
+        const auto newerStored = failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey);
+        Check(newerStored.has_value() && newerStored->failureId != stored.failureId,
+              "fast retry failure must obtain a distinct failureId");
+        failedRuntime.EraseFailedSaveIfId(
+            L"C:\\QiewerCase\\photo.jpg", insensitiveKey, stored.failureId);
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "stale failureId cleanup must never erase a newer failure snapshot");
+        failedRuntime.ClearFailedSaves();
+    }
 
     fasticc::FailedRecipeSaveSnapshot eraseSnapshot;
     eraseSnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
@@ -619,9 +732,471 @@ void CheckRealCommitBoundaryWithTransaction() {
 }
 }
 
+void CheckOrdinaryAdmissionAtomicity() {
+    using fasticc::RecipeSaveAdmissionFault;
+    using fasticc::RecipeSaveCommitDecision;
+    using fasticc::RecipeSaveCancellationDecision;
+    using fasticc::RecipeSaveRequestState;
+    using fasticc::RecipeSaveTerminalKind;
+
+    // Each injected failure happens after progressively more fallible work.
+    // None is allowed to cancel the previously admitted save or its action.
+    const std::array<RecipeSaveAdmissionFault, 5> faults = {
+        RecipeSaveAdmissionFault::BeforeQueueInsert,
+        RecipeSaveAdmissionFault::AfterQueueInsert,
+        RecipeSaveAdmissionFault::AfterRevisionReservation,
+        RecipeSaveAdmissionFault::AfterLatestReservation,
+        RecipeSaveAdmissionFault::AfterPostActionReservation
+    };
+    for (const auto fault : faults) {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"atomic-queued.jpg";
+        const auto first = runtime.BeginSubmission(source, 1u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 1u, first), SamePath),
+              "initial queued save admission must succeed");
+        fasticc::EditCommitPostAction action;
+        action.kind = fasticc::EditCommitPostActionKind::CloseWindow;
+        Check(runtime.AttachPostActionToLatest(source, 1u, action, 7001u),
+              "S1 post action must be registered before S2 is prepared");
+        fasticc::FailedRecipeSaveSnapshot failed;
+        failed.sourcePath = source;
+        failed.sourceFileIdentity.logicalPathKey = first.sourceKey;
+        runtime.StoreFailedSave(failed);
+        const auto beforeFailure = runtime.FindFailedSave(source, first.sourceKey);
+        Check(beforeFailure && beforeFailure->failureId != 0u,
+              "failed snapshot fixture must have a unique owner ID");
+
+        const auto second = runtime.BeginSubmission(source, 2u);
+        Check(runtime.PendingCount() == 1u && runtime.IsRevisionQueued(source, 1u) &&
+                  first.token->load(std::memory_order_acquire) == first.generation,
+              "preparing S2 must not publish generation or queued revision");
+        fasticc::RecipeSavePostActionRegistration newAction{
+            second.generation, 2u, 7002u, action};
+        bool injected = false;
+        try {
+            runtime.EnqueueLatest(MakeResult(source, 2u, second), SamePath,
+                fault, &newAction);
+        } catch (const std::bad_alloc&) {
+            injected = true;
+        }
+        Check(injected && runtime.PendingCount() == 1u &&
+                  first.token->load(std::memory_order_acquire) == first.generation &&
+                  runtime.IsRevisionQueued(source, 1u),
+              "failed admission must keep S1 queued and its token active");
+        const auto oldState = runtime.RequestSnapshot(first.generation);
+        Check(oldState && oldState->state == RecipeSaveRequestState::Queued &&
+                  !oldState->cancellationRequested,
+              "S1 must remain uncancelled after injected admission failure");
+        Check(runtime.PendingPostActionAuthority(source) == std::optional<std::uint64_t>(7001u),
+              "S1 post action must survive all failed admission stages");
+        const auto stillFailed = runtime.FindFailedSave(source, first.sourceKey);
+        Check(stillFailed && stillFailed->failureId == beforeFailure->failureId,
+              "admission failure cannot erase an existing failed snapshot");
+        Check(runtime.CancelSubmission(source, second.generation, 2u) ==
+                  RecipeSaveCancellationDecision::Cancelled &&
+                  runtime.CancelSubmission(source, second.generation, 2u) ==
+                      RecipeSaveCancellationDecision::NotFound,
+              "S2 rollback is exact and idempotent");
+        Check(first.token->load(std::memory_order_acquire) == first.generation,
+              "S2 rollback must not invalidate S1 shared generation token");
+
+        auto running = runtime.WaitTakeNext();
+        Check(running && running->generation == first.generation &&
+                  runtime.MarkReadyToCommit(source, first.generation, 1u) &&
+                  runtime.TryBeginCommit(source, first.generation, 1u) ==
+                      RecipeSaveCommitDecision::Started,
+              "S1 must remain able to render and acquire physical commit authority");
+        const auto post = runtime.TakePostAction(source, first.generation, 1u);
+        Check(post && post->authority == 7001u &&
+                  post->action.kind == fasticc::EditCommitPostActionKind::CloseWindow,
+              "surviving post action must remain bound to S1");
+        Check(runtime.CompleteCommit(source, first.generation, 1u, true),
+              "S1 physical commit must settle after failed S2");
+        const auto accounted = runtime.AccountCompletion(
+            source, first.generation, 1u, RecipeSaveTerminalKind::Success);
+        const auto duplicate = runtime.AccountCompletion(
+            source, first.generation, 1u, RecipeSaveTerminalKind::Success);
+        Check(accounted.accounted && accounted.remaining == 0u &&
+                  !duplicate.accounted && runtime.PendingCount() == 0u,
+              "S1 completion must decrement exactly once");
+    }
+
+    // Failure while S1 is already rendering must not revoke it.
+    {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"atomic-rendering.jpg";
+        const auto first = runtime.BeginSubmission(source, 10u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 10u, first), SamePath),
+              "rendering test initial enqueue");
+        auto running = runtime.WaitTakeNext();
+        const auto second = runtime.BeginSubmission(source, 11u);
+        bool caught = false;
+        try {
+            runtime.EnqueueLatest(MakeResult(source, 11u, second), SamePath,
+                RecipeSaveAdmissionFault::AfterLatestReservation);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        const auto state = runtime.RequestSnapshot(first.generation);
+        Check(caught && state && state->state == RecipeSaveRequestState::Rendering &&
+                  !state->cancellationRequested,
+              "failed S2 cannot cancel an already rendering S1");
+        Check(runtime.CancelSubmission(source, second.generation, 11u) ==
+                  RecipeSaveCancellationDecision::Cancelled &&
+                  runtime.MarkReadyToCommit(source, first.generation, 10u) &&
+                  runtime.TryBeginCommit(source, first.generation, 10u) ==
+                      RecipeSaveCommitDecision::Started,
+              "rendering S1 retains commit authority after S2 rollback");
+        Check(runtime.CompleteCommit(source, first.generation, 10u, true) &&
+                  runtime.AccountCompletion(source, first.generation, 10u).accounted &&
+                  runtime.PendingCount() == 0u,
+              "rendering S1 must complete normally");
+    }
+
+    // A physical commit that has already started is never rolled back by a
+    // failed or successful newer admission, even when its UI owner is stale.
+    {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"atomic-committing.jpg";
+        const auto first = runtime.BeginSubmission(source, 20u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 20u, first), SamePath),
+              "committing test initial enqueue");
+        auto running = runtime.WaitTakeNext();
+        Check(runtime.MarkReadyToCommit(source, first.generation, 20u) &&
+                  runtime.TryBeginCommit(source, first.generation, 20u) ==
+                      RecipeSaveCommitDecision::Started, "S1 must start committing");
+        const auto rejected = runtime.BeginSubmission(source, 21u);
+        bool caught = false;
+        try {
+            runtime.EnqueueLatest(MakeResult(source, 21u, rejected), SamePath,
+                RecipeSaveAdmissionFault::AfterRevisionReservation);
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        Check(caught && runtime.CancelSubmission(source, rejected.generation, 21u) ==
+                  RecipeSaveCancellationDecision::Cancelled &&
+                  runtime.TryBeginCommit(source, first.generation, 20u) ==
+                      RecipeSaveCommitDecision::AlreadyCommitting,
+              "failed admission must preserve in-progress commit authority");
+        const auto next = runtime.BeginSubmission(source, 22u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 22u, next), SamePath) &&
+                  runtime.PendingCount() == 2u,
+              "successful supersede must retain old committing request and enqueue S2");
+        Check(runtime.RequestCancellation(source, first.generation, 20u) ==
+                  RecipeSaveCancellationDecision::CommitInProgress &&
+                  next.token->load(std::memory_order_acquire) == next.generation,
+              "late cancellation of S1 must not invalidate S2 token");
+        Check(runtime.CompleteCommit(source, first.generation, 20u, true),
+              "committing S1 must physically complete after S2 is admitted");
+        const auto oldDone = runtime.AccountCompletion(
+            source, first.generation, 20u, RecipeSaveTerminalKind::Success);
+        Check(oldDone.accounted && !oldDone.latestForSource && oldDone.remaining == 1u,
+              "old committing completion must not retire newer source ownership");
+        auto nextRunning = runtime.WaitTakeNext();
+        Check(nextRunning && nextRunning->generation == next.generation &&
+                  runtime.MarkReadyToCommit(source, next.generation, 22u) &&
+                  runtime.TryBeginCommit(source, next.generation, 22u) ==
+                      RecipeSaveCommitDecision::Started,
+              "new task must retain valid commit authority");
+        Check(runtime.CompleteCommit(source, next.generation, 22u, true) &&
+                  runtime.AccountCompletion(source, next.generation, 22u).accounted &&
+                  runtime.PendingCount() == 0u &&
+                  !runtime.AccountCompletion(source, first.generation, 20u).accounted,
+              "both commits must account exactly once");
+    }
+
+    // A late rollback/cancellation of S1 must not corrupt S2's shared token.
+    {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"atomic-cancel-stale.jpg";
+        const auto first = runtime.BeginSubmission(source, 30u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 30u, first), SamePath),
+              "stale cancellation fixture initial enqueue");
+        auto oldRunning = runtime.WaitTakeNext();
+        const auto next = runtime.BeginSubmission(source, 31u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 31u, next), SamePath),
+              "newer running supersede must be admitted");
+        Check(runtime.RequestCancellation(source, first.generation, 30u) ==
+                  RecipeSaveCancellationDecision::AlreadyTerminal &&
+                  next.token->load(std::memory_order_acquire) == next.generation,
+              "cancel of obsolete S1 must not invalidate admitted S2");
+        Check(runtime.AccountCompletion(source, first.generation, 30u).accounted,
+              "obsolete rendering task still requires one completion");
+        auto newRunning = runtime.WaitTakeNext();
+        Check(runtime.MarkReadyToCommit(source, next.generation, 31u) &&
+                  runtime.TryBeginCommit(source, next.generation, 31u) ==
+                      RecipeSaveCommitDecision::Started,
+              "newer S2 must remain committable after obsolete S1 cancellation");
+        Check(runtime.CompleteCommit(source, next.generation, 31u, true) &&
+                  runtime.AccountCompletion(source, next.generation, 31u).accounted &&
+                  runtime.PendingCount() == 0u,
+              "newer S2 settles exactly once");
+    }
+}
+
+void CheckPreparationFailureDoesNotMutateOldRequest() {
+    using fasticc::RecipeSavePreparationFault;
+    for (const auto fault : {RecipeSavePreparationFault::BeforeRequestRecord,
+                             RecipeSavePreparationFault::AfterRequestRecord}) {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"record-insert-failure.jpg";
+        const auto first = runtime.BeginSubmission(source, 60u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 60u, first), SamePath),
+              "old save must queue before request-record failure");
+        fasticc::EditCommitPostAction action;
+        action.kind = fasticc::EditCommitPostActionKind::Navigate;
+        Check(runtime.AttachPostActionToLatest(source, 60u, action, 6060u),
+              "old navigate post-action must be registered");
+        bool threw = false;
+        try {
+            runtime.BeginSubmission(source, 61u, first.sourceKey, fault);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        Check(threw && runtime.PendingCount() == 1u &&
+                  runtime.IsRevisionQueued(source, 60u, first.sourceKey) &&
+                  runtime.PendingPostActionAuthority(source, first.sourceKey) ==
+                      std::optional<std::uint64_t>(6060u) &&
+                  first.token->load(std::memory_order_acquire) == first.generation,
+              "request-record allocation failure must preserve old state and token");
+        auto taken = runtime.WaitTakeNext();
+        Check(taken && runtime.MarkReadyToCommit(source, first.generation, 60u) &&
+                  runtime.TryBeginCommit(source, first.generation, 60u) ==
+                      fasticc::RecipeSaveCommitDecision::Started,
+              "old task remains committable after request-record fault");
+        Check(runtime.CompleteCommit(source, first.generation, 60u, true) &&
+                  runtime.AccountCompletion(source, first.generation, 60u).accounted &&
+                  runtime.PendingCount() == 0u,
+              "request-record failure leaves old task exactly once accounted");
+    }
+}
+
+void CheckShutdownDropAndRepeatedCancellation() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"shutdown-atomic.jpg";
+    const auto first = runtime.BeginSubmission(source, 70u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 70u, first), SamePath),
+          "shutdown test must queue first request");
+    const auto prepared = runtime.BeginSubmission(source, 71u);
+    Check(runtime.CancelGenerationsAndDropQueued() == 1u &&
+              runtime.CancelGenerationsAndDropQueued() == 0u &&
+              runtime.PendingCount() == 0u,
+          "shutdown must atomically drop queue once and remain idempotent");
+    Check(!runtime.RequestSnapshot(first.generation) &&
+              !runtime.RequestSnapshot(prepared.generation) &&
+              !runtime.HasQueuedSource(source),
+          "shutdown must also retire unpublished source reservations");
+    Check(!runtime.AccountCompletion(source, first.generation, 70u).accounted &&
+              runtime.CancelSubmission(source, prepared.generation, 71u) ==
+                  fasticc::RecipeSaveCancellationDecision::NotFound,
+          "late terminal and cancelled reservation cannot decrement twice");
+}
+
+void CheckUnpublishedCompletionCannotAccountAdmittedTask() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"unpublished-terminal.jpg";
+    const auto first = runtime.BeginSubmission(source, 80u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 80u, first), SamePath),
+          "initial save must be admitted");
+    const auto reserved = runtime.BeginSubmission(source, 81u);
+    Check(!runtime.AccountCompletion(source, reserved.generation, 81u).accounted &&
+              !runtime.RecordUndeliveredCompletion(source, reserved.generation, 81u) &&
+              runtime.PendingCount() == 1u,
+          "unpublished S2 cannot consume S1 count or publish completion");
+    Check(runtime.CancelSubmission(source, reserved.generation, 81u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled,
+          "stray completion cannot block S2 rollback");
+    auto next = runtime.WaitTakeNext();
+    Check(next && runtime.MarkReadyToCommit(source, first.generation, 80u) &&
+              runtime.TryBeginCommit(source, first.generation, 80u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 retains commit authority after stray S2 terminal event");
+    Check(runtime.CompleteCommit(source, first.generation, 80u, true) &&
+              runtime.AccountCompletion(source, first.generation, 80u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S1 must settle exactly once");
+}
+
+void CheckUnpublishedWorkerEventsDoNotPoisonReservation() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"unpublished-worker-event.jpg";
+    const auto first = runtime.BeginSubmission(source, 90u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 90u, first), SamePath),
+          "S1 must be admitted before S2 premature worker events");
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::CloseWindow;
+    Check(runtime.AttachPostActionToLatest(source, 90u, action, 9090u),
+          "S1 post action must be registered");
+
+    const auto prepared = runtime.BeginSubmission(source, 91u);
+    Check(!runtime.MarkReadyToCommit(source, prepared.generation, 91u),
+          "unpublished S2 must not enter ready-to-commit");
+    auto premature = MakeResult(source, 91u, prepared);
+    Check(!runtime.RecordUndeliveredResult(premature) && premature,
+          "unpublished S2 must reject undelivered completion without consuming payload");
+    const auto snapshot = runtime.RequestSnapshot(prepared.generation);
+    Check(snapshot && snapshot->state == fasticc::RecipeSaveRequestState::Queued &&
+              !snapshot->cancellationRequested &&
+              runtime.PendingCount() == 1u &&
+              runtime.PendingPostActionAuthority(source) == 9090u &&
+              first.token->load(std::memory_order_acquire) == first.generation,
+          "premature worker events must not poison S2 or alter S1 authority");
+    Check(runtime.CancelSubmission(source, prepared.generation, 91u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled &&
+              !runtime.RequestSnapshot(prepared.generation),
+          "unpublished S2 remains cancellable with no stranded request");
+    auto old = runtime.WaitTakeNext();
+    Check(old && runtime.MarkReadyToCommit(source, first.generation, 90u) &&
+              runtime.TryBeginCommit(source, first.generation, 90u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 remains committable after rejected premature S2 completion");
+    Check(runtime.CompleteCommit(source, first.generation, 90u, true) &&
+              runtime.AccountCompletion(source, first.generation, 90u).accounted &&
+              !runtime.AccountCompletion(source, first.generation, 90u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S1 completes and accounts exactly once");
+}
+
+void CheckLateReadyCannotRegressCommitting() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"late-ready-committing.jpg";
+    const auto first = runtime.BeginSubmission(source, 100u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 100u, first), SamePath),
+          "S1 must enter the queue");
+    auto running = runtime.WaitTakeNext();
+    Check(running && runtime.MarkReadyToCommit(source, first.generation, 100u) &&
+              runtime.TryBeginCommit(source, first.generation, 100u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 must acquire irreversible commit ownership");
+
+    const auto second = runtime.BeginSubmission(source, 101u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 101u, second), SamePath),
+          "S2 must publish a newer same-source generation");
+    Check(!runtime.MarkReadyToCommit(source, first.generation, 100u),
+          "a late S1 ready event must not restart a committing request");
+    const auto snapshot = runtime.RequestSnapshot(first.generation);
+    Check(snapshot && snapshot->state == fasticc::RecipeSaveRequestState::Committing,
+          "late ready must never regress Committing to Cancelled");
+    Check(runtime.CompleteCommit(source, first.generation, 100u, true),
+          "S1 physical transaction must remain settleable after supersession");
+    const auto firstAccounted = runtime.AccountCompletion(
+        source, first.generation, 100u, fasticc::RecipeSaveTerminalKind::Success);
+    Check(firstAccounted.accounted && firstAccounted.remaining == 1u &&
+              !runtime.AccountCompletion(source, first.generation, 100u).accounted,
+          "superseded committing S1 must account exactly once");
+    auto next = runtime.WaitTakeNext();
+    Check(next && next->generation == second.generation &&
+              runtime.MarkReadyToCommit(source, second.generation, 101u) &&
+              runtime.TryBeginCommit(source, second.generation, 101u) ==
+                  fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, second.generation, 101u, true) &&
+              runtime.AccountCompletion(source, second.generation, 101u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S2 must remain independently settleable");
+}
+
+void CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"detached-failed-history.jpg";
+    // S2 is merely preparing when a detached older Session's failure
+    // reaches its owner. The failure snapshot has an independent authority.
+    const auto second = runtime.BeginSubmission(source, 44u);
+    fasticc::FailedRecipeSaveSnapshot detached;
+    detached.sourcePath = source;
+    detached.sourceFileIdentity.valid = true;
+    detached.sourceFileIdentity.logicalPathKey = second.sourceKey;
+    detached.editSessionSave = true;
+    detached.sessionRevision = 43u;
+    detached.saveSettings.quickJpegQuality = 71;
+    detached.hasSaveSettings = true;
+    runtime.StoreFailedSave(detached);
+    const auto failure = runtime.FindFailedSave(source, second.sourceKey);
+    Check(failure && failure->failureId != 0u &&
+              failure->sessionRevision == 43u,
+          "independent failed Session must retain an exact failure owner");
+
+    Check(runtime.EnqueueLatest(MakeResult(source, 44u, second), SamePath),
+          "ordinary new Session may publish while older failure is retained");
+    const auto retainedAfterAdmission = runtime.FindFailedSave(source, second.sourceKey);
+    Check(retainedAfterAdmission &&
+              retainedAfterAdmission->failureId == failure->failureId &&
+              retainedAfterAdmission->saveSettings.quickJpegQuality == 71 &&
+              runtime.PendingCount() == 1u,
+          "normal admission cannot discard an independent failed edit history");
+
+    auto inFlight = runtime.WaitTakeNext();
+    Check(inFlight && runtime.MarkReadyToCommit(source, second.generation, 44u) &&
+              runtime.TryBeginCommit(source, second.generation, 44u) ==
+                  fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, second.generation, 44u, true),
+          "new Session's independent physical commit must complete");
+    const auto accounting = runtime.AccountCompletion(
+        source, second.generation, 44u, fasticc::RecipeSaveTerminalKind::Success);
+    Check(accounting.accounted && accounting.remaining == 0u &&
+              !runtime.AccountCompletion(source, second.generation, 44u).accounted,
+          "normal Session completes exactly once without affecting failure owner");
+    const auto retainedAfterCommit = runtime.FindFailedSave(source, second.sourceKey);
+    Check(retainedAfterCommit && retainedAfterCommit->failureId == failure->failureId,
+          "committing another Session cannot imply detached history recovery");
+    runtime.EraseFailedSaveIfId(source, second.sourceKey, failure->failureId + 1u);
+    Check(runtime.FindFailedSave(source, second.sourceKey).has_value(),
+          "an unrelated failure authority cannot erase detached recovery data");
+    runtime.EraseFailedSaveIfId(source, second.sourceKey, failure->failureId);
+    Check(!runtime.HasFailedSaves(),
+          "only the exact retained failure owner can explicitly retire history");
+}
+
+void CheckTerminalRecordAdmissionFailureKeepsWorkerState() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"terminal-queue-fault.jpg";
+    const auto authority = runtime.BeginSubmission(source, 122u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 122u, authority), SamePath),
+          "completion fault fixture must publish a normal save");
+    auto running = runtime.WaitTakeNext();
+    Check(running && runtime.MarkReadyToCommit(source, authority.generation, 122u),
+          "worker must enter ReadyToCommit before terminal fault injection");
+
+    Check(!runtime.RecordUndeliveredCompletion(
+              source, authority.generation, 122u,
+              fasticc::RecipeSaveTerminalKind::Undelivered,
+              fasticc::RecipeSaveTerminalFault::BeforeQueueInsert),
+          "terminal allocation failure must reject the terminal record");
+    const auto ready = runtime.RequestSnapshot(authority.generation);
+    Check(ready && ready->state == fasticc::RecipeSaveRequestState::ReadyToCommit &&
+              !ready->cancellationRequested && !runtime.HasTerminalRecords() &&
+              runtime.PendingCount() == 1u,
+          "failed terminal publication cannot poison request state or accounting");
+
+    Check(runtime.TryBeginCommit(source, authority.generation, 122u) ==
+              fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, authority.generation, 122u, true),
+          "worker must still commit after rejected terminal publication");
+    Check(runtime.RecordUndeliveredCompletion(
+              source, authority.generation, 122u) &&
+              !runtime.RecordUndeliveredCompletion(
+                  source, authority.generation, 122u),
+          "successful terminal publication must reject duplicate records");
+    const auto records = runtime.TakeTerminalRecords();
+    Check(records.size() == 1u && !runtime.HasTerminalRecords(),
+          "one terminal record is delivered to the owner");
+    const auto completion = runtime.AccountTerminalRecord(records.front());
+    Check(completion.accounted && completion.remaining == 0u &&
+              !runtime.AccountTerminalRecord(records.front()).accounted &&
+              runtime.PendingCount() == 0u,
+          "terminal completion accounts exactly once after injected allocation failure");
+}
+
 int main() {
+    CheckTerminalRecordAdmissionFailureKeepsWorkerState();
+    CheckOrdinaryAdmissionPreservesUnrelatedFailureHistory();
     fasticc::RecipeSaveRuntime runtime;
 
+    CheckLateReadyCannotRegressCommitting();
+    CheckUnpublishedWorkerEventsDoNotPoisonReservation();
+    CheckUnpublishedCompletionCannotAccountAdmittedTask();
+    CheckPreparationFailureDoesNotMutateOldRequest();
+    CheckShutdownDropAndRepeatedCancellation();
+    CheckOrdinaryAdmissionAtomicity();
     CheckCommitCancellationWins();
     CheckCommitWinsCancellationCompletes();
     CheckUndeliveredResultPayload();
@@ -634,8 +1209,10 @@ int main() {
     const auto firstAuthority = runtime.BeginSubmission(L"a.jpg", 1u);
     Check(firstAuthority.generation > 0u && firstAuthority.token,
           "submission must receive a generation token");
-    Check(runtime.IsRevisionQueued(L"a.jpg", 1u), "queued revision must be tracked");
+    Check(!runtime.IsRevisionQueued(L"a.jpg", 1u),
+          "pre-enqueue reservation must not publish queued revision");
     runtime.EnqueueLatest(MakeResult(L"a.jpg", 1u, firstAuthority), SamePath);
+    Check(runtime.IsRevisionQueued(L"a.jpg", 1u), "admitted revision must be tracked");
     Check(runtime.PendingCount() == 1u, "first queued save must increment pending count");
 
     fasticc::EditCommitPostAction openAfterSave;
@@ -689,20 +1266,191 @@ int main() {
             supersedeRuntime.PendingPostActionAuthority(L"supersede.jpg");
         Check(pendingAuthority && *pendingAuthority == 901u,
               "runtime must expose exact same-source post-action authority");
-        supersedeRuntime.BeginSubmission(L"supersede.jpg", 2u);
+        const auto second = supersedeRuntime.BeginSubmission(L"supersede.jpg", 2u);
+        Check(supersedeRuntime.PendingPostActionAuthority(L"supersede.jpg") == pendingAuthority,
+              "pre-enqueue reservation must preserve old post-action registration");
+        Check(supersedeRuntime.EnqueueLatest(
+                  MakeResult(L"supersede.jpg", 2u, second), SamePath),
+              "new same-source admission must succeed");
         Check(!supersedeRuntime.PendingPostActionAuthority(L"supersede.jpg"),
-              "new same-source submission must erase old post-action registration");
+              "successful same-source admission retires the old post action");
     }
 
     fasticc::FailedRecipeSaveSnapshot failure;
     failure.sourcePath = L"failed.jpg";
+    failure.editSessionSave = true;
+    failure.overwriteRequested = true;
+    failure.editSessionState.crop.quarterTurns = 1;
     runtime.StoreFailedSave(failure);
     Check(runtime.HasFailedSaves() && runtime.FailedSaveCount() == 1u,
           "failed save snapshot must be runtime-owned");
+    const auto foundFailed = runtime.FindFailedSave(L"failed.jpg");
+    Check(foundFailed.has_value() && foundFailed->editSessionSave &&
+              foundFailed->editSessionState.crop.quarterTurns == 1,
+          "FindFailedSave must expose detached EditSession failure metadata");
     Check(runtime.FailedSaveSnapshots().size() == 1u,
           "failed save snapshots must be readable without exposing the map");
     runtime.EraseFailedSave(L"failed.jpg");
-    Check(!runtime.HasFailedSaves(), "failed save erase must update runtime state");
+    Check(!runtime.HasFailedSaves() && !runtime.FindFailedSave(L"failed.jpg").has_value(),
+          "failed save erase must update runtime state");
+
+    {
+        fasticc::RecipeSaveRuntime previewRuntime;
+        const auto authority = previewRuntime.BeginSubmission(L"pending-preview.jpg", 99u);
+        auto pending = MakeResult(L"pending-preview.jpg", 99u, authority);
+        const auto makeIdentity = [](DWORD volume, std::uint64_t index) {
+            fasticc::FileIdentityRecord id{};
+            id.valid = true;
+            id.volumeSerialNumber = volume;
+            id.hasStableFileId = true;
+            id.fileIndex = index;
+            id.fileSize = 1024u;
+            id.hasChangeTime = true;
+            id.changeTime = 1000;
+            return id;
+        };
+        pending->sourceFileIdentity = makeIdentity(101u, 202u);
+        auto preview = std::make_shared<fasticc::DecodedImage>();
+        preview->width = 16u;
+        preview->height = 12u;
+        pending->pendingPreview = preview;
+        Check(previewRuntime.EnqueueLatest(std::move(pending), SamePath),
+              "pending preview test must enqueue");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(101u, 202u)) == preview,
+              "PendingPreviewForSource must return exact pending preview for matching identity");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", fasticc::FileIdentityRecord{}) == nullptr,
+              "PendingPreviewForSource must fail-closed on invalid current identity");
+        auto unstableIdentity = makeIdentity(101u, 202u);
+        unstableIdentity.hasStableFileId = false;
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", unstableIdentity) == nullptr,
+              "PendingPreviewForSource must fail-closed when stable file id is missing");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(999u, 202u)) == nullptr,
+              "PendingPreviewForSource must reject mismatched file identity");
+        previewRuntime.CancelSubmission(L"pending-preview.jpg", authority.generation, 99u);
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", makeIdentity(101u, 202u)) == nullptr,
+              "PendingPreviewForSource must reject cancelled request");
+    }
+
+    // A failed retry admission must not publish a new generation token or
+    // cancel an older queued request for the same logical source.  Successful
+    // admission performs the token switch and queue replacement together.
+    {
+        fasticc::RecipeSaveRuntime admission;
+        const auto oldAuthority = admission.BeginSubmission(L"retry-owned.jpg", 17u);
+        Check(admission.EnqueueLatest(
+                  MakeResult(L"retry-owned.jpg", 17u, oldAuthority), SamePath),
+              "older request must be enqueued before retry admission test");
+        fasticc::EditCommitPostAction oldPostAction;
+        oldPostAction.kind = fasticc::EditCommitPostActionKind::Navigate;
+        Check(admission.AttachPostActionToLatest(
+                  L"retry-owned.jpg", 17u, oldPostAction, 1700u),
+              "S1 retains a post action while retry admission is prepared");
+        fasticc::FailedRecipeSaveSnapshot failed;
+        failed.sourcePath = L"retry-owned.jpg";
+        failed.sourceFileIdentity.valid = true;
+        failed.sourceFileIdentity.logicalPathKey = oldAuthority.sourceKey;
+        failed.sessionRevision = 18u;
+        failed.editSessionSave = true;
+        admission.StoreFailedSave(failed);
+        const auto retained = admission.FindFailedSave(
+            L"retry-owned.jpg", oldAuthority.sourceKey);
+        Check(retained.has_value() && retained->failureId != 0u,
+              "retained retry fixture must have generation-independent failure ID");
+        const auto previousToken = oldAuthority.token->load(std::memory_order_acquire);
+        auto stale = *retained;
+        stale.failureId += 1u;
+        Check(!admission.EnqueueFailedSessionRetry(
+                  stale, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "stale retry must fail before generation publication");
+        Check(oldAuthority.token->load(std::memory_order_acquire) == previousToken &&
+                  admission.PendingCount() == 1u &&
+                  admission.HasFailedSaves(),
+              "rejected retry retains old queue, token, and failure record");
+        // A zero ID must not be treated as wildcard authority for the
+        // current source's failure record, even when its other fields match.
+        auto untracked = *retained;
+        untracked.failureId = 0u;
+        Check(!admission.EnqueueFailedSessionRetry(
+                  untracked, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "retry without a tracked failureId cannot consume retained snapshot");
+        const auto stillRetained = admission.FindFailedSave(
+            L"retry-owned.jpg", oldAuthority.sourceKey);
+        Check(stillRetained && stillRetained->failureId == retained->failureId &&
+                  admission.PendingCount() == 1u &&
+                  oldAuthority.token->load(std::memory_order_acquire) == previousToken,
+              "untracked retry preserves S1 and the exact existing failure record");
+        for (auto fault : {
+                fasticc::RecipeSaveAdmissionFault::BeforeQueueInsert,
+                fasticc::RecipeSaveAdmissionFault::AfterQueueInsert,
+                fasticc::RecipeSaveAdmissionFault::AfterRevisionReservation,
+                fasticc::RecipeSaveAdmissionFault::AfterLatestReservation}) {
+            bool injected = false;
+            try {
+                admission.EnqueueFailedSessionRetry(
+                    *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
+                    SamePath, nullptr, fault);
+            } catch (const std::bad_alloc&) {
+                injected = true;
+            }
+            const auto preserved = admission.FindFailedSave(
+                L"retry-owned.jpg", oldAuthority.sourceKey);
+            Check(injected && preserved &&
+                      preserved->failureId == retained->failureId &&
+                      admission.PendingCount() == 1u &&
+                      admission.PendingPostActionAuthority(L"retry-owned.jpg") == 1700u &&
+                      oldAuthority.token->load(std::memory_order_acquire) == previousToken,
+                  "retry allocation fault preserves old request, post action, token and failure");
+        }
+        fasticc::RecipeSaveSubmissionAuthority newAuthority;
+        Check(admission.EnqueueFailedSessionRetry(
+                  *retained, std::make_unique<fasticc::RecipeSaveAsyncResult>(),
+                  SamePath, &newAuthority),
+              "valid retry must atomically replace old queued request");
+        Check(newAuthority.generation != oldAuthority.generation &&
+                  oldAuthority.token->load(std::memory_order_acquire) == newAuthority.generation &&
+                  admission.PendingCount() == 1u && !admission.HasFailedSaves() &&
+                  !admission.PendingPostActionAuthority(L"retry-owned.jpg"),
+              "successful retry publishes new token and retires old queue/action once");
+        const auto taken = admission.WaitTakeNext();
+        Check(taken && taken->generation == newAuthority.generation &&
+                  taken->recipeRevision == 18u,
+              "the replacement retry is the only remaining queue item");
+    }
+
+    // The same retry owner handles legacy EditRecipe failures, but only
+    // detached DocumentSession saves may expose a pending edited preview.
+    {
+        fasticc::RecipeSaveRuntime legacyRetry;
+        fasticc::FailedRecipeSaveSnapshot failed;
+        failed.sourcePath = L"legacy-retry.jpg";
+        failed.sourceFileIdentity.valid = true;
+        failed.sourceFileIdentity.hasStableFileId = true;
+        failed.sourceFileIdentity.volumeSerialNumber = 31u;
+        failed.sourceFileIdentity.fileIndex = 77u;
+        failed.sessionRevision = 8u;
+        failed.recipe.revision = 8u;
+        failed.saveSettings.quickJpegQuality = 76;
+        failed.hasSaveSettings = true;
+        failed.undoPreview = std::make_shared<fasticc::DecodedImage>();
+        legacyRetry.StoreFailedSave(failed);
+        const auto snapshot = legacyRetry.FindFailedSave(L"legacy-retry.jpg");
+        Check(snapshot && snapshot->failureId != 0u,
+              "legacy retry failure retains a tracked failure ID");
+        Check(legacyRetry.EnqueueFailedSessionRetry(
+                  *snapshot, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "legacy retry must share the atomic handoff path");
+        const auto task = legacyRetry.WaitTakeNext();
+        Check(task && !task->editSessionSave && task->recipeRevision == 8u &&
+                  task->saveSettings.quickJpegQuality == 76 &&
+                  task->pendingPreview == nullptr &&
+                  !legacyRetry.HasFailedSaves(),
+              "legacy retry preserves frozen recipe settings without exposing stale undo preview");
+    }
 
     const auto queuedA = runtime.BeginSubmission(L"b.jpg", 10u);
     const auto queuedB = runtime.BeginSubmission(L"c.jpg", 11u);

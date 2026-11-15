@@ -1,6 +1,7 @@
 #include "../../src/viewport_geometry.h"
 #include "../../src/raster_viewport_geometry.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
@@ -162,6 +163,85 @@ void TestVerifiedRasterSourceGeometry() {
     CHECK(Nearly(previewGeometry.destination.bottom, decodedGeometry.destination.bottom));
 }
 
+void TestWheelZoomPerAxisCenteringAndAnchorRecalc() {
+    const fasticc::RectF viewport{0.0f, 0.0f, 1000.0f, 800.0f};
+    const float centerX = 500.0f;
+    const float centerY = 400.0f;
+
+    // 1. Wide image: X overflows (1600 > 1000), Y does not overflow (320 <= 800).
+    {
+        const fasticc::SizeF wideImage{2000.0f, 400.0f};
+        const float scale = 0.8f;
+        const fasticc::PointF anchorScreen{820.0f, 260.0f};
+        const fasticc::PointF anchorImage{1850.0f, 90.0f};
+        const auto stepped = fasticc::StepWheelZoomPanAndAnchor(
+            viewport, wideImage, scale, anchorScreen, anchorImage, {500.0f, 400.0f});
+        // Y is <= viewportHeight even with unlocked overscroll allowance: must stay centered.
+        CHECK(Nearly(stepped.maxPan.y, 0.0f));
+        CHECK(Nearly(stepped.pan.y, 0.0f));
+        CHECK(stepped.clampedY);
+        const float expectedAnchorY = std::clamp(
+            wideImage.height * 0.5f + (anchorScreen.y - centerY - stepped.pan.y) / scale,
+            0.0f, wideImage.height);
+        CHECK(Nearly(stepped.anchorImage.y, expectedAnchorY));
+    }
+
+    // 2. Tall image: Y overflows (1600 > 800), X does not overflow (320 <= 1000).
+    {
+        const fasticc::SizeF tallImage{400.0f, 2000.0f};
+        const float scale = 0.8f;
+        const fasticc::PointF anchorScreen{310.0f, 680.0f};
+        const fasticc::PointF anchorImage{80.0f, 1750.0f};
+        const auto stepped = fasticc::StepWheelZoomPanAndAnchor(
+            viewport, tallImage, scale, anchorScreen, anchorImage);
+        CHECK(Nearly(stepped.maxPan.x, 0.0f));
+        CHECK(Nearly(stepped.pan.x, 0.0f));
+        CHECK(stepped.clampedX);
+        const float expectedAnchorX = std::clamp(
+            tallImage.width * 0.5f + (anchorScreen.x - centerX - stepped.pan.x) / scale,
+            0.0f, tallImage.width);
+        CHECK(Nearly(stepped.anchorImage.x, expectedAnchorX));
+        CHECK(Nearly(stepped.maxPan.y, 400.0f));
+        CHECK(stepped.pan.y >= -400.0f && stepped.pan.y <= 400.0f);
+    }
+
+    // 3. Dual-axis overflow with edge clamping and inverse anchor recalculation.
+    {
+        const fasticc::SizeF image{1000.0f, 800.0f};
+        const float scale = 1.5f;  // scaled: 1500 x 1200 -> maxPan = (250, 200)
+        const fasticc::PointF anchorScreen{950.0f, 760.0f};
+        const fasticc::PointF anchorImage{990.0f, 790.0f};
+        const auto stepped = fasticc::StepWheelZoomPanAndAnchor(
+            viewport, image, scale, anchorScreen, anchorImage);
+        CHECK(Nearly(stepped.maxPan.x, 250.0f));
+        CHECK(Nearly(stepped.maxPan.y, 200.0f));
+        CHECK(stepped.clampedX && Nearly(stepped.pan.x, -250.0f));
+        CHECK(stepped.clampedY && Nearly(stepped.pan.y, -200.0f));
+        const float expectedX = image.width * 0.5f + (anchorScreen.x - centerX - stepped.pan.x) / scale;
+        const float expectedY = image.height * 0.5f + (anchorScreen.y - centerY - stepped.pan.y) / scale;
+        CHECK(Nearly(stepped.anchorImage.x, expectedX));
+        CHECK(Nearly(stepped.anchorImage.y, expectedY));
+
+        // Re-stepping at the same scale with the recalculated anchor produces the exact clamped pan without drift.
+        const auto restepped = fasticc::StepWheelZoomPanAndAnchor(
+            viewport, image, scale, anchorScreen, stepped.anchorImage);
+        CHECK(!restepped.clampedX && !restepped.clampedY);
+        CHECK(Nearly(restepped.pan.x, stepped.pan.x));
+        CHECK(Nearly(restepped.pan.y, stepped.pan.y));
+    }
+}
+
+void TestWheelZoomGroupReanchorThreshold() {
+    const fasticc::PointF origin{400.0f, 300.0f};
+    // At 100% DPI (uiScale = 1.0), 10 DIP == 10 px.
+    CHECK(fasticc::ShouldReuseWheelZoomGroupAnchor(origin, {406.0f, 308.0f}, 1.0f));   // dist = 10.0 <= 10
+    CHECK(!fasticc::ShouldReuseWheelZoomGroupAnchor(origin, {407.0f, 308.0f}, 1.0f));  // dist > 10
+
+    // At 150% DPI (uiScale = 1.5), 10 DIP == 15 px.
+    CHECK(fasticc::ShouldReuseWheelZoomGroupAnchor(origin, {409.0f, 312.0f}, 1.5f));   // dist = 15.0 <= 15
+    CHECK(!fasticc::ShouldReuseWheelZoomGroupAnchor(origin, {410.0f, 312.0f}, 1.5f));  // dist > 15
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +251,8 @@ int main() {
     TestDpiAndMissingBitmap();
     TestPdfSearchPanelFitSpace();
     TestVerifiedRasterSourceGeometry();
+    TestWheelZoomPerAxisCenteringAndAnchorRecalc();
+    TestWheelZoomGroupReanchorThreshold();
     if (failures != 0) {
         std::fprintf(stderr, "%d viewport geometry checks failed\n", failures);
         return 1;

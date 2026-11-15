@@ -1,4 +1,5 @@
 #include "split_detector.h"
+#include "split_session.h"
 #ifdef FASTICC_HAVE_OPENCV
 #include <opencv2/imgproc.hpp>
 #endif
@@ -494,26 +495,26 @@ SplitDetectionResult BuildForcedGrid(
     int rows,
     int cols) {
     SplitDetectionResult result;
-    result.kind = SplitLayoutKind::Grid;
-    result.rows = std::clamp(rows, 1, 8);
-    result.cols = std::clamp(cols, 1, 8);
+    const int clampedRows = std::clamp(rows, 1, 8);
+    const int clampedCols = std::clamp(cols, 1, 8);
     result.sourceWidth = source.width;
     result.sourceHeight = source.height;
     // Grid dimensions are a manual layout contract. Put guides exactly at the
     // requested divisions and defer pixel-aware refinement until export.
-    for (int k = 1; k < result.rows; ++k) {
+    for (int k = 1; k < clampedRows; ++k) {
         const int coordinate = static_cast<int>(
-            static_cast<std::uint64_t>(source.height) * k / result.rows);
+            static_cast<std::uint64_t>(source.height) * k / clampedRows);
         result.boundaries.push_back({SplitOrientation::Horizontal,
             SplitBoundaryType::DirectCut, coordinate, coordinate});
     }
-    for (int k = 1; k < result.cols; ++k) {
+    for (int k = 1; k < clampedCols; ++k) {
         const int coordinate = static_cast<int>(
-            static_cast<std::uint64_t>(source.width) * k / result.cols);
+            static_cast<std::uint64_t>(source.width) * k / clampedCols);
         result.boundaries.push_back({SplitOrientation::Vertical,
             SplitBoundaryType::DirectCut, coordinate, coordinate});
     }
     result.confidence = 1.0f;
+    NormalizeSplitDetectionResult(result);
     return result;
 }
 
@@ -804,6 +805,7 @@ SplitDetectionResult BuildLong(
         std::max(1.0f, static_cast<float>(longAnalysis.width)) / 3.0f, 0.0f, 1.0f);
     result.confidence = std::clamp(0.35f + aspectEvidence * 0.35f +
         std::min(0.30f, static_cast<float>(chosen.size()) * 0.08f), 0.0f, 1.0f);
+    NormalizeSplitDetectionResult(result, result.kind);
     return result;
 }
 
@@ -933,12 +935,18 @@ SplitDetectionResult DetectForcedGridSplit(const SplitImageView& image, int rows
     SplitDetectionResult empty;
     empty.sourceWidth = image.width;
     empty.sourceHeight = image.height;
+    empty.rows = 1;
+    empty.cols = 1;
+    empty.kind = ResolveSplitLayoutKind(1, 1, image.width, image.height);
     if (!image.Valid() || rows < 1 || cols < 1) return empty;
     return BuildForcedGrid(image, MakeAnalysisImage(image), rows, cols);
 }
 
 SplitDetectionResult DetectLongImageSplit(const SplitImageView& image) {
     SplitDetectionResult empty;
+    empty.kind = SplitLayoutKind::LongImage;
+    empty.rows = 1;
+    empty.cols = 1;
     empty.sourceWidth = image.width;
     empty.sourceHeight = image.height;
     if (!image.Valid()) return empty;
@@ -948,6 +956,8 @@ SplitDetectionResult DetectLongImageSplit(const SplitImageView& image) {
 SplitDetectionResult DetectWideImageSplit(const SplitImageView& image) {
     SplitDetectionResult empty;
     empty.kind = SplitLayoutKind::WideImage;
+    empty.rows = 1;
+    empty.cols = 1;
     empty.sourceWidth = image.width;
     empty.sourceHeight = image.height;
     if (!image.Valid()) return empty;
@@ -1000,6 +1010,9 @@ SplitDetectionResult DetectSplitLayout(const SplitImageView& image) {
     SplitDetectionResult empty;
     empty.sourceWidth = image.width;
     empty.sourceHeight = image.height;
+    empty.rows = 1;
+    empty.cols = 1;
+    empty.kind = ResolveSplitLayoutKind(1, 1, image.width, image.height);
     if (!image.Valid()) return empty;
     const AnalysisImage analysis = MakeAnalysisImage(image);
 

@@ -1188,11 +1188,12 @@
             static_cast<int>(std::size(compressionCopyText)));
         if (compressionCancelButton_) GetWindowTextW(compressionCancelButton_, compressionCancelText,
             static_cast<int>(std::size(compressionCancelText)));
-        check(std::wstring(compressionSaveText) == L"保存" &&
+        check(std::wstring(compressionSaveText) == L"保存新文件" &&
             std::wstring(compressionCopyText) == L"创建副本" &&
             std::wstring(compressionCancelText) == L"取消" &&
             GetDlgCtrlID(compressionSaveButton_) == static_cast<int>(kButtonCompressionSave) &&
-            GetDlgCtrlID(compressionCopyButton_) == static_cast<int>(kButtonCompressionCopy),
+            GetDlgCtrlID(compressionCopyButton_) == static_cast<int>(kButtonCompressionCopy) &&
+            GetDlgCtrlID(compressionCancelButton_) == static_cast<int>(kButtonCompressionCancel),
             L"compression comparison exposes distinct Save, Create Copy and Cancel commands");
         const auto sentinel = [](const std::wstring& path) {
             HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
@@ -1223,14 +1224,17 @@
             realJpeg, rotationJpeg, realJpegIdentity);
         check(rotationCopy.committed, L"real JPEG rotation fixture uses protected copy");
         if (rotationCopy.committed) {
-            const auto savedFiles = files_;
-            const auto savedIndex = currentIndex_;
-            files_ = {rotationJpeg}; currentIndex_ = 0u;
-            check(RotateCurrentJpegLosslessly(true, &rotationCopy.committedIdentity) &&
+            FileIdentityRecord publishedRotationIdentity{};
+            std::wstring rotationCommitError;
+            const auto rotationOutcome = TryStageAndCommitLosslessJpegRotation(
+                realJpeg, rotationJpeg, true, *source, 1, false, wicFactory_,
+                &rotationCopy.committedIdentity, []() { return false; },
+                []() { return true; }, &publishedRotationIdentity, &rotationCommitError);
+            check(rotationOutcome == LosslessJpegStageResult::Committed &&
+                publishedRotationIdentity.valid &&
                 VerifySavedImageFile(rotationJpeg, source->height, source->width, false,
-                    &GUID_ContainerFormatJpeg, wicFactory_),
-                L"actual JPEG rotation wrapper publishes creator-bound GDI stream with preserved times");
-            files_ = savedFiles; currentIndex_ = savedIndex;
+                    &GUID_ContainerFormatJpeg, wicFactory_, true),
+                L"worker JPEG rotation stages and publishes through a verified file transaction");
         }
         std::wstring error;
         const auto collision = (root / L"encode-collision.png").wstring();
@@ -6045,7 +6049,8 @@
             const int windowHeight = windowRect.bottom - windowRect.top;
             UINT dpi = GetDpiForWindow(edit);
             if (dpi == 0u) dpi = 96u;
-            const int frameTop = std::max(1, GetSystemMetricsForDpi(SM_CYBORDER, dpi));
+            const int frameTop = fasticc::CenteredEditFrameThicknessPx(
+                dpi, GetFocus() == edit, fasticc::GetCenteredEditFocusedFrameDip(edit));
             const int frameBottom = frameTop;
             const int topPaddingHeight = clientTop - frameTop;
             const int bottomPaddingStart = clientTop + clientHeight;
@@ -6058,7 +6063,9 @@
                     samples.border != RGB(255, 255, 255) &&
                     GetPixel(dc, windowWidth / 2, windowHeight - 1) == samples.border &&
                     GetPixel(dc, 0, windowHeight / 2) == samples.border &&
-                    GetPixel(dc, windowWidth - 1, windowHeight / 2) == samples.border;
+                    GetPixel(dc, windowWidth - 1, windowHeight / 2) == samples.border &&
+                    GetPixel(dc, windowWidth / 2, std::max(0, frameTop - 1)) == samples.border &&
+                    GetPixel(dc, std::max(0, frameTop - 1), windowHeight / 2) == samples.border;
                 if (topPaddingHeight > 0) {
                     samples.topPadding = GetPixel(dc, windowWidth / 2,
                         frameTop + topPaddingHeight / 2);
@@ -6162,9 +6169,10 @@
             L"returning focus without pointer movement cannot resurrect old hover Delete");
         SyncSplitControlsAfterSessionChange(true);
         SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
         SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
         check(ReadSplitDimension(splitRowsEdit_) == 3 && splitSession_.Detection().rows == 2,
-            L"numeric focus selects existing value and edits a draft");
+            L"selecting existing value and typing edits a draft");
         check(GetFocus() == splitRowsEdit_, L"EN_CHANGE preserves native numeric focus");
         const auto focusedRows = editPaintSamples(splitRowsEdit_);
         const auto idleCols = editPaintSamples(splitColsEdit_);
@@ -6194,6 +6202,7 @@
         check(IsSplitMode() && ReadSplitDimension(splitRowsEdit_) == 2 && !splitControlEditPending_,
             L"field Escape restores draft and stays in Split");
         SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
         SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
         SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
         check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
@@ -6201,6 +6210,137 @@
         SendMessageW(hwnd_, WM_NULL, 0, 0);
         check(!splitPreparing_ && splitSession_.Detection().rows == 3 && !splitSession_.HasSelectedBoundary(),
             L"redetection commits draft and clears selection");
+
+        // F-27 & F-28 production checks: single-axis forced redetection, axis deletion
+        // transition, hover/lens cleanup, native Edit click/drag/Tab/focus retention,
+        // and ~2 DIP focused frame scaling.
+        const auto controlShowsText = [](HWND control, const wchar_t* expected) {
+            if (!control || !expected) return false;
+            wchar_t text[32]{};
+            GetWindowTextW(control, text, static_cast<int>(std::size(text)));
+            return std::wstring(text) == expected;
+        };
+        SetWindowTextW(splitRowsEdit_, L"1");
+        SetWindowTextW(splitColsEdit_, L"3");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"1x3 field Enter queues forced redetection");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ &&
+            splitSession_.Detection().kind == fasticc::SplitLayoutKind::WideImage &&
+            splitSession_.Detection().rows == 1 && splitSession_.Detection().cols == 3 &&
+            controlShowsText(splitModeLabel_, L"横图") &&
+            ResolveSplitCandidateOrientation(x, y) == fasticc::SplitOrientation::Vertical,
+            L"1x3 redetection resolves to WideImage mode label and vertical candidate orientation");
+
+        SetWindowTextW(splitRowsEdit_, L"3");
+        SetWindowTextW(splitColsEdit_, L"1");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"3x1 field Enter queues forced redetection");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ &&
+            splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage &&
+            splitSession_.Detection().rows == 3 && splitSession_.Detection().cols == 1 &&
+            controlShowsText(splitModeLabel_, L"长图") &&
+            ResolveSplitCandidateOrientation(x, y) == fasticc::SplitOrientation::Horizontal,
+            L"3x1 redetection resolves to LongImage mode label and horizontal candidate orientation");
+
+        splitSession_.Reset(grid);
+        SyncSplitControlsAfterSessionChange(true);
+        SetFocus(hwnd_);
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid &&
+            controlShowsText(splitModeLabel_, L"宫格"),
+            L"2x2 reset restores Grid mode label");
+        mouse(WM_MOUSEMOVE, x, y);
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::LongImage &&
+            splitSession_.Detection().rows == 2 && splitSession_.Detection().cols == 1 &&
+            controlShowsText(splitModeLabel_, L"长图"),
+            L"deleting last vertical boundary in 2x2 Grid transitions session and label to LongImage");
+        UndoSplitEdit();
+        check(splitSession_.Detection().kind == fasticc::SplitLayoutKind::Grid &&
+            splitSession_.Detection().rows == 2 && splitSession_.Detection().cols == 2 &&
+            controlShowsText(splitModeLabel_, L"宫格"),
+            L"Undo restores 2x2 Grid session and label");
+
+        // Canvas hover/candidate/lens cleanup when moving onto toolbar or child controls.
+        const auto canvasHoverPoint = SplitSourceToScreen(
+            static_cast<float>(grid.sourceWidth) / 4.0f,
+            static_cast<float>(grid.sourceHeight) / 4.0f);
+        mouse(WM_MOUSEMOVE,
+            static_cast<int>(std::lround(canvasHoverPoint.x)),
+            static_cast<int>(std::lround(canvasHoverPoint.y)));
+        check(splitCandidateVisible_ && splitLensBitmap_ != nullptr,
+            L"canvas hover activates candidate line and magnifying lens");
+        const D2D1_RECT_F toolbarPanel = ToolbarPanelRect();
+        const int toolbarBlankX = static_cast<int>(std::lround(toolbarPanel.left + UiF(8.0f)));
+        const int toolbarBlankY = static_cast<int>(std::lround((toolbarPanel.top + toolbarPanel.bottom) * 0.5f));
+        mouse(WM_MOUSEMOVE, toolbarBlankX, toolbarBlankY);
+        check(!splitCandidateVisible_ && !splitHoverBoundary_ && splitLensBitmap_ == nullptr,
+            L"moving pointer onto toolbar panel clears candidate line, boundary hover, and lens");
+        mouse(WM_MOUSEMOVE,
+            static_cast<int>(std::lround(canvasHoverPoint.x)),
+            static_cast<int>(std::lround(canvasHoverPoint.y)));
+        check(splitCandidateVisible_ && splitLensBitmap_ != nullptr,
+            L"moving back onto canvas restores candidate line and lens");
+        SendMessageW(splitRowsEdit_, WM_MOUSEMOVE, 0, MAKELPARAM(4, 4));
+        check(!splitCandidateVisible_ && !splitHoverBoundary_ && splitLensBitmap_ == nullptr,
+            L"entering child Edit clears canvas hover and lens");
+
+        // Native Edit click caret vs drag selection vs Tab focus switch vs toolbar click focus retention.
+        SetFocus(hwnd_);
+        SetWindowTextW(splitRowsEdit_, L"12");
+        SendMessageW(splitRowsEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 10));
+        SendMessageW(splitRowsEdit_, WM_LBUTTONUP, 0, MAKELPARAM(2, 10));
+        DWORD selStart = 0u, selEnd = 0u;
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == selEnd,
+            L"mouse click on Split Edit places caret without forcing select-all");
+        SendMessageW(splitRowsEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(2, 10));
+        SendMessageW(splitRowsEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(38, 10));
+        SendMessageW(splitRowsEdit_, WM_LBUTTONUP, 0, MAKELPARAM(38, 10));
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(selStart == 0u && selEnd == 2u,
+            L"mouse drag across Split Edit preserves native character selection");
+        // Non-Tab programmatic SetFocus must not force select-all on existing text.
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 1, 1);
+        SetFocus(hwnd_);
+        SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == selEnd,
+            L"programmatic SetFocus on Split Edit does not force select-all");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        SendMessageW(splitColsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitColsEdit_ && selStart == 0u && selEnd >= 1u,
+            L"Tab switches focus from rows to cols Edit and selects draft");
+        SendMessageW(splitColsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == 0u && selEnd == 2u,
+            L"Tab back to rows Edit selects existing draft");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        check(GetFocus() == splitColsEdit_,
+            L"Tab returns focus to cols Edit for downstream toolbar check");
+        RECT multiplyRect{};
+        GetWindowRect(splitMultiplyLabel_, &multiplyRect);
+        MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&multiplyRect), 2);
+        const int multiplyX = (multiplyRect.left + multiplyRect.right) / 2;
+        const int multiplyY = (multiplyRect.top + multiplyRect.bottom) / 2;
+        mouse(WM_LBUTTONDOWN, multiplyX, multiplyY, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, multiplyX, multiplyY);
+        mouse(WM_LBUTTONDOWN, toolbarBlankX, toolbarBlankY, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, toolbarBlankX, toolbarBlankY);
+        check(GetFocus() == splitColsEdit_,
+            L"clicking multiply label or toolbar blank area preserves Split Edit focus");
+        check(fasticc::GetCenteredEditFocusedFrameDip(splitRowsEdit_) == 2 &&
+            fasticc::GetCenteredEditFocusedFrameDip(splitColsEdit_) == 2 &&
+            fasticc::CenteredEditFrameThicknessPx(96u, true, 2) == 2 &&
+            fasticc::CenteredEditFrameThicknessPx(120u, true, 2) == 3 &&
+            fasticc::CenteredEditFrameThicknessPx(144u, true, 2) == 3 &&
+            fasticc::CenteredEditFrameThicknessPx(192u, true, 2) == 4 &&
+            fasticc::CenteredEditFrameThicknessPx(192u, false, 2) == 1,
+            L"Split Edit focused frame thickness scales ~2 DIP across 96/120/144/192 DPI");
+        SyncSplitControlsAfterSessionChange(true);
 
         // A request id remains required even if a synthetic late completion
         // carries the current generation and path.
@@ -6261,6 +6401,11 @@
         // Keep the photographed input unchanged; only the test-owned in-memory source changes.
         controlledSplitExportFailAfter_.store(-1);
         const auto originalSplitSource = splitSourceImage_;
+        if (!originalSplitSource) {
+            check(false, L"Split source survives the preceding export scenarios");
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+            return failures;
+        }
         auto blankSource = std::make_shared<DecodedImage>(*originalSplitSource);
         const auto blankGrid = fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2);
         splitSession_.Reset(blankGrid);
@@ -6886,14 +7031,8 @@
                 const auto members = PhotoAssetPaths(jpgPath);
                 check(members.size() == 1u && SamePath(members.front(), jpgPath),
                     L"group mode JPG operation selects only the current member with scan identity");
-                const auto savedRotationState = toolbarRotationAutoSave_;
-                toolbarRotationAutoSave_.active = true;
-                check(!CanSwitchRawJpegGroupMember(), L"format switching is unavailable during rotation publication");
-                SwitchRawJpegGroupMember();
-                check(currentIndex_ == *jpgIndex && !folderBrowse_.RawJpegPreferRaw() &&
-                    !toolbarRotationAutoSave_.deferredTarget,
-                    L"busy format click keeps the member/preference and queues no deferred switch");
-                toolbarRotationAutoSave_ = savedRotationState;
+                check(CanSwitchRawJpegGroupMember(),
+                    L"RAW/JPG switching uses normal navigation instead of a legacy rotation gate");
                 if (check(EnsureQuickRasterEditSession(), L"start a quick edit bound to the presented JPG")) {
                     currentImageMatchesSource_ = false;
                     check(CanSwitchRawJpegGroupMember(), L"a source-bound quick preview can request the ordinary navigation prompt");
@@ -7643,12 +7782,13 @@
         settings_.uiAnimations = animations;
         check(SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
             L"session rotation and Undo never modify the original source file");
-        if (fasticc::IsJpegFamilyExtension(path)) {
+        const bool jpegFixture = fasticc::IsJpegFamilyExtension(path);
+        if (jpegFixture || HasExtension(path, {L".png"})) {
             const auto isReady = [&] {
                 return !editWorkspaceRuntime_.Active() && !imageLoad_.IsForegroundActive() &&
                     currentImage_ && bitmap_ && currentImageMatchesSource_;
             };
-            check(waitFor(isReady, 15000u), L"ordinary JPEG view is ready for guarded keyboard rotation");
+            check(waitFor(isReady, 15000u), L"ordinary raster view is ready for guarded keyboard rotation");
             const auto savedBinding = settings_.shortcutRotateRight;
             settings_.shortcutRotateRight = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierCtrl);
             BYTE savedKeys[256]{};
@@ -7657,24 +7797,349 @@
             rotationKeys[VK_CONTROL] = rotationKeys['U'] = 0x80;
             SetKeyboardState(rotationKeys);
             SetFocus(hwnd_);
-            const auto historyBeforeKey = undoActionSequence_;
             SendMessageW(hwnd_, WM_KEYDOWN, 'U', 0);
             SetKeyboardState(savedKeys);
-            const bool committed = waitFor([&] {
-                return isReady() && undoActionSequence_ > historyBeforeKey &&
-                    !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
+            const bool enteredQuickSession = waitFor([&] {
+                return !editWorkspaceRuntime_.Active() &&
+                    editWorkspaceRuntime_.Session().Active() &&
+                    SamePath(editWorkspaceRuntime_.SourcePath(), path) &&
+                    dirty_ &&
+                    CurrentEditSessionState().crop.quarterTurns == 1 &&
+                    !editWorkspaceRuntime_.RestoreRequestActive() &&
+                    currentImage_ && currentImage_->width != source->width;
             }, 15000u);
-            check(committed, L"configured key uses existing protected JPEG rotation publication");
-            const auto committedIdentity = QueryFileIdentity(path);
-            const auto historyAfterKey = undoActionSequence_;
+            check(enteredQuickSession && SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
+                L"configured browse rotation enters quick DocumentSession without immediately touching disk");
+
+            // Held repeat must not queue a second rotation.
             SetKeyboardState(rotationKeys);
             SendMessageW(hwnd_, WM_KEYDOWN, 'U', static_cast<LPARAM>(std::uintptr_t{1} << 30u));
             SendMessageW(hwnd_, WM_KEYUP, 'U', 0);
             SetKeyboardState(savedKeys);
             settings_.shortcutRotateRight = savedBinding;
-            check(committedIdentity.valid && SameFileIdentity(committedIdentity, QueryFileIdentity(path)) &&
-                undoActionSequence_ == historyAfterKey,
-                L"held rotation key cannot publish a second disk edit even after the first has settled");
+            check(CurrentEditSessionState().crop.quarterTurns == 1,
+                L"held rotation key cannot enqueue a second session turn");
+
+            // Quick DocumentSession supports in-memory Undo before any save.
+            UndoLastEdit();
+            check(editWorkspaceRuntime_.Session().Active() && !dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 0 &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(path)),
+                L"UndoLastEdit reverts unsaved browse rotation inside quick DocumentSession");
+
+            // Rotate again and exercise detached background overwrite of the real source.
+            const bool savedOverwriteOriginal = settings_.overwriteOriginal;
+            settings_.overwriteOriginal = true;
+            RotateCurrent(true);
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1,
+                L"re-rotating inside quick DocumentSession marks session dirty");
+            const bool queuedSave = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            settings_.overwriteOriginal = savedOverwriteOriginal;
+            check(queuedSave && recipeSave_.HasPending() &&
+                recipeSave_.HasQueuedSource(path, LogicalCacheKey(path)),
+                L"confirming quick DocumentSession queues background save");
+            ResetEditSession();
+            check(!dirty_ && !editWorkspaceRuntime_.Session().Active() && !editCommitCoordinator_.Active(),
+                L"detaching quick DocumentSession on navigation clears workspace/commit busy state for next file");
+            const bool detachedCommitted = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() &&
+                    !recipeSave_.HasQueuedSource(path, LogicalCacheKey(path)) &&
+                    !SameFileIdentity(sourceIdentity, QueryFileIdentity(path));
+            }, 15000u);
+            const GUID& fixtureContainer = jpegFixture ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng;
+            check(detachedCommitted && waitFor(isReady, 15000u) &&
+                VerifySavedImageFile(path, 0, 0, false, &fixtureContainer, wicFactory_) &&
+                currentImage_->width == source->height && currentImage_->height == source->width,
+                L"detached background save publishes the rotated raster and preserves its format");
+
+            // P1-7: same-target navigation while dirty in a single-image list returns before prompt.
+            check(waitFor(isReady, 15000u), L"single-image view is ready before no-op navigate check");
+            RotateCurrent(true);
+            check(dirty_ && files_.size() == 1u, L"single-image rotation is dirty before no-op Navigate");
+            const std::size_t beforeNoopIndex = currentIndex_;
+            Navigate(1);
+            NavigateTo(currentIndex_);
+            check(currentIndex_ == beforeNoopIndex && dirty_,
+                L"P1-7 same-target Navigate and NavigateTo return without prompt or state loss");
+            ResetEditSession();
+
+            // P1-1..P1-6: multi-step edit -> detached save fail while viewing B -> retry preserves S1 -> return to A restores full Undo/Redo -> stale S1 cannot affect S2.
+            const std::filesystem::path parentDir = std::filesystem::path(path).parent_path();
+            const auto extension = std::filesystem::path(path).extension().wstring();
+            const std::wstring failPath = (parentDir / (L"detached_fail_a" + extension)).wstring();
+            const std::wstring otherPath = (parentDir / (L"detached_other_b" + extension)).wstring();
+            check(CopyFileW(path.c_str(), failPath.c_str(), FALSE) != FALSE &&
+                CopyFileW(path.c_str(), otherPath.c_str(), FALSE) != FALSE,
+                L"created sibling raster fixtures A and B for detached failure recovery");
+            const auto savedFiles = files_;
+            const std::size_t indexA = files_.size();
+            files_.push_back(failPath);
+            const std::size_t indexB = files_.size();
+            files_.push_back(otherPath);
+            NavigateTo(indexA, true);
+            const bool loadedA = waitFor([&] {
+                return SamePath(CurrentSourcePath(), failPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    currentImage_ && bitmap_ && currentImageMatchesSource_;
+            }, 15000u);
+            check(loadedA, L"navigated to fixture A cleanly");
+
+            const int savedQuickQuality = settings_.quickJpegQuality;
+            const bool savedOverwritePref = settings_.overwriteOriginal;
+            settings_.quickJpegQuality = 71;
+            settings_.overwriteOriginal = true;
+            RotateCurrent(true);
+            check(waitFor([&] { return editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.RestoreRequestActive(); }, 15000u),
+                L"first quick rotation recorded in A Session");
+            RotateCurrent(true);
+            check(waitFor([&] { return !editWorkspaceRuntime_.RestoreRequestActive() && CurrentEditSessionState().crop.quarterTurns == 2; }, 15000u),
+                L"second quick rotation recorded in A Session");
+            InvertCurrentImage();
+            check(waitFor([&] {
+                return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                    CurrentEditSessionState().crop.quarterTurns == 2 &&
+                    CurrentEditSessionState().color.invert &&
+                    dirty_;
+            }, 15000u), L"invert recorded as third step in A Session");
+            const std::uint64_t aSessionRevision = editWorkspaceRuntime_.Session().Revision();
+
+            // Hold worker admission and lock A against deletion/rename while keeping read access.
+            std::unique_lock<std::mutex> heavyHold(heavyOperationMutex_);
+            HANDLE lockHandleA = CreateFileW(
+                failPath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            check(lockHandleA != INVALID_HANDLE_VALUE, L"locked fixture A against rename while allowing read");
+            // P1-7: test the actual dirty-source navigation admission, not a
+            // manually queued SaveCurrentEdits + ResetEditSession surrogate.
+            const auto beforeNavigationNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            NavigateTo(files_.size(), true);
+            check(SamePath(CurrentSourcePath(), failPath) && dirty_ &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNavigationNode,
+                L"P1-7 invalid target preserves dirty source and history");
+
+            const bool savedAutoSavePref = settings_.autoSaveEdits;
+            settings_.autoSaveEdits = false;
+            gControlledFileSafetyDialogCapture = true;
+            NavigateTo(indexB, true);
+            Navigate(1);
+            gControlledFileSafetyDialogCapture = false;
+            check(SamePath(CurrentSourcePath(), failPath) && dirty_ &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeNavigationNode &&
+                !recipeSave_.HasPending(),
+                L"P1-7 cancelling dirty-source navigation retains A with unchanged history");
+
+            settings_.autoSaveEdits = true;
+            NavigateTo(indexB, true);
+            settings_.autoSaveEdits = savedAutoSavePref;
+            const bool queuedFailA = recipeSave_.HasPending();
+            const bool loadedB = waitFor([&] {
+                return SamePath(CurrentSourcePath(), otherPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    currentImage_ && bitmap_ && currentImageMatchesSource_;
+            }, 15000u);
+            check(queuedFailA && loadedB && !dirty_ && saveStatusWarning_.empty(),
+                L"P1-7 real dirty A navigation queues save and loads B before A worker is released");
+
+            // Exercise a real B mutation while the A worker is still blocked.
+            RotateCurrent(true);
+            const bool bEditedWhileAPending = editWorkspaceRuntime_.Session().Active() &&
+                SamePath(editWorkspaceRuntime_.SourcePath(), otherPath) &&
+                CurrentEditSessionState().crop.quarterTurns == 1 && dirty_ &&
+                recipeSave_.HasPending();
+            check(bEditedWhileAPending,
+                L"P1-7 B stays editable during A's queued background commit");
+            heavyHold.unlock();
+
+            const bool failedWhileOnB = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() && recipeSave_.FailedSaveCount() >= 1u;
+            }, 15000u);
+            check(failedWhileOnB &&
+                SamePath(CurrentSourcePath(), otherPath) &&
+                editWorkspaceRuntime_.Session().Active() &&
+                CurrentEditSessionState().crop.quarterTurns == 1 &&
+                dirty_ && saveStatusWarning_.empty(),
+                L"P1-5 A save failure does not change B's active dirty Session");
+
+            auto storedFailA = recipeSave_.FindFailedSave(failPath, LogicalCacheKey(failPath));
+            check(storedFailA.has_value() &&
+                storedFailA->hasSaveSettings &&
+                storedFailA->saveSettings.quickJpegQuality == 71 &&
+                storedFailA->saveSettings.overwriteOriginal &&
+                storedFailA->sessionRevision == aSessionRevision &&
+                storedFailA->editSessionSnapshot.IsValid() &&
+                storedFailA->editSessionSnapshot.undo.size() >= 4u,
+                L"P1-1/P1-3 failed snapshot freezes original settings, revision, and full history");
+
+            // P1-2 & P1-3: mutate global settings S2, retry while lock still fails -> verify S1 preserved.
+            settings_.quickJpegQuality = 94;
+            settings_.overwriteOriginal = false;
+            RetryFailedRecipeSaves();
+            const bool retryFailedKeepingS1 = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() && recipeSave_.FailedSaveCount() >= 1u;
+            }, 15000u);
+            auto afterRetryFail = recipeSave_.FindFailedSave(failPath, LogicalCacheKey(failPath));
+            check(retryFailedKeepingS1 &&
+                afterRetryFail.has_value() &&
+                afterRetryFail->hasSaveSettings &&
+                afterRetryFail->saveSettings.quickJpegQuality == 71 &&
+                afterRetryFail->saveSettings.overwriteOriginal &&
+                afterRetryFail->sessionRevision == aSessionRevision &&
+                afterRetryFail->editSessionSnapshot.IsValid(),
+                L"P1-2/P1-3 retry keeps frozen S1 settings and history when retry fails");
+
+            if (lockHandleA != INVALID_HANDLE_VALUE) {
+                CloseHandle(lockHandleA);
+                lockHandleA = INVALID_HANDLE_VALUE;
+            }
+
+            // Discard the controlled B fixture edit before returning to A.
+            // The A -> B transition above used the real save-confirm/navigation path.
+            ResetEditSession();
+            // P1-1: navigate back to A and verify full multi-step Undo/Redo restoration.
+            NavigateTo(indexA, true);
+            const bool restoredOnReturn = waitFor([&] {
+                return SamePath(CurrentSourcePath(), failPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    editWorkspaceRuntime_.Session().Active() &&
+                    dirty_;
+            }, 15000u);
+            check(restoredOnReturn &&
+                recipeSave_.FailedSaveCount() == 0u &&
+                CurrentEditSessionState().crop.quarterTurns == 2 &&
+                CurrentEditSessionState().color.invert,
+                L"P1-1 returning to A restores full active DocumentSession and retires failed snapshot");
+
+            UndoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 1 reverts invert while retaining 2 rotations");
+            UndoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 2 reverts second rotation to 1 quarter turn");
+            UndoLastEdit();
+            check(!dirty_ && CurrentEditSessionState().crop.quarterTurns == 0 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 3 reverts first rotation cleanly");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 1 restores first rotation");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 2 restores second rotation");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 3 restores invert");
+
+            // P1-6: stale same-path session S1 completion cannot mutate active session S2.
+            settings_.overwriteOriginal = false;
+            std::unique_lock<std::mutex> staleHold(heavyOperationMutex_);
+            const bool queuedS1 = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            check(queuedS1 && recipeSave_.HasPending(), L"P1-6 queued S1 copy save while held");
+            ResetEditSession();
+            const bool createdS2 = EnsureQuickRasterEditSession();
+            if (createdS2) {
+                editWorkspaceRuntime_.Session().State().crop.quarterTurns = 1;
+                editWorkspaceRuntime_.Session().Checkpoint(L"S2旋转");
+                dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+            }
+            check(createdS2 &&
+                editWorkspaceRuntime_.Session().Active() && dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 1,
+                L"P1-6 created distinct active session S2 on same source path");
+            staleHold.unlock();
+            const bool staleDelivered = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending();
+            }, 15000u);
+            check(staleDelivered &&
+                editWorkspaceRuntime_.Session().Active() &&
+                dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !editWorkspaceRuntime_.Session().State().color.invert,
+                L"P1-6 stale S1 completion does not mark S2 clean or overwrite S2 state");
+
+            std::unique_lock<std::mutex> explicitSaveHold(heavyOperationMutex_);
+            const bool queuedExplicitSave = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            settings_.autoSaveEdits = false;
+            gControlledFileSafetyDialogCapture = true;
+            NavigateTo(indexB, true);
+            gControlledFileSafetyDialogCapture = false;
+            settings_.autoSaveEdits = savedAutoSavePref;
+            check(queuedExplicitSave && waitFor([&] {
+                return SamePath(CurrentSourcePath(), otherPath) &&
+                    currentImageMatchesSource_ && recipeSave_.PendingCount() == 1u;
+            }, 15000u), L"an explicit browse save permits navigation without a second save prompt or request");
+            explicitSaveHold.unlock();
+            check(waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending();
+            }, 15000u), L"the detached explicit save settles after the target is displayed");
+
+            NavigateTo(indexA, true);
+            if (waitFor([&] { return SamePath(CurrentSourcePath(), failPath) && isReady(); }, 15000u)) {
+                const UINT originalWidth = currentImage_->width;
+                const UINT originalHeight = currentImage_->height;
+                settings_.overwriteOriginal = true;
+                for (int turn = 1; turn <= 2; ++turn) {
+                    const auto before = QueryFileIdentity(failPath);
+                    RotateCurrent(true);
+                    const bool queued = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+                    const bool ready = queued && waitFor([&] {
+                        DrainUndeliveredRecipeSaves(false);
+                        return !recipeSave_.HasPending() && isReady() &&
+                            !SameFileIdentity(before, QueryFileIdentity(failPath));
+                    }, 15000u);
+                    check(ready && !editWorkspaceRuntime_.Session().Active() && !dirty_ &&
+                        currentImage_->width == (turn == 1 ? originalHeight : originalWidth) &&
+                        currentImage_->height == (turn == 1 ? originalWidth : originalHeight),
+                        L"successive attached overwrites rotate from the last committed disk version");
+                    if (!ready) break;
+                }
+
+                if (isReady() && !dirty_) {
+                    settings_.overwriteOriginal = false;
+                    controlledRestoreSaveResult_.reset();
+                    controlledRestoreCaptureSave_ = true;
+                    RotateCurrent(true);
+                    const bool queuedCopy = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+                    const bool capturedCopy = queuedCopy && waitFor([&] {
+                        return controlledRestoreSaveResult_ != nullptr;
+                    }, 15000u);
+                    controlledRestoreCaptureSave_ = false;
+                    auto completion = std::move(controlledRestoreSaveResult_);
+                    const bool changedCopy = capturedCopy && completion->diskSaved &&
+                        !SamePath(completion->outputPath, failPath) &&
+                        CopyFileW(otherPath.c_str(), completion->outputPath.c_str(), FALSE) &&
+                        !SameFileIdentity(completion->committedIdentity,
+                            QueryFileIdentity(completion->outputPath));
+                    HandleRecipeSaveReady(completion.release());
+                    check(changedCopy && dirty_ && editWorkspaceRuntime_.Session().Active() &&
+                        !editWorkspaceRuntime_.SaveBusy() && !editCommitCoordinator_.Active(),
+                        L"a changed save output releases the exact Session's busy state and retains its edits");
+                }
+            } else {
+                check(false, L"A is ready for successive attached overwrite regression");
+            }
+
+            ResetEditSession();
+            settings_.quickJpegQuality = savedQuickQuality;
+            settings_.overwriteOriginal = savedOverwritePref;
+            files_ = savedFiles;
+            if (currentIndex_ >= files_.size()) currentIndex_ = 0u;
+            LoadCurrent();
+            waitFor(isReady, 15000u);
         }
         fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

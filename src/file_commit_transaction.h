@@ -105,6 +105,7 @@ struct FileCommitPublishResult {
     // and committedPath instead; the final destination is never a recovery
     // cleanup path.
     std::wstring recoveryPath;
+    std::wstring stage;
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
     // Nonempty when the supplied stage could not be consumed or safely cleaned.

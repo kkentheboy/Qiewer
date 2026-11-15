@@ -79,8 +79,22 @@ require("bool CanUseLosslessSourceTransform(bool imageMatchesSource)" in SAVE_CP
         "save policy still carries retired Auto Optimize state")
 require("autoOptimizeEnabled" not in SAVE_CPP + SAVE_H and "autoOptimizeStrength" not in SAVE_CPP + SAVE_H,
         "save policy still names retired legacy Auto Optimize parameters")
-require("fasticc::CanUseLosslessSourceTransform(currentImageMatchesSource_)" in MAIN,
-        "RotateCurrent does not use the simplified source-transform policy")
+rotate = MAIN.split("void RotateCurrent(bool clockwise)", 1)[-1].split("void FlipCurrent(", 1)[0]
+save_render = MAIN.split("bool SaveRenderedRecipeResult(", 1)[-1].split("void HandleRecipeSaveReady(", 1)[0]
+require(all(symbol not in MAIN for symbol in (
+    "ToolbarRotationAutoSaveState", "toolbarRotationAutoSave_",
+    "BeginToolbarRotationAutoSave(", "ToolbarRotationAutoSaveDisplayedSourceMatches(",
+    "ToolbarRotationAutoSaveResultMatches(", "DeferToolbarRotationNavigation(",
+    "RotateCurrentJpegLosslessly(")),
+    "retired toolbar rotation direct-disk and deferred navigation state must be absent")
+require("EnsureQuickRasterEditSession()" in rotate and
+        "crop.RotateQuarterTurn(clockwise);" in rotate and
+        "editWorkspaceRuntime_.Session().Checkpoint(" in rotate and
+        "fasticc::CanUseLosslessSourceTransform(currentImageMatchesSource_)" not in rotate and
+        "RotateCurrentJpegLosslessly(" not in rotate and
+        "PureJpegLosslessQuarterTurnsForSave(result)" in save_render and
+        "TryStageAndCommitLosslessJpegRotation(" in save_render,
+        "browse rotation must use Quick Session and defer any lossless source transform to save worker")
 
 TOOLTIP_H = (ROOT / "src/tooltip_catalog.h").read_text(encoding="utf-8")
 TOOLTIP_CPP = (ROOT / "src/tooltip_catalog.cpp").read_text(encoding="utf-8")

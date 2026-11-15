@@ -104,4 +104,66 @@ PointF MapScreenToImage(const ViewportGeometry& geometry, SizeF image, PointF sc
             0.0f, image.height)};
 }
 
+WheelZoomPanAnchorResult StepWheelZoomPanAndAnchor(
+    const RectF& panViewport,
+    SizeF image,
+    float scale,
+    PointF anchorScreen,
+    PointF anchorImage,
+    PointF extraOverscrollMaxPan) noexcept {
+    WheelZoomPanAnchorResult result{};
+    result.anchorImage = anchorImage;
+    if (!HasImage(image)) return result;
+
+    const float safeScale = std::max(0.0001f, scale);
+    const float viewportWidth = std::max(1.0f, Width(panViewport));
+    const float viewportHeight = std::max(1.0f, Height(panViewport));
+    const float centerX = (panViewport.left + panViewport.right) * 0.5f;
+    const float centerY = (panViewport.top + panViewport.bottom) * 0.5f;
+
+    const float scaledWidth = image.width * safeScale;
+    const float scaledHeight = image.height * safeScale;
+    result.maxPan.x = scaledWidth > viewportWidth
+        ? (scaledWidth - viewportWidth) * 0.5f + std::max(0.0f, extraOverscrollMaxPan.x)
+        : 0.0f;
+    result.maxPan.y = scaledHeight > viewportHeight
+        ? (scaledHeight - viewportHeight) * 0.5f + std::max(0.0f, extraOverscrollMaxPan.y)
+        : 0.0f;
+
+    result.unclampedPan.x = anchorScreen.x - centerX -
+        (anchorImage.x - image.width * 0.5f) * safeScale;
+    result.unclampedPan.y = anchorScreen.y - centerY -
+        (anchorImage.y - image.height * 0.5f) * safeScale;
+
+    result.pan.x = std::clamp(result.unclampedPan.x, -result.maxPan.x, result.maxPan.x);
+    result.pan.y = std::clamp(result.unclampedPan.y, -result.maxPan.y, result.maxPan.y);
+    result.clampedX = std::fabs(result.pan.x - result.unclampedPan.x) > 0.0001f;
+    result.clampedY = std::fabs(result.pan.y - result.unclampedPan.y) > 0.0001f;
+
+    if (result.clampedX) {
+        result.anchorImage.x = std::clamp(
+            image.width * 0.5f + (anchorScreen.x - centerX - result.pan.x) / safeScale,
+            0.0f,
+            image.width);
+    }
+    if (result.clampedY) {
+        result.anchorImage.y = std::clamp(
+            image.height * 0.5f + (anchorScreen.y - centerY - result.pan.y) / safeScale,
+            0.0f,
+            image.height);
+    }
+    return result;
+}
+
+bool ShouldReuseWheelZoomGroupAnchor(
+    PointF previousAnchorScreen,
+    PointF candidateAnchorScreen,
+    float uiScale,
+    float thresholdDip) noexcept {
+    const float thresholdPx = std::max(0.0f, thresholdDip) * SafeScale(uiScale);
+    const float dx = candidateAnchorScreen.x - previousAnchorScreen.x;
+    const float dy = candidateAnchorScreen.y - previousAnchorScreen.y;
+    return (dx * dx + dy * dy) <= (thresholdPx * thresholdPx);
+}
+
 }  // namespace fasticc

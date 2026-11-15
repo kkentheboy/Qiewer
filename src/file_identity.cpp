@@ -402,6 +402,20 @@ bool SameFileIdentityIgnoringChangeTime(
         ((left.hasStableFileId && right.hasStableFileId) || SameFallbackPath(left, right));
 }
 
+bool SameStableFileObject(
+    const FileIdentityRecord& left,
+    const FileIdentityRecord& right) noexcept {
+    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
+        left.volumeSerialNumber == right.volumeSerialNumber &&
+        left.fileIndex == right.fileIndex;
+}
+
+bool MatchesStableFileIdentity(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept {
+    return SameStableFileObject(expected, actual) && SameFileIdentity(expected, actual);
+}
+
 std::string FileIdentityFingerprintString(const FileIdentityRecord& identity) {
     if (!identity.valid) return {};
     if (!identity.hasStableFileId) {

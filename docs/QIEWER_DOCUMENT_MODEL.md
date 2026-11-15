@@ -184,6 +184,8 @@ miss on the next edit/retry, rather than a background retry authority.
 
 Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
+When a `DocumentSession` save detaches on navigation, `QueueEditCommit()` captures an immutable `DocumentSession::DocumentSessionSnapshot` via `CaptureSnapshot()` (retaining the active `currentState`, `savedState`, `undo`/`redo` history entries, node IDs, revisions, and `stateVersion`). On background failure and return to the same file, `TryRestoreFailedDetachedEditSession()` restores the full history via `RestoreSnapshot()` only after `MatchesStableFileIdentity()` confirms a valid, stable file identity; partial or invalid history restoration fails closed cleanly and preserves the failed snapshot without substituting a single synthesized `Checkpoint()`.
+
 ## 3. EditWorkspaceRuntime
 
 `EditWorkspaceRuntime` is the workspace lifecycle owner around the session. It owns enter/exit, prepare, preview asynchronous work and save/exit coordination. It may expose the unique `DocumentSession` to domain editing code, but worker/thread implementation details remain encapsulated.
@@ -194,9 +196,19 @@ dirty flag of its own: Flip/Invert write the existing crop/color state, while
 Redact and Chroma write Annotation/Mask state and checkpoint through this
 session. A later `EnterEditWorkspace()` reuses the same source/path session, so
 the preview, Undo/Redo cursor and unsaved state survive the surface transition.
-The runtime may still retain the legacy recipe adapter for an already-active
-legacy transaction and for ordinary browse operations that persist a rotation
-directly; those routes do not create a competing Session authority.
+The runtime may still retain the legacy recipe adapter for already-active
+legacy transactions, but ordinary browse rotation enters the same
+`DocumentSession` as other quick edits. `RotateCurrent()` no longer contains
+an immediate disk-save/legacy recipe fallback; the immutable save request
+and its Undo ownership are established by `QueueEditCommit()`.
+Leaving a browse image with an already-admitted save for the exact current
+Session revision detaches the existing request. A quick in-place save settled
+on the source installs the disk Undo boundary and reloads the committed raster.
+The next quick Session starts with that raster as its input. Save-as-copy
+keeps the current Session and its in-memory history. Pure JPEG rotation verifies
+the staged image's oriented dimensions before publication. Indexed JPEGs without
+an orientation tag use the full-quality fallback because GDI+ can silently ignore
+the requested transform on those inputs.
 
 Raster `MaskState` keeps Chroma commits as semantic `chromaOperations` in this
 same Session. The start of a Chroma entry captures an immutable prior
@@ -336,18 +348,31 @@ cleanup. A matching live Session may accept the checkpoint through its existing
 disk boundary. Otherwise the checkpoint stays on disk with an explicit
 diagnostic path for recovery, while stale navigation/editor post actions retire.
 SplitSession exclusively owns the explicit selected boundary as well as its
-geometry/history. Click selects a line; blank clicks,
-numeric-field focus, reset and redetection clear it. Normalization remaps the
-selected visual line after editing; Undo uses exact identity and clears a
-selection absent from the restored snapshot. Delete resolves a current hovered
-line first, then the valid selected line; mouse leave/focus loss retires hover.
-Both actions mutate through SplitSession and never fall through to deleting the
-file. Numeric fields hold
-drafts: focus/click selects the value for replacement, Enter strictly accepts
-one digit 1–8 in both fields and calls existing redetection, while Esc restores
-the committed values without leaving Split. Native text/IME input retains
-priority. Boundary movement begins after the Windows drag threshold, so click
-jitter does not create a history entry before double-click deletion.
+geometry/history. Both initial/forced detection and `SplitSession::Normalize`
+resolve `SplitLayoutKind` from the effective split lines on each axis:
+horizontal + vertical lines resolve to `Grid`, horizontal-only lines to
+`LongImage`, and vertical-only lines to `WideImage`; when zero effective lines
+remain, an explicit single-axis `LongImage` / `WideImage` fallback is retained,
+while `1×1` or collapsed `Grid` layouts fall back to `WideImage` for
+`sourceWidth > sourceHeight` and `LongImage` otherwise. Click selects a line;
+blank clicks, numeric-field focus, reset and redetection clear it. Normalization
+remaps the selected visual line after editing; Undo uses exact identity and
+clears a selection absent from the restored snapshot. Delete resolves a current
+hovered line first, then the valid selected line; mouse leave, moving onto the
+toolbar or child controls, and focus loss retire hover, candidate-line, and
+magnifying-lens feedback. Both actions mutate through SplitSession and never
+fall through to deleting the file. Numeric fields hold drafts: keyboard `Tab`
+selects the field draft for replacement and switches between the row and column
+fields. Mouse click places the caret
+(`start == end`), drag selects a character range (`start != end`), and
+double-click selects the token natively; clicking toolbar blank space or the `×`
+label preserves active numeric-field focus, and focused row/column fields draw
+an ~2 DIP frame. Enter strictly accepts one digit 1–8 in both fields and calls
+existing redetection (or re-runs the current layout's automatic detector when
+both fields are empty), while Esc restores the committed values without leaving
+Split. Native text/IME input retains priority. Boundary movement begins after
+the Windows drag threshold, so click jitter does not create a history entry
+before double-click deletion.
 After initial detection completes, the row and column fields project the accepted
 detection's actual values for Grid, Long Image and Wide Image modes. The source
 choice places “不保留原图并切割” on the left and “保留原图并切割” on the right,
@@ -738,3 +763,17 @@ AI adjustment/isolation/export visibility includes every ancestor. Missing, cycl
 or out-of-range parent chains fail closed; a hidden group cannot schedule isolated
 rendering for a visible-marked child. Index adoption remains before editable-element
 admission in the existing UI, without a second action history.
+
+### Ordinary browse rotation via quick DocumentSession (Plan A / F-26)
+
+Ordinary browse-mode rotation (`RotateCurrent`) enters the existing quick
+`DocumentSession` (`EnsureQuickRasterEditSession`) instead of writing directly to
+disk on the UI thread. Rotation mutates `CropTransformState::quarterTurns` and
+creates a Session checkpoint (`hasUnsavedChanges`), keeping the source file untouched
+until explicit Save, close confirmation, or navigation confirmation. Navigating away
+after confirming save submits an immutable `EditSessionState` snapshot to
+`RecipeSaveRuntime` and resets/detaches the UI workspace (`EditWorkspaceRuntime`
+and `EditCommitCoordinator`) so subsequent images are never blocked by the in-flight
+background save. Pure quarter-turn JPEG saves stage losslessly via
+`RotateJpegLosslesslyQuarterTurns` (falling back to full decode/render + encode with
+a user warning only if lossless staging fails before commit).

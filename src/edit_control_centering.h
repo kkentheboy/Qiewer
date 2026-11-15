@@ -8,6 +8,12 @@ namespace fasticc {
 
 constexpr UINT_PTR kCenteredEditSubclassId = 0x45444954; // 'EDIT'
 
+inline int CenteredEditFrameThicknessPx(UINT dpi, bool focused, int focusedFrameDip = 1) noexcept {
+    if (!focused || focusedFrameDip <= 1) return 1;
+    const int effectiveDpi = dpi > 0u ? static_cast<int>(dpi) : 96;
+    return std::max(1, MulDiv(focusedFrameDip, effectiveDpi, 96));
+}
+
 inline LRESULT CALLBACK CenteredEditSubclassProc(
     HWND hwnd,
     UINT message,
@@ -27,7 +33,9 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 const LRESULT nativeResult = hasNativeBorder
                     ? DefSubclassProc(hwnd, message, wParam, lParam) : 0;
                 if (drawFrame) {
-                    const int inset = std::max(1, MulDiv(2, GetDpiForWindow(hwnd), 96));
+                    const int frameDip = std::max(2, static_cast<int>(drawFrame));
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    const int inset = std::max(1, MulDiv(frameDip, static_cast<int>(dpi > 0u ? dpi : 96u), 96));
                     InflateRect(&client, -inset, -inset);
                 }
                 HDC dc = GetDC(hwnd);
@@ -98,10 +106,22 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 ExcludeClipRect(dc, clientLeft, clientTop, clientRight, clientBottom);
                 RECT bounds{0, 0, windowWidth, windowHeight};
                 FillRect(dc, &bounds, brush);
+                const bool focused = GetFocus() == hwnd;
+                const int focusedFrameDip = std::max(1, static_cast<int>(drawFrame));
+                const int thickness = CenteredEditFrameThicknessPx(
+                    GetDpiForWindow(hwnd), focused, focusedFrameDip);
                 const HBRUSH frame = reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                // Use system contrast colors, including Windows high-contrast
+                // overrides, instead of a fixed focus brown on every theme.
                 const COLORREF oldColor = SetDCBrushColor(dc,
-                    GetFocus() == hwnd ? RGB(92, 65, 42) : RGB(162, 162, 162));
-                FrameRect(dc, &bounds, frame);
+                    focused ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_3DSHADOW));
+                RECT frameBounds = bounds;
+                for (int layer = 0; layer < thickness &&
+                     frameBounds.right > frameBounds.left &&
+                     frameBounds.bottom > frameBounds.top; ++layer) {
+                    FrameRect(dc, &frameBounds, frame);
+                    InflateRect(&frameBounds, -1, -1);
+                }
                 SetDCBrushColor(dc, oldColor);
                 ReleaseDC(hwnd, dc);
                 return 0;
@@ -175,11 +195,25 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
-inline bool MakeEditControlVerticallyCentered(HWND hwnd, bool drawFrame = false) {
+inline int GetCenteredEditFocusedFrameDip(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    DWORD_PTR refData = 0u;
+    if (!GetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, &refData)) {
+        return 0;
+    }
+    return static_cast<int>(refData);
+}
+
+inline bool MakeEditControlVerticallyCentered(
+    HWND hwnd,
+    bool drawFrame = false,
+    int focusedFrameDip = 1) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if ((style & ES_MULTILINE) != 0) return false;
-    if (!SetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, drawFrame))
+    const DWORD_PTR refData = drawFrame
+        ? static_cast<DWORD_PTR>(std::max(1, focusedFrameDip)) : 0u;
+    if (!SetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, refData))
         return false;
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);

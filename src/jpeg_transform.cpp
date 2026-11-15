@@ -72,11 +72,14 @@ void Write16(BYTE* bytes, std::uint16_t value, bool littleEndian) {
     }
 }
 
-std::uint16_t RotatedOrientation(std::uint16_t orientation, bool clockwise) {
+std::uint16_t RotatedOrientation(std::uint16_t orientation, int quarterTurns) {
     static constexpr std::uint16_t clockwiseMap[9] = {0, 6, 7, 8, 5, 2, 3, 4, 1};
-    static constexpr std::uint16_t counterClockwiseMap[9] = {0, 8, 5, 6, 7, 4, 1, 2, 3};
     orientation = std::clamp<std::uint16_t>(orientation, 1, 8);
-    return clockwise ? clockwiseMap[orientation] : counterClockwiseMap[orientation];
+    const int normalizedTurns = ((quarterTurns % 4) + 4) % 4;
+    for (int step = 0; step < normalizedTurns; ++step) {
+        orientation = clockwiseMap[orientation];
+    }
+    return orientation;
 }
 
 struct CreatedJpegOutput {
@@ -181,8 +184,10 @@ bool CopySourceToCreatedJpeg(
 bool CopyAndPatchExifOrientation(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,
-    bool clockwise,
+    int quarterTurns,
     FileIdentityRecord* outIdentity) {
+    const int normalizedTurns = ((quarterTurns % 4) + 4) % 4;
+    if (normalizedTurns == 0) return false;
     CreatedJpegOutput output{};
     if (!CreateJpegOutput(destinationPath, output, nullptr)) return false;
 
@@ -262,7 +267,7 @@ bool CopyAndPatchExifOrientation(
                                         const std::uint32_t itemCount = Read32(entry + 4, little);
                                         if (tag == 0x0112 && type == 3 && itemCount >= 1) {
                                             const std::uint16_t oldOrientation = Read16(entry + 8, little);
-                                            Write16(entry + 8, RotatedOrientation(oldOrientation, clockwise), little);
+                                            Write16(entry + 8, RotatedOrientation(oldOrientation, normalizedTurns), little);
                                             patched = true;
                                             break;
                                         }
@@ -293,13 +298,17 @@ bool CopyAndPatchExifOrientation(
 
 }  // namespace
 
-HRESULT RotateJpegLosslessly(
+HRESULT RotateJpegLosslesslyQuarterTurns(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,
-    bool clockwise,
+    int quarterTurns,
     FileIdentityRecord* outIdentity) {
     if (outIdentity) *outIdentity = {};
-    if (CopyAndPatchExifOrientation(sourcePath, destinationPath, clockwise, outIdentity)) {
+    const int normalizedTurns = ((quarterTurns % 4) + 4) % 4;
+    if (normalizedTurns == 0) {
+        return E_INVALIDARG;
+    }
+    if (CopyAndPatchExifOrientation(sourcePath, destinationPath, normalizedTurns, outIdentity)) {
         return S_OK;
     }
 
@@ -311,14 +320,20 @@ HRESULT RotateJpegLosslessly(
         !IsEqualGUID(rawFormat, Gdiplus::ImageFormatJPEG)) {
         return E_FAIL;
     }
+    // The encoder can report success while ignoring the transform for an
+    // indexed (including grayscale) JPEG. Let the caller render these pixels.
+    if (Gdiplus::IsIndexedPixelFormat(image.GetPixelFormat())) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     CLSID jpegEncoder{};
     if (!FindEncoder(L"image/jpeg", jpegEncoder)) {
         return E_NOINTERFACE;
     }
 
-    ULONG transform = clockwise
-        ? Gdiplus::EncoderValueTransformRotate90
-        : Gdiplus::EncoderValueTransformRotate270;
+    ULONG transform = Gdiplus::EncoderValueTransformRotate90;
+    if (normalizedTurns == 2) {
+        transform = Gdiplus::EncoderValueTransformRotate180;
+    } else if (normalizedTurns == 3) {
+        transform = Gdiplus::EncoderValueTransformRotate270;
+    }
     Gdiplus::EncoderParameters parameters{};
     parameters.Count = 1;
     parameters.Parameter[0].Guid = Gdiplus::EncoderTransformation;
@@ -345,6 +360,15 @@ HRESULT RotateJpegLosslessly(
         return E_FAIL;
     }
     return S_OK;
+}
+
+HRESULT RotateJpegLosslessly(
+    const std::wstring& sourcePath,
+    const std::wstring& destinationPath,
+    bool clockwise,
+    FileIdentityRecord* outIdentity) {
+    return RotateJpegLosslesslyQuarterTurns(
+        sourcePath, destinationPath, clockwise ? 1 : 3, outIdentity);
 }
 
 }  // namespace fasticc

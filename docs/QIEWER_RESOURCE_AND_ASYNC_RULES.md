@@ -41,9 +41,23 @@ the requested source. Accepted full scans reconcile the preferred member only
 outside dirty edits, using the existing load authority. The format button uses
 normal operation admission and dirty-edit confirmation; a cancelled navigation
 cannot publish a new preference. A successful switch affects later navigation
-and opens in all attached hosts. Format switching is unavailable during toolbar
-rotation auto-save publication, so it cannot enqueue an exact-member target
-which would later be replayed with a different preference. This does not force
+and opens in all attached hosts. Ordinary Recipe and detached/attached Session saves prepare a private
+`BeginSubmission` reservation, then reserve queue nodes, source mappings and
+post-action state under queue-then-state lock order before publishing a
+shared generation token. Failed preparation or publication returns to the UI
+without retiring the earlier save or its post action. Only admitted requests
+may account terminal completions; an already-committing predecessor retains
+its physical commit and backup settlement.
+
+Ordinary raster-wheel zoom applies axis-specific centering through
+`StepWheelZoomPanAndAnchor`. Shared unlocked pan bounds retain their prior
+half-viewport margin for canvas dragging and other non-wheel input routes;
+menu/keyboard, PDF, Compare, Sequence and gestures do not inherit the
+ordinary wheel anchor strategy.
+
+Browse-mode rotation now belongs to the quick DocumentSession and uses normal
+dirty-edit confirmation and source identity checks before a RAW/JPEG member
+switch. No separate rotation auto-save or deferred-navigation authority exists. This does not force
 other windows off their current image. The shared mapping is non-inheritable
 and released with its owner.
 
@@ -109,10 +123,13 @@ The help painter owns the popup content and geometry. Flat PreviewCore
 browsing uses the ordinary help button and the existing parent-overlay region
 to display its popup above the image.
 
-Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
-by less than 180 ms retain the first image/screen anchor and accumulate the
-existing target scale; retargeting a running wheel animation retains its QPC
-frame clock. A pause starts a new anchor. Navigation, workspace changes, pan,
+Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs within
+180 ms accumulate the existing target scale. A pause starts a new anchor, and
+movement beyond 10 DIP resamples an ordinary raster wheel anchor from the
+currently presented transform. A running animation keeps its QPC frame clock
+through either anchor change. Pending wheel input retains the long-image scroll
+preference of the input and tests it against the accepted target's initial view.
+Navigation, workspace changes, pan,
 resize, Fit/Actual and shutdown retire the group; PDF, Compare and other workspace
 paths keep their existing input semantics. This state neither increments a
 generation nor owns decoded pixels. Detail requests continue through the existing
@@ -462,6 +479,17 @@ after it cannot compensate by deleting a published output: the transaction
 settles as committed or failed, and completion retires the exact request once.
 An already committed stale result still invalidates its disk caches and
 transfers or retains its undo checkpoint, without executing a stale post action.
+An attached in-place save adopts the committed identity returned by the file
+transaction. Clipboard replacement keeps the old Session until decoded pixels
+and their display resources are ready for adoption.
+An attached completion may settle active Session and busy state only when the
+exact commit ticket and the Session's stable source version match. A changed
+published output retires that ticket and leaves its edits dirty. Detached failure
+snapshots freeze `saveSettings`, `sessionRevision`, `sourceToken` and
+`DocumentSessionSnapshot`. A retry receives a fresh execution generation. The
+runtime retires the matching `failureId` after admission succeeds. Failures for
+another foreground image show a non-modal notification. Detached history
+restoration and pending-preview lookup both require a matching stable file identity.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.
@@ -1198,7 +1226,7 @@ ticket, suppresses duplicate Fit promotion, and yields to navigation and view
 interaction. The existing pending slot rechecks ticket, generation, revision,
 current view and interaction before the atomic replacement.
 
-For an ordinary JPEG navigation still awaiting target pixels, ViewerApp
+For an ordinary static raster navigation still awaiting target pixels, ViewerApp
 holds the wheel zoom delta and its first pointer position in the pending
 view. The target thumbnail, draft or foreground commit applies it through
 the normal wheel transform after establishing the target's initial view.
@@ -1613,3 +1641,18 @@ an interrupted inspection remains unfinished and can be explicitly retried. Canc
 never re-arms the automatic inspection timer. Valid option fields stay synchronized
 when another field is temporarily invalid; conversion still validates the complete
 controls before launch.
+
+`RecipeSaveRuntime` completions are also serviced by ViewerApp's existing owner
+completion timer (`OwnerCompletionTransportActive` / `MaintainOwnerCompletions`)
+alongside `PostMessageW` delivery so detached background saves cannot stall pending
+accounting or close drains if message delivery drops. Detached `EditSession` save
+failures retain the complete `DocumentSessionSnapshot` (including Undo/Redo
+history, node IDs, saved revision), frozen save settings and bounded preview inside
+`FailedRecipeSaveSnapshot`; revisiting the source while queued presents its
+identity-checked pending preview while holding `sourceSavePending`, and revisiting
+or closing after failure restores the quick `DocumentSession` or retries through
+`RetryFailedRecipeSaves`. Both legacy recipe and detached Session retries enter
+`RecipeSaveRuntime::EnqueueFailedSessionRetry`, retiring the matching failure ID
+only after admission and publishing the new generation token after fallible queue
+and bookkeeping allocations succeed. Ordinary new submissions continue through
+`BeginSubmission` / `EnqueueLatest`.

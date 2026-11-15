@@ -77,6 +77,22 @@ int main() {
     }
 
     {
+        // Detached background save/commit of another source leaves the newly opened
+        // source unblocked (editSaveBusy=false, sourceSavePending=false) even while
+        // recipeSaveBusy and fileCommitBusy are true.
+        auto state = NormalState();
+        state.recipeSaveBusy = true;
+        state.fileCommitBusy = true;
+        state.sourceSavePending = false;
+        state.editSaveBusy = false;
+        OperationGate gate(state);
+        assert(gate.CanNavigate().allowed);
+        assert(gate.CanMutateImage().allowed);
+        assert(gate.CanEnterEdit().allowed);
+        assert(gate.CanCommit().allowed);
+    }
+
+    {
         auto state = NormalState();
         state.editWorkspaceActive = true;
         state.editWorkspaceHasOriginalPreview = true;

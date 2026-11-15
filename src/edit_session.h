@@ -167,6 +167,52 @@ public:
         std::uint64_t historyNodeId = 0u;
     };
 
+    struct HistorySnapshotEntry {
+        EditSessionState state{};
+        std::wstring label;
+        std::uint64_t revision = 0u;
+        std::uint64_t historyNodeId = 0u;
+    };
+
+    struct DocumentSessionSnapshot {
+        bool valid = false;
+        std::uint32_t sourceWidth = 0u;
+        std::uint32_t sourceHeight = 0u;
+        EditSessionState currentState{};
+        EditSessionState savedState{};
+        std::vector<HistorySnapshotEntry> undo;
+        std::vector<HistorySnapshotEntry> redo;
+        std::uint64_t revision = 0u;
+        std::uint64_t savedRevision = 0u;
+        std::wstring lastHistoryLabel;
+        std::uint64_t currentHistoryNodeId = 0u;
+        std::uint64_t nextHistoryNodeId = 1u;
+        std::uint64_t stateVersion = 0u;
+
+        bool IsValid() const noexcept {
+            if (!valid || sourceWidth == 0u || sourceHeight == 0u ||
+                undo.empty() || currentHistoryNodeId == 0u ||
+                nextHistoryNodeId <= currentHistoryNodeId || stateVersion == 0u) {
+                return false;
+            }
+            if (undo.back().historyNodeId != currentHistoryNodeId ||
+                undo.back().revision != revision) {
+                return false;
+            }
+            for (const HistorySnapshotEntry& entry : undo) {
+                if (entry.historyNodeId == 0u || entry.historyNodeId >= nextHistoryNodeId) {
+                    return false;
+                }
+            }
+            for (const HistorySnapshotEntry& entry : redo) {
+                if (entry.historyNodeId == 0u || entry.historyNodeId >= nextHistoryNodeId) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
     void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
         active_ = true;
         sourceWidth_ = sourceWidth;
@@ -196,6 +242,71 @@ public:
         currentHistoryNodeId_ = 0u;
         nextHistoryNodeId_ = 1u;
         stateVersion_ = 0u;
+    }
+
+    DocumentSessionSnapshot CaptureSnapshot() const {
+        if (!active_ || undo_.empty() || sourceWidth_ == 0u || sourceHeight_ == 0u ||
+            currentHistoryNodeId_ == 0u || nextHistoryNodeId_ <= currentHistoryNodeId_ ||
+            stateVersion_ == 0u) {
+            return {};
+        }
+        DocumentSessionSnapshot snapshot;
+        snapshot.valid = true;
+        snapshot.sourceWidth = sourceWidth_;
+        snapshot.sourceHeight = sourceHeight_;
+        snapshot.currentState = state_;
+        snapshot.savedState = savedState_;
+        snapshot.undo.reserve(undo_.size());
+        for (const HistoryEntry& entry : undo_) {
+            snapshot.undo.push_back(HistorySnapshotEntry{
+                entry.state, entry.label, entry.revision, entry.historyNodeId});
+        }
+        snapshot.redo.reserve(redo_.size());
+        for (const HistoryEntry& entry : redo_) {
+            snapshot.redo.push_back(HistorySnapshotEntry{
+                entry.state, entry.label, entry.revision, entry.historyNodeId});
+        }
+        snapshot.revision = revision_;
+        snapshot.savedRevision = savedRevision_;
+        snapshot.lastHistoryLabel = lastHistoryLabel_;
+        snapshot.currentHistoryNodeId = currentHistoryNodeId_;
+        snapshot.nextHistoryNodeId = nextHistoryNodeId_;
+        snapshot.stateVersion = stateVersion_;
+        return snapshot;
+    }
+
+    bool RestoreSnapshot(const DocumentSessionSnapshot& snapshot) {
+        if (!snapshot.IsValid()) return false;
+        if (active_ &&
+            (sourceWidth_ != snapshot.sourceWidth || sourceHeight_ != snapshot.sourceHeight)) {
+            return false;
+        }
+        std::vector<HistoryEntry> restoredUndo;
+        restoredUndo.reserve(snapshot.undo.size());
+        for (const HistorySnapshotEntry& entry : snapshot.undo) {
+            restoredUndo.push_back(HistoryEntry{
+                entry.state, entry.label, entry.revision, entry.historyNodeId});
+        }
+        std::vector<HistoryEntry> restoredRedo;
+        restoredRedo.reserve(snapshot.redo.size());
+        for (const HistorySnapshotEntry& entry : snapshot.redo) {
+            restoredRedo.push_back(HistoryEntry{
+                entry.state, entry.label, entry.revision, entry.historyNodeId});
+        }
+        active_ = true;
+        sourceWidth_ = snapshot.sourceWidth;
+        sourceHeight_ = snapshot.sourceHeight;
+        state_ = snapshot.currentState;
+        savedState_ = snapshot.savedState;
+        undo_ = std::move(restoredUndo);
+        redo_ = std::move(restoredRedo);
+        revision_ = snapshot.revision;
+        savedRevision_ = snapshot.savedRevision;
+        lastHistoryLabel_ = snapshot.lastHistoryLabel;
+        currentHistoryNodeId_ = snapshot.currentHistoryNodeId;
+        nextHistoryNodeId_ = snapshot.nextHistoryNodeId;
+        stateVersion_ = snapshot.stateVersion;
+        return true;
     }
 
     bool Active() const noexcept { return active_; }

@@ -65,6 +65,10 @@ struct ViewerSaveRequest {
 class CommitPostActionAuthority {
 public:
     std::uint64_t Begin() noexcept;
+    // Reserve an ID without replacing the live action; activate only after
+    // the corresponding save has acquired queue ownership.
+    std::uint64_t Reserve() noexcept;
+    void Activate(std::uint64_t id) noexcept { if (id != 0u) activeId_ = id; }
     void Cancel() noexcept { activeId_ = 0u; }
     bool Matches(std::uint64_t id) const noexcept {
         return id != 0u && id == activeId_;
@@ -160,6 +164,15 @@ public:
         FileIdentityRecord sourceIdentity,
         std::uint64_t sessionRevision,
         std::uint64_t submissionGeneration);
+
+    // Prepare a ticket without superseding an already admitted commit.
+    EditCommitTicket Prepare(
+        const EditCommitRequest& request,
+        std::wstring sourcePath,
+        FileIdentityRecord sourceIdentity,
+        std::uint64_t sessionRevision,
+        std::uint64_t submissionGeneration);
+    void PublishPrepared(EditCommitTicket&& ticket) noexcept;
 
     bool Active() const noexcept { return active_.Valid(); }
     const EditCommitTicket& ActiveTicket() const noexcept { return active_; }

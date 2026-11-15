@@ -90,7 +90,7 @@
 
     bool TryNavigateToBrowseMember(const std::wstring& path) {
         if (workspaceMode_ != WorkspaceMode::Normal ||
-            ToolbarRotationAutoSaveDisplayedSourceMatches() || !CanReplaceCurrentSource() ||
+            !CanReplaceCurrentSource() ||
             !CurrentOperationGate().CanNavigate().allowed || CurrentFileUsesStandaloneViewer() ||
             BrowseContentKindForPath(path) != BrowseContentKind::Image2D ||
             (!folderBrowse_.HasExplicitInputSource() &&
@@ -529,11 +529,7 @@
 
         const BrowseContentKind targetKind = BrowseContentKind::Image2D;
         const bool groupNavigationActive = RawJpegGroupNavigationActive();
-        size_t target = (ToolbarRotationAutoSaveDisplayedSourceMatches() &&
-            toolbarRotationAutoSave_.deferredTarget &&
-            *toolbarRotationAutoSave_.deferredTarget < files_.size())
-            ? *toolbarRotationAutoSave_.deferredTarget
-            : currentIndex_;
+        size_t target = currentIndex_;
 
         const int replayDirection = stepDelta < 0 ? -1 : 1;
         std::uint64_t stepsRemaining = stepDelta < 0
@@ -598,8 +594,7 @@
             return;
         }
 
-        if (DeferToolbarRotationNavigation(target)) return;
-        if (!ConfirmSaveOrDiscardEdits()) return;
+        if (!ConfirmBrowseNavigationTarget(target)) return;
         ClearDirectCompareRecall();
 
         const ULONGLONG navigationNow = GetTickCount64();

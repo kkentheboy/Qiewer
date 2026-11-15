@@ -547,14 +547,6 @@ struct ScopedComApartment {
     ScopedComApartment& operator=(const ScopedComApartment&) = delete;
 };
 
-bool SameStableFileObject(
-    const FileIdentityRecord& left,
-    const FileIdentityRecord& right) noexcept {
-    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
-        left.volumeSerialNumber == right.volumeSerialNumber &&
-        left.fileIndex == right.fileIndex;
-}
-
 HANDLE OpenExclusiveDeleteHandle(const std::wstring& path, DWORD extraAccess = 0u) noexcept {
     HANDLE file = CreateFileW(
         path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | extraAccess,
@@ -848,12 +840,17 @@ bool PinZoneIdentifier(HANDLE file, ScopedFileHandle& zone, DWORD access, DWORD&
         FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (!length || length >= path.size()) {
         error = length ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
     }
     const std::wstring name = std::wstring(path.data(), length) + L":Zone.Identifier";
     zone.reset(CreateFileW(name.c_str(), access, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (zone.value == INVALID_HANDLE_VALUE) { error = GetLastError(); return false; }
+    if (zone.value == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_OPEN_FAILED;
+        return false;
+    }
     if (!SameStableFileObject(QueryFileHandleIdentity(file), QueryFileHandleIdentity(zone.value))) {
         error = ERROR_INVALID_DATA;
         zone.reset();
@@ -938,9 +935,14 @@ bool PreserveZoneIdentifier(HANDLE source, HANDLE staged, DWORD& error) {
         if (written != packet.size()) { error = ERROR_WRITE_FAULT; return false; }
         if (!backup.Finish(error)) return false;
     }
-    if (!FlushFileBuffers(staged) ||
-        !ReadZoneIdentifier(staged, stagedPresent, stagedBytes, error)) {
-        if (!error) error = GetLastError();
+    if (!FlushFileBuffers(staged)) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_WRITE_FAULT;
+        return false;
+    }
+    if (!ReadZoneIdentifier(staged, stagedPresent, stagedBytes, error)) {
+        if (error == ERROR_SUCCESS) error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
     }
     if (!stagedPresent || stagedBytes != sourceBytes) { error = ERROR_INVALID_DATA; return false; }
@@ -985,6 +987,7 @@ bool SameOwnerAndDacl(
             leftDescriptor, &leftDaclPresent, &leftDacl, &leftDaclDefaulted) != FALSE &&
         GetSecurityDescriptorDacl(
             rightDescriptor, &rightDaclPresent, &rightDacl, &rightDaclDefaulted) != FALSE;
+    const DWORD descriptorError = descriptorShapeValid ? ERROR_SUCCESS : GetLastError();
     PSID simulatedLeftOwner = nullptr;
     PSID effectiveLeftOwner = leftOwner;
     bool simulatedLeftOwnerValid = true;
@@ -1022,7 +1025,6 @@ bool SameOwnerAndDacl(
     (void)leftDaclDefaulted;
     (void)rightDaclDefaulted;
 
-    const DWORD descriptorError = descriptorShapeValid ? ERROR_SUCCESS : GetLastError();
     if (simulatedLeftOwner) (void)FreeSid(simulatedLeftOwner);
     (void)LocalFree(leftDescriptor);
     (void)LocalFree(rightDescriptor);
@@ -1044,7 +1046,8 @@ bool ValidateReplaceMetadataBase(
     BY_HANDLE_FILE_INFORMATION stagedInfo{};
     if (!IsRegularFileHandle(original, &originalInfo) ||
         !IsRegularFileHandle(staged, &stagedInfo)) {
-        error = GetLastError() == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : GetLastError();
+        const DWORD lastError = GetLastError();
+        error = lastError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : lastError;
         return false;
     }
     if ((originalInfo.dwFileAttributes & FILE_ATTRIBUTE_ENCRYPTED) != 0u ||
@@ -1094,6 +1097,7 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
     if (!GetFileInformationByHandle(original, &sourceInfo) ||
         !GetFileInformationByHandle(staged, &stageInfo)) {
         error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
     }
     constexpr DWORD unsupported = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
@@ -1112,23 +1116,27 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
     }
     DWORD securityBytes = 0u;
     GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION, nullptr, 0u, &securityBytes);
+    const DWORD sourceQueryError = GetLastError();
     std::vector<BYTE> security(securityBytes);
     SECURITY_DESCRIPTOR_CONTROL sourceControl{};
     DWORD revision = 0u;
     if (security.empty() || !GetKernelObjectSecurity(original, DACL_SECURITY_INFORMATION,
             security.data(), securityBytes, &securityBytes) ||
         !GetSecurityDescriptorControl(security.data(), &sourceControl, &revision)) {
-        error = GetLastError();
+        error = security.empty() ? sourceQueryError : GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
         return false;
     }
     DWORD initialBytes = 0u;
     GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &initialBytes);
+    const DWORD stageQueryError = GetLastError();
     std::vector<BYTE> initialSecurity(initialBytes);
     SECURITY_DESCRIPTOR_CONTROL initialControl{};
     if (initialSecurity.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
             initialSecurity.data(), initialBytes, &initialBytes) ||
         !GetSecurityDescriptorControl(initialSecurity.data(), &initialControl, &revision)) {
-        error = GetLastError();
+        error = initialSecurity.empty() ? stageQueryError : GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
         return false;
     }
     const bool protectionChanged = (initialControl & SE_DACL_PROTECTED) !=
@@ -1144,16 +1152,22 @@ bool PreserveReplacementMetadata(HANDLE original, HANDLE staged,
             preserveTimes ? &sourceInfo.ftLastAccessTime : nullptr,
             preserveTimes ? &sourceInfo.ftLastWriteTime : nullptr)) {
         error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
     }
     DWORD verifiedBytes = 0u;
     GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION, nullptr, 0u, &verifiedBytes);
+    const DWORD verifyQueryError = GetLastError();
     std::vector<BYTE> verified(verifiedBytes);
     SECURITY_DESCRIPTOR_CONTROL stageControl{};
     if (verified.empty() || !GetKernelObjectSecurity(staged, DACL_SECURITY_INFORMATION,
             verified.data(), verifiedBytes, &verifiedBytes) ||
-        !GetSecurityDescriptorControl(verified.data(), &stageControl, &revision) ||
-        (stageControl & SE_DACL_PROTECTED) != (sourceControl & SE_DACL_PROTECTED) ||
+        !GetSecurityDescriptorControl(verified.data(), &stageControl, &revision)) {
+        error = verified.empty() ? verifyQueryError : GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
+        return false;
+    }
+    if ((stageControl & SE_DACL_PROTECTED) != (sourceControl & SE_DACL_PROTECTED) ||
         !SameOwnerAndDacl(original, staged, error, createdCopy)) {
         if (error == ERROR_SUCCESS) error = ERROR_INVALID_SECURITY_DESCR;
         return false;
@@ -2836,6 +2850,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     if (!stagedPath.empty()) RetainStagePathNoThrow(result, stagedPath);
     if (source.empty() || stagedPath.empty() || !expectedIdentity ||
         !expectedIdentity->valid || !expectedIdentity->hasStableFileId) {
+        result.stage = L"source-identity";
         result.errorCode = ERROR_INVALID_PARAMETER;
         result.error = L"原位保存缺少源文件稳定版本身份，未覆盖任何文件。";
         return result;
@@ -2846,12 +2861,14 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     ScopedFileHandle original(OpenExclusiveDeleteHandle(source, GENERIC_READ));
     if (original.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
+        result.stage = L"source-open";
         result.error = Win32ErrorText(L"无法锁定原始文件对象：", result.errorCode);
         return result;
     }
     const FileIdentityRecord before = QueryFileHandleIdentity(original.value);
     if (!SameStableFileObject(*expectedIdentity, before) ||
         !SameFileIdentity(*expectedIdentity, before)) {
+        result.stage = L"source-version";
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"源文件的实际对象或版本已变更，拒绝覆盖。";
         return result;
@@ -2864,6 +2881,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (stage.value == INVALID_HANDLE_VALUE) {
         result.errorCode = GetLastError();
+        result.stage = L"stage-open";
         result.error = Win32ErrorText(L"无法保护暂存对象：", result.errorCode);
         return result;
     }
@@ -2872,6 +2890,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         SameStableFileObject(before, prepared) ||
         (expectedStaged && (!expectedStaged->valid || !expectedStaged->hasStableFileId ||
             !SameFileIdentity(*expectedStaged, prepared)))) {
+        result.stage = L"stage-identity";
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"暂存对象身份不可用或与原文件共享对象，拒绝覆盖。";
         return result;
@@ -2879,24 +2898,49 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
 
     DWORD metadataError = ERROR_SUCCESS;
     ScopedFileHandle originalZone, stagedZone;
-    const bool metadataReady = PinZoneIdentifier(original.value, originalZone, GENERIC_READ, metadataError) &&
-        ValidateReplaceMetadataBase(original.value, stage.value, metadataError) &&
-        PreserveReplacementMetadata(original.value, stage.value, preserveTimes, metadataError) &&
-        PreserveZoneIdentifier(original.value, stage.value, metadataError) &&
-        PinZoneIdentifier(stage.value, stagedZone, GENERIC_READ | GENERIC_WRITE, metadataError) &&
-        (stagedZone.value == INVALID_HANDLE_VALUE || FlushFileBuffers(stagedZone.value)) &&
-        ValidateReplaceMetadata(original.value, stage.value, metadataError);
+    const auto metadataStep = [&](const wchar_t* name, const auto& operation) {
+        result.stage = name;
+        return operation();
+    };
+    const bool metadataReady =
+        metadataStep(L"source-streams", [&] {
+            return PinZoneIdentifier(original.value, originalZone, GENERIC_READ, metadataError);
+        }) &&
+        metadataStep(L"stage-metadata", [&] {
+            return ValidateReplaceMetadataBase(original.value, stage.value, metadataError);
+        }) &&
+        metadataStep(L"metadata-preserve", [&] {
+            return PreserveReplacementMetadata(original.value, stage.value, preserveTimes, metadataError);
+        }) &&
+        metadataStep(L"zone-copy", [&] {
+            return PreserveZoneIdentifier(original.value, stage.value, metadataError);
+        }) &&
+        metadataStep(L"zone-pin", [&] {
+            return PinZoneIdentifier(stage.value, stagedZone, GENERIC_READ | GENERIC_WRITE, metadataError);
+        }) &&
+        metadataStep(L"zone-flush", [&] {
+            if (stagedZone.value == INVALID_HANDLE_VALUE || FlushFileBuffers(stagedZone.value)) return true;
+            metadataError = GetLastError();
+            if (metadataError == ERROR_SUCCESS) metadataError = ERROR_WRITE_FAULT;
+            return false;
+        }) &&
+        metadataStep(L"metadata-verify", [&] {
+            return ValidateReplaceMetadata(original.value, stage.value, metadataError);
+        });
+    const DWORD capturedMetadataError = metadataError;
     const auto metadataStage = QueryFileHandleIdentity(stage.value);
     if (SameStableFileObject(prepared, metadataStage)) result.retainedStagedIdentity = metadataStage;
     if (!metadataReady) {
-        result.errorCode = metadataError == ERROR_SUCCESS ? ERROR_INVALID_DATA : metadataError;
-        result.error = L"原文件与暂存对象的只读、硬链接、附加数据流或所有者/DACL 元数据不满足安全替换条件。";
+        result.errorCode = capturedMetadataError == ERROR_SUCCESS ? ERROR_INVALID_DATA : capturedMetadataError;
+        result.error = L"原文件与暂存对象的只读、硬链接、附加数据流或所有者/DACL 元数据不满足安全替换条件（阶段：" +
+            result.stage + L"，错误代码：" + std::to_wstring(result.errorCode) + L"）。";
         return result;
     }
 
     const auto preparedAfterMetadata = QueryFileHandleIdentity(stage.value);
     if (!SameStableFileObject(prepared, preparedAfterMetadata) ||
         prepared.fileSize != preparedAfterMetadata.fileSize) {
+        result.stage = L"stage-after-metadata";
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"保留来源信息后的暂存对象身份或大小发生变化。";
         return result;
@@ -2904,6 +2948,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     prepared = preparedAfterMetadata;
 
     if (!MatchesStableIdentity(before, QueryFileHandleIdentity(original.value))) {
+        result.stage = L"source-after-metadata";
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"元数据准备期间源文件版本发生变化，未覆盖原文件。";
         return result;
@@ -2928,12 +2973,14 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         if (journal.value != INVALID_HANDLE_VALUE) break;
         const DWORD error = GetLastError();
         if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+            result.stage = L"journal-create";
             result.errorCode = error;
             result.error = Win32ErrorText(L"无法建立恢复责任记录：", error);
             return result;
         }
     }
     if (journal.value == INVALID_HANDLE_VALUE) {
+        result.stage = L"journal-create";
         result.errorCode = ERROR_ALREADY_EXISTS;
         result.error = L"无法取得唯一恢复事务记录名。";
         return result;
@@ -2958,6 +3005,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     DWORD journalError = ERROR_SUCCESS;
     if (!AppendFlushedJournalFrame(
             journal.value, journalText(L"prepared", nullptr), journalError)) {
+        result.stage = L"journal-prepared";
         result.errorCode = journalError == ERROR_SUCCESS ? ERROR_WRITE_FAULT : journalError;
         result.error = L"持久恢复记录写入失败，未移动或覆盖原文件。";
         clearJournal();
@@ -2967,6 +3015,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
 
     DWORD renameError = ERROR_SUCCESS;
     if (!RenameFileHandleWithoutReplacement(original.value, recoveryPath, renameError)) {
+        result.stage = L"original-move";
         result.errorCode = renameError;
         result.error = Win32ErrorText(L"无法安全移动原件，原路径未提交：", renameError);
         clearJournal();
@@ -2994,11 +3043,13 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
             result.error = L"发布失败且原路径被占用；原文件和持久事务记录保留于：" +
                 recoveryPath + L"；" + journalPath;
         }
+        result.stage = L"stage-publish";
         return result;
     }
 
     const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
     if (!SameStableFileObject(prepared, committed)) {
+        result.stage = L"commit-identity";
         result.errorCode = ERROR_INVALID_DATA;
         result.recoveryPath = recoveryPath;
         result.error = L"发布结果无法确认，未销毁原文件恢复件：" + recoveryPath +
@@ -3007,6 +3058,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     }
 
     result.committed = true;
+    result.stage.clear();
     result.committedPath = source;
     result.committedIdentity = committed;
     result.stagedPath.clear();

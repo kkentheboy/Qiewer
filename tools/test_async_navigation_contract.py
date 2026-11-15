@@ -1063,34 +1063,113 @@ else:
     need('windowMinimized_ || zoomAnimating_ || panning_' not in recipe_ready,
          'recipe result is still discarded merely because a view interaction is active')
 
-# Toolbar rotation keeps the ordinary direct-disk transaction.  A queue or
-# publication failure must restore its exact pre-rotate snapshot before the
-# generic legacy retry path can retain a second unsaved writer.
+# Rotation is now a Quick DocumentSession edit, not a direct disk write.
+# Failed attached saves keep the live history; failed detached saves retain the
+# complete immutable snapshot until a physical-identity-checked restore.
 rotate_start = main.find('void RotateCurrent(bool clockwise)')
 rotate_end = main.find('void FlipCurrent(', rotate_start)
 if rotate_start < 0 or rotate_end < 0:
     failures.append('RotateCurrent missing')
 else:
     rotate = main[rotate_start:rotate_end]
-    need('RollbackLatestUndoSnapshotIfImage(preEditImage)' in rotate,
-         'failed direct rotation does not roll back the pre-rotate snapshot')
-    need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
-         'if (queued && authority.generation != 0u)' in rotate,
-         'failed queued rotation does not roll back its direct-disk transaction')
+    need('EnsureQuickRasterEditSession()' in rotate and
+         'crop.RotateQuarterTurn(clockwise);' in rotate and
+         'editWorkspaceRuntime_.Session().Checkpoint(' in rotate and
+         'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();' in rotate and
+         'RotateCurrentJpegLosslessly(' not in rotate and
+         'SaveImageOverOriginal(' not in rotate,
+         'toolbar rotation bypasses the single in-memory Session/history authority')
+
+need('std::optional<RecipeSaveSubmissionAuthority> TryPrepareRecipeSaveAdmission(' in main and
+     'bool TryPublishRecipeSaveAdmission(' in main and
+     'return recipeSave_.EnqueueLatest(' in main and
+     'catch (...)' in main[main.find('bool TryPublishRecipeSaveAdmission('):
+                           main.find('bool QueueRecipeSaveSnapshot(')] and
+     main.count('TryPublishRecipeSaveAdmission(\n                std::move(result)') == 2,
+     'normal save admission must catch allocation failures before replacing prior authority')
+queue_start = main.find('bool QueueEditCommit(')
+queue_end = main.find('bool QueueRecipeSave(', queue_start)
+if queue_start < 0 or queue_end < 0:
+    failures.append('QueueEditCommit missing for Session save contract')
+else:
+    edit_commit = main[queue_start:queue_end]
+    need('editWorkspaceRuntime_.Session().CaptureSnapshot()' in edit_commit and
+         'sessionSnapshot.IsValid()' in edit_commit and
+         'result->editSessionSnapshot = sessionSnapshot;' in edit_commit and
+         'const FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity();' in edit_commit and
+         'result->sourceToken = ticket.source;' in edit_commit,
+         'queued rotation save fails to freeze Session history and source authority')
+
 save_ready_start = main.find('void HandleRecipeSaveReadyResult(')
 save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
 if save_ready_start < 0 or save_ready_end < 0:
-    failures.append('HandleRecipeSaveReady missing for rotation failure contract')
+    failures.append('HandleRecipeSaveReadyResult missing for Session failure contract')
 else:
     save_ready = main[save_ready_start:save_ready_end]
-    need('if (toolbarPendingCurrent && !saved' in save_ready and
-         '!editWorkspaceRuntime_.Session().Active()' in save_ready and
-         'RollbackLatestUndoSnapshotIfImage(result->undoPreview)' in save_ready,
-         'failed rotation completion can fall through without exact rollback')
-    rollback = save_ready[save_ready.find('if (toolbarPendingCurrent && !saved'):]
-    need(rollback.find('RollbackLatestUndoSnapshotIfImage(result->undoPreview)') <
-         rollback.find('if (!saved) {'),
-         'failed rotation rollback occurs after the generic failed-save writer')
+    need('if (result->editSessionSave && !saved)' in save_ready and
+         'const bool commitMatches = matchesActiveSession();' in save_ready and
+         'EditCommitMatches(*result)' in save_ready and
+         'fasticc::MatchesStableFileIdentity(' in save_ready and
+         'result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity()' in save_ready and
+         'editWorkspaceRuntime_.MarkSaveFailed();' in save_ready and
+         'failedSnapshot.editSessionSnapshot = result->editSessionSnapshot;' in save_ready and
+         'recipeSave_.StoreFailedSave(' in save_ready,
+         'failed attached/detached Session save can discard the live history or failed snapshot')
+
+restore_start = main.find('bool TryRestoreFailedDetachedEditSession(')
+restore_end = main.find('void HandleRecipeSaveReadyResult(', restore_start)
+if restore_start < 0 or restore_end < 0:
+    failures.append('detached Session restore missing')
+else:
+    restore = main[restore_start:restore_end]
+    need('snapshot.editSessionSnapshot.IsValid()' in restore and
+         'fasticc::MatchesStableFileIdentity(' in restore and
+         'editWorkspaceRuntime_.Session().RestoreSnapshot(snapshot.editSessionSnapshot)' in restore and
+         'recipeSave_.EraseFailedSaveIfId(' in restore and
+         'recipeSave_.EraseFailedSave(' not in restore,
+         'failed detached Session restoration must validate identity/history and retire only its exact failure ID')
+
+# Failed-save retries must translate admission exceptions into UI failure,
+# leaving the exact retained snapshot in the save owner.
+retry_begin = main.find('bool QueueFailedRecipeSaveSnapshot(')
+retry_end = main.find('void RetryFailedRecipeSaves()', retry_begin)
+if retry_begin < 0 or retry_end < 0:
+    failures.append('missing retained failure retry UI entry point')
+else:
+    retry_body = main[retry_begin:retry_end]
+    need('recipeSave_.EnqueueFailedSessionRetry(' in retry_body and
+         'catch (...)' in retry_body and
+         'ShowToast(' in retry_body,
+         'retry allocation failure can escape the Win32 callback without recovery feedback')
+
+# Successful save admission must return authority without a fallible copy.
+for signature, end_marker in (
+    ('bool QueueRecipeSaveSnapshot(', 'bool QueueEditCommit('),
+    ('bool QueueEditCommit(', 'bool QueueRecipeSave('),
+):
+    first = main.find(signature)
+    last = main.find(end_marker, first)
+    if first < 0 or last < 0:
+        failures.append('save UI submission path missing for exception-safety contract')
+        continue
+    submit = main[first:last]
+    need('if (queuedAuthority) *queuedAuthority = std::move(authority);' in submit and
+         'auto preparedAuthority = TryPrepareRecipeSaveAdmission(' in submit,
+         'UI authority transfer after admission must be nothrow-movable')
+edit_submit = main[main.find('bool QueueEditCommit('):main.find('bool QueueRecipeSave(')]
+need('catch (...)' in edit_submit and 'editCommitCoordinator_.Prepare(' in edit_submit,
+     'ticket preparation exceptions must not escape the Win32 save entry point')
+
+# A success completion must not erase an unrelated newer failure snapshot.
+# Superseding failure records is the admission owner's job, not a late UI callback.
+success_handler_start = main.find('void HandleRecipeSaveReadyResult(')
+success_handler_end = main.find('void ', success_handler_start + len('void HandleRecipeSaveReadyResult('))
+if success_handler_start < 0:
+    failures.append('missing recipe completion handler for failure ownership contract')
+else:
+    completion_handler = main[success_handler_start:success_handler_end] if success_handler_end > 0 else main[success_handler_start:]
+    need('recipeSave_.EraseFailedSave(' not in completion_handler,
+         'successful save completion may erase a newer unowned FailedSave by source path')
 
 request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
 request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)

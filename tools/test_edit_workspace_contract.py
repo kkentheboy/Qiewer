@@ -107,17 +107,24 @@ assert ('ConfirmEditorCrop(); return;' in MAIN or 'ConfirmEditorCrop();' in MAIN
 assert 'editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN
 assert 'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN
 assert 'CommitEditorCropState' not in MAIN
+render_payload = body('bool RenderRecipeSavePayload(', 'void StartRecipeSaveWorker()')
 worker = body('void StartRecipeSaveWorker()', 'void RequestRecipeSaveWorkerStop()')
-assert 'result->editSessionSave' in worker
-assert 'fasticc::RenderEditSession(' in worker
-assert 'result->renderSourcePath' in worker
+assert 'RenderRecipeSavePayload(' in worker
+assert 'result.editSessionSave' in render_payload
+assert 'fasticc::RenderEditSession(' in render_payload
+assert 'result.renderSourcePath' in render_payload
 queue = body('bool QueueEditCommit(', 'bool QueueRecipeSave(')
-assert 'CurrentEditSessionState()' in queue and 'editWorkspaceRuntime_.Session().Revision()' in queue
+assert ('CurrentEditSessionState()' in queue and
+        'editWorkspaceRuntime_.Session().CaptureSnapshot()' in queue and
+        ('editWorkspaceRuntime_.Session().Revision()' in queue or 'sessionSnapshot.revision' in queue))
 assert 'const fasticc::EditSessionState& CurrentEditSessionState() const noexcept' in MAIN
 assert 'result->editSessionState = state;' in queue
+assert 'result->editSessionSnapshot = sessionSnapshot;' in queue
 assert 'result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();' in queue
 assert 'result->editCommitRequest = request;' in queue
-assert 'editCommitCoordinator_.Begin(' in queue
+assert 'editCommitCoordinator_.Prepare(' in queue
+assert 'TryPublishRecipeSaveAdmission(' in queue
+assert 'editCommitCoordinator_.PublishPrepared(std::move(ticket));' in queue
 ready = body('void HandleRecipeSaveReady(', 'bool CurrentSaveCanOverwrite(')
 assert 'editWorkspaceRuntime_.Session().MarkSavedState' in ready
 assert 'editWorkspaceRuntime_.AdoptOriginalDiskPath(result->backupPath)' in ready

@@ -48,6 +48,17 @@ need('HasExtension(CurrentSourcePath(), {L".svg"})' in split_source_admission an
      "SVG Split admission must refuse Shell raster pixels whose vector source dimensions are unverified")
 operation_available = section(main, "bool OperationAvailable(UINT id", "const wchar_t* OperationHelpText(")
 split_admission_case = section(operation_available, "case kOperationSplit:", "case kOperationCompress:")
+edit_subclass = section(ui, "static LRESULT CALLBACK SplitDimensionEditSubclassProc(",
+                        "bool SplitDimensionFocused() const noexcept")
+need("canSwitchSplitDimension" in edit_subclass and
+     "IsWindowVisible(tabTarget)" in edit_subclass and
+     "IsWindowEnabled(tabTarget)" in edit_subclass and
+     "return DefSubclassProc(edit, message, wParam, lParam);" in edit_subclass and
+     "GetNextDlgTabItem(" in edit_subclass and
+     "GetKeyState(VK_SHIFT)" in edit_subclass and
+     "SetFocus(next);" in edit_subclass and
+     "wParam == VK_TAB && canSwitchSplitDimension" in edit_subclass,
+     "Split Tab must delegate unavailable-target focus traversal and preserve IME input")
 need("SplitSourceHasVerifiablePixelDimensions(&sourceReason)" in split_admission_case,
      "Split operation menu must expose the same SVG source-dimension refusal")
 for source in ("src/split_detector.cpp", "src/split_session.cpp", "src/split_ui.inc"):

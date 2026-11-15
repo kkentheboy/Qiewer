@@ -82,11 +82,16 @@ DeleteSourcePostActionResolution ResolveDeleteSourcePostAction(
         action, sourcePath, outputPath, &originalSource.sourceIdentity, committedIdentity);
 }
 
-std::uint64_t CommitPostActionAuthority::Begin() noexcept {
+std::uint64_t CommitPostActionAuthority::Reserve() noexcept {
     ++nextId_;
     if (nextId_ == 0u) ++nextId_;
-    activeId_ = nextId_;
-    return activeId_;
+    return nextId_;
+}
+
+std::uint64_t CommitPostActionAuthority::Begin() noexcept {
+    const auto id = Reserve();
+    Activate(id);
+    return id;
 }
 
 EditCommitRequest EditCommitRequest::InteractiveSave() noexcept {
@@ -117,23 +122,40 @@ EditCommitRequest EditCommitRequest::OneShotOverwrite() noexcept {
     return request;
 }
 
+EditCommitTicket EditCommitCoordinator::Prepare(
+    const EditCommitRequest& request,
+    std::wstring sourcePath,
+    FileIdentityRecord sourceIdentity,
+    std::uint64_t sessionRevision,
+    std::uint64_t submissionGeneration) {
+    if (sourcePath.empty() || !sourceIdentity.valid || submissionGeneration == 0u) {
+        return {};
+    }
+    if (nextId_ == 0u) nextId_ = 1u;
+    EditCommitTicket ticket;
+    ticket.id = nextId_++;
+    ticket.request = request;
+    ticket.source.sourcePath = std::move(sourcePath);
+    ticket.source.sourceIdentity = std::move(sourceIdentity);
+    ticket.source.sessionRevision = sessionRevision;
+    ticket.source.submissionGeneration = submissionGeneration;
+    return ticket;
+}
+
+void EditCommitCoordinator::PublishPrepared(EditCommitTicket&& ticket) noexcept {
+    Reset();
+    active_ = std::move(ticket);
+}
+
 EditCommitTicket EditCommitCoordinator::Begin(
     const EditCommitRequest& request,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity,
     std::uint64_t sessionRevision,
     std::uint64_t submissionGeneration) {
-    Reset();
-    if (sourcePath.empty() || !sourceIdentity.valid || submissionGeneration == 0u) {
-        return {};
-    }
-    if (nextId_ == 0u) nextId_ = 1u;
-    active_.id = nextId_++;
-    active_.request = request;
-    active_.source.sourcePath = std::move(sourcePath);
-    active_.source.sourceIdentity = std::move(sourceIdentity);
-    active_.source.sessionRevision = sessionRevision;
-    active_.source.submissionGeneration = submissionGeneration;
+    auto ticket = Prepare(request, std::move(sourcePath), std::move(sourceIdentity),
+        sessionRevision, submissionGeneration);
+    PublishPrepared(std::move(ticket));
     return active_;
 }
 
