@@ -1349,10 +1349,16 @@ def main() -> int:
             "result.sourceToken.MatchesFile(source, currentSourceIdentity)" not in recipe_save_body or
             "result.sourceToken.MatchesSubmission(" not in recipe_save_body):
         failures.append("background recipe save is not anchored to the displayed source revision token")
+    # Rotation now captures source identity through the Quick DocumentSession
+    # and QueueEditCommit, and the worker verifies that immutable identity
+    # again before disk publication. There is no immediate overwrite branch.
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
-    if ("rotateExpectedSourceIdentity = displayedSourceIdentity_" not in rotate_body or
-            rotate_body.count("const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;") != 2):
-        failures.append("rotate auto-save can reacquire an externally replaced source identity")
+    session_queue_body = extract_function(main_cpp, "bool QueueEditCommit(")
+    if ("EnsureQuickRasterEditSession()" not in rotate_body or
+            "editWorkspaceRuntime_.SourceIdentity()" not in session_queue_body or
+            "result->sourceFileIdentity = identity" not in session_queue_body or
+            "result.sourceToken.MatchesFile(source, currentSourceIdentity)" not in recipe_save_body):
+        failures.append("rotate session save can reacquire an externally replaced source identity")
     if ("image->width > std::numeric_limits<UINT>::max() / 4u" not in main_cpp or
             "currentImage_->width > std::numeric_limits<UINT>::max() / 4u" not in main_cpp):
         failures.append("D2D bitmap stride lacks checked-width overflow protection")
