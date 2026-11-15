@@ -89,6 +89,14 @@ bool SameFileIdentityIgnoringChangeTime(
     const FileIdentityRecord& left,
     const FileIdentityRecord& right) noexcept;
 
+bool SameStableFileObject(
+    const FileIdentityRecord& left,
+    const FileIdentityRecord& right) noexcept;
+
+bool MatchesStableFileIdentity(
+    const FileIdentityRecord& expected,
+    const FileIdentityRecord& actual) noexcept;
+
 std::string FileIdentityFingerprintString(const FileIdentityRecord& identity);
 
 } // namespace fasticc

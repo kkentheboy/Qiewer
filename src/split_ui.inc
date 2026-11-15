@@ -793,23 +793,12 @@
             return DefSubclassProc(edit, message, wParam, lParam) | DLGC_WANTALLKEYS;
         }
         if (message == WM_NCDESTROY) {
-            RemovePropW(edit, L"QiewerSplitEditMouseDown");
             RemoveWindowSubclass(edit, SplitDimensionEditSubclassProc, subclass);
         }
-        const bool isMouseButtonDown = (message == WM_LBUTTONDOWN);
-        if (isMouseButtonDown) {
-            SetPropW(edit, L"QiewerSplitEditMouseDown", reinterpret_cast<HANDLE>(1));
-        }
         const LRESULT result = DefSubclassProc(edit, message, wParam, lParam);
-        if (isMouseButtonDown) {
-            RemovePropW(edit, L"QiewerSplitEditMouseDown");
-        }
         if (message == WM_SETFOCUS || message == WM_LBUTTONDOWN) {
             app->splitSession_.ClearSelection();
             app->ClearSplitHoverFeedback(false);
-            if (message == WM_SETFOCUS && GetPropW(edit, L"QiewerSplitEditMouseDown") == nullptr) {
-                SendMessageW(edit, EM_SETSEL, 0, -1);
-            }
             app->InvalidateImageViewport();
         } else if (message == WM_MOUSEMOVE) {
             app->ClearSplitHoverFeedback(true);

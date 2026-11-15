@@ -436,12 +436,124 @@ void CheckLogicalPathKeyControlsSourceAliasing() {
           "failed snapshots must retain display spelling while using the logical key");
     const auto retryAuthority = failedRuntime.BeginSubmission(
         L"C:\\QiewerCase\\photo.jpg", 49u, insensitiveKey);
-    Check(!failedRuntime.HasFailedSaves(),
-          "a same-logical-path submission must clear an aliased failed snapshot");
+    Check(failedRuntime.HasFailedSaves(),
+          "reserving a retry submission before enqueue must keep the failed snapshot intact");
     Check(failedRuntime.CancelSubmission(
               L"C:\\QiewerCase\\photo.jpg", retryAuthority.generation, 49u) ==
               fasticc::RecipeSaveCancellationDecision::Cancelled,
           "the failed alias retry reservation must be cancellable before enqueue");
+    Check(failedRuntime.HasFailedSaves(),
+          "cancelling an unqueued submission must not drop the failed snapshot");
+
+    // Atomic retry handoff tests (P1-1, P1-2, P1-3):
+    // 1. Frozen saveSettings, sessionRevision, and full DocumentSessionSnapshot roundtrip.
+    // 2. Failed enqueue (null payload / stale failureId) keeps failedSaves_ intact.
+    // 3. Atomic retry retires ONLY matching old failureId, assigns fresh generation,
+    //    and a fast failure storing a newer failureId cannot be erased by stale cleanup.
+    {
+        fasticc::DocumentSession::DocumentSessionSnapshot sessionSnapshot;
+        sessionSnapshot.valid = true;
+        sessionSnapshot.sourceWidth = 320u;
+        sessionSnapshot.sourceHeight = 240u;
+        fasticc::DocumentSession::HistorySnapshotEntry e0{
+            fasticc::EditSessionState{}, L"原始状态", 0u, 1u};
+        fasticc::DocumentSession::HistorySnapshotEntry e1 = e0;
+        e1.state.crop.quarterTurns = 1;
+        e1.state.crop.enabled = true;
+        e1.label = L"rotate-1";
+        e1.revision = 1u;
+        e1.historyNodeId = 2u;
+        fasticc::DocumentSession::HistorySnapshotEntry e2 = e1;
+        e2.state.crop.quarterTurns = 2;
+        e2.label = L"rotate-2";
+        e2.revision = 2u;
+        e2.historyNodeId = 3u;
+        fasticc::DocumentSession::HistorySnapshotEntry e3 = e2;
+        e3.state.color.exposureEv = 1.25f;
+        e3.label = L"brightness";
+        e3.revision = 3u;
+        e3.historyNodeId = 4u;
+        sessionSnapshot.undo = {e0, e1, e2, e3};
+        sessionSnapshot.currentState = e3.state;
+        sessionSnapshot.savedState = e0.state;
+        sessionSnapshot.revision = 3u;
+        sessionSnapshot.savedRevision = 0u;
+        sessionSnapshot.currentHistoryNodeId = 4u;
+        sessionSnapshot.nextHistoryNodeId = 5u;
+        sessionSnapshot.stateVersion = 4u;
+        Check(sessionSnapshot.IsValid(), "snapshot fixture must satisfy DocumentSessionSnapshot::IsValid");
+
+        fasticc::FailedRecipeSaveSnapshot retrySnapshot;
+        retrySnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
+        retrySnapshot.sourceFileIdentity.valid = true;
+        retrySnapshot.sourceFileIdentity.hasStableFileId = true;
+        retrySnapshot.sourceFileIdentity.volumeSerialNumber = 55u;
+        retrySnapshot.sourceFileIdentity.fileIndex = 88u;
+        retrySnapshot.sourceFileIdentity.logicalPathKey = insensitiveKey;
+        retrySnapshot.editSessionSave = true;
+        retrySnapshot.overwriteRequested = false;
+        retrySnapshot.sessionRevision = sessionSnapshot.revision;
+        retrySnapshot.saveSettings.quickJpegQuality = 73;
+        retrySnapshot.saveSettings.cropJpegQuality = 81;
+        retrySnapshot.saveSettings.overwriteOriginal = false;
+        retrySnapshot.hasSaveSettings = true;
+        retrySnapshot.editSessionState = sessionSnapshot.currentState;
+        retrySnapshot.editSessionSnapshot = sessionSnapshot;
+        failedRuntime.StoreFailedSave(retrySnapshot);
+
+        const auto storedOpt = failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey);
+        Check(storedOpt.has_value() && storedOpt->failureId != 0u,
+              "stored retry snapshot must carry a valid failureId");
+        const auto stored = *storedOpt;
+
+        // Failed retry enqueue (null result) leaves failed snapshot intact.
+        Check(!failedRuntime.EnqueueFailedSessionRetry(stored, nullptr, SamePath),
+              "null retry payload must fail cleanly");
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "failed enqueue must preserve existing failed snapshot");
+
+        // Stale retry with wrong failureId must fail without touching newer snapshot.
+        auto staleStored = stored;
+        staleStored.failureId = stored.failureId + 999u;
+        Check(!failedRuntime.EnqueueFailedSessionRetry(
+                  staleStored, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "stale failureId retry must be rejected");
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "stale retry rejection must preserve stored failure snapshot");
+
+        // Successful retry handoff atomically retires failed snapshot and freezes S1 params.
+        fasticc::RecipeSaveSubmissionAuthority handoffAuth;
+        Check(failedRuntime.EnqueueFailedSessionRetry(
+                  stored, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath, &handoffAuth),
+              "EnqueueFailedSessionRetry must enqueue valid retry snapshot");
+        Check(handoffAuth.generation != retryAuthority.generation,
+              "retry handoff must allocate a new generation");
+        Check(!failedRuntime.HasFailedSaves(),
+              "successful atomic retry handoff must retire the previous failed snapshot");
+
+        auto dequeued = failedRuntime.WaitTakeNext();
+        Check(dequeued != nullptr, "queued retry payload must be dequeued");
+        Check(dequeued->recipeRevision == sessionSnapshot.revision &&
+                  dequeued->saveSettings.quickJpegQuality == 73 &&
+                  dequeued->saveSettings.cropJpegQuality == 81 &&
+                  !dequeued->saveSettings.overwriteOriginal &&
+                  dequeued->editSessionSnapshot.IsValid() &&
+                  dequeued->editSessionSnapshot.undo.size() == 4u &&
+                  dequeued->sourceToken.MatchesSubmission(
+                      handoffAuth.generation, sessionSnapshot.revision, L"C:\\QiewerCase\\Photo.JPG"),
+              "retry payload must inherit frozen settings, session revision, and full history snapshot");
+
+        // Fast worker failure stores new failure record; stale cleanup by old failureId cannot erase it.
+        failedRuntime.StoreFailedSave(retrySnapshot);
+        const auto newerStored = failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey);
+        Check(newerStored.has_value() && newerStored->failureId != stored.failureId,
+              "fast retry failure must obtain a distinct failureId");
+        failedRuntime.EraseFailedSaveIfId(
+            L"C:\\QiewerCase\\photo.jpg", insensitiveKey, stored.failureId);
+        Check(failedRuntime.FindFailedSave(L"C:\\QiewerCase\\photo.jpg", insensitiveKey).has_value(),
+              "stale failureId cleanup must never erase a newer failure snapshot");
+        failedRuntime.ClearFailedSaves();
+    }
 
     fasticc::FailedRecipeSaveSnapshot eraseSnapshot;
     eraseSnapshot.sourcePath = L"C:\\QiewerCase\\Photo.JPG";
@@ -737,6 +849,14 @@ int main() {
         Check(previewRuntime.PendingPreviewForSource(
                   L"pending-preview.jpg", makeIdentity(101u, 202u)) == preview,
               "PendingPreviewForSource must return exact pending preview for matching identity");
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", fasticc::FileIdentityRecord{}) == nullptr,
+              "PendingPreviewForSource must fail-closed on invalid current identity");
+        auto unstableIdentity = makeIdentity(101u, 202u);
+        unstableIdentity.hasStableFileId = false;
+        Check(previewRuntime.PendingPreviewForSource(
+                  L"pending-preview.jpg", unstableIdentity) == nullptr,
+              "PendingPreviewForSource must fail-closed when stable file id is missing");
         Check(previewRuntime.PendingPreviewForSource(
                   L"pending-preview.jpg", makeIdentity(999u, 202u)) == nullptr,
               "PendingPreviewForSource must reject mismatched file identity");

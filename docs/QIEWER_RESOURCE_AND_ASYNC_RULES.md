@@ -462,6 +462,7 @@ after it cannot compensate by deleting a published output: the transaction
 settles as committed or failed, and completion retires the exact request once.
 An already committed stale result still invalidates its disk caches and
 transfers or retains its undo checkpoint, without executing a stale post action.
+Likewise, a background save completion for the same pathname only mutates active session/commit/busy state when both `MatchesStableFileIdentity` and `EditCommitMatches` prove it belongs to the current active session (`S2` cannot be marked clean by a late `S1` result). Failed detached saves freeze their original `saveSettings`, `sessionRevision`, `sourceToken`, and `DocumentSessionSnapshot`; retries assign a fresh execution `generation` and retire the replaced failure record by `failureId` atomically under `RecipeSaveRuntime::EnqueueFailedSessionRetry()` only after queue admission succeeds, while detached failures during another foreground file's view present a non-modal action toast without blocking or altering foreground state. Pending preview lookup (`PendingPreviewForSource`) also fails closed via `MatchesStableFileIdentity()`.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.

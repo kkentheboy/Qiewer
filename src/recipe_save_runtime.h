@@ -38,6 +38,7 @@ struct RecipeSaveAsyncResult {
     std::uint64_t editCommitId = 0u;
     EditCommitRequest editCommitRequest{};
     EditSessionState editSessionState{};
+    DocumentSession::DocumentSessionSnapshot editSessionSnapshot{};
     AppSettings saveSettings;
     std::shared_ptr<DecodedImage> rendered;
     bool notifyUser = true;
@@ -70,6 +71,12 @@ struct FailedRecipeSaveSnapshot {
     EditCommitRequest editCommitRequest{};
     std::shared_ptr<DecodedImage> previewImage;
     std::wstring lastError;
+    std::uint64_t failureId = 0u;
+    std::uint64_t sessionRevision = 0u;
+    AppSettings saveSettings{};
+    bool hasSaveSettings = false;
+    SourceRevisionToken sourceToken{};
+    DocumentSession::DocumentSessionSnapshot editSessionSnapshot{};
 };
 
 struct RecipeSaveSubmissionAuthority {
@@ -191,6 +198,7 @@ private:
     // lifecycle maps.  The snapshot retains its original sourcePath only as
     // the display/file-operation spelling.
     std::unordered_map<LogicalPathKey, FailedRecipeSaveSnapshot> failedSaves_;
+    std::uint64_t nextFailureId_ = 1u;
     // A failed PostMessage still owns the complete save result.  Keep the
     // original payload in this owner-local queue until the UI consumes it so
     // backupPath, diskSaved and diagnostic fields cannot be lost with the
@@ -411,9 +419,8 @@ public:
             found->second.cancellationRequested || !found->second.pendingPreview) {
             return nullptr;
         }
-        if (currentIdentity.valid && found->second.sourceFileIdentity.valid &&
-            !SameFileIdentity(
-                currentIdentity, found->second.sourceFileIdentity)) {
+        if (!MatchesStableFileIdentity(
+                found->second.sourceFileIdentity, currentIdentity)) {
             return nullptr;
         }
         return found->second.pendingPreview;
@@ -559,12 +566,16 @@ public:
             RecipeSaveRequestState::Queued, false, false, false, false};
         queuedRevisions_[authority.sourceKey] = revision;
         pendingPostActions_.erase(authority.sourceKey);
-        if (clearFailed) failedSaves_.erase(authority.sourceKey);
+        (void)clearFailed;
         return authority;
     }
 
     template <typename SamePath>
-    bool EnqueueLatest(std::unique_ptr<RecipeSaveAsyncResult> result, SamePath&& samePath) {
+    bool EnqueueLatest(
+        std::unique_ptr<RecipeSaveAsyncResult> result,
+        SamePath&& samePath,
+        std::uint64_t retireFailedSaveId = 0u,
+        bool retireAnyFailedForSource = true) {
         if (!result) return false;
         const auto generation = result->generation;
         {
@@ -590,6 +601,7 @@ public:
             // unqueued reservation and cannot decrement another request.
             request->second.sourceFileIdentity = result->sourceFileIdentity;
             request->second.pendingPreview = result->pendingPreview;
+            const LogicalPathKey sourceKey = request->second.sourceKey;
             queue_.push_back(std::move(result));
             request->second.enqueued = true;
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
@@ -605,7 +617,149 @@ public:
                     DecrementPendingCount();
                 } else ++iterator;
             }
+            if (retireFailedSaveId != 0u) {
+                const auto failed = failedSaves_.find(sourceKey);
+                if (failed != failedSaves_.end() &&
+                    failed->second.failureId == retireFailedSaveId) {
+                    failedSaves_.erase(failed);
+                }
+            } else if (retireAnyFailedForSource) {
+                failedSaves_.erase(sourceKey);
+            }
         }
+        queueCondition_.notify_one();
+        return true;
+    }
+
+    // Atomically hands off a retained failed save record to a fresh queued
+    // retry request. Previous failedSaves_ state is retired only after queue
+    // admission succeeds and only if failureId still matches, so enqueue
+    // failures keep the failed snapshot intact and fast worker failures cannot
+    // be erased by retry cleanup.
+    template <typename SamePath>
+    bool EnqueueFailedSessionRetry(
+        const FailedRecipeSaveSnapshot& snapshot,
+        std::unique_ptr<RecipeSaveAsyncResult> result,
+        SamePath&& samePath,
+        RecipeSaveSubmissionAuthority* outAuthority = nullptr) {
+        if (!result || snapshot.sourcePath.empty() || !snapshot.sourceFileIdentity.valid) {
+            return false;
+        }
+        const LogicalPathKey sourceKey = snapshot.sourceFileIdentity.logicalPathKey.empty()
+            ? ResolveSourceKey(snapshot.sourcePath)
+            : snapshot.sourceFileIdentity.logicalPathKey;
+        const std::uint64_t revision = snapshot.sessionRevision != 0u
+            ? snapshot.sessionRevision
+            : (snapshot.editSessionSave ? 1u : snapshot.recipe.revision);
+        RecipeSaveSubmissionAuthority authority;
+        {
+            std::lock_guard<std::mutex> queueLock(queueMutex_);
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            const auto existingFailed = failedSaves_.find(sourceKey);
+            if (snapshot.failureId != 0u &&
+                (existingFailed == failedSaves_.end() ||
+                 existingFailed->second.failureId != snapshot.failureId)) {
+                return false;
+            }
+
+            std::vector<std::uint64_t> dropped;
+            dropped.reserve(queue_.size());
+            for (const auto& queued : queue_) {
+                if (!queued) continue;
+                const auto candidate = requests_.find(queued->generation);
+                const bool sameSource = candidate != requests_.end()
+                    ? candidate->second.sourceKey == sourceKey
+                    : samePath(queued->sourcePath, snapshot.sourcePath);
+                if (sameSource) dropped.push_back(queued->generation);
+            }
+
+            authority.generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            authority.sourceKey = sourceKey;
+            auto& token = generationTokens_[sourceKey];
+            if (!token) token = std::make_shared<std::atomic<std::uint64_t>>(0u);
+            token->store(authority.generation, std::memory_order_release);
+            authority.token = token;
+
+            result->generation = authority.generation;
+            result->latestGenerationToken = authority.token;
+            result->recipeRevision = revision;
+            result->sourcePath = snapshot.sourcePath;
+            result->renderSourcePath = snapshot.renderSourcePath;
+            result->recipeSource = snapshot.recipeSource;
+            result->undoPreview = snapshot.undoPreview;
+            result->recipe = snapshot.recipe;
+            result->pendingPreview = snapshot.previewImage ? snapshot.previewImage : snapshot.undoPreview;
+            result->editSessionSave = snapshot.editSessionSave;
+            result->editSessionState = snapshot.editSessionState;
+            result->editSessionSnapshot = snapshot.editSessionSnapshot;
+            result->editCommitRequest = snapshot.editCommitRequest;
+            result->sourceFileIdentity = snapshot.sourceFileIdentity;
+            result->cropOutput = snapshot.cropOutput;
+            result->overwriteRequested = snapshot.overwriteRequested;
+            if (snapshot.hasSaveSettings) {
+                result->saveSettings = snapshot.saveSettings;
+                result->saveSettings.overwriteOriginal = snapshot.overwriteRequested;
+            } else {
+                result->saveSettings.overwriteOriginal = snapshot.overwriteRequested;
+            }
+            result->sourceToken.sourcePath = snapshot.sourcePath;
+            result->sourceToken.sourceIdentity = snapshot.sourceFileIdentity;
+            result->sourceToken.sessionRevision = revision;
+            result->sourceToken.submissionGeneration = authority.generation;
+
+            RecipeSaveRequestRecord newRecord{
+                snapshot.sourcePath, sourceKey, authority.generation, revision, token,
+                RecipeSaveRequestState::Queued, false, false, false, true,
+                snapshot.sourceFileIdentity, result->pendingPreview};
+
+            queue_.push_back(std::move(result));
+            try {
+                requests_[authority.generation] = std::move(newRecord);
+                queuedRevisions_[sourceKey] = revision;
+            } catch (...) {
+                queue_.pop_back();
+                requests_.erase(authority.generation);
+                throw;
+            }
+
+            const auto previous = latestGenerationBySource_.find(sourceKey);
+            if (previous != latestGenerationBySource_.end() && previous->second != authority.generation) {
+                const auto oldRequest = requests_.find(previous->second);
+                if (oldRequest != requests_.end()) {
+                    if (oldRequest->second.state == RecipeSaveRequestState::Committing) {
+                        oldRequest->second.cancellationRequested = true;
+                    } else if (!IsTerminalState(oldRequest->second.state)) {
+                        oldRequest->second.state = RecipeSaveRequestState::Cancelled;
+                        oldRequest->second.cancellationRequested = true;
+                    }
+                }
+            }
+            latestGenerationBySource_[sourceKey] = authority.generation;
+            pendingPostActions_.erase(sourceKey);
+            pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
+
+            for (auto iterator = queue_.begin(); iterator != queue_.end();) {
+                if (*iterator && std::find(dropped.begin(), dropped.end(),
+                        (*iterator)->generation) != dropped.end()) {
+                    const auto old = requests_.find((*iterator)->generation);
+                    if (old != requests_.end() && old->second.state != RecipeSaveRequestState::Committing) {
+                        ClearGenerationBookkeepingLocked(old->second, old->first, true);
+                        requests_.erase(old);
+                    }
+                    iterator = queue_.erase(iterator);
+                    DecrementPendingCount();
+                } else ++iterator;
+            }
+            if (snapshot.failureId != 0u) {
+                if (existingFailed != failedSaves_.end() &&
+                    existingFailed->second.failureId == snapshot.failureId) {
+                    failedSaves_.erase(existingFailed);
+                }
+            } else {
+                failedSaves_.erase(sourceKey);
+            }
+        }
+        if (outAuthority) *outAuthority = authority;
         queueCondition_.notify_one();
         return true;
     }
@@ -993,11 +1147,23 @@ public:
         std::lock_guard<std::mutex> lock(stateMutex_);
         failedSaves_.erase(ResolveSourceKey(source, &knownKey));
     }
+    void EraseFailedSaveIfId(
+        const std::wstring& source,
+        const LogicalPathKey& knownKey,
+        std::uint64_t expectedFailureId) {
+        if (expectedFailureId == 0u) return;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = failedSaves_.find(ResolveSourceKey(source, &knownKey));
+        if (found != failedSaves_.end() && found->second.failureId == expectedFailureId) {
+            failedSaves_.erase(found);
+        }
+    }
     void StoreFailedSave(FailedRecipeSaveSnapshot snapshot) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         const LogicalPathKey sourceKey = snapshot.sourceFileIdentity.logicalPathKey.empty()
             ? ResolveSourceKey(snapshot.sourcePath)
             : snapshot.sourceFileIdentity.logicalPathKey;
+        snapshot.failureId = nextFailureId_++;
         failedSaves_[sourceKey] = std::move(snapshot);
     }
     std::optional<FailedRecipeSaveSnapshot> FindFailedSave(

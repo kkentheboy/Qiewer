@@ -51,14 +51,6 @@ bool WriteBytesToHandle(
     return true;
 }
 
-bool SameStableFileObject(
-    const FileIdentityRecord& left,
-    const FileIdentityRecord& right) noexcept {
-    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
-        left.volumeSerialNumber == right.volumeSerialNumber &&
-        left.fileIndex == right.fileIndex;
-}
-
 } // namespace
 
 OwnedTemporaryFile::~OwnedTemporaryFile() noexcept {

@@ -114,9 +114,12 @@ assert 'result.editSessionSave' in render_payload
 assert 'fasticc::RenderEditSession(' in render_payload
 assert 'result.renderSourcePath' in render_payload
 queue = body('bool QueueEditCommit(', 'bool QueueRecipeSave(')
-assert 'CurrentEditSessionState()' in queue and 'editWorkspaceRuntime_.Session().Revision()' in queue
+assert ('CurrentEditSessionState()' in queue and
+        'editWorkspaceRuntime_.Session().CaptureSnapshot()' in queue and
+        ('editWorkspaceRuntime_.Session().Revision()' in queue or 'sessionSnapshot.revision' in queue))
 assert 'const fasticc::EditSessionState& CurrentEditSessionState() const noexcept' in MAIN
 assert 'result->editSessionState = state;' in queue
+assert 'result->editSessionSnapshot = sessionSnapshot;' in queue
 assert 'result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();' in queue
 assert 'result->editCommitRequest = request;' in queue
 assert 'editCommitCoordinator_.Begin(' in queue

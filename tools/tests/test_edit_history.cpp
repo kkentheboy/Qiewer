@@ -1340,5 +1340,74 @@ int main(){
     ok &= sessionSave.Redo();
     ok &= sessionSave.HasUnsavedChanges();
 
+    // P1-1: DocumentSession::CaptureSnapshot / RestoreSnapshot preserves full undo/redo tree,
+    // revisions, saved state, and node identities, and rejects corrupted snapshots cleanly.
+    {
+        DocumentSession multiStep;
+        multiStep.Begin(200, 120);
+        multiStep.State().crop.quarterTurns = 1;
+        multiStep.State().crop.enabled = true;
+        ok &= multiStep.Checkpoint(L"顺时针旋转 90°");
+        const auto nodeR1 = multiStep.CurrentHistoryNodeId();
+        multiStep.State().crop.quarterTurns = 2;
+        ok &= multiStep.Checkpoint(L"顺时针旋转 90°");
+        const auto nodeR2 = multiStep.CurrentHistoryNodeId();
+        multiStep.State().color.exposureEv = 0.75f;
+        ok &= multiStep.Checkpoint(L"调整亮度");
+        const auto nodeBrightness = multiStep.CurrentHistoryNodeId();
+        multiStep.State().color.contrast = 20.0f;
+        ok &= multiStep.Checkpoint(L"调整对比度");
+        ok &= multiStep.Undo(); // place contrast in redo stack while current is brightness
+
+        const auto capturedHistory = multiStep.History();
+        const auto capturedIndex = multiStep.CurrentHistoryIndex();
+        const auto capturedRev = multiStep.Revision();
+        const auto capturedNode = multiStep.CurrentHistoryNodeId();
+        const auto snapshot = multiStep.CaptureSnapshot();
+        ok &= snapshot.IsValid();
+
+        DocumentSession restored;
+        restored.Begin(200, 120);
+        ok &= restored.RestoreSnapshot(snapshot);
+        ok &= restored.Revision() == capturedRev;
+        ok &= restored.CurrentHistoryNodeId() == capturedNode;
+        ok &= restored.CurrentHistoryIndex() == capturedIndex;
+        ok &= restored.History().size() == capturedHistory.size();
+        for (std::size_t i = 0; i < capturedHistory.size(); ++i) {
+            ok &= restored.History()[i].historyNodeId == capturedHistory[i].historyNodeId &&
+                  restored.History()[i].revision == capturedHistory[i].revision &&
+                  restored.History()[i].label == capturedHistory[i].label;
+        }
+        ok &= restored.State().crop.quarterTurns == 2;
+        ok &= std::abs(restored.State().color.exposureEv - 0.75f) < 1e-5f;
+        ok &= restored.HasUnsavedChanges();
+        ok &= restored.CanRedo();
+
+        ok &= restored.Redo();
+        ok &= std::abs(restored.State().color.contrast - 20.0f) < 1e-5f;
+        ok &= restored.Undo();
+        ok &= restored.CurrentHistoryNodeId() == nodeBrightness;
+        ok &= restored.Undo();
+        ok &= restored.CurrentHistoryNodeId() == nodeR2;
+        ok &= restored.State().crop.quarterTurns == 2 && restored.State().color.exposureEv == 0.0f;
+        ok &= restored.HasUnsavedChanges();
+        ok &= restored.Undo();
+        ok &= restored.CurrentHistoryNodeId() == nodeR1;
+        ok &= restored.State().crop.quarterTurns == 1;
+        ok &= restored.HasUnsavedChanges();
+        ok &= restored.Undo();
+        ok &= restored.State().crop.quarterTurns == 0 && !restored.HasUnsavedChanges();
+
+        // Corrupt snapshot must fail without clobbering existing active session.
+        auto badSnapshot = snapshot;
+        badSnapshot.undo.clear();
+        ok &= !restored.RestoreSnapshot(badSnapshot);
+        ok &= restored.Active() && restored.State().crop.quarterTurns == 0 && !restored.HasUnsavedChanges();
+        auto badNodeSnapshot = snapshot;
+        badNodeSnapshot.nextHistoryNodeId = badNodeSnapshot.currentHistoryNodeId;
+        ok &= !restored.RestoreSnapshot(badNodeSnapshot);
+        ok &= restored.Active() && restored.State().crop.quarterTurns == 0;
+    }
+
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;
 }

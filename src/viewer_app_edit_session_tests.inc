@@ -6165,9 +6165,10 @@
             L"returning focus without pointer movement cannot resurrect old hover Delete");
         SyncSplitControlsAfterSessionChange(true);
         SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
         SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
         check(ReadSplitDimension(splitRowsEdit_) == 3 && splitSession_.Detection().rows == 2,
-            L"numeric focus selects existing value and edits a draft");
+            L"selecting existing value and typing edits a draft");
         check(GetFocus() == splitRowsEdit_, L"EN_CHANGE preserves native numeric focus");
         const auto focusedRows = editPaintSamples(splitRowsEdit_);
         const auto idleCols = editPaintSamples(splitColsEdit_);
@@ -6197,6 +6198,7 @@
         check(IsSplitMode() && ReadSplitDimension(splitRowsEdit_) == 2 && !splitControlEditPending_,
             L"field Escape restores draft and stays in Split");
         SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
         SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
         SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
         check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
@@ -6296,10 +6298,23 @@
         SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
         check(selStart == 0u && selEnd == 2u,
             L"mouse drag across Split Edit preserves native character selection");
+        // Non-Tab programmatic SetFocus must not force select-all on existing text.
+        SetFocus(hwnd_);
+        SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == selEnd,
+            L"programmatic SetFocus on Split Edit does not force select-all");
         SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_TAB, 0);
         SendMessageW(splitColsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
         check(GetFocus() == splitColsEdit_ && selStart == 0u && selEnd >= 1u,
             L"Tab switches focus from rows to cols Edit and selects draft");
+        SendMessageW(splitColsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        SendMessageW(splitRowsEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&selStart), reinterpret_cast<LPARAM>(&selEnd));
+        check(GetFocus() == splitRowsEdit_ && selStart == 0u && selEnd == 2u,
+            L"Tab back to rows Edit selects existing draft");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_TAB, 0);
+        check(GetFocus() == splitColsEdit_,
+            L"Tab returns focus to cols Edit for downstream toolbar check");
         RECT multiplyRect{};
         GetWindowRect(splitMultiplyLabel_, &multiplyRect);
         MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&multiplyRect), 2);
@@ -7830,6 +7845,197 @@
             check(detachedCommitted &&
                 VerifySavedImageFile(path, 0, 0, false, &GUID_ContainerFormatJpeg, wicFactory_),
                 L"detached background save commits lossless JPEG rotation to disk");
+
+            // P1-7: same-target navigation while dirty in a single-image list returns before prompt.
+            check(waitFor(isReady, 15000u), L"single-image view is ready before no-op navigate check");
+            RotateCurrent(true);
+            check(dirty_ && files_.size() == 1u, L"single-image rotation is dirty before no-op Navigate");
+            const std::size_t beforeNoopIndex = currentIndex_;
+            Navigate(1);
+            NavigateTo(currentIndex_);
+            check(currentIndex_ == beforeNoopIndex && dirty_,
+                L"P1-7 same-target Navigate and NavigateTo return without prompt or state loss");
+            ResetEditSession();
+
+            // P1-1..P1-6: multi-step edit -> detached save fail while viewing B -> retry preserves S1 -> return to A restores full Undo/Redo -> stale S1 cannot affect S2.
+            const std::filesystem::path parentDir = std::filesystem::path(path).parent_path();
+            const std::wstring failPath = (parentDir / L"detached_fail_a.jpg").wstring();
+            const std::wstring otherPath = (parentDir / L"detached_other_b.jpg").wstring();
+            check(CopyFileW(path.c_str(), failPath.c_str(), FALSE) != FALSE &&
+                CopyFileW(path.c_str(), otherPath.c_str(), FALSE) != FALSE,
+                L"created sibling JPEG fixtures A and B for detached failure recovery");
+            const auto savedFiles = files_;
+            const std::size_t indexA = files_.size();
+            files_.push_back(failPath);
+            const std::size_t indexB = files_.size();
+            files_.push_back(otherPath);
+            NavigateTo(indexA, true);
+            const bool loadedA = waitFor([&] {
+                return SamePath(CurrentSourcePath(), failPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    currentImage_ && bitmap_ && currentImageMatchesSource_;
+            }, 15000u);
+            check(loadedA, L"navigated to fixture A cleanly");
+
+            const int savedQuickQuality = settings_.quickJpegQuality;
+            const bool savedOverwritePref = settings_.overwriteOriginal;
+            settings_.quickJpegQuality = 71;
+            settings_.overwriteOriginal = true;
+            RotateCurrent(true);
+            check(waitFor([&] { return editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.RestoreRequestActive(); }, 15000u),
+                L"first quick rotation recorded in A Session");
+            RotateCurrent(true);
+            check(waitFor([&] { return !editWorkspaceRuntime_.RestoreRequestActive() && CurrentEditSessionState().crop.quarterTurns == 2; }, 15000u),
+                L"second quick rotation recorded in A Session");
+            InvertCurrentImage();
+            check(waitFor([&] {
+                return !editWorkspaceRuntime_.RestoreRequestActive() &&
+                    CurrentEditSessionState().crop.quarterTurns == 2 &&
+                    CurrentEditSessionState().color.invert &&
+                    dirty_;
+            }, 15000u), L"invert recorded as third step in A Session");
+            const std::uint64_t aSessionRevision = editWorkspaceRuntime_.Session().Revision();
+
+            // Hold worker admission and lock A against deletion/rename while keeping read access.
+            std::unique_lock<std::mutex> heavyHold(heavyOperationMutex_);
+            HANDLE lockHandleA = CreateFileW(
+                failPath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr);
+            check(lockHandleA != INVALID_HANDLE_VALUE, L"locked fixture A against rename while allowing read");
+            const bool queuedFailA = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            check(queuedFailA && recipeSave_.HasPending(), L"queued multi-step save on A");
+            ResetEditSession();
+            NavigateTo(indexB, true);
+            const bool loadedB = waitFor([&] {
+                return SamePath(CurrentSourcePath(), otherPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    currentImage_ && bitmap_ && currentImageMatchesSource_;
+            }, 15000u);
+            check(loadedB && !dirty_ && saveStatusWarning_.empty(),
+                L"P1-5 switched to B while A save is pending with clean B foreground status");
+            heavyHold.unlock();
+
+            const bool failedWhileOnB = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() && recipeSave_.FailedSaveCount() >= 1u;
+            }, 15000u);
+            check(failedWhileOnB &&
+                SamePath(CurrentSourcePath(), otherPath) &&
+                !dirty_ && saveStatusWarning_.empty(),
+                L"P1-5 detached A save failure does not clobber foreground B state");
+
+            auto storedFailA = recipeSave_.FindFailedSave(failPath, LogicalCacheKey(failPath));
+            check(storedFailA.has_value() &&
+                storedFailA->hasSaveSettings &&
+                storedFailA->saveSettings.quickJpegQuality == 71 &&
+                storedFailA->saveSettings.overwriteOriginal &&
+                storedFailA->sessionRevision == aSessionRevision &&
+                storedFailA->editSessionSnapshot.IsValid() &&
+                storedFailA->editSessionSnapshot.undo.size() >= 4u,
+                L"P1-1/P1-3 failed snapshot freezes original settings, revision, and full history");
+
+            // P1-2 & P1-3: mutate global settings S2, retry while lock still fails -> verify S1 preserved.
+            settings_.quickJpegQuality = 94;
+            settings_.overwriteOriginal = false;
+            RetryFailedRecipeSaves();
+            const bool retryFailedKeepingS1 = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending() && recipeSave_.FailedSaveCount() >= 1u;
+            }, 15000u);
+            auto afterRetryFail = recipeSave_.FindFailedSave(failPath, LogicalCacheKey(failPath));
+            check(retryFailedKeepingS1 &&
+                afterRetryFail.has_value() &&
+                afterRetryFail->hasSaveSettings &&
+                afterRetryFail->saveSettings.quickJpegQuality == 71 &&
+                afterRetryFail->saveSettings.overwriteOriginal &&
+                afterRetryFail->sessionRevision == aSessionRevision &&
+                afterRetryFail->editSessionSnapshot.IsValid(),
+                L"P1-2/P1-3 retry keeps frozen S1 settings and history when retry fails");
+
+            if (lockHandleA != INVALID_HANDLE_VALUE) {
+                CloseHandle(lockHandleA);
+                lockHandleA = INVALID_HANDLE_VALUE;
+            }
+
+            // P1-1: navigate back to A and verify full multi-step Undo/Redo restoration.
+            NavigateTo(indexA, true);
+            const bool restoredOnReturn = waitFor([&] {
+                return SamePath(CurrentSourcePath(), failPath) &&
+                    !imageLoad_.IsForegroundActive() &&
+                    editWorkspaceRuntime_.Session().Active() &&
+                    dirty_;
+            }, 15000u);
+            check(restoredOnReturn &&
+                recipeSave_.FailedSaveCount() == 0u &&
+                CurrentEditSessionState().crop.quarterTurns == 2 &&
+                CurrentEditSessionState().color.invert,
+                L"P1-1 returning to A restores full active DocumentSession and retires failed snapshot");
+
+            UndoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 1 reverts invert while retaining 2 rotations");
+            UndoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 2 reverts second rotation to 1 quarter turn");
+            UndoLastEdit();
+            check(!dirty_ && CurrentEditSessionState().crop.quarterTurns == 0 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Undo step 3 reverts first rotation cleanly");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 1 restores first rotation");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                !CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 2 restores second rotation");
+            RedoLastEdit();
+            check(dirty_ && CurrentEditSessionState().crop.quarterTurns == 2 &&
+                CurrentEditSessionState().color.invert,
+                L"P1-1 Redo step 3 restores invert");
+
+            // P1-6: stale same-path session S1 completion cannot mutate active session S2.
+            settings_.overwriteOriginal = false;
+            std::unique_lock<std::mutex> staleHold(heavyOperationMutex_);
+            const bool queuedS1 = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
+            check(queuedS1 && recipeSave_.HasPending(), L"P1-6 queued S1 copy save while held");
+            ResetEditSession();
+            const bool createdS2 = EnsureQuickRasterEditSession();
+            if (createdS2) {
+                editWorkspaceRuntime_.Session().State().crop.quarterTurns = 1;
+                editWorkspaceRuntime_.Session().Checkpoint(L"S2旋转");
+                dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+            }
+            check(createdS2 &&
+                editWorkspaceRuntime_.Session().Active() && dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 1,
+                L"P1-6 created distinct active session S2 on same source path");
+            staleHold.unlock();
+            const bool staleDelivered = waitFor([&] {
+                DrainUndeliveredRecipeSaves(false);
+                return !recipeSave_.HasPending();
+            }, 15000u);
+            check(staleDelivered &&
+                editWorkspaceRuntime_.Session().Active() &&
+                dirty_ &&
+                CurrentEditSessionState().crop.quarterTurns == 1 &&
+                !editWorkspaceRuntime_.Session().State().color.invert,
+                L"P1-6 stale S1 completion does not mark S2 clean or overwrite S2 state");
+
+            ResetEditSession();
+            settings_.quickJpegQuality = savedQuickQuality;
+            settings_.overwriteOriginal = savedOverwritePref;
+            files_ = savedFiles;
+            if (currentIndex_ >= files_.size()) currentIndex_ = 0u;
+            LoadCurrent();
+            waitFor(isReady, 15000u);
         }
         fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

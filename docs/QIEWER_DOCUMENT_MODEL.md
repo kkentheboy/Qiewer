@@ -184,6 +184,8 @@ miss on the next edit/retry, rather than a background retry authority.
 
 Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
+When a `DocumentSession` save detaches on navigation, `QueueEditCommit()` captures an immutable `DocumentSession::DocumentSessionSnapshot` via `CaptureSnapshot()` (retaining the active `currentState`, `savedState`, `undo`/`redo` history entries, node IDs, revisions, and `stateVersion`). On background failure and return to the same file, `TryRestoreFailedDetachedEditSession()` restores the full history via `RestoreSnapshot()` only after `MatchesStableFileIdentity()` confirms a valid, stable file identity; partial or invalid history restoration fails closed cleanly and preserves the failed snapshot without substituting a single synthesized `Checkpoint()`.
+
 ## 3. EditWorkspaceRuntime
 
 `EditWorkspaceRuntime` is the workspace lifecycle owner around the session. It owns enter/exit, prepare, preview asynchronous work and save/exit coordination. It may expose the unique `DocumentSession` to domain editing code, but worker/thread implementation details remain encapsulated.

@@ -547,14 +547,6 @@ struct ScopedComApartment {
     ScopedComApartment& operator=(const ScopedComApartment&) = delete;
 };
 
-bool SameStableFileObject(
-    const FileIdentityRecord& left,
-    const FileIdentityRecord& right) noexcept {
-    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
-        left.volumeSerialNumber == right.volumeSerialNumber &&
-        left.fileIndex == right.fileIndex;
-}
-
 HANDLE OpenExclusiveDeleteHandle(const std::wstring& path, DWORD extraAccess = 0u) noexcept {
     HANDLE file = CreateFileW(
         path.c_str(), DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | extraAccess,

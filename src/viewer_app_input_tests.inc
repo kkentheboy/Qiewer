@@ -638,6 +638,33 @@
                 check(!browseWheelZoomGroupActive_,
                     L"resize clears the browse wheel group");
 
+                // P2-1: explicit ExistingBehavior / shortcut StartSmoothZoom retains deferred start and centered ClampPan(true).
+                fitMode_ = false;
+                actualZoom_ = 0.2f;
+                zoomTarget_ = 0.2f;
+                panX_ = 18.0f;
+                panY_ = -12.0f;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                StartSmoothZoom(static_cast<short>(WHEEL_DELTA), firstClient);
+                check(smoothZoomIntent_ == SmoothZoomIntent::ExistingBehavior &&
+                    !browseWheelZoomGroupActive_ &&
+                    zoomAnimating_ &&
+                    std::fabs(actualZoom_ - 0.2f) <= 0.0001f,
+                    L"ExistingBehavior zoom preserves deferred QPC clock without ordinary wheel grouping");
+                zoomLastQpc_ = 0;
+                AdvanceSmoothZoom();
+                check(actualZoom_ > 0.2f &&
+                    std::fabs(panX_) <= 0.5f && std::fabs(panY_) <= 0.5f,
+                    L"ExistingBehavior AdvanceSmoothZoom preserves ClampPan(true) centering");
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                smoothZoomIntent_ = SmoothZoomIntent::ExistingBehavior;
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+
                 const auto savedDisplayedPath = displayedSourceIdentityPath_;
                 const bool savedAwaitingNewFrame = navigationAwaitingNewFrame_;
                 const auto savedWheelTime = lastWheelInteractionTime_;

@@ -256,6 +256,99 @@ void CheckLosslessRotate(
     CHECK(orientation.value() == 3u);  // clockwise map: EXIF 6 -> 3
 }
 
+std::vector<BYTE> AddAppSegment(
+    const std::vector<BYTE>& jpeg,
+    BYTE marker,
+    const std::vector<BYTE>& payload) {
+    CHECK(jpeg.size() >= 2u && jpeg[0] == 0xffu && jpeg[1] == 0xd8u);
+    const std::size_t segmentLength = payload.size() + 2u;
+    CHECK(segmentLength <= 65535u);
+    std::vector<BYTE> result;
+    result.reserve(jpeg.size() + payload.size() + 4u);
+    result.insert(result.end(), jpeg.begin(), jpeg.begin() + 2);
+    result.push_back(0xffu);
+    result.push_back(marker);
+    result.push_back(static_cast<BYTE>(segmentLength >> 8u));
+    result.push_back(static_cast<BYTE>(segmentLength));
+    result.insert(result.end(), payload.begin(), payload.end());
+    result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
+    return result;
+}
+
+bool ContainsMarkerPayload(
+    const std::vector<BYTE>& jpeg,
+    BYTE marker,
+    const std::vector<BYTE>& prefix) {
+    for (std::size_t i = 0u; i + 4u + prefix.size() <= jpeg.size(); ++i) {
+        if (jpeg[i] == 0xffu && jpeg[i + 1u] == marker &&
+            std::memcmp(jpeg.data() + i + 4u, prefix.data(), prefix.size()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CheckLosslessRotateQuarterTurnsAndMetadata(
+    const std::filesystem::path& fixture,
+    const std::filesystem::path& root) {
+    const std::vector<BYTE> iccPayload = {
+        'I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', 0u, 1u, 1u,
+        0x11u, 0x22u, 0x33u, 0x44u};
+    const auto baseJpeg = AddAppSegment(
+        AddExifApp1(ReadBytes(fixture), MakeExifPayload(ByteOrder::Little, 8u, 1u, true)),
+        0xe2u, iccPayload);
+    const auto source = root / "quarter_turns_source.jpg";
+    WriteBytes(source, baseJpeg);
+
+    struct TurnExpectation {
+        int turns;
+        std::uint16_t expectedOrientation;
+    };
+    // Initial orientation in MakeExifPayload(..., includeOrientation=true) is 6.
+    const TurnExpectation cases[] = {
+        {1, 3u},   // +90 deg
+        {2, 8u},   // +180 deg
+        {3, 1u},   // +270 deg
+        {-1, 1u},  // -90 deg == +270 deg
+    };
+    for (std::size_t i = 0u; i < std::size(cases); ++i) {
+        const auto output = root / ("quarter_turn_" + std::to_string(i) + ".jpg");
+        fasticc::FileIdentityRecord outIdentity{};
+        const HRESULT hr = fasticc::RotateJpegLosslesslyQuarterTurns(
+            source.wstring(), output.wstring(), cases[i].turns, &outIdentity);
+        CHECK(hr == S_OK);
+        CHECK(outIdentity.valid);
+        const auto bytes = ReadBytes(output);
+        const auto orientation = FindOrientation(bytes);
+        CHECK(orientation.has_value());
+        CHECK(orientation.value() == cases[i].expectedOrientation);
+        CHECK(ContainsMarkerPayload(bytes, 0xe2u, iccPayload));
+    }
+    const auto noopOutput = root / "quarter_turn_noop.jpg";
+    CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
+        source.wstring(), noopOutput.wstring(), 4) == E_INVALIDARG);
+
+    // Sequential 4 x 90-degree rotations return to orientation 6 with ICC intact.
+    std::filesystem::path stepInput = source;
+    for (int step = 0; step < 4; ++step) {
+        const auto stepOutput = root / ("quarter_seq_" + std::to_string(step) + ".jpg");
+        CHECK(fasticc::RotateJpegLosslesslyQuarterTurns(
+            stepInput.wstring(), stepOutput.wstring(), 1) == S_OK);
+        stepInput = stepOutput;
+    }
+    const auto finalBytes = ReadBytes(stepInput);
+    const auto finalOrientation = FindOrientation(finalBytes);
+    CHECK(finalOrientation.has_value() && finalOrientation.value() == 6u);
+    CHECK(ContainsMarkerPayload(finalBytes, 0xe2u, iccPayload));
+
+    // Invalid/corrupt source triggers clean failure so caller can fall back before commit.
+    const auto corruptSource = root / "corrupt_source.jpg";
+    WriteBytes(corruptSource, {0x00u, 0x01u, 0x02u, 0x03u});
+    const auto corruptOutput = root / "corrupt_output.jpg";
+    CHECK(FAILED(fasticc::RotateJpegLosslesslyQuarterTurns(
+        corruptSource.wstring(), corruptOutput.wstring(), 1)));
+}
+
 }  // namespace
 
 int main() {
@@ -296,6 +389,8 @@ int main() {
         CheckLosslessRotate(fixture, root, "valid_orientation_" + suffix, order,
             8u, 1u, true, true);
     }
+
+    CheckLosslessRotateQuarterTurnsAndMetadata(fixture, root);
 
     std::cout << "[PASS] JPEG EXIF bounds and endian regression\n";
     return 0;

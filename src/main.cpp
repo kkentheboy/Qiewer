@@ -11177,7 +11177,10 @@ private:
                 normalWheelRemainder_ = 0;
                 if (IsCompareVisualMode()) ZoomCompare(static_cast<short>(wheelDelta), point);
                 else StartSmoothZoom(static_cast<short>(wheelDelta), point,
-                    retainBrowseWheelAnchor, jpegWheelZoom);
+                    retainBrowseWheelAnchor, jpegWheelZoom,
+                    ordinaryRasterWheelZoom
+                        ? SmoothZoomIntent::OrdinaryRasterWheel
+                        : SmoothZoomIntent::ExistingBehavior);
                 TraceBrowseView(L"BROWSE_VIEW_INPUT");
                 if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
                 return 0;
@@ -46531,8 +46534,33 @@ void RefreshUiFeedbackTicker() {
             static_cast<short>(pending.delta),
             pending.anchor,
             true,
-            fasticc::IsJpegFamilyExtension(pending.path));
+            fasticc::IsJpegFamilyExtension(pending.path),
+            SmoothZoomIntent::OrdinaryRasterWheel);
         TraceBrowseView(L"BROWSE_VIEW_INPUT");
+    }
+
+    enum class SmoothZoomIntent {
+        ExistingBehavior,
+        OrdinaryRasterWheel,
+    };
+    SmoothZoomIntent smoothZoomIntent_ = SmoothZoomIntent::ExistingBehavior;
+
+    void ApplySmoothZoomPanAndClamp(
+        const fasticc::RasterViewDimensions& imageSize,
+        SmoothZoomIntent intent) {
+        if (intent == SmoothZoomIntent::OrdinaryRasterWheel) {
+            ApplyWheelZoomPanAndAnchor(imageSize);
+            return;
+        }
+        const RECT viewport = ImageCanvasRect();
+        const float centerX = (viewport.left + viewport.right) * 0.5f;
+        const float centerY = (viewport.top + viewport.bottom) * 0.5f;
+        panX_ = zoomAnchorScreen_.x - centerX -
+            (zoomAnchorImage_.x - imageSize.cx * 0.5f) * actualZoom_;
+        panY_ = zoomAnchorScreen_.y - centerY -
+            (zoomAnchorImage_.y - imageSize.cy * 0.5f) * actualZoom_;
+        ClampPan(true);
+        UpdateOverscrollRearmAfterPan(GetTickCount64());
     }
 
     void ApplyWheelZoomPanAndAnchor(const fasticc::RasterViewDimensions& imageSize) {
@@ -46571,13 +46599,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen, bool retainBrowseWheelAnchor = false,
-        bool jpegWheelZoom = false) {
+        bool jpegWheelZoom = false, SmoothZoomIntent intent = SmoothZoomIntent::ExistingBehavior) {
         if (CaptureControlledInputAction(L"Zoom")) return;
         if (wheelDelta == 0) return;
         if (!HasViewportImage()) {
             ResetBrowseWheelZoomGroup();
             return;
         }
+        const bool ordinaryRasterWheel = (intent == SmoothZoomIntent::OrdinaryRasterWheel);
         const ULONGLONG now = GetTickCount64();
         const bool continuingBrowseWheelGroup = retainBrowseWheelAnchor &&
             browseWheelZoomGroupActive_ && browseWheelZoomGroupLastInputAt_ != 0u &&
@@ -46607,10 +46636,11 @@ void RefreshUiFeedbackTicker() {
             static_cast<float>(anchorScreen.y)};
         const float uiScale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
         const bool reuseGroupAnchor = continuingBrowseWheelGroup &&
-            fasticc::ShouldReuseWheelZoomGroupAnchor(
-                fasticc::PointF{zoomAnchorScreen_.x, zoomAnchorScreen_.y},
-                candidateAnchorScreen,
-                uiScale);
+            (!ordinaryRasterWheel ||
+             fasticc::ShouldReuseWheelZoomGroupAnchor(
+                 fasticc::PointF{zoomAnchorScreen_.x, zoomAnchorScreen_.y},
+                 candidateAnchorScreen,
+                 uiScale));
         D2D1_POINT_2F anchorImage = zoomAnchorImage_;
         if (!reuseGroupAnchor) {
             anchorImage = ScreenToImagePointForZoom(
@@ -46640,16 +46670,22 @@ void RefreshUiFeedbackTicker() {
                 candidateAnchorScreen.x,
                 candidateAnchorScreen.y);
         }
-        // Retarget an already running browse-wheel zoom without restarting its
-        // frame clock. An interrupted ease animation or a new smooth zoom
-        // advances one nominal frame immediately so the first wheel message
-        // updates actualZoom_, clamps pan per axis, and invalidates before returning.
-        const bool stepInitialFrame = !retainBrowseWheelAnchor || !wasSmoothZoomAnimating ||
-            !continuingBrowseWheelGroup || zoomLastQpc_ == 0;
+        smoothZoomIntent_ = intent;
         zoomAnimating_ = true;
-        if (stepInitialFrame) {
-            zoomLastQpc_ = 0;
-            AdvanceSmoothZoom();
+        if (ordinaryRasterWheel) {
+            // Retarget an already running ordinary-raster browse-wheel zoom
+            // without restarting its frame clock. An interrupted ease animation
+            // or a new smooth zoom advances one nominal frame immediately so
+            // the first wheel message updates actualZoom_, clamps pan per axis,
+            // and invalidates before returning.
+            const bool stepInitialFrame = !wasSmoothZoomAnimating ||
+                !continuingBrowseWheelGroup || zoomLastQpc_ == 0;
+            if (stepInitialFrame) {
+                zoomLastQpc_ = 0;
+                AdvanceSmoothZoom();
+            }
+        } else if (!retainBrowseWheelAnchor || !wasSmoothZoomAnimating || zoomLastQpc_ == 0) {
+            zoomLastQpc_ = fasticc::QueryPerformanceTicks();
         }
         if (!zoomAnimating_) return;
         bool wakeSourceReady = true;
@@ -46666,6 +46702,7 @@ void RefreshUiFeedbackTicker() {
 
     void FinishSmoothZoomImmediately() {
         const auto imageSize = ViewportImageSize();
+        const SmoothZoomIntent activeIntent = smoothZoomIntent_;
         if (!currentImage_) {
             StopSmoothZoomTicker();
             zoomAnimating_ = false;
@@ -46688,7 +46725,7 @@ void RefreshUiFeedbackTicker() {
             zoomEaseInOut_ = false;
         } else {
             actualZoom_ = zoomTarget_;
-            ApplyWheelZoomPanAndAnchor(imageSize);
+            ApplySmoothZoomPanAndClamp(imageSize, activeIntent);
         }
         zoomAnimating_ = false;
         StopSmoothZoomTicker();
@@ -46704,6 +46741,7 @@ void RefreshUiFeedbackTicker() {
 
     void AdvanceSmoothZoom() {
         const auto imageSize = ViewportImageSize();
+        const SmoothZoomIntent activeIntent = smoothZoomIntent_;
         if (!zoomAnimating_ || !HasViewportImage()) {
             StopSmoothZoomTicker();
             zoomAnimating_ = false;
@@ -46780,7 +46818,7 @@ void RefreshUiFeedbackTicker() {
             actualZoom_ += difference * alpha;
         }
 
-        ApplyWheelZoomPanAndAnchor(imageSize);
+        ApplySmoothZoomPanAndClamp(imageSize, activeIntent);
         if (colorSamplerActive_) {
             UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
         }
@@ -46799,6 +46837,7 @@ void RefreshUiFeedbackTicker() {
         zoomTicker_.Stop();
         zoomUsingFallbackTimer_ = false;
         zoomLastQpc_ = 0;
+        smoothZoomIntent_ = SmoothZoomIntent::ExistingBehavior;
     }
 
     struct PanBounds {
@@ -56867,7 +56906,9 @@ void RefreshUiFeedbackTicker() {
         bool overwriteRequested,
         const FileIdentityRecord& sourceFileIdentity,
         RecipeSaveSubmissionAuthority* queuedAuthority = nullptr,
-        const fasticc::EditCommitPostAction& postAction = {}) {
+        const fasticc::EditCommitPostAction& postAction = {},
+        const fasticc::AppSettings* frozenSettingsOverride = nullptr,
+        std::uint64_t retireFailedSaveId = 0u) {
         if (!recipeSource || recipe.Empty() || source.empty()) return false;
         if ((hwnd_ && !ArmOwnerCompletionTimer()) || !EnsureRecipeSaveWorker()) {
             ShowToast(L"无法启动后台保存任务");
@@ -56895,7 +56936,7 @@ void RefreshUiFeedbackTicker() {
         result->sourceFileIdentity = sourceFileIdentity;
         result->recipeSource = recipeSource;
         result->recipe = recipe;
-        result->saveSettings = settings_;
+        result->saveSettings = frozenSettingsOverride ? *frozenSettingsOverride : settings_;
         result->notifyUser = notifyUser;
         result->cropOutput = cropOutput;
         result->overwriteRequested = overwriteRequested;
@@ -56925,7 +56966,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (!recipeSave_.EnqueueLatest(
             std::move(result),
-            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
+            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
+            retireFailedSaveId)) {
             CancelPostCommitActionAuthority();
             return false;
         }
@@ -56958,7 +57000,13 @@ void RefreshUiFeedbackTicker() {
         // choose semantics with EditCommitRequest; no UI route may compose save,
         // exit and disk-Undo behavior from independent booleans anymore.
         const fasticc::EditSessionState state = CurrentEditSessionState();
-        const std::uint64_t revision = editWorkspaceRuntime_.Session().Revision();
+        const fasticc::DocumentSession::DocumentSessionSnapshot sessionSnapshot =
+            editWorkspaceRuntime_.Session().CaptureSnapshot();
+        if (!sessionSnapshot.IsValid()) {
+            ShowToast(L"无法捕获当前编辑历史，保存已取消");
+            return false;
+        }
+        const std::uint64_t revision = sessionSnapshot.revision;
         FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity().valid
             ? editWorkspaceRuntime_.SourceIdentity() : QueryFileIdentity(
                 editWorkspaceRuntime_.SourcePath(), fasticc::FileIdentityQuerySite::WriteBoundary);
@@ -56980,6 +57028,7 @@ void RefreshUiFeedbackTicker() {
         result->recipeRevision = revision;
         result->editSessionSave = true;
         result->editSessionState = state;
+        result->editSessionSnapshot = sessionSnapshot;
         result->sourcePath = editWorkspaceRuntime_.SourcePath();
         result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();
         result->recipeSource = editWorkspaceRuntime_.OriginalPreview();
@@ -57083,44 +57132,18 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         auto result = std::make_unique<RecipeSaveAsyncResult>();
-        result->recipeRevision = 1u;
-        result->editSessionSave = true;
-        result->editSessionState = snapshot.editSessionState;
-        result->sourcePath = snapshot.sourcePath;
-        result->renderSourcePath = snapshot.renderSourcePath;
-        result->recipeSource = snapshot.recipeSource;
-        result->undoPreview = snapshot.undoPreview;
-        result->pendingPreview = snapshot.previewImage;
-        result->sourceFileIdentity = snapshot.sourceFileIdentity;
-        result->saveSettings = settings_;
         result->notifyUser = false;
-        result->cropOutput = snapshot.cropOutput;
-        result->overwriteRequested = snapshot.overwriteRequested;
-        result->saveSettings.overwriteOriginal = snapshot.overwriteRequested;
-        result->editCommitRequest = snapshot.editCommitRequest;
-        RetireSupersededPostActionForSource(
-            snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey);
-        const fasticc::RecipeSaveSubmissionAuthority authority =
-            recipeSave_.BeginSubmission(
-                snapshot.sourcePath, result->recipeRevision, snapshot.sourceFileIdentity.logicalPathKey);
-        const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
-            recipeSave_.CancelSubmission(
-                snapshot.sourcePath, authority.generation, result->recipeRevision);
-        };
-        std::unique_ptr<const RecipeSaveSubmissionAuthority, decltype(cancelReservation)>
-            reservation(&authority, cancelReservation);
-        result->generation = authority.generation;
-        result->latestGenerationToken = authority.token;
-        result->sourceToken.sourcePath = snapshot.sourcePath;
-        result->sourceToken.sourceIdentity = snapshot.sourceFileIdentity;
-        result->sourceToken.sessionRevision = result->recipeRevision;
-        result->sourceToken.submissionGeneration = authority.generation;
-        if (!recipeSave_.EnqueueLatest(
+        if (!snapshot.hasSaveSettings) {
+            result->saveSettings = settings_;
+        }
+        if (!recipeSave_.EnqueueFailedSessionRetry(
+                snapshot,
                 std::move(result),
                 [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
             return false;
         }
-        reservation.release();
+        RetireSupersededPostActionForSource(
+            snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey);
         if (hwnd_) ArmOwnerCompletionTimer();
         UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), L"正在后台重试保存…");
         UpdateTitle();
@@ -57138,7 +57161,9 @@ void RefreshUiFeedbackTicker() {
                 QueueRecipeSaveSnapshot(
                     snapshot.sourcePath, snapshot.recipeSource, snapshot.undoPreview, snapshot.recipe,
                     snapshot.cropOutput, false, snapshot.overwriteRequested,
-                    snapshot.sourceFileIdentity);
+                    snapshot.sourceFileIdentity, nullptr, {},
+                    snapshot.hasSaveSettings ? &snapshot.saveSettings : nullptr,
+                    snapshot.failureId);
             }
         }
     }
@@ -57372,23 +57397,38 @@ void RefreshUiFeedbackTicker() {
             !SamePath(CurrentSourcePath(), snapshot.sourcePath)) {
             return false;
         }
-        const FileIdentityRecord& targetIdentity =
-            currentIdentity.valid ? currentIdentity : snapshot.sourceFileIdentity;
-        if (currentIdentity.valid && snapshot.sourceFileIdentity.valid &&
-            !fasticc::SameFileIdentity(
-                currentIdentity, snapshot.sourceFileIdentity)) {
+        if (!snapshot.editSessionSnapshot.IsValid()) {
+            saveStatusWarning_ = L"无法完整恢复上次编辑历史，已保留失败快照";
+            ShowToast(L"无法完整恢复编辑历史，已保留失败快照", 3200u);
             return false;
         }
-        if (!targetIdentity.valid ||
-            !editWorkspaceRuntime_.EnsureRasterEditSession(
-                snapshot.recipeSource, snapshot.sourcePath, targetIdentity)) {
+        if (!fasticc::MatchesStableFileIdentity(
+                snapshot.sourceFileIdentity, currentIdentity)) {
+            saveStatusWarning_ = L"原文件版本变化或无法校验，已保留上次保存失败快照";
+            ShowToast(L"原文件版本变化或无法校验，已保留失败快照", 3200u);
             return false;
         }
-        editWorkspaceRuntime_.Session().State() = snapshot.editSessionState;
-        editWorkspaceRuntime_.Session().Checkpoint(L"恢复未保存的编辑");
+        if (!editWorkspaceRuntime_.EnsureRasterEditSession(
+                snapshot.recipeSource, snapshot.sourcePath, currentIdentity)) {
+            return false;
+        }
+        if (!editWorkspaceRuntime_.Session().RestoreSnapshot(snapshot.editSessionSnapshot)) {
+            editWorkspaceRuntime_.ResetWorkspace();
+            dirty_ = false;
+            saveStatusWarning_ = L"无法完整恢复上次编辑历史，已保留失败快照";
+            ShowToast(L"无法完整恢复编辑历史，已保留失败快照", 3200u);
+            UpdateToolbarState();
+            UpdateTitle();
+            return false;
+        }
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-        recipeSave_.EraseFailedSave(
-            snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey);
+        if (snapshot.failureId != 0u) {
+            recipeSave_.EraseFailedSaveIfId(
+                snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey, snapshot.failureId);
+        } else {
+            recipeSave_.EraseFailedSave(
+                snapshot.sourcePath, snapshot.sourceFileIdentity.logicalPathKey);
+        }
         if (snapshot.previewImage) {
             PresentEditSessionPreview(snapshot.previewImage, L"", false);
         }
@@ -57467,22 +57507,29 @@ void RefreshUiFeedbackTicker() {
             toolbarRotationAutoSave_ = {};
         }
         const std::wstring output = result->outputPath;
-        if (!result->warning.empty()) saveStatusWarning_ = result->warning;
+        if (!result->warning.empty() && !result->editSessionSave) {
+            saveStatusWarning_ = result->warning;
+        }
 
         // EditSession saves are state snapshots, not legacy EditRecipe jobs. When the
         // session is still attached to this source, errors keep the live EditSession
         // untouched; when detached (user navigated away), retain the failed snapshot
         // in FailedSaves without polluting any other open image.
         if (result->editSessionSave && !saved) {
-            const bool sameSession = editWorkspaceRuntime_.Session().Active() &&
+            const bool samePathSession = editWorkspaceRuntime_.Session().Active() &&
                 SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath);
-            const bool commitMatches = sameSession && EditCommitMatches(*result);
+            const bool physicalIdentityMatches = samePathSession &&
+                fasticc::MatchesStableFileIdentity(
+                    result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity());
+            const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);
+            const bool sameSession = commitMatches;
             const bool commitUndoRequested = commitMatches && editCommitCoordinator_.UndoRequested();
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
                 CancelPostCommitActionAuthority();
             }
             if (commitMatches) editCommitCoordinator_.Reset();
             if (sameSession) {
+                if (!result->warning.empty()) saveStatusWarning_ = result->warning;
                 editWorkspaceRuntime_.MarkSaveFailed();
                 if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
                     quickEditAction_ = QuickEditAction::None;
@@ -57514,24 +57561,27 @@ void RefreshUiFeedbackTicker() {
                 failedSnapshot.previewImage =
                     result->pendingPreview ? result->pendingPreview : result->undoPreview;
                 failedSnapshot.lastError = result->error;
-                const bool viewedSourceMatches =
+                failedSnapshot.sessionRevision = result->recipeRevision;
+                failedSnapshot.saveSettings = result->saveSettings;
+                failedSnapshot.hasSaveSettings = true;
+                failedSnapshot.sourceToken = result->sourceToken;
+                failedSnapshot.editSessionSnapshot = result->editSessionSnapshot;
+                const bool viewedSourceMatches = !samePathSession &&
                     SamePath(CurrentSourcePath(), result->sourcePath) &&
                     !editWorkspaceRuntime_.Session().Active() &&
                     !dirty_ && editWorkspaceRuntime_.Recipe().Empty();
-                if (viewedSourceMatches &&
-                    TryRestoreFailedDetachedEditSession(
-                        failedSnapshot, QueryFileIdentity(result->sourcePath))) {
-                    // Restored directly back into the quick DocumentSession for this source.
+                if (viewedSourceMatches) {
+                    if (!TryRestoreFailedDetachedEditSession(
+                            failedSnapshot,
+                            QueryFileIdentity(result->sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary))) {
+                        recipeSave_.StoreFailedSave(std::move(failedSnapshot));
+                    }
                 } else {
                     recipeSave_.StoreFailedSave(std::move(failedSnapshot));
-                    saveStatusWarning_ = L"后台保存失败，编辑任务已保留，可重试";
+                    ShowActionToast(
+                        L"后台保存失败，已保留未保存编辑：" +
+                        std::filesystem::path(result->sourcePath).filename().wstring());
                 }
-                const std::wstring detail = result->error.empty()
-                    ? L"后台保存失败，原文件未被替换；编辑任务已保留，可在切换回原图或退出时重试。"
-                    : result->error + L"\n\n原文件未被替换；编辑任务已保留，可在切换回原图或退出时重试。";
-                ShowCenteredMessageBox(hwnd_,
-                    (result->sourcePath + L"\n\n" + detail).c_str(),
-                    L"Qiewer", MB_OK | MB_ICONERROR);
             }
             UpdateEditorControlTexts();
             UpdateToolbarState();
@@ -57570,10 +57620,20 @@ void RefreshUiFeedbackTicker() {
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
                 CancelPostCommitActionAuthority();
             }
-            recipeSave_.StoreFailedSave(FailedRecipeSaveSnapshot{
-                result->sourcePath, result->recipeSource, result->undoPreview,
-                result->recipe, result->sourceFileIdentity,
-                result->cropOutput, result->overwriteRequested});
+            FailedRecipeSaveSnapshot failedSnapshot;
+            failedSnapshot.sourcePath = result->sourcePath;
+            failedSnapshot.recipeSource = result->recipeSource;
+            failedSnapshot.undoPreview = result->undoPreview;
+            failedSnapshot.recipe = result->recipe;
+            failedSnapshot.sourceFileIdentity = result->sourceFileIdentity;
+            failedSnapshot.cropOutput = result->cropOutput;
+            failedSnapshot.overwriteRequested = result->overwriteRequested;
+            failedSnapshot.lastError = result->error;
+            failedSnapshot.sessionRevision = result->recipeRevision;
+            failedSnapshot.saveSettings = result->saveSettings;
+            failedSnapshot.hasSaveSettings = true;
+            failedSnapshot.sourceToken = result->sourceToken;
+            recipeSave_.StoreFailedSave(std::move(failedSnapshot));
             saveStatusWarning_ = L"后台保存失败，编辑任务已保留，可重试";
             const std::wstring detail = result->error.empty()
                 ? L"后台保存失败，原文件未被替换；编辑任务已保留，可在退出时重试。"
@@ -57598,15 +57658,20 @@ void RefreshUiFeedbackTicker() {
             if (!output.empty()) InvalidateCachedPath(output);
             result->rendered.reset();
 
-            const bool sameSession = editWorkspaceRuntime_.Session().Active() &&
+            const bool samePathSession = editWorkspaceRuntime_.Session().Active() &&
                 SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath);
-            const bool commitMatches = sameSession && EditCommitMatches(*result);
+            const bool physicalIdentityMatches = samePathSession &&
+                fasticc::MatchesStableFileIdentity(
+                    result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity());
+            const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);
+            const bool sameSession = commitMatches;
             const fasticc::EditCommitRequest commitRequest = result->editCommitRequest;
-            const bool revisitedCurrentSource = !sameSession &&
+            const bool revisitedCurrentSource = !samePathSession &&
                 SamePath(CurrentSourcePath(), result->sourcePath) &&
                 !editWorkspaceRuntime_.Session().Active() &&
                 !dirty_ && editWorkspaceRuntime_.Recipe().Empty();
             if (sameSession) {
+                if (!result->warning.empty()) saveStatusWarning_ = result->warning;
                 editWorkspaceRuntime_.MarkSaveComplete();
                 editWorkspaceRuntime_.Session().MarkSavedState(result->editSessionState, result->recipeRevision);
                 dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
@@ -57660,7 +57725,9 @@ void RefreshUiFeedbackTicker() {
                         imageLoad_.CurrentGeneration() == before + 1u &&
                         postCommitActionAuthority_.Matches(postAction->authority) &&
                         SamePath(CurrentSourcePath(), result->sourcePath) &&
-                        SameFileIdentity(result->committedIdentity, QueryFileIdentity(result->sourcePath))) {
+                        fasticc::MatchesStableFileIdentity(
+                            result->committedIdentity,
+                            QueryFileIdentity(result->sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary))) {
                         postAction->action.sourceViewGeneration = imageLoad_.CurrentGeneration();
                     }
                 }
