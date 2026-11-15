@@ -20,8 +20,8 @@ constexpr UINT kMessageQuickEditClosed = WM_APP + 53;
 constexpr UINT kMessageQuickEditSaved = WM_APP + 54;
 // lParam owns a heap std::wstring* containing a temporary flattened image path.
 constexpr UINT kMessageQuickEditRenderAsImage = WM_APP + 55;
-// Initial structured document + first editor preview are ready. wParam is the
-// session generation; lParam is nonzero for success and zero for open failure.
+// Structured document and layer list are ready; the exact merged preview may
+// still be decoding. wParam is the session generation; lParam indicates success.
 constexpr UINT kMessageQuickEditReady = WM_APP + 70;
 
 struct OpenOptions {
@@ -40,9 +40,9 @@ struct OpenOptions {
     std::size_t hostPreviewBytes = 0;
     std::uint32_t hostPreviewWidth = 0;
     std::uint32_t hostPreviewHeight = 0;
-    // Keep the embedded child hidden while PSD parsing + first preview are prepared.
-    // The host reveals it after kMessageQuickEditReady, allowing the Viewer to keep
-    // its current frame and loading feedback instead of exposing a half-built editor.
+    // Keep the embedded child hidden until the parsed layer index is ready.
+    // The host reveals it with the retained entry pixels while the exact
+    // merged preview is decoded asynchronously.
     bool deferShowUntilReady = false;
     CompositePreviewDecoder compositePreviewDecoder;
 };
