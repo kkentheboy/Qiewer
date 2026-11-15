@@ -1057,9 +1057,48 @@ void CheckUnpublishedWorkerEventsDoNotPoisonReservation() {
           "S1 completes and accounts exactly once");
 }
 
+void CheckLateReadyCannotRegressCommitting() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"late-ready-committing.jpg";
+    const auto first = runtime.BeginSubmission(source, 100u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 100u, first), SamePath),
+          "S1 must enter the queue");
+    auto running = runtime.WaitTakeNext();
+    Check(running && runtime.MarkReadyToCommit(source, first.generation, 100u) &&
+              runtime.TryBeginCommit(source, first.generation, 100u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 must acquire irreversible commit ownership");
+
+    const auto second = runtime.BeginSubmission(source, 101u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 101u, second), SamePath),
+          "S2 must publish a newer same-source generation");
+    Check(!runtime.MarkReadyToCommit(source, first.generation, 100u),
+          "a late S1 ready event must not restart a committing request");
+    const auto snapshot = runtime.RequestSnapshot(first.generation);
+    Check(snapshot && snapshot->state == fasticc::RecipeSaveRequestState::Committing,
+          "late ready must never regress Committing to Cancelled");
+    Check(runtime.CompleteCommit(source, first.generation, 100u, true),
+          "S1 physical transaction must remain settleable after supersession");
+    const auto firstAccounted = runtime.AccountCompletion(
+        source, first.generation, 100u, fasticc::RecipeSaveTerminalKind::Success);
+    Check(firstAccounted.accounted && firstAccounted.remaining == 1u &&
+              !runtime.AccountCompletion(source, first.generation, 100u).accounted,
+          "superseded committing S1 must account exactly once");
+    auto next = runtime.WaitTakeNext();
+    Check(next && next->generation == second.generation &&
+              runtime.MarkReadyToCommit(source, second.generation, 101u) &&
+              runtime.TryBeginCommit(source, second.generation, 101u) ==
+                  fasticc::RecipeSaveCommitDecision::Started &&
+              runtime.CompleteCommit(source, second.generation, 101u, true) &&
+              runtime.AccountCompletion(source, second.generation, 101u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S2 must remain independently settleable");
+}
+
 int main() {
     fasticc::RecipeSaveRuntime runtime;
 
+    CheckLateReadyCannotRegressCommitting();
     CheckUnpublishedWorkerEventsDoNotPoisonReservation();
     CheckUnpublishedCompletionCannotAccountAdmittedTask();
     CheckPreparationFailureDoesNotMutateOldRequest();
