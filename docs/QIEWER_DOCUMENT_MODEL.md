@@ -201,6 +201,14 @@ legacy transactions, but ordinary browse rotation enters the same
 `DocumentSession` as other quick edits. `RotateCurrent()` no longer contains
 an immediate disk-save/legacy recipe fallback; the immutable save request
 and its Undo ownership are established by `QueueEditCommit()`.
+Leaving a browse image with an already-admitted save for the exact current
+Session revision detaches the existing request. A quick in-place save settled
+on the source installs the disk Undo boundary and reloads the committed raster.
+The next quick Session starts with that raster as its input. Save-as-copy
+keeps the current Session and its in-memory history. Pure JPEG rotation verifies
+the staged image's oriented dimensions before publication. Indexed JPEGs without
+an orientation tag use the full-quality fallback because GDI+ can silently ignore
+the requested transform on those inputs.
 
 Raster `MaskState` keeps Chroma commits as semantic `chromaOperations` in this
 same Session. The start of a Chroma entry captures an immutable prior
@@ -354,8 +362,8 @@ hovered line first, then the valid selected line; mouse leave, moving onto the
 toolbar or child controls, and focus loss retire hover, candidate-line, and
 magnifying-lens feedback. Both actions mutate through SplitSession and never
 fall through to deleting the file. Numeric fields hold drafts: keyboard `Tab`
-(or non-mouse focus) selects the field draft for replacement and switches
-between the row and column fields, whereas mouse click places the caret
+selects the field draft for replacement and switches between the row and column
+fields. Mouse click places the caret
 (`start == end`), drag selects a character range (`start != end`), and
 double-click selects the token natively; clicking toolbar blank space or the `×`
 label preserves active numeric-field focus, and focused row/column fields draw

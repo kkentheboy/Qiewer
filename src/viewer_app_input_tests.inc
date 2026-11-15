@@ -602,8 +602,9 @@
                     static_cast<int>(zoomAnchorScreen_.x) == timeoutClient.x &&
                     static_cast<int>(zoomAnchorScreen_.y) == timeoutClient.y,
                     L"wheel after the group gap captures a new anchor");
-                check(std::fabs(zoomTarget_ - thirdTarget) <= 0.0001f,
-                    L"new browse wheel group continues target accumulation");
+                check(std::fabs(zoomTarget_ - thirdTarget) <= 0.0001f &&
+                    zoomLastQpc_ == qpcSentinel,
+                    L"new browse wheel group continues target accumulation without restarting active animation");
 
                 SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON,
                     MAKELPARAM(firstClient.x, firstClient.y));
@@ -737,6 +738,25 @@
                 check(std::fabs(zoomTarget_ - expectedZoom) <= 0.0001f,
                     L"a superseding navigation cannot consume the previous target's pending wheel");
                 --navigationActiveSerial_;
+
+                settings_.wheelBehavior = 2;
+                files_[currentIndex_] = pngTarget;
+                navigationAwaitingNewFrame_ = true;
+                currentImageMatchesSource_ = false;
+                fitMode_ = false;
+                actualZoom_ = zoomTarget_ =
+                    4.0f * static_cast<float>(canvasHeight) / static_cast<float>(ViewportImageSize().cy);
+                const float targetScale = zoomTarget_;
+                panY_ = 0.0f;
+                wheelAt(firstClient, -WHEEL_DELTA);
+                check(panY_ == 0.0f, L"pending long-image wheel leaves the old frame position alone");
+                displayedSourceIdentityPath_ = pngTarget;
+                currentImageMatchesSource_ = true;
+                navigationAwaitingNewFrame_ = false;
+                ApplyNavigationWheelZoom();
+                check(panY_ < 0.0f && zoomTarget_ == targetScale && !zoomAnimating_,
+                    L"untouched queued wheel routes to scroll when the accepted image is tall at actual size");
+                settings_.wheelBehavior = 0;
                 displayedSourceIdentityPath_ = savedDisplayedPath;
                 navigationAwaitingNewFrame_ = savedAwaitingNewFrame;
                 lastWheelInteractionTime_ = savedWheelTime;

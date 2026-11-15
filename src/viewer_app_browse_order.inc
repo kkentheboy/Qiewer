@@ -594,7 +594,7 @@
             return;
         }
 
-        if (!ConfirmSaveOrDiscardEdits()) return;
+        if (!ConfirmBrowseNavigationTarget(target)) return;
         ClearDirectCompareRecall();
 
         const ULONGLONG navigationNow = GetTickCount64();

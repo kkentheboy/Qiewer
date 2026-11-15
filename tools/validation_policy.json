@@ -153,6 +153,10 @@
       "tests": ["tools/test_async_navigation_contract.py"]
     },
     {
+      "paths": ["tools/test_dead_code_cleanup_018_contract.py"],
+      "tests": ["tools/test_dead_code_cleanup_018_contract.py"]
+    },
+    {
       "paths": ["tools/test_compare_replace_sync_contract.py"],
       "tests": ["tools/test_compare_replace_sync_contract.py"]
     },
@@ -233,6 +237,8 @@
         {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "34"]},
         {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "10"]},
         {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "40"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/jpeg_exif/left01.jpg"]},
+        {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "41", "tools/test_assets/batch_conversion/basketball1.png"]},
         {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "44"]},
         {"path": "tools/test_other_path_production.py", "args": ["{BuildDir}/Qiewer.exe", "{RunDir}", "45"]}
       ]

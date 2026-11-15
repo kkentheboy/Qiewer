@@ -1803,10 +1803,15 @@
             return observationEntered(recipeSaveObservation);
         }, 5000u, false);
         if (recipeSaveEntered) Sleep(2500u);
-        const auto supersedingRecipeSave = recipeSave_.BeginSubmission(
-            sourcePath, admissionRecipe.revision + 1u, sourceIdentity.logicalPathKey);
-        const auto cancelledReservation = recipeSave_.CancelSubmission(
-            sourcePath, supersedingRecipeSave.generation, admissionRecipe.revision + 1u);
+        auto replacementRecipe = admissionRecipe;
+        replacementRecipe.Append(admissionCrop);
+        fasticc::RecipeSaveSubmissionAuthority supersedingRecipeSave{};
+        const bool replacementQueued = QueueRecipeSaveSnapshot(
+            sourcePath, currentImage_, currentImage_, replacementRecipe, false,
+            false, false, sourceIdentity, &supersedingRecipeSave);
+        // Drop the replacement while the original worker still owns its slot.
+        // No cancellation result from the replacement should enter this test.
+        const auto dropped = recipeSave_.CancelGenerationsAndDropQueued();
         if (recipeSaveHolder.owns_lock()) recipeSaveHolder.unlock();
         const bool recipeSaveFinished = recipeSaveEntered && waitFor([&]() {
             return recipeSaveObservation->finished.load(std::memory_order_acquire) &&
@@ -1814,9 +1819,9 @@
         });
         checkObserved(recipeSaveObservation, recipeSaveEntered, recipeSaveFinished, false, false,
             L"RecipeSave newer submission supersedes the production waiter and retires its terminal");
-        check(recipeSaveQueued && (queuedRecipeSave.generation != 0u && queuedRecipeSave.token) &&
-                cancelledReservation == fasticc::RecipeSaveCancellationDecision::Cancelled,
-            L"RecipeSave superseding owner accepts the controlled cancellation");
+        check(recipeSaveQueued && replacementQueued && queuedRecipeSave.generation != 0u &&
+                supersedingRecipeSave.generation != queuedRecipeSave.generation && dropped == 1u,
+            L"RecipeSave accepts cancellation of the admitted replacement before it can write");
         clearObservation(fasticc::HeavyAdmissionLane::RecipeSave);
 
         const auto finishCompressionWait = [&](fasticc::HeavyAdmissionLane lane,

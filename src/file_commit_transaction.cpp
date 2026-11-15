@@ -2860,8 +2860,8 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     // transaction moves the exact objects, not pathnames checked earlier.
     ScopedFileHandle original(OpenExclusiveDeleteHandle(source, GENERIC_READ));
     if (original.value == INVALID_HANDLE_VALUE) {
-        result.stage = L"source-open";
         result.errorCode = GetLastError();
+        result.stage = L"source-open";
         result.error = Win32ErrorText(L"无法锁定原始文件对象：", result.errorCode);
         return result;
     }
@@ -2880,8 +2880,8 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         FILE_SHARE_READ, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (stage.value == INVALID_HANDLE_VALUE) {
-        result.stage = L"stage-open";
         result.errorCode = GetLastError();
+        result.stage = L"stage-open";
         result.error = Win32ErrorText(L"无法保护暂存对象：", result.errorCode);
         return result;
     }
@@ -3029,7 +3029,6 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     if (!RenameFileHandleWithoutReplacement(stage.value, source, renameError)) {
         // A competing file may have occupied source. NEVER use replace-existing
         // for rollback or publication, and never delete the competing object.
-        result.stage = L"stage-publish";
         DWORD restoreError = ERROR_SUCCESS;
         const bool restored = RenameFileHandleWithoutReplacement(
             original.value, source, restoreError);
@@ -3044,6 +3043,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
             result.error = L"发布失败且原路径被占用；原文件和持久事务记录保留于：" +
                 recoveryPath + L"；" + journalPath;
         }
+        result.stage = L"stage-publish";
         return result;
     }
 

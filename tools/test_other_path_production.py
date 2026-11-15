@@ -1562,7 +1562,10 @@ def main() -> int:
         fixture_sources = {"fruits.jpg": "fruits.jpg"}
         fixtures = ("fruits.jpg",)
 
-    if case in (30, 31) or (case in (39, 41) and sample_path is not None):
+    if case == 41 and sample_path is not None:
+        fixtures = (f"rotation{sample_path.suffix.lower()}",)
+        fixture_sources = {fixtures[0]: str(sample_path)}
+    elif case in (30, 31) or (case == 39 and sample_path is not None):
         fixture_sources = {"fruits.jpg": str(sample_path)}
     if case == 38:
         fixtures = ("fruits.jpg",) * 4

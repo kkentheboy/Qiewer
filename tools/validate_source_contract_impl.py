@@ -1215,11 +1215,13 @@ def main() -> int:
     if "currentImageMatchesSource_ = false" not in reset_body:
         failures.append("edit reset leaves stale source identity")
 
-    for signature in (
-        "void ReloadCurrentFromDisk()", "void OpenResolvedPath(",
-        "void Navigate(int direction)", "void NavigateTo(size_t index,"):
+    for signature, guard in (
+        ("void ReloadCurrentFromDisk()", "ConfirmSaveOrDiscardEdits()"),
+        ("void OpenResolvedPath(", "ConfirmSaveOrDiscardEdits()"),
+        ("void Navigate(int direction)", "ConfirmBrowseNavigationTarget(target)"),
+        ("void NavigateTo(size_t index,", "ConfirmBrowseNavigationTarget(index)")):
         body = extract_function(main_cpp, signature)
-        confirm = body.find("ConfirmSaveOrDiscardEdits()")
+        confirm = body.find(guard)
         reset = body.find("ResetEditSession()")
         if confirm < 0 or reset < 0 or confirm > reset:
             failures.append(f"unsaved-edit guard regression in {signature}")

@@ -123,10 +123,13 @@ The help painter owns the popup content and geometry. Flat PreviewCore
 browsing uses the ordinary help button and the existing parent-overlay region
 to display its popup above the image.
 
-Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
-by less than 180 ms retain the first image/screen anchor and accumulate the
-existing target scale; retargeting a running wheel animation retains its QPC
-frame clock. A pause starts a new anchor. Navigation, workspace changes, pan,
+Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs within
+180 ms accumulate the existing target scale. A pause starts a new anchor, and
+movement beyond 10 DIP resamples an ordinary raster wheel anchor from the
+currently presented transform. A running animation keeps its QPC frame clock
+through either anchor change. Pending wheel input retains the long-image scroll
+preference of the input and tests it against the accepted target's initial view.
+Navigation, workspace changes, pan,
 resize, Fit/Actual and shutdown retire the group; PDF, Compare and other workspace
 paths keep their existing input semantics. This state neither increments a
 generation nor owns decoded pixels. Detail requests continue through the existing
@@ -476,7 +479,17 @@ after it cannot compensate by deleting a published output: the transaction
 settles as committed or failed, and completion retires the exact request once.
 An already committed stale result still invalidates its disk caches and
 transfers or retains its undo checkpoint, without executing a stale post action.
-Likewise, a background save completion for the same pathname only mutates active session/commit/busy state when both `MatchesStableFileIdentity` and `EditCommitMatches` prove it belongs to the current active session (`S2` cannot be marked clean by a late `S1` result). Failed detached saves freeze their original `saveSettings`, `sessionRevision`, `sourceToken`, and `DocumentSessionSnapshot`; retries assign a fresh execution `generation` and retire the replaced failure record by `failureId` atomically under `RecipeSaveRuntime::EnqueueFailedSessionRetry()` only after queue admission succeeds, while detached failures during another foreground file's view present a non-modal action toast without blocking or altering foreground state. Pending preview lookup (`PendingPreviewForSource`) also fails closed via `MatchesStableFileIdentity()`.
+An attached in-place save adopts the committed identity returned by the file
+transaction. Clipboard replacement keeps the old Session until decoded pixels
+and their display resources are ready for adoption.
+An attached completion may settle active Session and busy state only when the
+exact commit ticket and the Session's stable source version match. A changed
+published output retires that ticket and leaves its edits dirty. Detached failure
+snapshots freeze `saveSettings`, `sessionRevision`, `sourceToken` and
+`DocumentSessionSnapshot`. A retry receives a fresh execution generation. The
+runtime retires the matching `failureId` after admission succeeds. Failures for
+another foreground image show a non-modal notification. Detached history
+restoration and pending-preview lookup both require a matching stable file identity.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.

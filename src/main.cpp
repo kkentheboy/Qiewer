@@ -11138,32 +11138,17 @@ private:
                 const bool ordinaryRasterWheelZoom = retainBrowseWheelAnchor && !sourcePath.empty() &&
                     qiewer::integration::DecideBrowseRoute(sourcePath, false).route ==
                         qiewer::integration::BrowseRoute::QiewerRaster;
+                const bool allowLongImageScroll = browseWheel && !ctrlDown && settings_.wheelBehavior == 2;
                 if (ordinaryRasterWheelZoom && navigationAwaitingNewFrame_ &&
                     !CurrentRasterMatchesNavigationTarget()) {
                     normalWheelRemainder_ = 0;
                     if (!CaptureControlledInputAction(L"Zoom")) {
-                        QueueNavigationWheelZoom(static_cast<short>(wheelDelta), point, sourcePath);
+                        QueueNavigationWheelZoom(static_cast<short>(wheelDelta), point, sourcePath,
+                            allowLongImageScroll);
                     }
                     return 0;
                 }
-                if (browseWheel && !ctrlDown && settings_.wheelBehavior == 2 &&
-                    HasViewportImage() && !fitMode_) {
-                    const RECT viewport = ImageCanvasRect();
-                    const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
-                    const float imageHeight = static_cast<float>(ViewportImageSize().cy) * actualZoom_;
-                    if (imageHeight > viewportHeight + 1.0f) {
-                        ResetBrowseWheelZoomGroup();
-                        normalWheelRemainder_ = 0;
-                        const float dpiScale =
-                            static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
-                        panY_ += static_cast<float>(wheelDelta) * std::max(0.6f, dpiScale);
-                        ClampPan(true);
-                        UpdateOverscrollRearmAfterPan(GetTickCount64());
-                        InvalidateImageViewport();
-                        if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
-                        return 0;
-                    }
-                }
+                if (allowLongImageScroll && TryScrollLongBrowseImage(wheelDelta, point)) return 0;
                 normalWheelRemainder_ = 0;
                 if (IsCompareVisualMode()) ZoomCompare(static_cast<short>(wheelDelta), point);
                 else StartSmoothZoom(static_cast<short>(wheelDelta), point,
@@ -22525,7 +22510,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!ConfirmSaveOrDiscardEdits()) return;
-        ResetEditSession();
         // Paste becomes the pending source replacement immediately. Invalidate any
         // older foreground decode so it cannot repaint over the clipboard request.
         CancelForegroundLoadOverlays();
@@ -35779,10 +35763,7 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EnterActionTarget::None:
                 return true;
             case fasticc::EnterActionTarget::TextEntry:
-                if (SplitDimensionFocused()) {
-                    if (ReadSplitDimension(splitRowsEdit_) && ReadSplitDimension(splitColsEdit_)) RequestSplitRedetect();
-                    else ShowToast(L"行和列需要同时填写 1～8 的数字");
-                }
+                if (SplitDimensionFocused()) RequestSplitRedetect();
                 return true;
             case fasticc::EnterActionTarget::PdfDocumentOpen: {
                 const std::wstring path = CurrentSourcePath();
@@ -36653,21 +36634,56 @@ void RefreshUiFeedbackTicker() {
             FinishChromaMode();
         }
         if (!dirty_) return true;
+        // An explicitly submitted browse save already covers these edits. Let
+        // navigation detach it without asking the user to submit it again.
+        const auto& session = editWorkspaceRuntime_.Session();
+        const auto& ticket = editCommitCoordinator_.ActiveTicket();
+        const auto& source = editWorkspaceRuntime_.SourcePath();
+        const auto& identity = editWorkspaceRuntime_.SourceIdentity();
+        if (!editWorkspaceRuntime_.Active() && session.Active() && ticket.Valid() &&
+            ticket.request.postAction.kind == fasticc::EditCommitPostActionKind::None &&
+            SamePath(CurrentSourcePath(), source) &&
+            ticket.source.MatchesFile(source, identity)) {
+            const auto queued = recipeSave_.CurrentSubmissionAuthority(
+                source, session.Revision(), identity.logicalPathKey);
+            if (queued && ticket.source.MatchesSubmission(
+                    queued->generation, session.Revision(), source)) return true;
+        }
         if (settings_.autoSaveEdits) {
             if (IsCompareVisualMode()) ToggleCompareMode();
             return SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
         }
+        const auto viewGeneration = imageLoad_.CurrentGeneration();
         const int choice = ShowCenteredMessageBox(
             hwnd_,
             L"当前图片有未保存的修改。\n\n是：保存后继续\n否：放弃修改\n取消：留在当前图片",
             L"Qiewer",
             MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
-        if (choice == IDCANCEL || choice == 0) return false;
+        if (choice == IDCANCEL || choice == 0 || viewGeneration != imageLoad_.CurrentGeneration()) return false;
         if (choice == IDYES) {
             if (IsCompareVisualMode()) ToggleCompareMode();
             return SaveCurrentEdits(fasticc::ViewerSaveRequest{true, {}});
         }
         return choice == IDNO;
+    }
+
+    bool ConfirmBrowseNavigationTarget(std::size_t& target) {
+        if (target >= files_.size() || target == currentIndex_) return false;
+        if (!dirty_) return ConfirmSaveOrDiscardEdits();
+
+        const auto targetPath = files_[target];
+        const auto openGeneration = folderBrowse_.CurrentInitialPathGeneration();
+        const auto viewGeneration = imageLoad_.CurrentGeneration();
+        if (!ConfirmSaveOrDiscardEdits()) return false;
+        // A modal confirmation can dispatch a directory reconciliation or a
+        // newer Open. Never navigate by an index from the old projection.
+        if (openGeneration != folderBrowse_.CurrentInitialPathGeneration() ||
+            viewGeneration != imageLoad_.CurrentGeneration() ||
+            !CurrentOperationGate().CanNavigate().allowed) return false;
+        const auto acceptedIndex = NavigationIndexForPath(targetPath);
+        if (!acceptedIndex || *acceptedIndex == currentIndex_) return false;
+        target = *acceptedIndex;
+        return true;
     }
 
     LogicalPathKey ThumbnailAssetKey(const std::wstring& path) const {
@@ -44343,7 +44359,7 @@ void RefreshUiFeedbackTicker() {
         // Do not poison burst/direction history when a dirty-image prompt cancels
         // navigation. Only a navigation that is actually allowed to leave the
         // current source may affect prefetch scheduling.
-        if (!ConfirmSaveOrDiscardEdits()) return;
+        if (!ConfirmBrowseNavigationTarget(target)) return;
         ClearDirectCompareRecall();
         const ULONGLONG navigationNow = GetTickCount64();
         const ULONGLONG previousNavigationTick = navigationState_.lastTickMs;
@@ -44749,18 +44765,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (CurrentFileUsesStandaloneViewer() ||
             BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D) return;
-        if (index == currentIndex_) return;
         CloseModeGuidancePopup();
-        const auto targetPath = files_[index];
-        const auto openGeneration = folderBrowse_.CurrentInitialPathGeneration();
-        if (!ConfirmSaveOrDiscardEdits()) return;
-        // A save or modal prompt can allow a directory reconciliation or a new
-        // open to run before this call resumes. Resolve the exact member again.
-        if (openGeneration != folderBrowse_.CurrentInitialPathGeneration() ||
-            !CurrentOperationGate().CanNavigate().allowed) return;
-        const auto acceptedIndex = NavigationIndexForPath(targetPath);
-        if (!acceptedIndex || *acceptedIndex >= files_.size() || *acceptedIndex == currentIndex_) return;
-        index = *acceptedIndex;
+        if (!ConfirmBrowseNavigationTarget(index)) return;
         const int navigationDirection = index > currentIndex_ ? 1 : -1;
         ClearDirectCompareRecall();
         const size_t previousIndex = currentIndex_;
@@ -46478,12 +46484,32 @@ void RefreshUiFeedbackTicker() {
         return std::pow(1.17f, static_cast<float>(wheelDelta) / WHEEL_DELTA);
     }
 
-    void QueueNavigationWheelZoom(short delta, POINT point, const std::wstring& path) {
+    bool TryScrollLongBrowseImage(int delta, POINT point) {
+        if (!HasViewportImage() || fitMode_) return false;
+        const RECT viewport = ImageCanvasRect();
+        const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
+        const float imageHeight = static_cast<float>(ViewportImageSize().cy) * actualZoom_;
+        if (imageHeight <= viewportHeight + 1.0f) return false;
+        ResetBrowseWheelZoomGroup();
+        normalWheelRemainder_ = 0;
+        const float dpiScale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
+        panY_ += static_cast<float>(delta) * std::max(0.6f, dpiScale);
+        ClampPan(true);
+        UpdateOverscrollRearmAfterPan(GetTickCount64());
+        InvalidateImageViewport();
+        if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
+        return true;
+    }
+
+    void QueueNavigationWheelZoom(short delta, POINT point, const std::wstring& path,
+        bool allowLongImageScroll) {
         if (delta == 0) return;
         auto& pending = pendingNavigationWheelZoom_;
         if (pending.delta == 0 || pending.navigationSerial != navigationActiveSerial_ ||
-            pending.contentRevision != contentMutationRevision_ || !SamePath(pending.path, path)) {
-            pending = {navigationActiveSerial_, contentMutationRevision_, path, point, 0};
+            pending.contentRevision != contentMutationRevision_ || !SamePath(pending.path, path) ||
+            pending.allowLongImageScroll != allowLongImageScroll) {
+            pending = {navigationActiveSerial_, contentMutationRevision_, path, point, 0,
+                allowLongImageScroll};
         }
         pending.delta = std::clamp(pending.delta + delta,
             static_cast<int>(std::numeric_limits<short>::min()),
@@ -46503,6 +46529,7 @@ void RefreshUiFeedbackTicker() {
         zoomAnimating_ = false;
         ResetBrowseWheelZoomGroup();
         lastWheelInteractionTime_ = GetTickCount64();
+        if (pending.allowLongImageScroll && TryScrollLongBrowseImage(pending.delta, pending.anchor)) return;
         StartSmoothZoom(
             static_cast<short>(pending.delta),
             pending.anchor,
@@ -46651,8 +46678,7 @@ void RefreshUiFeedbackTicker() {
             // or a new smooth zoom advances one nominal frame immediately so
             // the first wheel message updates actualZoom_, clamps pan per axis,
             // and invalidates before returning.
-            const bool stepInitialFrame = !wasSmoothZoomAnimating ||
-                !continuingBrowseWheelGroup || zoomLastQpc_ == 0;
+            const bool stepInitialFrame = !wasSmoothZoomAnimating || zoomLastQpc_ == 0;
             if (stepInitialFrame) {
                 zoomLastQpc_ = 0;
                 AdvanceSmoothZoom();
@@ -55321,7 +55347,8 @@ void RefreshUiFeedbackTicker() {
         UINT expectedHeight = 0,
         bool requireMeaningfulAlpha = false,
         const GUID* expectedContainer = nullptr,
-        IWICImagingFactory* factoryOverride = nullptr) {
+        IWICImagingFactory* factoryOverride = nullptr,
+        bool dimensionsAfterExifOrientation = false) {
         IWICImagingFactory* factory = factoryOverride ? factoryOverride : wicFactory_;
         if (!factory || path.empty()) return false;
         IWICBitmapDecoder* decoder = nullptr;
@@ -55344,6 +55371,9 @@ void RefreshUiFeedbackTicker() {
         UINT width = 0;
         UINT height = 0;
         if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&width, &height);
+        if (SUCCEEDED(hr) && dimensionsAfterExifOrientation && ReadExifOrientation(frame) >= 5u) {
+            std::swap(width, height);
+        }
         if (SUCCEEDED(hr) && ((expectedWidth != 0 && width != expectedWidth) ||
                              (expectedHeight != 0 && height != expectedHeight))) {
             hr = E_FAIL;
@@ -56291,8 +56321,8 @@ void RefreshUiFeedbackTicker() {
             !SamePath(result.renderSourcePath, result.sourcePath)) {
             return 0;
         }
-        if (result.recipeSource &&
-            (result.recipeSource->IsAnimated() || HasMeaningfulAlpha(*result.recipeSource))) {
+        if (!result.recipeSource ||
+            result.recipeSource->IsAnimated() || HasMeaningfulAlpha(*result.recipeSource)) {
             return 0;
         }
         if (!result.editSessionSave) return 0;
@@ -56386,6 +56416,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& source,
         const std::wstring& targetPath,
         bool overwriteSource,
+        const DecodedImage& sourceImage,
         int quarterTurns,
         bool ignoredBrokenIcc,
         IWICImagingFactory* factoryOverride,
@@ -56407,8 +56438,11 @@ void RefreshUiFeedbackTicker() {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             return LosslessJpegStageResult::FallbackToFullEncode;
         }
-        if (!VerifySavedImageFile(
-                temporary, 0, 0, false, &GUID_ContainerFormatJpeg, factoryOverride)) {
+        UINT expectedWidth = sourceImage.sourceWidth ? sourceImage.sourceWidth : sourceImage.width;
+        UINT expectedHeight = sourceImage.sourceHeight ? sourceImage.sourceHeight : sourceImage.height;
+        if ((quarterTurns & 1) != 0) std::swap(expectedWidth, expectedHeight);
+        if (!VerifySavedImageFile(temporary, expectedWidth, expectedHeight, false,
+                &GUID_ContainerFormatJpeg, factoryOverride, true)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             return LosslessJpegStageResult::FallbackToFullEncode;
         }
@@ -56796,7 +56830,7 @@ void RefreshUiFeedbackTicker() {
         result->sourcePath = editWorkspaceRuntime_.SourcePath();
         result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();
         result->recipeSource = editWorkspaceRuntime_.OriginalPreview();
-        result->undoPreview = editWorkspaceRuntime_.OriginalPreview();
+        result->undoPreview = CurrentDiskBaselineImage();
         fasticc::EditSessionRenderOptions previewOptions{};
         previewOptions.produceDisplayPixels = true;
         previewOptions.applyCropTransform = true;
@@ -56804,8 +56838,6 @@ void RefreshUiFeedbackTicker() {
         if (auto cachedPreview = editWorkspaceRuntime_.LookupRenderedPreview(
                 editWorkspaceRuntime_.MakePreviewKey(previewOptions))) {
             result->pendingPreview = std::move(cachedPreview);
-        } else if (currentImage_ && currentImage_ != editWorkspaceRuntime_.OriginalPreview()) {
-            result->pendingPreview = currentImage_;
         }
         if (result->pendingPreview && result->pendingPreview->displayPixels.empty()) {
             RefreshDisplayPixels(*result->pendingPreview);
@@ -57018,7 +57050,7 @@ void RefreshUiFeedbackTicker() {
             LosslessJpegStageResult losslessOutcome = LosslessJpegStageResult::FallbackToFullEncode;
             if (losslessQuarterTurns != 0) {
                 losslessOutcome = TryStageAndCommitLosslessJpegRotation(
-                    source, source, true, losslessQuarterTurns, ignoredBrokenIcc,
+                    source, source, true, *result.recipeSource, losslessQuarterTurns, ignoredBrokenIcc,
                     activeFactory, &expectedFileIdentity, shouldCancel, beginCommit,
                     &result.committedIdentity, &result.error);
                 if (losslessOutcome == LosslessJpegStageResult::Committed) {
@@ -57088,7 +57120,7 @@ void RefreshUiFeedbackTicker() {
             }
             if (losslessQuarterTurns != 0 && !png) {
                 const LosslessJpegStageResult losslessOutcome = TryStageAndCommitLosslessJpegRotation(
-                    source, outputPath, false, losslessQuarterTurns, ignoredBrokenIcc,
+                    source, outputPath, false, *result.recipeSource, losslessQuarterTurns, ignoredBrokenIcc,
                     activeFactory, nullptr, shouldCancel, beginCommit,
                     &result.committedIdentity, &result.error);
                 if (losslessOutcome == LosslessJpegStageResult::Committed) {
@@ -57224,6 +57256,12 @@ void RefreshUiFeedbackTicker() {
         const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>& controlledDelete = {}) {
         std::unique_ptr<RecipeSaveAsyncResult> result(rawResult);
         if (!result) return;
+        const auto matchesActiveSession = [&] {
+            return editWorkspaceRuntime_.Session().Active() && EditCommitMatches(*result) &&
+                SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath) &&
+                fasticc::MatchesStableFileIdentity(
+                    result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity());
+        };
         const fasticc::RecipeSaveCompletionAccounting completion = recipeSave_.AccountCompletion(
             result->sourcePath, result->generation, result->recipeRevision);
         const unsigned int remaining = completion.remaining;
@@ -57260,6 +57298,17 @@ void RefreshUiFeedbackTicker() {
             } else if (!result->backupPath.empty()) {
                 RetireUncommittedRecipeCheckpoint(*result);
             }
+            if (matchesActiveSession()) {
+                editWorkspaceRuntime_.MarkSaveFailed();
+                editCommitCoordinator_.Reset();
+                if (result->editCommitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
+                    quickEditAction_ = QuickEditAction::None;
+                }
+                if (!committedFileMatches) {
+                    ShowActionToast(L"保存结果已被修改或替换，当前编辑已保留");
+                }
+                UpdateToolbarState();
+            }
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -57285,10 +57334,7 @@ void RefreshUiFeedbackTicker() {
         if (result->editSessionSave && !saved) {
             const bool samePathSession = editWorkspaceRuntime_.Session().Active() &&
                 SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath);
-            const bool physicalIdentityMatches = samePathSession &&
-                fasticc::MatchesStableFileIdentity(
-                    result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity());
-            const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);
+            const bool commitMatches = matchesActiveSession();
             const bool sameSession = commitMatches;
             const bool commitUndoRequested = commitMatches && editCommitCoordinator_.UndoRequested();
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
@@ -57393,18 +57439,17 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (result->editSessionSave) {
-                        InvalidateCachedPath(result->sourcePath);
+            InvalidateCachedPath(result->sourcePath);
             if (!output.empty()) InvalidateCachedPath(output);
             result->rendered.reset();
 
             const bool samePathSession = editWorkspaceRuntime_.Session().Active() &&
                 SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath);
-            const bool physicalIdentityMatches = samePathSession &&
-                fasticc::MatchesStableFileIdentity(
-                    result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity());
-            const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);
+            const bool commitMatches = matchesActiveSession();
             const bool sameSession = commitMatches;
             const fasticc::EditCommitRequest commitRequest = result->editCommitRequest;
+            const bool wroteBackToSource = SamePath(output, result->sourcePath);
+            const auto completionViewGeneration = imageLoad_.CurrentGeneration();
             const bool revisitedCurrentSource = !samePathSession &&
                 SamePath(CurrentSourcePath(), result->sourcePath) &&
                 !editWorkspaceRuntime_.Session().Active() &&
@@ -57429,15 +57474,16 @@ void RefreshUiFeedbackTicker() {
                                 result->sourcePath, result->committedIdentity);
                         result->backupPath.clear();
                     }
-                    editWorkspaceRuntime_.SetSourceIdentity(QueryFileIdentity(
-                        result->sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary));
-                    if (editWorkspaceRuntime_.SourceIdentity().valid) {
+                    if (wroteBackToSource) {
+                        FileIdentityRecord committed = result->committedIdentity;
+                        committed.logicalPathKey = result->sourceFileIdentity.logicalPathKey;
+                        editWorkspaceRuntime_.SetSourceIdentity(std::move(committed));
                         displayedSourceIdentity_ = editWorkspaceRuntime_.SourceIdentity();
                         displayedSourceIdentityPath_ = result->sourcePath;
                     }
                     RefreshCurrentImageFileInfo();
                 }
-                if (!output.empty() && SamePath(output, result->sourcePath)) {
+                if (wroteBackToSource && editWorkspaceRuntime_.Active()) {
                     if (result->cropOutput) {
                         // The crop workspace still displays an uncropped working canvas.
                         // Reload once after the atomic commit/exit so browse mode shows
@@ -57488,7 +57534,7 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
 
-            if (commitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
+            if (commitMatches && commitRequest.presentation == fasticc::EditCommitPresentation::OneShot) {
                 quickEditAction_ = QuickEditAction::None;
             }
             const bool exitAfterSave = commitMatches && sameSession &&
@@ -57528,6 +57574,15 @@ void RefreshUiFeedbackTicker() {
                 } else {
                     RetirePostCommitActionAuthority(postAction->authority);
                 }
+            }
+            // A quick Session's transforms were based on the previous disk
+            // version. After overwrite, start the next edit from the published
+            // pixels and keep the existing disk Undo checkpoint intact.
+            if (commitMatches && wroteBackToSource &&
+                completionViewGeneration == imageLoad_.CurrentGeneration() &&
+                SamePath(CurrentSourcePath(), result->sourcePath) &&
+                RetireCleanQuickRasterSessionForLegacyHistory()) {
+                LoadCurrent();
             }
             return;
         }
@@ -58022,7 +58077,9 @@ void RefreshUiFeedbackTicker() {
         saveStatusWarning_.clear();
 
         const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);
-        if (writeChoice == SaveWriteChoice::Cancel) return false;
+        if (writeChoice == SaveWriteChoice::Cancel ||
+            synchronousViewGeneration != imageLoad_.CurrentGeneration() ||
+            !SamePath(CurrentSourcePath(), source)) return false;
         const bool overwriteRequested = writeChoice == SaveWriteChoice::Overwrite;
         if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
             !fasticc::OperationGate::NativeRecycleAvailable()) {
@@ -70013,6 +70070,7 @@ private:
         std::wstring path;
         POINT anchor{};
         int delta = 0;
+        bool allowLongImageScroll = false;
     } pendingNavigationWheelZoom_;
     D2D1_POINT_2F zoomAnchorImage_{};
     D2D1_POINT_2F zoomAnchorScreen_{};

@@ -320,6 +320,9 @@ HRESULT RotateJpegLosslesslyQuarterTurns(
         !IsEqualGUID(rawFormat, Gdiplus::ImageFormatJPEG)) {
         return E_FAIL;
     }
+    // The encoder can report success while ignoring the transform for an
+    // indexed (including grayscale) JPEG. Let the caller render these pixels.
+    if (Gdiplus::IsIndexedPixelFormat(image.GetPixelFormat())) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     CLSID jpegEncoder{};
     if (!FindEncoder(L"image/jpeg", jpegEncoder)) {
         return E_NOINTERFACE;

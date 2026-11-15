@@ -653,7 +653,8 @@ require('controlledSaveWritePrompt_' in save_prompt and
         'ControlledGuiValidationMode()' in save_prompt,
         'save prompt lacks the controlled production callback seam')
 require('const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);' in save_current and
-        'if (writeChoice == SaveWriteChoice::Cancel) return false;' in save_current,
+        re.search(r'if \(writeChoice == SaveWriteChoice::Cancel(?:\s*\|\|[^;]+)?\)\s*return false;',
+                  save_current) is not None,
         'SaveCurrentEdits does not stop at the explicit save-choice cancellation result')
 require(re.search(
             r'if\s*\(FAILED\(hr\)\s*\|\|\s*\(pressed\s*!=\s*kSavePromptCopy\s*&&\s*'

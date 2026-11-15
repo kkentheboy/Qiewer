@@ -766,8 +766,15 @@
         const bool canSwitchSplitDimension = tabTarget && IsWindowVisible(tabTarget) &&
             IsWindowEnabled(tabTarget) && !EditImeComposing(edit);
         if (message == WM_KEYDOWN && !EditImeComposing(edit)) {
-            if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
-                app->HandleKey(wParam);
+            if (wParam == VK_RETURN) {
+                app->RequestSplitRedetect();
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                if (app->IsSplitMode()) {
+                    app->SyncSplitControlsAfterSessionChange(true);
+                    SetFocus(app->hwnd_);
+                }
                 return 0;
             }
             if (wParam == VK_TAB &&
@@ -1124,7 +1131,21 @@
     }
 
     void RequestSplitRedetect() {
-        if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_ || !SplitRedetectNeeded()) return;
+        if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_) return;
+        wchar_t rowsText[16]{};
+        wchar_t colsText[16]{};
+        GetWindowTextW(splitRowsEdit_, rowsText, static_cast<int>(std::size(rowsText)));
+        GetWindowTextW(splitColsEdit_, colsText, static_cast<int>(std::size(colsText)));
+        const bool automatic = rowsText[0] == L'\0' && colsText[0] == L'\0';
+        const auto rows = ReadSplitDimension(splitRowsEdit_);
+        const auto cols = ReadSplitDimension(splitColsEdit_);
+        if (!automatic) {
+            if (!rows || !cols) {
+                ShowToast(L"行和列需要同时填写 1～8 的数字");
+                return;
+            }
+            if (*rows == splitSession_.Detection().rows && *cols == splitSession_.Detection().cols) return;
+        }
         if (splitSession_.ManualEdited()) {
             constexpr int kSplitRedetectConfirm = 2287;
             constexpr int kSplitRedetectCancel = 2288;
@@ -1146,12 +1167,8 @@
             if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) ||
                 pressed != kSplitRedetectConfirm) return;
         }
-        wchar_t rowsText[16]{};
-        wchar_t colsText[16]{};
-        GetWindowTextW(splitRowsEdit_, rowsText, static_cast<int>(std::size(rowsText)));
-        GetWindowTextW(splitColsEdit_, colsText, static_cast<int>(std::size(colsText)));
-        if (rowsText[0] == L'\0' && colsText[0] == L'\0') {
-            splitControlEditPending_ = false;
+        splitControlEditPending_ = false;
+        if (automatic) {
             const auto mode = splitSession_.Detection().kind;
             QueueSplitDetection(0, 0,
                 mode == fasticc::SplitLayoutKind::LongImage,
@@ -1159,13 +1176,6 @@
                 true);
             return;
         }
-        const auto rows = ReadSplitDimension(splitRowsEdit_);
-        const auto cols = ReadSplitDimension(splitColsEdit_);
-        if (!rows || !cols) {
-            ShowToast(L"行和列需要同时填写 1～8 的数字");
-            return;
-        }
-        splitControlEditPending_ = false;
         QueueSplitDetection(*rows, *cols, false, false, true);
     }
 

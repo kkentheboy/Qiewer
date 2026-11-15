@@ -1107,7 +1107,10 @@ if save_ready_start < 0 or save_ready_end < 0:
 else:
     save_ready = main[save_ready_start:save_ready_end]
     need('if (result->editSessionSave && !saved)' in save_ready and
-         'const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);' in save_ready and
+         'const bool commitMatches = matchesActiveSession();' in save_ready and
+         'EditCommitMatches(*result)' in save_ready and
+         'fasticc::MatchesStableFileIdentity(' in save_ready and
+         'result->sourceFileIdentity, editWorkspaceRuntime_.SourceIdentity()' in save_ready and
          'editWorkspaceRuntime_.MarkSaveFailed();' in save_ready and
          'failedSnapshot.editSessionSnapshot = result->editSessionSnapshot;' in save_ready and
          'recipeSave_.StoreFailedSave(' in save_ready,
