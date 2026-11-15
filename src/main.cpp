@@ -936,16 +936,6 @@ struct EmbeddedThumbnailPresentation {
     bool painted = false;
 };
 
-// Toolbar rotation uses the existing RecipeSaveRuntime for the actual save,
-// while this small ViewerApp-owned record binds navigation intent to the exact
-// source/identity/revision/generation that is in flight.  It is deliberately
-// not a second save queue or dirty-state authority.
-struct ToolbarRotationAutoSaveState {
-    bool active = false;
-    fasticc::SourceRevisionToken sourceToken{};
-    std::optional<std::size_t> deferredTarget;
-};
-
 struct FastBrowseFeedbackRequest {
     std::uint64_t session = 0u;
     std::uint64_t generation = 0u;
@@ -11777,13 +11767,6 @@ private:
                 if (AiElementEditActive() && !qiewer::aiedit::RequestClose(aiElementEditWindow_, false)) return 0;
                 if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_, false)) return 0;
                 if (!PrepareActiveWorkspaceForWindowClose()) return 0;
-                if (ToolbarRotationAutoSaveDisplayedSourceMatches() && recipeSave_.PendingCount() > 0u) {
-                    // Closing during the exact toolbar-rotation autosave waits
-                    // for the already-authorized save through the same structured
-                    // post-commit drain action used by every background-save close.
-                    ArmCloseAfterPendingRecipeSaves(L"正在保存当前旋转…");
-                    return 0;
-                }
                 const bool hadPendingSavesBeforeConfirm = recipeSave_.PendingCount() > 0u;
                 const bool dirtyBeforeConfirm = dirty_;
                 if (!ConfirmSaveOrDiscardEdits()) return 0;
@@ -44306,12 +44289,7 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        const size_t navigationBase =
-            ToolbarRotationAutoSaveDisplayedSourceMatches() &&
-                toolbarRotationAutoSave_.deferredTarget &&
-                *toolbarRotationAutoSave_.deferredTarget < files_.size()
-            ? *toolbarRotationAutoSave_.deferredTarget
-            : currentIndex_;
+        const size_t navigationBase = currentIndex_;
         if (!reconcilePending && explorerOrderPending_ &&
             (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
             (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
@@ -44361,11 +44339,7 @@ void RefreshUiFeedbackTicker() {
         if (RawJpegGroupNavigationActive()) {
             if (const auto preferred = folderBrowse_.PreferredRawJpegMember(target)) target = *preferred;
         }
-        if (target == currentIndex_) {
-            if (DeferToolbarRotationNavigation(target)) return;
-            return;
-        }
-        if (DeferToolbarRotationNavigation(target)) return;
+        if (target == currentIndex_) return;
         // Do not poison burst/direction history when a dirty-image prompt cancels
         // navigation. Only a navigation that is actually allowed to leave the
         // current source may affect prefetch scheduling.
@@ -44459,7 +44433,7 @@ void RefreshUiFeedbackTicker() {
         return workspaceMode_ == WorkspaceMode::Normal && currentImageMatchesSource_ &&
             currentImage_ && currentImage_->sourceCmyk && !currentImage_->animationSource &&
             displayedSourceIdentity_.valid && !dirty_ && !blackWhitePreview_ &&
-            !toolbarRotationAutoSave_.active && !IsCompareVisualMode() && !SequenceActive() &&
+            !IsCompareVisualMode() && !SequenceActive() &&
             !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode() &&
             !pdfRuntime_.DocumentActive() && editWorkspaceRuntime_.Recipe().Empty();
     }
@@ -44618,7 +44592,7 @@ void RefreshUiFeedbackTicker() {
 
     bool CanSwitchRawJpegGroupMember() const {
         if (!RawJpegGroupNavigationActive() || IsCompareVisualMode() || SequenceActive() || IsChromaMode() ||
-            toolbarRotationAutoSave_.active || pdfRuntime_.DocumentActive() ||
+            pdfRuntime_.DocumentActive() ||
             !CurrentOperationGate().CanNavigate().allowed || !folderBrowse_.OtherMember(currentIndex_)) return false;
         if (currentImageMatchesSource_) return true;
 
@@ -44775,7 +44749,6 @@ void RefreshUiFeedbackTicker() {
         }
         if (CurrentFileUsesStandaloneViewer() ||
             BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D) return;
-        if (DeferToolbarRotationNavigation(index)) return;
         if (index == currentIndex_) return;
         CloseModeGuidancePopup();
         const auto targetPath = files_[index];
@@ -53153,34 +53126,6 @@ void RefreshUiFeedbackTicker() {
             nullptr, expectedIdentity, committedIdentity, &stagedIdentity);
     }
 
-    bool RotateCurrentJpegLosslessly(
-        bool clockwise,
-        const FileIdentityRecord* expectedIdentity = nullptr) {
-        if (files_.empty() || currentIndex_ >= files_.size() ||
-            !fasticc::IsJpegFamilyExtension(files_[currentIndex_])) {
-            return false;
-        }
-        const std::wstring original = files_[currentIndex_];
-        const std::wstring temporary = BuildSiblingTemporaryPath(original, L".jpg");
-        FileIdentityRecord stagedIdentity{};
-        const HRESULT hr = fasticc::RotateJpegLosslessly(original, temporary, clockwise, &stagedIdentity);
-        if (hr != S_OK) {
-            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
-            return false;
-        }
-        if (currentImage_ && currentImage_->ignoredBrokenIcc &&
-            !StripAllJpegIccBlocksFileInPlace(temporary, &stagedIdentity, &stagedIdentity)) {
-            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
-            return false;
-        }
-        return ReplaceOriginalFile(
-            original,
-            temporary,
-            fasticc::policy::kPreserveFileTimesOnRotate,
-            nullptr,
-            expectedIdentity, nullptr, &stagedIdentity);
-    }
-
     void ApplyEditedImage(
         const std::shared_ptr<DecodedImage>& image,
         EditOutputKind outputKind = EditOutputKind::General) {
@@ -56688,47 +56633,6 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    bool ToolbarRotationAutoSaveDisplayedSourceMatches() const {
-        return toolbarRotationAutoSave_.active &&
-            toolbarRotationAutoSave_.sourceToken.Valid() &&
-            SamePath(toolbarRotationAutoSave_.sourceToken.sourcePath, CurrentSourcePath()) &&
-            displayedSourceIdentity_.valid &&
-            SamePath(displayedSourceIdentityPath_, toolbarRotationAutoSave_.sourceToken.sourcePath) &&
-            toolbarRotationAutoSave_.sourceToken.MatchesFile(
-                displayedSourceIdentityPath_, displayedSourceIdentity_);
-    }
-
-    bool ToolbarRotationAutoSaveResultMatches(
-        const RecipeSaveAsyncResult& result) const {
-        return toolbarRotationAutoSave_.active && !result.editSessionSave &&
-            toolbarRotationAutoSave_.sourceToken.MatchesSubmission(
-                result.generation, result.recipeRevision, result.sourcePath) &&
-            toolbarRotationAutoSave_.sourceToken.MatchesFile(
-                result.sourcePath, result.sourceFileIdentity);
-    }
-
-    void BeginToolbarRotationAutoSave(
-        const std::wstring& source,
-        const FileIdentityRecord& sourceIdentity,
-        std::uint64_t recipeRevision,
-        const RecipeSaveSubmissionAuthority& authority) {
-        toolbarRotationAutoSave_ = {};
-        if (source.empty() || !sourceIdentity.valid || authority.generation == 0u) return;
-        toolbarRotationAutoSave_.active = true;
-        toolbarRotationAutoSave_.sourceToken.sourcePath = source;
-        toolbarRotationAutoSave_.sourceToken.sourceIdentity = sourceIdentity;
-        toolbarRotationAutoSave_.sourceToken.sessionRevision = recipeRevision;
-        toolbarRotationAutoSave_.sourceToken.submissionGeneration = authority.generation;
-    }
-
-    bool DeferToolbarRotationNavigation(std::size_t target) {
-        if (!ToolbarRotationAutoSaveDisplayedSourceMatches()) return false;
-        // One latest target is intentional: rapid direction changes coalesce
-        // instead of accumulating an unbounded navigation queue.
-        toolbarRotationAutoSave_.deferredTarget = target;
-        return true;
-    }
-
     bool QueueRecipeSaveSnapshot(
         const std::wstring& source,
         const std::shared_ptr<DecodedImage>& recipeSource,
@@ -57323,11 +57227,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        const bool toolbarPendingResult = ToolbarRotationAutoSaveResultMatches(*result);
-        const bool toolbarPendingDisplayed = toolbarPendingResult &&
-            ToolbarRotationAutoSaveDisplayedSourceMatches();
-        const bool toolbarPendingCurrent = toolbarPendingResult &&
-            SamePath(CurrentSourcePath(), result->sourcePath);
         const bool saved = result->diskSaveAttempted && result->diskSaved;
         if (result->editSessionSave && ControlledGuiValidationMode()) {
             fasticc::AppendDiagnosticLog(
@@ -57335,12 +57234,6 @@ void RefreshUiFeedbackTicker() {
                 L"attempted=" + std::to_wstring(result->diskSaveAttempted ? 1 : 0) +
                 L" saved=" + std::to_wstring(result->diskSaved ? 1 : 0) +
                 L" output=" + result->outputPath + L" error=" + result->error);
-        }
-        if (toolbarPendingResult && (!saved || !toolbarPendingDisplayed)) {
-            // A failed or no-longer-displayed completion settles only this
-            // exact in-flight record. The failure branch below rolls back the
-            // toolbar transaction before any generic retry state is retained.
-            toolbarRotationAutoSave_ = {};
         }
         const std::wstring output = result->outputPath;
         if (!result->warning.empty() && !result->editSessionSave) {
@@ -57424,33 +57317,6 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
-        }
-        if (toolbarPendingCurrent && !saved &&
-            !editWorkspaceRuntime_.Session().Active() &&
-            editWorkspaceRuntime_.Recipe().revision == result->recipeRevision) {
-            // Toolbar rotation is an immediate disk transaction, not a new
-            // legacy edit obligation.  If the worker cannot publish it, the
-            // exact pre-rotate snapshot is still at the top of the ordinary
-            // undo stack; restore it before the generic failed-save path could
-            // retain an unowned recipe for retry.
-            if (RollbackLatestUndoSnapshotIfImage(result->undoPreview)) {
-                if (!result->sourceToken.MatchesFile(
-                        result->sourcePath, QueryFileIdentity(result->sourcePath))) {
-                    // The identity guard rejected a source that changed while
-                    // the worker was rendering. The rollback removes the
-                    // rotate obligation; reload the now-current source before
-                    // allowing another edit.
-                    InvalidateCachedPath(result->sourcePath);
-                    LoadCurrent();
-                }
-                saveStatusWarning_ = result->error.empty()
-                    ? L"旋转未保存，原文件未被替换" : result->error;
-                ShowToast(L"旋转未保存");
-                UpdateToolbarState();
-                UpdateTitle();
-                InvalidateImageViewport();
-                return;
-            }
         }
         if (!saved) {
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
@@ -57632,8 +57498,7 @@ void RefreshUiFeedbackTicker() {
         recipeSave_.EraseFailedSave(result->sourcePath, result->sourceFileIdentity.logicalPathKey);
         InvalidateCachedPath(result->sourcePath);
         if (!output.empty()) InvalidateCachedPath(output);
-        const bool stillCurrentSource = SamePath(CurrentSourcePath(), result->sourcePath) &&
-            (!toolbarPendingResult || toolbarPendingDisplayed);
+        const bool stillCurrentSource = SamePath(CurrentSourcePath(), result->sourcePath);
         const bool convertedPath = !output.empty() && !SamePath(output, result->sourcePath);
         const bool adoptSavedSource = stillCurrentSource && !editWorkspaceRuntime_.Session().Active() &&
             editWorkspaceRuntime_.Recipe().revision == result->recipeRevision;
@@ -57731,17 +57596,6 @@ void RefreshUiFeedbackTicker() {
                 &result->committedIdentity, controlledDelete);
         }
 
-        if (toolbarPendingResult && toolbarPendingDisplayed) {
-            const std::optional<std::size_t> deferredTarget =
-                toolbarRotationAutoSave_.deferredTarget;
-            // Commit/baseline/recipe/dirty handling above is complete before
-            // releasing the pending state and replaying the latest target.
-            toolbarRotationAutoSave_ = {};
-            if (deferredTarget && *deferredTarget < files_.size() &&
-                *deferredTarget != currentIndex_) {
-                NavigateTo(*deferredTarget);
-            }
-        }
     }
 
     void PreserveCommittedRecipeCheckpoint(RecipeSaveAsyncResult& result) {
@@ -70628,7 +70482,6 @@ private:
 
     bool dirty_ = false;
     bool currentImageMatchesSource_ = false;
-    ToolbarRotationAutoSaveState toolbarRotationAutoSave_{};
     std::wstring pendingEditWorkspaceRequestPath_;
     std::wstring saveStatusWarning_;
     std::wstring loadStatusOverlayText_;

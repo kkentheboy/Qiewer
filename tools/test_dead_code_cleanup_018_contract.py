@@ -81,6 +81,12 @@ require("autoOptimizeEnabled" not in SAVE_CPP + SAVE_H and "autoOptimizeStrength
         "save policy still names retired legacy Auto Optimize parameters")
 rotate = MAIN.split("void RotateCurrent(bool clockwise)", 1)[-1].split("void FlipCurrent(", 1)[0]
 save_render = MAIN.split("bool SaveRenderedRecipeResult(", 1)[-1].split("void HandleRecipeSaveReady(", 1)[0]
+require(all(symbol not in MAIN for symbol in (
+    "ToolbarRotationAutoSaveState", "toolbarRotationAutoSave_",
+    "BeginToolbarRotationAutoSave(", "ToolbarRotationAutoSaveDisplayedSourceMatches(",
+    "ToolbarRotationAutoSaveResultMatches(", "DeferToolbarRotationNavigation(",
+    "RotateCurrentJpegLosslessly(")),
+    "retired toolbar rotation direct-disk and deferred navigation state must be absent")
 require("EnsureQuickRasterEditSession()" in rotate and
         "crop.RotateQuarterTurn(clockwise);" in rotate and
         "editWorkspaceRuntime_.Session().Checkpoint(" in rotate and
