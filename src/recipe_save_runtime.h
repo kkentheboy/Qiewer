@@ -857,7 +857,12 @@ public:
             // Only the exact failure record validated above can be consumed.
             failedSaves_.erase(existingFailed);
         }
-        if (outAuthority) *outAuthority = authority;
+        // The request is already published: returning authority to the UI
+        // must not perform a fallible LogicalPathKey copy after commit.
+        static_assert(noexcept(std::declval<RecipeSaveSubmissionAuthority&>() =
+            std::declval<RecipeSaveSubmissionAuthority&&>()),
+            "published submission authority must be nothrow-movable");
+        if (outAuthority) *outAuthority = std::move(authority);
         queueCondition_.notify_one();
         return true;
     }
