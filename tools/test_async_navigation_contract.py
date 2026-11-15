@@ -1063,34 +1063,60 @@ else:
     need('windowMinimized_ || zoomAnimating_ || panning_' not in recipe_ready,
          'recipe result is still discarded merely because a view interaction is active')
 
-# Toolbar rotation keeps the ordinary direct-disk transaction.  A queue or
-# publication failure must restore its exact pre-rotate snapshot before the
-# generic legacy retry path can retain a second unsaved writer.
+# Rotation is now a Quick DocumentSession edit, not a direct disk write.
+# Failed attached saves keep the live history; failed detached saves retain the
+# complete immutable snapshot until a physical-identity-checked restore.
 rotate_start = main.find('void RotateCurrent(bool clockwise)')
 rotate_end = main.find('void FlipCurrent(', rotate_start)
 if rotate_start < 0 or rotate_end < 0:
     failures.append('RotateCurrent missing')
 else:
     rotate = main[rotate_start:rotate_end]
-    need('RollbackLatestUndoSnapshotIfImage(preEditImage)' in rotate,
-         'failed direct rotation does not roll back the pre-rotate snapshot')
-    need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
-         'if (queued && authority.generation != 0u)' in rotate,
-         'failed queued rotation does not roll back its direct-disk transaction')
+    need('EnsureQuickRasterEditSession()' in rotate and
+         'crop.RotateQuarterTurn(clockwise);' in rotate and
+         'editWorkspaceRuntime_.Session().Checkpoint(' in rotate and
+         'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();' in rotate and
+         'RotateCurrentJpegLosslessly(' not in rotate and
+         'SaveImageOverOriginal(' not in rotate,
+         'toolbar rotation bypasses the single in-memory Session/history authority')
+
+queue_start = main.find('bool QueueEditCommit(')
+queue_end = main.find('bool QueueRecipeSave(', queue_start)
+if queue_start < 0 or queue_end < 0:
+    failures.append('QueueEditCommit missing for Session save contract')
+else:
+    edit_commit = main[queue_start:queue_end]
+    need('editWorkspaceRuntime_.Session().CaptureSnapshot()' in edit_commit and
+         'sessionSnapshot.IsValid()' in edit_commit and
+         'result->editSessionSnapshot = sessionSnapshot;' in edit_commit and
+         'const FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity();' in edit_commit and
+         'result->sourceToken = ticket.source;' in edit_commit,
+         'queued rotation save fails to freeze Session history and source authority')
+
 save_ready_start = main.find('void HandleRecipeSaveReadyResult(')
 save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
 if save_ready_start < 0 or save_ready_end < 0:
-    failures.append('HandleRecipeSaveReady missing for rotation failure contract')
+    failures.append('HandleRecipeSaveReadyResult missing for Session failure contract')
 else:
     save_ready = main[save_ready_start:save_ready_end]
-    need('if (toolbarPendingCurrent && !saved' in save_ready and
-         '!editWorkspaceRuntime_.Session().Active()' in save_ready and
-         'RollbackLatestUndoSnapshotIfImage(result->undoPreview)' in save_ready,
-         'failed rotation completion can fall through without exact rollback')
-    rollback = save_ready[save_ready.find('if (toolbarPendingCurrent && !saved'):]
-    need(rollback.find('RollbackLatestUndoSnapshotIfImage(result->undoPreview)') <
-         rollback.find('if (!saved) {'),
-         'failed rotation rollback occurs after the generic failed-save writer')
+    need('if (result->editSessionSave && !saved)' in save_ready and
+         'const bool commitMatches = physicalIdentityMatches && EditCommitMatches(*result);' in save_ready and
+         'editWorkspaceRuntime_.MarkSaveFailed();' in save_ready and
+         'failedSnapshot.editSessionSnapshot = result->editSessionSnapshot;' in save_ready and
+         'recipeSave_.StoreFailedSave(' in save_ready,
+         'failed attached/detached Session save can discard the live history or failed snapshot')
+
+restore_start = main.find('bool TryRestoreFailedDetachedEditSession(')
+restore_end = main.find('void HandleRecipeSaveReadyResult(', restore_start)
+if restore_start < 0 or restore_end < 0:
+    failures.append('detached Session restore missing')
+else:
+    restore = main[restore_start:restore_end]
+    need('snapshot.editSessionSnapshot.IsValid()' in restore and
+         'fasticc::MatchesStableFileIdentity(' in restore and
+         'editWorkspaceRuntime_.Session().RestoreSnapshot(snapshot.editSessionSnapshot)' in restore and
+         'recipeSave_.EraseFailedSaveIfId(' in restore,
+         'failed detached Session is restored without validating file identity and full Undo/Redo history')
 
 request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
 request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)

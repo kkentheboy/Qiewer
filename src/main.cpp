@@ -53287,9 +53287,14 @@ void RefreshUiFeedbackTicker() {
         if (!source.empty() && (dirty_ || !editWorkspaceRuntime_.Recipe().Empty() ||
             editWorkspaceRuntime_.RecipeSourceImage())) return false;
 
-        const FileIdentityRecord identity = source.empty() ? FileIdentityRecord{} :
-            (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, source)
-                ? displayedSourceIdentity_ : CachedFolderIdentity(source));
+        // A Quick Session must inherit the identity of the pixels actually
+        // presented to the user. A fresh folder/disk lookup could authorize
+        // writing over an externally replaced source using stale pixels.
+        if (!source.empty() &&
+            (!displayedSourceIdentity_.valid ||
+             !SamePath(displayedSourceIdentityPath_, source))) return false;
+        const FileIdentityRecord identity =
+            source.empty() ? FileIdentityRecord{} : displayedSourceIdentity_;
         InvalidateSourceReplacementCommitAuthority(L"EnsureQuickRasterEditSession");
         if ((!source.empty() && !identity.valid) ||
             !editWorkspaceRuntime_.EnsureRasterEditSession(currentImage_, source, identity)) return false;
@@ -56832,9 +56837,9 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const std::uint64_t revision = sessionSnapshot.revision;
-        FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity().valid
-            ? editWorkspaceRuntime_.SourceIdentity() : QueryFileIdentity(
-                editWorkspaceRuntime_.SourcePath(), fasticc::FileIdentityQuerySite::WriteBoundary);
+        // Never upgrade an existing edit to an identity queried after editing
+        // began. The worker verifies the frozen identity at its write boundary.
+        const FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity();
         if (!identity.valid) {
             ShowToast(L"无法确认原文件状态，保存已取消");
             return false;
