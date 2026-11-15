@@ -1017,9 +1017,50 @@ void CheckUnpublishedCompletionCannotAccountAdmittedTask() {
           "S1 must settle exactly once");
 }
 
+void CheckUnpublishedWorkerEventsDoNotPoisonReservation() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"unpublished-worker-event.jpg";
+    const auto first = runtime.BeginSubmission(source, 90u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 90u, first), SamePath),
+          "S1 must be admitted before S2 premature worker events");
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::CloseWindow;
+    Check(runtime.AttachPostActionToLatest(source, 90u, action, 9090u),
+          "S1 post action must be registered");
+
+    const auto prepared = runtime.BeginSubmission(source, 91u);
+    Check(!runtime.MarkReadyToCommit(source, prepared.generation, 91u),
+          "unpublished S2 must not enter ready-to-commit");
+    auto premature = MakeResult(source, 91u, prepared);
+    Check(!runtime.RecordUndeliveredResult(premature) && premature,
+          "unpublished S2 must reject undelivered completion without consuming payload");
+    const auto snapshot = runtime.RequestSnapshot(prepared.generation);
+    Check(snapshot && snapshot->state == fasticc::RecipeSaveRequestState::Queued &&
+              !snapshot->cancellationRequested &&
+              runtime.PendingCount() == 1u &&
+              runtime.PendingPostActionAuthority(source) == 9090u &&
+              first.token->load(std::memory_order_acquire) == first.generation,
+          "premature worker events must not poison S2 or alter S1 authority");
+    Check(runtime.CancelSubmission(source, prepared.generation, 91u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled &&
+              !runtime.RequestSnapshot(prepared.generation),
+          "unpublished S2 remains cancellable with no stranded request");
+    auto old = runtime.WaitTakeNext();
+    Check(old && runtime.MarkReadyToCommit(source, first.generation, 90u) &&
+              runtime.TryBeginCommit(source, first.generation, 90u) ==
+                  fasticc::RecipeSaveCommitDecision::Started,
+          "S1 remains committable after rejected premature S2 completion");
+    Check(runtime.CompleteCommit(source, first.generation, 90u, true) &&
+              runtime.AccountCompletion(source, first.generation, 90u).accounted &&
+              !runtime.AccountCompletion(source, first.generation, 90u).accounted &&
+              runtime.PendingCount() == 0u,
+          "S1 completes and accounts exactly once");
+}
+
 int main() {
     fasticc::RecipeSaveRuntime runtime;
 
+    CheckUnpublishedWorkerEventsDoNotPoisonReservation();
     CheckUnpublishedCompletionCannotAccountAdmittedTask();
     CheckPreparationFailureDoesNotMutateOldRequest();
     CheckShutdownDropAndRepeatedCancellation();
