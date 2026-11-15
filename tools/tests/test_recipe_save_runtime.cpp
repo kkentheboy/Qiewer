@@ -911,6 +911,36 @@ int main() {
               "the replacement retry is the only remaining queue item");
     }
 
+    // The same retry owner handles legacy EditRecipe failures, but only
+    // detached DocumentSession saves may expose a pending edited preview.
+    {
+        fasticc::RecipeSaveRuntime legacyRetry;
+        fasticc::FailedRecipeSaveSnapshot failed;
+        failed.sourcePath = L"legacy-retry.jpg";
+        failed.sourceFileIdentity.valid = true;
+        failed.sourceFileIdentity.hasStableFileId = true;
+        failed.sourceFileIdentity.volumeSerialNumber = 31u;
+        failed.sourceFileIdentity.fileIndex = 77u;
+        failed.sessionRevision = 8u;
+        failed.recipe.revision = 8u;
+        failed.saveSettings.quickJpegQuality = 76;
+        failed.hasSaveSettings = true;
+        failed.undoPreview = std::make_shared<fasticc::DecodedImage>();
+        legacyRetry.StoreFailedSave(failed);
+        const auto snapshot = legacyRetry.FindFailedSave(L"legacy-retry.jpg");
+        Check(snapshot && snapshot->failureId != 0u,
+              "legacy retry failure retains a tracked failure ID");
+        Check(legacyRetry.EnqueueFailedSessionRetry(
+                  *snapshot, std::make_unique<fasticc::RecipeSaveAsyncResult>(), SamePath),
+              "legacy retry must share the atomic handoff path");
+        const auto task = legacyRetry.WaitTakeNext();
+        Check(task && !task->editSessionSave && task->recipeRevision == 8u &&
+                  task->saveSettings.quickJpegQuality == 76 &&
+                  task->pendingPreview == nullptr &&
+                  !legacyRetry.HasFailedSaves(),
+              "legacy retry preserves frozen recipe settings without exposing stale undo preview");
+    }
+
     const auto queuedA = runtime.BeginSubmission(L"b.jpg", 10u);
     const auto queuedB = runtime.BeginSubmission(L"c.jpg", 11u);
     runtime.EnqueueLatest(MakeResult(L"b.jpg", 10u, queuedA), SamePath);

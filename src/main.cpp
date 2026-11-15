@@ -56734,9 +56734,7 @@ void RefreshUiFeedbackTicker() {
         bool overwriteRequested,
         const FileIdentityRecord& sourceFileIdentity,
         RecipeSaveSubmissionAuthority* queuedAuthority = nullptr,
-        const fasticc::EditCommitPostAction& postAction = {},
-        const fasticc::AppSettings* frozenSettingsOverride = nullptr,
-        std::uint64_t retireFailedSaveId = 0u) {
+        const fasticc::EditCommitPostAction& postAction = {}) {
         if (!recipeSource || recipe.Empty() || source.empty()) return false;
         if ((hwnd_ && !ArmOwnerCompletionTimer()) || !EnsureRecipeSaveWorker()) {
             ShowToast(L"无法启动后台保存任务");
@@ -56764,7 +56762,7 @@ void RefreshUiFeedbackTicker() {
         result->sourceFileIdentity = sourceFileIdentity;
         result->recipeSource = recipeSource;
         result->recipe = recipe;
-        result->saveSettings = frozenSettingsOverride ? *frozenSettingsOverride : settings_;
+        result->saveSettings = settings_;
         result->notifyUser = notifyUser;
         result->cropOutput = cropOutput;
         result->overwriteRequested = overwriteRequested;
@@ -56794,8 +56792,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!recipeSave_.EnqueueLatest(
             std::move(result),
-            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
-            retireFailedSaveId)) {
+            [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); })) {
             CancelPostCommitActionAuthority();
             return false;
         }
@@ -56950,9 +56947,13 @@ void RefreshUiFeedbackTicker() {
             sourceFileIdentity, nullptr, postAction);
     }
 
-    bool QueueDetachedEditSessionSaveSnapshot(const FailedRecipeSaveSnapshot& snapshot) {
-        if (!snapshot.editSessionSave || snapshot.sourcePath.empty() ||
-            !snapshot.sourceFileIdentity.valid) {
+    // All failed save kinds retry through the same atomic owner handoff.
+    // A legacy recipe and a detached DocumentSession differ in payload, not
+    // in how the pending request replaces its retained failure record.
+    bool QueueFailedRecipeSaveSnapshot(const FailedRecipeSaveSnapshot& snapshot) {
+        if (snapshot.sourcePath.empty() || !snapshot.sourceFileIdentity.valid ||
+            !snapshot.recipeSource ||
+            (!snapshot.editSessionSave && snapshot.recipe.Empty())) {
             return false;
         }
         if ((hwnd_ && !ArmOwnerCompletionTimer()) || !EnsureRecipeSaveWorker()) {
@@ -56983,16 +56984,7 @@ void RefreshUiFeedbackTicker() {
         if (!recipeSave_.HasFailedSaves()) return;
         const std::vector<FailedRecipeSaveSnapshot> retries = recipeSave_.FailedSaveSnapshots();
         for (const FailedRecipeSaveSnapshot& snapshot : retries) {
-            if (snapshot.editSessionSave) {
-                QueueDetachedEditSessionSaveSnapshot(snapshot);
-            } else {
-                QueueRecipeSaveSnapshot(
-                    snapshot.sourcePath, snapshot.recipeSource, snapshot.undoPreview, snapshot.recipe,
-                    snapshot.cropOutput, false, snapshot.overwriteRequested,
-                    snapshot.sourceFileIdentity, nullptr, {},
-                    snapshot.hasSaveSettings ? &snapshot.saveSettings : nullptr,
-                    snapshot.failureId);
-            }
+            QueueFailedRecipeSaveSnapshot(snapshot);
         }
     }
 

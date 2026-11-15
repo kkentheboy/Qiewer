@@ -512,8 +512,8 @@ public:
     }
 
     RecipeSaveSubmissionAuthority BeginSubmission(
-        const std::wstring& source, std::uint64_t revision, bool clearFailed = true) {
-        return BeginSubmission(source, revision, LogicalPathKey{}, clearFailed);
+        const std::wstring& source, std::uint64_t revision) {
+        return BeginSubmission(source, revision, LogicalPathKey{});
     }
 
     // The known key normally comes from the source FileIdentityRecord or the
@@ -523,8 +523,7 @@ public:
     RecipeSaveSubmissionAuthority BeginSubmission(
         const std::wstring& source,
         std::uint64_t revision,
-        const LogicalPathKey& knownKey,
-        bool clearFailed = true) {
+        const LogicalPathKey& knownKey) {
         RecipeSaveSubmissionAuthority authority;
         authority.generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         authority.sourceKey = ResolveSourceKey(source, &knownKey);
@@ -566,16 +565,15 @@ public:
             RecipeSaveRequestState::Queued, false, false, false, false};
         queuedRevisions_[authority.sourceKey] = revision;
         pendingPostActions_.erase(authority.sourceKey);
-        (void)clearFailed;
+        // Failed snapshots belong to the save owner until an enqueued
+        // replacement has actually acquired pending ownership.
         return authority;
     }
 
     template <typename SamePath>
     bool EnqueueLatest(
         std::unique_ptr<RecipeSaveAsyncResult> result,
-        SamePath&& samePath,
-        std::uint64_t retireFailedSaveId = 0u,
-        bool retireAnyFailedForSource = true) {
+        SamePath&& samePath) {
         if (!result) return false;
         const auto generation = result->generation;
         {
@@ -617,15 +615,10 @@ public:
                     DecrementPendingCount();
                 } else ++iterator;
             }
-            if (retireFailedSaveId != 0u) {
-                const auto failed = failedSaves_.find(sourceKey);
-                if (failed != failedSaves_.end() &&
-                    failed->second.failureId == retireFailedSaveId) {
-                    failedSaves_.erase(failed);
-                }
-            } else if (retireAnyFailedForSource) {
-                failedSaves_.erase(sourceKey);
-            }
+            // A normal newly-admitted save supersedes an older failed
+            // snapshot. Exact failed-save retries use EnqueueFailedSessionRetry
+            // below so the replaced failureId is checked atomically.
+            failedSaves_.erase(sourceKey);
         }
         queueCondition_.notify_one();
         return true;
@@ -690,7 +683,9 @@ public:
             result->recipeSource = snapshot.recipeSource;
             result->undoPreview = snapshot.undoPreview;
             result->recipe = snapshot.recipe;
-            result->pendingPreview = snapshot.previewImage ? snapshot.previewImage : snapshot.undoPreview;
+            result->pendingPreview = snapshot.editSessionSave
+                ? (snapshot.previewImage ? snapshot.previewImage : snapshot.undoPreview)
+                : nullptr;
             result->editSessionSave = snapshot.editSessionSave;
             result->editSessionState = snapshot.editSessionState;
             result->editSessionSnapshot = snapshot.editSessionSnapshot;
