@@ -41,7 +41,15 @@ the requested source. Accepted full scans reconcile the preferred member only
 outside dirty edits, using the existing load authority. The format button uses
 normal operation admission and dirty-edit confirmation; a cancelled navigation
 cannot publish a new preference. A successful switch affects later navigation
-and opens in all attached hosts. Ordinary raster-wheel zoom applies axis-specific centering through
+and opens in all attached hosts. Ordinary Recipe and detached/attached Session saves prepare a private
+`BeginSubmission` reservation, then reserve queue nodes, source mappings and
+post-action state under queue-then-state lock order before publishing a
+shared generation token. Failed preparation or publication returns to the UI
+without retiring the earlier save or its post action. Only admitted requests
+may account terminal completions; an already-committing predecessor retains
+its physical commit and backup settlement.
+
+Ordinary raster-wheel zoom applies axis-specific centering through
 `StepWheelZoomPanAndAnchor`. Shared unlocked pan bounds retain their prior
 half-viewport margin for canvas dragging and other non-wheel input routes;
 menu/keyboard, PDF, Compare, Sequence and gestures do not inherit the

@@ -1080,6 +1080,13 @@ else:
          'SaveImageOverOriginal(' not in rotate,
          'toolbar rotation bypasses the single in-memory Session/history authority')
 
+need('std::optional<RecipeSaveSubmissionAuthority> TryPrepareRecipeSaveAdmission(' in main and
+     'bool TryPublishRecipeSaveAdmission(' in main and
+     'return recipeSave_.EnqueueLatest(' in main and
+     'catch (...)' in main[main.find('bool TryPublishRecipeSaveAdmission('):
+                           main.find('bool QueueRecipeSaveSnapshot(')] and
+     main.count('TryPublishRecipeSaveAdmission(\n                std::move(result)') == 2,
+     'normal save admission must catch allocation failures before replacing prior authority')
 queue_start = main.find('bool QueueEditCommit(')
 queue_end = main.find('bool QueueRecipeSave(', queue_start)
 if queue_start < 0 or queue_end < 0:

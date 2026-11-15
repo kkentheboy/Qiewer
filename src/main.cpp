@@ -56629,6 +56629,33 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    // UI admission failures must not escape through the Win32 event handler.
+    // A failed reservation/publication leaves the prior admitted save intact.
+    std::optional<RecipeSaveSubmissionAuthority> TryPrepareRecipeSaveAdmission(
+        const std::wstring& source,
+        std::uint64_t revision,
+        const fasticc::LogicalPathKey& knownKey) {
+        try {
+            return recipeSave_.BeginSubmission(source, revision, knownKey);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    bool TryPublishRecipeSaveAdmission(
+        std::unique_ptr<RecipeSaveAsyncResult> result,
+        const fasticc::RecipeSavePostActionRegistration* action) {
+        try {
+            return recipeSave_.EnqueueLatest(
+                std::move(result),
+                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
+                fasticc::RecipeSaveAdmissionFault::None,
+                action);
+        } catch (...) {
+            return false;
+        }
+    }
+
     bool QueueRecipeSaveSnapshot(
         const std::wstring& source,
         const std::shared_ptr<DecodedImage>& recipeSource,
@@ -56674,8 +56701,13 @@ void RefreshUiFeedbackTicker() {
         result->saveSettings.overwriteOriginal = overwriteRequested;
         const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
             source, sourceFileIdentity.logicalPathKey);
-        const fasticc::RecipeSaveSubmissionAuthority authority =
-            recipeSave_.BeginSubmission(source, recipe.revision, sourceFileIdentity.logicalPathKey);
+        const auto preparedAuthority = TryPrepareRecipeSaveAdmission(
+            source, recipe.revision, sourceFileIdentity.logicalPathKey);
+        if (!preparedAuthority) {
+            ShowToast(L"无法准备后台保存任务，已保留原有保存请求");
+            return false;
+        }
+        const fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
             recipeSave_.CancelSubmission(source, authority.generation, recipe.revision);
         };
@@ -56694,11 +56726,8 @@ void RefreshUiFeedbackTicker() {
         if (postActionAuthority != 0u) {
             actionRegistration = {authority.generation, recipe.revision, postActionAuthority, postAction};
         }
-        if (!recipeSave_.EnqueueLatest(
-                std::move(result),
-                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
-                fasticc::RecipeSaveAdmissionFault::None,
-                postActionAuthority ? &actionRegistration : nullptr)) {
+        if (!TryPublishRecipeSaveAdmission(
+                std::move(result), postActionAuthority ? &actionRegistration : nullptr)) {
             return false;
         }
         reservation.release();
@@ -56794,8 +56823,13 @@ void RefreshUiFeedbackTicker() {
         const std::wstring submissionSource = result->sourcePath;
         const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
             submissionSource, identity.logicalPathKey);
-        const fasticc::RecipeSaveSubmissionAuthority authority =
-            recipeSave_.BeginSubmission(submissionSource, revision, identity.logicalPathKey);
+        const auto preparedAuthority = TryPrepareRecipeSaveAdmission(
+            submissionSource, revision, identity.logicalPathKey);
+        if (!preparedAuthority) {
+            ShowToast(L"无法准备后台保存任务，当前编辑仍已保留");
+            return false;
+        }
+        const fasticc::RecipeSaveSubmissionAuthority& authority = *preparedAuthority;
         const auto cancelReservation = [&](const RecipeSaveSubmissionAuthority*) {
             recipeSave_.CancelSubmission(submissionSource, authority.generation, revision);
         };
@@ -56818,11 +56852,8 @@ void RefreshUiFeedbackTicker() {
         if (postActionAuthority != 0u) {
             actionRegistration = {authority.generation, revision, postActionAuthority, request.postAction};
         }
-        if (!recipeSave_.EnqueueLatest(
-                std::move(result),
-                [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); },
-                fasticc::RecipeSaveAdmissionFault::None,
-                postActionAuthority ? &actionRegistration : nullptr)) {
+        if (!TryPublishRecipeSaveAdmission(
+                std::move(result), postActionAuthority ? &actionRegistration : nullptr)) {
             return false;
         }
         reservation.release();
