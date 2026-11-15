@@ -1126,6 +1126,17 @@ else:
          'recipeSave_.EraseFailedSave(' not in restore,
          'failed detached Session restoration must validate identity/history and retire only its exact failure ID')
 
+# A success completion must not erase an unrelated newer failure snapshot.
+# Superseding failure records is the admission owner's job, not a late UI callback.
+success_handler_start = main.find('void HandleRecipeSaveReadyResult(')
+success_handler_end = main.find('void ', success_handler_start + len('void HandleRecipeSaveReadyResult('))
+if success_handler_start < 0:
+    failures.append('missing recipe completion handler for failure ownership contract')
+else:
+    completion_handler = main[success_handler_start:success_handler_end] if success_handler_end > 0 else main[success_handler_start:]
+    need('recipeSave_.EraseFailedSave(' not in completion_handler,
+         'successful save completion may erase a newer unowned FailedSave by source path')
+
 request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
 request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)
 if request_zoom_start < 0 or request_zoom_end < 0:

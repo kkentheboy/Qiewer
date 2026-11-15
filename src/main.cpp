@@ -57380,8 +57380,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (result->editSessionSave) {
-            recipeSave_.EraseFailedSave(result->sourcePath, result->sourceFileIdentity.logicalPathKey);
-            InvalidateCachedPath(result->sourcePath);
+                        InvalidateCachedPath(result->sourcePath);
             if (!output.empty()) InvalidateCachedPath(output);
             result->rendered.reset();
 
@@ -57520,8 +57519,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        recipeSave_.EraseFailedSave(result->sourcePath, result->sourceFileIdentity.logicalPathKey);
-        InvalidateCachedPath(result->sourcePath);
+                InvalidateCachedPath(result->sourcePath);
         if (!output.empty()) InvalidateCachedPath(output);
         const bool stillCurrentSource = SamePath(CurrentSourcePath(), result->sourcePath);
         const bool convertedPath = !output.empty() && !SamePath(output, result->sourcePath);
