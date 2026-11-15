@@ -762,6 +762,9 @@
         WPARAM wParam, LPARAM lParam, UINT_PTR subclass, DWORD_PTR owner) {
         auto* app = reinterpret_cast<ViewerApp*>(owner);
         TrackEditImeComposition(edit, message);
+        const HWND tabTarget = edit == app->splitRowsEdit_ ? app->splitColsEdit_ : app->splitRowsEdit_;
+        const bool canSwitchSplitDimension = tabTarget && IsWindowVisible(tabTarget) &&
+            IsWindowEnabled(tabTarget) && !EditImeComposing(edit);
         if (message == WM_KEYDOWN && !EditImeComposing(edit)) {
             if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
                 app->HandleKey(wParam);
@@ -770,12 +773,13 @@
             if (wParam == VK_TAB &&
                 (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
                 (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                HWND target = edit == app->splitRowsEdit_ ? app->splitColsEdit_ : app->splitRowsEdit_;
-                if (target && IsWindowVisible(target) && IsWindowEnabled(target)) {
-                    SetFocus(target);
-                    SendMessageW(target, EM_SETSEL, 0, -1);
+                if (canSwitchSplitDimension) {
+                    SetFocus(tabTarget);
+                    SendMessageW(tabTarget, EM_SETSEL, 0, -1);
+                    return 0;
                 }
-                return 0;
+                // Delegate unavailable-target traversal to the native focus chain.
+                return DefSubclassProc(edit, message, wParam, lParam);
             }
             if (wParam == 'A' &&
                 (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
@@ -784,12 +788,14 @@
                 return 0;
             }
         }
-        if (message == WM_CHAR &&
-            (wParam == 1 || wParam == VK_TAB || wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        if (message == WM_CHAR && !EditImeComposing(edit) &&
+            (wParam == 1 || wParam == VK_RETURN || wParam == VK_ESCAPE ||
+             (wParam == VK_TAB && canSwitchSplitDimension))) {
             return 0;
         }
         if (message == WM_GETDLGCODE &&
-            (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB)) {
+            (wParam == VK_RETURN || wParam == VK_ESCAPE ||
+             (wParam == VK_TAB && canSwitchSplitDimension))) {
             return DefSubclassProc(edit, message, wParam, lParam) | DLGC_WANTALLKEYS;
         }
         if (message == WM_NCDESTROY) {

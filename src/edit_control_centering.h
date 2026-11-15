@@ -111,8 +111,10 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
                 const int thickness = CenteredEditFrameThicknessPx(
                     GetDpiForWindow(hwnd), focused, focusedFrameDip);
                 const HBRUSH frame = reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+                // Use system contrast colors, including Windows high-contrast
+                // overrides, instead of a fixed focus brown on every theme.
                 const COLORREF oldColor = SetDCBrushColor(dc,
-                    focused ? RGB(92, 65, 42) : RGB(162, 162, 162));
+                    focused ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_3DSHADOW));
                 RECT frameBounds = bounds;
                 for (int layer = 0; layer < thickness &&
                      frameBounds.right > frameBounds.left &&
