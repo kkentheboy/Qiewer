@@ -1223,14 +1223,17 @@
             realJpeg, rotationJpeg, realJpegIdentity);
         check(rotationCopy.committed, L"real JPEG rotation fixture uses protected copy");
         if (rotationCopy.committed) {
-            const auto savedFiles = files_;
-            const auto savedIndex = currentIndex_;
-            files_ = {rotationJpeg}; currentIndex_ = 0u;
-            check(RotateCurrentJpegLosslessly(true, &rotationCopy.committedIdentity) &&
+            FileIdentityRecord publishedRotationIdentity{};
+            std::wstring rotationCommitError;
+            const auto rotationOutcome = TryStageAndCommitLosslessJpegRotation(
+                realJpeg, rotationJpeg, true, 1, false, wicFactory_,
+                &rotationCopy.committedIdentity, []() { return false; },
+                []() { return true; }, &publishedRotationIdentity, &rotationCommitError);
+            check(rotationOutcome == LosslessJpegStageResult::Committed &&
+                publishedRotationIdentity.valid &&
                 VerifySavedImageFile(rotationJpeg, source->height, source->width, false,
                     &GUID_ContainerFormatJpeg, wicFactory_),
-                L"actual JPEG rotation wrapper publishes creator-bound GDI stream with preserved times");
-            files_ = savedFiles; currentIndex_ = savedIndex;
+                L"worker JPEG rotation stages and publishes through a verified file transaction");
         }
         std::wstring error;
         const auto collision = (root / L"encode-collision.png").wstring();
@@ -7020,14 +7023,8 @@
                 const auto members = PhotoAssetPaths(jpgPath);
                 check(members.size() == 1u && SamePath(members.front(), jpgPath),
                     L"group mode JPG operation selects only the current member with scan identity");
-                const auto savedRotationState = toolbarRotationAutoSave_;
-                toolbarRotationAutoSave_.active = true;
-                check(!CanSwitchRawJpegGroupMember(), L"format switching is unavailable during rotation publication");
-                SwitchRawJpegGroupMember();
-                check(currentIndex_ == *jpgIndex && !folderBrowse_.RawJpegPreferRaw() &&
-                    !toolbarRotationAutoSave_.deferredTarget,
-                    L"busy format click keeps the member/preference and queues no deferred switch");
-                toolbarRotationAutoSave_ = savedRotationState;
+                check(CanSwitchRawJpegGroupMember(),
+                    L"RAW/JPG switching uses normal navigation instead of a legacy rotation gate");
                 if (check(EnsureQuickRasterEditSession(), L"start a quick edit bound to the presented JPG")) {
                     currentImageMatchesSource_ = false;
                     check(CanSwitchRawJpegGroupMember(), L"a source-bound quick preview can request the ordinary navigation prompt");

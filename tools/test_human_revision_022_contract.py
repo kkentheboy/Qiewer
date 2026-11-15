@@ -17,11 +17,16 @@ assert 'FileCommitTransaction::DeleteUndoCheckpoint(' in MAIN
 assert 'FileIdentityRecord sourceIdentity{};' in COMP_H
 assert 'CompressionSourceIdentity' not in COMP_H + MAIN + RECIPE_H
 
-# Rotation's deferred-navigation transaction is bound to the canonical source token.
-rotation_state = MAIN[MAIN.index('struct ToolbarRotationAutoSaveState'):MAIN.index('struct FastBrowseFeedbackRequest')]
-assert 'fasticc::SourceRevisionToken sourceToken{};' in rotation_state
-assert 'sourcePath;' not in rotation_state
-assert 'FileIdentityRecord sourceIdentity{};' not in rotation_state
+# Rotation shares the canonical Session and file-commit owners; legacy
+# toolbar rotation no longer keeps a competing navigation/commit token.
+rotation = MAIN[MAIN.index('void RotateCurrent('):MAIN.index('void FlipCurrent(')]
+assert 'EnsureQuickRasterEditSession()' in rotation
+assert 'editWorkspaceRuntime_.Session().Checkpoint(' in rotation
+assert 'ReplaceOriginalFile(' not in rotation
+assert 'TryStageAndCommitLosslessJpegRotation(' in MAIN
+assert 'fasticc::RotateJpegLosslesslyQuarterTurns(' in MAIN
+assert 'struct ToolbarRotationAutoSaveState' not in MAIN
+assert 'toolbarRotationAutoSave_' not in MAIN
 
 # Compression final publication and source recycle are identity guarded.
 commit = MAIN[MAIN.index('void CommitCompressionResult(bool createCopy)'):

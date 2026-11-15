@@ -122,7 +122,9 @@ assert 'result->editSessionState = state;' in queue
 assert 'result->editSessionSnapshot = sessionSnapshot;' in queue
 assert 'result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();' in queue
 assert 'result->editCommitRequest = request;' in queue
-assert 'editCommitCoordinator_.Begin(' in queue
+assert 'editCommitCoordinator_.Prepare(' in queue
+assert 'TryPublishRecipeSaveAdmission(' in queue
+assert 'editCommitCoordinator_.PublishPrepared(std::move(ticket));' in queue
 ready = body('void HandleRecipeSaveReady(', 'bool CurrentSaveCanOverwrite(')
 assert 'editWorkspaceRuntime_.Session().MarkSavedState' in ready
 assert 'editWorkspaceRuntime_.AdoptOriginalDiskPath(result->backupPath)' in ready

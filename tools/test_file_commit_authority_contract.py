@@ -139,11 +139,19 @@ assert 'FileIdentityRecord sourceIdentity{};' in COMP_H
 assert 'CompressionSourceIdentity sourceIdentity{};' not in RECIPE_H
 assert 'SourceRevisionToken sourceToken{};' in RECIPE_H
 
-# Toolbar auto-save no longer carries its own path/identity/generation/revision tuple.
-toolbar = block('struct ToolbarRotationAutoSaveState', 'struct FastBrowseFeedbackRequest')
-assert 'SourceRevisionToken sourceToken{};' in toolbar
-for retired in ('sourcePath;', 'sourceIdentity{};', 'generation =', 'recipeRevision ='):
-    assert retired not in toolbar, retired
+# Browsing rotation is a Quick DocumentSession operation and never owns a
+# second direct-disk publication state machine.
+rotation = block('void RotateCurrent(', 'void FlipCurrent(')
+assert 'EnsureQuickRasterEditSession()' in rotation
+assert 'editWorkspaceRuntime_.Session().State().crop' in rotation
+assert 'editWorkspaceRuntime_.Session().Checkpoint(' in rotation
+assert 'ReplaceOriginalFile(' not in rotation
+assert 'TryStageAndCommitLosslessJpegRotation(' in MAIN
+assert 'fasticc::RotateJpegLosslesslyQuarterTurns(' in MAIN
+for retired in ('ToolbarRotationAutoSaveState', 'toolbarRotationAutoSave_',
+                'BeginToolbarRotationAutoSave(', 'DeferToolbarRotationNavigation(',
+                'RotateCurrentJpegLosslessly('):
+    assert retired not in MAIN, retired
 
 # Permanent build/test reachability.
 assert 'src/file_commit_transaction.cpp' in CMAKE
