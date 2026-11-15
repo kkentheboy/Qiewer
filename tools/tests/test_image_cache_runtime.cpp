@@ -68,6 +68,44 @@ int main() {
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
 
+    // Bounded RAW prefetch must not repeat a successful but untrusted or
+    // undersized isolated preview in the same source/epoch/quality window.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"small-embedded.nef");
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.hasStableFileId = true;
+        identity.volumeSerialNumber = 21u;
+        identity.fileIndex = 210u;
+        identity.fileSize = 4096u;
+        const auto epoch = cache.CurrentPrefetchEpoch();
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 4733u));
+        cache.RecordRawViewportSaturation(key, identity, epoch, 4733u, 1616u);
+        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u));
+        assert(cache.RawViewportSaturated(key, identity, epoch, 1920u));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 5000u));
+        const auto untrusted = MakeRawPreview();
+        assert(cache.StoreCpuImage(key, untrusted, identity, false,
+            fasticc::RawPreviewAuthority::Unknown));
+        assert(!cache.CanReuseRawPreview(key, identity, 16u));
+        fasticc::PrefetchRequest retry;
+        retry.path = key.DisplayPath();
+        retry.key = key;
+        retry.epoch = epoch;
+        retry.maximumEdge = 4733u;
+        assert(!cache.QueuePrefetchCandidate(retry,
+            cache.RawViewportSaturated(key, identity, epoch, retry.maximumEdge), 0u, 8u));
+        auto changed = identity;
+        changed.fileIndex++;
+        assert(!cache.RawViewportSaturated(key, changed, epoch, 4733u));
+        const auto nextEpoch = cache.AdvancePrefetchEpoch();
+        assert(!cache.RawViewportSaturated(key, identity, nextEpoch, 4733u));
+        retry.epoch = nextEpoch;
+        assert(cache.QueuePrefetchCandidate(retry,
+            cache.RawViewportSaturated(key, identity, nextEpoch, retry.maximumEdge), 0u, 8u));
+    }
+
     // A context reset retires the current-path protection together with the
     // CPU/prefetch bookkeeping. Leaving it behind would protect a path from
     // the next document's trim policy.

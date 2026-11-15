@@ -214,6 +214,14 @@ struct RawPreviewAuthoritySlot {
     RawPreviewAuthority authority = RawPreviewAuthority::Unknown;
 };
 
+// Terminal best-effort RAW preview for only one file identity / epoch / quality.
+struct RawViewportSaturation {
+    FileIdentityRecord identity{};
+    std::uint64_t epoch = 0u;
+    std::uint32_t requestedEdge = 0u;
+    std::uint32_t deliveredEdge = 0u;
+};
+
 inline bool MatchesGpuFramePayload(
     const GpuFrameEntry& entry,
     const std::shared_ptr<DecodedImage>& image) noexcept {
@@ -764,6 +772,31 @@ public:
             authIt->second.authority, idIt->second, currentIdentity, requestedQuality, preview);
     }
 
+    // Untrusted or smaller-than-viewport RAW previews must never restart
+    // speculative decoding indefinitely. This marker only stops background
+    // scheduling; it does NOT grant any RAW display/cache reuse authority.
+    void RecordRawViewportSaturation(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        std::uint32_t deliveredEdge) {
+        if (path.empty() || !identity.valid || requestedEdge == 0u) return;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (epoch != prefetchEpoch_.load(std::memory_order_acquire)) return;
+        rawViewportSaturations_[path] = {identity, epoch, requestedEdge, deliveredEdge};
+    }
+
+    bool RawViewportSaturated(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge) const {
+        if (!identity.valid || requestedEdge == 0u) return false;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = rawViewportSaturations_.find(path);
+        return found != rawViewportSaturations_.end() &&
+            found->second.epoch == epoch &&
+            found->second.requestedEdge >= requestedEdge &&
+            SameFileIdentity(found->second.identity, identity);
+    }
+
     FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cacheIdentity_.find(path);
@@ -796,6 +829,7 @@ public:
         eraseMatching(prefetchFailedEpoch_);
         eraseMatching(prefetchFailureAttempts_);
         eraseMatching(prefetchRetryAfterTick_);
+        eraseMatching(rawViewportSaturations_);
         for (auto it = rawPreviewAuthority_.begin(); it != rawPreviewAuthority_.end();)
             it = predicate(it->first) ? rawPreviewAuthority_.erase(it) : std::next(it);
         for (auto it = sequenceFailedPaths_.begin(); it != sequenceFailedPaths_.end();) {
@@ -1015,12 +1049,14 @@ public:
         prefetchFailedEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
+        rawViewportSaturations_.clear();
     }
     void ClearPrefetchFailureForPath(const LogicalPathKey& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
         prefetchRetryAfterTick_.erase(path);
+        rawViewportSaturations_.erase(path);
         if (sequenceFailedPaths_.erase(path) > 0u) {
             sequenceFailedCount_.fetch_sub(1u, std::memory_order_relaxed);
         }
@@ -1036,6 +1072,7 @@ public:
             prefetchFailedEpoch_.clear();
             prefetchFailureAttempts_.clear();
             prefetchRetryAfterTick_.clear();
+            rawViewportSaturations_.clear();
             sequenceFailedPaths_.clear();
             sequenceFailedCount_.store(0u, std::memory_order_relaxed);
         }
@@ -1059,6 +1096,7 @@ public:
         prefetchFailedEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
+        rawViewportSaturations_.clear();
         sequenceFailedPaths_.clear();
         sequenceFailedCount_.store(0u, std::memory_order_relaxed);
     }
@@ -1688,6 +1726,7 @@ private:
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchFailedEpoch_;
     std::unordered_map<LogicalPathKey, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
+    std::unordered_map<LogicalPathKey, RawViewportSaturation> rawViewportSaturations_;
     std::unordered_set<LogicalPathKey> sequenceFailedPaths_;
     std::atomic<std::size_t> sequenceFailedCount_{0u};
     LogicalPathKey activePresentationPath_;

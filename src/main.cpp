@@ -35080,7 +35080,12 @@ void RefreshUiFeedbackTicker() {
             // enough to open the idle-Native gate when the bounded neighbour
             // representation still needs to be prepared.
             const auto cached = GetCachedViewportImage(path);
-            if (!cached && !GetCachedAnimationBrowseImage(path)) return false;
+            if (!cached && !GetCachedAnimationBrowseImage(path) &&
+                !(IsRawExtension(path) && imageCache_.RawViewportSaturated(
+                    LogicalCacheKey(path), CachedFolderIdentity(path),
+                    imageCache_.CurrentPrefetchEpoch(), ForegroundPreviewEdgeForPath(path)))) {
+                return false;
+            }
         }
         return true;
     }
@@ -68860,6 +68865,28 @@ void RefreshUiFeedbackTicker() {
                                 if (!stored) prefetchRetiredCount_.fetch_add(1u, std::memory_order_relaxed);
                                 if (stored) TrimCacheLocked();
                                 reportReady = stored;
+                                if (stored && viewportRequest && image && image->fromRawPreview &&
+                                    IsRawExtension(request.path)) {
+                                    const UINT sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
+                                    const UINT requiredPreviewEdge = sourceEdge
+                                        ? std::min(sourceEdge, kFastBrowsePreviewEdge)
+                                        : kFastBrowsePreviewEdge;
+                                    const bool reusable = imageCache_.CanReuseRawPreview(
+                                        decodedIdentity.logicalPathKey, decodedIdentity, requiredPreviewEdge);
+                                    if (!reusable || !RasterReadyForViewport(
+                                            image, request.fitViewportWidth, request.fitViewportHeight)) {
+                                        imageCache_.RecordRawViewportSaturation(
+                                            decodedIdentity.logicalPathKey, decodedIdentity,
+                                            request.epoch, request.maximumEdge,
+                                            std::max(image->width, image->height));
+                                        fasticc::AppendDiagnosticLogVerbose(
+                                            L"RAW_VIEWPORT_SATURATED",
+                                            L"edge=" + std::to_wstring(request.maximumEdge) +
+                                            L" delivered=" + std::to_wstring(std::max(image->width, image->height)) +
+                                            L" reusable=" + std::to_wstring(reusable ? 1 : 0) +
+                                            L" path=" + request.path);
+                                    }
+                                }
                                 if (stored && image && !request.sequenceProxy && !image->IsAnimated()) {
                                     const std::uint32_t sourceWidth =
                                         image->sourceWidth != 0u ? image->sourceWidth : image->width;
@@ -69308,6 +69335,16 @@ void RefreshUiFeedbackTicker() {
                 // it can technically cover the viewport at full resolution.
                 cachedSatisfies = GetCachedViewportImage(candidate) != nullptr ||
                     GetCachedAnimationBrowseImage(candidate) != nullptr;
+                if (!cachedSatisfies && IsRawExtension(candidate)) {
+                    cachedSatisfies = imageCache_.RawViewportSaturated(
+                        LogicalCacheKey(candidate), CachedFolderIdentity(candidate),
+                        epoch, requestedEdge);
+                    if (cachedSatisfies) {
+                        fasticc::AppendDiagnosticLogVerbose(L"RAW_VIEWPORT_SATURATED",
+                            L"event=skip-repeat edge=" + std::to_wstring(requestedEdge) +
+                            L" path=" + candidate);
+                    }
+                }
                 if (firstFrameCapableRoute && !cachedSatisfies) {
                     const bool hasFirstFrame = GetCachedRasterFirstFrame(candidate) != nullptr;
                     firstFrameRequest = !hasFirstFrame;
