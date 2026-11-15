@@ -164,6 +164,12 @@ struct RecipeSaveRequestSnapshot {
 
 // Deterministic admission failure injection for runtime tests. This per-call
 // option has no persistent state and is never used by production callers.
+enum class RecipeSavePreparationFault {
+    None,
+    BeforeRequestRecord,
+    AfterRequestRecord
+};
+
 enum class RecipeSaveAdmissionFault {
     None,
     BeforeQueueInsert,
@@ -557,12 +563,14 @@ public:
     RecipeSaveSubmissionAuthority BeginSubmission(
         const std::wstring& source,
         std::uint64_t revision,
-        const LogicalPathKey& knownKey) {
+        const LogicalPathKey& knownKey,
+        RecipeSavePreparationFault fault = RecipeSavePreparationFault::None) {
         RecipeSaveSubmissionAuthority authority;
         authority.generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         authority.sourceKey = ResolveSourceKey(source, &knownKey);
         std::lock_guard<std::mutex> lock(stateMutex_);
         bool insertedToken = false;
+        bool insertedRequest = false;
         try {
             auto found = generationTokens_.find(authority.sourceKey);
             if (found == generationTokens_.end()) {
@@ -572,10 +580,14 @@ public:
                 insertedToken = inserted.second;
             }
             authority.token = found->second;
-            requests_.emplace(authority.generation, RecipeSaveRequestRecord{
+            if (fault == RecipeSavePreparationFault::BeforeRequestRecord) throw std::bad_alloc();
+            insertedRequest = requests_.emplace(authority.generation, RecipeSaveRequestRecord{
                 source, authority.sourceKey, authority.generation, revision, authority.token,
-                RecipeSaveRequestState::Queued, false, false, false, false});
+                RecipeSaveRequestState::Queued, false, false, false, false}).second;
+            if (!insertedRequest || fault == RecipeSavePreparationFault::AfterRequestRecord)
+                throw std::bad_alloc();
         } catch (...) {
+            if (insertedRequest) requests_.erase(authority.generation);
             if (insertedToken) generationTokens_.erase(authority.sourceKey);
             throw;
         }
@@ -1010,22 +1022,29 @@ public:
         queueCondition_.notify_all();
     }
 
-    // Invalidate running work and drop work that has not started. PendingCount is
-    // reduced for the dropped queue entries so close UI/accounting remains exact.
+    // Invalidate running work and drop not-yet-started work. Both containers
+    // are retired under the same queue-then-state lock order as admission, so
+    // a concurrent EnqueueLatest cannot slip between the queue and state pass.
     std::size_t CancelGenerationsAndDropQueued() {
         std::vector<std::uint64_t> droppedGenerations;
         {
-            std::lock_guard<std::mutex> lock(queueMutex_);
+            std::lock_guard<std::mutex> queueLock(queueMutex_);
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            std::vector<std::uint64_t> unqueuedGenerations;
             droppedGenerations.reserve(queue_.size());
+            unqueuedGenerations.reserve(requests_.size());
             for (const auto& item : queue_) {
                 if (item) droppedGenerations.push_back(item->generation);
             }
+            for (const auto& item : requests_) {
+                if (!item.second.enqueued && !IsTerminalState(item.second.state)) {
+                    unqueuedGenerations.push_back(item.first);
+                }
+            }
+            // No allocation beyond this point; publication is atomic with the
+            // owner state transition and cannot partially drop pending work.
             queue_.clear();
             DecrementPendingCount(droppedGenerations.size());
-        }
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            std::vector<std::uint64_t> unqueuedGenerations;
             for (auto& item : requests_) {
                 if (item.second.state == RecipeSaveRequestState::Committing) {
                     item.second.cancellationRequested = true;
@@ -1033,38 +1052,36 @@ public:
                     item.second.state = RecipeSaveRequestState::Cancelled;
                     item.second.cancellationRequested = true;
                     if (item.second.enqueued) InvalidateExactGenerationLocked(item.second);
-                    if (!item.second.enqueued) {
-                        unqueuedGenerations.push_back(item.first);
-                    }
                 }
             }
             for (const auto generation : unqueuedGenerations) {
                 const auto found = requests_.find(generation);
                 if (found == requests_.end() ||
-                    found->second.state == RecipeSaveRequestState::Committing) {
-                    continue;
-                }
-                const RecipeSaveRequestRecord request = found->second;
-                ClearGenerationBookkeepingLocked(request, generation, true);
-                found->second.accounted = true;
+                    found->second.state == RecipeSaveRequestState::Committing) continue;
+                ClearGenerationBookkeepingLocked(found->second, generation, true);
                 requests_.erase(found);
             }
             for (const auto generation : droppedGenerations) {
                 const auto found = requests_.find(generation);
                 if (found == requests_.end() ||
-                    found->second.state == RecipeSaveRequestState::Committing) {
-                    continue;
-                }
-                const RecipeSaveRequestRecord request = found->second;
-                ClearGenerationBookkeepingLocked(request, generation, true);
-                found->second.state = RecipeSaveRequestState::Retired;
-                found->second.accounted = true;
+                    found->second.state == RecipeSaveRequestState::Committing) continue;
+                ClearGenerationBookkeepingLocked(found->second, generation, true);
                 requests_.erase(found);
             }
+            // Reclaim source tokens retained for reservations that were never
+            // published, without disturbing tokens held by active requests.
+            for (auto it = generationTokens_.begin(); it != generationTokens_.end();) {
+                const bool stillOwned = latestGenerationBySource_.find(it->first) !=
+                    latestGenerationBySource_.end() ||
+                    std::any_of(requests_.begin(), requests_.end(), [&](const auto& entry) {
+                        return entry.second.sourceKey == it->first;
+                    });
+                if (!stillOwned) it = generationTokens_.erase(it);
+                else ++it;
+            }
         }
-        const std::size_t dropped = droppedGenerations.size();
         queueCondition_.notify_all();
-        return dropped;
+        return droppedGenerations.size();
     }
 
     // Worker-safe failed-post path.  It only appends an owner record under the

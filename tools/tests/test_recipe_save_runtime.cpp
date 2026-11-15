@@ -934,9 +934,69 @@ void CheckOrdinaryAdmissionAtomicity() {
     }
 }
 
+void CheckPreparationFailureDoesNotMutateOldRequest() {
+    using fasticc::RecipeSavePreparationFault;
+    for (const auto fault : {RecipeSavePreparationFault::BeforeRequestRecord,
+                             RecipeSavePreparationFault::AfterRequestRecord}) {
+        fasticc::RecipeSaveRuntime runtime;
+        const std::wstring source = L"record-insert-failure.jpg";
+        const auto first = runtime.BeginSubmission(source, 60u);
+        Check(runtime.EnqueueLatest(MakeResult(source, 60u, first), SamePath),
+              "old save must queue before request-record failure");
+        fasticc::EditCommitPostAction action;
+        action.kind = fasticc::EditCommitPostActionKind::Navigate;
+        Check(runtime.AttachPostActionToLatest(source, 60u, action, 6060u),
+              "old navigate post-action must be registered");
+        bool threw = false;
+        try {
+            runtime.BeginSubmission(source, 61u, first.sourceKey, fault);
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        Check(threw && runtime.PendingCount() == 1u &&
+                  runtime.IsRevisionQueued(source, 60u, first.sourceKey) &&
+                  runtime.PendingPostActionAuthority(source, first.sourceKey) ==
+                      std::optional<std::uint64_t>(6060u) &&
+                  first.token->load(std::memory_order_acquire) == first.generation,
+              "request-record allocation failure must preserve old state and token");
+        auto taken = runtime.WaitTakeNext();
+        Check(taken && runtime.MarkReadyToCommit(source, first.generation, 60u) &&
+                  runtime.TryBeginCommit(source, first.generation, 60u) ==
+                      fasticc::RecipeSaveCommitDecision::Started,
+              "old task remains committable after request-record fault");
+        Check(runtime.CompleteCommit(source, first.generation, 60u, true) &&
+                  runtime.AccountCompletion(source, first.generation, 60u).accounted &&
+                  runtime.PendingCount() == 0u,
+              "request-record failure leaves old task exactly once accounted");
+    }
+}
+
+void CheckShutdownDropAndRepeatedCancellation() {
+    fasticc::RecipeSaveRuntime runtime;
+    const std::wstring source = L"shutdown-atomic.jpg";
+    const auto first = runtime.BeginSubmission(source, 70u);
+    Check(runtime.EnqueueLatest(MakeResult(source, 70u, first), SamePath),
+          "shutdown test must queue first request");
+    const auto prepared = runtime.BeginSubmission(source, 71u);
+    Check(runtime.CancelGenerationsAndDropQueued() == 1u &&
+              runtime.CancelGenerationsAndDropQueued() == 0u &&
+              runtime.PendingCount() == 0u,
+          "shutdown must atomically drop queue once and remain idempotent");
+    Check(!runtime.RequestSnapshot(first.generation) &&
+              !runtime.RequestSnapshot(prepared.generation) &&
+              !runtime.HasQueuedSource(source),
+          "shutdown must also retire unpublished source reservations");
+    Check(!runtime.AccountCompletion(source, first.generation, 70u).accounted &&
+              runtime.CancelSubmission(source, prepared.generation, 71u) ==
+                  fasticc::RecipeSaveCancellationDecision::NotFound,
+          "late terminal and cancelled reservation cannot decrement twice");
+}
+
 int main() {
     fasticc::RecipeSaveRuntime runtime;
 
+    CheckPreparationFailureDoesNotMutateOldRequest();
+    CheckShutdownDropAndRepeatedCancellation();
     CheckOrdinaryAdmissionAtomicity();
     CheckCommitCancellationWins();
     CheckCommitWinsCancellationCompletes();
