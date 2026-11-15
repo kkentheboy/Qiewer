@@ -41,7 +41,13 @@ the requested source. Accepted full scans reconcile the preferred member only
 outside dirty edits, using the existing load authority. The format button uses
 normal operation admission and dirty-edit confirmation; a cancelled navigation
 cannot publish a new preference. A successful switch affects later navigation
-and opens in all attached hosts. Browse-mode rotation now belongs to the quick DocumentSession and uses normal
+and opens in all attached hosts. Ordinary raster-wheel zoom applies axis-specific centering through
+`StepWheelZoomPanAndAnchor`. Shared unlocked pan bounds retain their prior
+half-viewport margin for canvas dragging and other non-wheel input routes;
+menu/keyboard, PDF, Compare, Sequence and gestures do not inherit the
+ordinary wheel anchor strategy.
+
+Browse-mode rotation now belongs to the quick DocumentSession and uses normal
 dirty-edit confirmation and source identity checks before a RAW/JPEG member
 switch. No separate rotation auto-save or deferred-navigation authority exists. This does not force
 other windows off their current image. The shared mapping is non-inheritable

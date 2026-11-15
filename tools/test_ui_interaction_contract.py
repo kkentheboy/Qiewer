@@ -506,6 +506,14 @@ require('!currentImage_ || !bitmap_ || !currentImageMatchesSource_' in compare_t
         '!displayedSourceIdentity_.valid' in compare_transfer and
         '!SamePath(displayedSourceIdentityPath_, path)' in compare_transfer,
         'Compare transfer can accept stale retained pixels after logical navigation moved to a new source')
+unlocked_pan = block(main, 'PanBounds ComputeUnlockedPanBounds() const',
+                     'void ClampPanToBounds(')
+wheel_pan = block(main, 'void ApplyWheelZoomPanAndAnchor(', 'void StartSmoothZoom(')
+require('bounds.maxX += viewportWidth * kUnlockedOverscrollViewportFraction;' in unlocked_pan and
+        'bounds.maxY += viewportHeight * kUnlockedOverscrollViewportFraction;' in unlocked_pan and
+        'imageSize.cx * actualZoom_ > viewportWidth' not in unlocked_pan and
+        'StepWheelZoomPanAndAnchor(' in wheel_pan,
+        'ordinary wheel axis clamp has leaked into shared canvas-drag overscroll bounds')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
 require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_queue and

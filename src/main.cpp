@@ -46835,18 +46835,14 @@ void RefreshUiFeedbackTicker() {
     PanBounds ComputeUnlockedPanBounds() const {
         PanBounds bounds = ComputeNormalPanBounds();
         const RECT viewport = ImageCanvasRect();
-        // After the 300 ms edge-hold unlock, allow half a viewport of persistent
-        // travel beyond the normal pan edge on axes that actually overflow the viewport.
+        // Preserve the existing unlocked bounds for canvas drag and other
+        // non-wheel inputs. Ordinary raster wheel uses StepWheelZoomPanAndAnchor
+        // instead, which independently centers each non-overflowing axis.
         constexpr float kUnlockedOverscrollViewportFraction = 0.50f;
-        const auto imageSize = ViewportImageSize();
         const float viewportWidth = static_cast<float>(std::max<LONG>(0, viewport.right - viewport.left));
         const float viewportHeight = static_cast<float>(std::max<LONG>(0, viewport.bottom - viewport.top));
-        if (imageSize.cx * actualZoom_ > viewportWidth) {
-            bounds.maxX += viewportWidth * kUnlockedOverscrollViewportFraction;
-        }
-        if (imageSize.cy * actualZoom_ > viewportHeight) {
-            bounds.maxY += viewportHeight * kUnlockedOverscrollViewportFraction;
-        }
+        bounds.maxX += viewportWidth * kUnlockedOverscrollViewportFraction;
+        bounds.maxY += viewportHeight * kUnlockedOverscrollViewportFraction;
         return bounds;
     }
 
