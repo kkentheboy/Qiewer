@@ -43,6 +43,7 @@ enum class ThumbnailOrientationFilter : std::uint8_t { Any = 0, Landscape, Portr
 enum class FolderEnumerationState : std::uint8_t {
     Pending = 0,
     FilenameComplete,
+    MergeConflict,
     Truncated,
     IdentityVerified
 };
@@ -159,6 +160,7 @@ public:
     std::uint64_t CurrentScanGeneration() const noexcept { return scanGeneration_.load(std::memory_order_acquire); }
     std::uint64_t NextScanGeneration() noexcept {
         const auto generation = scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        pendingScanKind_ = ScanKind::Ordinary;
         ResetEnumerationState(generation);
         return generation;
     }
@@ -185,6 +187,7 @@ public:
     bool HasNavigationEnumerationCommitted(std::uint64_t generation) const noexcept {
         return enumerationGeneration_ == generation &&
             (enumerationState_ == FolderEnumerationState::FilenameComplete ||
+             enumerationState_ == FolderEnumerationState::MergeConflict ||
              enumerationState_ == FolderEnumerationState::IdentityVerified ||
              enumerationState_ == FolderEnumerationState::Truncated);
     }
@@ -218,10 +221,14 @@ public:
     }
     std::uint64_t NextThumbnailScanGeneration() noexcept {
         const auto policy = CompleteFolderProjectionPolicy();
+        const auto previousState = CurrentEnumerationState();
         const auto generation = NextScanGeneration();
         // A picker request advances the shared worker ticket, while the
         // committed ordinary browse list and its membership stay in place.
+        // Preserve the prior ordinary enumeration state without letting a
+        // thumbnail scan upgrade it to IdentityVerified.
         SetCompleteFolderProjection(policy);
+        CommitEnumerationState(generation, previousState);
         return generation;
     }
     void SetLiveFolderReconcile(std::uint64_t generation) noexcept {
@@ -1034,7 +1041,34 @@ public:
         if (key.empty()) return;
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
         RememberFolderPolicyLocked(key);
-        folderFileFingerprints_[std::move(key)] = fingerprint;
+        const auto existing = folderFileFingerprints_.find(key);
+        if (existing != folderFileFingerprints_.end() &&
+            fingerprint.source != FolderFingerprintSource::FullScan) {
+            if (existing->second.source == FolderFingerprintSource::FullScan) {
+                if (existing->second.identity.valid &&
+                    fingerprint.identity.valid &&
+                    SameFileIdentity(existing->second.identity, fingerprint.identity)) {
+                    // Retain verified FullScan provenance when normal decode,
+                    // prefetch, or Explorer order observes the exact same file.
+                    fingerprint.source = FolderFingerprintSource::FullScan;
+                    if (fingerprint.created == 0u) {
+                        fingerprint.created = existing->second.created;
+                    }
+                }
+                // Otherwise the file changed or the new identity is invalid:
+                // replace with the non-FullScan record so stale authority is revoked.
+            } else if (existing->second.source == FolderFingerprintSource::ExplorerOrder &&
+                       fingerprint.source == FolderFingerprintSource::Unverified &&
+                       existing->second.identity.valid &&
+                       fingerprint.identity.valid &&
+                       SameFileIdentity(existing->second.identity, fingerprint.identity)) {
+                fingerprint.source = FolderFingerprintSource::ExplorerOrder;
+                if (fingerprint.created == 0u) {
+                    fingerprint.created = existing->second.created;
+                }
+            }
+        }
+        folderFileFingerprints_[std::move(key)] = std::move(fingerprint);
     }
     void InvalidateFolderIdentity(const LogicalPathKey& key) {
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);

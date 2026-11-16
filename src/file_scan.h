@@ -41,8 +41,9 @@ inline std::vector<std::wstring> PhotoAssetPathsForDisplay(
 }
 
 enum class FolderFingerprintSource : std::uint8_t {
-    FullScan = 0,
-    ExplorerOrder
+    Unverified = 0,
+    ExplorerOrder,
+    FullScan
 };
 
 struct FolderFileFingerprint {
@@ -52,7 +53,7 @@ struct FolderFileFingerprint {
     std::uint64_t fileSize = 0u;
     std::uint64_t modified = 0u;
     std::uint64_t created = 0u;
-    FolderFingerprintSource source = FolderFingerprintSource::FullScan;
+    FolderFingerprintSource source = FolderFingerprintSource::Unverified;
 };
 
 struct FolderScanSnapshot {

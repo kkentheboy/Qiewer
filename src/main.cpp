@@ -37817,12 +37817,17 @@ void RefreshUiFeedbackTicker() {
                 result->snapshot.injectedCurrentIndex);
         } else {
             folderBrowse_.ClearRawJpegGroupProjection();
-            folderBrowse_.CommitEnumerationState(result->generation,
-                result->snapshot.truncated || !canMergeGroupProjection
-                    ? fasticc::FolderEnumerationState::Truncated
-                    : (result->snapshot.directoryEnumerationComplete
-                        ? fasticc::FolderEnumerationState::FilenameComplete
-                        : fasticc::FolderEnumerationState::Pending));
+            fasticc::FolderEnumerationState state;
+            if (result->snapshot.truncated) {
+                state = fasticc::FolderEnumerationState::Truncated;
+            } else if (!result->snapshot.directoryEnumerationComplete) {
+                state = fasticc::FolderEnumerationState::Pending;
+            } else if (!canMergeGroupProjection) {
+                state = fasticc::FolderEnumerationState::MergeConflict;
+            } else {
+                state = fasticc::FolderEnumerationState::FilenameComplete;
+            }
+            folderBrowse_.CommitEnumerationState(result->generation, state);
         }
         photoAssets_ = std::move(result->snapshot.assets);
         sequenceSession_.ResetCandidateFlags(files_.size());
@@ -37840,13 +37845,12 @@ void RefreshUiFeedbackTicker() {
         if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
 
         if (HasPendingNavigationSteps()) {
-            if (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable() &&
+            if (ShouldDeferGroupedNavigation()) {
+                // Retain pending navigation steps until group projection becomes ready
+            } else if (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable() &&
                 (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                  folderBrowse_.OrderContext().request.discoverDirectorySource)) {
                 ArmExplorerOrderNavigationGraceTimer();
-            } else if (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
-                       InitialFolderScanOutstanding()) {
-                // Retain pending navigation steps until group projection becomes ready
             } else {
                 ProcessPendingNavigationIntent();
             }
@@ -37878,7 +37882,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (compareSession_.PendingPrefixAfterFolderScan()) CompletePendingPrefixCompareAfterFolderScan();
         const bool ordinary = folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary;
-        if (ordinary) ResumeThumbnailDirectoryAfterOrdinaryScan(folderBrowse_.PendingFolderPath());
+        if (ordinary) {
+            ResumeThumbnailDirectoryAfterOrdinaryScan(folderBrowse_.PendingFolderPath());
+            FinalizePendingNavigationAfterScanFailure(L"folder-scan-terminal", false);
+        }
         UpdateToolbarState();
         if (refresh || !ordinary) {
             // Explicit refresh owns a visible status overlay, so repaint its canvas
@@ -37974,7 +37981,12 @@ void RefreshUiFeedbackTicker() {
             if (compareSession_.PendingPrefixAfterFolderScan()) {
                 CompletePendingPrefixCompareAfterFolderScan();
             }
-            if (!result->thumbnailOnly) ResumeThumbnailDirectoryAfterOrdinaryScan(result->snapshot.requestedPath);
+            if (!result->thumbnailOnly) {
+                ResumeThumbnailDirectoryAfterOrdinaryScan(result->snapshot.requestedPath);
+                FinalizePendingNavigationAfterScanFailure(
+                    result->snapshot.cancelled ? L"folder-scan-cancelled" : L"folder-scan-failed",
+                    !refresh && !reconcile && !result->snapshot.cancelled);
+            }
             if (refresh || result->thumbnailOnly) {
                 UpdateToolbarState();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -38188,8 +38200,22 @@ void RefreshUiFeedbackTicker() {
             }
             InvalidateCachedPaths(invalidatedPaths);
         }
-        const bool completeProjection = !folderIndexTruncated &&
+        bool allFingerprintsVerified = !folderIndexTruncated &&
+            result->snapshot.scanSucceeded &&
+            result->snapshot.directoryEnumerationComplete &&
+            !result->snapshot.currentPathInjected &&
+            result->snapshot.pathCasePolicy != fasticc::PathCasePolicy::Unknown &&
             result->snapshot.files.size() == newFingerprints.size();
+        if (allFingerprintsVerified) {
+            for (const auto& item : newFingerprints) {
+                if (!item.second.identity.valid ||
+                    item.second.source != fasticc::FolderFingerprintSource::FullScan) {
+                    allFingerprintsVerified = false;
+                    break;
+                }
+            }
+        }
+        const bool completeProjection = allFingerprintsVerified;
         folderBrowse_.ReplaceFolderFingerprints(std::move(newFingerprints));
         folderBrowse_.ReplaceCompanionIndex(
             std::move(result->rawRasterCompanionPaths), std::move(result->rasterCompanionByStem));
@@ -38208,9 +38234,11 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.CommitEnumerationState(result->generation,
             folderIndexTruncated
                 ? fasticc::FolderEnumerationState::Truncated
-                : (result->snapshot.scanSucceeded
+                : (completeProjection
                     ? fasticc::FolderEnumerationState::IdentityVerified
-                    : fasticc::FolderEnumerationState::Pending));
+                    : (result->snapshot.directoryEnumerationComplete
+                        ? fasticc::FolderEnumerationState::FilenameComplete
+                        : fasticc::FolderEnumerationState::Pending)));
         InvalidateNormalThumbnailBrowserCandidateCache();
         PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
@@ -44482,11 +44510,7 @@ void RefreshUiFeedbackTicker() {
         const bool reconcilePending = folderBrowse_.IsLiveFolderReconcile() &&
             (folderBrowse_.FolderScanPending() || (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable()));
         const bool useLocalReconcile = reconcilePending && !folderBrowse_.OrderWindow().usable();
-        const bool needsGroupProjectionForNavigation =
-            settings_.rawJpegGroupBrowse &&
-            !folderBrowse_.RawJpegGroupProjectionUsable() &&
-            !folderBrowse_.NavigationEnumerationTruncated() &&
-            !folderBrowse_.OrderWindow().usable();
+        const bool needsGroupProjectionForNavigation = ShouldDeferGroupedNavigation();
         if (!useLocalReconcile &&
             (files_.size() <= 1 || needsGroupProjectionForNavigation) &&
             InitialFolderScanOutstanding() && !shuttingDown_.load()) {
@@ -55667,7 +55691,7 @@ void RefreshUiFeedbackTicker() {
             // Keep the full-scan identity requirement before admitting that one
             // source. Manual deletion may review a changed version explicitly;
             // continuations retain the original strict snapshot requirement.
-            if (folderBrowse_.FolderScanPending() && !folderBrowse_.HasFullScanIdentityAuthority()) return {};
+            if (!folderBrowse_.HasFullScanIdentityAuthority()) return {};
             const auto fingerprint = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(displayPath));
             if (!fingerprint || !fingerprint->identity.valid ||
                 fingerprint->source != fasticc::FolderFingerprintSource::FullScan ||

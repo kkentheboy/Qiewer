@@ -1835,6 +1835,9 @@ FolderScanSnapshot ScanImageFolder(
             fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
             fingerprint.identity = QueryFileIdentity(
                 candidate, FileIdentityQuerySite::Background, true, &fingerprint.logicalPathKey);
+            fingerprint.source = fingerprint.identity.valid
+                ? FolderFingerprintSource::FullScan
+                : FolderFingerprintSource::Unverified;
             fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
                 static_cast<std::uint64_t>(data.nFileSizeLow);
             fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |

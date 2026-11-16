@@ -218,6 +218,45 @@
             pendingNavigationIntent_.generation == folderBrowse_.CurrentScanGeneration();
     }
 
+    bool ShouldDeferGroupedNavigation() const noexcept {
+        if (!settings_.rawJpegGroupBrowse ||
+            workspaceMode_ != WorkspaceMode::Normal ||
+            folderBrowse_.HasExplicitInputSource() ||
+            folderBrowse_.RawJpegGroupProjectionUsable() ||
+            !InitialFolderScanOutstanding() ||
+            folderBrowse_.IsLiveFolderReconcile()) {
+            return false;
+        }
+        if (folderBrowse_.DeferredFolderScanGeneration() == 0u &&
+            folderBrowse_.PendingScanKind() != fasticc::FolderBrowseRuntime::ScanKind::Ordinary) {
+            return false;
+        }
+
+        // Only allow physical-index fallback when enumeration truly exceeded
+        // the directory index cap.
+        return folderBrowse_.CurrentEnumerationState() !=
+            fasticc::FolderEnumerationState::Truncated;
+    }
+
+    void FinalizePendingNavigationAfterScanFailure(
+        const wchar_t* reason, bool notifyUserIfUnbrowsable) {
+        if (!HasPendingNavigationSteps()) return;
+        if (files_.size() > 1u) {
+            if (fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"NAV_SCAN_DEGRADE",
+                    L"reason=" + std::wstring(reason ? reason : L"scan-failed") +
+                    L" files=" + std::to_wstring(files_.size()));
+            }
+            ProcessPendingNavigationIntent();
+            return;
+        }
+        ClearPendingNavigationSteps();
+        if (notifyUserIfUnbrowsable) {
+            ShowToast(L"文件夹扫描失败，无法切换图片");
+        }
+    }
+
     void ClearPendingNavigationSteps() noexcept {
         pendingNavigationIntent_.Clear();
     }
@@ -487,8 +526,7 @@
             }
         }
         if (HasPendingNavigationSteps()) {
-            if (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
-                InitialFolderScanOutstanding()) {
+            if (ShouldDeferGroupedNavigation()) {
                 // Keep pending navigation steps until group projection becomes ready
             } else {
                 ProcessPendingNavigationIntent();
@@ -567,6 +605,9 @@
     }
 
     void ProcessPendingNavigationIntent() {
+        if (ShouldDeferGroupedNavigation()) {
+            return;
+        }
         if (!HasPendingNavigationSteps() || files_.empty()) {
             ClearPendingNavigationSteps();
             return;

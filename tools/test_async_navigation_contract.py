@@ -1802,8 +1802,10 @@ else:
     nav_ready = main[nav_ready_start:nav_ready_end]
     need('RebuildRawJpegGroupProjectionForNavigationEnumeration(' in nav_ready and
          'SetCompleteFolderProjection(' not in nav_ready and
-         'ArmExplorerOrderNavigationGraceTimer()' in nav_ready,
-         'large-folder navigation list must build browse-only group projection without forging complete identity policy or bypassing Explorer grace wait')
+         'ArmExplorerOrderNavigationGraceTimer()' in nav_ready and
+         'FolderEnumerationState::MergeConflict' in nav_ready and
+         'ShouldDeferGroupedNavigation()' in nav_ready,
+         'large-folder navigation list must build browse-only group projection, distinguish MergeConflict from Truncated, and use ShouldDeferGroupedNavigation')
 
 navigate_start = main.find('void Navigate(int direction)')
 navigate_end = main.find('struct CmykProofRequest', navigate_start)
@@ -1811,10 +1813,18 @@ if navigate_start < 0 or navigate_end < 0:
     failures.append('Navigate missing for large-folder navigation contract')
 else:
     navigate_body = main[navigate_start:navigate_end]
-    need('!folderBrowse_.RawJpegGroupProjectionUsable()' in navigate_body and
-         '!folderBrowse_.NavigationEnumerationTruncated()' in navigate_body and
-         '!folderBrowse_.OrderWindow().usable()' in navigate_body,
-         'Navigate must not stay blocked on rawJpegGroupBrowse after complete/truncated large-folder enumeration or usable Explorer window')
+    defer_start = browse_order.find('bool ShouldDeferGroupedNavigation()')
+    defer_end = browse_order.find('void FinalizePendingNavigationAfterScanFailure(', defer_start)
+    defer_body = browse_order[defer_start:defer_end] if (defer_start >= 0 and defer_end > defer_start) else ''
+    pending_head = pending_replay[:pending_replay.find('ClearPendingNavigationSteps();')] if (
+        pending_replay and 'ClearPendingNavigationSteps();' in pending_replay) else ''
+    need('ShouldDeferGroupedNavigation()' in navigate_body and
+         '!folderBrowse_.OrderWindow().usable()' not in defer_body and
+         'folderBrowse_.RawJpegGroupProjectionUsable()' in defer_body and
+         'FolderEnumerationState::Truncated' in defer_body and
+         'if (ShouldDeferGroupedNavigation())' in pending_head and
+         'ShouldDeferGroupedNavigation()' in order_ready,
+         'grouped navigation deferral must be centralized in ShouldDeferGroupedNavigation without bypassing wait on ExplorerOrderWindow usability')
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')
