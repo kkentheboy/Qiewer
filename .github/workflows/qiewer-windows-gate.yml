@@ -154,12 +154,12 @@ jobs:
         run: |
           # Stream diagnostics to Actions while retaining a file for PR failure excerpts.
           $parallel = [int]$env:QIEWER_BUILD_PARALLEL
-          cmake --build build --parallel $parallel 2>&1 | Tee-Object -FilePath build\build-output.log
+          cmd.exe /c "cmake --build build --parallel $parallel 2>&1" | Tee-Object -FilePath build\build-output.log
           $buildExit = $LASTEXITCODE
           if ($buildExit -eq 0) {
             # Default ALL omits some CTest executables. Build the authoritative
             # validation aggregate before running the test suite.
-            cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel 2>&1 |
+            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel 2>&1" |
               Tee-Object -FilePath build\build-output.log -Append
             $buildExit = $LASTEXITCODE
           }
