@@ -25,14 +25,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          clean: true
+          # Explicit Git verification below enforces clean sources while preserving PR build artifacts.
+          clean: false
           fetch-depth: 1
 
       - name: Clean and verify checkout
         shell: powershell
         run: |
           git reset --hard
-          git clean -ffdx
+          if ($LASTEXITCODE -ne 0) { throw 'Git reset failed' }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            # Only the ignored build/ directory survives a PR checkout.
+            git clean -ffdx -e /build/
+          } else {
+            # main and workflow_dispatch are clean, full-release builds.
+            git clean -ffdx
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Git clean failed' }
           $actual = (git rev-parse HEAD).Trim()
           Write-Host "QIEWER_TARGET_SHA=$env:GITHUB_SHA"
           Write-Host "QIEWER_CHECKOUT_SHA=$actual"
@@ -125,24 +134,118 @@ jobs:
       - name: Configure Release
         shell: powershell
         run: |
-          if (Test-Path build) { Remove-Item -Recurse -Force build }
-          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          # Use the existing Ninja binary when available; never install runner software.
+          $ninja = Get-Command ninja.exe -ErrorAction SilentlyContinue
+          if (-not $ninja) {
+            $vsNinjaDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+            if (Test-Path (Join-Path $vsNinjaDir 'ninja.exe')) {
+              $env:PATH = "$vsNinjaDir;$env:PATH"
+              $ninja = Get-Command ninja.exe -ErrorAction SilentlyContinue
+            }
+          }
+          $generator = if ($ninja) { 'Ninja' } else { 'NMake Makefiles' }
+          # /GL and /LTCG can consume significant RAM; cap compile concurrency.
+          $logicalCores = [Environment]::ProcessorCount
+          $ramGiB = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+          $memoryBound = [math]::Max(1, [math]::Floor($ramGiB / 6))
+          $jobs = if ($generator -eq 'Ninja') { [math]::Min(6, [math]::Min($logicalCores, $memoryBound)) } else { 1 }
+          Write-Host "QIEWER_BUILD_GENERATOR=$generator"
+          Write-Host "QIEWER_BUILD_PARALLEL=$jobs"
+          "QIEWER_BUILD_PARALLEL=$jobs" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+          # Reuse only a previously successful build for this exact PR and toolchain.
+          # Conservatively invalidate on changes to tracked headers, included sources,
+          # resources or CMake build definitions until MSVC/Ninja dependencies are
+          # confirmed on the actual Windows runner.
+          $interfaces = @(git ls-files -s -- '*.h' '*.hh' '*.hpp' '*.hxx' '*.inc' '*.def' '*.rc' '*.manifest' 'CMakeLists.txt' '**/CMakeLists.txt' '*.cmake' '.gitattributes')
+          if ($LASTEXITCODE -ne 0) { throw 'Git input fingerprint failed' }
+          $recipes = @(git ls-files -s -- 'tools/bootstrap_core_archives.ps1' 'tools/bootstrap_deps.ps1' 'tools/setup_pdfium_runtime.ps1' 'tools/stage_restore_sdk_runtime.ps1' 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1')
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency fingerprint failed' }
+          $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
+          $cmakeExe = (Get-Command cmake.exe -ErrorAction Stop).Source
+          $builder = if ($ninja) { "$($ninja.Source):$(ninja --version)" } else { (Get-Command nmake.exe -ErrorAction Stop).Source }
+          # The SDK DLL is freshly linked each run: its binary hash may change
+          # without a change to the pinned source. Check the staged DLL against
+          # its manifest, but fingerprint the tracked vendor inputs for reuse.
+          $restoreManifest = Join-Path $PWD '_deps\restore-sdk-runtime\restore_runtime_manifest.txt'
+          $manifestText = Get-Content -LiteralPath $restoreManifest -Raw
+          $manifestHash = [regex]::Match($manifestText, '(?m)^restore_sdk_sha256=([0-9a-f]{64})\r?$')
+          if (-not $manifestHash.Success) { throw 'Restore runtime manifest lacks SHA256' }
+          $runtimeDll = Join-Path $PWD '_deps\restore-sdk-runtime\restore_sdk.dll'
+          $runtimeHash = (Get-FileHash -LiteralPath $runtimeDll -Algorithm SHA256).Hash
+          if ($runtimeHash -ne $manifestHash.Groups[1].Value) {
+            throw 'Restore SDK DLL digest differs from staged manifest'
+          }
+          $vendorInputs = @(git ls-files -s -- 'third_party/restore_sdk' 'third_party/xtl-0.8.0' 'third_party/xtensor-0.26.0')
+          if ($LASTEXITCODE -ne 0 -or $vendorInputs.Count -eq 0) { throw 'Restore SDK vendor fingerprint failed' }
+          $inputs = @(
+            'qiewer-windows-gate-pr-cache-v1',
+            "event=$env:GITHUB_EVENT_NAME",
+            "pr=${{ github.event.pull_request.number }}",
+            "runner=$env:RUNNER_NAME",
+            "generator=$generator",
+            "builder=$builder",
+            "compiler=$compiler",
+            "compiler_version=$((Get-Item -LiteralPath $compiler).VersionInfo.FileVersion)",
+            "cmake=$cmakeExe",
+            "cmake_version=$((Get-Item -LiteralPath $cmakeExe).VersionInfo.FileVersion)",
+            "vc_tools=$env:VCToolsVersion",
+            "windows_sdk=$env:WindowsSDKVersion",
+            "include=$env:INCLUDE",
+            "lib=$env:LIB",
+            'configuration=Release;BUILD_TESTING=ON;FASTICC_FETCH_LIBJPEG_TURBO=OFF;QIEWER_FETCH_LIBRAW=OFF;QIEWER_FETCH_TINYEXR=OFF',
+            'restore_sdk_authority=f890af16dae6cee008c23e730e57a4d709ec0b2b;abi=1.1',
+            ($vendorInputs -join "`n"),
+            ($interfaces -join "`n"),
+            ($recipes -join "`n")
+          ) -join "`n"
+          $sha256 = [Security.Cryptography.SHA256]::Create()
+          try {
+            $bytes = $sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($inputs))
+            $cacheKey = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+          } finally {
+            $sha256.Dispose()
+          }
+          "QIEWER_BUILD_CACHE_KEY=$cacheKey" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "QIEWER_BUILD_CACHE_KEY_PREFIX=$($cacheKey.Substring(0, 12))"
+          $marker = Join-Path $PWD 'build\.qiewer-gate-cache-key'
+          $savedKey = if (Test-Path -LiteralPath $marker) { (Get-Content -LiteralPath $marker -Raw).Trim() } else { '' }
+          if ($savedKey) {
+            Write-Host "QIEWER_PREVIOUS_CACHE_KEY_PREFIX=$($savedKey.Substring(0, [math]::Min(12, $savedKey.Length)))"
+          }
+          $reuse = ($env:GITHUB_EVENT_NAME -eq 'pull_request') -and
+            ($savedKey -ceq $cacheKey) -and
+            (Test-Path -LiteralPath 'build\CMakeCache.txt')
+          if (-not $reuse -and (Test-Path -LiteralPath build)) {
+            Remove-Item -LiteralPath build -Recurse -Force
+          }
+          Write-Host "QIEWER_BUILD_CACHE=$($(if ($reuse) { 'HIT' } else { 'MISS_CLEAN' }))"
+          # The marker only denotes a fully completed compile. A cancelled or
+          # failed build cannot authorize reuse on a subsequent attempt.
+          if ($reuse) { Remove-Item -LiteralPath $marker -Force }
+          cmake -S . -B build -G "$generator" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build all targets
         id: build
         continue-on-error: true
         shell: powershell
         run: |
-          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
+          # Stream diagnostics to Actions while retaining a file for PR failure excerpts.
+          $parallel = [int]$env:QIEWER_BUILD_PARALLEL
+          cmd.exe /c "cmake --build build --parallel $parallel 2>&1" | Tee-Object -FilePath build\build-output.log
           $buildExit = $LASTEXITCODE
           if ($buildExit -eq 0) {
             # Default ALL omits some CTest executables. Build the authoritative
             # validation aggregate before running the test suite.
-            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --verbose >> build\build-output.log 2>&1"
+            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel 2>&1" |
+              Tee-Object -FilePath build\build-output.log -Append
             $buildExit = $LASTEXITCODE
           }
-          Get-Content -LiteralPath build\build-output.log
           if ($buildExit -ne 0) { exit $buildExit }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $env:QIEWER_BUILD_CACHE_KEY | Set-Content -LiteralPath build\.qiewer-gate-cache-key -NoNewline -Encoding ASCII
+          }
 
       - name: Publish build diagnostic to PR checkpoint
         if: github.event_name == 'pull_request' && steps.build.outcome == 'failure'
@@ -154,7 +257,12 @@ jobs:
             const start = '<!-- QIEWER_BUILD_DIAGNOSTIC_START -->';
             const end = '<!-- QIEWER_BUILD_DIAGNOSTIC_END -->';
             const path = 'build/build-output.log';
-            const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : 'build-output.log missing';
+            // Windows PowerShell 5.1 Tee-Object writes UTF-16LE; legacy cmd output was UTF-8/ANSI.
+            const bytes = fs.existsSync(path) ? fs.readFileSync(path) : null;
+            const text = !bytes ? 'build-output.log missing'
+              : bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe
+                ? bytes.subarray(2).toString('utf16le')
+                : bytes.toString('utf8');
             const lines = text.split(/\r?\n/);
             const selected = new Set();
             const patterns = [
