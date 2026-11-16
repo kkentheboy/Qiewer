@@ -57,6 +57,19 @@ BrowseNavigationState AdvanceBrowseNavigation(
     return state;
 }
 
+BrowseKeyHoldReleaseDisposition ResolveBrowseKeyHoldReleaseDisposition(
+    bool fastNavigation,
+    bool tapSettlePending,
+    bool allowTapSettleTimerDeferral) noexcept {
+    if (fastNavigation) {
+        return BrowseKeyHoldReleaseDisposition::RetireHeldFastNavigation;
+    }
+    if (tapSettlePending && allowTapSettleTimerDeferral) {
+        return BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer;
+    }
+    return BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow;
+}
+
 NavigationRibbonPhaseState StartNavigationRibbonPhase(
     std::uint64_t nowMs) noexcept {
     NavigationRibbonPhaseState state{};

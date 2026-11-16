@@ -207,6 +207,13 @@ bool g_historyDividerDragging = false;
 std::vector<uint8_t> g_hostEntryPreviewBgra;
 std::uint32_t g_hostEntryPreviewWidth = 0;
 std::uint32_t g_hostEntryPreviewHeight = 0;
+std::wstring g_psdWorkspaceReadyInfoText;
+
+void ClearHostEntryPreview() {
+    std::vector<uint8_t>().swap(g_hostEntryPreviewBgra);
+    g_hostEntryPreviewWidth = 0;
+    g_hostEntryPreviewHeight = 0;
+}
 // The host Viewer rectangle is only an entry-transition hint. Once a PSD
 // document has produced its own composite, PSD viewport geometry must be
 // derived from the document + editor client, never from the Viewer zoom/pan.
@@ -2637,16 +2644,17 @@ void UpdateDirtyStatus() {
     } else if (g_doc && g_currentRevision != g_savedRevision) {
         text = L"有未保存修改";
     }
+    const bool allowActions = g_doc && !g_psdInitialPreviewPending;
     if (g_dirtyStatus) SetWindowTextW(g_dirtyStatus, text.c_str());
     if (g_saveOriginalButton) EnableWindow(g_saveOriginalButton,
-        (g_doc && !g_textEditPending && SessionDirty()) ? TRUE : FALSE);
-    if (g_saveButton) EnableWindow(g_saveButton, (g_doc && !g_textEditPending) ? TRUE : FALSE);
+        (allowActions && !g_textEditPending && SessionDirty()) ? TRUE : FALSE);
+    if (g_saveButton) EnableWindow(g_saveButton, (allowActions && !g_textEditPending) ? TRUE : FALSE);
     if (g_undoButton) EnableWindow(g_undoButton,
-        (g_doc && (g_textEditPending || !g_undoHistory.empty())) ? TRUE : FALSE);
+        (allowActions && (g_textEditPending || !g_undoHistory.empty())) ? TRUE : FALSE);
     if (g_redoButton) EnableWindow(g_redoButton,
-        (g_doc && !g_textEditPending && !g_redoHistory.empty()) ? TRUE : FALSE);
-    if (g_textConfirmButton) EnableWindow(g_textConfirmButton, g_textEditPending ? TRUE : FALSE);
-    if (g_textCancelButton) EnableWindow(g_textCancelButton, g_textEditPending ? TRUE : FALSE);
+        (allowActions && !g_textEditPending && !g_redoHistory.empty()) ? TRUE : FALSE);
+    if (g_textConfirmButton) EnableWindow(g_textConfirmButton, (allowActions && g_textEditPending) ? TRUE : FALSE);
+    if (g_textCancelButton) EnableWindow(g_textCancelButton, (allowActions && g_textEditPending) ? TRUE : FALSE);
     if (g_imagePreview) InvalidateRect(g_imagePreview,&g_rightPanelRect,FALSE);
 }
 
@@ -2654,6 +2662,21 @@ void UpdateDirtyStatus() {
 // copy also notifies the host, whose existing toast is the canonical feedback
 // for that cross-window operation; export has no host result message and uses
 // this status directly instead of opening a blocking success dialog.
+void UpdateInitialPreviewPendingUiState() {
+    const BOOL interactive = g_psdInitialPreviewPending ? FALSE : TRUE;
+    for (HWND control : {g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton,
+                         g_toolTransformButton, g_toolBatchButton, g_moreCommandsButton,
+                         g_layerList}) {
+        if (control) EnableWindow(control, interactive);
+    }
+    UpdateDirtyStatus();
+    if (g_imagePreview) {
+        InvalidateRect(g_imagePreview, &g_leftPanelRect, FALSE);
+        InvalidateRect(g_imagePreview, &g_rightPanelRect, FALSE);
+        InvalidateRect(g_imagePreview, &g_bottomPanelRect, FALSE);
+    }
+}
+
 void SetPsdOperationStatus(const std::wstring& text) {
     if (!g_infoLabel) return;
     SetWindowTextW(g_infoLabel, text.c_str());
@@ -3463,6 +3486,13 @@ RECT ImagePreviewDrawRect(HWND hwnd) {
     return qiewer::editorshell::EntryAnimatedRect(out,g_hostImageRect,g_entryAnimationStartedAt);
 }
 
+uint8_t CheckerboardSample(uint32_t x, uint32_t y) noexcept {
+    constexpr uint32_t kTileSize = 10u;
+    constexpr uint8_t kLight = 232u;
+    constexpr uint8_t kDark = 196u;
+    return ((((x / kTileSize) + (y / kTileSize)) & 1u) != 0u) ? kDark : kLight;
+}
+
 void ConvertRasterToBgra(const psdtext::RgbRaster& src, std::vector<uint8_t>& dst) {
     dst.resize(static_cast<size_t>(src.width) * src.height * 4u);
     const bool hasAlpha = src.alpha.size() == static_cast<size_t>(src.width) * src.height;
@@ -3490,7 +3520,7 @@ void ConvertRasterToBgra(const psdtext::RgbRaster& src, std::vector<uint8_t>& ds
             const size_t i = px * 3u;
             const size_t j = px * 4u;
             const uint32_t a = src.alpha[px];
-            const uint8_t checker = (((x / 10u) + (y / 10u)) & 1u) ? 196u : 232u;
+            const uint8_t checker = CheckerboardSample(x, y);
             const uint32_t ia = 255u - a;
             dst[j + 0] = static_cast<uint8_t>((static_cast<uint32_t>(src.rgb[i + 2]) * a +
                                                static_cast<uint32_t>(checker) * ia + 127u) / 255u);
@@ -3505,6 +3535,37 @@ void ConvertRasterToBgra(const psdtext::RgbRaster& src, std::vector<uint8_t>& ds
 
 void ConvertPreviewToBgra() {
     ConvertRasterToBgra(g_imageCompositedPreview, g_imagePreviewBgra);
+}
+
+void CompositePremultipliedBgraOverCheckerboard(
+    std::vector<uint8_t>& bgra,
+    uint32_t width,
+    uint32_t height) {
+    if (width == 0 || height == 0) return;
+    const size_t pixels = static_cast<size_t>(width) * height;
+    if (bgra.size() < pixels * 4u) return;
+    bool hasAlpha = false;
+    for (size_t px = 0; px < pixels; ++px) {
+        if (bgra[px * 4u + 3u] < 255u) {
+            hasAlpha = true;
+            break;
+        }
+    }
+    if (!hasAlpha) return;
+
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t j = (static_cast<size_t>(y) * width + x) * 4u;
+            const uint32_t a = bgra[j + 3u];
+            if (a == 255u) continue;
+            const uint8_t checker = CheckerboardSample(x, y);
+            const uint32_t bg = (static_cast<uint32_t>(checker) * (255u - a) + 127u) / 255u;
+            bgra[j + 0u] = static_cast<uint8_t>((std::min)(255u, static_cast<uint32_t>(bgra[j + 0u]) + bg));
+            bgra[j + 1u] = static_cast<uint8_t>((std::min)(255u, static_cast<uint32_t>(bgra[j + 1u]) + bg));
+            bgra[j + 2u] = static_cast<uint8_t>((std::min)(255u, static_cast<uint32_t>(bgra[j + 2u]) + bg));
+            bgra[j + 3u] = 255u;
+        }
+    }
 }
 
 // Preview parity rule: replacement deltas must be solved at the native merged
@@ -5834,8 +5895,15 @@ void PaintImagePreviewCanvasGdi(HWND hwnd) {
     } else {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, RGB(220, 220, 220));
-        std::wstring msg = g_psdOpenBusy ? L"正在解析 PSD / PSB…" : L"当前 PSD 无法生成预览";
-        if (!g_imagePreviewSourceNote.empty()) msg += L"： " + g_imagePreviewSourceNote;
+        std::wstring msg;
+        if (g_psdOpenBusy) {
+            msg = L"正在解析 PSD / PSB…";
+        } else if (g_psdInitialPreviewPending) {
+            msg = L"正在生成 PSD 编辑预览…";
+        } else {
+            msg = L"当前 PSD 无法生成预览";
+            if (!g_imagePreviewSourceNote.empty()) msg += L"： " + g_imagePreviewSourceNote;
+        }
         RECT messageRect = g_canvasRect;
         if (messageRect.right <= messageRect.left || messageRect.bottom <= messageRect.top)
             messageRect = rc;
@@ -6710,6 +6778,7 @@ bool PostPsdInitialPreviewIfCurrent(
 }
 
 void NotifyHostPsdReady(bool success) {
+    if (g_closing || !g_hwnd || !IsWindow(g_hwnd)) return;
     if (g_readyNotified) return;
     g_readyNotified = true;
     if (g_parentHwnd && IsWindow(g_parentHwnd)) {
@@ -6935,8 +7004,9 @@ bool QueuePsdOpenJob(PsdOpenAsyncJob job) {
     return true;
 }
 
-void CancelQueuedPsdOpenWork() {
+void CancelPsdOpenWork() {
     std::lock_guard<std::mutex> lock(g_psdOpenWorkerMutex);
+    g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed);
     g_psdOpenPendingJob.reset();
 }
 
@@ -8132,7 +8202,7 @@ void BeginPsdExitAnimation(HWND hwnd) {
         currentPreviewRect.bottom > currentPreviewRect.top;
 
     g_closing = true;
-    CancelQueuedPsdOpenWork();
+    CancelPsdOpenWork();
     CancelLayerThumbWork();
     StopPreviewWorker();
     g_entryAnimationStartedAt = 0u;
@@ -8260,7 +8330,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 RECT textRc{thumbRc.right + 9, dis->rcItem.top + 4, dis->rcItem.right - 8, dis->rcItem.bottom - 4};
                 std::wstring row = BuildUnifiedLayerRow(ref);
-                SetBkMode(dis->hDC, TRANSPARENT); SetTextColor(dis->hDC, RGB(42,42,42));
+                const bool listDisabled = (dis->itemState & ODS_DISABLED) != 0;
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, listDisabled ? RGB(145, 145, 145) : RGB(42, 42, 42));
                 HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
                 DrawTextW(dis->hDC, row.c_str(), -1, &textRc, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
                 if (oldFont) SelectObject(dis->hDC, oldFont);
@@ -8647,7 +8719,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 result->requestGeneration,
                 result->layer,
                 result->revision);
-            if (result->sessionGeneration != g_sessionGeneration ||
+            if (g_closing || hwnd != g_hwnd || !IsWindow(hwnd) ||
+                result->sessionGeneration != g_sessionGeneration ||
+                result->documentGeneration != g_documentGeneration ||
                 result->requestGeneration != g_psdOpenGeneration.load(std::memory_order_relaxed)) {
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdOpen, metricsContext, L"stale");
@@ -8722,12 +8796,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const PsdHeader h{result->version, result->depth, result->colorMode};
             std::wstring info = HeaderDescription(h) + L" · 可编辑图层 " +
                                 std::to_wstring(editableCount) + L" 个 · PSD 编辑工作区";
-            SetWindowTextW(g_infoLabel, info.c_str());
+            g_psdWorkspaceReadyInfoText = info;
+            const std::wstring pendingInfo = info + L" · 正在生成编辑预览…";
+            SetWindowTextW(g_infoLabel, pendingInfo.c_str());
             UpdateDirtyStatus();
             Layout(hwnd);
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
             // The editor shell/layer index is ready; the exact merged
             // preview can replace the bounded host frame asynchronously.
+            UpdateInitialPreviewPendingUiState();
+            if (g_closing || hwnd != g_hwnd || !IsWindow(hwnd)) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdOpen, metricsContext, L"stale");
+                return 0;
+            }
             NotifyHostPsdReady(true);
             EmitPsdMetricsOutcome(
                 fasticc::PerformanceStage::PsdOpen, metricsContext, L"received");
@@ -8744,14 +8826,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 result->requestGeneration,
                 result->layer,
                 result->revision);
-            if (result->sessionGeneration != g_sessionGeneration ||
+            if (g_closing || hwnd != g_hwnd || !IsWindow(hwnd) ||
+                result->sessionGeneration != g_sessionGeneration ||
+                result->documentGeneration != g_documentGeneration ||
                 result->requestGeneration != g_psdOpenGeneration.load(std::memory_order_relaxed) ||
                 !g_doc || _wcsicmp(result->path.c_str(), g_openPath.c_str()) != 0) {
                 EmitPsdMetricsOutcome(
                     fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
                 return 0;
             }
-            g_psdInitialPreviewPending = false;
             const bool previewReady =
                 !result->preview.rgb.empty() && result->preview.width && result->preview.height;
             if (previewReady) {
@@ -8768,15 +8851,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 g_psdDocumentViewportReady = !g_imageCompositedPreview.rgb.empty() &&
                     g_imageCompositedPreview.width > 0 && g_imageCompositedPreview.height > 0;
                 if (g_psdDocumentViewportReady) {
-                    g_hostEntryPreviewBgra.clear();
-                    g_hostEntryPreviewWidth = 0;
-                    g_hostEntryPreviewHeight = 0;
+                    ClearHostEntryPreview();
                 }
             } else {
                 g_imagePreviewSourceNote = result->previewNote.empty()
                     ? L"PSD 编辑预览生成失败，继续使用进入编辑前的预览"
                     : std::move(result->previewNote);
                 UpdateImagePreviewHint();
+            }
+            // Install the accepted preview (or its terminal failure state) before
+            // re-enabling tools that can mutate the document. A ready result may
+            // be dispatched while the window is still in its reverse close
+            // animation, so recheck close/currentness after presentation updates.
+            g_psdInitialPreviewPending = false;
+            if (!g_psdWorkspaceReadyInfoText.empty() && g_infoLabel) {
+                SetWindowTextW(g_infoLabel, g_psdWorkspaceReadyInfoText.c_str());
+                InvalidateRect(g_infoLabel, nullptr, FALSE);
+            }
+            UpdateInitialPreviewPendingUiState();
+            if (g_closing || hwnd != g_hwnd || !IsWindow(hwnd) ||
+                result->sessionGeneration != g_sessionGeneration ||
+                result->documentGeneration != g_documentGeneration ||
+                result->requestGeneration != g_psdOpenGeneration.load(std::memory_order_relaxed) ||
+                !g_doc || _wcsicmp(result->path.c_str(), g_openPath.c_str()) != 0) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
+                return 0;
             }
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
             // Even when the bounded composite could not be generated, the parsed
@@ -9047,7 +9147,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (id == IDC_LAYER_SEARCH_EDIT && code == EN_CHANGE && !g_loadingUi) {
-                ApplyLayerFilterPreserveSelection(true);
+                ApplyLayerFilterPreserveSelection(!g_psdInitialPreviewPending);
                 return 0;
             }
             if (id == IDC_REPLACE_CURRENT_BUTTON && code == BN_CLICKED) {
@@ -9422,6 +9522,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (g_closing) return 0;
+            if (g_psdInitialPreviewPending) {
+                // No edit can be admitted until the initial preview completes.
+                // Do not read the partially installed controls back into the
+                // document while its preview worker may still be reading it.
+                BeginPsdExitAnimation(hwnd);
+                return 0;
+            }
             PreparePsdCloseInteraction(hwnd);
             StoreCurrentLayerEdits();
             StoreCurrentImageEdits();
@@ -9471,10 +9578,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_openVersion = {};
             g_deferShowUntilReady = false;
             g_psdInitialPreviewPending = false;
+            g_psdWorkspaceReadyInfoText.clear();
             g_readyNotified = false;
-            g_hostEntryPreviewBgra.clear();
-            g_hostEntryPreviewWidth = 0;
-            g_hostEntryPreviewHeight = 0;
+            ClearHostEntryPreview();
             if (g_uiFont) {
                 DeleteObject(g_uiFont);
                 g_uiFont = nullptr;
@@ -9555,6 +9661,7 @@ HWND Open(const OpenOptions& options) {
     g_historyHeight=qiewer::editorshell::kHistoryHeight;g_historyScroll=0;g_historyCollapsed=false;g_historyDividerDragging=false;
     g_psdDocumentViewportReady = false;
     g_psdInitialPreviewPending = false;
+    g_psdWorkspaceReadyInfoText.clear();
     g_deferShowUntilReady = options.deferShowUntilReady;
     g_compositePreviewDecoder = options.compositePreviewDecoder;
     g_readyNotified = false;
@@ -9562,18 +9669,23 @@ HWND Open(const OpenOptions& options) {
     g_hostImageRectValid = options.hostImageRectValid &&
         g_hostImageRect.right > g_hostImageRect.left &&
         g_hostImageRect.bottom > g_hostImageRect.top;
-    g_hostEntryPreviewBgra.clear();
-    g_hostEntryPreviewWidth = 0;
-    g_hostEntryPreviewHeight = 0;
-    const std::size_t expectedHostPreviewBytes =
-        static_cast<std::size_t>(options.hostPreviewWidth) *
-        static_cast<std::size_t>(options.hostPreviewHeight) * 4u;
-    if (options.hostPreviewBgra && options.hostPreviewWidth && options.hostPreviewHeight &&
+    ClearHostEntryPreview();
+    const bool hostPreviewDimensionsValid =
+        options.hostPreviewWidth != 0u && options.hostPreviewHeight != 0u &&
+        options.hostPreviewWidth <= kHostPreviewMaxEdge &&
+        options.hostPreviewHeight <= kHostPreviewMaxEdge;
+    const std::size_t expectedHostPreviewBytes = hostPreviewDimensionsValid
+        ? static_cast<std::size_t>(options.hostPreviewWidth) *
+            static_cast<std::size_t>(options.hostPreviewHeight) * 4u
+        : 0u;
+    if (options.hostPreviewBgra && hostPreviewDimensionsValid &&
         expectedHostPreviewBytes != 0u && options.hostPreviewBytes >= expectedHostPreviewBytes) {
         g_hostEntryPreviewBgra.assign(
             options.hostPreviewBgra, options.hostPreviewBgra + expectedHostPreviewBytes);
         g_hostEntryPreviewWidth = options.hostPreviewWidth;
         g_hostEntryPreviewHeight = options.hostPreviewHeight;
+        CompositePremultipliedBgraOverCheckerboard(
+            g_hostEntryPreviewBgra, g_hostEntryPreviewWidth, g_hostEntryPreviewHeight);
     }
 
     RECT rc{};

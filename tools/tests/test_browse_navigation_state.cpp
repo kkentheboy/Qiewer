@@ -49,6 +49,27 @@ void TestHeldKeyReleaseAndPrefetchPhaseSeparation() {
     const auto lostRelease = AdvanceBrowseNavigation(held, 0, 1600u, 300u);
     Check(!lostRelease.fast && !lostRelease.visualBurst && lostRelease.burstCount == 0,
         "lost key release recovery retires held navigation state");
+
+    // Rapid discrete tap bursts defer only while the caller is WM_KEYUP ahead
+    // of the armed 95 ms settle timer. When the settle timer itself retires a
+    // lost-WM_KEYUP discrete hold, it must settle now instead of deferring back
+    // to the timer that just fired.
+    using fasticc::BrowseKeyHoldReleaseDisposition;
+    using fasticc::ResolveBrowseKeyHoldReleaseDisposition;
+    Check(ResolveBrowseKeyHoldReleaseDisposition(false, true, true) ==
+              BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer,
+        "WM_KEYUP during rapid discrete burst keeps the armed 95 ms settle timer");
+    Check(ResolveBrowseKeyHoldReleaseDisposition(false, true, false) ==
+              BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow,
+        "settle timer firing with lost WM_KEYUP during rapid burst must settle immediately");
+    Check(ResolveBrowseKeyHoldReleaseDisposition(false, false, true) ==
+              BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow,
+        "isolated non-fast key release settles immediately");
+    Check(ResolveBrowseKeyHoldReleaseDisposition(true, true, false) ==
+              BrowseKeyHoldReleaseDisposition::RetireHeldFastNavigation &&
+          ResolveBrowseKeyHoldReleaseDisposition(true, false, true) ==
+              BrowseKeyHoldReleaseDisposition::RetireHeldFastNavigation,
+        "held fast navigation retires FastView on both key-up and lost-key-up recovery");
 }
 
 void TestUniformDiscreteNavigation() {

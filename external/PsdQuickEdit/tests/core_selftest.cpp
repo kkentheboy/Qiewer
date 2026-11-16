@@ -3,6 +3,9 @@
 #include "../../../src/performance_metrics.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -805,6 +808,244 @@ bool runPsdQuickEditUiHistoryRegression() {
     }
 }
 
+struct PendingPreviewParentState {
+    WNDPROC oldProc = nullptr;
+    HWND* workspace = nullptr;
+    std::atomic<int> readyCount{0};
+    std::atomic<bool> readyOk{false};
+};
+
+LRESULT CALLBACK PendingPreviewParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<PendingPreviewParentState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == qiewer::psdedit::kMessageQuickEditReady && state) {
+        state->readyOk.store(lParam != 0);
+        state->readyCount.fetch_add(1);
+        if (lParam != 0 && state->workspace && *state->workspace && IsWindow(*state->workspace)) {
+            ShowWindow(*state->workspace, SW_SHOW);
+        }
+        return 0;
+    }
+    return state && state->oldProc
+        ? CallWindowProcW(state->oldProc, hwnd, msg, wParam, lParam)
+        : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool runPsdQuickEditInitialPreviewPendingRegression() {
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" /
+        "psd_quick_edit_initial_preview_pending_regression.psd";
+    TestFixtureCleanup fixtureCleanup{fixture};
+
+    std::mutex previewMutex;
+    std::condition_variable previewCv;
+    bool allowPreview = false;
+    std::atomic<int> decoderCalls{0};
+    std::atomic<bool> decoderCancelled{false};
+    struct PreviewGateRelease {
+        bool& allow;
+        std::mutex& mutex;
+        std::condition_variable& cv;
+        void release() {
+            {
+                std::lock_guard lock(mutex);
+                allow = true;
+            }
+            cv.notify_all();
+        }
+        ~PreviewGateRelease() { release(); }
+    };
+    PsdQuickEditUiSession session;
+    PendingPreviewParentState parentState;
+    struct ParentSubclassGuard {
+        HWND parent = nullptr;
+        PendingPreviewParentState* state = nullptr;
+        ~ParentSubclassGuard() {
+            if (parent && IsWindow(parent) && state && state->oldProc) {
+                SetWindowLongPtrW(parent, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(state->oldProc));
+                SetWindowLongPtrW(parent, GWLP_USERDATA, 0);
+            }
+        }
+    } subclassGuard;
+    // On failure, wake the decoder before the session joins the open worker.
+    PreviewGateRelease gateRelease{allowPreview, previewMutex, previewCv};
+
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        if (ec) throw std::runtime_error("cannot create test_artifacts directory");
+        // makePsd() omits merged composite pixels so the initial-preview worker
+        // always invokes compositePreviewDecoder under our synchronization gate.
+        write(fixture, makePsd());
+        if (!std::filesystem::exists(fixture))
+            throw std::runtime_error("PSD initial-preview fixture was not written");
+
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(
+            0, L"STATIC", L"Qiewer PSD pending UI parent",
+            WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("pending parent creation failed");
+        parentState.workspace = &session.workspace;
+        SetWindowLongPtrW(session.parent, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&parentState));
+        parentState.oldProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(session.parent, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PendingPreviewParentProc)));
+        subclassGuard.parent = session.parent;
+        subclassGuard.state = &parentState;
+        ShowWindow(session.parent, SW_SHOW);
+
+        const std::vector<std::uint8_t> transparentHostPreview(20u * 20u * 4u, 0u);
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        options.animateEntry = false;
+        options.hostPreviewBgra = transparentHostPreview.data();
+        options.hostPreviewBytes = transparentHostPreview.size();
+        options.hostPreviewWidth = 20;
+        options.hostPreviewHeight = 20;
+        options.compositePreviewDecoder =
+            [&](const std::wstring&, std::uint32_t, psdtext::RgbRaster& decoded,
+                std::string&, const std::function<bool()>& stale) -> bool {
+                decoderCalls.fetch_add(1);
+                std::unique_lock<std::mutex> lock(previewMutex);
+                previewCv.wait_for(lock, std::chrono::seconds(10), [&]() { return allowPreview; });
+                if (stale && stale()) {
+                    decoderCancelled.store(true);
+                    return false;
+                }
+                if (!allowPreview) return false;
+                decoded.width = 20;
+                decoded.height = 20;
+                decoded.rgb.assign(20u * 20u * 3u, 180u);
+                return true;
+            };
+
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("PSD workspace Open failed");
+
+        constexpr int kInfoLabelId = 1007;
+        constexpr int kLayerSearchEditId = 1201;
+        constexpr int kCloseButtonId = 1207;
+        constexpr int kToolSelectMoveId = 1301;
+        constexpr int kToolImageId = 1303;
+        constexpr int kToolTransformId = 1304;
+        constexpr int kToolBatchId = 1305;
+        constexpr int kMoreCommandsId = 1491;
+
+        HWND layerList = nullptr;
+        HWND infoLabel = nullptr;
+        HWND searchEdit = nullptr;
+        HWND closeButton = nullptr;
+        HWND moreCommands = nullptr;
+        HWND toolSelectMove = nullptr;
+        HWND toolText = nullptr;
+        HWND toolImage = nullptr;
+        HWND toolTransform = nullptr;
+        HWND toolBatch = nullptr;
+        HWND textEdit = nullptr;
+
+        const bool openReady = pumpUntil([&]() {
+            layerList = GetDlgItem(session.workspace, kLayerListControlId);
+            infoLabel = GetDlgItem(session.workspace, kInfoLabelId);
+            searchEdit = GetDlgItem(session.workspace, kLayerSearchEditId);
+            closeButton = GetDlgItem(session.workspace, kCloseButtonId);
+            moreCommands = GetDlgItem(session.workspace, kMoreCommandsId);
+            toolSelectMove = GetDlgItem(session.workspace, kToolSelectMoveId);
+            toolText = GetDlgItem(session.workspace, kToolTextControlId);
+            toolImage = GetDlgItem(session.workspace, kToolImageId);
+            toolTransform = GetDlgItem(session.workspace, kToolTransformId);
+            toolBatch = GetDlgItem(session.workspace, kToolBatchId);
+            textEdit = GetDlgItem(session.workspace, kTextEditControlId);
+            return parentState.readyCount.load() >= 1 &&
+                   layerList && infoLabel && searchEdit && closeButton &&
+                   moreCommands && toolSelectMove && toolText && toolImage &&
+                   toolTransform && toolBatch && textEdit &&
+                   SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+        }, std::chrono::seconds(5));
+        if (!openReady || !parentState.readyOk.load())
+            throw std::runtime_error("PSD workspace did not reach early OPEN_READY reveal state");
+
+        if (!IsWindowVisible(session.workspace))
+            throw std::runtime_error("PSD workspace was not revealed on early OPEN_READY");
+        if (IsWindowEnabled(layerList) || IsWindowEnabled(moreCommands) ||
+            IsWindowEnabled(toolSelectMove) || IsWindowEnabled(toolText) ||
+            IsWindowEnabled(toolImage) || IsWindowEnabled(toolTransform) ||
+            IsWindowEnabled(toolBatch)) {
+            throw std::runtime_error("Pending PSD workspace left interactive controls enabled");
+        }
+        if (!IsWindowEnabled(closeButton))
+            throw std::runtime_error("Pending PSD workspace disabled Exit button");
+        if (windowText(infoLabel).find(L"\u6b63\u5728\u751f\u6210\u7f16\u8f91\u9884\u89c8") == std::wstring::npos)
+            throw std::runtime_error("Pending PSD workspace info label did not show pending preview status");
+
+        setTextThroughProductionCommand(session.workspace, searchEdit, L"TextA");
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) != 1 || hasVisibleStyle(textEdit))
+            throw std::runtime_error("Search filter while preview pending failed or activated editor mode prematurely");
+        setTextThroughProductionCommand(session.workspace, searchEdit, L"");
+        if (SendMessageW(layerList, LB_GETCOUNT, 0, 0) < 2 || hasVisibleStyle(textEdit))
+            throw std::runtime_error("Clearing search filter while preview pending broke layer count or activated editor");
+
+        SendMessageW(layerList, LB_SETCURSEL, 0, 0);
+        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, toolText);
+        if (hasVisibleStyle(textEdit))
+            throw std::runtime_error("Tool command while initial preview pending was not ignored");
+
+        gateRelease.release();
+        const bool previewReady = pumpUntil([&]() {
+            return IsWindowEnabled(layerList) != FALSE &&
+                   windowText(infoLabel).find(L"\u6b63\u5728\u751f\u6210\u7f16\u8f91\u9884\u89c8") == std::wstring::npos;
+        }, std::chrono::seconds(5));
+        if (!previewReady)
+            throw std::runtime_error("PSD workspace did not clear initial-preview pending state after preview finished");
+        if (decoderCalls.load() != 1)
+            throw std::runtime_error("compositePreviewDecoder was not called once");
+        if (!IsWindowEnabled(moreCommands) || !IsWindowEnabled(toolSelectMove) ||
+            !IsWindowEnabled(toolText) || !IsWindowEnabled(toolImage) ||
+            !IsWindowEnabled(toolTransform) || !IsWindowEnabled(toolBatch) ||
+            !IsWindowEnabled(closeButton)) {
+            throw std::runtime_error("PSD workspace controls did not re-enable after initial preview completed");
+        }
+
+        SendMessageW(layerList, LB_SETCURSEL, 0, 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        if (windowText(textEdit).empty())
+            throw std::runtime_error("Selecting a text layer after preview ready did not load text");
+
+        if (!qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
+            throw std::runtime_error("Pending-preview regression workspace did not close cleanly");
+        session.workspace = nullptr;
+
+        {
+            std::lock_guard lock(previewMutex);
+            allowPreview = false;
+        }
+        options.generation++;
+        options.animateEntry = true;
+        options.hostImageRectValid = true;
+        options.hostImageRect = RECT{230, 100, 650, 520};
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace || !pumpUntil([&]() {
+                return parentState.readyCount.load() == 2 && decoderCalls.load() == 2;
+            }, std::chrono::seconds(5))) {
+            throw std::runtime_error("PSD workspace did not reopen with its preview pending");
+        }
+        qiewer::psdedit::RequestClose(session.workspace, true);
+        if (!IsWindow(session.workspace) || !qiewer::psdedit::IsClosing(session.workspace))
+            throw std::runtime_error("Pending PSD workspace failed to enter animated close");
+        gateRelease.release();
+        if (!pumpUntil([&]() { return decoderCancelled.load() && !IsWindow(session.workspace); },
+                std::chrono::seconds(5)) || parentState.readyCount.load() != 2) {
+            throw std::runtime_error("Closing PSD workspace did not retire its pending preview");
+        }
+        session.workspace = nullptr;
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD quick-edit initial-preview pending regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
+
 int InspectRealPsd(const std::filesystem::path& path) {
     if (path.empty()) return 2;
     const auto document = psdtext::Document::load(path);
@@ -1082,6 +1323,7 @@ int RunFullSelfTest(){
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
     if (!runPsdQuickEditUiHistoryRegression()) return 1;
+    if (!runPsdQuickEditInitialPreviewPendingRegression()) return 1;
     std::cout << "psd_text_core text + image-preview-module + UI history regression self-test OK\n";
     return 0;
 }

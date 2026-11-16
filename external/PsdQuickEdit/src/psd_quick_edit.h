@@ -10,6 +10,8 @@ namespace psdtext { struct RgbRaster; }
 
 namespace qiewer::psdedit {
 
+inline constexpr std::uint32_t kHostPreviewMaxEdge = 1536u;
+
 // Read-only composite execution supplied by the host's existing decoder.
 // Native jobs carry this callback; the PSD session still owns result currentness.
 using CompositePreviewDecoder = std::function<bool(const std::wstring&, std::uint32_t,
@@ -36,6 +38,7 @@ struct OpenOptions {
     bool animateEntry = true;
     // Transient host-viewer pixels copied synchronously by Open(). They keep the
     // artwork visually stationary while the structured editor prepares its first frame.
+    // Borrowed premultiplied BGRA, copied by Open for display only.
     const std::uint8_t* hostPreviewBgra = nullptr;
     std::size_t hostPreviewBytes = 0;
     std::uint32_t hostPreviewWidth = 0;

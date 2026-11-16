@@ -73,6 +73,7 @@ int main() {
     {
         fasticc::ImageCacheRuntime cache;
         const auto key = K(L"small-embedded.nef");
+        const auto sourceKey = K(L"small-embedded.jpg");
         fasticc::FileIdentityRecord identity{};
         identity.valid = true;
         identity.hasStableFileId = true;
@@ -81,10 +82,14 @@ int main() {
         identity.fileSize = 4096u;
         const auto epoch = cache.CurrentPrefetchEpoch();
         assert(!cache.RawViewportSaturated(key, identity, epoch, 4733u));
-        cache.RecordRawViewportSaturation(key, identity, epoch, 4733u, 1616u);
-        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u));
-        assert(cache.RawViewportSaturated(key, identity, epoch, 1920u));
-        assert(!cache.RawViewportSaturated(key, identity, epoch, 5000u));
+        cache.RecordRawViewportSaturation(key, identity, epoch, 4733u, sourceKey);
+        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
+        assert(cache.RawViewportSaturated(key, identity, epoch, 1920u, sourceKey));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 1920u));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 5000u, sourceKey));
+        // A lower-quality completion cannot weaken a stronger terminal marker.
+        cache.RecordRawViewportSaturation(key, identity, epoch, 1920u, sourceKey);
+        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
         const auto untrusted = MakeRawPreview();
         assert(cache.StoreCpuImage(key, untrusted, identity, false,
             fasticc::RawPreviewAuthority::Unknown));
@@ -94,16 +99,70 @@ int main() {
         retry.key = key;
         retry.epoch = epoch;
         retry.maximumEdge = 4733u;
-        assert(!cache.QueuePrefetchCandidate(retry,
-            cache.RawViewportSaturated(key, identity, epoch, retry.maximumEdge), 0u, 8u));
+        retry.fitViewportWidth = 1280u;
+        retry.fitViewportHeight = 720u;
+        retry.viewportSourceKey = sourceKey;
+        assert(!cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &identity));
+        const auto differentSourceKey = K(L"small-embedded.jpeg");
+        assert(!cache.RawViewportSaturated(
+            key, identity, epoch, retry.maximumEdge, differentSourceKey));
+        auto differentSourceRequest = retry;
+        differentSourceRequest.viewportSourceKey = differentSourceKey;
+        assert(cache.QueuePrefetchCandidate(
+            differentSourceRequest, false, 0u, 8u, false, &identity));
+        cache.ClearQueuedPrefetch();
         auto changed = identity;
         changed.fileIndex++;
-        assert(!cache.RawViewportSaturated(key, changed, epoch, 4733u));
+        assert(!cache.RawViewportSaturated(key, changed, epoch, 4733u, sourceKey));
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &changed));
+        cache.ClearQueuedPrefetch();
         const auto nextEpoch = cache.AdvancePrefetchEpoch();
         assert(!cache.RawViewportSaturated(key, identity, nextEpoch, 4733u));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
         retry.epoch = nextEpoch;
-        assert(cache.QueuePrefetchCandidate(retry,
-            cache.RawViewportSaturated(key, identity, nextEpoch, retry.maximumEdge), 0u, 8u));
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &identity));
+    }
+
+    // A queued request can predate the terminal marker. The worker's second
+    // admission check must reject it atomically after taking it from the queue.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"handoff-saturation.nef");
+        const auto sourceKey = K(L"handoff-saturation.jpg");
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.normalizedPath = key.DisplayPath();
+        identity.fileSize = 4096u;
+        fasticc::PrefetchRequest queued;
+        queued.path = key.DisplayPath();
+        queued.key = key;
+        queued.epoch = cache.CurrentPrefetchEpoch();
+        queued.maximumEdge = 4733u;
+        queued.fitViewportWidth = 1280u;
+        queued.fitViewportHeight = 720u;
+        queued.viewportSourceKey = sourceKey;
+        assert(cache.QueuePrefetchCandidate(queued, false, 0u, 8u, false, &identity));
+        cache.RecordRawViewportSaturation(
+            key, identity, queued.epoch, queued.maximumEdge, sourceKey);
+
+        fasticc::PrefetchRequest taken;
+        assert(cache.WaitTakePrefetch(
+            taken, [](const fasticc::PrefetchRequest&) { return false; },
+            [](const fasticc::PrefetchRequest&) { return true; }));
+        assert(!cache.TryBeginPrefetch(taken, &identity));
+        assert(cache.InFlightPrefetchCount() == 0u);
+
+        // The marker only suppresses ViewportReady retries; it must not block
+        // the independent first-frame continuation lane.
+        auto firstFrame = queued;
+        firstFrame.firstFrameRequest = true;
+        assert(cache.QueuePrefetchCandidate(
+            firstFrame, false, 1u, 8u, false, &identity));
+        assert(cache.WaitTakePrefetch(
+            taken, [](const fasticc::PrefetchRequest&) { return false; },
+            [](const fasticc::PrefetchRequest&) { return true; }));
+        assert(taken.firstFrameRequest && cache.TryBeginPrefetch(taken, &identity));
+        cache.CompletePrefetchInFlight(taken.key, taken.epoch);
     }
 
     // A context reset retires the current-path protection together with the

@@ -10382,6 +10382,8 @@ private:
                         CancelToolbarAutoHideIdleTimer();
                     }
                     const bool wasBrowseKeyHeldOnDeactivate = navigationHeldKey_ != 0;
+                    const bool wasBrowseSettlePendingOnDeactivate =
+                        wasBrowseKeyHeldOnDeactivate || navigationState_.fast || navigationTapSettlePending_;
                     navigationHeldKey_ = 0;
                     navigationKeyDownTick_ = 0u;
                     // Key-up may go to another HWND. Clearing heldKey without
@@ -10401,11 +10403,12 @@ private:
                     navigationTapSettlePending_ = false;
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     // Alt-Tab/focus loss can swallow the navigation key-up that
-                    // normally dispatches EXR/HDR/TGA/DDS deferred 2D loading.
+                    // normally dispatches EXR/HDR/TGA/DDS deferred 2D loading, or
+                    // cancel the short discrete-tap settle timer after WM_KEYUP.
                     // Finalize the current settled target before leaving focus so
-                    // the viewer can never remain on an unloaded placeholder.
+                    // the viewer can never remain on an unloaded placeholder or stale proxy.
                     DispatchDeferredAdvancedPreviewBrowse();
-                    if (wasBrowseKeyHeldOnDeactivate)
+                    if (wasBrowseSettlePendingOnDeactivate)
                         ResumeSettledBrowseAfterHeldKeyRelease(false);
                     CancelDelayedLoadOverlay();
                     CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
@@ -10813,14 +10816,15 @@ private:
                 }
                 if (wParam == kBrowseExpandedPrefetchTimerId) {
                     KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
-                    if (shuttingDown_.load() || windowMinimized_ ||
-                        navigationState_.fast || navigationHeldKey_ != 0 ||
-                        imageLoad_.IsForegroundActive() ||
-                        imageCache_.IsViewportPrefetchPaused() ||
-                        files_.empty() || currentIndex_ >= files_.size() ||
-                        CurrentFileUsesStandaloneViewer()) {
+                    if (!CanScheduleExpandedBrowsePrefetch()) {
+                        browseExpandedPrefetchDeferredByForeground_ = false;
                         return 0;
                     }
+                    if (ForegroundWorkBlockingExpandedBrowsePrefetch()) {
+                        browseExpandedPrefetchDeferredByForeground_ = true;
+                        return 0;
+                    }
+                    browseExpandedPrefetchDeferredByForeground_ = false;
                     QueueAdjacentPrefetch();
                     ArmSettledBrowseGpuHotRingWarm();
                     return 0;
@@ -10845,10 +10849,24 @@ private:
                         // released key uses the same end-of-hold transition.
                         if ((GetAsyncKeyState(static_cast<int>(navigationHeldKey_ & 0xffu)) & 0x8000) != 0) {
                             ArmBrowseSettleTimer(120u);
-                        } else {
-                            EndBrowseKeyHold(navigationHeldKey_);
+                            return 0;
                         }
-                        return 0;
+                        const WPARAM releasedKey = navigationHeldKey_;
+                        // Wait only on an active timer from WM_KEYUP; when this
+                        // timer itself fires with the key already up, settle now
+                        // instead of deferring back to the just-killed timer.
+                        const auto releaseDisposition = fasticc::ResolveBrowseKeyHoldReleaseDisposition(
+                            navigationState_.fast, navigationTapSettlePending_, false);
+                        if (releaseDisposition == fasticc::BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow &&
+                            navigationTapSettlePending_) {
+                            if (!ClearReleasedBrowseKeyHoldState(releasedKey)) {
+                                navigationHeldKey_ = 0;
+                                navigationKeyDownTick_ = 0u;
+                            }
+                        } else {
+                            EndBrowseKeyHold(releasedKey);
+                            return 0;
+                        }
                     }
                     const bool settledHeldFast = navigationState_.fast;
                     const bool tapSettlePending = navigationTapSettlePending_;
@@ -34998,6 +35016,11 @@ void RefreshUiFeedbackTicker() {
         return traits.progressive && traits.cmyk && pixels > kSlowProgressiveCmykPixels;
     }
 
+    static UINT RequiredRawPreviewEdge(const DecodedImage& image) {
+        const UINT sourceEdge = std::max(image.sourceWidth, image.sourceHeight);
+        return sourceEdge ? std::min(sourceEdge, kFastBrowsePreviewEdge) : kFastBrowsePreviewEdge;
+    }
+
     bool RasterReadyForViewport(
         const std::shared_ptr<DecodedImage>& image,
         UINT viewportWidth,
@@ -35087,17 +35110,15 @@ void RefreshUiFeedbackTicker() {
             // Native/detail work yields to every neighbour that participates in
             // the shared ViewportReady contract, regardless of decoder format.
             if (!ViewportPrefetchPolicy(path) || LargePsdSpeculativeWork(path)) continue;
-            // Use the same ViewportReady authority as navigation, prefetch
-            // scheduling and GPU warming. An oversized Native payload is not
-            // enough to open the idle-Native gate when the bounded neighbour
-            // representation still needs to be prepared.
-            const auto cached = GetCachedViewportImage(path);
-            if (!cached && !GetCachedAnimationBrowseImage(path) &&
-                !(IsRawExtension(path) && imageCache_.RawViewportSaturated(
+            if (GetCachedViewportImage(path) || GetCachedAnimationBrowseImage(path)) continue;
+            // A terminal RAW attempt leaves no further work for this neighbour.
+            // Presentation still uses the ViewportReady checks above.
+            if (!IsRawExtension(path)) return false;
+            const auto companion = RawViewportJpegCompanionPath(path);
+            if (!imageCache_.RawViewportSaturated(
                     LogicalCacheKey(path), CachedFolderIdentity(path),
-                    imageCache_.CurrentPrefetchEpoch(), ForegroundPreviewEdgeForPath(path)))) {
-                return false;
-            }
+                    imageCache_.CurrentPrefetchEpoch(), ForegroundPreviewEdgeForPath(path),
+                    companion.empty() ? LogicalPathKey{} : LogicalCacheKey(companion))) return false;
         }
         return true;
     }
@@ -35304,6 +35325,35 @@ void RefreshUiFeedbackTicker() {
         QueueCurrentDecode(path, generation, requestedEdge, false, false, false);
     }
 
+    bool CanScheduleExpandedBrowsePrefetch() const {
+        return !shuttingDown_.load() && !windowMinimized_ &&
+            !navigationState_.fast && navigationHeldKey_ == 0 &&
+            !navigationTapSettlePending_ &&
+            !imageCache_.IsViewportPrefetchPaused() &&
+            !files_.empty() && currentIndex_ < files_.size() &&
+            !CurrentFileUsesStandaloneViewer();
+    }
+
+    bool ForegroundWorkBlockingExpandedBrowsePrefetch() const {
+        return imageLoad_.IsForegroundActive() ||
+            HasPendingStableFullResolutionCommit() ||
+            IsCurrentPendingForeground();
+    }
+
+    // The 180 ms expanded-prefetch timer can fire while settled current-target
+    // foreground decoding or cooperative/stable commit is still active. Resume
+    // it once that foreground work finishes for the same settled target.
+    void ResumeDeferredExpandedBrowsePrefetchIfReady() {
+        if (!browseExpandedPrefetchDeferredByForeground_) return;
+        if (!CanScheduleExpandedBrowsePrefetch() ||
+            ForegroundWorkBlockingExpandedBrowsePrefetch()) {
+            return;
+        }
+        browseExpandedPrefetchDeferredByForeground_ = false;
+        QueueAdjacentPrefetch();
+        ArmSettledBrowseGpuHotRingWarm();
+    }
+
     // A cheap proxy can finish its first paint and post-paint housekeeping while
     // the navigation key is still held. That one-shot handler declines settled
     // promotion under held-key admission; releasing the key must resume it.
@@ -35333,9 +35383,8 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void EndBrowseKeyHold(WPARAM key) {
-        if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return;
-        const bool wasFastNavigation = navigationState_.fast;
+    bool ClearReleasedBrowseKeyHoldState(WPARAM key) {
+        if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return false;
         if (navigationProcessPersistentRibbon_) {
             const auto releasedAt = GetTickCount64();
             navigationRibbonPhase_ = fasticc::AdvanceNavigationRibbonPhase(
@@ -35344,12 +35393,22 @@ void RefreshUiFeedbackTicker() {
         }
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
+        return true;
+    }
+
+    void EndBrowseKeyHold(WPARAM key) {
+        if (!ClearReleasedBrowseKeyHoldState(key)) return;
+        const bool wasFastNavigation = navigationState_.fast;
 
         // Isolated taps resolve immediately. A rapid discrete burst keeps its
         // short latest-only settle timer alive across WM_KEYUP; this is not FastView.
-        if (!wasFastNavigation) {
+        const auto releaseDisposition = fasticc::ResolveBrowseKeyHoldReleaseDisposition(
+            wasFastNavigation, navigationTapSettlePending_, true);
+        if (releaseDisposition != fasticc::BrowseKeyHoldReleaseDisposition::RetireHeldFastNavigation) {
             navigationState_.visualBurst = false;
-            if (navigationTapSettlePending_) return;
+            if (releaseDisposition == fasticc::BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer) {
+                return;
+            }
             KillTimer(hwnd_, kBrowseSettleTimerId);
             ResumeSettledBrowseAfterHeldKeyRelease(true);
             return;
@@ -38674,6 +38733,7 @@ void RefreshUiFeedbackTicker() {
                 earlyFitQuality) {
                 PromoteSettledBrowsePreviewIfNeeded();
             }
+            ResumeDeferredExpandedBrowsePrefetchIfReady();
             return;
         }
         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"complete cooperative upload generation=" +
@@ -38707,6 +38767,7 @@ void RefreshUiFeedbackTicker() {
             pendingDefaultView_ = false;
         }
         CommitNormalForegroundImage(image, identity, false, baselineOverride);
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
     }
 
     void CommitNormalForegroundImage(
@@ -39000,6 +39061,7 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         InvalidateImagePresentation();
         PromoteSettledBrowsePreviewIfNeeded();
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
     }
 
     void QueueCurrentDecode(
@@ -39637,6 +39699,7 @@ void RefreshUiFeedbackTicker() {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                 }
+                ResumeDeferredExpandedBrowsePrefetchIfReady();
                 return;
             }
             const FileIdentityRecord storedIdentity = StoreCachedImage(
@@ -39656,6 +39719,7 @@ void RefreshUiFeedbackTicker() {
                     if (!integrityWarning.empty()) {
                         ShowToast(integrityWarning, 3600u);
                     }
+                    ResumeDeferredExpandedBrowsePrefetchIfReady();
                     return;
                 }
                 ResetViewForNewImage(result->fastBrowsePreview);
@@ -39704,6 +39768,7 @@ void RefreshUiFeedbackTicker() {
                 UpdateTitle();
                 UpdateToolbarState();
                 InvalidateImageViewport();
+                ResumeDeferredExpandedBrowsePrefetchIfReady();
                 return;
             }
             navigationAwaitingNewFrame_ = false;
@@ -39739,6 +39804,7 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState(); InvalidateImageViewport();
         }
         if (!result->backgroundUpgrade) {
+            ResumeDeferredExpandedBrowsePrefetchIfReady();
         }
     }
 
@@ -39821,6 +39887,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         imageCache_.NotifyPrefetchWorkers();
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
         navigationAwaitingNewFrame_ = false;
         navigationTargetVisualAckPending_ = false;
         navigationProcessFeedbackActive_ = false;
@@ -43533,6 +43600,7 @@ void RefreshUiFeedbackTicker() {
                     if (!navigationState_.fast && navigationHeldKey_ == 0 &&
                         !windowMinimized_ && !imageCache_.IsViewportPrefetchPaused()) {
                         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+                        browseExpandedPrefetchDeferredByForeground_ = false;
                         SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, 16u, nullptr);
                     }
                 }
@@ -43736,6 +43804,7 @@ void RefreshUiFeedbackTicker() {
         ResetBrowseWheelZoomGroup();
         KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+        browseExpandedPrefetchDeferredByForeground_ = false;
         CancelPendingFullUpgrade();
         // The deferred prefetch belongs to the presentation that armed it.
         // Superseding navigation must not schedule around a stale centre.
@@ -43812,16 +43881,10 @@ void RefreshUiFeedbackTicker() {
             }
             if (navigationCachedViewport && IsRawExtension(requestedPath) &&
                 navigationCachedViewport->fromRawPreview) {
-                const UINT sourceEdge = std::max(
-                    navigationCachedViewport->sourceWidth,
-                    navigationCachedViewport->sourceHeight);
-                const UINT requiredPreviewEdge = sourceEdge
-                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                    : kFastBrowsePreviewEdge;
                 if (!imageCache_.CanReuseRawPreview(
                         LogicalCacheKey(requestedPath),
                         navigationCachedIdentity,
-                        requiredPreviewEdge)) {
+                        RequiredRawPreviewEdge(*navigationCachedViewport))) {
                     navigationCachedViewport.reset();
                     navigationCachedIdentity = {};
                 }
@@ -44081,11 +44144,8 @@ void RefreshUiFeedbackTicker() {
 
         if (image && IsRawExtension(path) && image->fromRawPreview) {
             const auto rawAuthority = imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path), image.get());
-            const auto sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
-            const auto requiredPreviewEdge = sourceEdge ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                                                       : kFastBrowsePreviewEdge;
             const bool canReuse = imageCache_.CanReuseRawPreview(
-                LogicalCacheKey(path), cachedIdentity, requiredPreviewEdge);
+                LogicalCacheKey(path), cachedIdentity, RequiredRawPreviewEdge(*image));
             if (canReuse) {
                 fasticc::AppendDiagnosticLog(
                     L"RAW_CACHE_HIT",
@@ -65082,6 +65142,52 @@ void RefreshUiFeedbackTicker() {
             qiewer::psdedit::SetHostImageRect(psdQuickEditWindow_, imageRect);
     }
 
+    void PreparePsdEditorEntryPreview(
+        qiewer::psdedit::OpenOptions& options,
+        const FileIdentityRecord& sourceIdentity,
+        std::vector<BYTE>& scaledPixels) const {
+        if (!currentImageMatchesSource_ || !currentImage_ ||
+            !SamePath(displayedSourceIdentityPath_, options.path) ||
+            !SameFileIdentity(displayedSourceIdentity_, sourceIdentity)) return;
+
+        const UINT width = currentImage_->width;
+        const UINT height = currentImage_->height;
+        const UINT edge = std::max(width, height);
+        const std::uint64_t pixelCount = static_cast<std::uint64_t>(width) * height;
+        if (!pixelCount || pixelCount > (std::numeric_limits<std::size_t>::max)() / 4u) return;
+        const std::size_t bytes = static_cast<std::size_t>(pixelCount) * 4u;
+        const auto& display = currentImage_->displayPixels;
+        const auto& pixels = display.size() == bytes ? display : currentImage_->srgbPixels;
+        if (pixels.size() != bytes) return;
+
+        // Open copies the borrowed premultiplied BGRA pixels. Reuse the
+        // source buffer directly when it already fits the transition budget.
+        if (edge <= qiewer::psdedit::kHostPreviewMaxEdge) {
+            options.hostPreviewBgra = pixels.data();
+            options.hostPreviewBytes = bytes;
+            options.hostPreviewWidth = width;
+            options.hostPreviewHeight = height;
+            return;
+        }
+
+        const double scale = static_cast<double>(qiewer::psdedit::kHostPreviewMaxEdge) / edge;
+        const UINT targetWidth = std::max<UINT>(1u, static_cast<UINT>(std::lround(width * scale)));
+        const UINT targetHeight = std::max<UINT>(1u, static_cast<UINT>(std::lround(height * scale)));
+        scaledPixels.resize(static_cast<std::size_t>(targetWidth) * targetHeight * 4u);
+        for (UINT y = 0; y < targetHeight; ++y) {
+            const auto sourceY = static_cast<std::size_t>(y) * height / targetHeight;
+            for (UINT x = 0; x < targetWidth; ++x) {
+                const auto sourceX = static_cast<std::size_t>(x) * width / targetWidth;
+                std::memcpy(scaledPixels.data() + (static_cast<std::size_t>(y) * targetWidth + x) * 4u,
+                    pixels.data() + (sourceY * width + sourceX) * 4u, 4u);
+            }
+        }
+        options.hostPreviewBgra = scaledPixels.data();
+        options.hostPreviewBytes = scaledPixels.size();
+        options.hostPreviewWidth = targetWidth;
+        options.hostPreviewHeight = targetHeight;
+    }
+
     void EnterPsdQuickEdit() {
         if (PsdQuickEditActive()) {
             SetFocus(psdQuickEditWindow_);
@@ -65098,10 +65204,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         CloseContextPopup();
-        // Keep the current Viewer frame visible while PSD parsing and its first
-        // bounded composite are prepared. The existing centered processing HUD has
-        // a pulsing accent, so it provides real animated feedback without creating
-        // another window or blocking the UI message loop.
+        // Retain the Viewer frame and processing HUD until the layer list is ready.
         BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, psdQuickEditGeneration_, L"正在准备 PSD 编辑…");
         RefreshUiFeedbackTicker();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -65114,47 +65217,10 @@ void RefreshUiFeedbackTicker() {
         options.generation = imageLoad_.CurrentGeneration();
         options.hostImageRectValid = EmbeddedEditorImageRect(options.hostImageRect);
         options.animateEntry = settings_.uiAnimations;
-        // The editor's Open() copies these borrowed pixels synchronously.
-        // Bound the handoff to a 1536px edge instead of allocating a second
-        // full 4K/8K buffer on the UI thread.
-        std::vector<BYTE> hostPreviewBgra;
-        if (currentImageMatchesSource_ && currentImage_ &&
-            currentImage_->width && currentImage_->height && !currentImage_->IsAnimated()) {
-            const UINT sw = currentImage_->width, sh = currentImage_->height;
-            const std::uint64_t sourcePixels = static_cast<std::uint64_t>(sw) * sh;
-            if (sourcePixels <= (std::numeric_limits<std::size_t>::max)() / 4u) {
-                const std::size_t sourceBytes = static_cast<std::size_t>(sourcePixels) * 4u;
-                const auto& display = currentImage_->displayPixels;
-                const auto& pixels = display.size() >= sourceBytes
-                    ? display : currentImage_->srgbPixels;
-                if (pixels.size() >= sourceBytes) {
-                    constexpr UINT kHostEdge = 1536u;
-                    const double scale = std::min(1.0,
-                        static_cast<double>(kHostEdge) / std::max(sw, sh));
-                    const UINT tw = std::max<UINT>(1u,
-                        static_cast<UINT>(std::lround(sw * scale)));
-                    const UINT th = std::max<UINT>(1u,
-                        static_cast<UINT>(std::lround(sh * scale)));
-                    hostPreviewBgra.resize(static_cast<std::size_t>(tw) * th * 4u);
-                    for (UINT y = 0u; y < th; ++y) {
-                        const UINT sy = static_cast<UINT>(static_cast<std::uint64_t>(y) * sh / th);
-                        for (UINT x = 0u; x < tw; ++x) {
-                            const UINT sx = static_cast<UINT>(static_cast<std::uint64_t>(x) * sw / tw);
-                            std::memcpy(hostPreviewBgra.data() +
-                                    (static_cast<std::size_t>(y) * tw + x) * 4u,
-                                pixels.data() + (static_cast<std::size_t>(sy) * sw + sx) * 4u,
-                                4u);
-                        }
-                    }
-                    options.hostPreviewBgra = hostPreviewBgra.data();
-                    options.hostPreviewBytes = hostPreviewBgra.size();
-                    options.hostPreviewWidth = tw;
-                    options.hostPreviewHeight = th;
-                }
-            }
-        }
         options.deferShowUntilReady = true;
         const auto compositeSourceIdentity = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeBefore);
+        std::vector<BYTE> scaledEntryPreview;
+        PreparePsdEditorEntryPreview(options, compositeSourceIdentity, scaledEntryPreview);
         options.compositePreviewDecoder = [compositeSourceIdentity](const std::wstring& source, std::uint32_t edge,
                 psdtext::RgbRaster& raster, std::string& note, const std::function<bool()>& cancelled) {
             if (cancelled && cancelled()) return false;
@@ -68717,7 +68783,9 @@ void RefreshUiFeedbackTicker() {
                         // already available even if later work throws.
                         activePrefetchPath = request.path;
                         activePrefetchKey = request.key;
-                        if (!imageCache_.TryBeginPrefetch(request)) {
+                        const bool rawViewportRequest = viewportRequest && IsRawExtension(request.path);
+                        if (!imageCache_.TryBeginPrefetch(
+                                request, rawViewportRequest ? &expectedIdentity : nullptr)) {
                             activePrefetchPath.clear();
                             activePrefetchKey = {};
                             continue;
@@ -68944,30 +69012,26 @@ void RefreshUiFeedbackTicker() {
                                     decodedIdentity.logicalPathKey, image, decodedIdentity, request.epoch,
                                     false, prefetchRawAuthority);
                                 if (!stored) prefetchRetiredCount_.fetch_add(1u, std::memory_order_relaxed);
-                                if (stored) TrimCacheLocked();
                                 reportReady = stored;
-                                if (stored && viewportRequest && image && image->fromRawPreview &&
-                                    IsRawExtension(request.path)) {
-                                    const UINT sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
-                                    const UINT requiredPreviewEdge = sourceEdge
-                                        ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                                        : kFastBrowsePreviewEdge;
-                                    const bool reusable = imageCache_.CanReuseRawPreview(
-                                        decodedIdentity.logicalPathKey, decodedIdentity, requiredPreviewEdge);
-                                    if (!reusable || !RasterReadyForViewport(
+                                bool rawPreviewReusable = true;
+                                if (stored && rawViewportRequest && image->fromRawPreview) {
+                                    rawPreviewReusable = fasticc::CanReuseRawPreview(
+                                        prefetchRawAuthority, decodedIdentity, decodedIdentity,
+                                        RequiredRawPreviewEdge(*image), image.get());
+                                    if (!rawPreviewReusable || !RasterReadyForViewport(
                                             image, request.fitViewportWidth, request.fitViewportHeight)) {
                                         imageCache_.RecordRawViewportSaturation(
                                             decodedIdentity.logicalPathKey, decodedIdentity,
-                                            request.epoch, request.maximumEdge,
-                                            std::max(image->width, image->height));
+                                            request.epoch, request.maximumEdge, request.viewportSourceKey);
                                         fasticc::AppendDiagnosticLogVerbose(
                                             L"RAW_VIEWPORT_SATURATED",
                                             L"edge=" + std::to_wstring(request.maximumEdge) +
                                             L" delivered=" + std::to_wstring(std::max(image->width, image->height)) +
-                                            L" reusable=" + std::to_wstring(reusable ? 1 : 0) +
+                                            L" reusable=" + std::to_wstring(rawPreviewReusable ? 1 : 0) +
                                             L" path=" + request.path);
                                     }
                                 }
+                                if (stored) TrimCacheLocked();
                                 if (stored && image && !request.sequenceProxy && !image->IsAnimated()) {
                                     const std::uint32_t sourceWidth =
                                         image->sourceWidth != 0u ? image->sourceWidth : image->width;
@@ -68977,7 +69041,7 @@ void RefreshUiFeedbackTicker() {
                                         (std::max)(sourceWidth, sourceHeight) >= 3840u;
                                     const bool ordinaryRaster = OrdinaryRasterViewportPolicy(request.path);
                                     const bool viewportPrepared =
-                                        !image->firstFrameOnly &&
+                                        rawPreviewReusable && !image->firstFrameOnly &&
                                         RasterReadyForViewport(image, request.fitViewportWidth, request.fitViewportHeight);
                                     const std::uint64_t readyTick = GetTickCount64();
                                     const std::uint64_t queuedElapsed =
@@ -69159,13 +69223,8 @@ void RefreshUiFeedbackTicker() {
             SameFileIdentity(currentIdentity, proxy.identity) &&
             RasterReadyForViewport(proxy.image, viewportWidth, viewportHeight)) {
             if (IsRawExtension(path) && proxy.image->fromRawPreview) {
-                const UINT sourceEdge = std::max(
-                    proxy.image->sourceWidth, proxy.image->sourceHeight);
-                const UINT requiredPreviewEdge = sourceEdge
-                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                    : kFastBrowsePreviewEdge;
                 if (!imageCache_.CanReuseRawPreview(
-                        cacheKey, proxy.identity, requiredPreviewEdge)) {
+                        cacheKey, proxy.identity, RequiredRawPreviewEdge(*proxy.image))) {
                     if (identityOut) *identityOut = {};
                     return nullptr;
                 }
@@ -69407,6 +69466,11 @@ void RefreshUiFeedbackTicker() {
                 HasExtension(candidate, {L".webp", L".tif", L".tiff"});
             bool firstFrameRequest = false;
             bool cachedSatisfies = false;
+            const bool rawViewportRequest = viewportRequest && IsRawExtension(candidate);
+            const auto candidateIdentity = rawViewportRequest
+                ? CachedFolderIdentity(candidate) : FileIdentityRecord{};
+            const auto companion = rawViewportRequest ? RawViewportJpegCompanionPath(candidate) : std::wstring{};
+            const auto companionKey = companion.empty() ? LogicalPathKey{} : LogicalCacheKey(companion);
             if (thumbnailRequest) {
                 cachedSatisfies =
                     LookupThumbnailImage(LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image != nullptr;
@@ -69416,15 +69480,12 @@ void RefreshUiFeedbackTicker() {
                 // it can technically cover the viewport at full resolution.
                 cachedSatisfies = GetCachedViewportImage(candidate) != nullptr ||
                     GetCachedAnimationBrowseImage(candidate) != nullptr;
-                if (!cachedSatisfies && IsRawExtension(candidate)) {
-                    cachedSatisfies = imageCache_.RawViewportSaturated(
-                        LogicalCacheKey(candidate), CachedFolderIdentity(candidate),
-                        epoch, requestedEdge);
-                    if (cachedSatisfies) {
-                        fasticc::AppendDiagnosticLogVerbose(L"RAW_VIEWPORT_SATURATED",
-                            L"event=skip-repeat edge=" + std::to_wstring(requestedEdge) +
-                            L" path=" + candidate);
-                    }
+                if (!cachedSatisfies && rawViewportRequest && imageCache_.RawViewportSaturated(
+                        LogicalCacheKey(candidate), candidateIdentity, epoch, requestedEdge, companionKey)) {
+                    fasticc::AppendDiagnosticLogVerbose(L"RAW_VIEWPORT_SATURATED",
+                        L"event=skip-repeat edge=" + std::to_wstring(requestedEdge) +
+                        L" path=" + candidate);
+                    continue;
                 }
                 if (firstFrameCapableRoute && !cachedSatisfies) {
                     const bool hasFirstFrame = GetCachedRasterFirstFrame(candidate) != nullptr;
@@ -69448,9 +69509,9 @@ void RefreshUiFeedbackTicker() {
                 request.firstFrameRequest = firstFrameRequest;
                 request.fitViewportWidth = fitViewportWidth;
                 request.fitViewportHeight = fitViewportHeight;
-                request.viewportSourcePath = RawViewportJpegCompanionPath(candidate);
+                request.viewportSourcePath = companion;
                 if (!request.viewportSourcePath.empty()) {
-                    request.viewportSourceKey = LogicalCacheKey(request.viewportSourcePath);
+                    request.viewportSourceKey = companionKey;
                     fasticc::AppendDiagnosticLogVerbose(
                         L"VIEWPORT_PROXY_PLAN",
                         L"source=sibling_jpeg raw=" + candidate +
@@ -69465,7 +69526,7 @@ void RefreshUiFeedbackTicker() {
                 std::move(request),
                 cachedSatisfies,
                 nowTick,
-                maximumPendingPrefetch);
+                maximumPendingPrefetch, false, rawViewportRequest ? &candidateIdentity : nullptr);
             if (queued && viewportRequest) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"VIEWPORT_PREFETCH_QUEUED",
@@ -69505,9 +69566,11 @@ void RefreshUiFeedbackTicker() {
             const UINT remaining = static_cast<UINT>(
                 std::max<ULONGLONG>(1u, kBrowseExpandedPrefetchSettleMs - quietElapsed));
             KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+            browseExpandedPrefetchDeferredByForeground_ = false;
             SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, remaining, nullptr);
         } else if (settled) {
             KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+            browseExpandedPrefetchDeferredByForeground_ = false;
         }
         const auto horizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(
             memory.ullTotalPhys, memory.ullAvailPhys, settled);
@@ -70723,6 +70786,7 @@ private:
     bool navigationVisualAckPending_ = false;
     bool navigationTargetVisualAckPending_ = false;
     bool navigationTapSettlePending_ = false;
+    bool browseExpandedPrefetchDeferredByForeground_ = false;
     bool previewSurfaceRasterHandoffPending_ = false;
     bool retirePreviewSurfaceAfterRasterPaint_ = false;
     std::uint64_t navigationFeedbackMissSerial_ = 0u;

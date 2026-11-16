@@ -358,12 +358,7 @@ An embedded PSD/PSB preview can finish first paint and the one-shot post-paint
 housekeeping while a browse key is still held. Ordinary key release resumes
 settled quality and neighbour warming only after the exact current source and
 presentation serial have completed EndDraw and housekeeping, with no current
-foreground decode, cooperative presentation or prefetch handoff. Earlier key
-release leaves continuation to the existing post-paint message; rapid discrete
-taps retain their existing 95 ms settle timer. Focus-loss cleanup that consumes
-WM_KEYUP uses the same current-target gate to resume quality only, without
-background neighbour/GPU warming. No new generation, timer or worker owner is
-created.
+foreground decode, cooperative presentation or prefetch handoff. earlier key release leaves continuation to the existing post-paint message; rapid discrete taps retain their existing 95 ms settle timer. If that 95 ms settle timer expires with the held key already physically released (e.g. a lost second `WM_KEYUP` while the window remains active), the timer clears the held-key state and completes the discrete settle pass immediately instead of deferring back to itself. Focus-loss cleanup that consumes `WM_KEYUP` or cancels the active discrete-tap settle timer uses the same current-target gate to resume quality only, without background neighbour/GPU warming. If the 180 ms expanded-prefetch settle timer expires while current-target foreground decoding, cooperative presentation or stable full-resolution commit is still running, expanded prefetch and GPU hot-ring warming are deferred and resumed once that foreground work completes on the same settled target. No new generation, timer or worker owner is created.
 Proxy edit/export operations retain their existing authoritative-source upgrade
 requirements. Exact-path first-frame cache hits may show the retained proxy before
 its Fit upgrade; source identity must still match the folder snapshot.
@@ -1168,6 +1163,14 @@ Prefetch in-flight ownership lasts through cache admission before notifying
 the UI. The existing held-key settle timer preserves a physically pressed key
 and recovers a missing release through the same owner end-of-hold transition.
 
+When RAW viewport prefetch yields a preview that cannot satisfy viewport
+coverage or RAW reuse, `ImageCacheRuntime` stops speculative retries for that
+file identity, prefetch epoch, attempted companion route, and requested edge.
+Both queue admission and worker start check this state under the cache mutex.
+The marker can release idle Native work from waiting on a terminal neighbor.
+Foreground navigation, GPU warming, and display reuse still require their
+existing pixel, identity, quality, and provenance checks.
+
 ## 8. ResourceLease and handles
 
 IPC surface transport uses explicit `ResourceId`/`LeaseId`, descriptor and transferred handle. Rules:
@@ -1403,9 +1406,19 @@ execution callback and source path by value. Decoder source-identity checks and
 caller cancellation precede result delivery; native PSD generation/session
 checks remain the only admission to preview state. The callback has no ViewerApp
 capture and owns no UI, session, history, save, or generation state.
+The initial open runs at below-normal thread priority. Once parsing delivers
+the layer list, the child can reveal a retained frame and accept close while
+the exact preview finishes. The editor guards document mutations and save
+until the preview terminal is admitted by the current session.
 The PSD host ready handler rejects an already accepted close even while the
 child HWND remains alive for its reverse animation. A queued ready notification
 cannot reveal or focus that closing workspace again.
+
+Folder viewport speculation and idle native promotion skip PSD/PSB files above
+128 MiB when the folder snapshot has their size. The selected file is still
+eligible for foreground work. The PSD embedded-thumbnail path reads the
+Image Resources thumbnail and leaves a miss to the existing composite decode
+route. Paper proof for PSD/PSB is prepared on explicit request.
 
 Render-to-raster uses the ordinary deferred editor-entry intent. The existing
 initial-path resolver pending state prevents old-frame housekeeping from

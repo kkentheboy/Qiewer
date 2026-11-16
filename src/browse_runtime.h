@@ -44,6 +44,24 @@ BrowseNavigationState AdvanceBrowseNavigation(
     std::uint64_t burstWindowMs = 180u,
     bool persistentVisualBurst = false) noexcept;
 
+enum class BrowseKeyHoldReleaseDisposition {
+    DeferToArmedTapSettleTimer,
+    RetireHeldFastNavigation,
+    SettleDiscreteNavigationNow,
+};
+
+// Single authority for how a key-hold release transitions into settling:
+// - Held fast navigation retires FastView and finalizes immediately.
+// - Discrete tap bursts stay deferred only while the caller is an actual
+//   WM_KEYUP before the short settle timer expires (`allowTapSettleTimerDeferral`).
+// - When the settle timer itself expires after a lost WM_KEYUP, the deadline has
+//   already elapsed, so discrete bursts must settle now instead of deferring to
+//   the timer that just fired.
+BrowseKeyHoldReleaseDisposition ResolveBrowseKeyHoldReleaseDisposition(
+    bool fastNavigation,
+    bool tapSettlePending,
+    bool allowTapSettleTimerDeferral) noexcept;
+
 // Start a new persistent ribbon motion epoch at phase zero. Callers should
 // use this when a new held-key epoch starts after release or a direction/mode
 // transition that is not part of the existing continuous motion.

@@ -217,9 +217,9 @@ struct RawPreviewAuthoritySlot {
 // Terminal best-effort RAW preview for only one file identity / epoch / quality.
 struct RawViewportSaturation {
     FileIdentityRecord identity{};
+    LogicalPathKey viewportSourceKey;
     std::uint64_t epoch = 0u;
     std::uint32_t requestedEdge = 0u;
-    std::uint32_t deliveredEdge = 0u;
 };
 
 inline bool MatchesGpuFramePayload(
@@ -778,23 +778,29 @@ public:
     void RecordRawViewportSaturation(
         const LogicalPathKey& path, const FileIdentityRecord& identity,
         std::uint64_t epoch, std::uint32_t requestedEdge,
-        std::uint32_t deliveredEdge) {
+        const LogicalPathKey& viewportSourceKey = {}) {
         if (path.empty() || !identity.valid || requestedEdge == 0u) return;
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (epoch != prefetchEpoch_.load(std::memory_order_acquire)) return;
-        rawViewportSaturations_[path] = {identity, epoch, requestedEdge, deliveredEdge};
+        const auto found = rawViewportSaturations_.find(path);
+        if (found != rawViewportSaturations_.end() &&
+            found->second.epoch == epoch &&
+            SameFileIdentity(found->second.identity, identity) &&
+            found->second.viewportSourceKey == viewportSourceKey &&
+            found->second.requestedEdge >= requestedEdge) {
+            return;
+        }
+        rawViewportSaturations_[path] = {identity, viewportSourceKey, epoch, requestedEdge};
     }
 
     bool RawViewportSaturated(
         const LogicalPathKey& path, const FileIdentityRecord& identity,
-        std::uint64_t epoch, std::uint32_t requestedEdge) const {
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        const LogicalPathKey& viewportSourceKey = {}) const {
         if (!identity.valid || requestedEdge == 0u) return false;
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        const auto found = rawViewportSaturations_.find(path);
-        return found != rawViewportSaturations_.end() &&
-            found->second.epoch == epoch &&
-            found->second.requestedEdge >= requestedEdge &&
-            SameFileIdentity(found->second.identity, identity);
+        return RawViewportSaturatedLocked(
+            path, identity, epoch, requestedEdge, viewportSourceKey);
     }
 
     FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
@@ -961,7 +967,10 @@ public:
         // A worker can still unwind after this point, but it cannot commit an
         // old payload after the owner has retired the epoch.
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        return prefetchEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        const std::uint64_t next =
+            prefetchEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        rawViewportSaturations_.clear();
+        return next;
     }
     void NotifyPrefetchWorkers() noexcept { prefetchCondition_.notify_all(); }
     bool TakePrefetchUiServiceRetryNeeded() noexcept {
@@ -1431,9 +1440,19 @@ public:
         bool cachedSatisfies,
         std::uint64_t nowTick,
         std::size_t maximumPending,
-        bool removeAnyEpoch = false) {
+        bool removeAnyEpoch = false,
+        const FileIdentityRecord* rawViewportIdentity = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) || cachedSatisfies) {
+            return false;
+        }
+        const bool rawViewportRequest = rawViewportIdentity &&
+            rawViewportIdentity->valid && !request.sequenceProxy &&
+            !request.parallelThumbnail && !request.firstFrameRequest &&
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+        if (rawViewportRequest && RawViewportSaturatedLocked(
+                request.key, *rawViewportIdentity, request.epoch,
+                request.maximumEdge, request.viewportSourceKey)) {
             return false;
         }
         if (request.sequenceProxy && sequenceFailedPaths_.find(request.key) != sequenceFailedPaths_.end()) return false;
@@ -1545,10 +1564,21 @@ public:
         return true;
     }
 
-    bool TryBeginPrefetch(const PrefetchRequest& request) {
+    bool TryBeginPrefetch(
+        const PrefetchRequest& request,
+        const FileIdentityRecord* rawViewportIdentity = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
             prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
+        const bool rawViewportRequest = rawViewportIdentity &&
+            rawViewportIdentity->valid && !request.sequenceProxy &&
+            !request.parallelThumbnail && !request.firstFrameRequest &&
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+        if (rawViewportRequest && RawViewportSaturatedLocked(
+                request.key, *rawViewportIdentity, request.epoch,
+                request.maximumEdge, request.viewportSourceKey)) {
+            return false;
+        }
         prefetchInFlight_[request.key] = PrefetchInFlightState{
             request.epoch,
             request.maximumEdge,
@@ -1687,6 +1717,24 @@ public:
 
 
 private:
+    // The caller must hold cacheMutex_; queue admission and worker start both
+    // recheck this predicate under the same authority as marker publication.
+    bool RawViewportSaturatedLocked(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        const LogicalPathKey& viewportSourceKey) const {
+        if (path.empty() || !identity.valid || requestedEdge == 0u ||
+            epoch != prefetchEpoch_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const auto found = rawViewportSaturations_.find(path);
+        return found != rawViewportSaturations_.end() &&
+            found->second.epoch == epoch &&
+            found->second.requestedEdge >= requestedEdge &&
+            found->second.viewportSourceKey == viewportSourceKey &&
+            SameFileIdentity(found->second.identity, identity);
+    }
+
     // The caller must hold ThumbnailSyncLease. The synchronized presentation
     // projections remain owned here; the lease only permits the thumbnail
     // owner to consult them atomically with its own map operation.
