@@ -464,6 +464,8 @@ bool runPsdQuickEditUiHistoryRegression() {
         options.deferShowUntilReady = true;
         session.workspace = qiewer::psdedit::Open(options);
         if (!session.workspace) throw std::runtime_error("PSD workspace Open failed");
+        if (hasVisibleStyle(session.workspace))
+            throw std::runtime_error("PSD workspace was revealed before early OPEN_READY");
 
         HWND layerList = nullptr;
         HWND textEdit = nullptr;
@@ -923,6 +925,8 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
 
         session.workspace = qiewer::psdedit::Open(options);
         if (!session.workspace) throw std::runtime_error("PSD workspace Open failed");
+        if (hasVisibleStyle(session.workspace))
+            throw std::runtime_error("PSD workspace was revealed before early OPEN_READY");
 
         constexpr int kInfoLabelId = 1007;
         constexpr int kLayerSearchEditId = 1201;
@@ -966,7 +970,8 @@ bool runPsdQuickEditInitialPreviewPendingRegression() {
         if (!openReady || !parentState.readyOk.load())
             throw std::runtime_error("PSD workspace did not reach early OPEN_READY reveal state");
 
-        if (!IsWindowVisible(session.workspace))
+        if (!hasVisibleStyle(session.workspace) ||
+            (IsWindowVisible(session.parent) && !IsWindowVisible(session.workspace)))
             throw std::runtime_error("PSD workspace was not revealed on early OPEN_READY");
         if (IsWindowEnabled(layerList) || IsWindowEnabled(moreCommands) ||
             IsWindowEnabled(toolSelectMove) || IsWindowEnabled(toolText) ||
