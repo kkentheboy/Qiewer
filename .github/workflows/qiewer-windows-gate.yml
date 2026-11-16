@@ -26,7 +26,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           # Explicit Git verification below enforces clean sources while preserving PR build artifacts.
-          clean: false
+          # PR needs its ignored build cache; main and manual runs keep the
+          # original checkout clean behavior before their full build.
+          clean: ${{ github.event_name != 'pull_request' }}
           fetch-depth: 1
 
       - name: Clean and verify checkout
