@@ -164,8 +164,20 @@ jobs:
           $compiler = (Get-Command cl.exe -ErrorAction Stop).Source
           $cmakeExe = (Get-Command cmake.exe -ErrorAction Stop).Source
           $builder = if ($ninja) { "$($ninja.Source):$(ninja --version)" } else { (Get-Command nmake.exe -ErrorAction Stop).Source }
+          # The SDK DLL is freshly linked each run: its binary hash may change
+          # without a change to the pinned source. Check the staged DLL against
+          # its manifest, but fingerprint the tracked vendor inputs for reuse.
           $restoreManifest = Join-Path $PWD '_deps\restore-sdk-runtime\restore_runtime_manifest.txt'
-          $restoreSha = (Get-FileHash -LiteralPath $restoreManifest -Algorithm SHA256).Hash
+          $manifestText = Get-Content -LiteralPath $restoreManifest -Raw
+          $manifestHash = [regex]::Match($manifestText, '(?m)^restore_sdk_sha256=([0-9a-f]{64})\r?$')
+          if (-not $manifestHash.Success) { throw 'Restore runtime manifest lacks SHA256' }
+          $runtimeDll = Join-Path $PWD '_deps\restore-sdk-runtime\restore_sdk.dll'
+          $runtimeHash = (Get-FileHash -LiteralPath $runtimeDll -Algorithm SHA256).Hash
+          if ($runtimeHash -ne $manifestHash.Groups[1].Value) {
+            throw 'Restore SDK DLL digest differs from staged manifest'
+          }
+          $vendorInputs = @(git ls-files -s -- 'third_party/restore_sdk' 'third_party/xtl-0.8.0' 'third_party/xtensor-0.26.0')
+          if ($LASTEXITCODE -ne 0 -or $vendorInputs.Count -eq 0) { throw 'Restore SDK vendor fingerprint failed' }
           $inputs = @(
             'qiewer-windows-gate-pr-cache-v1',
             "event=$env:GITHUB_EVENT_NAME",
@@ -182,7 +194,8 @@ jobs:
             "include=$env:INCLUDE",
             "lib=$env:LIB",
             'configuration=Release;BUILD_TESTING=ON;FASTICC_FETCH_LIBJPEG_TURBO=OFF;QIEWER_FETCH_LIBRAW=OFF;QIEWER_FETCH_TINYEXR=OFF',
-            "restore_manifest_sha=$restoreSha",
+            'restore_sdk_authority=f890af16dae6cee008c23e730e57a4d709ec0b2b;abi=1.1',
+            ($vendorInputs -join "`n"),
             ($interfaces -join "`n"),
             ($recipes -join "`n")
           ) -join "`n"
@@ -194,8 +207,12 @@ jobs:
             $sha256.Dispose()
           }
           "QIEWER_BUILD_CACHE_KEY=$cacheKey" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "QIEWER_BUILD_CACHE_KEY_PREFIX=$($cacheKey.Substring(0, 12))"
           $marker = Join-Path $PWD 'build\.qiewer-gate-cache-key'
           $savedKey = if (Test-Path -LiteralPath $marker) { (Get-Content -LiteralPath $marker -Raw).Trim() } else { '' }
+          if ($savedKey) {
+            Write-Host "QIEWER_PREVIOUS_CACHE_KEY_PREFIX=$($savedKey.Substring(0, [math]::Min(12, $savedKey.Length)))"
+          }
           $reuse = ($env:GITHUB_EVENT_NAME -eq 'pull_request') -and
             ($savedKey -ceq $cacheKey) -and
             (Test-Path -LiteralPath 'build\CMakeCache.txt')
