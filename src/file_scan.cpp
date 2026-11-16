@@ -1618,7 +1618,10 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     }
     if (search == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) result.scanSucceeded = true;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) {
+            result.scanSucceeded = true;
+            result.directoryEnumerationComplete = true;
+        }
         else result.errorCode = static_cast<std::uint32_t>(error);
         return result;
     }
@@ -1663,6 +1666,7 @@ FolderScanSnapshot ScanImageFolderNavigationList(
         result.fingerprints.clear();
         return result;
     }
+    result.directoryEnumerationComplete = !result.truncated;
 
     std::unordered_set<LogicalPathKey> rasterStems;
     std::unordered_set<LogicalPathKey> rawStems;
@@ -1705,6 +1709,7 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return MakeLogicalPathKey(item, capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
         })) {
         result.files.push_back(path.wstring());
+        result.currentPathInjected = true;
     }
 
     // The provisional pass must never enter Explorer COM/property handlers. For
@@ -1729,6 +1734,7 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     for (std::size_t index = 0; index < result.files.size(); ++index) {
         if (MakeLogicalPathKey(result.files[index], capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy)) {
             result.currentIndex = index;
+            if (result.currentPathInjected) result.injectedCurrentIndex = index;
             break;
         }
     }
@@ -1794,6 +1800,7 @@ FolderScanSnapshot ScanImageFolder(
         // erase the current browser state because of a transient filesystem error.
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) {
             result.scanSucceeded = true;
+            result.directoryEnumerationComplete = true;
         } else {
             result.errorCode = static_cast<std::uint32_t>(error);
         }
@@ -1846,6 +1853,7 @@ FolderScanSnapshot ScanImageFolder(
         result.fingerprints.clear();
         return result;
     }
+    result.directoryEnumerationComplete = !result.truncated;
 
     if (shouldCancel && shouldCancel()) {
         result.cancelled = true;
@@ -1927,6 +1935,7 @@ FolderScanSnapshot ScanImageFolder(
             return MakeLogicalPathKey(item, capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
         })) {
         result.files.push_back(path.wstring());
+        result.currentPathInjected = true;
     }
 
     if (shouldCancel && shouldCancel()) {
@@ -1979,6 +1988,7 @@ FolderScanSnapshot ScanImageFolder(
     for (std::size_t index = 0; index < result.files.size(); ++index) {
         if (MakeLogicalPathKey(result.files[index], capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy)) {
             result.currentIndex = index;
+            if (result.currentPathInjected) result.injectedCurrentIndex = index;
             break;
         }
     }

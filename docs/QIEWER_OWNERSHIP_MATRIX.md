@@ -163,12 +163,16 @@ Explorer order clarification:
 
 RAW/JPEG browse-group membership, physical-index mapping and representatives are
 rebuildable FolderBrowseRuntime projections of the complete directory list.
-The list can come from a committed full scan or that scan plus a current Split
-publication, save, delete or restore with known paths and identities and
-unchanged RAW companion stems. ViewerApp
-adapts that projection to existing navigation and bounded Explorer order; it does
-not own a second directory list. Pending/provisional/truncated or expanded unknown
-inputs invalidate eligibility until complete scan evidence is committed again.
+The list can come from a committed full scan, a complete non-truncated
+large-folder navigation enumeration (with any injected missing current path
+excluded from pairing so deleted entries cannot form a group), or that scan
+plus a current Split publication, save, delete or restore with known paths and
+identities and unchanged RAW companion stems. ViewerApp adapts that projection
+to existing navigation and bounded Explorer order; it does not own a second
+directory list. Navigation enumeration alone never sets
+`CompleteFolderProjectionPolicy()` or fabricates `FileIdentityRecord`
+fingerprints; partial/provisional, truncated or expanded unknown inputs
+invalidate eligibility until complete scan evidence is committed again.
 Settings persistence owns grouping enablement (default on, migrated through the
 existing defaults revision). FolderBrowseRuntime owns paired-member choice:
 JPG by default, or RAW after an accepted format-button switch. Its

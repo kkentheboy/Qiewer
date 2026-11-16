@@ -37786,7 +37786,17 @@ void RefreshUiFeedbackTicker() {
             ? result->snapshot.requestedPath : files_[currentIndex_];
         files_ = std::move(result->snapshot.files);
         RebuildNavigationIndex();
-        folderBrowse_.ClearRawJpegGroupProjection();
+        if (settings_.rawJpegGroupBrowse) {
+            folderBrowse_.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+                files_,
+                result->snapshot.pathCasePolicy,
+                result->snapshot.directoryEnumerationComplete,
+                result->snapshot.truncated,
+                result->snapshot.injectedCurrentIndex);
+        } else {
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.SetNavigationEnumerationTruncated(result->snapshot.truncated);
+        }
         photoAssets_ = std::move(result->snapshot.assets);
         sequenceSession_.ResetCandidateFlags(files_.size());
         InvalidateNormalThumbnailBrowserCandidateCache();
@@ -37803,7 +37813,13 @@ void RefreshUiFeedbackTicker() {
         if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
 
         if (HasPendingNavigationSteps()) {
-            ProcessPendingNavigationIntent();
+            if (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable() &&
+                (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
+                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
+                ArmExplorerOrderNavigationGraceTimer();
+            } else {
+                ProcessPendingNavigationIntent();
+            }
         } else {
             QueueAdjacentPrefetch();
         }
@@ -38154,10 +38170,12 @@ void RefreshUiFeedbackTicker() {
         RebuildNavigationIndex();
         if (settings_.rawJpegGroupBrowse) {
             folderBrowse_.RebuildRawJpegGroupProjection(files_, result->snapshot.pathCasePolicy,
-                result->snapshot.scanSucceeded, false, result->snapshot.truncated);
+                result->snapshot.scanSucceeded, false, result->snapshot.truncated,
+                result->snapshot.injectedCurrentIndex);
         } else {
             folderBrowse_.ClearRawJpegGroupProjection();
         }
+        folderBrowse_.SetNavigationEnumerationTruncated(folderIndexTruncated);
         InvalidateNormalThumbnailBrowserCandidateCache();
         PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
@@ -44429,8 +44447,13 @@ void RefreshUiFeedbackTicker() {
         const bool reconcilePending = folderBrowse_.IsLiveFolderReconcile() &&
             (folderBrowse_.FolderScanPending() || (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable()));
         const bool useLocalReconcile = reconcilePending && !folderBrowse_.OrderWindow().usable();
+        const bool needsGroupProjectionForNavigation =
+            settings_.rawJpegGroupBrowse &&
+            !folderBrowse_.RawJpegGroupProjectionUsable() &&
+            !folderBrowse_.NavigationEnumerationTruncated() &&
+            !folderBrowse_.OrderWindow().usable();
         if (!useLocalReconcile &&
-            (files_.size() <= 1 || (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable())) &&
+            (files_.size() <= 1 || needsGroupProjectionForNavigation) &&
             InitialFolderScanOutstanding() && !shuttingDown_.load()) {
             // During startup the browse list is intentionally seeded with only
             // the requested file.  Never drop the first navigation merely

@@ -227,7 +227,16 @@ that projection using the current setting (including the legacy companion
 projection when the flag is OFF). It does not replace or change the
 SequenceSession frame catalog/content.
 In this grouped view, current-member operations use its full-scan identity only;
-the existing old-mode paired confirmation and source-version review remain.
+the existing old-mode paired confirmation and source-version review remain. For
+large folders (>512 entries), a complete non-truncated
+`ScanImageFolderNavigationList` result builds the browse-only RAW/JPEG group
+projection immediately (excluding any injected missing current path) so
+navigation does not block behind full `QueryFileIdentity` scanning, while
+`CompleteFolderProjectionPolicy()` and deletion/write identity gates continue to
+wait for the authoritative full scan. `ResolvePreferredRawJpegPath` narrows its
+initial lookup to same-stem directory entries via `FindFirstFileExW` while
+preserving exact `PathCasePolicy` stem matching and multi-RAW/multi-JPEG
+ambiguity rules.
 
 Opt-in `QIEWER_PROFILE_UI_RESOURCES` plus verbose UI timings observe brush acquisition, metadata HUD, Toast and the
 shared Lucide draw call. These diagnostic scopes are absent when verbose logging

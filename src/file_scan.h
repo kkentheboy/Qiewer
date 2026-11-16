@@ -56,6 +56,9 @@ struct FolderScanSnapshot {
     bool scanSucceeded = false;
     bool cancelled = false;
     bool truncated = false;
+    bool directoryEnumerationComplete = false;
+    bool currentPathInjected = false;
+    std::size_t injectedCurrentIndex = (std::numeric_limits<std::size_t>::max)();
     std::uint32_t errorCode = 0u;
     std::vector<std::wstring> files;
     // One byte per files[] entry. Computed during the background folder scan so

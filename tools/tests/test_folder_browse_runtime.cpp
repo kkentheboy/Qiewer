@@ -1214,6 +1214,101 @@ int main(){
     runtime.SetClosing(true);
     Check(!runtime.CanCommitScan(scan), "closing must invalidate scan commit");
     Check(!runtime.CanCommitInitialPath(initial), "closing must invalidate initial-path commit");
+
+    // Large-folder navigation enumeration (>512 files) builds usable browse-only
+    // RAW/JPEG groups without fabricating identities, while excluding an
+    // injected missing currentPath from manufacturing a fake 1-to-1 pair.
+    {
+        fasticc::FolderBrowseRuntime enumGroupRuntime;
+        const std::vector<std::wstring> enumPaths{
+            L"C:\\qiewer-enum\\001.jpg",   // 0: pair with 1
+            L"C:\\qiewer-enum\\001.arw",   // 1
+            L"C:\\qiewer-enum\\002.arw",   // 2: existing RAW on disk
+            L"C:\\qiewer-enum\\002.jpg",   // 3: injected missing currentPath
+        };
+        enumGroupRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            enumPaths, fasticc::PathCasePolicy::Insensitive, true, false, 3u);
+        Check(enumGroupRuntime.RawJpegGroupProjectionUsable() &&
+            !enumGroupRuntime.NavigationEnumerationTruncated() &&
+            enumGroupRuntime.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown,
+            "complete non-truncated enumeration builds browse-only group projection without full projection policy");
+        Check(enumGroupRuntime.OtherMember(0u) == std::optional<std::size_t>(1u) &&
+            !enumGroupRuntime.OtherMember(2u) &&
+            !enumGroupRuntime.OtherMember(3u),
+            "injected missing currentPath cannot pair with an existing RAW on disk");
+        Check(enumGroupRuntime.ResolveGroupStep(3u, 1) == std::optional<std::size_t>(0u) &&
+            enumGroupRuntime.ResolveGroupStep(2u, 1) == std::optional<std::size_t>(3u),
+            "injected missing singleton still participates in group navigation order");
+
+        enumGroupRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            enumPaths, fasticc::PathCasePolicy::Insensitive, false, true);
+        Check(!enumGroupRuntime.RawJpegGroupProjectionUsable() &&
+            enumGroupRuntime.NavigationEnumerationTruncated(),
+            "truncated enumeration stays ungrouped and marks truncation");
+
+        const auto largeDir = fixture.parent_path() / L"b1-large-nav-enum";
+        std::filesystem::remove_all(largeDir, fixtureEc);
+        std::filesystem::create_directories(largeDir);
+        for (int i = 0; i < 550; ++i) {
+            std::ofstream(largeDir / (L"img_" + std::to_wstring(1000 + i) + L".jpg")) << "jpg";
+        }
+        const auto pairJpg = largeDir / L"pair_stem.jpg";
+        const auto pairRaw = largeDir / L"pair_stem.arw";
+        const auto orphanRaw = largeDir / L"missing_pair.arw";
+        const auto missingJpg = largeDir / L"missing_pair.jpg";
+        const auto multiDotJpg = largeDir / L"a.b.jpg";
+        const auto multiDotRaw = largeDir / L"a.b.cr3";
+        const auto multiDotExtraJpg = largeDir / L"a.b.c.jpg";
+        const auto multiDotExtraRaw = largeDir / L"a.b.c.arw";
+        const auto multiJpgA = largeDir / L"dup.jpg";
+        const auto multiJpgB = largeDir / L"dup.jpeg";
+        const auto multiJpgRaw = largeDir / L"dup.arw";
+        for (const auto& file : {pairJpg, pairRaw, orphanRaw, multiDotJpg, multiDotRaw,
+                multiDotExtraJpg, multiDotExtraRaw, multiJpgA, multiJpgB, multiJpgRaw}) {
+            std::ofstream(file) << "data";
+        }
+
+        const auto largeNav = fasticc::ScanImageFolderNavigationList(
+            pairJpg.wstring(), false, fasticc::BrowseSortMode::FollowExplorer);
+        Check(largeNav.scanSucceeded && largeNav.directoryEnumerationComplete &&
+            !largeNav.truncated && !largeNav.currentPathInjected &&
+            largeNav.injectedCurrentIndex == (std::numeric_limits<std::size_t>::max)() &&
+            largeNav.files.size() >= 560u,
+            "large folder navigation scan completes enumeration without truncation");
+        fasticc::FolderBrowseRuntime largeRuntime;
+        largeRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            largeNav.files, largeNav.pathCasePolicy, largeNav.directoryEnumerationComplete,
+            largeNav.truncated, largeNav.injectedCurrentIndex);
+        Check(largeRuntime.RawJpegGroupProjectionUsable(),
+            "large folder navigation enumeration builds usable group projection");
+
+        const auto injectedNav = fasticc::ScanImageFolderNavigationList(
+            missingJpg.wstring(), false, fasticc::BrowseSortMode::FollowExplorer);
+        Check(injectedNav.scanSucceeded && injectedNav.directoryEnumerationComplete &&
+            injectedNav.currentPathInjected &&
+            injectedNav.injectedCurrentIndex < injectedNav.files.size(),
+            "navigation scan records injected index when currentPath is absent from disk");
+        largeRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            injectedNav.files, injectedNav.pathCasePolicy, injectedNav.directoryEnumerationComplete,
+            injectedNav.truncated, injectedNav.injectedCurrentIndex);
+        Check(!largeRuntime.OtherMember(injectedNav.injectedCurrentIndex),
+            "injected missing file from disk scan cannot form a fake RAW/JPG pair");
+
+        const auto largePolicy = fasticc::QueryFolderPathCasePolicy(largeDir.wstring());
+        if (largePolicy != fasticc::PathCasePolicy::Unknown) {
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiDotJpg.wstring(), true) == multiDotRaw.wstring(),
+                "targeted stem lookup resolves multi-dot stem to exact RAW companion");
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiDotExtraRaw.wstring(), false) == multiDotExtraJpg.wstring(),
+                "targeted stem lookup resolves longer dotted stem separately");
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiJpgRaw.wstring(), false) == multiJpgRaw.wstring(),
+                "targeted stem lookup preserves multi-JPEG ambiguity");
+        }
+        std::filesystem::remove_all(largeDir, fixtureEc);
+    }
+
     std::cout << "PASS: folder browse runtime\n";
     return 0;
 }

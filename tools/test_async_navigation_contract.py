@@ -335,6 +335,59 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
     finally:
         close(proc, hwnd)
 
+    # 5. Large folder (>512 images) with rawJpegGroupBrowse=1 must become navigable
+    # immediately after HandleFolderNavigationReady without blocking on full identity scan.
+    large_dir = run_root / 'large_folder_600'
+    if large_dir.exists():
+        shutil.rmtree(large_dir, ignore_errors=True)
+    large_dir.mkdir(parents=True, exist_ok=True)
+    tiny_jpeg = _build_jpeg_bytes(32, 24)
+    for idx in range(600):
+        (large_dir / f'{idx:04d}.jpg').write_bytes(tiny_jpeg)
+    large_case = run_root / 'large_folder_case'
+    if large_case.exists():
+        shutil.rmtree(large_case, ignore_errors=True)
+    (large_case / 'Logs').mkdir(parents=True, exist_ok=True)
+    (large_case / 'settings.ini').write_text(
+        '[General]\nRawJpegGroupBrowse=1\n[Session]\nopenlastonstartup=0\n'
+        '[viewing]\nautofit=1\nthumbnailsidebarexpanded=0\n',
+        encoding='utf-8',
+    )
+    large_env = os.environ.copy()
+    large_env['QIEWER_CONTROLLED_GUI_TEST_ROOT'] = str(large_case)
+    large_env['QIEWER_VERBOSE_DIAGNOSTICS'] = '1'
+    large_proc = subprocess.Popen([str(exe_path), str(large_dir / '0000.jpg')], env=large_env)
+    large_hwnd = None
+    large_deadline = time.monotonic() + 10.0
+    while time.monotonic() < large_deadline:
+        large_hwnd = find_window(large_proc.pid)
+        if large_hwnd:
+            break
+        time.sleep(0.05)
+    if not large_hwnd:
+        large_proc.kill()
+        raise AssertionError('large_folder_600: Qiewer window did not appear')
+    large_log = large_case / 'Logs' / 'Qiewer.log'
+    try:
+        _wait_for_log(large_log, 0, lambda s: '[BROWSE_VIEW_PAINT]' in s and '0000.jpg' in s, timeout=8.0)
+        _wait_for_log(large_log, 0, lambda s: '[STARTUP]' in s, timeout=8.0)
+        idx_before_nav = len(_read_lines(large_log))
+        assert user32.PostMessageW(large_hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(large_hwnd, WM_KEYUP, VK_DOWN, 0)
+        _wait_for_log(
+            large_log, idx_before_nav,
+            lambda s: '[NAV_INPUT_ACK]' in s and '0001.jpg' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(
+            large_log, idx_before_nav,
+            lambda s: '[BROWSE_VIEW_PAINT]' in s and '0001.jpg' in s,
+            timeout=6.0,
+        )
+    finally:
+        close(large_proc, large_hwnd)
+        shutil.rmtree(large_dir, ignore_errors=True)
+
 
 def _maybe_run_behavior_cli() -> None:
     parser = argparse.ArgumentParser(add_help=False)
@@ -1740,6 +1793,28 @@ browse_nav_tests = (root / 'tools' / 'tests' / 'test_browse_navigation_state.cpp
 need('ResolveBrowseKeyHoldReleaseDisposition(false, true, false)' in browse_nav_tests and
      'BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow' in browse_nav_tests,
      'browse navigation unit tests do not cover missed WM_KEYUP settle timer disposition')
+
+nav_ready_start = main.find('void HandleFolderNavigationReady(')
+nav_ready_end = main.find('void HandleFolderScanTerminal(', nav_ready_start)
+if nav_ready_start < 0 or nav_ready_end < 0:
+    failures.append('HandleFolderNavigationReady missing for large-folder navigation contract')
+else:
+    nav_ready = main[nav_ready_start:nav_ready_end]
+    need('RebuildRawJpegGroupProjectionForNavigationEnumeration(' in nav_ready and
+         'SetCompleteFolderProjection(' not in nav_ready and
+         'ArmExplorerOrderNavigationGraceTimer()' in nav_ready,
+         'large-folder navigation list must build browse-only group projection without forging complete identity policy or bypassing Explorer grace wait')
+
+navigate_start = main.find('void Navigate(int direction)')
+navigate_end = main.find('struct CmykProofRequest', navigate_start)
+if navigate_start < 0 or navigate_end < 0:
+    failures.append('Navigate missing for large-folder navigation contract')
+else:
+    navigate_body = main[navigate_start:navigate_end]
+    need('!folderBrowse_.RawJpegGroupProjectionUsable()' in navigate_body and
+         '!folderBrowse_.NavigationEnumerationTruncated()' in navigate_body and
+         '!folderBrowse_.OrderWindow().usable()' in navigate_body,
+         'Navigate must not stay blocked on rawJpegGroupBrowse after complete/truncated large-folder enumeration or usable Explorer window')
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

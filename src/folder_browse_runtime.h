@@ -680,6 +680,7 @@ public:
         rawJpegGroupRawMembers_.clear();
         rawJpegGroupJpegMembers_.clear();
         rawJpegGroupProjectionUsable_ = false;
+        navigationEnumerationTruncated_ = false;
     }
 
     // The preference is process-shared when the application explicitly
@@ -710,16 +711,45 @@ public:
         if (rawIndex == invalidIndex || jpegIndex == invalidIndex) return std::nullopt;
         return rawJpegBrowsePreference_.PreferRaw() ? rawIndex : jpegIndex;
     }
+    void SetNavigationEnumerationTruncated(bool truncated) noexcept {
+        navigationEnumerationTruncated_ = truncated;
+    }
+    bool NavigationEnumerationTruncated() const noexcept {
+        return navigationEnumerationTruncated_;
+    }
     void RebuildRawJpegGroupProjection(
         const std::vector<std::wstring>& orderedPaths,
         PathCasePolicy casePolicy,
         bool scanComplete,
         bool provisional,
-        bool truncated) {
-        ClearRawJpegGroupProjection();
+        bool truncated,
+        std::size_t excludedIndex = (std::numeric_limits<std::size_t>::max)()) {
         // A provisional, cancelled/partial, or truncated source cannot prove
         // either the one-to-one cardinality or the first physical position.
-        if (!scanComplete || provisional || truncated) return;
+        RebuildRawJpegGroupProjectionInternal(
+            orderedPaths, casePolicy, scanComplete && !provisional && !truncated, excludedIndex);
+    }
+    // Complete, non-truncated directory filename enumeration can establish
+    // browse-only RAW/JPEG group membership before full identity verification
+    // finishes. Any injected missing current path is excluded from pairing so
+    // deleted entries cannot manufacture a one-to-one group.
+    void RebuildRawJpegGroupProjectionForNavigationEnumeration(
+        const std::vector<std::wstring>& orderedPaths,
+        PathCasePolicy casePolicy,
+        bool directoryEnumerationComplete,
+        bool truncated,
+        std::size_t excludedIndex = (std::numeric_limits<std::size_t>::max)()) {
+        RebuildRawJpegGroupProjectionInternal(
+            orderedPaths, casePolicy, directoryEnumerationComplete && !truncated, excludedIndex);
+        navigationEnumerationTruncated_ = truncated;
+    }
+    void RebuildRawJpegGroupProjectionInternal(
+        const std::vector<std::wstring>& orderedPaths,
+        PathCasePolicy casePolicy,
+        bool eligible,
+        std::size_t excludedIndex) {
+        ClearRawJpegGroupProjection();
+        if (!eligible) return;
 
         constexpr std::size_t invalidIndex = (std::numeric_limits<std::size_t>::max)();
         rawJpegGroupForFile_.assign(orderedPaths.size(), invalidIndex);
@@ -731,6 +761,7 @@ public:
         std::unordered_map<LogicalPathKey, CandidateBucket> candidates;
         if (casePolicy != PathCasePolicy::Unknown) {
             for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
+                if (index == excludedIndex) continue;
                 const std::wstring& path = orderedPaths[index];
                 const bool isRaw = IsRawExtension(path);
                 const bool isJpeg = HasExtension(path, {L".jpg", L".jpeg"});
@@ -819,27 +850,40 @@ public:
             if (requestedStem.empty()) return path;
 
             std::vector<std::wstring> candidates;
-            std::error_code enumerationError;
-            std::filesystem::directory_iterator iterator(directory, enumerationError);
-            if (enumerationError) return path;
-            const std::filesystem::directory_iterator end;
-            for (; iterator != end; iterator.increment(enumerationError)) {
-                if (isCancelled()) return path;
-                if (enumerationError) return path;
-                const auto& entry = *iterator;
-                std::error_code statusError;
-                if (!entry.is_regular_file(statusError)) {
-                    if (statusError) return path;
-                    continue;
+            const std::wstring pattern = (directory / (requested.stem().wstring() + L".*")).wstring();
+            WIN32_FIND_DATAW data{};
+            HANDLE search = FindFirstFileExW(
+                pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+                FIND_FIRST_EX_LARGE_FETCH);
+            if (search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+                search = FindFirstFileExW(
+                    pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+            }
+            if (search == INVALID_HANDLE_VALUE) {
+                return path;
+            }
+            struct FindHandleGuard {
+                HANDLE handle = INVALID_HANDLE_VALUE;
+                ~FindHandleGuard() {
+                    if (handle != INVALID_HANDLE_VALUE) FindClose(handle);
                 }
-                const std::wstring candidate = entry.path().wstring();
-                if (!IsRawExtension(candidate) && !HasExtension(candidate, {L".jpg", L".jpeg"})) continue;
+            } searchGuard{search};
+
+            bool enumerationFailed = false;
+            do {
+                if (isCancelled()) return path;
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+                const std::wstring_view fileName(data.cFileName);
+                if (!IsRawExtension(fileName) && !HasExtension(fileName, {L".jpg", L".jpeg"})) continue;
+                const std::wstring candidate = (directory / data.cFileName).wstring();
                 const auto candidatePath = std::filesystem::path(candidate);
                 const LogicalPathKey candidateStem = MakeLogicalPathKey(
                     (candidatePath.parent_path() / candidatePath.stem()).wstring(), capturedCwd, casePolicy);
                 if (candidateStem == requestedStem) candidates.push_back(candidate);
-            }
-            if (enumerationError || isCancelled() || candidates.empty()) return path;
+            } while (FindNextFileW(search, &data));
+            const DWORD enumerationError = GetLastError();
+            if (enumerationError != ERROR_NO_MORE_FILES) enumerationFailed = true;
+            if (enumerationFailed || isCancelled() || candidates.empty()) return path;
 
             FolderBrowseRuntime projection;
             projection.SetRawJpegPreferRaw(preferRaw);
@@ -1209,6 +1253,7 @@ private:
     std::vector<std::size_t> rawJpegGroupRawMembers_;
     std::vector<std::size_t> rawJpegGroupJpegMembers_;
     bool rawJpegGroupProjectionUsable_ = false;
+    bool navigationEnumerationTruncated_ = false;
     bool rawJpegGroupProjectionRefreshPending_ = false;
     RawJpegBrowsePreference rawJpegBrowsePreference_;
     const std::wstring capturedWorkingDirectory_ = FullPath(L".");
