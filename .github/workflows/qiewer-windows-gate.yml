@@ -175,7 +175,12 @@ jobs:
             const start = '<!-- QIEWER_BUILD_DIAGNOSTIC_START -->';
             const end = '<!-- QIEWER_BUILD_DIAGNOSTIC_END -->';
             const path = 'build/build-output.log';
-            const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : 'build-output.log missing';
+            // Windows PowerShell 5.1 Tee-Object writes UTF-16LE; legacy cmd output was UTF-8/ANSI.
+            const bytes = fs.existsSync(path) ? fs.readFileSync(path) : null;
+            const text = !bytes ? 'build-output.log missing'
+              : bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe
+                ? bytes.subarray(2).toString('utf16le')
+                : bytes.toString('utf8');
             const lines = text.split(/\r?\n/);
             const selected = new Set();
             const patterns = [
