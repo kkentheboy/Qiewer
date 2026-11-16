@@ -492,3 +492,10 @@ input conversion and consumes its premultiplied sRGB pixels, never monitor
 prepared output. Conversion to native RgbRaster removes premultiplication and
 retains alpha. It supplies merged source preview pixels only and cannot imply
 support for native text mutation in an unsupported document color mode.
+
+The temporary entry frame is a separate premultiplied sRGB presentation copy
+from the currently displayed file identity's working `srgbPixels` (never
+monitor-prepared `displayPixels`), capped at a 1536-pixel edge. The editor
+composites its premultiplied BGRA over the canvas checkerboard for display,
+matching the sRGB composite preview prepared from the opened document for
+editing and save workflows.

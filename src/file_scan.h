@@ -40,6 +40,12 @@ inline std::vector<std::wstring> PhotoAssetPathsForDisplay(
     return paths;
 }
 
+enum class FolderFingerprintSource : std::uint8_t {
+    Unverified = 0,
+    ExplorerOrder,
+    FullScan
+};
+
 struct FolderFileFingerprint {
     LogicalPathKey logicalPathKey;
     FileIdentityRecord identity;
@@ -47,6 +53,7 @@ struct FolderFileFingerprint {
     std::uint64_t fileSize = 0u;
     std::uint64_t modified = 0u;
     std::uint64_t created = 0u;
+    FolderFingerprintSource source = FolderFingerprintSource::Unverified;
 };
 
 struct FolderScanSnapshot {
@@ -56,6 +63,9 @@ struct FolderScanSnapshot {
     bool scanSucceeded = false;
     bool cancelled = false;
     bool truncated = false;
+    bool directoryEnumerationComplete = false;
+    bool currentPathInjected = false;
+    std::size_t injectedCurrentIndex = (std::numeric_limits<std::size_t>::max)();
     std::uint32_t errorCode = 0u;
     std::vector<std::wstring> files;
     // One byte per files[] entry. Computed during the background folder scan so

@@ -1161,7 +1161,9 @@ add_test(NAME QiewerPresentationOverlayLeaseTests COMMAND QiewerPresentationOver
 add_executable(QiewerViewerPipelineRuntimeTests
     tools/tests/test_viewer_pipeline_runtime.cpp
     src/viewer_pipeline_runtime.cpp
+    src/file_identity.cpp
     src/ui_async_gate.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerViewerPipelineRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerViewerPipelineRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

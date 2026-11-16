@@ -40,6 +40,14 @@ enum class ThumbnailSortMode : std::uint8_t {
 
 enum class ThumbnailOrientationFilter : std::uint8_t { Any = 0, Landscape, Portrait, Square };
 
+enum class FolderEnumerationState : std::uint8_t {
+    Pending = 0,
+    FilenameComplete,
+    MergeConflict,
+    Truncated,
+    IdentityVerified
+};
+
 struct ThumbnailFilterState {
     std::wstring filenameQuery;
     std::wstring extension;
@@ -150,7 +158,48 @@ public:
     }
     // ---- Scan authority / status ----
     std::uint64_t CurrentScanGeneration() const noexcept { return scanGeneration_.load(std::memory_order_acquire); }
-    std::uint64_t NextScanGeneration() noexcept { return scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u; }
+    std::uint64_t NextScanGeneration() noexcept {
+        const auto generation = scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        pendingScanKind_ = ScanKind::Ordinary;
+        ResetEnumerationState(generation);
+        return generation;
+    }
+    FolderEnumerationState CurrentEnumerationState() const noexcept {
+        return enumerationState_;
+    }
+    std::uint64_t CurrentEnumerationGeneration() const noexcept {
+        return enumerationGeneration_;
+    }
+    bool NavigationEnumerationTruncated() const noexcept {
+        return enumerationGeneration_ == scanGeneration_.load(std::memory_order_acquire) &&
+            enumerationState_ == FolderEnumerationState::Truncated;
+    }
+    void SetNavigationEnumerationTruncated(bool truncated) noexcept {
+        if (truncated) {
+            enumerationGeneration_ = scanGeneration_.load(std::memory_order_relaxed);
+            enumerationState_ = FolderEnumerationState::Truncated;
+        }
+    }
+    bool HasFullScanIdentityAuthority() const noexcept {
+        return enumerationGeneration_ == scanGeneration_.load(std::memory_order_acquire) &&
+            enumerationState_ == FolderEnumerationState::IdentityVerified;
+    }
+    bool HasNavigationEnumerationCommitted(std::uint64_t generation) const noexcept {
+        return enumerationGeneration_ == generation &&
+            (enumerationState_ == FolderEnumerationState::FilenameComplete ||
+             enumerationState_ == FolderEnumerationState::MergeConflict ||
+             enumerationState_ == FolderEnumerationState::IdentityVerified ||
+             enumerationState_ == FolderEnumerationState::Truncated);
+    }
+    void ResetEnumerationState(std::uint64_t generation) noexcept {
+        enumerationGeneration_ = generation;
+        enumerationState_ = FolderEnumerationState::Pending;
+    }
+    void CommitEnumerationState(std::uint64_t generation, FolderEnumerationState state) noexcept {
+        if (generation == 0u || generation != scanGeneration_.load(std::memory_order_acquire)) return;
+        enumerationGeneration_ = generation;
+        enumerationState_ = state;
+    }
     UiAsyncTicket BeginScanAuthority(std::wstring identity) { return scanGate_.Begin(std::move(identity)); }
     bool CanCommitScan(const UiAsyncTicket& ticket) const { return scanGate_.CanCommit(ticket); }
     template<class Deliver>
@@ -172,10 +221,14 @@ public:
     }
     std::uint64_t NextThumbnailScanGeneration() noexcept {
         const auto policy = CompleteFolderProjectionPolicy();
+        const auto previousState = CurrentEnumerationState();
         const auto generation = NextScanGeneration();
         // A picker request advances the shared worker ticket, while the
         // committed ordinary browse list and its membership stay in place.
+        // Preserve the prior ordinary enumeration state without letting a
+        // thumbnail scan upgrade it to IdentityVerified.
         SetCompleteFolderProjection(policy);
+        CommitEnumerationState(generation, previousState);
         return generation;
     }
     void SetLiveFolderReconcile(std::uint64_t generation) noexcept {
@@ -715,81 +768,33 @@ public:
         PathCasePolicy casePolicy,
         bool scanComplete,
         bool provisional,
-        bool truncated) {
-        ClearRawJpegGroupProjection();
-        // A provisional, cancelled/partial, or truncated source cannot prove
-        // either the one-to-one cardinality or the first physical position.
-        if (!scanComplete || provisional || truncated) return;
-
-        constexpr std::size_t invalidIndex = (std::numeric_limits<std::size_t>::max)();
-        rawJpegGroupForFile_.assign(orderedPaths.size(), invalidIndex);
-
-        struct CandidateBucket {
-            std::vector<std::size_t> raw;
-            std::vector<std::size_t> jpeg;
-        };
-        std::unordered_map<LogicalPathKey, CandidateBucket> candidates;
-        if (casePolicy != PathCasePolicy::Unknown) {
-            for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
-                const std::wstring& path = orderedPaths[index];
-                const bool isRaw = IsRawExtension(path);
-                const bool isJpeg = HasExtension(path, {L".jpg", L".jpeg"});
-                if (!isRaw && !isJpeg) continue;
-
-                const std::filesystem::path filePath(path);
-                const LogicalPathKey stemKey = MakeLogicalPathKey(
-                    (filePath.parent_path() / filePath.stem()).wstring(),
-                    capturedWorkingDirectory_, casePolicy);
-                if (stemKey.empty()) continue;
-                auto& bucket = candidates[stemKey];
-                (isRaw ? bucket.raw : bucket.jpeg).push_back(index);
-            }
-        }
-
-        std::vector<bool> paired(orderedPaths.size(), false);
-        struct GroupRecord {
-            std::vector<std::size_t> members;
-            std::size_t rawMember;
-            std::size_t jpegMember;
-        };
-        std::vector<GroupRecord> groups;
-        groups.reserve(orderedPaths.size());
-        // Only an exact one-to-one bucket is a pair.  Every ambiguous member
-        // remains a normal singleton in the projection.
-        for (const auto& candidate : candidates) {
-            const auto& raw = candidate.second.raw;
-            const auto& jpeg = candidate.second.jpeg;
-            if (raw.size() != 1u || jpeg.size() != 1u) continue;
-            const std::size_t rawIndex = raw.front();
-            const std::size_t jpegIndex = jpeg.front();
-            if (paired[rawIndex] || paired[jpegIndex]) continue;
-            std::vector<std::size_t> members{rawIndex, jpegIndex};
-            std::sort(members.begin(), members.end());
-            paired[rawIndex] = true;
-            paired[jpegIndex] = true;
-            groups.push_back(GroupRecord{std::move(members), rawIndex, jpegIndex});
-        }
-        for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
-            if (!paired[index]) groups.push_back(GroupRecord{{index}, invalidIndex, invalidIndex});
-        }
-        std::sort(groups.begin(), groups.end(), [](const auto& left, const auto& right) {
-            return left.members.front() < right.members.front();
-        });
-
-        rawJpegGroupMembers_.reserve(groups.size());
-        rawJpegGroupRawMembers_.reserve(groups.size());
-        rawJpegGroupJpegMembers_.reserve(groups.size());
-        rawJpegGroupRepresentatives_.reserve(groups.size());
-        for (auto& group : groups) {
-            rawJpegGroupMembers_.push_back(std::move(group.members));
-            rawJpegGroupRawMembers_.push_back(group.rawMember);
-            rawJpegGroupJpegMembers_.push_back(group.jpegMember);
-            const auto& members = rawJpegGroupMembers_.back();
-            rawJpegGroupRepresentatives_.push_back(members.front());
-            const std::size_t groupIndex = rawJpegGroupMembers_.size() - 1u;
-            for (const std::size_t fileIndex : members) rawJpegGroupForFile_[fileIndex] = groupIndex;
-        }
-        rawJpegGroupProjectionUsable_ = true;
+        bool truncated,
+        std::size_t excludedIndex = (std::numeric_limits<std::size_t>::max)()) {
+        const bool eligible = scanComplete && !provisional && !truncated;
+        const std::size_t sanitizedExcludedIndex =
+            excludedIndex < orderedPaths.size() ? excludedIndex : (std::numeric_limits<std::size_t>::max)();
+        RebuildRawJpegGroupProjectionInternal(
+            orderedPaths, casePolicy, eligible, sanitizedExcludedIndex);
+    }
+    // Complete, non-truncated directory filename enumeration can establish
+    // browse-only RAW/JPEG group membership before full identity verification
+    // finishes. Any injected missing current path is excluded from pairing so
+    // deleted entries cannot manufacture a one-to-one group.
+    void RebuildRawJpegGroupProjectionForNavigationEnumeration(
+        const std::vector<std::wstring>& orderedPaths,
+        PathCasePolicy casePolicy,
+        bool directoryEnumerationComplete,
+        bool truncated,
+        std::size_t excludedIndex = (std::numeric_limits<std::size_t>::max)()) {
+        const bool eligible = directoryEnumerationComplete && !truncated;
+        const std::size_t sanitizedExcludedIndex =
+            excludedIndex < orderedPaths.size() ? excludedIndex : (std::numeric_limits<std::size_t>::max)();
+        RebuildRawJpegGroupProjectionInternal(
+            orderedPaths, casePolicy, eligible, sanitizedExcludedIndex);
+        enumerationGeneration_ = scanGeneration_.load(std::memory_order_relaxed);
+        enumerationState_ = truncated
+            ? FolderEnumerationState::Truncated
+            : (directoryEnumerationComplete ? FolderEnumerationState::FilenameComplete : FolderEnumerationState::Pending);
     }
 
     // Resolve the initial file to the selected member of a unique RAW/JPEG
@@ -819,27 +824,40 @@ public:
             if (requestedStem.empty()) return path;
 
             std::vector<std::wstring> candidates;
-            std::error_code enumerationError;
-            std::filesystem::directory_iterator iterator(directory, enumerationError);
-            if (enumerationError) return path;
-            const std::filesystem::directory_iterator end;
-            for (; iterator != end; iterator.increment(enumerationError)) {
-                if (isCancelled()) return path;
-                if (enumerationError) return path;
-                const auto& entry = *iterator;
-                std::error_code statusError;
-                if (!entry.is_regular_file(statusError)) {
-                    if (statusError) return path;
-                    continue;
+            const std::wstring pattern = (directory / (requested.stem().wstring() + L".*")).wstring();
+            WIN32_FIND_DATAW data{};
+            HANDLE search = FindFirstFileExW(
+                pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+                FIND_FIRST_EX_LARGE_FETCH);
+            if (search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+                search = FindFirstFileExW(
+                    pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+            }
+            if (search == INVALID_HANDLE_VALUE) {
+                return path;
+            }
+            struct FindHandleGuard {
+                HANDLE handle = INVALID_HANDLE_VALUE;
+                ~FindHandleGuard() {
+                    if (handle != INVALID_HANDLE_VALUE) FindClose(handle);
                 }
-                const std::wstring candidate = entry.path().wstring();
-                if (!IsRawExtension(candidate) && !HasExtension(candidate, {L".jpg", L".jpeg"})) continue;
+            } searchGuard{search};
+
+            bool enumerationFailed = false;
+            do {
+                if (isCancelled()) return path;
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+                const std::wstring_view fileName(data.cFileName);
+                if (!IsRawExtension(fileName) && !HasExtension(fileName, {L".jpg", L".jpeg"})) continue;
+                const std::wstring candidate = (directory / data.cFileName).wstring();
                 const auto candidatePath = std::filesystem::path(candidate);
                 const LogicalPathKey candidateStem = MakeLogicalPathKey(
                     (candidatePath.parent_path() / candidatePath.stem()).wstring(), capturedCwd, casePolicy);
                 if (candidateStem == requestedStem) candidates.push_back(candidate);
-            }
-            if (enumerationError || isCancelled() || candidates.empty()) return path;
+            } while (FindNextFileW(search, &data));
+            const DWORD enumerationError = GetLastError();
+            if (enumerationError != ERROR_NO_MORE_FILES) enumerationFailed = true;
+            if (enumerationFailed || isCancelled() || candidates.empty()) return path;
 
             FolderBrowseRuntime projection;
             projection.SetRawJpegPreferRaw(preferRaw);
@@ -1023,7 +1041,34 @@ public:
         if (key.empty()) return;
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
         RememberFolderPolicyLocked(key);
-        folderFileFingerprints_[std::move(key)] = fingerprint;
+        const auto existing = folderFileFingerprints_.find(key);
+        if (existing != folderFileFingerprints_.end() &&
+            fingerprint.source != FolderFingerprintSource::FullScan) {
+            if (existing->second.source == FolderFingerprintSource::FullScan) {
+                if (existing->second.identity.valid &&
+                    fingerprint.identity.valid &&
+                    SameFileIdentity(existing->second.identity, fingerprint.identity)) {
+                    // Retain verified FullScan provenance when normal decode,
+                    // prefetch, or Explorer order observes the exact same file.
+                    fingerprint.source = FolderFingerprintSource::FullScan;
+                    if (fingerprint.created == 0u) {
+                        fingerprint.created = existing->second.created;
+                    }
+                }
+                // Otherwise the file changed or the new identity is invalid:
+                // replace with the non-FullScan record so stale authority is revoked.
+            } else if (existing->second.source == FolderFingerprintSource::ExplorerOrder &&
+                       fingerprint.source == FolderFingerprintSource::Unverified &&
+                       existing->second.identity.valid &&
+                       fingerprint.identity.valid &&
+                       SameFileIdentity(existing->second.identity, fingerprint.identity)) {
+                fingerprint.source = FolderFingerprintSource::ExplorerOrder;
+                if (fingerprint.created == 0u) {
+                    fingerprint.created = existing->second.created;
+                }
+            }
+        }
+        folderFileFingerprints_[std::move(key)] = std::move(fingerprint);
     }
     void InvalidateFolderIdentity(const LogicalPathKey& key) {
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
@@ -1045,6 +1090,85 @@ public:
     }
 
 private:
+    void RebuildRawJpegGroupProjectionInternal(
+        const std::vector<std::wstring>& orderedPaths,
+        PathCasePolicy casePolicy,
+        bool eligible,
+        std::size_t excludedIndex) {
+        ClearRawJpegGroupProjection();
+        if (!eligible) return;
+
+        constexpr std::size_t invalidIndex = (std::numeric_limits<std::size_t>::max)();
+        rawJpegGroupForFile_.assign(orderedPaths.size(), invalidIndex);
+
+        struct CandidateBucket {
+            std::vector<std::size_t> raw;
+            std::vector<std::size_t> jpeg;
+        };
+        std::unordered_map<LogicalPathKey, CandidateBucket> candidates;
+        if (casePolicy != PathCasePolicy::Unknown) {
+            for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
+                if (index == excludedIndex) continue;
+                const std::wstring& path = orderedPaths[index];
+                const bool isRaw = IsRawExtension(path);
+                const bool isJpeg = HasExtension(path, {L".jpg", L".jpeg"});
+                if (!isRaw && !isJpeg) continue;
+
+                const std::filesystem::path filePath(path);
+                const LogicalPathKey stemKey = MakeLogicalPathKey(
+                    (filePath.parent_path() / filePath.stem()).wstring(),
+                    capturedWorkingDirectory_, casePolicy);
+                if (stemKey.empty()) continue;
+                auto& bucket = candidates[stemKey];
+                (isRaw ? bucket.raw : bucket.jpeg).push_back(index);
+            }
+        }
+
+        std::vector<bool> paired(orderedPaths.size(), false);
+        struct GroupRecord {
+            std::vector<std::size_t> members;
+            std::size_t rawMember;
+            std::size_t jpegMember;
+        };
+        std::vector<GroupRecord> groups;
+        groups.reserve(orderedPaths.size());
+        // Only an exact one-to-one bucket is a pair.  Every ambiguous member
+        // remains a normal singleton in the projection.
+        for (const auto& candidate : candidates) {
+            const auto& raw = candidate.second.raw;
+            const auto& jpeg = candidate.second.jpeg;
+            if (raw.size() != 1u || jpeg.size() != 1u) continue;
+            const std::size_t rawIndex = raw.front();
+            const std::size_t jpegIndex = jpeg.front();
+            if (paired[rawIndex] || paired[jpegIndex]) continue;
+            std::vector<std::size_t> members{rawIndex, jpegIndex};
+            std::sort(members.begin(), members.end());
+            paired[rawIndex] = true;
+            paired[jpegIndex] = true;
+            groups.push_back(GroupRecord{std::move(members), rawIndex, jpegIndex});
+        }
+        for (std::size_t index = 0u; index < orderedPaths.size(); ++index) {
+            if (!paired[index]) groups.push_back(GroupRecord{{index}, invalidIndex, invalidIndex});
+        }
+        std::sort(groups.begin(), groups.end(), [](const auto& left, const auto& right) {
+            return left.members.front() < right.members.front();
+        });
+
+        rawJpegGroupMembers_.reserve(groups.size());
+        rawJpegGroupRawMembers_.reserve(groups.size());
+        rawJpegGroupJpegMembers_.reserve(groups.size());
+        rawJpegGroupRepresentatives_.reserve(groups.size());
+        for (auto& group : groups) {
+            rawJpegGroupMembers_.push_back(std::move(group.members));
+            rawJpegGroupRawMembers_.push_back(group.rawMember);
+            rawJpegGroupJpegMembers_.push_back(group.jpegMember);
+            const auto& members = rawJpegGroupMembers_.back();
+            rawJpegGroupRepresentatives_.push_back(members.front());
+            const std::size_t groupIndex = rawJpegGroupMembers_.size() - 1u;
+            for (const std::size_t fileIndex : members) rawJpegGroupForFile_[fileIndex] = groupIndex;
+        }
+        rawJpegGroupProjectionUsable_ = true;
+    }
     void RememberFolderPolicyLocked(const LogicalPathKey& key) {
         const auto directory = std::filesystem::path(key.DisplayPath()).parent_path().wstring();
         const auto exact = MakeLogicalPathKey(directory, capturedWorkingDirectory_);
@@ -1209,6 +1333,8 @@ private:
     std::vector<std::size_t> rawJpegGroupRawMembers_;
     std::vector<std::size_t> rawJpegGroupJpegMembers_;
     bool rawJpegGroupProjectionUsable_ = false;
+    std::uint64_t enumerationGeneration_ = 0u;
+    FolderEnumerationState enumerationState_ = FolderEnumerationState::Pending;
     bool rawJpegGroupProjectionRefreshPending_ = false;
     RawJpegBrowsePreference rawJpegBrowsePreference_;
     const std::wstring capturedWorkingDirectory_ = FullPath(L".");

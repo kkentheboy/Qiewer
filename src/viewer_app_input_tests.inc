@@ -449,7 +449,7 @@
                 normalThumbnailRecursiveSearchFiles_ = {a, b};
                 normalThumbnailRecursiveSearchActive_ = normalThumbnailRecursiveSearchPending_ = true;
                 normalThumbnailRecursiveSearchDiscoveredCount_ = 2u;
-                const auto generation = folderBrowse_.NextScanGeneration();
+                const auto generation = folderBrowse_.NextThumbnailScanGeneration();
                 thumbnailRecursiveSearchScanGeneration_ = generation;
                 const auto ticket = folderBrowse_.BeginScanAuthority(L"input-test-recursive");
                 const auto requestedPath = (root / L".qiewer-recursive-search-anchor.jpg").wstring();
@@ -852,13 +852,15 @@
         SendMessageW(hwnd_, WM_TIMER, kThumbnailSearchDebounceTimerId, 0);
         check(!ThumbnailSearchApplied(), L"retired debounce message cannot commit");
         normal();
+        const auto savedEnumStateBeforeSearchTest = folderBrowse_.CurrentEnumerationState();
         normalThumbnailRecursiveSearchPending_ = true;
-        thumbnailRecursiveSearchScanGeneration_ = folderBrowse_.NextScanGeneration();
+        thumbnailRecursiveSearchScanGeneration_ = folderBrowse_.NextThumbnailScanGeneration();
         const auto unrelated = folderBrowse_.BeginScanAuthority(L"unrelated-folder-refresh");
         folderBrowse_.NextScanGeneration(); folderBrowse_.SetFolderScanPending(true);
         StopThumbnailRecursiveSearch();
         check(folderBrowse_.CanCommitScan(unrelated) && !unrelated.cancellation.IsCancelled() && folderBrowse_.FolderScanPending(), L"search cancellation preserves unrelated refresh");
         folderBrowse_.CancelScanAuthority(); folderBrowse_.SetFolderScanPending(false);
+        folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumStateBeforeSearchTest);
         normal();
         settings_ = fasticc::AppSettings{};
         settings_.uiAnimations = false;
@@ -1803,6 +1805,649 @@
             SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), position);
             check(controlledInputActions_.empty(), L"Compare consumes rotation and side buttons without browse actions");
             SetWorkspaceMode(WorkspaceMode::Normal);
+        }
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            auto savedFiles = files_;
+            auto savedAssets = photoAssets_;
+            const std::size_t savedIndex = currentIndex_;
+            const auto savedPolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+            const auto savedEnumState = folderBrowse_.CurrentEnumerationState();
+            const bool savedGroupBrowse = settings_.rawJpegGroupBrowse;
+            const bool savedCapture = controlledInputCapture_;
+            const auto savedFingerprintA = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(a));
+
+            settings_.rawJpegGroupBrowse = true;
+            controlledInputCapture_ = false;
+            const auto scanGen = folderBrowse_.NextScanGeneration();
+            const auto scanTicket = folderBrowse_.BeginScanAuthority(a);
+            folderBrowse_.SetPendingFolderPath(a);
+            folderBrowse_.SetFolderScanPending(true);
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+            folderBrowse_.InvalidateFolderIdentity(LogicalCacheKey(a));
+            files_.assign(1, a);
+            photoAssets_.clear();
+            currentIndex_ = 0u;
+            RebuildNavigationIndex();
+
+            Navigate(1);
+            check(currentIndex_ == 0u && HasPendingNavigationSteps(),
+                L"single-item startup list defers navigation until enumeration arrives");
+
+            auto navResult = std::make_unique<FolderNavigationAsyncResult>();
+            navResult->generation = scanGen;
+            navResult->ticket = scanTicket;
+            navResult->snapshot.requestedPath = a;
+            navResult->snapshot.pathCasePolicy = fasticc::PathCasePolicy::Insensitive;
+            navResult->snapshot.scanSucceeded = true;
+            navResult->snapshot.directoryEnumerationComplete = true;
+            navResult->snapshot.truncated = false;
+            navResult->snapshot.files = {a, b, c};
+            for (int i = 0; i < 520; ++i) {
+                navResult->snapshot.files.push_back(
+                    (root / (L"synthetic_large_" + std::to_wstring(i) + L".jpg")).wstring());
+            }
+            navResult->snapshot.currentIndex = 0u;
+
+            fasticc::ExplorerOrderWork stalledOrder{};
+            stalledOrder.generation = scanGen;
+            stalledOrder.ticket = scanTicket;
+            stalledOrder.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            stalledOrder.request.directory = root.wstring();
+            stalledOrder.request.currentPath = a;
+            stalledOrder.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            folderBrowse_.SetOrderContext(stalledOrder);
+            explorerOrderPending_ = true;
+            explorerOrderPendingGeneration_ = scanGen;
+            explorerOrderPendingSerial_ = stalledOrder.serial;
+
+            HandleFolderNavigationReady(navResult.release());
+            check(files_.size() == 523u && folderBrowse_.FolderScanPending(),
+                L"large enumeration populates files while full scan remains pending");
+            check(folderBrowse_.RawJpegGroupProjectionUsable() &&
+                folderBrowse_.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown,
+                L"large enumeration builds browse-only group projection without unlocking complete identity policy");
+            check(PhotoAssetPaths(a).empty() &&
+                PhotoAssetPaths((root / L"synthetic_large_0.jpg").wstring()).empty(),
+                L"unverified enumeration members cannot authorize deletion");
+            check(explorerOrderGraceTimerArmed_ && currentIndex_ == 0u,
+                L"Explorer grace timer stays armed when Explorer order is still pending");
+
+            HandleExplorerOrderNavigationGraceTimeout();
+            check(!explorerOrderPending_ && !explorerOrderGraceTimerArmed_ &&
+                currentIndex_ == 1u && SamePath(CurrentSourcePath(), b) && !HasPendingNavigationSteps(),
+                L"Explorer grace timeout falls back to local navigation immediately while full scan is still pending");
+
+            auto lateOrder = std::make_unique<ExplorerOrderAsyncResult>();
+            lateOrder->work = stalledOrder;
+            lateOrder->window.directory = root.wstring();
+            lateOrder->window.currentPath = a;
+            lateOrder->window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            lateOrder->window.totalItemCount = 3u;
+            lateOrder->window.windowStartIndex = 0u;
+            lateOrder->window.windowEndIndex = 3u;
+            lateOrder->window.currentExplorerIndex = 0u;
+            lateOrder->window.currentWindowOffset = 0u;
+            lateOrder->window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+            lateOrder->window.authoritative = true;
+            HandleExplorerOrderReady(std::move(lateOrder));
+            check(currentIndex_ == 1u && SamePath(CurrentSourcePath(), b),
+                L"late retired Explorer order reply cannot revert accepted local navigation");
+
+            Navigate(1);
+            check(currentIndex_ == 2u && SamePath(CurrentSourcePath(), c) && !HasPendingNavigationSteps(),
+                L"subsequent single-step Navigate works immediately during pending full scan");
+
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.CancelScanAuthority();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.OrderWindow() = {};
+            folderBrowse_.SetOrderContext({});
+            files_ = std::move(savedFiles);
+            photoAssets_ = std::move(savedAssets);
+            currentIndex_ = std::min(savedIndex, files_.empty() ? 0u : files_.size() - 1u);
+            RebuildNavigationIndex();
+            folderBrowse_.SetCompleteFolderProjection(savedPolicy);
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            if (savedFingerprintA) folderBrowse_.UpsertFolderFingerprint(LogicalCacheKey(a), *savedFingerprintA);
+            settings_.rawJpegGroupBrowse = savedGroupBrowse;
+            controlledInputCapture_ = savedCapture;
+
+            if (!files_.empty()) LoadCurrent();
+        }
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            auto savedFiles = files_;
+            auto savedAssets = photoAssets_;
+            const std::size_t savedIndex = currentIndex_;
+            const auto savedPolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+            const auto savedEnumState = folderBrowse_.CurrentEnumerationState();
+            const bool savedGroupBrowse = settings_.rawJpegGroupBrowse;
+            const bool savedCapture = controlledInputCapture_;
+
+            settings_.rawJpegGroupBrowse = true;
+            controlledInputCapture_ = false;
+
+            const std::wstring p1_jpg = (root / L"p1.jpg").wstring();
+            const std::wstring p1_arw = (root / L"p1.arw").wstring();
+            const std::wstring p2_jpg = (root / L"p2.jpg").wstring();
+            const std::wstring p2_arw = (root / L"p2.arw").wstring();
+            const std::wstring p3_jpg = (root / L"p3.jpg").wstring();
+
+
+            const auto scanGen = folderBrowse_.NextScanGeneration();
+            const auto scanTicket = folderBrowse_.BeginScanAuthority(p1_jpg);
+            folderBrowse_.SetPendingFolderPath(p1_jpg);
+            folderBrowse_.SetFolderScanPending(true);
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+            files_.assign(1, p1_jpg);
+            photoAssets_.clear();
+            currentIndex_ = 0u;
+            RebuildNavigationIndex();
+
+            // Queue a navigation step before any results arrive
+            Navigate(1);
+            check(currentIndex_ == 0u && HasPendingNavigationSteps(),
+                L"initial navigation step is queued while scan and order are pending");
+
+            // 1. Explorer order returns FIRST
+            fasticc::ExplorerOrderWork orderWork{};
+            orderWork.generation = scanGen;
+            orderWork.ticket = scanTicket;
+            orderWork.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            orderWork.request.directory = root.wstring();
+            orderWork.request.currentPath = p1_jpg;
+            orderWork.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            folderBrowse_.SetOrderContext(orderWork);
+            explorerOrderPending_ = true;
+            explorerOrderPendingGeneration_ = scanGen;
+            explorerOrderPendingSerial_ = orderWork.serial;
+
+            auto explorerResult = std::make_unique<ExplorerOrderAsyncResult>();
+            explorerResult->work = orderWork;
+            explorerResult->window.directory = root.wstring();
+            explorerResult->window.currentPath = p1_jpg;
+            explorerResult->window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+            explorerResult->window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+            explorerResult->window.authoritative = true;
+
+            // Explorer order window containing pairs
+            std::vector<std::wstring> orderFiles = {p1_jpg, p1_arw, p2_jpg, p2_arw, p3_jpg};
+            for (const auto& path : orderFiles) {
+                std::ofstream(path) << "sample";
+            }
+            explorerResult->window.totalItemCount = orderFiles.size();
+            explorerResult->window.windowStartIndex = 0u;
+            explorerResult->window.windowEndIndex = orderFiles.size();
+            explorerResult->window.currentExplorerIndex = 0u;
+            explorerResult->window.currentWindowOffset = 0u;
+
+            for (std::size_t i = 0; i < orderFiles.size(); ++i) {
+                fasticc::ExplorerOrderWindowItem item{};
+                item.displayPath = orderFiles[i];
+                item.logicalPathKey = LogicalCacheKey(orderFiles[i]);
+                item.explorerIndex = i;
+                item.regularFile = true;
+                explorerResult->window.items.push_back(item);
+
+                FileIdentityRecord ident = QueryFileIdentity(orderFiles[i]);
+                ident.logicalPathKey = item.logicalPathKey;
+                explorerResult->identities.push_back(ident);
+            }
+
+            HandleExplorerOrderReady(std::move(explorerResult));
+            check(files_.size() == 5u, L"Explorer order appends window items to navigation files");
+            check(!folderBrowse_.RawJpegGroupProjectionUsable(),
+                L"Explorer order clears group projection until complete enumeration or full scan arrives");
+            check(currentIndex_ == 0u && HasPendingNavigationSteps(),
+                L"Explorer order ready preserves pending navigation intent waiting for group projection");
+
+            // Problem 2 test: Explorer wrote identities, but full scan is pending -> PhotoAssetPaths must refuse deletion
+            check(PhotoAssetPaths(p1_jpg).empty(),
+                L"Explorer written identity cannot authorize deletion while full scan is pending");
+
+            // 2. Folder navigation ready arrives AFTER Explorer order
+            auto navResult = std::make_unique<FolderNavigationAsyncResult>();
+            navResult->generation = scanGen;
+            navResult->ticket = scanTicket;
+            navResult->snapshot.requestedPath = p1_jpg;
+            navResult->snapshot.pathCasePolicy = fasticc::PathCasePolicy::Insensitive;
+            navResult->snapshot.scanSucceeded = true;
+            navResult->snapshot.directoryEnumerationComplete = true;
+            navResult->snapshot.truncated = false;
+            // Directory enumeration contains all items plus more files to be a true large folder
+            navResult->snapshot.files = orderFiles;
+            for (int i = 0; i < 520; ++i) {
+                navResult->snapshot.files.push_back((root / (L"extra_" + std::to_wstring(i) + L".jpg")).wstring());
+            }
+
+            HandleFolderNavigationReady(navResult.release());
+            check(folderBrowse_.RawJpegGroupProjectionUsable(),
+                L"navigation ready merges files and rebuilds usable group projection even after Explorer order returned first");
+            check(currentIndex_ == 2u && SamePath(CurrentSourcePath(), p2_jpg) && !HasPendingNavigationSteps(),
+                L"pending navigation intent executed with grouping, advancing past companion RAW to next group representative");
+
+            // 3. Consecutive navigation cuts in Explorer order
+            Navigate(1);
+            check(currentIndex_ == 4u && SamePath(CurrentSourcePath(), p3_jpg),
+                L"consecutive forward Navigate(1) in Explorer order skips p2.arw directly to p3.jpg");
+
+            Navigate(-1);
+            check(currentIndex_ == 2u && SamePath(CurrentSourcePath(), p2_jpg),
+                L"consecutive reverse Navigate(-1) in Explorer order skips companion RAW back to p2.jpg");
+
+            Navigate(-1);
+            check(currentIndex_ == 0u && SamePath(CurrentSourcePath(), p1_jpg),
+                L"consecutive reverse Navigate(-1) returns to initial p1.jpg group representative");
+
+            // Problem 2 part 2: Full scan completes, authorizes deletion
+            folderBrowse_.CommitEnumerationState(scanGen, fasticc::FolderEnumerationState::IdentityVerified);
+            const auto fp = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(p1_jpg));
+            if (fp) {
+                auto verifiedFp = *fp;
+                verifiedFp.source = fasticc::FolderFingerprintSource::FullScan;
+                folderBrowse_.UpsertFolderFingerprint(LogicalCacheKey(p1_jpg), verifiedFp);
+            }
+            check(!PhotoAssetPaths(p1_jpg).empty(),
+                L"completed full scan with verified identity authorizes deletion in group mode");
+
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.CancelScanAuthority();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.OrderWindow() = {};
+            folderBrowse_.SetOrderContext({});
+            files_ = std::move(savedFiles);
+            photoAssets_ = std::move(savedAssets);
+            currentIndex_ = std::min(savedIndex, files_.empty() ? 0u : files_.size() - 1u);
+            RebuildNavigationIndex();
+            folderBrowse_.SetCompleteFolderProjection(savedPolicy);
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            settings_.rawJpegGroupBrowse = savedGroupBrowse;
+            controlledInputCapture_ = savedCapture;
+
+            if (!files_.empty()) LoadCurrent();
+        }
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            auto savedFiles = files_;
+            auto savedAssets = photoAssets_;
+            const std::size_t savedIndex = currentIndex_;
+            const auto savedPolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+            const auto savedEnumState = folderBrowse_.CurrentEnumerationState();
+            const bool savedGroupBrowse = settings_.rawJpegGroupBrowse;
+            const bool savedCapture = controlledInputCapture_;
+
+            settings_.rawJpegGroupBrowse = true;
+            controlledInputCapture_ = false;
+
+            const auto raceDir = root / L"pr93-order-race";
+            std::error_code raceEc;
+            std::filesystem::remove_all(raceDir, raceEc);
+            std::filesystem::create_directories(raceDir, raceEc);
+
+            const std::wstring f001Jpg = (raceDir / L"001.jpg").wstring();
+            const std::wstring f001Arw = (raceDir / L"001.arw").wstring();
+            const std::wstring f002Jpg = (raceDir / L"002.jpg").wstring();
+            const std::wstring f002Arw = (raceDir / L"002.arw").wstring();
+            const std::wstring f003Jpg = (raceDir / L"003.jpg").wstring();
+            const std::wstring f003Arw = (raceDir / L"003.arw").wstring();
+            const std::vector<std::wstring> raceFiles{
+                f001Jpg, f001Arw, f002Jpg, f002Arw, f003Jpg, f003Arw
+            };
+            for (const auto& path : raceFiles) {
+                std::ofstream(path, std::ios::binary | std::ios::trunc) << "sample";
+            }
+
+            // 1. P1: Explorer ready + grace timeout before RAW/JPG group projection is ready
+            {
+                const auto scanGen = folderBrowse_.NextScanGeneration();
+                const auto scanTicket = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+                files_.assign(1, f001Jpg);
+                photoAssets_.clear();
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+
+                Navigate(1);
+                check(currentIndex_ == 0u && HasPendingNavigationSteps(),
+                    L"PR93 P1-1: first Navigate(+1) queues while scan is pending");
+
+                fasticc::ExplorerOrderWork orderWork{};
+                orderWork.generation = scanGen;
+                orderWork.ticket = scanTicket;
+                orderWork.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                orderWork.request.directory = raceDir.wstring();
+                orderWork.request.currentPath = f001Jpg;
+                orderWork.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                folderBrowse_.SetOrderContext(orderWork);
+                explorerOrderPending_ = true;
+                explorerOrderPendingGeneration_ = scanGen;
+                explorerOrderPendingSerial_ = orderWork.serial;
+
+                auto explorerResult = std::make_unique<ExplorerOrderAsyncResult>();
+                explorerResult->work = orderWork;
+                explorerResult->window.directory = raceDir.wstring();
+                explorerResult->window.currentPath = f001Jpg;
+                explorerResult->window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                explorerResult->window.totalItemCount = raceFiles.size();
+                explorerResult->window.windowStartIndex = 0u;
+                explorerResult->window.windowEndIndex = raceFiles.size();
+                explorerResult->window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+                explorerResult->window.authoritative = true;
+                for (std::size_t i = 0u; i < raceFiles.size(); ++i) {
+                    fasticc::ExplorerOrderWindowItem item{};
+                    item.displayPath = raceFiles[i];
+                    item.logicalPathKey = LogicalCacheKey(raceFiles[i]);
+                    item.explorerIndex = i;
+                    item.regularFile = true;
+                    explorerResult->window.items.push_back(item);
+                    FileIdentityRecord ident = QueryFileIdentity(raceFiles[i]);
+                    ident.logicalPathKey = item.logicalPathKey;
+                    explorerResult->identities.push_back(ident);
+                }
+
+                HandleExplorerOrderReady(std::move(explorerResult));
+                check(folderBrowse_.OrderWindow().usable() && files_.size() == 6u &&
+                    currentIndex_ == 0u && HasPendingNavigationSteps(),
+                    L"PR93 P1-1: ExplorerOrderReady leaves image on 001.jpg while group projection is unready");
+
+                // Second Navigate(+1) while OrderWindow().usable() is true and group projection is still unready
+                Navigate(1);
+                check(currentIndex_ == 0u && HasPendingNavigationSteps() &&
+                    pendingNavigationIntent_.acceptedCount == 2u &&
+                    pendingNavigationIntent_.stepDelta == 2,
+                    L"PR93 P1-1: second Navigate(+1) with usable ExplorerOrderWindow still defers instead of stepping to 001.arw");
+
+                // Grace timeout fires while group projection is still unready
+                fasticc::ExplorerOrderWork extendWork = orderWork;
+                extendWork.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                folderBrowse_.SetOrderContext(extendWork);
+                explorerOrderPending_ = true;
+                explorerOrderPendingGeneration_ = scanGen;
+                explorerOrderPendingSerial_ = extendWork.serial;
+                HandleExplorerOrderNavigationGraceTimeout();
+                check(currentIndex_ == 0u && HasPendingNavigationSteps() &&
+                    pendingNavigationIntent_.acceptedCount == 2u &&
+                    pendingNavigationIntent_.stepDelta == 2,
+                    L"PR93 P1-1: ExplorerOrderNavigationGraceTimeout does not clear or replay unready grouped intent");
+
+                auto navResult = std::make_unique<FolderNavigationAsyncResult>();
+                navResult->generation = scanGen;
+                navResult->ticket = scanTicket;
+                navResult->snapshot.requestedPath = f001Jpg;
+                navResult->snapshot.pathCasePolicy = fasticc::PathCasePolicy::Insensitive;
+                navResult->snapshot.scanSucceeded = true;
+                navResult->snapshot.directoryEnumerationComplete = true;
+                navResult->snapshot.truncated = false;
+                navResult->snapshot.files = raceFiles;
+                for (int i = 0; i < 520; ++i) {
+                    navResult->snapshot.files.push_back(
+                        (raceDir / (L"extra_" + std::to_wstring(i) + L".jpg")).wstring());
+                }
+                HandleFolderNavigationReady(navResult.release());
+                check(folderBrowse_.RawJpegGroupProjectionUsable() &&
+                    !HasPendingNavigationSteps() &&
+                    SamePath(CurrentSourcePath(), f003Jpg),
+                    L"PR93 P1-1: FolderNavigationReady replays both steps cleanly onto 003.jpg");
+
+                folderBrowse_.SetFolderScanPending(false);
+                folderBrowse_.CancelScanAuthority();
+            }
+
+            // 3. P2: MergeConflict distinct from Truncated + scan failure termination
+            {
+                const auto scanGen = folderBrowse_.NextScanGeneration();
+                const auto scanTicket = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Unknown);
+                const std::wstring extraExplorerOnly = (raceDir / L"explorer_only_extra.jpg").wstring();
+                files_ = {f001Jpg, extraExplorerOnly};
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+
+                Navigate(1);
+                check(currentIndex_ == 0u && HasPendingNavigationSteps(),
+                    L"PR93 P2-3: Navigate queues before MergeConflict enumeration arrives");
+
+                auto navResult = std::make_unique<FolderNavigationAsyncResult>();
+                navResult->generation = scanGen;
+                navResult->ticket = scanTicket;
+                navResult->snapshot.requestedPath = f001Jpg;
+                navResult->snapshot.pathCasePolicy = fasticc::PathCasePolicy::Insensitive;
+                navResult->snapshot.scanSucceeded = true;
+                navResult->snapshot.directoryEnumerationComplete = true;
+                navResult->snapshot.truncated = false;
+                navResult->snapshot.files = raceFiles;
+                HandleFolderNavigationReady(navResult.release());
+
+                check(folderBrowse_.CurrentEnumerationState() == fasticc::FolderEnumerationState::MergeConflict &&
+                    !folderBrowse_.NavigationEnumerationTruncated() &&
+                    !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                    currentIndex_ == 0u && HasPendingNavigationSteps(),
+                    L"PR93 P2-3: extra Explorer file commits MergeConflict (not Truncated) and keeps queued navigation");
+
+                // Full scan completes with all files -> replays with grouping onto 002.jpg
+                auto fullSnapshot = fasticc::ScanImageFolder(f001Jpg, false, fasticc::BrowseSortMode::FollowExplorer);
+                auto scanResult = std::make_unique<FolderScanAsyncResult>();
+                scanResult->generation = scanGen;
+                scanResult->ticket = scanTicket;
+                scanResult->snapshot = std::move(fullSnapshot);
+                for (const auto& fp : scanResult->snapshot.fingerprints) {
+                    if (!fp.logicalPathKey.empty()) scanResult->normalizedFingerprints[fp.logicalPathKey] = fp;
+                }
+                HandleFolderScanReady(scanResult.release());
+                check(folderBrowse_.HasFullScanIdentityAuthority() &&
+                    folderBrowse_.RawJpegGroupProjectionUsable() &&
+                    !HasPendingNavigationSteps() &&
+                    SamePath(CurrentSourcePath(), f002Jpg),
+                    L"PR93 P2-3: full scan after MergeConflict replays grouped navigation onto 002.jpg");
+
+                // Failed scan with browsable list (>1 file) replays and drains queue
+                const auto failGen = folderBrowse_.NextScanGeneration();
+                const auto failTicket = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                files_ = raceFiles;
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+                Navigate(1);
+                check(HasPendingNavigationSteps() && currentIndex_ == 0u,
+                    L"PR93 P2-3: pending navigation queued before failed full scan");
+                auto failedScan = std::make_unique<FolderScanAsyncResult>();
+                failedScan->generation = failGen;
+                failedScan->ticket = failTicket;
+                failedScan->snapshot.requestedPath = f001Jpg;
+                failedScan->snapshot.scanSucceeded = false;
+                HandleFolderScanReady(failedScan.release());
+                check(!folderBrowse_.FolderScanPending() && !HasPendingNavigationSteps() && currentIndex_ != 0u,
+                    L"PR93 P2-3: failed full scan with browsable list replays input instead of stalling");
+
+                // Terminal/failed scan on non-browsable single-file list clears pending queue
+                const auto emptyGen = folderBrowse_.NextScanGeneration();
+                const auto emptyTicket = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                files_.assign(1, f001Jpg);
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+                Navigate(1);
+                check(HasPendingNavigationSteps(), L"PR93 P2-3: single-file pending navigation queued");
+                HandleFolderScanTerminal(emptyGen, false);
+                check(!folderBrowse_.FolderScanPending() && !HasPendingNavigationSteps(),
+                    L"PR93 P2-3: HandleFolderScanTerminal clears unbrowsable pending navigation queue");
+                (void)emptyTicket;
+                folderBrowse_.CancelScanAuthority();
+            }
+
+            // 2 & 4. P1 FullScan provenance + P2 thumbnail generation preservation (Scenarios A-E + Thumbnails)
+            {
+                // Scenario A: Explorer returned identity, full scan never completed (not pending anymore) -> refuse delete
+                const auto genA = folderBrowse_.NextScanGeneration();
+                const auto ticketA = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                files_.assign(1, f001Jpg);
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+                fasticc::ExplorerOrderWork workA{};
+                workA.generation = genA;
+                workA.ticket = ticketA;
+                workA.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                workA.request.directory = raceDir.wstring();
+                workA.request.currentPath = f001Jpg;
+                workA.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                folderBrowse_.SetOrderContext(workA);
+                explorerOrderPending_ = true;
+                explorerOrderPendingGeneration_ = genA;
+                explorerOrderPendingSerial_ = workA.serial;
+                auto explorerA = std::make_unique<ExplorerOrderAsyncResult>();
+                explorerA->work = workA;
+                explorerA->window.directory = raceDir.wstring();
+                explorerA->window.currentPath = f001Jpg;
+                explorerA->window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                explorerA->window.totalItemCount = 1u;
+                explorerA->window.windowStartIndex = 0u;
+                explorerA->window.windowEndIndex = 1u;
+                explorerA->window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+                explorerA->window.authoritative = true;
+                fasticc::ExplorerOrderWindowItem itemA{};
+                itemA.displayPath = f001Jpg;
+                itemA.logicalPathKey = LogicalCacheKey(f001Jpg);
+                itemA.regularFile = true;
+                explorerA->window.items.push_back(itemA);
+                FileIdentityRecord identA = QueryFileIdentity(f001Jpg);
+                identA.logicalPathKey = itemA.logicalPathKey;
+                explorerA->identities.push_back(identA);
+                HandleExplorerOrderReady(std::move(explorerA));
+                folderBrowse_.SetFolderScanPending(false);
+                check(PhotoAssetPaths(f001Jpg).empty(),
+                    L"PR93 P1-2 Scenario A: Explorer identity alone cannot authorize delete even when scan is no longer pending");
+
+                // Scenario B: Normal decode wrote identity (Unverified), full scan failed -> refuse delete
+                const auto genB = folderBrowse_.NextScanGeneration();
+                const auto ticketB = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                auto dummyImage = std::make_shared<DecodedImage>();
+                dummyImage->width = 1u;
+                dummyImage->height = 1u;
+                dummyImage->srgbPixels = {0, 0, 0, 255};
+                const auto decodeIdent = QueryFileIdentity(f001Jpg);
+                StoreCachedImage(f001Jpg, dummyImage, &decodeIdent);
+                auto failedB = std::make_unique<FolderScanAsyncResult>();
+                failedB->generation = genB;
+                failedB->ticket = ticketB;
+                failedB->snapshot.requestedPath = f001Jpg;
+                failedB->snapshot.scanSucceeded = false;
+                HandleFolderScanReady(failedB.release());
+                check(!folderBrowse_.FolderScanPending() && PhotoAssetPaths(f001Jpg).empty(),
+                    L"PR93 P1-2 Scenario B: normal decode identity with failed full scan refuses delete");
+
+                // Scenario C: Full scan succeeds with real FullScan fingerprints -> authorize delete
+                const auto genC = folderBrowse_.NextScanGeneration();
+                const auto ticketC = folderBrowse_.BeginScanAuthority(f001Jpg);
+                folderBrowse_.SetPendingFolderPath(f001Jpg);
+                folderBrowse_.SetFolderScanPending(true);
+                auto fullSnapC = fasticc::ScanImageFolder(f001Jpg, false, fasticc::BrowseSortMode::FollowExplorer);
+                auto readyC = std::make_unique<FolderScanAsyncResult>();
+                readyC->generation = genC;
+                readyC->ticket = ticketC;
+                readyC->snapshot = std::move(fullSnapC);
+                for (const auto& fp : readyC->snapshot.fingerprints) {
+                    if (!fp.logicalPathKey.empty()) readyC->normalizedFingerprints[fp.logicalPathKey] = fp;
+                }
+                HandleFolderScanReady(readyC.release());
+                check(folderBrowse_.HasFullScanIdentityAuthority() &&
+                    PhotoAssetPaths(f001Jpg).size() == 1u,
+                    L"PR93 P1-2 Scenario C: full scan with FullScan provenance authorizes delete");
+
+                // Scenario E: Normal decode / prefetch on same file preserves FullScan provenance
+                const auto prefetchIdent = QueryFileIdentity(f001Jpg);
+                fasticc::FolderFileFingerprint prefetchFp;
+                prefetchFp.path = f001Jpg;
+                prefetchFp.logicalPathKey = prefetchIdent.logicalPathKey;
+                prefetchFp.identity = prefetchIdent;
+                prefetchFp.fileSize = prefetchIdent.fileSize;
+                folderBrowse_.UpsertFolderFingerprint(prefetchIdent.logicalPathKey, prefetchFp);
+                const auto fpAfterPrefetch = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(f001Jpg));
+                check(fpAfterPrefetch &&
+                    fpAfterPrefetch->source == fasticc::FolderFingerprintSource::FullScan &&
+                    PhotoAssetPaths(f001Jpg).size() == 1u,
+                    L"PR93 P1-2 Scenario E: ordinary prefetch/decode preserves FullScan provenance");
+
+                // Item 4: Thumbnail directory scan, cancellation, and recursive search keep ordinary authority
+                const auto savedThumbGen = thumbnailRecursiveSearchScanGeneration_;
+                const bool savedThumbActive = normalThumbnailRecursiveSearchActive_;
+                const bool savedThumbPending = normalThumbnailRecursiveSearchPending_;
+                const auto thumbGen1 = folderBrowse_.NextThumbnailScanGeneration();
+                check(thumbGen1 > genC && folderBrowse_.HasFullScanIdentityAuthority() &&
+                    PhotoAssetPaths(f001Jpg).size() == 1u,
+                    L"PR93 P2-4: thumbnail directory scan preserves ordinary delete identity authority");
+                thumbnailRecursiveSearchScanGeneration_ = thumbGen1;
+                normalThumbnailRecursiveSearchActive_ = true;
+                normalThumbnailRecursiveSearchPending_ = true;
+                StopThumbnailRecursiveSearch();
+                check(folderBrowse_.HasFullScanIdentityAuthority() &&
+                    PhotoAssetPaths(f001Jpg).size() == 1u,
+                    L"PR93 P2-4: cancelling thumbnail recursive search preserves ordinary delete identity authority");
+                const auto thumbGen2 = folderBrowse_.NextThumbnailScanGeneration();
+                check(thumbGen2 > thumbGen1 && folderBrowse_.HasFullScanIdentityAuthority() &&
+                    PhotoAssetPaths(f001Jpg).size() == 1u,
+                    L"PR93 P2-4: starting recursive thumbnail search preserves ordinary delete identity authority");
+                thumbnailRecursiveSearchScanGeneration_ = savedThumbGen;
+                normalThumbnailRecursiveSearchActive_ = savedThumbActive;
+                normalThumbnailRecursiveSearchPending_ = savedThumbPending;
+
+                // Scenario D: File identity changes on disk after full scan -> authorization invalidated
+                {
+                    std::ofstream rewrite(f001Jpg, std::ios::binary | std::ios::trunc);
+                    rewrite << "rewritten-different-size-content";
+                }
+                check(PhotoAssetPaths(f001Jpg).empty(),
+                    L"PR93 P1-2 Scenario D: changed file identity on disk revokes default delete authorization");
+                const auto changedIdent = QueryFileIdentity(f001Jpg);
+                StoreCachedImage(f001Jpg, dummyImage, &changedIdent);
+                check(PhotoAssetPaths(f001Jpg, nullptr, true).empty(),
+                    L"PR93 P1-2 Scenario D: decode of changed file revokes FullScan source even for allowChangedVersions");
+
+                // Switching ordinary directory via NextScanGeneration revokes authority
+                folderBrowse_.NextScanGeneration();
+                check(!folderBrowse_.HasFullScanIdentityAuthority() &&
+                    PhotoAssetPaths(f001Jpg).empty(),
+                    L"PR93 P2-4: switching ordinary folder via NextScanGeneration revokes delete authority");
+                folderBrowse_.CancelScanAuthority();
+            }
+
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.CancelScanAuthority();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.OrderWindow() = {};
+            folderBrowse_.SetOrderContext({});
+            folderBrowse_.NextScanGeneration();
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            files_ = std::move(savedFiles);
+            photoAssets_ = std::move(savedAssets);
+            currentIndex_ = std::min(savedIndex, files_.empty() ? 0u : files_.size() - 1u);
+            RebuildNavigationIndex();
+            folderBrowse_.SetCompleteFolderProjection(savedPolicy);
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            settings_.rawJpegGroupBrowse = savedGroupBrowse;
+            controlledInputCapture_ = savedCapture;
+            InvalidateCachedPaths(raceFiles);
+            std::filesystem::remove_all(raceDir, raceEc);
+
+            if (!files_.empty()) LoadCurrent();
         }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.

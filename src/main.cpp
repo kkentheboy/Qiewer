@@ -287,6 +287,8 @@ constexpr UINT_PTR kTrackedTooltipHoverTimerId = 133;
 constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
+constexpr UINT_PTR kExplorerOrderNavigationGraceTimerId = 141;
+constexpr UINT kExplorerOrderNavigationGraceMs = 150u;
 // Local ViewerApp transport maintenance only. This timer drains the existing
 // owner mailboxes (including PDF pages) while requests are active; it is not a
 // scheduler or a second request owner.
@@ -6863,7 +6865,9 @@ HRESULT DecodeEmbeddedPreview(
     if (preview.empty() && IsAiExtension(path)) {
         ExtractAiXmpThumbnail(path, preview);
     }
-    if (preview.empty()) {
+    // PSD already has a bounded Image Resources thumbnail parser. Do not
+    // scan multi-hundred-MB layer payloads for arbitrary embedded JPEGs.
+    if (preview.empty() && !psd) {
         ExtractLargestEmbeddedJpeg(path, preview);
     }
     if (preview.empty()) {
@@ -10169,6 +10173,7 @@ private:
                     // windows must expose the Open/Settings controls instead of
                     // preserving the pre-hidden image-viewer toolbar state.
                     startupToolbarPreferencePending_ = false;
+                    ClearPendingNavigationSteps();
                     SetToolbarAutoHideStateImmediate(false, false);
                     SetErrorTitle(result->error.empty() ? L"无法打开文件" : result->error);
                     QueueDeferredStartupInitialization();
@@ -10379,6 +10384,9 @@ private:
                         // reveal animation merely because another Qiewer HWND activated.
                         CancelToolbarAutoHideIdleTimer();
                     }
+                    const bool wasBrowseKeyHeldOnDeactivate = navigationHeldKey_ != 0;
+                    const bool wasBrowseSettlePendingOnDeactivate =
+                        wasBrowseKeyHeldOnDeactivate || navigationState_.fast || navigationTapSettlePending_;
                     navigationHeldKey_ = 0;
                     navigationKeyDownTick_ = 0u;
                     // Key-up may go to another HWND. Clearing heldKey without
@@ -10398,10 +10406,13 @@ private:
                     navigationTapSettlePending_ = false;
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     // Alt-Tab/focus loss can swallow the navigation key-up that
-                    // normally dispatches EXR/HDR/TGA/DDS deferred 2D loading.
+                    // normally dispatches EXR/HDR/TGA/DDS deferred 2D loading, or
+                    // cancel the short discrete-tap settle timer after WM_KEYUP.
                     // Finalize the current settled target before leaving focus so
-                    // the viewer can never remain on an unloaded placeholder.
+                    // the viewer can never remain on an unloaded placeholder or stale proxy.
                     DispatchDeferredAdvancedPreviewBrowse();
+                    if (wasBrowseSettlePendingOnDeactivate)
+                        ResumeSettledBrowseAfterHeldKeyRelease(false);
                     CancelDelayedLoadOverlay();
                     CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                     if (toolbarAutoHideAnimating_) {
@@ -10808,14 +10819,15 @@ private:
                 }
                 if (wParam == kBrowseExpandedPrefetchTimerId) {
                     KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
-                    if (shuttingDown_.load() || windowMinimized_ ||
-                        navigationState_.fast || navigationHeldKey_ != 0 ||
-                        imageLoad_.IsForegroundActive() ||
-                        imageCache_.IsViewportPrefetchPaused() ||
-                        files_.empty() || currentIndex_ >= files_.size() ||
-                        CurrentFileUsesStandaloneViewer()) {
+                    if (!CanScheduleExpandedBrowsePrefetch()) {
+                        browseExpandedPrefetchDeferredByForeground_ = false;
                         return 0;
                     }
+                    if (ForegroundWorkBlockingExpandedBrowsePrefetch()) {
+                        browseExpandedPrefetchDeferredByForeground_ = true;
+                        return 0;
+                    }
+                    browseExpandedPrefetchDeferredByForeground_ = false;
                     QueueAdjacentPrefetch();
                     ArmSettledBrowseGpuHotRingWarm();
                     return 0;
@@ -10832,6 +10844,10 @@ private:
                     }
                     return 0;
                 }
+                if (wParam == kExplorerOrderNavigationGraceTimerId) {
+                    HandleExplorerOrderNavigationGraceTimeout();
+                    return 0;
+                }
                 if (wParam == kBrowseSettleTimerId) {
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     if (navigationHeldKey_ != 0) {
@@ -10840,10 +10856,24 @@ private:
                         // released key uses the same end-of-hold transition.
                         if ((GetAsyncKeyState(static_cast<int>(navigationHeldKey_ & 0xffu)) & 0x8000) != 0) {
                             ArmBrowseSettleTimer(120u);
-                        } else {
-                            EndBrowseKeyHold(navigationHeldKey_);
+                            return 0;
                         }
-                        return 0;
+                        const WPARAM releasedKey = navigationHeldKey_;
+                        // Wait only on an active timer from WM_KEYUP; when this
+                        // timer itself fires with the key already up, settle now
+                        // instead of deferring back to the just-killed timer.
+                        const auto releaseDisposition = fasticc::ResolveBrowseKeyHoldReleaseDisposition(
+                            navigationState_.fast, navigationTapSettlePending_, false);
+                        if (releaseDisposition == fasticc::BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow &&
+                            navigationTapSettlePending_) {
+                            if (!ClearReleasedBrowseKeyHoldState(releasedKey)) {
+                                navigationHeldKey_ = 0;
+                                navigationKeyDownTick_ = 0u;
+                            }
+                        } else {
+                            EndBrowseKeyHold(releasedKey);
+                            return 0;
+                        }
                     }
                     const bool settledHeldFast = navigationState_.fast;
                     const bool tapSettlePending = navigationTapSettlePending_;
@@ -34817,6 +34847,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void BeginBrowseKeyHold(WPARAM key) {
+        if (files_.empty() && !folderBrowse_.InitialPathResolvePending()) return;
         if (!IsBrowseNavigationKey(key) &&
             fasticc::ShortcutVirtualKey(settings_.shortcutPrevious) != static_cast<std::uint8_t>(key & 0xffu) &&
             fasticc::ShortcutVirtualKey(settings_.shortcutNext) != static_cast<std::uint8_t>(key & 0xffu)) return;
@@ -34964,6 +34995,13 @@ void RefreshUiFeedbackTicker() {
                 qiewer::integration::BrowseRoute::QiewerRaster;
     }
 
+    bool LargePsdSpeculativeWork(const std::wstring& path) const {
+        if (!IsPsdExtension(path)) return false;
+        constexpr std::uint64_t kLargePsdPrefetchLimit = 128ull * 1024ull * 1024ull;
+        const FileIdentityRecord identity = CachedFolderIdentity(path);
+        return identity.valid && identity.fileSize > kLargePsdPrefetchLimit;
+    }
+
     bool ViewportPrefetchPolicy(const std::wstring& path) const {
         // PDF owns a separate document worker/cache and never enters this lane.
         // Format-specific decoders remain responsible for HOW they satisfy the
@@ -34984,6 +35022,11 @@ void RefreshUiFeedbackTicker() {
         constexpr std::uint64_t kSlowProgressiveCmykPixels = 50000000ull;
         const std::uint64_t pixels = static_cast<std::uint64_t>(traits.width) * traits.height;
         return traits.progressive && traits.cmyk && pixels > kSlowProgressiveCmykPixels;
+    }
+
+    static UINT RequiredRawPreviewEdge(const DecodedImage& image) {
+        const UINT sourceEdge = std::max(image.sourceWidth, image.sourceHeight);
+        return sourceEdge ? std::min(sourceEdge, kFastBrowsePreviewEdge) : kFastBrowsePreviewEdge;
     }
 
     bool RasterReadyForViewport(
@@ -35074,13 +35117,16 @@ void RefreshUiFeedbackTicker() {
             const auto& path = ordered ? *ordered : files_[*localIndex];
             // Native/detail work yields to every neighbour that participates in
             // the shared ViewportReady contract, regardless of decoder format.
-            if (!ViewportPrefetchPolicy(path)) continue;
-            // Use the same ViewportReady authority as navigation, prefetch
-            // scheduling and GPU warming. An oversized Native payload is not
-            // enough to open the idle-Native gate when the bounded neighbour
-            // representation still needs to be prepared.
-            const auto cached = GetCachedViewportImage(path);
-            if (!cached && !GetCachedAnimationBrowseImage(path)) return false;
+            if (!ViewportPrefetchPolicy(path) || LargePsdSpeculativeWork(path)) continue;
+            if (GetCachedViewportImage(path) || GetCachedAnimationBrowseImage(path)) continue;
+            // A terminal RAW attempt leaves no further work for this neighbour.
+            // Presentation still uses the ViewportReady checks above.
+            if (!IsRawExtension(path)) return false;
+            const auto companion = RawViewportJpegCompanionPath(path);
+            if (!imageCache_.RawViewportSaturated(
+                    LogicalCacheKey(path), CachedFolderIdentity(path),
+                    imageCache_.CurrentPrefetchEpoch(), ForegroundPreviewEdgeForPath(path),
+                    companion.empty() ? LogicalPathKey{} : LogicalCacheKey(companion))) return false;
         }
         return true;
     }
@@ -35089,7 +35135,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = CurrentSourcePath();
         if (workspaceMode_ != WorkspaceMode::Normal || !fitMode_ || dirty_ ||
             !currentImageMatchesSource_ || !currentImage_ || !currentImage_->displayProxy ||
-            !ViewportPrefetchPolicy(path) || IsAiExtension(path) ||
+            !ViewportPrefetchPolicy(path) || IsAiExtension(path) || LargePsdSpeculativeWork(path) ||
             imageCache_.IsViewportPrefetchPaused() ||
             imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() ||
             imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty() ||
@@ -35287,9 +35333,66 @@ void RefreshUiFeedbackTicker() {
         QueueCurrentDecode(path, generation, requestedEdge, false, false, false);
     }
 
-    void EndBrowseKeyHold(WPARAM key) {
-        if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return;
-        const bool wasFastNavigation = navigationState_.fast;
+    bool CanScheduleExpandedBrowsePrefetch() const {
+        return !shuttingDown_.load() && !windowMinimized_ &&
+            !navigationState_.fast && navigationHeldKey_ == 0 &&
+            !navigationTapSettlePending_ &&
+            !imageCache_.IsViewportPrefetchPaused() &&
+            !files_.empty() && currentIndex_ < files_.size() &&
+            !CurrentFileUsesStandaloneViewer();
+    }
+
+    bool ForegroundWorkBlockingExpandedBrowsePrefetch() const {
+        return imageLoad_.IsForegroundActive() ||
+            HasPendingStableFullResolutionCommit() ||
+            IsCurrentPendingForeground();
+    }
+
+    // The 180 ms expanded-prefetch timer can fire while settled current-target
+    // foreground decoding or cooperative/stable commit is still active. Resume
+    // it once that foreground work finishes for the same settled target.
+    void ResumeDeferredExpandedBrowsePrefetchIfReady() {
+        if (!browseExpandedPrefetchDeferredByForeground_) return;
+        if (!CanScheduleExpandedBrowsePrefetch() ||
+            ForegroundWorkBlockingExpandedBrowsePrefetch()) {
+            return;
+        }
+        browseExpandedPrefetchDeferredByForeground_ = false;
+        QueueAdjacentPrefetch();
+        ArmSettledBrowseGpuHotRingWarm();
+    }
+
+    // A cheap proxy can finish its first paint and post-paint housekeeping while
+    // the navigation key is still held. That one-shot handler declines settled
+    // promotion under held-key admission; releasing the key must resume it.
+    // When paint/housekeeping or current-target work is pending, leave the
+    // continuation with the existing first-paint handler instead of racing it.
+    void ResumeSettledBrowseAfterHeldKeyRelease(bool warmNeighbours) {
+        if (navigationHeldKey_ != 0 || navigationState_.fast ||
+            navigationTapSettlePending_ || workspaceMode_ != WorkspaceMode::Normal ||
+            SequenceActive()) return;
+        const bool currentTargetWorkRunning = IsCurrentPendingForeground() ||
+            IsCurrentForegroundDecode() || NavigationPrefetchHandoffCurrent();
+        if (currentTargetWorkRunning || firstDrawPending_ ||
+            postPaintBrowsePrefetchPending_) return;
+        const std::wstring path = CurrentSourcePath();
+        if (path.empty() || !currentImage_ || !currentImageMatchesSource_ ||
+            displayedSourceIdentityPath_.empty() ||
+            !SamePath(displayedSourceIdentityPath_, path) ||
+            presentationSerial_ == 0u ||
+            fullyPaintedPresentationSerial_ != presentationSerial_) return;
+
+        if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();
+        // Focus loss may swallow WM_KEYUP. Complete the current target, but do
+        // not speculate over neighbours or warm GPU resources while inactive.
+        if (warmNeighbours) {
+            QueueAdjacentPrefetch();
+            ArmSettledBrowseGpuHotRingWarm();
+        }
+    }
+
+    bool ClearReleasedBrowseKeyHoldState(WPARAM key) {
+        if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return false;
         if (navigationProcessPersistentRibbon_) {
             const auto releasedAt = GetTickCount64();
             navigationRibbonPhase_ = fasticc::AdvanceNavigationRibbonPhase(
@@ -35298,12 +35401,24 @@ void RefreshUiFeedbackTicker() {
         }
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
+        return true;
+    }
+
+    void EndBrowseKeyHold(WPARAM key) {
+        if (!ClearReleasedBrowseKeyHoldState(key)) return;
+        const bool wasFastNavigation = navigationState_.fast;
 
         // Isolated taps resolve immediately. A rapid discrete burst keeps its
         // short latest-only settle timer alive across WM_KEYUP; this is not FastView.
-        if (!wasFastNavigation) {
+        const auto releaseDisposition = fasticc::ResolveBrowseKeyHoldReleaseDisposition(
+            wasFastNavigation, navigationTapSettlePending_, true);
+        if (releaseDisposition != fasticc::BrowseKeyHoldReleaseDisposition::RetireHeldFastNavigation) {
             navigationState_.visualBurst = false;
-            if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);
+            if (releaseDisposition == fasticc::BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer) {
+                return;
+            }
+            KillTimer(hwnd_, kBrowseSettleTimerId);
+            ResumeSettledBrowseAfterHeldKeyRelease(true);
             return;
         }
         KillTimer(hwnd_, kBrowseSettleTimerId);
@@ -37269,7 +37384,10 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetPendingFolderPath(path);
         folderBrowse_.ClearCompanionIndex();
         photoAssets_.clear();
-        ClearPendingNavigationSteps();
+        const bool promotedStartupNavigation = initialAuthority != nullptr &&
+            pendingNavigationIntent_.PromoteStartupToScan(
+                folderBrowse_.CurrentInitialPathGeneration(), scanGeneration);
+        if (!promotedStartupNavigation) ClearPendingNavigationSteps();
         const bool explicitInput = !orderedInputPaths.empty();
         if (explicitInput) {
             RetireExplorerOrderPending(false);
@@ -37303,6 +37421,18 @@ void RefreshUiFeedbackTicker() {
             CommitPredecodedInitialImage(path, std::move(predecodedImage));
         } else {
             LoadCurrent();
+        }
+        if (HasPendingNavigationSteps()) {
+            if (CurrentFileUsesStandaloneViewer() ||
+                BrowseContentKindForPath(path) != BrowseContentKind::Image2D) {
+                ClearPendingNavigationSteps();
+            } else if (explicitInput) {
+                if (files_.size() > 1u) ProcessPendingNavigationIntent();
+                else ClearPendingNavigationSteps();
+            } else if (folderBrowse_.DeferredFolderScanGeneration() == scanGeneration) {
+                KillTimer(hwnd_, kStartupFolderScanDelayTimerId);
+                QueueDeferredFolderScanMessage();
+            }
         }
     }
 
@@ -37645,10 +37775,32 @@ void RefreshUiFeedbackTicker() {
             !result->snapshot.scanSucceeded || result->snapshot.files.size() <= 1u) {
             return;
         }
-        // The provisional list exists only to unblock left/right navigation while
-        // the full folder pass is still enriching PBR/sequence/Explorer metadata.
-        // Never replace a list that has already become useful through another path.
-        if (files_.size() > 1u) return;
+        if (folderBrowse_.HasNavigationEnumerationCommitted(result->generation) ||
+            folderBrowse_.HasFullScanIdentityAuthority()) {
+            return;
+        }
+
+        bool canMergeGroupProjection = result->snapshot.directoryEnumerationComplete && !result->snapshot.truncated;
+        if (files_.size() > 1u) {
+            std::unordered_set<LogicalPathKey> enumeratedKeys;
+            enumeratedKeys.reserve(result->snapshot.files.size());
+            for (const auto& path : result->snapshot.files) {
+                enumeratedKeys.insert(LogicalCacheKey(path));
+            }
+            std::vector<std::wstring> extraFiles;
+            for (const auto& existing : files_) {
+                if (enumeratedKeys.find(LogicalCacheKey(existing)) == enumeratedKeys.end()) {
+                    extraFiles.push_back(existing);
+                }
+            }
+            if (!extraFiles.empty()) {
+                canMergeGroupProjection = false;
+                for (auto&& extra : extraFiles) {
+                    result->snapshot.files.push_back(std::move(extra));
+                }
+            }
+        }
+
         folderBrowse_.AcceptFolderPathPolicy(fasticc::MakeLogicalPathKey(result->snapshot.requestedPath,
             result->snapshot.capturedWorkingDirectory, result->snapshot.pathCasePolicy));
 
@@ -37656,7 +37808,27 @@ void RefreshUiFeedbackTicker() {
             ? result->snapshot.requestedPath : files_[currentIndex_];
         files_ = std::move(result->snapshot.files);
         RebuildNavigationIndex();
-        folderBrowse_.ClearRawJpegGroupProjection();
+        if (settings_.rawJpegGroupBrowse && canMergeGroupProjection) {
+            folderBrowse_.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+                files_,
+                result->snapshot.pathCasePolicy,
+                result->snapshot.directoryEnumerationComplete,
+                result->snapshot.truncated,
+                result->snapshot.injectedCurrentIndex);
+        } else {
+            folderBrowse_.ClearRawJpegGroupProjection();
+            fasticc::FolderEnumerationState state;
+            if (result->snapshot.truncated) {
+                state = fasticc::FolderEnumerationState::Truncated;
+            } else if (!result->snapshot.directoryEnumerationComplete) {
+                state = fasticc::FolderEnumerationState::Pending;
+            } else if (!canMergeGroupProjection) {
+                state = fasticc::FolderEnumerationState::MergeConflict;
+            } else {
+                state = fasticc::FolderEnumerationState::FilenameComplete;
+            }
+            folderBrowse_.CommitEnumerationState(result->generation, state);
+        }
         photoAssets_ = std::move(result->snapshot.assets);
         sequenceSession_.ResetCandidateFlags(files_.size());
         InvalidateNormalThumbnailBrowserCandidateCache();
@@ -37673,7 +37845,15 @@ void RefreshUiFeedbackTicker() {
         if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
 
         if (HasPendingNavigationSteps()) {
-            ProcessPendingNavigationIntent();
+            if (ShouldDeferGroupedNavigation()) {
+                // Retain pending navigation steps until group projection becomes ready
+            } else if (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable() &&
+                (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
+                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
+                ArmExplorerOrderNavigationGraceTimer();
+            } else {
+                ProcessPendingNavigationIntent();
+            }
         } else {
             QueueAdjacentPrefetch();
         }
@@ -37702,7 +37882,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (compareSession_.PendingPrefixAfterFolderScan()) CompletePendingPrefixCompareAfterFolderScan();
         const bool ordinary = folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary;
-        if (ordinary) ResumeThumbnailDirectoryAfterOrdinaryScan(folderBrowse_.PendingFolderPath());
+        if (ordinary) {
+            ResumeThumbnailDirectoryAfterOrdinaryScan(folderBrowse_.PendingFolderPath());
+            FinalizePendingNavigationAfterScanFailure(L"folder-scan-terminal", false);
+        }
         UpdateToolbarState();
         if (refresh || !ordinary) {
             // Explicit refresh owns a visible status overlay, so repaint its canvas
@@ -37798,7 +37981,12 @@ void RefreshUiFeedbackTicker() {
             if (compareSession_.PendingPrefixAfterFolderScan()) {
                 CompletePendingPrefixCompareAfterFolderScan();
             }
-            if (!result->thumbnailOnly) ResumeThumbnailDirectoryAfterOrdinaryScan(result->snapshot.requestedPath);
+            if (!result->thumbnailOnly) {
+                ResumeThumbnailDirectoryAfterOrdinaryScan(result->snapshot.requestedPath);
+                FinalizePendingNavigationAfterScanFailure(
+                    result->snapshot.cancelled ? L"folder-scan-cancelled" : L"folder-scan-failed",
+                    !refresh && !reconcile && !result->snapshot.cancelled);
+            }
             if (refresh || result->thumbnailOnly) {
                 UpdateToolbarState();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -38012,8 +38200,22 @@ void RefreshUiFeedbackTicker() {
             }
             InvalidateCachedPaths(invalidatedPaths);
         }
-        const bool completeProjection = !folderIndexTruncated &&
+        bool allFingerprintsVerified = !folderIndexTruncated &&
+            result->snapshot.scanSucceeded &&
+            result->snapshot.directoryEnumerationComplete &&
+            !result->snapshot.currentPathInjected &&
+            result->snapshot.pathCasePolicy != fasticc::PathCasePolicy::Unknown &&
             result->snapshot.files.size() == newFingerprints.size();
+        if (allFingerprintsVerified) {
+            for (const auto& item : newFingerprints) {
+                if (!item.second.identity.valid ||
+                    item.second.source != fasticc::FolderFingerprintSource::FullScan) {
+                    allFingerprintsVerified = false;
+                    break;
+                }
+            }
+        }
+        const bool completeProjection = allFingerprintsVerified;
         folderBrowse_.ReplaceFolderFingerprints(std::move(newFingerprints));
         folderBrowse_.ReplaceCompanionIndex(
             std::move(result->rawRasterCompanionPaths), std::move(result->rasterCompanionByStem));
@@ -38024,10 +38226,19 @@ void RefreshUiFeedbackTicker() {
         RebuildNavigationIndex();
         if (settings_.rawJpegGroupBrowse) {
             folderBrowse_.RebuildRawJpegGroupProjection(files_, result->snapshot.pathCasePolicy,
-                result->snapshot.scanSucceeded, false, result->snapshot.truncated);
+                result->snapshot.scanSucceeded, false, result->snapshot.truncated,
+                result->snapshot.injectedCurrentIndex);
         } else {
             folderBrowse_.ClearRawJpegGroupProjection();
         }
+        folderBrowse_.CommitEnumerationState(result->generation,
+            folderIndexTruncated
+                ? fasticc::FolderEnumerationState::Truncated
+                : (completeProjection
+                    ? fasticc::FolderEnumerationState::IdentityVerified
+                    : (result->snapshot.directoryEnumerationComplete
+                        ? fasticc::FolderEnumerationState::FilenameComplete
+                        : fasticc::FolderEnumerationState::Pending)));
         InvalidateNormalThumbnailBrowserCandidateCache();
         PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
@@ -38057,8 +38268,12 @@ void RefreshUiFeedbackTicker() {
         }
 
         RefreshSequenceAvailability();
-        if (HasPendingNavigationSteps() && files_.size() > 1) {
-            ProcessPendingNavigationIntent();
+        if (HasPendingNavigationSteps()) {
+            if (files_.size() > 1) {
+                ProcessPendingNavigationIntent();
+            } else if (!InitialFolderScanOutstanding() && !explorerOrderPending_) {
+                ClearPendingNavigationSteps();
+            }
         } else if (preferredMemberChanged || reconcileCurrentChanged ||
             (refresh && (!visibleStillExists || visibleChangedOnDisk))) {
             // Only the changed current file is re-decoded. Unchanged files and
@@ -38626,6 +38841,7 @@ void RefreshUiFeedbackTicker() {
                 earlyFitQuality) {
                 PromoteSettledBrowsePreviewIfNeeded();
             }
+            ResumeDeferredExpandedBrowsePrefetchIfReady();
             return;
         }
         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"complete cooperative upload generation=" +
@@ -38659,6 +38875,7 @@ void RefreshUiFeedbackTicker() {
             pendingDefaultView_ = false;
         }
         CommitNormalForegroundImage(image, identity, false, baselineOverride);
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
     }
 
     void CommitNormalForegroundImage(
@@ -38952,6 +39169,7 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         InvalidateImagePresentation();
         PromoteSettledBrowsePreviewIfNeeded();
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
     }
 
     void QueueCurrentDecode(
@@ -39589,6 +39807,7 @@ void RefreshUiFeedbackTicker() {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                 }
+                ResumeDeferredExpandedBrowsePrefetchIfReady();
                 return;
             }
             const FileIdentityRecord storedIdentity = StoreCachedImage(
@@ -39608,6 +39827,7 @@ void RefreshUiFeedbackTicker() {
                     if (!integrityWarning.empty()) {
                         ShowToast(integrityWarning, 3600u);
                     }
+                    ResumeDeferredExpandedBrowsePrefetchIfReady();
                     return;
                 }
                 ResetViewForNewImage(result->fastBrowsePreview);
@@ -39656,6 +39876,7 @@ void RefreshUiFeedbackTicker() {
                 UpdateTitle();
                 UpdateToolbarState();
                 InvalidateImageViewport();
+                ResumeDeferredExpandedBrowsePrefetchIfReady();
                 return;
             }
             navigationAwaitingNewFrame_ = false;
@@ -39691,6 +39912,7 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState(); InvalidateImageViewport();
         }
         if (!result->backgroundUpgrade) {
+            ResumeDeferredExpandedBrowsePrefetchIfReady();
         }
     }
 
@@ -39773,6 +39995,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         imageCache_.NotifyPrefetchWorkers();
+        ResumeDeferredExpandedBrowsePrefetchIfReady();
         navigationAwaitingNewFrame_ = false;
         navigationTargetVisualAckPending_ = false;
         navigationProcessFeedbackActive_ = false;
@@ -43485,6 +43708,7 @@ void RefreshUiFeedbackTicker() {
                     if (!navigationState_.fast && navigationHeldKey_ == 0 &&
                         !windowMinimized_ && !imageCache_.IsViewportPrefetchPaused()) {
                         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+                        browseExpandedPrefetchDeferredByForeground_ = false;
                         SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, 16u, nullptr);
                     }
                 }
@@ -43688,6 +43912,7 @@ void RefreshUiFeedbackTicker() {
         ResetBrowseWheelZoomGroup();
         KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+        browseExpandedPrefetchDeferredByForeground_ = false;
         CancelPendingFullUpgrade();
         // The deferred prefetch belongs to the presentation that armed it.
         // Superseding navigation must not schedule around a stale centre.
@@ -43764,16 +43989,10 @@ void RefreshUiFeedbackTicker() {
             }
             if (navigationCachedViewport && IsRawExtension(requestedPath) &&
                 navigationCachedViewport->fromRawPreview) {
-                const UINT sourceEdge = std::max(
-                    navigationCachedViewport->sourceWidth,
-                    navigationCachedViewport->sourceHeight);
-                const UINT requiredPreviewEdge = sourceEdge
-                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                    : kFastBrowsePreviewEdge;
                 if (!imageCache_.CanReuseRawPreview(
                         LogicalCacheKey(requestedPath),
                         navigationCachedIdentity,
-                        requiredPreviewEdge)) {
+                        RequiredRawPreviewEdge(*navigationCachedViewport))) {
                     navigationCachedViewport.reset();
                     navigationCachedIdentity = {};
                 }
@@ -44033,11 +44252,8 @@ void RefreshUiFeedbackTicker() {
 
         if (image && IsRawExtension(path) && image->fromRawPreview) {
             const auto rawAuthority = imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path), image.get());
-            const auto sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
-            const auto requiredPreviewEdge = sourceEdge ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                                                       : kFastBrowsePreviewEdge;
             const bool canReuse = imageCache_.CanReuseRawPreview(
-                LogicalCacheKey(path), cachedIdentity, requiredPreviewEdge);
+                LogicalCacheKey(path), cachedIdentity, RequiredRawPreviewEdge(*image));
             if (canReuse) {
                 fasticc::AppendDiagnosticLog(
                     L"RAW_CACHE_HIT",
@@ -44271,7 +44487,19 @@ void RefreshUiFeedbackTicker() {
         if (IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1) {
             StepSequence(direction); return;
         }
-        if (!CurrentOperationGate().CanNavigate().allowed) return;
+        const auto navigationGate = CurrentOperationGate().CanNavigate();
+        if (!navigationGate.allowed) {
+            if (direction != 0 &&
+                navigationGate.block == fasticc::OperationGateBlock::NoSource &&
+                files_.empty() &&
+                workspaceMode_ == WorkspaceMode::Normal &&
+                folderBrowse_.InitialPathResolvePending() &&
+                !startupDirectModelEntryPending_ &&
+                !startupDirectPdfEntryPending_) {
+                QueueStartupPendingNavigationStep(direction);
+            }
+            return;
+        }
         if (files_.empty() || direction == 0) return;
         CloseModeGuidancePopup();
         // PDF and 3D are standalone single-file viewers. Folder navigation belongs
@@ -44282,8 +44510,9 @@ void RefreshUiFeedbackTicker() {
         const bool reconcilePending = folderBrowse_.IsLiveFolderReconcile() &&
             (folderBrowse_.FolderScanPending() || (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable()));
         const bool useLocalReconcile = reconcilePending && !folderBrowse_.OrderWindow().usable();
+        const bool needsGroupProjectionForNavigation = ShouldDeferGroupedNavigation();
         if (!useLocalReconcile &&
-            (files_.size() <= 1 || (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable())) &&
+            (files_.size() <= 1 || needsGroupProjectionForNavigation) &&
             InitialFolderScanOutstanding() && !shuttingDown_.load()) {
             // During startup the browse list is intentionally seeded with only
             // the requested file.  Never drop the first navigation merely
@@ -44311,6 +44540,7 @@ void RefreshUiFeedbackTicker() {
             (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
             QueuePendingNavigationStep(direction);
+            ArmExplorerOrderNavigationGraceTimer();
             return;
         }
         if (!reconcilePending) MaybeExtendExplorerOrder(direction);
@@ -44318,6 +44548,7 @@ void RefreshUiFeedbackTicker() {
             ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
         if (explorerTarget && explorerTarget->empty() && explorerOrderPending_ && !reconcilePending) {
             QueuePendingNavigationStep(direction);
+            ArmExplorerOrderNavigationGraceTimer();
             return;
         }
         if (explorerTarget && explorerTarget->empty()) {
@@ -44489,6 +44720,9 @@ void RefreshUiFeedbackTicker() {
 
     void MaybeWarmCmykProof() {
         RetireStaleCmykProof();
+        // PSD/PSB paper proof is available by explicit badge click. Avoid
+        // an automatic second composite read immediately after navigation.
+        if (IsPsdExtension(displayedSourceIdentityPath_)) return;
         if (cmykProof_ || cmykProofPending_ || !CanSwitchCmykProof() ||
             fileDetailsHidden_ || firstDrawPending_ || windowMinimized_ ||
             navigationState_.fast || navigationHeldKey_ != 0 || navigationTapSettlePending_ ||
@@ -45463,6 +45697,8 @@ void RefreshUiFeedbackTicker() {
             ? std::vector<int>{direction, -direction, direction * 2, -direction * 2}
             : std::vector<int>{direction, -direction};
         size_t uploaded = 0u;
+        std::vector<std::pair<LogicalPathKey, bool>> residentHotRing;
+        residentHotRing.reserve(offsets.size());
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
             if (ordered && ordered->empty()) continue;
@@ -45487,14 +45723,34 @@ void RefreshUiFeedbackTicker() {
             if (!image) image = GetCachedAnimationBrowseImage(candidate, &identity);
             if (!image) continue;
 
+            const LogicalPathKey candidateKey = LogicalCacheKey(candidate);
+            const bool nativeDetail = !image->displayProxy && !image->sequenceProxy && !image->IsAnimated();
             ID2D1Bitmap* existing = nullptr;
             if (AcquireNormalGpuBitmap(candidate, image, &existing, &identity)) {
                 SafeRelease(existing);
+                residentHotRing.emplace_back(candidateKey, nativeDetail);
                 continue;
             }
             SafeRelease(existing);
 
             if (!CacheNormalGpuBitmap(candidate, image, &identity)) continue;
+            const bool retained = nativeDetail
+                ? imageCache_.HasNativeGpuFrame(candidateKey)
+                : imageCache_.HasGpuFrame(candidateKey);
+            const bool evictedHigherPriority = std::any_of(
+                residentHotRing.begin(), residentHotRing.end(),
+                [&](const auto& entry) {
+                    if (entry.first == candidateKey) return false;
+                    return !(entry.second
+                        ? imageCache_.HasNativeGpuFrame(entry.first)
+                        : imageCache_.HasGpuFrame(entry.first));
+                });
+            if (!retained || evictedHigherPriority) {
+                // Stop re-arming the 1 ms warm timer once byte pressure or cache
+                // bounds begin evicting earlier hot-ring entries; otherwise the
+                // next tick immediately re-uploads and thrashes endlessly.
+                return 0u;
+            }
             ++uploaded;
             fasticc::AppendDiagnosticLogVerbose(
                 L"VIEWPORT_GPU_READY",
@@ -55435,8 +55691,10 @@ void RefreshUiFeedbackTicker() {
             // Keep the full-scan identity requirement before admitting that one
             // source. Manual deletion may review a changed version explicitly;
             // continuations retain the original strict snapshot requirement.
+            if (!folderBrowse_.HasFullScanIdentityAuthority()) return {};
             const auto fingerprint = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(displayPath));
             if (!fingerprint || !fingerprint->identity.valid ||
+                fingerprint->source != fasticc::FolderFingerprintSource::FullScan ||
                 (!allowChangedVersions &&
                  !SameFileIdentity(fingerprint->identity, QueryFileIdentity(displayPath)))) return {};
             if (capturedMembers) capturedMembers->front().second = fingerprint->identity;
@@ -65031,6 +65289,54 @@ void RefreshUiFeedbackTicker() {
             qiewer::psdedit::SetHostImageRect(psdQuickEditWindow_, imageRect);
     }
 
+    void PreparePsdEditorEntryPreview(
+        qiewer::psdedit::OpenOptions& options,
+        const FileIdentityRecord& sourceIdentity,
+        std::vector<BYTE>& scaledPixels) const {
+        if (!currentImageMatchesSource_ || !currentImage_ ||
+            !SamePath(displayedSourceIdentityPath_, options.path) ||
+            !SameFileIdentity(displayedSourceIdentity_, sourceIdentity)) return;
+
+        const UINT width = currentImage_->width;
+        const UINT height = currentImage_->height;
+        const UINT edge = std::max(width, height);
+        const std::uint64_t pixelCount = static_cast<std::uint64_t>(width) * height;
+        if (!pixelCount || pixelCount > (std::numeric_limits<std::size_t>::max)() / 4u) return;
+        const std::size_t bytes = static_cast<std::size_t>(pixelCount) * 4u;
+        // The PSD editor composites and paints in sRGB without monitor ICC
+        // transforms; pass working sRGB so exact-preview replacement does not
+        // shift colors on custom-ICC monitors.
+        const auto& pixels = currentImage_->srgbPixels;
+        if (pixels.size() != bytes) return;
+
+        // Open copies the borrowed premultiplied BGRA pixels. Reuse the
+        // source buffer directly when it already fits the transition budget.
+        if (edge <= qiewer::psdedit::kHostPreviewMaxEdge) {
+            options.hostPreviewBgra = pixels.data();
+            options.hostPreviewBytes = bytes;
+            options.hostPreviewWidth = width;
+            options.hostPreviewHeight = height;
+            return;
+        }
+
+        const double scale = static_cast<double>(qiewer::psdedit::kHostPreviewMaxEdge) / edge;
+        const UINT targetWidth = std::max<UINT>(1u, static_cast<UINT>(std::lround(width * scale)));
+        const UINT targetHeight = std::max<UINT>(1u, static_cast<UINT>(std::lround(height * scale)));
+        scaledPixels.resize(static_cast<std::size_t>(targetWidth) * targetHeight * 4u);
+        for (UINT y = 0; y < targetHeight; ++y) {
+            const auto sourceY = static_cast<std::size_t>(y) * height / targetHeight;
+            for (UINT x = 0; x < targetWidth; ++x) {
+                const auto sourceX = static_cast<std::size_t>(x) * width / targetWidth;
+                std::memcpy(scaledPixels.data() + (static_cast<std::size_t>(y) * targetWidth + x) * 4u,
+                    pixels.data() + (sourceY * width + sourceX) * 4u, 4u);
+            }
+        }
+        options.hostPreviewBgra = scaledPixels.data();
+        options.hostPreviewBytes = scaledPixels.size();
+        options.hostPreviewWidth = targetWidth;
+        options.hostPreviewHeight = targetHeight;
+    }
+
     void EnterPsdQuickEdit() {
         if (PsdQuickEditActive()) {
             SetFocus(psdQuickEditWindow_);
@@ -65047,10 +65353,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         CloseContextPopup();
-        // Keep the current Viewer frame visible while PSD parsing and its first
-        // bounded composite are prepared. The existing centered processing HUD has
-        // a pulsing accent, so it provides real animated feedback without creating
-        // another window or blocking the UI message loop.
+        // Retain the Viewer frame and processing HUD until the layer list is ready.
         BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, psdQuickEditGeneration_, L"正在准备 PSD 编辑…");
         RefreshUiFeedbackTicker();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -65063,12 +65366,10 @@ void RefreshUiFeedbackTicker() {
         options.generation = imageLoad_.CurrentGeneration();
         options.hostImageRectValid = EmbeddedEditorImageRect(options.hostImageRect);
         options.animateEntry = settings_.uiAnimations;
-        options.hostPreviewBgra = nullptr;
-        options.hostPreviewBytes = 0;
-        options.hostPreviewWidth = 0;
-        options.hostPreviewHeight = 0;
         options.deferShowUntilReady = true;
         const auto compositeSourceIdentity = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeBefore);
+        std::vector<BYTE> scaledEntryPreview;
+        PreparePsdEditorEntryPreview(options, compositeSourceIdentity, scaledEntryPreview);
         options.compositePreviewDecoder = [compositeSourceIdentity](const std::wstring& source, std::uint32_t edge,
                 psdtext::RgbRaster& raster, std::string& note, const std::function<bool()>& cancelled) {
             if (cancelled && cancelled()) return false;
@@ -68631,7 +68932,9 @@ void RefreshUiFeedbackTicker() {
                         // already available even if later work throws.
                         activePrefetchPath = request.path;
                         activePrefetchKey = request.key;
-                        if (!imageCache_.TryBeginPrefetch(request)) {
+                        const bool rawViewportRequest = viewportRequest && IsRawExtension(request.path);
+                        if (!imageCache_.TryBeginPrefetch(
+                                request, rawViewportRequest ? &expectedIdentity : nullptr)) {
                             activePrefetchPath.clear();
                             activePrefetchKey = {};
                             continue;
@@ -68858,8 +69161,26 @@ void RefreshUiFeedbackTicker() {
                                     decodedIdentity.logicalPathKey, image, decodedIdentity, request.epoch,
                                     false, prefetchRawAuthority);
                                 if (!stored) prefetchRetiredCount_.fetch_add(1u, std::memory_order_relaxed);
-                                if (stored) TrimCacheLocked();
                                 reportReady = stored;
+                                bool rawPreviewReusable = true;
+                                if (stored && rawViewportRequest && image->fromRawPreview) {
+                                    rawPreviewReusable = fasticc::CanReuseRawPreview(
+                                        prefetchRawAuthority, decodedIdentity, decodedIdentity,
+                                        RequiredRawPreviewEdge(*image), image.get());
+                                    if (!rawPreviewReusable || !RasterReadyForViewport(
+                                            image, request.fitViewportWidth, request.fitViewportHeight)) {
+                                        imageCache_.RecordRawViewportSaturation(
+                                            decodedIdentity.logicalPathKey, decodedIdentity,
+                                            request.epoch, request.maximumEdge, request.viewportSourceKey);
+                                        fasticc::AppendDiagnosticLogVerbose(
+                                            L"RAW_VIEWPORT_SATURATED",
+                                            L"edge=" + std::to_wstring(request.maximumEdge) +
+                                            L" delivered=" + std::to_wstring(std::max(image->width, image->height)) +
+                                            L" reusable=" + std::to_wstring(rawPreviewReusable ? 1 : 0) +
+                                            L" path=" + request.path);
+                                    }
+                                }
+                                if (stored) TrimCacheLocked();
                                 if (stored && image && !request.sequenceProxy && !image->IsAnimated()) {
                                     const std::uint32_t sourceWidth =
                                         image->sourceWidth != 0u ? image->sourceWidth : image->width;
@@ -68869,7 +69190,7 @@ void RefreshUiFeedbackTicker() {
                                         (std::max)(sourceWidth, sourceHeight) >= 3840u;
                                     const bool ordinaryRaster = OrdinaryRasterViewportPolicy(request.path);
                                     const bool viewportPrepared =
-                                        !image->firstFrameOnly &&
+                                        rawPreviewReusable && !image->firstFrameOnly &&
                                         RasterReadyForViewport(image, request.fitViewportWidth, request.fitViewportHeight);
                                     const std::uint64_t readyTick = GetTickCount64();
                                     const std::uint64_t queuedElapsed =
@@ -69051,13 +69372,8 @@ void RefreshUiFeedbackTicker() {
             SameFileIdentity(currentIdentity, proxy.identity) &&
             RasterReadyForViewport(proxy.image, viewportWidth, viewportHeight)) {
             if (IsRawExtension(path) && proxy.image->fromRawPreview) {
-                const UINT sourceEdge = std::max(
-                    proxy.image->sourceWidth, proxy.image->sourceHeight);
-                const UINT requiredPreviewEdge = sourceEdge
-                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                    : kFastBrowsePreviewEdge;
                 if (!imageCache_.CanReuseRawPreview(
-                        cacheKey, proxy.identity, requiredPreviewEdge)) {
+                        cacheKey, proxy.identity, RequiredRawPreviewEdge(*proxy.image))) {
                     if (identityOut) *identityOut = {};
                     return nullptr;
                 }
@@ -69299,6 +69615,11 @@ void RefreshUiFeedbackTicker() {
                 HasExtension(candidate, {L".webp", L".tif", L".tiff"});
             bool firstFrameRequest = false;
             bool cachedSatisfies = false;
+            const bool rawViewportRequest = viewportRequest && IsRawExtension(candidate);
+            const auto candidateIdentity = rawViewportRequest
+                ? CachedFolderIdentity(candidate) : FileIdentityRecord{};
+            const auto companion = rawViewportRequest ? RawViewportJpegCompanionPath(candidate) : std::wstring{};
+            const auto companionKey = companion.empty() ? LogicalPathKey{} : LogicalCacheKey(companion);
             if (thumbnailRequest) {
                 cachedSatisfies =
                     LookupThumbnailImage(LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image != nullptr;
@@ -69308,6 +69629,13 @@ void RefreshUiFeedbackTicker() {
                 // it can technically cover the viewport at full resolution.
                 cachedSatisfies = GetCachedViewportImage(candidate) != nullptr ||
                     GetCachedAnimationBrowseImage(candidate) != nullptr;
+                if (!cachedSatisfies && rawViewportRequest && imageCache_.RawViewportSaturated(
+                        LogicalCacheKey(candidate), candidateIdentity, epoch, requestedEdge, companionKey)) {
+                    fasticc::AppendDiagnosticLogVerbose(L"RAW_VIEWPORT_SATURATED",
+                        L"event=skip-repeat edge=" + std::to_wstring(requestedEdge) +
+                        L" path=" + candidate);
+                    continue;
+                }
                 if (firstFrameCapableRoute && !cachedSatisfies) {
                     const bool hasFirstFrame = GetCachedRasterFirstFrame(candidate) != nullptr;
                     firstFrameRequest = !hasFirstFrame;
@@ -69330,9 +69658,9 @@ void RefreshUiFeedbackTicker() {
                 request.firstFrameRequest = firstFrameRequest;
                 request.fitViewportWidth = fitViewportWidth;
                 request.fitViewportHeight = fitViewportHeight;
-                request.viewportSourcePath = RawViewportJpegCompanionPath(candidate);
+                request.viewportSourcePath = companion;
                 if (!request.viewportSourcePath.empty()) {
-                    request.viewportSourceKey = LogicalCacheKey(request.viewportSourcePath);
+                    request.viewportSourceKey = companionKey;
                     fasticc::AppendDiagnosticLogVerbose(
                         L"VIEWPORT_PROXY_PLAN",
                         L"source=sibling_jpeg raw=" + candidate +
@@ -69347,7 +69675,7 @@ void RefreshUiFeedbackTicker() {
                 std::move(request),
                 cachedSatisfies,
                 nowTick,
-                maximumPendingPrefetch);
+                maximumPendingPrefetch, false, rawViewportRequest ? &candidateIdentity : nullptr);
             if (queued && viewportRequest) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"VIEWPORT_PREFETCH_QUEUED",
@@ -69387,9 +69715,11 @@ void RefreshUiFeedbackTicker() {
             const UINT remaining = static_cast<UINT>(
                 std::max<ULONGLONG>(1u, kBrowseExpandedPrefetchSettleMs - quietElapsed));
             KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+            browseExpandedPrefetchDeferredByForeground_ = false;
             SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, remaining, nullptr);
         } else if (settled) {
             KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+            browseExpandedPrefetchDeferredByForeground_ = false;
         }
         const auto horizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(
             memory.ullTotalPhys, memory.ullAvailPhys, settled);
@@ -69425,6 +69755,7 @@ void RefreshUiFeedbackTicker() {
             // prefetch lane. Current-target feedback is cache/embedded-only and the
             // settled foreground target retains the established quality path.
             if (navigationState_.fast && IsPsdExtension(candidate)) continue;
+            if (LargePsdSpeculativeWork(candidate)) continue;
             if (IsRawExtension(candidate)) {
                 if (settled && std::abs(offset) > 2 &&
                     rawExtendedUsed++ >= rawAheadLimit) {
@@ -70012,6 +70343,7 @@ private:
     std::atomic<std::uint64_t> externalEditPrepareTerminalFallbackGeneration_{0u};
     std::atomic<std::uint64_t> externalEditWatchTerminalFallbackGeneration_{0u};
     bool explorerOrderPending_ = false;
+    bool explorerOrderGraceTimerArmed_ = false;
     std::uint64_t explorerOrderPendingGeneration_ = 0u;
     std::uint64_t explorerOrderPendingSerial_ = 0u;
     std::atomic<std::uint64_t> explorerOrderWorkSerial_{0u};
@@ -70604,6 +70936,7 @@ private:
     bool navigationVisualAckPending_ = false;
     bool navigationTargetVisualAckPending_ = false;
     bool navigationTapSettlePending_ = false;
+    bool browseExpandedPrefetchDeferredByForeground_ = false;
     bool previewSurfaceRasterHandoffPending_ = false;
     bool retirePreviewSurfaceAfterRasterPaint_ = false;
     std::uint64_t navigationFeedbackMissSerial_ = 0u;

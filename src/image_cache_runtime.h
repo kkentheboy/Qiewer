@@ -214,6 +214,14 @@ struct RawPreviewAuthoritySlot {
     RawPreviewAuthority authority = RawPreviewAuthority::Unknown;
 };
 
+// Terminal best-effort RAW preview for only one file identity / epoch / quality.
+struct RawViewportSaturation {
+    FileIdentityRecord identity{};
+    LogicalPathKey viewportSourceKey;
+    std::uint64_t epoch = 0u;
+    std::uint32_t requestedEdge = 0u;
+};
+
 inline bool MatchesGpuFramePayload(
     const GpuFrameEntry& entry,
     const std::shared_ptr<DecodedImage>& image) noexcept {
@@ -764,6 +772,37 @@ public:
             authIt->second.authority, idIt->second, currentIdentity, requestedQuality, preview);
     }
 
+    // Untrusted or smaller-than-viewport RAW previews must never restart
+    // speculative decoding indefinitely. This marker only stops background
+    // scheduling; it does NOT grant any RAW display/cache reuse authority.
+    void RecordRawViewportSaturation(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        const LogicalPathKey& viewportSourceKey = {}) {
+        if (path.empty() || !identity.valid || requestedEdge == 0u) return;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (epoch != prefetchEpoch_.load(std::memory_order_acquire)) return;
+        const auto found = rawViewportSaturations_.find(path);
+        if (found != rawViewportSaturations_.end() &&
+            found->second.epoch == epoch &&
+            SameFileIdentity(found->second.identity, identity) &&
+            found->second.viewportSourceKey == viewportSourceKey &&
+            found->second.requestedEdge >= requestedEdge) {
+            return;
+        }
+        rawViewportSaturations_[path] = {identity, viewportSourceKey, epoch, requestedEdge};
+    }
+
+    bool RawViewportSaturated(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        const LogicalPathKey& viewportSourceKey = {}) const {
+        if (!identity.valid || requestedEdge == 0u) return false;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return RawViewportSaturatedLocked(
+            path, identity, epoch, requestedEdge, viewportSourceKey);
+    }
+
     FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cacheIdentity_.find(path);
@@ -796,6 +835,7 @@ public:
         eraseMatching(prefetchFailedEpoch_);
         eraseMatching(prefetchFailureAttempts_);
         eraseMatching(prefetchRetryAfterTick_);
+        eraseMatching(rawViewportSaturations_);
         for (auto it = rawPreviewAuthority_.begin(); it != rawPreviewAuthority_.end();)
             it = predicate(it->first) ? rawPreviewAuthority_.erase(it) : std::next(it);
         for (auto it = sequenceFailedPaths_.begin(); it != sequenceFailedPaths_.end();) {
@@ -927,7 +967,10 @@ public:
         // A worker can still unwind after this point, but it cannot commit an
         // old payload after the owner has retired the epoch.
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        return prefetchEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        const std::uint64_t next =
+            prefetchEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        rawViewportSaturations_.clear();
+        return next;
     }
     void NotifyPrefetchWorkers() noexcept { prefetchCondition_.notify_all(); }
     bool TakePrefetchUiServiceRetryNeeded() noexcept {
@@ -1015,12 +1058,14 @@ public:
         prefetchFailedEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
+        rawViewportSaturations_.clear();
     }
     void ClearPrefetchFailureForPath(const LogicalPathKey& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
         prefetchRetryAfterTick_.erase(path);
+        rawViewportSaturations_.erase(path);
         if (sequenceFailedPaths_.erase(path) > 0u) {
             sequenceFailedCount_.fetch_sub(1u, std::memory_order_relaxed);
         }
@@ -1036,6 +1081,7 @@ public:
             prefetchFailedEpoch_.clear();
             prefetchFailureAttempts_.clear();
             prefetchRetryAfterTick_.clear();
+            rawViewportSaturations_.clear();
             sequenceFailedPaths_.clear();
             sequenceFailedCount_.store(0u, std::memory_order_relaxed);
         }
@@ -1059,6 +1105,7 @@ public:
         prefetchFailedEpoch_.clear();
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
+        rawViewportSaturations_.clear();
         sequenceFailedPaths_.clear();
         sequenceFailedCount_.store(0u, std::memory_order_relaxed);
     }
@@ -1271,6 +1318,12 @@ public:
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
         constexpr std::size_t kNativeRecentItemLimit = 3u;
+        // Normal browsing keeps the settled viewport hot ring (current + N+/-1/N+/-2)
+        // resident for native frames too when byte budget permits; otherwise
+        // uploading N+/-2 would evict N+/-1 and re-arm the 1 ms warm timer.
+        const std::size_t nativeItemLimit = sequenceMode
+            ? kNativeRecentItemLimit
+            : std::max<std::size_t>(kNativeRecentItemLimit, normalItemLimit);
         // Normal browsing reserves half of the GPU cache budget for bounded
         // Proxy frames. Native recent frames have a smaller soft budget and may
         // exceed it only when the protected current presentation itself is large.
@@ -1294,7 +1347,7 @@ public:
             }
             return candidate;
         };
-        while (nativeGpuFrames_.size() > kNativeRecentItemLimit ||
+        while (nativeGpuFrames_.size() > nativeItemLimit ||
                (!sequenceMode && nativeGpuBytes_ > nativeSoftBudget)) {
             auto candidate = chooseNative();
             if (candidate == nativeGpuFrames_.end()) break;
@@ -1393,9 +1446,19 @@ public:
         bool cachedSatisfies,
         std::uint64_t nowTick,
         std::size_t maximumPending,
-        bool removeAnyEpoch = false) {
+        bool removeAnyEpoch = false,
+        const FileIdentityRecord* rawViewportIdentity = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) || cachedSatisfies) {
+            return false;
+        }
+        const bool rawViewportRequest = rawViewportIdentity &&
+            rawViewportIdentity->valid && !request.sequenceProxy &&
+            !request.parallelThumbnail && !request.firstFrameRequest &&
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+        if (rawViewportRequest && RawViewportSaturatedLocked(
+                request.key, *rawViewportIdentity, request.epoch,
+                request.maximumEdge, request.viewportSourceKey)) {
             return false;
         }
         if (request.sequenceProxy && sequenceFailedPaths_.find(request.key) != sequenceFailedPaths_.end()) return false;
@@ -1507,10 +1570,21 @@ public:
         return true;
     }
 
-    bool TryBeginPrefetch(const PrefetchRequest& request) {
+    bool TryBeginPrefetch(
+        const PrefetchRequest& request,
+        const FileIdentityRecord* rawViewportIdentity = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
             prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
+        const bool rawViewportRequest = rawViewportIdentity &&
+            rawViewportIdentity->valid && !request.sequenceProxy &&
+            !request.parallelThumbnail && !request.firstFrameRequest &&
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+        if (rawViewportRequest && RawViewportSaturatedLocked(
+                request.key, *rawViewportIdentity, request.epoch,
+                request.maximumEdge, request.viewportSourceKey)) {
+            return false;
+        }
         prefetchInFlight_[request.key] = PrefetchInFlightState{
             request.epoch,
             request.maximumEdge,
@@ -1649,6 +1723,24 @@ public:
 
 
 private:
+    // The caller must hold cacheMutex_; queue admission and worker start both
+    // recheck this predicate under the same authority as marker publication.
+    bool RawViewportSaturatedLocked(
+        const LogicalPathKey& path, const FileIdentityRecord& identity,
+        std::uint64_t epoch, std::uint32_t requestedEdge,
+        const LogicalPathKey& viewportSourceKey) const {
+        if (path.empty() || !identity.valid || requestedEdge == 0u ||
+            epoch != prefetchEpoch_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const auto found = rawViewportSaturations_.find(path);
+        return found != rawViewportSaturations_.end() &&
+            found->second.epoch == epoch &&
+            found->second.requestedEdge >= requestedEdge &&
+            found->second.viewportSourceKey == viewportSourceKey &&
+            SameFileIdentity(found->second.identity, identity);
+    }
+
     // The caller must hold ThumbnailSyncLease. The synchronized presentation
     // projections remain owned here; the lease only permits the thumbnail
     // owner to consult them atomically with its own map operation.
@@ -1688,6 +1780,7 @@ private:
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchFailedEpoch_;
     std::unordered_map<LogicalPathKey, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
+    std::unordered_map<LogicalPathKey, RawViewportSaturation> rawViewportSaturations_;
     std::unordered_set<LogicalPathKey> sequenceFailedPaths_;
     std::atomic<std::size_t> sequenceFailedCount_{0u};
     LogicalPathKey activePresentationPath_;

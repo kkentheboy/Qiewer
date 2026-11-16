@@ -214,7 +214,47 @@
 
     bool HasPendingNavigationSteps() const noexcept {
         return !pendingNavigationIntent_.Empty() &&
+            pendingNavigationIntent_.generation != 0u &&
             pendingNavigationIntent_.generation == folderBrowse_.CurrentScanGeneration();
+    }
+
+    bool ShouldDeferGroupedNavigation() const noexcept {
+        if (!settings_.rawJpegGroupBrowse ||
+            workspaceMode_ != WorkspaceMode::Normal ||
+            folderBrowse_.HasExplicitInputSource() ||
+            folderBrowse_.RawJpegGroupProjectionUsable() ||
+            !InitialFolderScanOutstanding() ||
+            folderBrowse_.IsLiveFolderReconcile()) {
+            return false;
+        }
+        if (folderBrowse_.DeferredFolderScanGeneration() == 0u &&
+            folderBrowse_.PendingScanKind() != fasticc::FolderBrowseRuntime::ScanKind::Ordinary) {
+            return false;
+        }
+
+        // Only allow physical-index fallback when enumeration truly exceeded
+        // the directory index cap.
+        return folderBrowse_.CurrentEnumerationState() !=
+            fasticc::FolderEnumerationState::Truncated;
+    }
+
+    void FinalizePendingNavigationAfterScanFailure(
+        const wchar_t* reason, bool notifyUserIfUnbrowsable) {
+        if (!HasPendingNavigationSteps()) return;
+        if (files_.size() > 1u) {
+            if (fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"NAV_SCAN_DEGRADE",
+                    L"reason=" + std::wstring(reason ? reason : L"scan-failed") +
+                    L" files=" + std::to_wstring(files_.size()));
+            }
+            ProcessPendingNavigationIntent();
+            return;
+        }
+        ClearPendingNavigationSteps();
+        if (notifyUserIfUnbrowsable) {
+            ShowToast(L"文件夹扫描失败，无法切换图片");
+        }
     }
 
     void ClearPendingNavigationSteps() noexcept {
@@ -227,12 +267,57 @@
         pendingNavigationIntent_.Add(direction, folderBrowse_.CurrentScanGeneration());
     }
 
+    void QueueStartupPendingNavigationStep(int direction) {
+        if (direction == 0) return;
+        const std::uint64_t initialGeneration = folderBrowse_.CurrentInitialPathGeneration();
+        if (initialGeneration == 0u) return;
+        pendingNavigationIntent_.AddStartup(direction, initialGeneration);
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_STARTUP_QUEUE",
+                L"initialGeneration=" + std::to_wstring(initialGeneration) +
+                L" direction=" + std::to_wstring(direction) +
+                L" acceptedCount=" + std::to_wstring(pendingNavigationIntent_.acceptedCount) +
+                L" stepDelta=" + std::to_wstring(pendingNavigationIntent_.stepDelta));
+        }
+    }
+
+    void DisarmExplorerOrderNavigationGraceTimer() noexcept {
+        if (explorerOrderGraceTimerArmed_ && hwnd_) {
+            KillTimer(hwnd_, kExplorerOrderNavigationGraceTimerId);
+        }
+        explorerOrderGraceTimerArmed_ = false;
+    }
+
+    void ArmExplorerOrderNavigationGraceTimer() {
+        if (explorerOrderGraceTimerArmed_ || !explorerOrderPending_ ||
+            !hwnd_ || shuttingDown_.load()) {
+            return;
+        }
+        if (SetTimer(hwnd_, kExplorerOrderNavigationGraceTimerId,
+                kExplorerOrderNavigationGraceMs, nullptr) != 0u) {
+            explorerOrderGraceTimerArmed_ = true;
+        }
+    }
+
+    void HandleExplorerOrderNavigationGraceTimeout() {
+        DisarmExplorerOrderNavigationGraceTimer();
+        if (!explorerOrderPending_ || shuttingDown_.load()) return;
+        RetireExplorerOrderPending(true, false);
+        fasticc::AppendDiagnosticLogVerbose(
+            L"ORDER_FALLBACK_LOCAL", L"reason=order-navigation-grace-timeout");
+        if (HasPendingNavigationSteps() && files_.size() > 1u) {
+            ProcessPendingNavigationIntent();
+        }
+    }
+
     void RetireStaleExplorerOrderPending() {
         if (explorerOrderPending_ && (explorerOrderPendingGeneration_ != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket))) {
             explorerOrderPending_ = false;
             explorerOrderPendingGeneration_ = 0u;
             explorerOrderPendingSerial_ = 0u;
+            DisarmExplorerOrderNavigationGraceTimer();
         }
     }
 
@@ -248,6 +333,7 @@
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
         explorerOrderPendingSerial_ = 0u;
+        DisarmExplorerOrderNavigationGraceTimer();
         if (fallbackLocal && folderBrowse_.OrderWindow().usable()) {
             folderBrowse_.OrderWindow() = {};
             fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-authority-retired");
@@ -346,6 +432,7 @@
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
         explorerOrderPendingSerial_ = 0u;
+        DisarmExplorerOrderNavigationGraceTimer();
         folderBrowse_.OrderWindow() = {};
         fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-transport-unavailable");
         if (HasPendingNavigationSteps()) {
@@ -363,6 +450,7 @@
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
         explorerOrderPendingSerial_ = 0u;
+        DisarmExplorerOrderNavigationGraceTimer();
         auto& window = folderBrowse_.OrderWindow();
         fasticc::AppendDiagnosticLogVerbose(fasticc::ExplorerOrderWindowReasonName(result->window.reason),
             L"reason=" + std::wstring(fasticc::ExplorerOrderWindowReasonDetail(result->window.reason)) +
@@ -389,6 +477,7 @@
                     fingerprint.fileSize = identity.fileSize;
                     fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
                         identity.lastWrite.dwLowDateTime;
+                    fingerprint.source = fasticc::FolderFingerprintSource::ExplorerOrder;
                     folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
                 }
             }
@@ -437,7 +526,11 @@
             }
         }
         if (HasPendingNavigationSteps()) {
-            ProcessPendingNavigationIntent();
+            if (ShouldDeferGroupedNavigation()) {
+                // Keep pending navigation steps until group projection becomes ready
+            } else {
+                ProcessPendingNavigationIntent();
+            }
         } else QueueAdjacentPrefetch();
     }
 
@@ -512,6 +605,9 @@
     }
 
     void ProcessPendingNavigationIntent() {
+        if (ShouldDeferGroupedNavigation()) {
+            return;
+        }
         if (!HasPendingNavigationSteps() || files_.empty()) {
             ClearPendingNavigationSteps();
             return;

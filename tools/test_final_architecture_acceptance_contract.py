@@ -194,6 +194,11 @@ need(16, 'const std::vector<BYTE>& srgbPixels' in MAIN and
      'monitor transform no longer takes working sRGB bytes explicitly')
 for bad in ('displayPixels, monitorProfilePath', 'animationDisplayFrames[index],'):
     need(16, bad not in MAIN, f'possible duplicate monitor transform input: {bad}')
+psd_entry = re.search(r'void PreparePsdEditorEntryPreview\([^)]*\)[^{]*\{(?P<body>.*?)\n    \}', MAIN, re.S)
+need(16, psd_entry is not None and
+     'currentImage_->srgbPixels' in psd_entry.group('body') and
+     'displayPixels' not in psd_entry.group('body'),
+     'PSD editor entry preview must pass working srgbPixels instead of monitor-prepared displayPixels')
 
 # 17. Ordinary PDF stays on Windows.Data.Pdf; AI object editing owns its separate PDFium runtime.
 need(17, 'winrt/Windows.Data.Pdf.h' in PDF and 'Windows::Data::Pdf' in PDF,

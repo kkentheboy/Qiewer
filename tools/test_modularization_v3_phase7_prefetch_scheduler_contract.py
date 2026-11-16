@@ -49,7 +49,7 @@ worker = section("void StartPrefetchWorker()", "void RequestPrefetchWorkersStop(
 for token in (
     "imageCache_.PreparePrefetchWorkers(workerCount);",
     "imageCache_.WaitTakePrefetch(",
-    "imageCache_.TryBeginPrefetch(request)",
+    "imageCache_.TryBeginPrefetch(",
     "imageCache_.CompletePrefetchInFlight(request.key, request.epoch);",
     "imageCache_.RecordPrefetchFailure(",
     "imageCache_.RecordPrefetchSuccess(request.key, request.sequenceProxy);",

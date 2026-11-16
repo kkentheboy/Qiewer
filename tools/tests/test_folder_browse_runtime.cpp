@@ -782,7 +782,9 @@ int main(){
     Check(scanned.files[scanned.currentIndex] == requested, "current index preserves exact sensitive selection");
     fasticc::FolderBrowseRuntime scannedOwner;
     for (const auto& entry : scanned.fingerprints) {
-        Check(entry.identity.valid && !entry.logicalPathKey.empty(), "full scan acquires trusted identity and logical key");
+        Check(entry.identity.valid && !entry.logicalPathKey.empty() &&
+            entry.source == fasticc::FolderFingerprintSource::FullScan,
+            "full scan acquires trusted identity, logical key, and FullScan provenance");
         scannedOwner.UpsertFolderFingerprint(entry.logicalPathKey, entry);
         Check(scannedOwner.FindFolderFingerprint(scannedOwner.KeyForPath(entry.path))->identity.fileIndex == entry.identity.fileIndex,
             "scan-to-owner mapping preserves physical file identity");
@@ -806,7 +808,9 @@ int main(){
     const auto navigation = fasticc::ScanImageFolderNavigationList(requested, false, fasticc::BrowseSortMode::NameAscending);
     Check(navigation.scanSucceeded && navigation.files.size() == scanned.files.size(), "fast navigation scan preserves logical files");
     for (const auto& entry : navigation.fingerprints)
-        Check(!entry.identity.valid, "fast enumeration does not fabricate trusted identity");
+        Check(!entry.identity.valid &&
+            entry.source == fasticc::FolderFingerprintSource::Unverified,
+            "fast enumeration does not fabricate trusted identity or FullScan provenance");
     std::cout << "PRODUCTION_FOLDER_SCAN=PASS CASE_SENSITIVE=" << (caseSensitive ? "PASS" : "NOT_TESTED")
         << " error=" << policyError << '\n';
 
@@ -1214,6 +1218,214 @@ int main(){
     runtime.SetClosing(true);
     Check(!runtime.CanCommitScan(scan), "closing must invalidate scan commit");
     Check(!runtime.CanCommitInitialPath(initial), "closing must invalidate initial-path commit");
+
+    // Large-folder navigation enumeration (>512 files) builds usable browse-only
+    // RAW/JPEG groups without fabricating identities, while excluding an
+    // injected missing currentPath from manufacturing a fake 1-to-1 pair.
+    {
+        fasticc::FolderBrowseRuntime enumGroupRuntime;
+        const std::vector<std::wstring> enumPaths{
+            L"C:\\qiewer-enum\\001.jpg",   // 0: pair with 1
+            L"C:\\qiewer-enum\\001.arw",   // 1
+            L"C:\\qiewer-enum\\002.arw",   // 2: existing RAW on disk
+            L"C:\\qiewer-enum\\002.jpg",   // 3: injected missing currentPath
+        };
+        enumGroupRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            enumPaths, fasticc::PathCasePolicy::Insensitive, true, false, 3u);
+        Check(enumGroupRuntime.RawJpegGroupProjectionUsable() &&
+            !enumGroupRuntime.NavigationEnumerationTruncated() &&
+            enumGroupRuntime.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown,
+            "complete non-truncated enumeration builds browse-only group projection without full projection policy");
+        Check(enumGroupRuntime.OtherMember(0u) == std::optional<std::size_t>(1u) &&
+            !enumGroupRuntime.OtherMember(2u) &&
+            !enumGroupRuntime.OtherMember(3u),
+            "injected missing currentPath cannot pair with an existing RAW on disk");
+        Check(enumGroupRuntime.ResolveGroupStep(3u, 1) == std::optional<std::size_t>(0u) &&
+            enumGroupRuntime.ResolveGroupStep(2u, 1) == std::optional<std::size_t>(3u),
+            "injected missing singleton still participates in group navigation order");
+
+        enumGroupRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            enumPaths, fasticc::PathCasePolicy::Insensitive, false, true);
+        Check(!enumGroupRuntime.RawJpegGroupProjectionUsable() &&
+            enumGroupRuntime.NavigationEnumerationTruncated(),
+            "truncated enumeration stays ungrouped and marks truncation");
+
+        const auto largeDir = fixture.parent_path() / L"b1-large-nav-enum";
+        std::filesystem::remove_all(largeDir, fixtureEc);
+        std::filesystem::create_directories(largeDir);
+        for (int i = 0; i < 550; ++i) {
+            std::ofstream(largeDir / (L"img_" + std::to_wstring(1000 + i) + L".jpg")) << "jpg";
+        }
+        const auto pairJpg = largeDir / L"pair_stem.jpg";
+        const auto pairRaw = largeDir / L"pair_stem.arw";
+        const auto orphanRaw = largeDir / L"missing_pair.arw";
+        const auto missingJpg = largeDir / L"missing_pair.jpg";
+        const auto multiDotJpg = largeDir / L"a.b.jpg";
+        const auto multiDotRaw = largeDir / L"a.b.cr3";
+        const auto multiDotExtraJpg = largeDir / L"a.b.c.jpg";
+        const auto multiDotExtraRaw = largeDir / L"a.b.c.arw";
+        const auto multiJpgA = largeDir / L"dup.jpg";
+        const auto multiJpgB = largeDir / L"dup.jpeg";
+        const auto multiJpgRaw = largeDir / L"dup.arw";
+        for (const auto& file : {pairJpg, pairRaw, orphanRaw, multiDotJpg, multiDotRaw,
+                multiDotExtraJpg, multiDotExtraRaw, multiJpgA, multiJpgB, multiJpgRaw}) {
+            std::ofstream(file) << "data";
+        }
+
+        const auto largeNav = fasticc::ScanImageFolderNavigationList(
+            pairJpg.wstring(), false, fasticc::BrowseSortMode::FollowExplorer);
+        Check(largeNav.scanSucceeded && largeNav.directoryEnumerationComplete &&
+            !largeNav.truncated && !largeNav.currentPathInjected &&
+            largeNav.injectedCurrentIndex == (std::numeric_limits<std::size_t>::max)() &&
+            largeNav.files.size() >= 560u,
+            "large folder navigation scan completes enumeration without truncation");
+        fasticc::FolderBrowseRuntime largeRuntime;
+        largeRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            largeNav.files, largeNav.pathCasePolicy, largeNav.directoryEnumerationComplete,
+            largeNav.truncated, largeNav.injectedCurrentIndex);
+        Check(largeRuntime.RawJpegGroupProjectionUsable(),
+            "large folder navigation enumeration builds usable group projection");
+
+        const auto injectedNav = fasticc::ScanImageFolderNavigationList(
+            missingJpg.wstring(), false, fasticc::BrowseSortMode::FollowExplorer);
+        Check(injectedNav.scanSucceeded && injectedNav.directoryEnumerationComplete &&
+            injectedNav.currentPathInjected &&
+            injectedNav.injectedCurrentIndex < injectedNav.files.size(),
+            "navigation scan records injected index when currentPath is absent from disk");
+        largeRuntime.RebuildRawJpegGroupProjectionForNavigationEnumeration(
+            injectedNav.files, injectedNav.pathCasePolicy, injectedNav.directoryEnumerationComplete,
+            injectedNav.truncated, injectedNav.injectedCurrentIndex);
+        Check(!largeRuntime.OtherMember(injectedNav.injectedCurrentIndex),
+            "injected missing file from disk scan cannot form a fake RAW/JPG pair");
+
+        const auto largePolicy = fasticc::QueryFolderPathCasePolicy(largeDir.wstring());
+        if (largePolicy != fasticc::PathCasePolicy::Unknown) {
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiDotJpg.wstring(), true) == multiDotRaw.wstring(),
+                "targeted stem lookup resolves multi-dot stem to exact RAW companion");
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiDotExtraRaw.wstring(), false) == multiDotExtraJpg.wstring(),
+                "targeted stem lookup resolves longer dotted stem separately");
+            Check(fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                multiJpgRaw.wstring(), false) == multiJpgRaw.wstring(),
+                "targeted stem lookup preserves multi-JPEG ambiguity");
+        }
+        std::filesystem::remove_all(largeDir, fixtureEc);
+    }
+
+    {
+        fasticc::FolderBrowseRuntime stateRuntime;
+        const auto gen1 = stateRuntime.NextScanGeneration();
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::Pending,
+            "initial enumeration state starts at Pending");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "pending state cannot authorize full scan identity");
+        Check(!stateRuntime.HasNavigationEnumerationCommitted(gen1),
+            "pending state has not committed navigation enumeration");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::FilenameComplete);
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::FilenameComplete,
+            "state transitions to FilenameComplete");
+        Check(stateRuntime.HasNavigationEnumerationCommitted(gen1),
+            "FilenameComplete marks navigation enumeration committed");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "FilenameComplete alone cannot authorize full scan identity");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::MergeConflict);
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::MergeConflict,
+            "state transitions to MergeConflict");
+        Check(stateRuntime.HasNavigationEnumerationCommitted(gen1),
+            "MergeConflict marks navigation enumeration committed");
+        Check(!stateRuntime.NavigationEnumerationTruncated(),
+            "MergeConflict is distinct from Truncated");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "MergeConflict cannot authorize full scan identity");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::Truncated);
+        Check(stateRuntime.NavigationEnumerationTruncated(),
+            "Truncated state sets NavigationEnumerationTruncated");
+        stateRuntime.ClearRawJpegGroupProjection();
+        Check(stateRuntime.NavigationEnumerationTruncated(),
+            "ClearRawJpegGroupProjection does not erase Truncated state");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::IdentityVerified);
+        stateRuntime.SetCompleteFolderProjection(fasticc::PathCasePolicy::Insensitive);
+        Check(stateRuntime.HasFullScanIdentityAuthority(),
+            "IdentityVerified state grants full scan identity authority");
+
+        // Thumbnail scan generation preserves ordinary IdentityVerified and policy.
+        const auto thumbGen = stateRuntime.NextThumbnailScanGeneration();
+        Check(thumbGen > gen1 &&
+            stateRuntime.HasFullScanIdentityAuthority() &&
+            stateRuntime.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Insensitive,
+            "NextThumbnailScanGeneration preserves ordinary full scan identity authority and policy");
+
+        // Stale generation commit is ignored
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::Pending);
+        Check(stateRuntime.HasFullScanIdentityAuthority(),
+            "stale generation commit cannot overwrite current identity authority");
+
+        const auto gen2 = stateRuntime.NextScanGeneration();
+        Check(!stateRuntime.HasNavigationEnumerationCommitted(gen2),
+            "new generation has not committed navigation enumeration");
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::Pending,
+            "advancing scan generation resets enumeration state to Pending");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "advancing scan generation revokes identity authority until next full scan");
+        Check(stateRuntime.CompleteFolderProjectionPolicy() == fasticc::PathCasePolicy::Unknown,
+            "advancing scan generation revokes complete folder projection policy");
+
+        // Thumbnail scan generation must not upgrade Pending to IdentityVerified.
+        const auto thumbPendingGen = stateRuntime.NextThumbnailScanGeneration();
+        Check(thumbPendingGen > gen2 &&
+            stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::Pending &&
+            !stateRuntime.HasFullScanIdentityAuthority(),
+            "NextThumbnailScanGeneration never upgrades Pending to IdentityVerified");
+
+        // Fingerprint provenance protection in UpsertFolderFingerprint:
+        // default source is Unverified; same-identity decode preserves FullScan;
+        // changed identity revokes FullScan.
+        const auto fpKey = fasticc::MakeLogicalPathKey(
+            L"C:\\folder\\prov.jpg", L"C:\\", fasticc::PathCasePolicy::Insensitive);
+        fasticc::FolderFileFingerprint unverifiedFp;
+        Check(unverifiedFp.source == fasticc::FolderFingerprintSource::Unverified,
+            "FolderFileFingerprint defaults to Unverified source");
+        unverifiedFp.path = fpKey.DisplayPath();
+        unverifiedFp.logicalPathKey = fpKey;
+        unverifiedFp.identity.valid = true;
+        unverifiedFp.identity.hasStableFileId = true;
+        unverifiedFp.identity.fileIndex = 100u;
+        unverifiedFp.identity.fileSize = 500u;
+        stateRuntime.UpsertFolderFingerprint(fpKey, unverifiedFp);
+        Check(stateRuntime.FindFolderFingerprint(fpKey)->source == fasticc::FolderFingerprintSource::Unverified,
+            "UpsertFolderFingerprint preserves Unverified provenance when no FullScan exists");
+
+        auto fullFp = unverifiedFp;
+        fullFp.source = fasticc::FolderFingerprintSource::FullScan;
+        fullFp.created = 777u;
+        stateRuntime.UpsertFolderFingerprint(fpKey, fullFp);
+        Check(stateRuntime.FindFolderFingerprint(fpKey)->source == fasticc::FolderFingerprintSource::FullScan,
+            "FullScan fingerprint records FullScan provenance");
+
+        // Scenario E: normal decode / prefetch with same identity retains FullScan
+        stateRuntime.UpsertFolderFingerprint(fpKey, unverifiedFp);
+        const auto retainedFp = stateRuntime.FindFolderFingerprint(fpKey);
+        Check(retainedFp &&
+            retainedFp->source == fasticc::FolderFingerprintSource::FullScan &&
+            retainedFp->created == 777u,
+            "same-identity decode/prefetch preserves FullScan provenance and creation timestamp");
+
+        // Scenario D: changed identity revokes FullScan provenance
+        auto changedFp = unverifiedFp;
+        changedFp.identity.fileIndex = 101u;
+        stateRuntime.UpsertFolderFingerprint(fpKey, changedFp);
+        const auto revokedFp = stateRuntime.FindFolderFingerprint(fpKey);
+        Check(revokedFp &&
+            revokedFp->source == fasticc::FolderFingerprintSource::Unverified &&
+            revokedFp->identity.fileIndex == 101u,
+            "changed identity revokes FullScan provenance instead of upgrading");
+    }
+
     std::cout << "PASS: folder browse runtime\n";
     return 0;
 }

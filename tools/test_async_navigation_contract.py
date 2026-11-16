@@ -1,6 +1,416 @@
+import argparse
+import ctypes
+from ctypes import wintypes
+import io
+import os
 from pathlib import Path
-import sys
+import shutil
+import struct
 import subprocess
+import sys
+import tempfile
+import time
+
+
+def _build_jpeg_bytes(width: int, height: int) -> bytes:
+    from PIL import Image
+
+    image = Image.new('RGB', (width, height))
+    pixels = [
+        ((x * 13 + y * 5) % 256, (x * 7 + y * 19) % 256, (x * 3 + y * 29) % 256)
+        for y in range(height)
+        for x in range(width)
+    ]
+    image.putdata(pixels)
+    buf = io.BytesIO()
+    image.save(buf, format='JPEG', quality=88)
+    return buf.getvalue()
+
+
+def _packbits_solid_row(width: int, value: int) -> bytes:
+    assert width % 128 == 0
+    return bytes([129, value]) * (width // 128)
+
+
+def _write_synthetic_psd(path: Path, version: int, width: int, height: int, thumb_w: int, thumb_h: int) -> None:
+    thumb_jpeg = _build_jpeg_bytes(thumb_w, thumb_h)
+    width_bytes = ((thumb_w * 24 + 31) // 32) * 4
+    total_thumb_bytes = width_bytes * thumb_h
+    irb_payload = struct.pack(
+        '>IIIIIIHH',
+        1,
+        thumb_w,
+        thumb_h,
+        width_bytes,
+        total_thumb_bytes,
+        len(thumb_jpeg),
+        24,
+        1,
+    ) + thumb_jpeg
+    irb_block = bytearray()
+    irb_block += b'8BIM'
+    irb_block += struct.pack('>H', 1036)
+    irb_block += b'\x00\x00'
+    irb_block += struct.pack('>I', len(irb_payload))
+    irb_block += irb_payload
+    if len(irb_payload) & 1:
+        irb_block += b'\x00'
+
+    header = struct.pack('>4sH6sHIIHH', b'8BPS', version, b'\x00' * 6, 3, height, width, 8, 3)
+    color_mode = struct.pack('>I', 0)
+    resources = struct.pack('>I', len(irb_block)) + bytes(irb_block)
+    layer_and_mask = struct.pack('>Q' if version == 2 else '>I', 0)
+    compression = struct.pack('>H', 1)
+
+    encoded_rows = [_packbits_solid_row(width, val) for val in (0x28, 0x78, 0xC8)]
+    row_len = len(encoded_rows[0])
+    count_fmt = '>I' if version == 2 else '>H'
+    row_counts = struct.pack(count_fmt, row_len) * (height * 3)
+    with path.open('wb') as f:
+        f.write(header)
+        f.write(color_mode)
+        f.write(resources)
+        f.write(layer_and_mask)
+        f.write(compression)
+        f.write(row_counts)
+        for row_bytes in encoded_rows:
+            f.write(row_bytes * height)
+
+
+def _wait_for_log(log_path: Path, start_idx: int, predicate, timeout: float = 8.0) -> tuple[int, str]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if log_path.exists():
+            lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+            for idx in range(start_idx, len(lines)):
+                if predicate(lines[idx]):
+                    return idx, lines[idx]
+        time.sleep(0.015)
+    raise AssertionError(f'Timed out waiting for log predicate after line {start_idx} in {log_path}')
+
+
+def _read_lines(log_path: Path) -> list[str]:
+    if not log_path.exists():
+        return []
+    return log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+
+
+def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
+    if not exe_path.is_file():
+        raise FileNotFoundError(f'Behavior test executable missing: {exe_path}')
+
+    user32 = ctypes.windll.user32
+    user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.SendMessageTimeoutW.argtypes = (
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    )
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+    WM_ACTIVATE = 0x0006
+    WA_INACTIVE = 0
+    WM_CLOSE = 0x0010
+    WM_KEYDOWN = 0x0100
+    WM_KEYUP = 0x0101
+    # Use VK_DOWN (fixedNextAlias) so backgrounded test windows exercise the exact same
+    # BeginBrowseKeyHold/EndBrowseKeyHold path without GetKeyState modifier interference.
+    VK_DOWN = 0x28
+    SMTO_ABORTIFHUNG = 0x0002
+
+    def find_window(pid: int) -> int | None:
+        hwnd_found = None
+
+        def enum_cb(hwnd, _lparam):
+            nonlocal hwnd_found
+            proc_id = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
+            if proc_id.value == pid and user32.IsWindowVisible(hwnd):
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, buf, 256)
+                if buf.value in ('QiewerWindow', 'QiewerApp'):
+                    hwnd_found = hwnd
+                    return False
+            return True
+
+        cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(cb_type(enum_cb), 0)
+        return hwnd_found
+
+    def launch(name: str, seed_jpg: Path) -> tuple[subprocess.Popen, int, Path]:
+        case_dir = run_root / name
+        if case_dir.exists():
+            shutil.rmtree(case_dir, ignore_errors=True)
+        (case_dir / 'Logs').mkdir(parents=True, exist_ok=True)
+        (case_dir / 'settings.ini').write_text(
+            '[session]\nopenlastonstartup=0\n[viewing]\nautofit=1\nthumbnailsidebarexpanded=1\n',
+            encoding='utf-8',
+        )
+        env = os.environ.copy()
+        env['QIEWER_CONTROLLED_GUI_TEST_ROOT'] = str(case_dir)
+        env['QIEWER_VERBOSE_DIAGNOSTICS'] = '1'
+        env['QIEWER_ENABLE_UI_CALL_TRACE'] = '1'
+        proc = subprocess.Popen([str(exe_path), str(seed_jpg)], env=env)
+        hwnd = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            hwnd = find_window(proc.pid)
+            if hwnd:
+                break
+            time.sleep(0.05)
+        if not hwnd:
+            proc.kill()
+            raise AssertionError(f'{name}: Qiewer window did not appear')
+        log_path = case_dir / 'Logs' / 'Qiewer.log'
+        _wait_for_log(log_path, 0, lambda s: '[BROWSE_VIEW_PAINT]' in s and '00-seed.jpg' in s, timeout=8.0)
+        _wait_for_log(log_path, 0, lambda s: '[STARTUP]' in s, timeout=8.0)
+        time.sleep(0.05)
+        return proc, hwnd, log_path
+
+    def close(proc: subprocess.Popen, hwnd: int) -> None:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3.0)
+
+    def is_preview_paint(line: str, name: str) -> bool:
+        if '[BROWSE_VIEW_PAINT]' not in line or name not in line or 'bitmap=' not in line:
+            return False
+        dims = line.split('bitmap=', 1)[1].split(' ', 1)[0]
+        if 'x' not in dims:
+            return False
+        w_s, h_s = dims.split('x', 1)
+        return w_s.isdigit() and h_s.isdigit() and int(w_s) < 11520
+
+    def is_full_paint(line: str, name: str) -> bool:
+        return '[BROWSE_VIEW_PAINT]' in line and name in line and 'bitmap=11520x3072' in line
+
+    def tap_to_psd_and_wait_preview(hwnd: int, log_path: Path) -> tuple[int, int]:
+        t_first = time.monotonic()
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        time.sleep(0.020)
+        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_DOWN, 0)
+        remaining = 0.210 - (time.monotonic() - t_first)
+        if remaining > 0:
+            time.sleep(remaining)
+        idx_nav2 = len(_read_lines(log_path))
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        idx_paint, _ = _wait_for_log(
+            log_path, idx_nav2,
+            lambda s: is_preview_paint(s, '02-burst-b.psd'),
+            timeout=6.0,
+        )
+        idx_hk, _ = _wait_for_log(
+            log_path, idx_paint,
+            lambda s: 'stage=WndProc' in s and 'message=32848' in s and 'event=end' in s,
+            timeout=3.0,
+        )
+        return idx_nav2, idx_hk
+
+    fixtures_dir = run_root / 'fixtures'
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    seed_jpg = fixtures_dir / '00-seed.jpg'
+    seed_jpg.write_bytes(_build_jpeg_bytes(320, 180))
+    (fixtures_dir / '999-neighbour.jpg').write_bytes(_build_jpeg_bytes(320, 180))
+    _write_synthetic_psd(fixtures_dir / '01-burst-a.psb', 2, 11520, 3072, 160, 43)
+    _write_synthetic_psd(fixtures_dir / '02-burst-b.psd', 1, 11520, 3072, 160, 43)
+
+    # 1. Rapid discrete burst where 2nd WM_KEYUP is lost while window stays active.
+    proc, hwnd, log_path = launch('burst_missing_keyup', seed_jpg)
+    try:
+        _, idx_hk = tap_to_psd_and_wait_preview(hwnd, log_path)
+        idx_up, _ = _wait_for_log(
+            log_path, idx_hk,
+            lambda s: '[UPGRADE]' in s and 'atomic detail upgrade committed' in s and '02-burst-b.psd' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(log_path, idx_up, lambda s: is_full_paint(s, '02-burst-b.psd'), timeout=6.0)
+        _wait_for_log(
+            log_path, idx_hk,
+            lambda s: '[PREFETCH_WINDOW]' in s and 'settled=1' in s,
+            timeout=4.0,
+        )
+    finally:
+        close(proc, hwnd)
+
+    # 2. Rapid discrete burst WM_KEYUP immediately followed by WA_INACTIVE.
+    proc, hwnd, log_path = launch('burst_keyup_then_inactive', seed_jpg)
+    try:
+        idx_nav2, idx_hk = tap_to_psd_and_wait_preview(hwnd, log_path)
+        # Dispatch WM_KEYUP synchronously before WA_INACTIVE so Windows does not
+        # process non-queued SendMessage(WM_ACTIVATE) ahead of queued PostMessage(WM_KEYUP).
+        res = ctypes.c_size_t()
+        assert user32.SendMessageTimeoutW(hwnd, WM_KEYUP, VK_DOWN, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
+        assert user32.SendMessageTimeoutW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
+        idx_keyup, _ = _wait_for_log(
+            log_path, idx_hk,
+            lambda s: 'stage=WndProc' in s and 'message=257 ' in s and f'parameter={VK_DOWN}' in s and 'event=end' in s,
+            timeout=2.0,
+        )
+        idx_inactive, _ = _wait_for_log(
+            log_path, idx_keyup + 1,
+            lambda s: 'stage=WndProc' in s and 'message=6 ' in s and 'parameter=0' in s and 'event=begin' in s,
+            timeout=2.0,
+        )
+        nav2_to_inactive = _read_lines(log_path)[idx_nav2:idx_inactive]
+        timer106_before_inactive = [
+            l for l in nav2_to_inactive
+            if 'message=275 ' in l and 'parameter=106' in l
+        ]
+        assert not timer106_before_inactive, (
+            f'95 ms settle timer fired between 2nd WM_KEYDOWN and WA_INACTIVE: {timer106_before_inactive}'
+        )
+        idx_up, _ = _wait_for_log(
+            log_path, idx_inactive,
+            lambda s: '[UPGRADE]' in s and 'atomic detail upgrade committed' in s and '02-burst-b.psd' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(log_path, idx_up, lambda s: is_full_paint(s, '02-burst-b.psd'), timeout=6.0)
+        after_lines = _read_lines(log_path)[idx_hk:]
+        settled_inactive = [l for l in after_lines if '[PREFETCH_WINDOW]' in l and 'settled=1' in l]
+        assert not settled_inactive, f'Unexpected settled=1 prefetch while inactive: {settled_inactive}'
+    finally:
+        close(proc, hwnd)
+
+    # 3. Held key onto PSB then WM_KEYUP resumes upgrade + settled=1 prefetch.
+    proc, hwnd, log_path = launch('held_keyup_expanded_prefetch', seed_jpg)
+    try:
+        idx0 = len(_read_lines(log_path))
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        idx_paint, _ = _wait_for_log(
+            log_path, idx0,
+            lambda s: is_preview_paint(s, '01-burst-a.psb'),
+            timeout=6.0,
+        )
+        idx_hk, _ = _wait_for_log(
+            log_path, idx_paint,
+            lambda s: 'stage=WndProc' in s and 'message=32848' in s and 'event=end' in s,
+            timeout=3.0,
+        )
+        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_DOWN, 0)
+        idx_up, _ = _wait_for_log(
+            log_path, idx_hk,
+            lambda s: '[UPGRADE]' in s and 'atomic detail upgrade committed' in s and '01-burst-a.psb' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(log_path, idx_up, lambda s: is_full_paint(s, '01-burst-a.psb'), timeout=6.0)
+        _wait_for_log(
+            log_path, idx_hk,
+            lambda s: '[PREFETCH_WINDOW]' in s and 'settled=1' in s,
+            timeout=4.0,
+        )
+    finally:
+        close(proc, hwnd)
+
+    # 4. Held key onto PSB then direct WA_INACTIVE resumes upgrade without WM_KEYUP.
+    proc, hwnd, log_path = launch('held_direct_inactive', seed_jpg)
+    try:
+        idx0 = len(_read_lines(log_path))
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        idx_paint, _ = _wait_for_log(
+            log_path, idx0,
+            lambda s: is_preview_paint(s, '01-burst-a.psb'),
+            timeout=6.0,
+        )
+        idx_hk, _ = _wait_for_log(
+            log_path, idx_paint,
+            lambda s: 'stage=WndProc' in s and 'message=32848' in s and 'event=end' in s,
+            timeout=3.0,
+        )
+        res = ctypes.c_size_t()
+        user32.SendMessageTimeoutW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
+        idx_up, _ = _wait_for_log(
+            log_path, idx_hk,
+            lambda s: '[UPGRADE]' in s and 'atomic detail upgrade committed' in s and '01-burst-a.psb' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(log_path, idx_up, lambda s: is_full_paint(s, '01-burst-a.psb'), timeout=6.0)
+    finally:
+        close(proc, hwnd)
+
+    # 5. Large folder (>512 images) with rawJpegGroupBrowse=1 must become navigable
+    # immediately after HandleFolderNavigationReady without blocking on full identity scan.
+    large_dir = run_root / 'large_folder_600'
+    if large_dir.exists():
+        shutil.rmtree(large_dir, ignore_errors=True)
+    large_dir.mkdir(parents=True, exist_ok=True)
+    tiny_jpeg = _build_jpeg_bytes(32, 24)
+    for idx in range(600):
+        (large_dir / f'{idx:04d}.jpg').write_bytes(tiny_jpeg)
+    large_case = run_root / 'large_folder_case'
+    if large_case.exists():
+        shutil.rmtree(large_case, ignore_errors=True)
+    (large_case / 'Logs').mkdir(parents=True, exist_ok=True)
+    (large_case / 'settings.ini').write_text(
+        '[General]\nRawJpegGroupBrowse=1\n[Session]\nopenlastonstartup=0\n'
+        '[viewing]\nautofit=1\nthumbnailsidebarexpanded=0\n',
+        encoding='utf-8',
+    )
+    large_env = os.environ.copy()
+    large_env['QIEWER_CONTROLLED_GUI_TEST_ROOT'] = str(large_case)
+    large_env['QIEWER_VERBOSE_DIAGNOSTICS'] = '1'
+    large_proc = subprocess.Popen([str(exe_path), str(large_dir / '0000.jpg')], env=large_env)
+    large_hwnd = None
+    large_deadline = time.monotonic() + 10.0
+    while time.monotonic() < large_deadline:
+        large_hwnd = find_window(large_proc.pid)
+        if large_hwnd:
+            break
+        time.sleep(0.05)
+    if not large_hwnd:
+        large_proc.kill()
+        raise AssertionError('large_folder_600: Qiewer window did not appear')
+    large_log = large_case / 'Logs' / 'Qiewer.log'
+    try:
+        _wait_for_log(large_log, 0, lambda s: '[BROWSE_VIEW_PAINT]' in s and '0000.jpg' in s, timeout=8.0)
+        _wait_for_log(large_log, 0, lambda s: '[STARTUP]' in s, timeout=8.0)
+        idx_before_nav = len(_read_lines(large_log))
+        assert user32.PostMessageW(large_hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(large_hwnd, WM_KEYUP, VK_DOWN, 0)
+        _wait_for_log(
+            large_log, idx_before_nav,
+            lambda s: '[NAV_INPUT_ACK]' in s and '0001.jpg' in s,
+            timeout=6.0,
+        )
+        _wait_for_log(
+            large_log, idx_before_nav,
+            lambda s: '[BROWSE_VIEW_PAINT]' in s and '0001.jpg' in s,
+            timeout=6.0,
+        )
+    finally:
+        close(large_proc, large_hwnd)
+        shutil.rmtree(large_dir, ignore_errors=True)
+
+
+def _maybe_run_behavior_cli() -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--behavior-exe')
+    parser.add_argument('--run-dir')
+    args, unknown = parser.parse_known_args(sys.argv[1:])
+    if not args.behavior_exe:
+        return
+    if unknown:
+        print(f'Unknown arguments: {unknown}')
+        sys.exit(2)
+    run_root = Path(args.run_dir) if args.run_dir else Path(tempfile.mkdtemp(prefix='qiewer-nav-behavior-'))
+    cleanup_tmp = args.run_dir is None
+    try:
+        _run_controlled_behavior_suite(Path(args.behavior_exe), run_root)
+        print('ASYNC NAVIGATION BEHAVIOR PASS')
+    finally:
+        if cleanup_tmp:
+            shutil.rmtree(run_root, ignore_errors=True)
+    sys.exit(0)
+
+
+_maybe_run_behavior_cli()
 
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
@@ -398,8 +808,11 @@ else:
          'key release still treats manual cadence as held-key fast navigation')
     need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in release,
          'key release still adds the 340 ms held-key settle delay')
-    need('navigationTapSettlePending_' in release and
-         'if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);' in release,
+    need('ClearReleasedBrowseKeyHoldState(key)' in release and
+         'fasticc::ResolveBrowseKeyHoldReleaseDisposition(' in release and
+         'fasticc::BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer' in release and
+         release.find('fasticc::BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer') <
+             release.find('ResumeSettledBrowseAfterHeldKeyRelease(true);'),
          'manual key-up destroys the short discrete-tap settle timer')
     need('InvalidateFastBrowseFeedbackSession();' in release and
          'LoadCurrent(true);' in release and
@@ -412,12 +825,90 @@ else:
          'QueueAdjacentPrefetch();' in release[release_safe_prefetch:],
          'held-key release restarts neighbour prefetch before a requested final target first paint')
 
+
+# PSD/PSB can commit a 160x43 embedded preview and complete first-paint
+# housekeeping before the physical navigation key is released. The one-shot
+# housekeeping is blocked by navigationHeldKey_; WM_KEYUP must then resume
+# settled quality without reopening the navigation generation.
+resume_start = main.find('void ResumeSettledBrowseAfterHeldKeyRelease(bool warmNeighbours)')
+resume_end = main.find('void EndBrowseKeyHold(WPARAM key)', resume_start)
+resume = main[resume_start:resume_end] if resume_start >= 0 and resume_end > resume_start else ''
+need(resume and all(marker in resume for marker in (
+         'navigationHeldKey_ != 0', 'navigationState_.fast',
+         'navigationTapSettlePending_', 'workspaceMode_ != WorkspaceMode::Normal',
+         'IsCurrentPendingForeground()', 'IsCurrentForegroundDecode()',
+         'NavigationPrefetchHandoffCurrent()', 'firstDrawPending_',
+         'postPaintBrowsePrefetchPending_', 'currentImageMatchesSource_',
+         'SamePath(displayedSourceIdentityPath_, path)',
+         'fullyPaintedPresentationSerial_ != presentationSerial_',
+         'PromoteSettledBrowsePreviewIfNeeded();',
+         'if (warmNeighbours)', 'QueueAdjacentPrefetch();',
+         'ArmSettledBrowseGpuHotRingWarm();'
+     )),
+     'held-key release lacks current-target/first-paint-gated settled promotion')
+need(resume and resume.find('currentTargetWorkRunning || firstDrawPending_') <
+     resume.find('PromoteSettledBrowsePreviewIfNeeded();') and
+     resume.find('fullyPaintedPresentationSerial_ != presentationSerial_') <
+     resume.find('PromoteSettledBrowsePreviewIfNeeded();'),
+     'release can promote a stale or not-yet-painted target')
+need(release_start >= 0 and release_end > release_start and
+     'ResumeSettledBrowseAfterHeldKeyRelease(true);' in release and
+     release.find('ResumeSettledBrowseAfterHeldKeyRelease(true);') <
+         release.find('if (fastBrowseFeedbackSessionActive_)'),
+     'ordinary WM_KEYUP still loses settled promotion after housekeeping was blocked')
+deactivate_start = main.find('case WM_ACTIVATE:')
+deactivate_end = main.find('case WM_ACTIVATEAPP:', deactivate_start)
+if deactivate_end <= deactivate_start:
+    deactivate_end = main.find('case WM_', deactivate_start + len('case WM_ACTIVATE:'))
+deactivate = main[deactivate_start:deactivate_end] if deactivate_start >= 0 else ''
+need('const bool wasBrowseKeyHeldOnDeactivate = navigationHeldKey_ != 0;' in deactivate and
+     'wasBrowseSettlePendingOnDeactivate =' in deactivate and
+     'navigationTapSettlePending_' in deactivate and
+     'if (wasBrowseSettlePendingOnDeactivate)' in deactivate and
+     'ResumeSettledBrowseAfterHeldKeyRelease(false);' in deactivate and
+     deactivate.find('navigationTapSettlePending_ = false;') <
+         deactivate.find('ResumeSettledBrowseAfterHeldKeyRelease(false);'),
+     'focus loss that consumes WM_KEYUP or cancels discrete-tap settle does not resume settled current-target quality')
+expanded_timer_start = main.find('if (wParam == kBrowseExpandedPrefetchTimerId)')
+expanded_timer_end = main.find('if (wParam == kBrowseGpuHotRingWarmTimerId)', expanded_timer_start)
+expanded_timer = main[expanded_timer_start:expanded_timer_end] if expanded_timer_start >= 0 and expanded_timer_end > expanded_timer_start else ''
+resume_expanded_start = main.find('void ResumeDeferredExpandedBrowsePrefetchIfReady()')
+resume_expanded_end = main.find('void ResumeSettledBrowseAfterHeldKeyRelease(', resume_expanded_start)
+resume_expanded = main[resume_expanded_start:resume_expanded_end] if resume_expanded_start >= 0 and resume_expanded_end > resume_expanded_start else ''
+need(expanded_timer and
+     'CanScheduleExpandedBrowsePrefetch()' in expanded_timer and
+     'ForegroundWorkBlockingExpandedBrowsePrefetch()' in expanded_timer and
+     'browseExpandedPrefetchDeferredByForeground_ = true;' in expanded_timer and
+     resume_expanded and
+     'if (!browseExpandedPrefetchDeferredByForeground_) return;' in resume_expanded and
+     'ForegroundWorkBlockingExpandedBrowsePrefetch()' in resume_expanded and
+     'QueueAdjacentPrefetch();' in resume_expanded and
+     'ArmSettledBrowseGpuHotRingWarm();' in resume_expanded and
+     main.count('ResumeDeferredExpandedBrowsePrefetchIfReady();') >= 6,
+     'expanded browse prefetch timer is dropped permanently when foreground work is still active')
+need('browseExpandedPrefetchDeferredByForeground_ = false;' in main[main.find('void LoadCurrent('):main.find('void LoadCurrent(') + 2500] and
+     'browseExpandedPrefetchDeferredByForeground_ = false;' in main[main.find('void QueueProactiveFolderPrefetch('):main.find('void QueueProactiveFolderPrefetch(') + 2000],
+     'stale expanded browse prefetch deferral flag is not cleared on navigation or timer re-arm')
+postpaint_start = main.find('case kMessagePostPaintBrowseHousekeeping:')
+postpaint_end = main.find('case kMessageCmykProofReady:', postpaint_start)
+postpaint = main[postpaint_start:postpaint_end] if postpaint_start >= 0 and postpaint_end > postpaint_start else ''
+need('postPaintBrowsePrefetchPending_ = false;' in postpaint and
+     'PromoteSettledBrowsePreviewIfNeeded();' in postpaint and
+     'fasticc::BrowseKeyHoldReleaseDisposition::DeferToArmedTapSettleTimer' in release and
+     'if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();' in resume,
+     'key-up-before-paint must leave continuation with post-paint housekeeping and preserve rapid tap settle')
+
 settle_timer_start = main.find('if (wParam == kBrowseSettleTimerId)')
 settle_timer_end = main.find('if (wParam == kInitialPathFeedbackTimerId)', settle_timer_start)
 if settle_timer_start < 0 or settle_timer_end < 0:
     failures.append('browse settle timer handler missing')
 else:
     settle_timer = main[settle_timer_start:settle_timer_end]
+    need('fasticc::ResolveBrowseKeyHoldReleaseDisposition(' in settle_timer and
+         'ClearReleasedBrowseKeyHoldState(releasedKey)' in settle_timer and
+         settle_timer.find('ClearReleasedBrowseKeyHoldState(releasedKey)') <
+             settle_timer.find('PromoteSettledBrowsePreviewIfNeeded();'),
+         'browse settle timer fails to retire orphaned released-key discrete tap state')
     settle_safe_prefetch = settle_timer.find(
         'if (!finalTargetNeedsForeground && !currentTargetWorkRunning) {')
     need(settle_safe_prefetch >= 0 and
@@ -863,6 +1354,28 @@ need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
 need(main.count('ArmSettledBrowseGpuHotRingWarm();') >= 4 and
      '(void)WarmSettledBrowseGpuHotRing();' not in main,
      'a direct multi-upload GPU hot-ring call re-entered a navigation/prefetch hot path')
+hot_ring_start = main.find('size_t WarmSettledBrowseGpuHotRing(')
+hot_ring_end = main.find('void HandlePrefetchReady()', hot_ring_start)
+hot_ring = main[hot_ring_start:hot_ring_end] if (
+    hot_ring_start >= 0 and hot_ring_end > hot_ring_start) else ''
+need(hot_ring and 'if (!retained || evictedHigherPriority)' in hot_ring,
+     'GPU hot-ring warmer can loop endlessly when byte pressure evicts an earlier neighbour')
+open_resolved_start = main.find('void OpenResolvedPath(')
+open_resolved_end = main.find('bool LaunchPathInNewQiewerWindow(', open_resolved_start)
+open_resolved = main[open_resolved_start:open_resolved_end] if (
+    open_resolved_start >= 0 and open_resolved_end > open_resolved_start) else ''
+need(navigate_start >= 0 and navigate_end > navigate_start and
+     'QueueStartupPendingNavigationStep(direction);' in main[navigate_start:navigate_end],
+     'Navigate drops directional startup input received before OpenResolvedPath commits')
+need(open_resolved and
+     'pendingNavigationIntent_.PromoteStartupToScan(' in open_resolved and
+     'QueueDeferredFolderScanMessage();' in open_resolved,
+     'OpenResolvedPath does not promote startup navigation intent and kick the folder scan')
+need('kExplorerOrderNavigationGraceTimerId' in main and
+     'ArmExplorerOrderNavigationGraceTimer();' in main[navigate_start:navigate_end] and
+     'void HandleExplorerOrderNavigationGraceTimeout()' in browse_order and
+     'RetireExplorerOrderPending(true, false);' in browse_order,
+     'pending Explorer order probe can stall accepted browse navigation indefinitely')
 commit_present_start = main.find('void CommitNormalForegroundImage(')
 commit_present_end = main.find('void DisplayLoadedImage(', commit_present_start)
 commit_present = main[commit_present_start:commit_present_end] if (
@@ -1275,6 +1788,43 @@ gui_input_check = subprocess.run(
     capture_output=True, text=True)
 need(gui_input_check.returncode == 0,
      'GUI stress input protocol self-test failed: ' + gui_input_check.stdout + gui_input_check.stderr)
+
+browse_nav_tests = (root / 'tools' / 'tests' / 'test_browse_navigation_state.cpp').read_text(encoding='utf-8')
+need('ResolveBrowseKeyHoldReleaseDisposition(false, true, false)' in browse_nav_tests and
+     'BrowseKeyHoldReleaseDisposition::SettleDiscreteNavigationNow' in browse_nav_tests,
+     'browse navigation unit tests do not cover missed WM_KEYUP settle timer disposition')
+
+nav_ready_start = main.find('void HandleFolderNavigationReady(')
+nav_ready_end = main.find('void HandleFolderScanTerminal(', nav_ready_start)
+if nav_ready_start < 0 or nav_ready_end < 0:
+    failures.append('HandleFolderNavigationReady missing for large-folder navigation contract')
+else:
+    nav_ready = main[nav_ready_start:nav_ready_end]
+    need('RebuildRawJpegGroupProjectionForNavigationEnumeration(' in nav_ready and
+         'SetCompleteFolderProjection(' not in nav_ready and
+         'ArmExplorerOrderNavigationGraceTimer()' in nav_ready and
+         'FolderEnumerationState::MergeConflict' in nav_ready and
+         'ShouldDeferGroupedNavigation()' in nav_ready,
+         'large-folder navigation list must build browse-only group projection, distinguish MergeConflict from Truncated, and use ShouldDeferGroupedNavigation')
+
+navigate_start = main.find('void Navigate(int direction)')
+navigate_end = main.find('struct CmykProofRequest', navigate_start)
+if navigate_start < 0 or navigate_end < 0:
+    failures.append('Navigate missing for large-folder navigation contract')
+else:
+    navigate_body = main[navigate_start:navigate_end]
+    defer_start = browse_order.find('bool ShouldDeferGroupedNavigation()')
+    defer_end = browse_order.find('void FinalizePendingNavigationAfterScanFailure(', defer_start)
+    defer_body = browse_order[defer_start:defer_end] if (defer_start >= 0 and defer_end > defer_start) else ''
+    pending_head = pending_replay[:pending_replay.find('ClearPendingNavigationSteps();')] if (
+        pending_replay and 'ClearPendingNavigationSteps();' in pending_replay) else ''
+    need('ShouldDeferGroupedNavigation()' in navigate_body and
+         '!folderBrowse_.OrderWindow().usable()' not in defer_body and
+         'folderBrowse_.RawJpegGroupProjectionUsable()' in defer_body and
+         'FolderEnumerationState::Truncated' in defer_body and
+         'if (ShouldDeferGroupedNavigation())' in pending_head and
+         'ShouldDeferGroupedNavigation()' in order_ready,
+         'grouped navigation deferral must be centralized in ShouldDeferGroupedNavigation without bypassing wait on ExplorerOrderWindow usability')
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

@@ -68,6 +68,103 @@ int main() {
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
 
+    // Bounded RAW prefetch must not repeat a successful but untrusted or
+    // undersized isolated preview in the same source/epoch/quality window.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"small-embedded.nef");
+        const auto sourceKey = K(L"small-embedded.jpg");
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.hasStableFileId = true;
+        identity.volumeSerialNumber = 21u;
+        identity.fileIndex = 210u;
+        identity.fileSize = 4096u;
+        const auto epoch = cache.CurrentPrefetchEpoch();
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 4733u));
+        cache.RecordRawViewportSaturation(key, identity, epoch, 4733u, sourceKey);
+        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
+        assert(cache.RawViewportSaturated(key, identity, epoch, 1920u, sourceKey));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 1920u));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 5000u, sourceKey));
+        // A lower-quality completion cannot weaken a stronger terminal marker.
+        cache.RecordRawViewportSaturation(key, identity, epoch, 1920u, sourceKey);
+        assert(cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
+        const auto untrusted = MakeRawPreview();
+        assert(cache.StoreCpuImage(key, untrusted, identity, false,
+            fasticc::RawPreviewAuthority::Unknown));
+        assert(!cache.CanReuseRawPreview(key, identity, 16u));
+        fasticc::PrefetchRequest retry;
+        retry.path = key.DisplayPath();
+        retry.key = key;
+        retry.epoch = epoch;
+        retry.maximumEdge = 4733u;
+        retry.fitViewportWidth = 1280u;
+        retry.fitViewportHeight = 720u;
+        retry.viewportSourceKey = sourceKey;
+        assert(!cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &identity));
+        const auto differentSourceKey = K(L"small-embedded.jpeg");
+        assert(!cache.RawViewportSaturated(
+            key, identity, epoch, retry.maximumEdge, differentSourceKey));
+        auto differentSourceRequest = retry;
+        differentSourceRequest.viewportSourceKey = differentSourceKey;
+        assert(cache.QueuePrefetchCandidate(
+            differentSourceRequest, false, 0u, 8u, false, &identity));
+        cache.ClearQueuedPrefetch();
+        auto changed = identity;
+        changed.fileIndex++;
+        assert(!cache.RawViewportSaturated(key, changed, epoch, 4733u, sourceKey));
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &changed));
+        cache.ClearQueuedPrefetch();
+        const auto nextEpoch = cache.AdvancePrefetchEpoch();
+        assert(!cache.RawViewportSaturated(key, identity, nextEpoch, 4733u));
+        assert(!cache.RawViewportSaturated(key, identity, epoch, 4733u, sourceKey));
+        retry.epoch = nextEpoch;
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u, false, &identity));
+    }
+
+    // A queued request can predate the terminal marker. The worker's second
+    // admission check must reject it atomically after taking it from the queue.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"handoff-saturation.nef");
+        const auto sourceKey = K(L"handoff-saturation.jpg");
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.normalizedPath = key.DisplayPath();
+        identity.fileSize = 4096u;
+        fasticc::PrefetchRequest queued;
+        queued.path = key.DisplayPath();
+        queued.key = key;
+        queued.epoch = cache.CurrentPrefetchEpoch();
+        queued.maximumEdge = 4733u;
+        queued.fitViewportWidth = 1280u;
+        queued.fitViewportHeight = 720u;
+        queued.viewportSourceKey = sourceKey;
+        assert(cache.QueuePrefetchCandidate(queued, false, 0u, 8u, false, &identity));
+        cache.RecordRawViewportSaturation(
+            key, identity, queued.epoch, queued.maximumEdge, sourceKey);
+
+        fasticc::PrefetchRequest taken;
+        assert(cache.WaitTakePrefetch(
+            taken, [](const fasticc::PrefetchRequest&) { return false; },
+            [](const fasticc::PrefetchRequest&) { return true; }));
+        assert(!cache.TryBeginPrefetch(taken, &identity));
+        assert(cache.InFlightPrefetchCount() == 0u);
+
+        // The marker only suppresses ViewportReady retries; it must not block
+        // the independent first-frame continuation lane.
+        auto firstFrame = queued;
+        firstFrame.firstFrameRequest = true;
+        assert(cache.QueuePrefetchCandidate(
+            firstFrame, false, 1u, 8u, false, &identity));
+        assert(cache.WaitTakePrefetch(
+            taken, [](const fasticc::PrefetchRequest&) { return false; },
+            [](const fasticc::PrefetchRequest&) { return true; }));
+        assert(taken.firstFrameRequest && cache.TryBeginPrefetch(taken, &identity));
+        cache.CompletePrefetchInFlight(taken.key, taken.epoch);
+    }
+
     // A context reset retires the current-path protection together with the
     // CPU/prefetch bookkeeping. Leaving it behind would protect a path from
     // the next document's trim policy.
@@ -1177,5 +1274,38 @@ int main() {
         jpgB.fileSize = 404u;
         assert(cache.StoreCpuImage(jpgKey, ordinaryJpg, jpgB, false));
         assert(cache.LookupCpuImage(jpgKey, jpgB).image == ordinaryJpg);
+    }
+
+    // Normal settled N+/-1/N+/-2 hot ring must retain all 5 native GPU frames
+    // when byte budget permits, avoiding a 1 ms warm-timer upload/evict cycle.
+    {
+        fasticc::ImageCacheRuntime hotRingCache;
+        int hotRingReleased = 0;
+        const auto releaseHotBitmap = [&](ID2D1Bitmap*) { ++hotRingReleased; };
+        auto makeNativeGpu = [](std::uintptr_t ptr, std::uint64_t bytes) {
+            fasticc::GpuFrameEntry entry{};
+            entry.bitmap = reinterpret_cast<ID2D1Bitmap*>(ptr);
+            entry.bytes = bytes;
+            entry.nativeDetail = true;
+            return entry;
+        };
+        hotRingCache.StoreGpuFrame(K(L"n0"), makeNativeGpu(101u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n+1"), makeNativeGpu(102u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n-1"), makeNativeGpu(103u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n+2"), makeNativeGpu(104u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n-2"), makeNativeGpu(105u, 1000u), releaseHotBitmap);
+        const fasticc::GpuEvictionResult ringTrimmed = hotRingCache.TrimGpuFrames(
+            100000u, 5u, false, K(L"n0"),
+            [](const fasticc::LogicalPathKey&) { return false; },
+            releaseHotBitmap);
+        assert(ringTrimmed.removedEntries == 0u);
+        assert(hotRingReleased == 0);
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n0")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n+1")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n-1")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n+2")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n-2")));
+        hotRingCache.ClearGpuFrames(releaseHotBitmap);
+        assert(hotRingReleased == 5);
     }
 }

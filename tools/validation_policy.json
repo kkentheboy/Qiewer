@@ -150,7 +150,10 @@
     },
     {
       "paths": ["tools/test_async_navigation_contract.py"],
-      "tests": ["tools/test_async_navigation_contract.py"]
+      "tests": [
+        "tools/test_async_navigation_contract.py",
+        {"path": "tools/test_async_navigation_contract.py", "args": ["--behavior-exe", "{BuildDir}/Qiewer.exe", "--run-dir", "{RunDir}"]}
+      ]
     },
     {
       "paths": ["tools/test_dead_code_cleanup_018_contract.py"],
