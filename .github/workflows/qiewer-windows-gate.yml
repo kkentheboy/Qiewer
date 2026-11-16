@@ -126,22 +126,43 @@ jobs:
         shell: powershell
         run: |
           if (Test-Path build) { Remove-Item -Recurse -Force build }
-          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          # Use the existing Ninja binary when available; never install runner software.
+          $ninja = Get-Command ninja.exe -ErrorAction SilentlyContinue
+          if (-not $ninja) {
+            $vsNinjaDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+            if (Test-Path (Join-Path $vsNinjaDir 'ninja.exe')) {
+              $env:PATH = "$vsNinjaDir;$env:PATH"
+              $ninja = Get-Command ninja.exe -ErrorAction SilentlyContinue
+            }
+          }
+          $generator = if ($ninja) { 'Ninja' } else { 'NMake Makefiles' }
+          # /GL and /LTCG can consume significant RAM; cap compile concurrency.
+          $logicalCores = [Environment]::ProcessorCount
+          $ramGiB = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+          $memoryBound = [math]::Max(1, [math]::Floor($ramGiB / 6))
+          $jobs = if ($generator -eq 'Ninja') { [math]::Min(6, [math]::Min($logicalCores, $memoryBound)) } else { 1 }
+          Write-Host "QIEWER_BUILD_GENERATOR=$generator"
+          Write-Host "QIEWER_BUILD_PARALLEL=$jobs"
+          "QIEWER_BUILD_PARALLEL=$jobs" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          cmake -S . -B build -G "$generator" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build all targets
         id: build
         continue-on-error: true
         shell: powershell
         run: |
-          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
+          # Stream diagnostics to Actions while retaining a file for PR failure excerpts.
+          $parallel = [int]$env:QIEWER_BUILD_PARALLEL
+          cmake --build build --parallel $parallel 2>&1 | Tee-Object -FilePath build\build-output.log
           $buildExit = $LASTEXITCODE
           if ($buildExit -eq 0) {
             # Default ALL omits some CTest executables. Build the authoritative
             # validation aggregate before running the test suite.
-            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --verbose >> build\build-output.log 2>&1"
+            cmake --build build --target QiewerReleaseValidationTargets --parallel $parallel 2>&1 |
+              Tee-Object -FilePath build\build-output.log -Append
             $buildExit = $LASTEXITCODE
           }
-          Get-Content -LiteralPath build\build-output.log
           if ($buildExit -ne 0) { exit $buildExit }
 
       - name: Publish build diagnostic to PR checkpoint
