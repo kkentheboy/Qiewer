@@ -1309,6 +1309,49 @@ int main(){
         std::filesystem::remove_all(largeDir, fixtureEc);
     }
 
+    {
+        fasticc::FolderBrowseRuntime stateRuntime;
+        const auto gen1 = stateRuntime.NextScanGeneration();
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::Pending,
+            "initial enumeration state starts at Pending");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "pending state cannot authorize full scan identity");
+        Check(!stateRuntime.HasNavigationEnumerationCommitted(gen1),
+            "pending state has not committed navigation enumeration");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::FilenameComplete);
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::FilenameComplete,
+            "state transitions to FilenameComplete");
+        Check(stateRuntime.HasNavigationEnumerationCommitted(gen1),
+            "FilenameComplete marks navigation enumeration committed");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "FilenameComplete alone cannot authorize full scan identity");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::Truncated);
+        Check(stateRuntime.NavigationEnumerationTruncated(),
+            "Truncated state sets NavigationEnumerationTruncated");
+        stateRuntime.ClearRawJpegGroupProjection();
+        Check(stateRuntime.NavigationEnumerationTruncated(),
+            "ClearRawJpegGroupProjection does not erase Truncated state");
+
+        stateRuntime.CommitEnumerationState(gen1, fasticc::FolderEnumerationState::IdentityVerified);
+        Check(stateRuntime.HasFullScanIdentityAuthority(),
+            "IdentityVerified state grants full scan identity authority");
+
+        // Stale generation commit is ignored
+        stateRuntime.CommitEnumerationState(gen1 - 1u, fasticc::FolderEnumerationState::Pending);
+        Check(stateRuntime.HasFullScanIdentityAuthority(),
+            "stale generation commit cannot overwrite current identity authority");
+
+        const auto gen2 = stateRuntime.NextScanGeneration();
+        Check(!stateRuntime.HasNavigationEnumerationCommitted(gen2),
+            "new generation has not committed navigation enumeration");
+        Check(stateRuntime.CurrentEnumerationState() == fasticc::FolderEnumerationState::Pending,
+            "advancing scan generation resets enumeration state to Pending");
+        Check(!stateRuntime.HasFullScanIdentityAuthority(),
+            "advancing scan generation revokes identity authority until next full scan");
+    }
+
     std::cout << "PASS: folder browse runtime\n";
     return 0;
 }

@@ -37775,10 +37775,32 @@ void RefreshUiFeedbackTicker() {
             !result->snapshot.scanSucceeded || result->snapshot.files.size() <= 1u) {
             return;
         }
-        // The provisional list exists only to unblock left/right navigation while
-        // the full folder pass is still enriching PBR/sequence/Explorer metadata.
-        // Never replace a list that has already become useful through another path.
-        if (files_.size() > 1u) return;
+        if (folderBrowse_.HasNavigationEnumerationCommitted(result->generation) ||
+            folderBrowse_.HasFullScanIdentityAuthority()) {
+            return;
+        }
+
+        bool canMergeGroupProjection = result->snapshot.directoryEnumerationComplete && !result->snapshot.truncated;
+        if (files_.size() > 1u) {
+            std::unordered_set<LogicalPathKey> enumeratedKeys;
+            enumeratedKeys.reserve(result->snapshot.files.size());
+            for (const auto& path : result->snapshot.files) {
+                enumeratedKeys.insert(LogicalCacheKey(path));
+            }
+            std::vector<std::wstring> extraFiles;
+            for (const auto& existing : files_) {
+                if (enumeratedKeys.find(LogicalCacheKey(existing)) == enumeratedKeys.end()) {
+                    extraFiles.push_back(existing);
+                }
+            }
+            if (!extraFiles.empty()) {
+                canMergeGroupProjection = false;
+                for (auto&& extra : extraFiles) {
+                    result->snapshot.files.push_back(std::move(extra));
+                }
+            }
+        }
+
         folderBrowse_.AcceptFolderPathPolicy(fasticc::MakeLogicalPathKey(result->snapshot.requestedPath,
             result->snapshot.capturedWorkingDirectory, result->snapshot.pathCasePolicy));
 
@@ -37786,7 +37808,7 @@ void RefreshUiFeedbackTicker() {
             ? result->snapshot.requestedPath : files_[currentIndex_];
         files_ = std::move(result->snapshot.files);
         RebuildNavigationIndex();
-        if (settings_.rawJpegGroupBrowse) {
+        if (settings_.rawJpegGroupBrowse && canMergeGroupProjection) {
             folderBrowse_.RebuildRawJpegGroupProjectionForNavigationEnumeration(
                 files_,
                 result->snapshot.pathCasePolicy,
@@ -37795,7 +37817,12 @@ void RefreshUiFeedbackTicker() {
                 result->snapshot.injectedCurrentIndex);
         } else {
             folderBrowse_.ClearRawJpegGroupProjection();
-            folderBrowse_.SetNavigationEnumerationTruncated(result->snapshot.truncated);
+            folderBrowse_.CommitEnumerationState(result->generation,
+                result->snapshot.truncated || !canMergeGroupProjection
+                    ? fasticc::FolderEnumerationState::Truncated
+                    : (result->snapshot.directoryEnumerationComplete
+                        ? fasticc::FolderEnumerationState::FilenameComplete
+                        : fasticc::FolderEnumerationState::Pending));
         }
         photoAssets_ = std::move(result->snapshot.assets);
         sequenceSession_.ResetCandidateFlags(files_.size());
@@ -37817,6 +37844,9 @@ void RefreshUiFeedbackTicker() {
                 (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                  folderBrowse_.OrderContext().request.discoverDirectorySource)) {
                 ArmExplorerOrderNavigationGraceTimer();
+            } else if (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                       InitialFolderScanOutstanding()) {
+                // Retain pending navigation steps until group projection becomes ready
             } else {
                 ProcessPendingNavigationIntent();
             }
@@ -38175,7 +38205,12 @@ void RefreshUiFeedbackTicker() {
         } else {
             folderBrowse_.ClearRawJpegGroupProjection();
         }
-        folderBrowse_.SetNavigationEnumerationTruncated(folderIndexTruncated);
+        folderBrowse_.CommitEnumerationState(result->generation,
+            folderIndexTruncated
+                ? fasticc::FolderEnumerationState::Truncated
+                : (result->snapshot.scanSucceeded
+                    ? fasticc::FolderEnumerationState::IdentityVerified
+                    : fasticc::FolderEnumerationState::Pending));
         InvalidateNormalThumbnailBrowserCandidateCache();
         PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
@@ -55632,8 +55667,10 @@ void RefreshUiFeedbackTicker() {
             // Keep the full-scan identity requirement before admitting that one
             // source. Manual deletion may review a changed version explicitly;
             // continuations retain the original strict snapshot requirement.
+            if (folderBrowse_.FolderScanPending() && !folderBrowse_.HasFullScanIdentityAuthority()) return {};
             const auto fingerprint = folderBrowse_.FindFolderFingerprint(LogicalCacheKey(displayPath));
             if (!fingerprint || !fingerprint->identity.valid ||
+                fingerprint->source != fasticc::FolderFingerprintSource::FullScan ||
                 (!allowChangedVersions &&
                  !SameFileIdentity(fingerprint->identity, QueryFileIdentity(displayPath)))) return {};
             if (capturedMembers) capturedMembers->front().second = fingerprint->identity;

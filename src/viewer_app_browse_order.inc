@@ -438,6 +438,7 @@
                     fingerprint.fileSize = identity.fileSize;
                     fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
                         identity.lastWrite.dwLowDateTime;
+                    fingerprint.source = fasticc::FolderFingerprintSource::ExplorerOrder;
                     folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
                 }
             }
@@ -486,7 +487,12 @@
             }
         }
         if (HasPendingNavigationSteps()) {
-            ProcessPendingNavigationIntent();
+            if (settings_.rawJpegGroupBrowse && !folderBrowse_.RawJpegGroupProjectionUsable() &&
+                InitialFolderScanOutstanding()) {
+                // Keep pending navigation steps until group projection becomes ready
+            } else {
+                ProcessPendingNavigationIntent();
+            }
         } else QueueAdjacentPrefetch();
     }
 
