@@ -1318,6 +1318,12 @@ public:
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
         constexpr std::size_t kNativeRecentItemLimit = 3u;
+        // Normal browsing keeps the settled viewport hot ring (current + N+/-1/N+/-2)
+        // resident for native frames too when byte budget permits; otherwise
+        // uploading N+/-2 would evict N+/-1 and re-arm the 1 ms warm timer.
+        const std::size_t nativeItemLimit = sequenceMode
+            ? kNativeRecentItemLimit
+            : std::max<std::size_t>(kNativeRecentItemLimit, normalItemLimit);
         // Normal browsing reserves half of the GPU cache budget for bounded
         // Proxy frames. Native recent frames have a smaller soft budget and may
         // exceed it only when the protected current presentation itself is large.
@@ -1341,7 +1347,7 @@ public:
             }
             return candidate;
         };
-        while (nativeGpuFrames_.size() > kNativeRecentItemLimit ||
+        while (nativeGpuFrames_.size() > nativeItemLimit ||
                (!sequenceMode && nativeGpuBytes_ > nativeSoftBudget)) {
             auto candidate = chooseNative();
             if (candidate == nativeGpuFrames_.end()) break;

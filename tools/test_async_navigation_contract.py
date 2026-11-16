@@ -1301,6 +1301,28 @@ need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
 need(main.count('ArmSettledBrowseGpuHotRingWarm();') >= 4 and
      '(void)WarmSettledBrowseGpuHotRing();' not in main,
      'a direct multi-upload GPU hot-ring call re-entered a navigation/prefetch hot path')
+hot_ring_start = main.find('size_t WarmSettledBrowseGpuHotRing(')
+hot_ring_end = main.find('void HandlePrefetchReady()', hot_ring_start)
+hot_ring = main[hot_ring_start:hot_ring_end] if (
+    hot_ring_start >= 0 and hot_ring_end > hot_ring_start) else ''
+need(hot_ring and 'if (!retained || evictedHigherPriority)' in hot_ring,
+     'GPU hot-ring warmer can loop endlessly when byte pressure evicts an earlier neighbour')
+open_resolved_start = main.find('void OpenResolvedPath(')
+open_resolved_end = main.find('bool LaunchPathInNewQiewerWindow(', open_resolved_start)
+open_resolved = main[open_resolved_start:open_resolved_end] if (
+    open_resolved_start >= 0 and open_resolved_end > open_resolved_start) else ''
+need(navigate_start >= 0 and navigate_end > navigate_start and
+     'QueueStartupPendingNavigationStep(direction);' in main[navigate_start:navigate_end],
+     'Navigate drops directional startup input received before OpenResolvedPath commits')
+need(open_resolved and
+     'pendingNavigationIntent_.PromoteStartupToScan(' in open_resolved and
+     'QueueDeferredFolderScanMessage();' in open_resolved,
+     'OpenResolvedPath does not promote startup navigation intent and kick the folder scan')
+need('kExplorerOrderNavigationGraceTimerId' in main and
+     'ArmExplorerOrderNavigationGraceTimer();' in main[navigate_start:navigate_end] and
+     'void HandleExplorerOrderNavigationGraceTimeout()' in browse_order and
+     'RetireExplorerOrderPending(true, false);' in browse_order,
+     'pending Explorer order probe can stall accepted browse navigation indefinitely')
 commit_present_start = main.find('void CommitNormalForegroundImage(')
 commit_present_end = main.find('void DisplayLoadedImage(', commit_present_start)
 commit_present = main[commit_present_start:commit_present_end] if (

@@ -1332,6 +1332,17 @@ An unavailable cheap thumbnail is not failure of the in-flight source decode;
 only its actual retirement/failure can trigger foreground fallback. These are
 reuse/scheduling decisions, never a substitute for the result's final commit
 checks, resource admission or shutdown cleanup.
+Directional browse input arriving while `InitialPathResolvePending` is active
+reuses `PendingNavigationIntent` bound to `CurrentInitialPathGeneration()`,
+promotes onto the new `scanGeneration` in `OpenResolvedPath` (dispatching the
+deferred folder scan immediately), and clears on startup failure, standalone
+viewers, or single-file completion. When accepted navigation waits behind a
+pending Explorer order probe, a bounded 150 ms grace timer retires the stalled
+Explorer probe via `RetireExplorerOrderPending(true, false)` so late COM
+responses are rejected by serial check and local-order replay proceeds promptly.
+Settled GPU hot-ring warming allows native frames to retain the 5-item N±1/N±2
+ring when byte budget permits and stops re-arming its timer immediately if byte
+pressure evicts an earlier neighbour.
 
 A verified Explorer source initially reads about 512 paths around the opened
 item, filling unused head/tail quota on the other side. Approaching an edge queues

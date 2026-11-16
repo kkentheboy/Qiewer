@@ -207,12 +207,14 @@ std::vector<int> BuildSettledWorkingSetOffsets(
 
 struct PendingNavigationIntent {
     std::uint64_t generation = 0u;
+    std::uint64_t initialPathGeneration = 0u;
     std::int64_t stepDelta = 0;
     std::uint64_t acceptedCount = 0u;
     int lastDirection = 0;
 
     void Clear() noexcept {
         generation = 0u;
+        initialPathGeneration = 0u;
         stepDelta = 0;
         acceptedCount = 0u;
         lastDirection = 0;
@@ -220,7 +222,7 @@ struct PendingNavigationIntent {
     bool Empty() const noexcept { return acceptedCount == 0u; }
     void Add(int direction, std::uint64_t currentGeneration) noexcept {
         if (direction == 0) return;
-        if (generation != currentGeneration) {
+        if (generation != currentGeneration || initialPathGeneration != 0u) {
             Clear();
             generation = currentGeneration;
         }
@@ -229,6 +231,29 @@ struct PendingNavigationIntent {
         if (normalized < 0 && stepDelta > (std::numeric_limits<std::int64_t>::min)()) --stepDelta;
         if (acceptedCount < (std::numeric_limits<std::uint64_t>::max)()) ++acceptedCount;
         lastDirection = normalized;
+    }
+    void AddStartup(int direction, std::uint64_t currentInitialPathGeneration) noexcept {
+        if (direction == 0 || currentInitialPathGeneration == 0u) return;
+        if (generation != 0u || initialPathGeneration != currentInitialPathGeneration) {
+            Clear();
+            initialPathGeneration = currentInitialPathGeneration;
+        }
+        const int normalized = direction < 0 ? -1 : 1;
+        if (normalized > 0 && stepDelta < (std::numeric_limits<std::int64_t>::max)()) ++stepDelta;
+        if (normalized < 0 && stepDelta > (std::numeric_limits<std::int64_t>::min)()) --stepDelta;
+        if (acceptedCount < (std::numeric_limits<std::uint64_t>::max)()) ++acceptedCount;
+        lastDirection = normalized;
+    }
+    bool PromoteStartupToScan(
+        std::uint64_t currentInitialPathGeneration,
+        std::uint64_t scanGeneration) noexcept {
+        if (acceptedCount == 0u || generation != 0u || currentInitialPathGeneration == 0u ||
+            initialPathGeneration != currentInitialPathGeneration || scanGeneration == 0u) {
+            return false;
+        }
+        generation = scanGeneration;
+        initialPathGeneration = 0u;
+        return true;
     }
 };
 

@@ -287,6 +287,8 @@ constexpr UINT_PTR kTrackedTooltipHoverTimerId = 133;
 constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
+constexpr UINT_PTR kExplorerOrderNavigationGraceTimerId = 141;
+constexpr UINT kExplorerOrderNavigationGraceMs = 150u;
 // Local ViewerApp transport maintenance only. This timer drains the existing
 // owner mailboxes (including PDF pages) while requests are active; it is not a
 // scheduler or a second request owner.
@@ -10171,6 +10173,7 @@ private:
                     // windows must expose the Open/Settings controls instead of
                     // preserving the pre-hidden image-viewer toolbar state.
                     startupToolbarPreferencePending_ = false;
+                    ClearPendingNavigationSteps();
                     SetToolbarAutoHideStateImmediate(false, false);
                     SetErrorTitle(result->error.empty() ? L"无法打开文件" : result->error);
                     QueueDeferredStartupInitialization();
@@ -10839,6 +10842,10 @@ private:
                         // the UI thread ahead of a navigation key or first paint.
                         SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);
                     }
+                    return 0;
+                }
+                if (wParam == kExplorerOrderNavigationGraceTimerId) {
+                    HandleExplorerOrderNavigationGraceTimeout();
                     return 0;
                 }
                 if (wParam == kBrowseSettleTimerId) {
@@ -34840,6 +34847,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void BeginBrowseKeyHold(WPARAM key) {
+        if (files_.empty() && !folderBrowse_.InitialPathResolvePending()) return;
         if (!IsBrowseNavigationKey(key) &&
             fasticc::ShortcutVirtualKey(settings_.shortcutPrevious) != static_cast<std::uint8_t>(key & 0xffu) &&
             fasticc::ShortcutVirtualKey(settings_.shortcutNext) != static_cast<std::uint8_t>(key & 0xffu)) return;
@@ -37376,7 +37384,10 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetPendingFolderPath(path);
         folderBrowse_.ClearCompanionIndex();
         photoAssets_.clear();
-        ClearPendingNavigationSteps();
+        const bool promotedStartupNavigation = initialAuthority != nullptr &&
+            pendingNavigationIntent_.PromoteStartupToScan(
+                folderBrowse_.CurrentInitialPathGeneration(), scanGeneration);
+        if (!promotedStartupNavigation) ClearPendingNavigationSteps();
         const bool explicitInput = !orderedInputPaths.empty();
         if (explicitInput) {
             RetireExplorerOrderPending(false);
@@ -37410,6 +37421,18 @@ void RefreshUiFeedbackTicker() {
             CommitPredecodedInitialImage(path, std::move(predecodedImage));
         } else {
             LoadCurrent();
+        }
+        if (HasPendingNavigationSteps()) {
+            if (CurrentFileUsesStandaloneViewer() ||
+                BrowseContentKindForPath(path) != BrowseContentKind::Image2D) {
+                ClearPendingNavigationSteps();
+            } else if (explicitInput) {
+                if (files_.size() > 1u) ProcessPendingNavigationIntent();
+                else ClearPendingNavigationSteps();
+            } else if (folderBrowse_.DeferredFolderScanGeneration() == scanGeneration) {
+                KillTimer(hwnd_, kStartupFolderScanDelayTimerId);
+                QueueDeferredFolderScanMessage();
+            }
         }
     }
 
@@ -38164,8 +38187,12 @@ void RefreshUiFeedbackTicker() {
         }
 
         RefreshSequenceAvailability();
-        if (HasPendingNavigationSteps() && files_.size() > 1) {
-            ProcessPendingNavigationIntent();
+        if (HasPendingNavigationSteps()) {
+            if (files_.size() > 1) {
+                ProcessPendingNavigationIntent();
+            } else if (!InitialFolderScanOutstanding() && !explorerOrderPending_) {
+                ClearPendingNavigationSteps();
+            }
         } else if (preferredMemberChanged || reconcileCurrentChanged ||
             (refresh && (!visibleStillExists || visibleChangedOnDisk))) {
             // Only the changed current file is re-decoded. Unchanged files and
@@ -44379,7 +44406,19 @@ void RefreshUiFeedbackTicker() {
         if (IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1) {
             StepSequence(direction); return;
         }
-        if (!CurrentOperationGate().CanNavigate().allowed) return;
+        const auto navigationGate = CurrentOperationGate().CanNavigate();
+        if (!navigationGate.allowed) {
+            if (direction != 0 &&
+                navigationGate.block == fasticc::OperationGateBlock::NoSource &&
+                files_.empty() &&
+                workspaceMode_ == WorkspaceMode::Normal &&
+                folderBrowse_.InitialPathResolvePending() &&
+                !startupDirectModelEntryPending_ &&
+                !startupDirectPdfEntryPending_) {
+                QueueStartupPendingNavigationStep(direction);
+            }
+            return;
+        }
         if (files_.empty() || direction == 0) return;
         CloseModeGuidancePopup();
         // PDF and 3D are standalone single-file viewers. Folder navigation belongs
@@ -44419,6 +44458,7 @@ void RefreshUiFeedbackTicker() {
             (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
             QueuePendingNavigationStep(direction);
+            ArmExplorerOrderNavigationGraceTimer();
             return;
         }
         if (!reconcilePending) MaybeExtendExplorerOrder(direction);
@@ -44426,6 +44466,7 @@ void RefreshUiFeedbackTicker() {
             ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
         if (explorerTarget && explorerTarget->empty() && explorerOrderPending_ && !reconcilePending) {
             QueuePendingNavigationStep(direction);
+            ArmExplorerOrderNavigationGraceTimer();
             return;
         }
         if (explorerTarget && explorerTarget->empty()) {
@@ -45574,6 +45615,8 @@ void RefreshUiFeedbackTicker() {
             ? std::vector<int>{direction, -direction, direction * 2, -direction * 2}
             : std::vector<int>{direction, -direction};
         size_t uploaded = 0u;
+        std::vector<std::pair<LogicalPathKey, bool>> residentHotRing;
+        residentHotRing.reserve(offsets.size());
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
             if (ordered && ordered->empty()) continue;
@@ -45598,14 +45641,34 @@ void RefreshUiFeedbackTicker() {
             if (!image) image = GetCachedAnimationBrowseImage(candidate, &identity);
             if (!image) continue;
 
+            const LogicalPathKey candidateKey = LogicalCacheKey(candidate);
+            const bool nativeDetail = !image->displayProxy && !image->sequenceProxy && !image->IsAnimated();
             ID2D1Bitmap* existing = nullptr;
             if (AcquireNormalGpuBitmap(candidate, image, &existing, &identity)) {
                 SafeRelease(existing);
+                residentHotRing.emplace_back(candidateKey, nativeDetail);
                 continue;
             }
             SafeRelease(existing);
 
             if (!CacheNormalGpuBitmap(candidate, image, &identity)) continue;
+            const bool retained = nativeDetail
+                ? imageCache_.HasNativeGpuFrame(candidateKey)
+                : imageCache_.HasGpuFrame(candidateKey);
+            const bool evictedHigherPriority = std::any_of(
+                residentHotRing.begin(), residentHotRing.end(),
+                [&](const auto& entry) {
+                    if (entry.first == candidateKey) return false;
+                    return !(entry.second
+                        ? imageCache_.HasNativeGpuFrame(entry.first)
+                        : imageCache_.HasGpuFrame(entry.first));
+                });
+            if (!retained || evictedHigherPriority) {
+                // Stop re-arming the 1 ms warm timer once byte pressure or cache
+                // bounds begin evicting earlier hot-ring entries; otherwise the
+                // next tick immediately re-uploads and thrashes endlessly.
+                return 0u;
+            }
             ++uploaded;
             fasticc::AppendDiagnosticLogVerbose(
                 L"VIEWPORT_GPU_READY",
@@ -70196,6 +70259,7 @@ private:
     std::atomic<std::uint64_t> externalEditPrepareTerminalFallbackGeneration_{0u};
     std::atomic<std::uint64_t> externalEditWatchTerminalFallbackGeneration_{0u};
     bool explorerOrderPending_ = false;
+    bool explorerOrderGraceTimerArmed_ = false;
     std::uint64_t explorerOrderPendingGeneration_ = 0u;
     std::uint64_t explorerOrderPendingSerial_ = 0u;
     std::atomic<std::uint64_t> explorerOrderWorkSerial_{0u};

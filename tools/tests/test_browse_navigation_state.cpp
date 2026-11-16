@@ -249,6 +249,25 @@ int main() {
     intent.Add(0, 12u);
     Check(intent.Empty(), "zero direction step must be ignored");
 
+    // Startup navigation intent queued before OpenResolvedPath promotes cleanly to scan generation
+    intent.AddStartup(1, 3u);
+    intent.AddStartup(1, 3u);
+    intent.AddStartup(-1, 3u);
+    Check(intent.generation == 0u && intent.initialPathGeneration == 3u &&
+          intent.stepDelta == 1 && intent.acceptedCount == 3u,
+        "startup intent must bind to active initialPathGeneration while scan generation is zero");
+    Check(!intent.PromoteStartupToScan(4u, 1u),
+        "mismatched initialPathGeneration must not promote startup intent");
+    Check(intent.PromoteStartupToScan(3u, 1u),
+        "matching initialPathGeneration must promote startup intent to scan generation");
+    Check(intent.generation == 1u && intent.initialPathGeneration == 0u &&
+          intent.stepDelta == 1 && intent.acceptedCount == 3u,
+        "promoted startup intent retains direction and counts on scan generation");
+    intent.AddStartup(1, 5u);
+    intent.Add(1, 13u);
+    Check(intent.generation == 13u && intent.initialPathGeneration == 0u && intent.acceptedCount == 1u,
+        "explicit scan-bound navigation supersedes any unpromoted startup intent");
+
     // Local settled-prefetch offsets count browsable candidates, not raw array slots.
     // Mixed folders must therefore match ExplorerNeighbourPath offset semantics.
     const auto mixedCandidate = [](std::size_t index) {

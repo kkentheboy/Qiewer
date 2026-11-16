@@ -1275,4 +1275,37 @@ int main() {
         assert(cache.StoreCpuImage(jpgKey, ordinaryJpg, jpgB, false));
         assert(cache.LookupCpuImage(jpgKey, jpgB).image == ordinaryJpg);
     }
+
+    // Normal settled N+/-1/N+/-2 hot ring must retain all 5 native GPU frames
+    // when byte budget permits, avoiding a 1 ms warm-timer upload/evict cycle.
+    {
+        fasticc::ImageCacheRuntime hotRingCache;
+        int hotRingReleased = 0;
+        const auto releaseHotBitmap = [&](ID2D1Bitmap*) { ++hotRingReleased; };
+        auto makeNativeGpu = [](std::uintptr_t ptr, std::uint64_t bytes) {
+            fasticc::GpuFrameEntry entry{};
+            entry.bitmap = reinterpret_cast<ID2D1Bitmap*>(ptr);
+            entry.bytes = bytes;
+            entry.nativeDetail = true;
+            return entry;
+        };
+        hotRingCache.StoreGpuFrame(K(L"n0"), makeNativeGpu(101u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n+1"), makeNativeGpu(102u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n-1"), makeNativeGpu(103u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n+2"), makeNativeGpu(104u, 1000u), releaseHotBitmap);
+        hotRingCache.StoreGpuFrame(K(L"n-2"), makeNativeGpu(105u, 1000u), releaseHotBitmap);
+        const fasticc::GpuEvictionResult ringTrimmed = hotRingCache.TrimGpuFrames(
+            100000u, 5u, false, K(L"n0"),
+            [](const fasticc::LogicalPathKey&) { return false; },
+            releaseHotBitmap);
+        assert(ringTrimmed.removedEntries == 0u);
+        assert(hotRingReleased == 0);
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n0")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n+1")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n-1")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n+2")));
+        assert(hotRingCache.HasNativeGpuFrame(K(L"n-2")));
+        hotRingCache.ClearGpuFrames(releaseHotBitmap);
+        assert(hotRingReleased == 5);
+    }
 }
