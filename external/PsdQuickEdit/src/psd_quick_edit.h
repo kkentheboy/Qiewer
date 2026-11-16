@@ -38,7 +38,7 @@ struct OpenOptions {
     bool animateEntry = true;
     // Transient host-viewer pixels copied synchronously by Open(). They keep the
     // artwork visually stationary while the structured editor prepares its first frame.
-    // Borrowed premultiplied BGRA, copied by Open for display only.
+    // Borrowed premultiplied sRGB BGRA, copied by Open for display only.
     const std::uint8_t* hostPreviewBgra = nullptr;
     std::size_t hostPreviewBytes = 0;
     std::uint32_t hostPreviewWidth = 0;

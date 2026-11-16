@@ -65156,8 +65156,10 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t pixelCount = static_cast<std::uint64_t>(width) * height;
         if (!pixelCount || pixelCount > (std::numeric_limits<std::size_t>::max)() / 4u) return;
         const std::size_t bytes = static_cast<std::size_t>(pixelCount) * 4u;
-        const auto& display = currentImage_->displayPixels;
-        const auto& pixels = display.size() == bytes ? display : currentImage_->srgbPixels;
+        // The PSD editor composites and paints in sRGB without monitor ICC
+        // transforms; pass working sRGB so exact-preview replacement does not
+        // shift colors on custom-ICC monitors.
+        const auto& pixels = currentImage_->srgbPixels;
         if (pixels.size() != bytes) return;
 
         // Open copies the borrowed premultiplied BGRA pixels. Reuse the
