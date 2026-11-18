@@ -47,6 +47,14 @@ struct PrefetchRequest {
     // Requested quality, not commit authority. Fit dimensions also bound the
     // smaller first frame; this request must never count as ViewportReady work.
     bool firstFrameRequest = false;
+    // Diagnostic-only monotonic enqueue timestamp (0 when browse diag is off).
+    std::int64_t diagQueuedQpc = 0;
+    bool heavyRaster = false;
+    // Per-path invalidation tokens captured under cacheMutex_ when queued so
+    // local delete/undo invalidates only target paths without discarding
+    // unrelated in-flight prefetch decodes across the folder.
+    std::uint64_t pathInvalidationRevision = 0u;
+    std::uint64_t viewportSourcePathInvalidationRevision = 0u;
 };
 
 struct PrefetchInFlightState {
@@ -56,6 +64,10 @@ struct PrefetchInFlightState {
     bool parallelThumbnail = false;
     bool viewportReadyRequest = false;
     bool firstFrameRequest = false;
+    LogicalPathKey viewportSourceKey;
+    std::uint64_t pathInvalidationRevision = 0u;
+    std::uint64_t viewportSourcePathInvalidationRevision = 0u;
+    bool invalidated = false;
 };
 
 struct GpuFrameEntry {
@@ -305,6 +317,9 @@ public:
 
         bool IsPresentationProtected(const LogicalPathKey& path) const noexcept;
         bool IsPrefetchEpochCurrent(std::uint64_t epoch) const noexcept;
+        bool IsPathRevisionCurrent(
+            const LogicalPathKey& path,
+            std::uint64_t expectedRevision) const noexcept;
 
     private:
         friend class ImageCacheRuntime;
@@ -406,10 +421,26 @@ public:
         const FileIdentityRecord& identity,
         std::uint64_t epoch,
         bool makeCurrent = false,
-        RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown) {
+        RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown,
+        std::uint64_t expectedPathRevision = (std::numeric_limits<std::uint64_t>::max)(),
+        const LogicalPathKey& viewportSourceKey = {},
+        std::uint64_t expectedViewportSourceRevision = (std::numeric_limits<std::uint64_t>::max)()) {
         if (!image || path.empty() || !identity.valid) return false;
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (stopPrefetch_ || epoch != prefetchEpoch_.load(std::memory_order_acquire)) return false;
+        if (expectedPathRevision != (std::numeric_limits<std::uint64_t>::max)() &&
+            PathInvalidationRevisionLocked(path) != expectedPathRevision) {
+            return false;
+        }
+        if (!viewportSourceKey.empty() &&
+            expectedViewportSourceRevision != (std::numeric_limits<std::uint64_t>::max)() &&
+            PathInvalidationRevisionLocked(viewportSourceKey) != expectedViewportSourceRevision) {
+            return false;
+        }
+        const auto inFlight = prefetchInFlight_.find(path);
+        if (inFlight != prefetchInFlight_.end() && inFlight->second.invalidated) {
+            return false;
+        }
         return StoreCpuImageLocked(path, image, identity, makeCurrent, rawAuthority);
     }
 
@@ -567,7 +598,8 @@ public:
     TrimOutcome TrimCpuCache(
         std::size_t itemLimit,
         std::size_t byteLimit,
-        TrimPressureMode pressureMode = TrimPressureMode::Soft) {
+        TrimPressureMode pressureMode = TrimPressureMode::Soft,
+        std::vector<std::wstring>* diagEvicted = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const std::size_t beforeBytes = cacheBytes_;
 
@@ -613,6 +645,7 @@ public:
             if (native == cpuCache_.end()) break;
 
             const LogicalPathKey path = native->first;
+            if (diagEvicted) diagEvicted->push_back(L"native:" + path.DisplayPath());
             const auto proxy = cpuProxyCache_.find(path);
             if (proxy != cpuProxyCache_.end() && proxy->second) {
                 native->second = proxy->second;
@@ -690,6 +723,7 @@ public:
                 // Only current presentation or immutable floor remains; stop and report residual overage.
                 break;
             }
+            if (diagEvicted) diagEvicted->push_back(L"bytes:" + candidate->first.DisplayPath());
             EraseCpuPathLocked(candidate->first);
         }
 
@@ -717,6 +751,7 @@ public:
             if (selected == cpuCache_.end()) selected = choosePath(true, false);
             if (selected == cpuCache_.end()) selected = choosePath(true, true);
             if (selected == cpuCache_.end()) break;
+            if (diagEvicted) diagEvicted->push_back(L"item:" + selected->first.DisplayPath());
             EraseCpuPathLocked(selected->first);
         }
 
@@ -817,17 +852,73 @@ public:
         return snapshot;
     }
 
+    void AdvancePathInvalidationRevisions(const std::unordered_set<LogicalPathKey>& keys) {
+        if (keys.empty()) return;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        for (const auto& key : keys) {
+            if (!key.empty()) ++pathInvalidationRevisions_[key];
+        }
+        for (auto& item : prefetchInFlight_) {
+            if (keys.find(item.first) != keys.end() ||
+                (!item.second.viewportSourceKey.empty() &&
+                 keys.find(item.second.viewportSourceKey) != keys.end())) {
+                item.second.invalidated = true;
+            }
+        }
+        prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
+            [&](const PrefetchRequest& request) {
+                return keys.find(request.key) != keys.end() ||
+                    (!request.viewportSourceKey.empty() &&
+                     keys.find(request.viewportSourceKey) != keys.end());
+            }), prefetchQueue_.end());
+    }
+
+    bool IsPrefetchPathCurrent(
+        const LogicalPathKey& path,
+        std::uint64_t expectedPathRevision,
+        const LogicalPathKey& viewportSourceKey = {},
+        std::uint64_t expectedViewportSourceRevision = 0u) const noexcept {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (PathInvalidationRevisionLocked(path) != expectedPathRevision) return false;
+        if (!viewportSourceKey.empty() &&
+            PathInvalidationRevisionLocked(viewportSourceKey) != expectedViewportSourceRevision) {
+            return false;
+        }
+        const auto inFlight = prefetchInFlight_.find(path);
+        if (inFlight != prefetchInFlight_.end() && inFlight->second.invalidated) return false;
+        return true;
+    }
+
     template <typename Predicate>
     void InvalidateCpuPaths(Predicate&& predicate) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         std::vector<LogicalPathKey> paths;
         paths.reserve(cpuCache_.size());
         for (const auto& item : cpuCache_) {
-            if (predicate(item.first)) paths.push_back(item.first);
+            if (predicate(item.first)) {
+                paths.push_back(item.first);
+                ++pathInvalidationRevisions_[item.first];
+            }
+        }
+        for (const auto& item : cpuProxyCache_) {
+            if (predicate(item.first)) ++pathInvalidationRevisions_[item.first];
+        }
+        for (auto& item : prefetchInFlight_) {
+            if (predicate(item.first) ||
+                (!item.second.viewportSourceKey.empty() &&
+                 predicate(item.second.viewportSourceKey))) {
+                item.second.invalidated = true;
+                ++pathInvalidationRevisions_[item.first];
+            }
         }
         for (const auto& path : paths) EraseCpuPathLocked(path);
         prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
-            [&](const PrefetchRequest& request) { return predicate(request.key); }), prefetchQueue_.end());
+            [&](const PrefetchRequest& request) {
+                const bool match = predicate(request.key) ||
+                    (!request.viewportSourceKey.empty() && predicate(request.viewportSourceKey));
+                if (match) ++pathInvalidationRevisions_[request.key];
+                return match;
+            }), prefetchQueue_.end());
         const auto eraseMatching = [&](auto& entries) {
             for (auto it = entries.begin(); it != entries.end();)
                 it = predicate(it->first) ? entries.erase(it) : std::next(it);
@@ -948,13 +1039,11 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return cpuCache_.size();
     }
-    bool IsViewportPrefetchPaused() const {
-        std::lock_guard<std::mutex> lock(cacheMutex_);
-        return viewportPrefetchPaused_;
+    bool IsViewportPrefetchPaused() const noexcept {
+        return viewportPrefetchPaused_.load(std::memory_order_acquire);
     }
-    void SetViewportPrefetchPaused(bool paused) {
-        std::lock_guard<std::mutex> lock(cacheMutex_);
-        viewportPrefetchPaused_ = paused;
+    void SetViewportPrefetchPaused(bool paused) noexcept {
+        viewportPrefetchPaused_.store(paused, std::memory_order_release);
     }
     std::uint64_t CurrentPrefetchEpoch() const noexcept {
         return prefetchEpoch_.load(std::memory_order_acquire);
@@ -1008,15 +1097,16 @@ public:
         std::uint32_t maximumEdge, bool sequenceProxy) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
-        return found != prefetchInFlight_.end() && found->second.epoch == epoch &&
-            !found->second.firstFrameRequest &&
+        return found != prefetchInFlight_.end() && !found->second.invalidated &&
+            found->second.epoch == epoch && !found->second.firstFrameRequest &&
             PrefetchQualitySatisfies(found->second.maximumEdge, found->second.sequenceProxy,
                 maximumEdge, sequenceProxy);
     }
     bool IsPrefetchPathInFlight(const LogicalPathKey& path, std::uint64_t epoch) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
-        return found != prefetchInFlight_.end() && found->second.epoch == epoch;
+        return found != prefetchInFlight_.end() && !found->second.invalidated &&
+            found->second.epoch == epoch;
     }
     bool IsPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -1026,19 +1116,21 @@ public:
         const LogicalPathKey& path, std::uint64_t epoch) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
-        return found != prefetchInFlight_.end() &&
+        return found != prefetchInFlight_.end() && !found->second.invalidated &&
             found->second.epoch == epoch && found->second.viewportReadyRequest;
     }
     bool IsViewportPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
-        return found != prefetchInFlight_.end() && found->second.viewportReadyRequest;
+        return found != prefetchInFlight_.end() && !found->second.invalidated &&
+            found->second.viewportReadyRequest;
     }
     bool IsBrowsePrefetchPathInFlight(
         const LogicalPathKey& path, std::uint64_t epoch) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
-        return found != prefetchInFlight_.end() && found->second.epoch == epoch &&
+        return found != prefetchInFlight_.end() && !found->second.invalidated &&
+            found->second.epoch == epoch &&
             (found->second.viewportReadyRequest || found->second.firstFrameRequest);
     }
     bool IsSequencePrefetchFailed(const LogicalPathKey& path) const {
@@ -1314,7 +1406,8 @@ public:
         bool sequenceMode,
         const LogicalPathKey& currentPath,
         ProtectedPredicate&& isProtected,
-        ReleaseBitmap&& releaseBitmap) {
+        ReleaseBitmap&& releaseBitmap,
+        std::vector<std::wstring>* diagEvicted = nullptr) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
         constexpr std::size_t kNativeRecentItemLimit = 3u;
@@ -1331,6 +1424,7 @@ public:
         const std::size_t nativeSoftBudget = sequenceMode ? 0u : budget * 35u / 100u;
         auto eraseNative = [&](std::unordered_map<LogicalPathKey, GpuFrameEntry>::iterator candidate) {
             ++result.removedEntries;
+            if (diagEvicted) diagEvicted->push_back(L"gpu_native:" + candidate->first.DisplayPath());
             gpuCacheBytes_ = gpuCacheBytes_ >= candidate->second.bytes
                 ? gpuCacheBytes_ - candidate->second.bytes : 0u;
             nativeGpuBytes_ = nativeGpuBytes_ >= candidate->second.bytes
@@ -1397,6 +1491,7 @@ public:
             if (candidate == gpuFrames_.end()) candidate = choose(true);
             if (candidate == gpuFrames_.end()) break;
             ++result.removedEntries;
+            if (diagEvicted) diagEvicted->push_back(L"gpu_proxy:" + candidate->first.DisplayPath());
             if (candidate->second.sequence && candidate->second.bitmap) {
                 ++result.removedReadySequenceFrames;
             }
@@ -1447,9 +1542,14 @@ public:
         std::uint64_t nowTick,
         std::size_t maximumPending,
         bool removeAnyEpoch = false,
-        const FileIdentityRecord* rawViewportIdentity = nullptr) {
+        const FileIdentityRecord* rawViewportIdentity = nullptr,
+        std::wstring* diagOutcome = nullptr) {
+        auto setDiag = [&](const wchar_t* reason) {
+            if (diagOutcome) *diagOutcome = reason;
+        };
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) || cachedSatisfies) {
+            setDiag(cachedSatisfies ? L"cached_satisfies" : L"empty_or_stop_or_epoch");
             return false;
         }
         const bool rawViewportRequest = rawViewportIdentity &&
@@ -1459,21 +1559,40 @@ public:
         if (rawViewportRequest && RawViewportSaturatedLocked(
                 request.key, *rawViewportIdentity, request.epoch,
                 request.maximumEdge, request.viewportSourceKey)) {
+            setDiag(L"raw_saturated");
             return false;
         }
-        if (request.sequenceProxy && sequenceFailedPaths_.find(request.key) != sequenceFailedPaths_.end()) return false;
+        if (request.sequenceProxy && sequenceFailedPaths_.find(request.key) != sequenceFailedPaths_.end()) {
+            setDiag(L"seq_failed");
+            return false;
+        }
         const auto failed = prefetchFailedEpoch_.find(request.key);
-        if (!request.sequenceProxy && failed != prefetchFailedEpoch_.end() && failed->second == request.epoch) return false;
+        if (!request.sequenceProxy && failed != prefetchFailedEpoch_.end() && failed->second == request.epoch) {
+            setDiag(L"failed_epoch");
+            return false;
+        }
         const auto retry = prefetchRetryAfterTick_.find(request.key);
-        if (retry != prefetchRetryAfterTick_.end() && nowTick < retry->second) return false;
+        if (retry != prefetchRetryAfterTick_.end() && nowTick < retry->second) {
+            setDiag(L"retry_after");
+            return false;
+        }
         const auto inFlight = prefetchInFlight_.find(request.key);
-        if (inFlight != prefetchInFlight_.end() && inFlight->second.epoch == request.epoch &&
+        if (inFlight != prefetchInFlight_.end() && !inFlight->second.invalidated &&
+            inFlight->second.epoch == request.epoch &&
             (!inFlight->second.firstFrameRequest || request.firstFrameRequest) &&
             PrefetchQualitySatisfies(inFlight->second.maximumEdge, inFlight->second.sequenceProxy,
-                request.maximumEdge, request.sequenceProxy)) return false;
+                request.maximumEdge, request.sequenceProxy)) {
+            setDiag(L"already_inflight");
+            return false;
+        }
+        const std::uint64_t currentPathRevision = PathInvalidationRevisionLocked(request.key);
+        const std::uint64_t currentViewportSourceRevision = request.viewportSourceKey.empty()
+            ? 0u : PathInvalidationRevisionLocked(request.viewportSourceKey);
         const auto queuedSatisfies = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(),
             [&](const PrefetchRequest& queued) {
                 return queued.key == request.key && queued.epoch == request.epoch &&
+                    queued.pathInvalidationRevision == currentPathRevision &&
+                    queued.viewportSourcePathInvalidationRevision == currentViewportSourceRevision &&
                     // A queued Fit has not started and must yield to a newly
                     // urgent first frame. A queued first frame stays first;
                     // its ready continuation retries the deferred Fit demand.
@@ -1482,15 +1601,31 @@ public:
                       PrefetchQualitySatisfies(queued.maximumEdge, queued.sequenceProxy,
                           request.maximumEdge, request.sequenceProxy)));
             });
-        if (queuedSatisfies != prefetchQueue_.end()) return false;
+        if (queuedSatisfies != prefetchQueue_.end()) {
+            setDiag(L"already_queued_satisfies");
+            return false;
+        }
+        const std::size_t beforeSize = prefetchQueue_.size();
         prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
             [&](const PrefetchRequest& queued) {
                 return queued.key == request.key &&
                     (removeAnyEpoch || queued.epoch == request.epoch);
             }), prefetchQueue_.end());
+        const bool replacedQueued = prefetchQueue_.size() < beforeSize;
         if (request.queuedTick == 0u) request.queuedTick = nowTick;
+        request.pathInvalidationRevision = currentPathRevision;
+        request.viewportSourcePathInvalidationRevision = currentViewportSourceRevision;
         prefetchQueue_.push_front(std::move(request));
-        while (prefetchQueue_.size() > maximumPending) prefetchQueue_.pop_back();
+        std::size_t tailEvicted = 0u;
+        while (prefetchQueue_.size() > maximumPending) {
+            prefetchQueue_.pop_back();
+            ++tailEvicted;
+        }
+        if (diagOutcome) {
+            *diagOutcome = std::wstring(L"ok_qsize=") + std::to_wstring(prefetchQueue_.size());
+            if (replacedQueued) *diagOutcome += L",replaced";
+            if (tailEvicted > 0u) *diagOutcome += L",tail_evicted=" + std::to_wstring(tailEvicted);
+        }
         prefetchCondition_.notify_all();
         return true;
     }
@@ -1546,18 +1681,82 @@ public:
             [](const auto& item) { return item.second.parallelThumbnail; }));
     }
 
+    void DiagPrefetchSnapshot(
+        std::wstring& inFlightSummary,
+        std::wstring& queuedSummary,
+        std::size_t& queuedCount,
+        std::size_t& inFlightCount) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        queuedCount = prefetchQueue_.size();
+        inFlightCount = prefetchInFlight_.size();
+        inFlightSummary.clear();
+        for (const auto& item : prefetchInFlight_) {
+            if (!inFlightSummary.empty()) inFlightSummary += L"|";
+            inFlightSummary += item.first.DisplayPath() + L"@e" + std::to_wstring(item.second.epoch) +
+                (item.second.firstFrameRequest ? L"(ff)" : L"");
+        }
+        queuedSummary.clear();
+        std::size_t limit = 0u;
+        for (const auto& item : prefetchQueue_) {
+            if (limit++ >= 6u) break;
+            if (!queuedSummary.empty()) queuedSummary += L"|";
+            queuedSummary += item.path + L"@e" + std::to_wstring(item.epoch) +
+                (item.firstFrameRequest ? L"(ff)" : L"");
+        }
+    }
+    bool DiagIsPathQueued(const LogicalPathKey& path, std::uint64_t epoch) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
+            return item.key == path && item.epoch == epoch;
+        });
+    }
+    void DiagCpuCacheProbe(
+        const LogicalPathKey& path,
+        const FileIdentityRecord& currentIdentity,
+        std::wstring& summary) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto idIt = cacheIdentity_.find(path);
+        const auto proxyIt = cpuProxyCache_.find(path);
+        const auto cpuIt = cpuCache_.find(path);
+        const bool hasId = idIt != cacheIdentity_.end();
+        const bool idMatch = hasId && currentIdentity.valid && SameFileIdentity(currentIdentity, idIt->second);
+        auto imgDesc = [](const std::shared_ptr<DecodedImage>& img) -> std::wstring {
+            if (!img) return L"none";
+            return std::to_wstring(img->width) + L"x" + std::to_wstring(img->height) +
+                L"/src=" + std::to_wstring(img->sourceWidth) + L"x" + std::to_wstring(img->sourceHeight) +
+                L"/p=" + std::to_wstring(img->displayProxy ? 1 : 0) +
+                L"/ff=" + std::to_wstring(img->firstFrameOnly ? 1 : 0) +
+                L"/raw=" + std::to_wstring(img->fromRawPreview ? 1 : 0) +
+                L"/psd=" + std::to_wstring(img->fromPsdPreview ? 1 : 0);
+        };
+        summary = L"hasId=" + std::to_wstring(hasId ? 1 : 0) +
+            L",idMatch=" + std::to_wstring(idMatch ? 1 : 0) +
+            L",proxy=" + (proxyIt != cpuProxyCache_.end() ? imgDesc(proxyIt->second) : std::wstring(L"none")) +
+            L",cpu=" + (cpuIt != cpuCache_.end() ? imgDesc(cpuIt->second) : std::wstring(L"none"));
+    }
+
     template <typename ForegroundBlocksItem, typename LaneMatches>
     bool WaitTakePrefetch(
         PrefetchRequest& request,
         ForegroundBlocksItem&& foregroundBlocksItem,
-        LaneMatches&& laneMatches) {
+        LaneMatches&& laneMatches,
+        bool* diagSawForegroundBlock = nullptr) {
         std::unique_lock<std::mutex> lock(cacheMutex_);
         prefetchCondition_.wait(lock, [&]() {
             if (stopPrefetch_) return true;
-            return std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
+            const bool ready = std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
                 return !foregroundBlocksItem(item) && laneMatches(item) &&
                     prefetchInFlight_.find(item.key) == prefetchInFlight_.end();
             });
+            if (!ready && diagSawForegroundBlock) {
+                if (std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
+                        return foregroundBlocksItem(item) && laneMatches(item) &&
+                            prefetchInFlight_.find(item.key) == prefetchInFlight_.end();
+                    })) {
+                    *diagSawForegroundBlock = true;
+                }
+            }
+            return ready;
         });
         if (stopPrefetch_) return false;
         auto iterator = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
@@ -1575,6 +1774,9 @@ public:
         const FileIdentityRecord* rawViewportIdentity = nullptr) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
+            request.pathInvalidationRevision != PathInvalidationRevisionLocked(request.key) ||
+            (!request.viewportSourceKey.empty() &&
+             request.viewportSourcePathInvalidationRevision != PathInvalidationRevisionLocked(request.viewportSourceKey)) ||
             prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
         const bool rawViewportRequest = rawViewportIdentity &&
             rawViewportIdentity->valid && !request.sequenceProxy &&
@@ -1592,7 +1794,11 @@ public:
             request.parallelThumbnail,
             request.fitViewportWidth != 0u && request.fitViewportHeight != 0u &&
                 !request.sequenceProxy && !request.firstFrameRequest,
-            request.firstFrameRequest && !request.sequenceProxy && !request.parallelThumbnail};
+            request.firstFrameRequest && !request.sequenceProxy && !request.parallelThumbnail,
+            request.viewportSourceKey,
+            request.pathInvalidationRevision,
+            request.viewportSourcePathInvalidationRevision,
+            false};
         return true;
     }
     void CompletePrefetchInFlight(const LogicalPathKey& path, std::uint64_t epoch) {
@@ -1748,6 +1954,12 @@ private:
         return !path.empty() && (path == currentCachePath_ || path == activePresentationPath_);
     }
 
+    std::uint64_t PathInvalidationRevisionLocked(const LogicalPathKey& path) const noexcept {
+        if (path.empty()) return 0u;
+        const auto found = pathInvalidationRevisions_.find(path);
+        return found == pathInvalidationRevisions_.end() ? 0u : found->second;
+    }
+
     std::size_t CalculateCpuBytesLocked() const {
         std::unordered_set<const DecodedImage*> seen;
         std::size_t total = 0u;
@@ -1777,6 +1989,7 @@ private:
     std::size_t cacheBytes_ = 0u;
 
     std::unordered_map<LogicalPathKey, PrefetchInFlightState> prefetchInFlight_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> pathInvalidationRevisions_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchFailedEpoch_;
     std::unordered_map<LogicalPathKey, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
@@ -1797,7 +2010,7 @@ private:
     std::condition_variable prefetchCondition_;
     std::vector<std::thread> prefetchThreads_;
     bool stopPrefetch_ = false;
-    bool viewportPrefetchPaused_ = false;
+    std::atomic<bool> viewportPrefetchPaused_{false};
 
     mutable std::mutex gpuMutex_;
     std::unordered_map<LogicalPathKey, GpuFrameEntry> gpuFrames_;
@@ -1826,6 +2039,12 @@ inline bool ImageCacheRuntime::ThumbnailSyncLease::IsPrefetchEpochCurrent(
     std::uint64_t epoch) const noexcept {
     return !owner_->stopPrefetch_ &&
         owner_->prefetchEpoch_.load(std::memory_order_acquire) == epoch;
+}
+
+inline bool ImageCacheRuntime::ThumbnailSyncLease::IsPathRevisionCurrent(
+    const LogicalPathKey& path,
+    std::uint64_t expectedRevision) const noexcept {
+    return owner_->PathInvalidationRevisionLocked(path) == expectedRevision;
 }
 
 }  // namespace fasticc

@@ -1,4 +1,5 @@
 #include "../../src/toolbar_layout.h"
+#include "../../src/ui_theme.h"
 
 #include <algorithm>
 #include <cmath>
@@ -526,6 +527,55 @@ void TestToolbarPresentationSpec() {
     CHECK(spec.buttons[1].checked);
 }
 
+void TestUiToastTiming() {
+    CHECK(fasticc::UiToastStyle::actionSuccessDurationMs == 800u);
+    CHECK(fasticc::UiToastStyle::statusDurationMs == 1000u);
+    CHECK(fasticc::UiToastStyle::undoableDurationMs == 2000u);
+    CHECK(fasticc::UiToastStyle::warningDurationMs == 3000u);
+    CHECK(fasticc::UiToastStyle::durationMs == 1000u);
+    CHECK(fasticc::UiToastStyle::fadeInDurationMs == 80u);
+    CHECK(fasticc::UiToastStyle::fadeOutDurationMs == 80u);
+    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::ActionSuccess) == 800u);
+    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::Status) == 1000u);
+    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::Undoable) == 2000u);
+    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::WarningOrError) == 3000u);
+
+    const unsigned duration = fasticc::ToastDurationMs(fasticc::UiToastKind::ActionSuccess);
+    const auto start = fasticc::ToastFrame(0u, duration, true);
+    CHECK(NearlyEqual(start.opacity, 0.0f));
+    CHECK(NearlyEqual(start.slideDip, 4.0f));
+
+    const auto midFadeIn = fasticc::ToastFrame(40u, duration, true);
+    CHECK(midFadeIn.opacity > 0.0f && midFadeIn.opacity < 1.0f);
+    CHECK(midFadeIn.slideDip > 0.0f && midFadeIn.slideDip < 4.0f);
+
+    const auto afterFadeIn = fasticc::ToastFrame(80u, duration, true);
+    CHECK(NearlyEqual(afterFadeIn.opacity, 1.0f));
+    CHECK(NearlyEqual(afterFadeIn.slideDip, 0.0f));
+
+    const auto beforeFadeOut = fasticc::ToastFrame(duration - 80u, duration, true);
+    CHECK(NearlyEqual(beforeFadeOut.opacity, 1.0f));
+    CHECK(NearlyEqual(beforeFadeOut.slideDip, 0.0f));
+
+    const auto midFadeOut = fasticc::ToastFrame(duration - 40u, duration, true);
+    CHECK(NearlyEqual(midFadeOut.opacity, 0.5f));
+    CHECK(NearlyEqual(midFadeOut.slideDip, 0.0f));
+
+    const auto expired = fasticc::ToastFrame(duration, duration, true);
+    CHECK(NearlyEqual(expired.opacity, 0.0f));
+    CHECK(NearlyEqual(expired.slideDip, 0.0f));
+
+    const auto noAnimStart = fasticc::ToastFrame(0u, duration, false);
+    const auto noAnimLate = fasticc::ToastFrame(duration - 1u, duration, false);
+    const auto noAnimExpired = fasticc::ToastFrame(duration, duration, false);
+    CHECK(NearlyEqual(noAnimStart.opacity, 1.0f));
+    CHECK(NearlyEqual(noAnimStart.slideDip, 0.0f));
+    CHECK(NearlyEqual(noAnimLate.opacity, 1.0f));
+    CHECK(NearlyEqual(noAnimLate.slideDip, 0.0f));
+    CHECK(NearlyEqual(noAnimExpired.opacity, 0.0f));
+    CHECK(NearlyEqual(noAnimExpired.slideDip, 0.0f));
+}
+
 }  // namespace
 
 int main() {
@@ -541,5 +591,6 @@ int main() {
     TestScaleAndAutoHideTranslation();
     TestMinimumWindowAcrossDpiProfiles();
     TestToolbarPresentationSpec();
+    TestUiToastTiming();
     return gFailures == 0 ? 0 : 1;
 }

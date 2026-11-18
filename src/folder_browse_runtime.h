@@ -718,6 +718,27 @@ public:
         return found->second;
     }
 
+    void UpsertCompanionPair(const LogicalPathKey& rawPathKey, const LogicalPathKey& stemKey,
+                             const std::wstring& rasterDisplayPath) {
+        if (!rawPathKey.empty()) rawRasterCompanionPaths_.insert(rawPathKey);
+        if (!stemKey.empty() && !rasterDisplayPath.empty()) {
+            rasterCompanionByStem_[stemKey] = rasterDisplayPath;
+        }
+    }
+    template <typename KeyForPath>
+    void EraseCompanionEntries(const std::unordered_set<LogicalPathKey>& removedPathKeys,
+                               const std::unordered_set<LogicalPathKey>& affectedStemKeys,
+                               KeyForPath&& keyForPath) {
+        for (const auto& key : removedPathKeys) rawRasterCompanionPaths_.erase(key);
+        for (const auto& stem : affectedStemKeys) {
+            const auto found = rasterCompanionByStem_.find(stem);
+            if (found != rasterCompanionByStem_.end() &&
+                removedPathKeys.count(keyForPath(found->second)) != 0u) {
+                rasterCompanionByStem_.erase(found);
+            }
+        }
+    }
+
     // ---- RAW/JPEG browse-group projection ----
     // This is a rebuildable projection of one complete, committed physical
     // scan sequence.  It never becomes a second file or session authority:

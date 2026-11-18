@@ -1133,9 +1133,10 @@
         action = MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, source);
         action.deleteSourceMembers = {{source, committedSource}, {companion, changedCompanion}};
         const auto authority = postCommitActionAuthority_.Begin();
-        check(recipeSave_.AttachPostActionToLatest(source, liveRecipe.revision, action, authority),
+        check(recipeSave_.EnqueueLatest(std::move(result),
+                [](const auto& left, const auto& right) { return SamePath(left, right); }) &&
+            recipeSave_.AttachPostActionToLatest(source, liveRecipe.revision, action, authority),
             L"legacy result continuation registers with existing save owner");
-        recipeSave_.EnqueueLatest(std::move(result), [](const auto& left, const auto& right) { return SamePath(left, right); });
         auto rendering = recipeSave_.WaitTakeNext();
         std::wstring inPlaceOutput;
         const bool saved = rendering && SaveRenderedRecipeResult(*rendering, inPlaceOutput, wicFactory_);
@@ -1664,74 +1665,473 @@
         check(!nativeRecycled && nativeRecycleError == ERROR_INVALID_PARAMETER &&
             QueryFileIdentity(original).valid && QueryFileIdentity(deleted).valid,
             L"native recycle requires reviewed open-time identities before Shell admission");
-        // Exercise the delivered native-delete receipt and real close owner
-        // with project-local rename simulations. No Shell/Recycle Bin is used.
-        for (int variant = 0; variant != 6; ++variant) {
+        // Exercise the delivered native-delete receipt and close eviction owner
+        // with project-local rename simulations. No Shell/Recycle Bin is used,
+        // and ordinary delete owns zero physical checkpoint backups.
+        for (int variant = 0; variant != 2; ++variant) {
             const auto closeRoot = root / (L"delete-close-" + std::to_wstring(variant));
             std::filesystem::create_directory(closeRoot);
             const auto closeSource = (closeRoot / L"original.bin").wstring();
             const auto returnedItem = (closeRoot / L"returned-item.bin").wstring();
+            const auto undoDirectory = closeRoot / L".qiewer_undo";
             check(sentinel(closeSource), L"normal delete close source fixture");
+            const auto originalId = QueryFileIdentity(closeSource, false);
             auto completed = std::make_unique<DeletePhotoAsyncResult>();
             completed->generation = deletePhotoGeneration_.load();
             completed->success = true;
             completed->sourceRemovalAttempted = true;
             completed->displayPath = closeSource;
-            check(PrepareDeletedAssetUndoRecord({closeSource}, closeSource, false, completed->undoRecord),
-                L"normal delete uses existing independent checkpoint owner");
-            if (completed->undoRecord.files.empty()) continue;
-            const auto checkpoint = completed->undoRecord.files.front().second;
-            const auto undoDirectory = std::filesystem::path(checkpoint).parent_path();
+            completed->undoRecord.source = DeletedAssetUndoSource::NativeRecycle;
+            completed->undoRecord.displayPath = closeSource;
             check(MoveFileExW(closeSource.c_str(), returnedItem.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE,
                 L"project-local simulation moves exact selected object");
             fasticc::FileCommitRecycleResult receipt;
             receipt.recycled = true;
-            if (variant != 4) {
+            if (variant == 0) {
                 receipt.nativeRecycleFilePath = returnedItem;
                 receipt.nativeRecycleFileIdentity = QueryFileIdentity(returnedItem, false);
             }
-            check(RecordSuccessfulRecycle(*completed, closeSource, receipt),
-                L"successful recycle records physical effect separately from close proof");
+            check(RecordSuccessfulRecycle(*completed, closeSource, receipt, originalId),
+                L"successful native recycle records physical effect without checkpoint copy");
             const auto originalUndoShortcut = settings_.shortcutUndo;
             settings_.shortcutUndo = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierCtrl);
             completed->deletingCurrentNormalPhoto = true;  // The view is already on a different source.
             HandleDeletePhotoReady(completed.release());
             settings_.shortcutUndo = originalUndoShortcut;
-            check(toastText_.find(L"original.bin") != std::wstring::npos &&
-                toastText_.find(L"Ctrl+U") != std::wstring::npos &&
-                deleteVisualState_ != DeleteVisualState::AwaitingReplacement,
-                L"late delete receipt reports its own file and rebound Undo without replacing the current view");
-            check(!deletedAssetUndoStack_.empty() &&
-                deletedAssetUndoStack_.back().sessionUndoOnly == (variant != 4),
-                L"only identity-proven delivered recycle accepts session close cleanup");
-            if (variant == 2) {
-                const auto version = QueryFileIdentity(returnedItem, false);
-                check(fasticc::FileCommitTransaction::DeleteOwnedFile(returnedItem, version) && sentinel(returnedItem),
-                    L"returned recycle item replaced before close simulation");
-            } else if (variant == 3) {
-                check(sentinel((undoDirectory / L"unrelated.txt").wstring()), L"foreign Undo directory occupant fixture");
-            } else if (variant == 5) {
-                RevokeDeletedUndoCloseAcceptance(deletedAssetUndoStack_.back());
-                deletedAssetUndoStack_.back().recoveryRequired = true;
-            }
-            if (variant == 1) ClearDeletedAssetUndoHistory();
-            RetireAcceptedUndoCheckpointsOnClose();
-            ClearDeletedAssetUndoHistory();
-            check(intact(returnedItem) && !QueryFileIdentity(closeSource).valid,
-                L"close cleanup leaves returned recycle object and selected source disposition intact");
-            if (variant == 0 || variant == 1) {
-                check(!std::filesystem::exists(undoDirectory),
-                    L"clean native delete close removes owned backup mapping and empty Undo directory including after history eviction");
-            } else if (variant == 3) {
-                check(!QueryFileIdentity(checkpoint).valid && !std::filesystem::exists(checkpoint + L".map") &&
-                    !std::filesystem::exists(checkpoint + L".recovery.txt") &&
-                    intact((undoDirectory / L"unrelated.txt").wstring()),
-                    L"close cleanup preserves foreign directory contents without false recovery notes");
+            if (variant == 0) {
+                check(toastText_.find(L"original.bin") != std::wstring::npos &&
+                    toastText_.find(L"Ctrl+U") != std::wstring::npos &&
+                    deleteVisualState_ != DeleteVisualState::AwaitingReplacement,
+                    L"late native delete receipt reports its own file and rebound Undo without replacing the current view");
+                check(!deletedAssetUndoStack_.empty() &&
+                    deletedAssetUndoStack_.back().source == DeletedAssetUndoSource::NativeRecycle &&
+                    deletedAssetUndoStack_.back().HasRestorableMembers(),
+                    L"identity-proven delivered recycle enters NativeRecycle undo stack");
             } else {
-                check(QueryFileIdentity(checkpoint).valid && std::filesystem::exists(checkpoint + L".map") &&
-                    std::filesystem::exists(checkpoint + L".recovery.txt"),
-                    L"missing proof replaced recycle item and revoked Undo retain durable recovery copies");
+                check(toastText_.find(L"original.bin") != std::wstring::npos &&
+                    toastText_.find(L"Ctrl+U") == std::wstring::npos &&
+                    deletedAssetUndoStack_.empty(),
+                    L"unrecoverable recycle without identity/PIDL suppresses misleading Ctrl+Z hint and invalid stack entry");
             }
+            ClearDeletedAssetUndoHistory();
+            RetireAcceptedUndoCheckpointsOnClose();
+            check(intact(returnedItem) && !QueryFileIdentity(closeSource).valid &&
+                !std::filesystem::exists(undoDirectory),
+                L"native recycle history eviction and close leave Recycle Bin object intact and create zero .qiewer_undo backups");
+        }
+
+        // Section 17 matrix: end-to-end async DeletePhotoAsset -> NativeRecycle ->
+        // Ctrl+Z RestoreNativeRecycledSourceForControlledTest -> incremental browse
+        // order, companion RAW+JPG, empty-folder restore, folder-switch non-hijack,
+        // occupied-slot / missing-bin handling, and local cache invalidation.
+        {
+            const auto pumpUntil = [&](const auto& predicate, ULONGLONG timeoutMs = 10000u) {
+                const auto deadline = GetTickCount64() + timeoutMs;
+                while (!predicate() && GetTickCount64() < deadline) {
+                    MSG message{};
+                    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&message); DispatchMessageW(&message);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return predicate();
+            };
+
+            const auto savedFiles = files_;
+            const auto savedIndex = currentIndex_;
+            const auto savedAssets = photoAssets_;
+            const auto savedPolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+            const auto savedEmptyFolder = lastEmptyBrowseFolderPath_;
+            const auto savedEmptyPolicy = lastEmptyBrowseCasePolicy_;
+            const auto savedEmptyExplicit = lastEmptyBrowseExplicitSource_;
+            const bool savedRawGroup = settings_.rawJpegGroupBrowse;
+            const bool savedPreferRaster = settings_.preferRasterCompanion;
+            const bool savedConfirmDelete = settings_.confirmDelete;
+            const auto savedRecycleHook = std::move(controlledNativeRecycleHook_);
+            const auto savedRestoreHook = std::move(controlledNativeRestoreHook_);
+
+            const auto matrixDir = root / L"native-matrix";
+            const auto otherDir = root / L"native-matrix-other";
+            const auto binDir = root / L"native-matrix-bin";
+            std::filesystem::create_directories(matrixDir);
+            std::filesystem::create_directories(otherDir);
+            std::filesystem::create_directories(binDir);
+
+            const auto p1 = (matrixDir / L"01_alpha.png").wstring();
+            const auto p2 = (matrixDir / L"02_beta.png").wstring();
+            const auto p3 = (matrixDir / L"03_gamma.png").wstring();
+            const auto otherImg = (otherDir / L"other.png").wstring();
+            check(SaveImageToChosenPath(*source, p1, GUID_ContainerFormatPng, {}, &error, wicFactory_) &&
+                SaveImageToChosenPath(*source, p2, GUID_ContainerFormatPng, {}, &error, wicFactory_) &&
+                SaveImageToChosenPath(*source, p3, GUID_ContainerFormatPng, {}, &error, wicFactory_) &&
+                SaveImageToChosenPath(*source, otherImg, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+                L"native recycle matrix image fixtures");
+
+            std::unordered_map<std::wstring, int> restoreInvokeCounts;
+            std::uint64_t binSeq = 0u;
+            controlledNativeRecycleHook_ = [&](const std::wstring& srcPath,
+                                               const FileIdentityRecord* expectedId,
+                                               const std::function<bool()>&) {
+                fasticc::FileCommitRecycleResult res;
+                if (!expectedId || !expectedId->valid) {
+                    res.errorCode = ERROR_INVALID_PARAMETER;
+                    return res;
+                }
+                const auto cur = QueryFileIdentity(srcPath, false);
+                if (!SameFileIdentity(*expectedId, cur)) {
+                    res.errorCode = ERROR_INVALID_DATA;
+                    return res;
+                }
+                const auto leaf = L"$R" + std::to_wstring(++binSeq) + L"_" +
+                    std::filesystem::path(srcPath).filename().wstring();
+                const auto binTarget = (binDir / leaf).wstring();
+                if (MoveFileExW(srcPath.c_str(), binTarget.c_str(), MOVEFILE_WRITE_THROUGH) == FALSE) {
+                    res.errorCode = GetLastError();
+                    return res;
+                }
+                res.recycled = true;
+                res.errorCode = ERROR_SUCCESS;
+                res.nativePostDeleteCalled = true;
+                res.nativeNewlyCreated = true;
+                res.nativePostDeleteHr = S_OK;
+                res.nativePerformOperationsHr = S_OK;
+                res.nativeRecycleFilePath = binTarget;
+                res.nativeRecycleFileIdentity = QueryFileIdentity(binTarget, false);
+                res.nativeRecycleItemDisplayName = srcPath;
+                return res;
+            };
+            controlledNativeRestoreHook_ = [&](const fasticc::FileCommitNativeRecycleItem& item,
+                                               const std::function<bool()>&) -> unsigned long {
+                ++restoreInvokeCounts[item.originalPath];
+                if (MoveFileExW(item.recycleFilePath.c_str(), item.originalPath.c_str(),
+                        MOVEFILE_WRITE_THROUGH) == FALSE) {
+                    return GetLastError();
+                }
+                return ERROR_SUCCESS;
+            };
+
+            const auto setupFolderView = [&](const std::vector<std::wstring>& list, std::size_t idx) {
+                folderBrowse_.NextScanGeneration();
+                folderBrowse_.ClearPendingFolderPath();
+                folderBrowse_.SetFolderScanPending(false);
+                folderBrowse_.SetFolderRefreshInProgress(false);
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
+                ResetDeleteVisualState();
+                dirty_ = false;
+                std::unordered_map<LogicalPathKey, fasticc::FolderFileFingerprint> fps;
+                std::vector<fasticc::PhotoAsset> assets;
+                const auto folderPolicy = fasticc::QueryFolderPathCasePolicy(
+                    std::filesystem::path(list.front()).parent_path().wstring());
+                for (const auto& itemPath : list) {
+                    const auto id = QueryFileIdentity(itemPath, false);
+                    const auto k = LogicalCacheKey(itemPath);
+                    fasticc::FolderFileFingerprint fp{};
+                    fp.path = itemPath;
+                    fp.logicalPathKey = k;
+                    fp.identity = id;
+                    fp.fileSize = id.fileSize;
+                    fp.source = fasticc::FolderFingerprintSource::FullScan;
+                    fps[k] = std::move(fp);
+                    fasticc::PhotoAsset a{};
+                    a.displayPath = itemPath;
+                    a.displayKey = k;
+                    a.displayIdentity = id;
+                    a.casePolicy = folderPolicy;
+                    assets.push_back(std::move(a));
+                }
+                folderBrowse_.ClearExplicitInputSource();
+                folderBrowse_.ReplaceFolderFingerprints(std::move(fps));
+                folderBrowse_.SetCompleteFolderProjection(folderPolicy);
+                photoAssets_ = std::move(assets);
+                files_ = list;
+                currentIndex_ = idx;
+                RebuildNavigationIndex();
+                sequenceSession_.ResetCandidateFlags(files_.size());
+                ResetEditSession();
+                LoadCurrent();
+                check(pumpUntil([&] { return CurrentImageActuallyDisplays(files_[currentIndex_]); }),
+                    L"matrix folder loads target image");
+            };
+
+            settings_.rawJpegGroupBrowse = false;
+            settings_.preferRasterCompanion = true;
+            settings_.confirmDelete = false;
+            ClearDeletedAssetUndoHistory();
+
+            // 1) Explorer custom reverse order delete + incremental Ctrl+Z restore
+            setupFolderView({p3, p1, p2}, 1u); // displaying p1 between p3 and p2
+            const auto epochBeforeDelete = imageCache_.CurrentPrefetchEpoch();
+            const auto p3Id = QueryFileIdentity(p3, false);
+            check(imageCache_.StoreCpuImage(LogicalCacheKey(p3), source, p3Id, false),
+                L"warm unrelated cache p3");
+            const auto p1IdBefore = QueryFileIdentity(p1, false);
+            check(DeletePhotoAsset(p1, false), L"ordinary async delete admits without UI disk stat");
+            check(pumpUntil([&] { return !deletePhotoBusy_; }), L"ordinary async delete finishes");
+            check(!QueryFileIdentity(p1).valid,
+                L"deleted file removed from original path");
+            check(!std::filesystem::exists(matrixDir / L".qiewer_undo") &&
+                !std::filesystem::exists(std::filesystem::path(fasticc::SettingsFilePath()).parent_path() / L"Undo" / L".qiewer_undo"),
+                L"ordinary delete creates zero .qiewer_undo folders");
+            check(imageCache_.CurrentPrefetchEpoch() == epochBeforeDelete &&
+                imageCache_.LookupCpuImage(LogicalCacheKey(p3), p3Id).image != nullptr,
+                L"local delete cache invalidation preserves global prefetch epoch and unrelated cache p3");
+            check(files_.size() == 2u && SamePath(files_[0], p3) && SamePath(files_[1], p2) &&
+                SamePath(CurrentSourcePath(), p2),
+                L"delete incrementally removes p1 and preserves custom order [p3, p2]");
+            check(deletedAssetUndoStack_.size() == 1u &&
+                deletedAssetUndoStack_.back().source == DeletedAssetUndoSource::NativeRecycle,
+                L"undo stack records NativeRecycle entry");
+
+            // 2) Ctrl+Z restores exact identity into exact Explorer position [p3, p1, p2] & displays p1
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"native recycle Ctrl+Z completes");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(p1IdBefore, QueryFileIdentity(p1, false)) &&
+                deletedAssetUndoStack_.empty() && toastText_ == L"已撤销删除",
+                L"Ctrl+Z restores exact p1 identity and emits exact success Toast");
+            check(files_.size() == 3u && SamePath(files_[0], p3) && SamePath(files_[1], p1) &&
+                SamePath(files_[2], p2) && SamePath(CurrentSourcePath(), p1) &&
+                pumpUntil([&] { return CurrentImageActuallyDisplays(p1); }),
+                L"Ctrl+Z restores exact Explorer sort position [p3, p1, p2] and displays restored p1");
+
+            // 3) Occupied original slot refuses overwrite, keeps occupant & keeps retryable Undo
+            check(DeletePhotoAsset(p1, false) && pumpUntil([&] { return !deletePhotoBusy_; }),
+                L"re-delete p1 for conflict test");
+            {
+                std::ofstream occupant(p1, std::ios::binary | std::ios::trunc);
+                occupant << "occupant-bytes";
+            }
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"Ctrl+Z against occupied slot runs cleanly");
+            {
+                std::ifstream checkOcc(p1, std::ios::binary);
+                std::string got((std::istreambuf_iterator<char>(checkOcc)), {});
+                check(got == "occupant-bytes", L"occupied slot occupant is strictly preserved");
+            }
+            check(toastText_ == L"原位置已有同名文件，无法恢复" && !deletedAssetUndoStack_.empty(),
+                L"conflict emits exact Toast and keeps retryable NativeRecycle record");
+            std::error_code rmErr;
+            std::filesystem::remove(p1, rmErr);
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"retry Ctrl+Z after clearing occupant succeeds");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(p1IdBefore, QueryFileIdentity(p1, false)) &&
+                deletedAssetUndoStack_.empty() &&
+                pumpUntil([&] { return CurrentImageActuallyDisplays(p1); }),
+                L"retry restores original p1 cleanly");
+
+            // 4) Purged Recycle Bin item reports permanently unavailable & pops dead entry
+            check(DeletePhotoAsset(p1, false) && pumpUntil([&] { return !deletePhotoBusy_; }),
+                L"delete p1 for missing recycle bin test");
+            if (!deletedAssetUndoStack_.empty() && !deletedAssetUndoStack_.back().nativeRecycleMembers.empty()) {
+                std::filesystem::remove(deletedAssetUndoStack_.back().nativeRecycleMembers.front().recycleFilePath, rmErr);
+            }
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"Ctrl+Z with emptied recycle bin settles cleanly");
+            check(toastText_ == L"回收站中的文件已不存在，无法撤销删除" &&
+                deletedAssetUndoStack_.empty(),
+                L"emptied recycle bin emits exact Toast and does not wedge undo stack");
+
+            // Restore p1 fixture on disk for next sub-test
+            check(SaveImageToChosenPath(*source, p1, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+                L"recreate p1 fixture");
+
+            // 5) Paired RAW+JPG partial batch delete & undo never repeats restored member
+            const auto pairDir = root / L"native-pair";
+            std::filesystem::create_directories(pairDir);
+            const auto pairJpg = (pairDir / L"shot.jpg").wstring();
+            const auto pairRaw = (pairDir / L"shot.cr2").wstring();
+            const auto pairNext = (pairDir / L"z_next.png").wstring();
+            check(SaveImageToChosenPath(*source, pairJpg, GUID_ContainerFormatPng, {}, &error, wicFactory_) &&
+                SaveImageToChosenPath(*source, pairNext, GUID_ContainerFormatPng, {}, &error, wicFactory_) &&
+                sentinel(pairRaw),
+                L"RAW+JPG companion pair fixtures");
+            const auto pairPolicy = fasticc::QueryFolderPathCasePolicy(pairDir.wstring());
+            const auto pairJpgId = QueryFileIdentity(pairJpg, false);
+            const auto pairRawId = QueryFileIdentity(pairRaw, false);
+            const auto pairNextId = QueryFileIdentity(pairNext, false);
+            {
+                std::unordered_map<LogicalPathKey, fasticc::FolderFileFingerprint> fps;
+                const auto addFp = [&](const std::wstring& path, const FileIdentityRecord& id) {
+                    const auto k = LogicalCacheKey(path);
+                    fasticc::FolderFileFingerprint fp{};
+                    fp.path = path;
+                    fp.logicalPathKey = k;
+                    fp.identity = id;
+                    fp.fileSize = id.fileSize;
+                    fp.source = fasticc::FolderFingerprintSource::FullScan;
+                    fps[k] = std::move(fp);
+                };
+                addFp(pairJpg, pairJpgId);
+                addFp(pairRaw, pairRawId);
+                addFp(pairNext, pairNextId);
+                folderBrowse_.ReplaceFolderFingerprints(std::move(fps));
+                folderBrowse_.SetCompleteFolderProjection(pairPolicy);
+                folderBrowse_.ReplaceCompanionIndex(
+                    {LogicalCacheKey(pairRaw)},
+                    {{ThumbnailAssetKey(pairJpg), pairJpg}});
+                fasticc::PhotoAsset pairAsset{};
+                pairAsset.displayPath = pairJpg;
+                pairAsset.displayKey = LogicalCacheKey(pairJpg);
+                pairAsset.displayIdentity = pairJpgId;
+                pairAsset.rawPath = pairRaw;
+                pairAsset.rawIdentity = pairRawId;
+                pairAsset.casePolicy = pairPolicy;
+                fasticc::PhotoAsset nextAsset{};
+                nextAsset.displayPath = pairNext;
+                nextAsset.displayKey = LogicalCacheKey(pairNext);
+                nextAsset.displayIdentity = pairNextId;
+                nextAsset.casePolicy = pairPolicy;
+                photoAssets_ = {pairAsset, nextAsset};
+                files_ = {pairJpg, pairNext};
+                currentIndex_ = 0u;
+                RebuildNavigationIndex();
+                ResetEditSession();
+                LoadCurrent();
+                check(pumpUntil([&] { return CurrentImageActuallyDisplays(pairJpg); }),
+                    L"pair display fixture loads");
+            }
+            restoreInvokeCounts.clear();
+            check(DeletePhotoAsset(pairJpg, false) && pumpUntil([&] { return !deletePhotoBusy_; }),
+                L"paired delete succeeds");
+            check(!QueryFileIdentity(pairJpg).valid && !QueryFileIdentity(pairRaw).valid &&
+                files_.size() == 1u && SamePath(files_[0], pairNext),
+                L"paired delete recycles both JPG and RAW and advances to z_next");
+            // Block pairJpg so only pairRaw restores on first Ctrl+Z
+            check(sentinel(pairJpg), L"occupy shot.jpg");
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"partial batch Ctrl+Z restores pairRaw only");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(pairRawId, QueryFileIdentity(pairRaw, false)) &&
+                restoreInvokeCounts[pairRaw] == 1 &&
+                deletedAssetUndoStack_.size() == 1u,
+                L"pairRaw restored once and pairJpg kept pending");
+            std::filesystem::remove(pairJpg, rmErr);
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"second Ctrl+Z completes partial pair restore");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(pairJpgId, QueryFileIdentity(pairJpg, false)),
+                L"second Ctrl+Z restores exact pairJpg identity");
+            check(restoreInvokeCounts[pairRaw] == 1 && restoreInvokeCounts[pairJpg] == 1,
+                L"pairRaw was never re-invoked and pairJpg restored once");
+            check(deletedAssetUndoStack_.empty(), L"second Ctrl+Z pops NativeRecycle undo stack");
+            check(files_.size() == 2u && SamePath(files_[0], pairJpg) && SamePath(CurrentSourcePath(), pairJpg),
+                (L"paired display incrementally restored to index 0 (files=" + std::to_wstring(files_.size()) +
+                 L" current=" + CurrentSourcePath() + L")").c_str());
+            check(pumpUntil([&] { return CurrentImageActuallyDisplays(pairJpg); }),
+                L"second Ctrl+Z displays restored pairJpg");
+
+            // 6) Last-file empty folder deletion + Ctrl+Z restore + folder-switch non-hijack
+            const auto soloDir = root / L"native-solo";
+            std::filesystem::create_directories(soloDir);
+            const auto soloImg = (soloDir / L"solo.png").wstring();
+            check(SaveImageToChosenPath(*source, soloImg, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+                L"solo fixture");
+            const auto soloId = QueryFileIdentity(soloImg, false);
+            setupFolderView({soloImg}, 0u);
+            check(DeletePhotoAsset(soloImg, false) && pumpUntil([&] { return !deletePhotoBusy_; }),
+                L"last-file delete finishes");
+            check(files_.empty() && CurrentSourcePath().empty() && !lastEmptyBrowseFolderPath_.empty(),
+                L"last-file delete cleanly empties files_ without losing folder context");
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"Ctrl+Z from empty folder restores solo image");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(soloId, QueryFileIdentity(soloImg, false)) &&
+                files_.size() == 1u && SamePath(CurrentSourcePath(), soloImg) &&
+                pumpUntil([&] { return CurrentImageActuallyDisplays(soloImg); }),
+                L"empty folder Ctrl+Z incrementally restores and displays solo image");
+
+            // 7) Folder switch before Ctrl+Z restores disk file without hijacking view
+            check(DeletePhotoAsset(soloImg, false) && pumpUntil([&] { return !deletePhotoBusy_; }),
+                L"re-delete soloImg");
+            setupFolderView({otherImg}, 0u);
+            check(UndoLastDeletedAsset() && pumpUntil([&] { return !deletedAssetUndoBusy_; }),
+                L"Ctrl+Z after switching to otherDir completes");
+            check(fasticc::SameFileIdentityIgnoringChangeTime(soloId, QueryFileIdentity(soloImg, false)) &&
+                toastText_ == L"已撤销删除" && files_.size() == 1u &&
+                SamePath(CurrentSourcePath(), otherImg),
+                L"Ctrl+Z after folder switch restores disk file without yanking current folder view");
+
+            // 8) Per-path cache/prefetch invalidation: deleting/invalidating A does
+            // not advance global prefetchEpoch_ or discard unrelated in-flight/cached B,
+            // while rejecting stale A republish captured before invalidation.
+            {
+                const auto pfEpoch = imageCache_.CurrentPrefetchEpoch();
+                const auto p1IdNow = QueryFileIdentity(p1, false);
+                const auto p2IdNow = QueryFileIdentity(p2, false);
+                const auto pfPathA = (matrixDir / L"pf_in_flight_a.png").wstring();
+                const auto pfPathB = (matrixDir / L"pf_in_flight_b.png").wstring();
+                fasticc::PrefetchRequest reqA{};
+                reqA.path = pfPathA;
+                reqA.key = LogicalCacheKey(pfPathA);
+                reqA.epoch = pfEpoch;
+                reqA.maximumEdge = 512u;
+                reqA.fitViewportWidth = 800u;
+                reqA.fitViewportHeight = 600u;
+                fasticc::PrefetchRequest reqB{};
+                reqB.path = pfPathB;
+                reqB.key = LogicalCacheKey(pfPathB);
+                reqB.epoch = pfEpoch;
+                reqB.maximumEdge = 512u;
+                reqB.fitViewportWidth = 800u;
+                reqB.fitViewportHeight = 600u;
+                // Begin in-flight for both A and B at pfEpoch directly (without waking
+                // background workers via QueuePrefetchCandidate), then invalidate A locally.
+                check(imageCache_.TryBeginPrefetch(reqA) && imageCache_.TryBeginPrefetch(reqB),
+                    L"begin in-flight A and B prefetch");
+                const std::uint64_t revA = reqA.pathInvalidationRevision;
+                const std::uint64_t revB = reqB.pathInvalidationRevision;
+                InvalidateCachedPaths({pfPathA}, false);
+                check(imageCache_.CurrentPrefetchEpoch() == pfEpoch,
+                    L"local InvalidateCachedPaths does not advance global prefetchEpoch_");
+                check(!imageCache_.IsPrefetchPathInFlight(reqA.key, pfEpoch) &&
+                    !imageCache_.IsBrowsePrefetchPathInFlight(reqA.key, pfEpoch) &&
+                    !imageCache_.PrefetchInFlightSatisfies(reqA.key, pfEpoch, 512u, false) &&
+                    imageCache_.IsPrefetchPathAnyEpochInFlight(reqA.key),
+                    L"invalidated in-flight A is excluded from handoff queries while retaining worker slot until unwind");
+                check(imageCache_.IsBrowsePrefetchPathInFlight(reqB.key, pfEpoch) &&
+                    imageCache_.PrefetchInFlightSatisfies(reqB.key, pfEpoch, 512u, false),
+                    L"unrelated in-flight B remains handoff-eligible at same epoch");
+                check(!imageCache_.StoreCpuImageIfPrefetchCurrent(
+                        reqA.key, source, p1IdNow, pfEpoch, false,
+                        fasticc::RawPreviewAuthority::Unknown, revA),
+                    L"stale invalidated A cannot republish under unchanged epoch");
+                check(imageCache_.StoreCpuImageIfPrefetchCurrent(
+                        reqB.key, source, p2IdNow, pfEpoch, false,
+                        fasticc::RawPreviewAuthority::Unknown, revB),
+                    L"unrelated in-flight B commits normally at same epoch after A invalidation");
+                imageCache_.CompletePrefetchInFlight(reqA.key, pfEpoch);
+                imageCache_.CompletePrefetchInFlight(reqB.key, pfEpoch);
+            }
+
+            // 9) Standalone RAW in companionHiddenMode restores its visible PhotoAsset entry
+            {
+                const auto rawSolo = (otherDir / L"standalone.cr2").wstring();
+                check(sentinel(rawSolo), L"standalone RAW fixture");
+                const auto rawSoloId = QueryFileIdentity(rawSolo, false);
+                const auto otherPolicy = fasticc::QueryFolderPathCasePolicy(otherDir.wstring());
+                const bool applied = ApplyVerifiedBrowseChange(
+                    otherImg, {}, {{rawSolo, rawSoloId}}, rawSolo, nullptr, false);
+                const bool hasRawAsset = std::any_of(photoAssets_.begin(), photoAssets_.end(),
+                    [&](const fasticc::PhotoAsset& asset) {
+                        return SamePath(asset.displayPath, rawSolo) && asset.displayIdentity.valid;
+                    });
+                check(applied && hasRawAsset && otherPolicy != fasticc::PathCasePolicy::Unknown,
+                    L"companionHiddenMode incremental restore of standalone RAW creates visible PhotoAsset");
+            }
+
+            // Restore test harness state
+            controlledNativeRecycleHook_ = savedRecycleHook;
+            controlledNativeRestoreHook_ = savedRestoreHook;
+            settings_.rawJpegGroupBrowse = savedRawGroup;
+            settings_.preferRasterCompanion = savedPreferRaster;
+            settings_.confirmDelete = savedConfirmDelete;
+            lastEmptyBrowseFolderPath_ = savedEmptyFolder;
+            lastEmptyBrowseCasePolicy_ = savedEmptyPolicy;
+            lastEmptyBrowseExplicitSource_ = savedEmptyExplicit;
+            files_ = savedFiles;
+            currentIndex_ = savedIndex < files_.size() ? savedIndex : 0u;
+            photoAssets_ = savedAssets;
+            folderBrowse_.SetCompleteFolderProjection(savedPolicy);
+            RebuildNavigationIndex();
+            LoadCurrent();
+            (void)pumpUntil([&] { return files_.empty() || CurrentImageActuallyDisplays(files_[currentIndex_]); });
+            ClearDeletedAssetUndoHistory();
         }
         // Produce a durable interrupted recycle simulation in this test root,
         // then use the actual review menu and existing Undo executor to recover.

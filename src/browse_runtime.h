@@ -127,6 +127,27 @@ std::optional<std::size_t> FindDirectionalCandidateIndexNoWrap(
     return index;
 }
 
+template<class IsCandidate>
+std::optional<std::size_t> FindDirectionalCandidateIndexWithWrap(
+    std::size_t currentIndex,
+    std::size_t itemCount,
+    int direction,
+    std::size_t ordinal,
+    IsCandidate&& isCandidate) {
+    if (itemCount <= 1u || currentIndex >= itemCount || direction == 0 || ordinal == 0u)
+        return std::nullopt;
+
+    std::size_t index = currentIndex;
+    std::size_t remaining = ordinal;
+    const std::size_t maxSteps = itemCount * ordinal;
+    for (std::size_t step = 0u; step < maxSteps && remaining != 0u; ++step) {
+        index = WrapBrowseIndex(index, itemCount, direction);
+        if (index == currentIndex) return std::nullopt;
+        if (isCandidate(index)) --remaining;
+    }
+    return remaining == 0u ? std::optional<std::size_t>(index) : std::nullopt;
+}
+
 // Resolve an arbitrary number of accepted navigation steps over a filtered
 // circular candidate set in O(itemCount), independent of the number of inputs.
 // If currentIndex is not itself a candidate, the first step enters the nearest

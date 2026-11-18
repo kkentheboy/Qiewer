@@ -170,6 +170,20 @@ std::wstring PersistentFailurePath(const std::wstring& previewPath) {
     return path.wstring();
 }
 
+std::wstring PreviewMetadataPath(const std::wstring& previewPath) {
+    return previewPath.empty() ? std::wstring{} : previewPath + L".meta";
+}
+
+struct RawPreviewMetaHeader {
+    std::uint32_t magic = 0x51524D31u;
+    std::uint32_t version = 1u;
+    std::uint32_t previewSource = 0u;
+    std::uint32_t containerOrientation = 0u;
+    std::uint64_t payloadSize = 0u;
+    std::uint64_t payloadFnv1a = 0u;
+};
+static_assert(sizeof(RawPreviewMetaHeader) == 32u);
+
 void TrimPersistentRawCache(std::uintmax_t maximumBytes = 1024ull * 1024ull * 1024ull) {
     const std::wstring localAppData = LocalAppDataFolder();
     if (localAppData.empty()) return;
@@ -206,6 +220,10 @@ void TrimPersistentRawCache(std::uintmax_t maximumBytes = 1024ull * 1024ull * 10
         std::filesystem::remove(entry.path, error);
         if (!error) total = total > entry.size ? total - entry.size : 0;
         error.clear();
+        if (entry.path.extension() != L".meta") {
+            std::filesystem::remove(PreviewMetadataPath(entry.path.wstring()), error);
+            error.clear();
+        }
     }
 }
 
@@ -273,6 +291,51 @@ bool WriteBytesAtomic(const std::wstring& path, const BYTE* data, std::size_t si
     AtomicWriteOptions options;
     options.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED;
     return WriteFileAtomically(path, data, size, options);
+}
+
+bool WritePreviewMetadata(
+    const std::wstring& previewPath,
+    RawWorkerPreviewSource previewSource,
+    UINT containerOrientation,
+    const void* payloadBytes,
+    std::size_t payloadSize) {
+    const std::wstring metaPath = PreviewMetadataPath(previewPath);
+    if (metaPath.empty() || (!payloadBytes && payloadSize != 0u)) return false;
+    RawPreviewMetaHeader header;
+    header.previewSource = static_cast<std::uint32_t>(previewSource);
+    header.containerOrientation = static_cast<std::uint32_t>(containerOrientation);
+    header.payloadSize = static_cast<std::uint64_t>(payloadSize);
+    header.payloadFnv1a = payloadSize == 0u ? 0ull : Fnv1a64(payloadBytes, payloadSize);
+    return WriteBytesAtomic(metaPath, reinterpret_cast<const BYTE*>(&header), sizeof(header));
+}
+
+bool ReadPreviewMetadata(
+    const std::wstring& previewPath,
+    const std::vector<BYTE>& payloadBytes,
+    RawWorkerPreviewSource& previewSourceOut,
+    UINT& containerOrientationOut) {
+    previewSourceOut = RawWorkerPreviewSource::Unknown;
+    containerOrientationOut = 0u;
+    const std::wstring metaPath = PreviewMetadataPath(previewPath);
+    if (metaPath.empty()) return false;
+    std::vector<BYTE> metaBytes;
+    if (!ReadFileLimited(metaPath, metaBytes, sizeof(RawPreviewMetaHeader)) ||
+        metaBytes.size() != sizeof(RawPreviewMetaHeader)) {
+        return false;
+    }
+    RawPreviewMetaHeader header{};
+    std::memcpy(&header, metaBytes.data(), sizeof(header));
+    if (header.magic != 0x51524D31u || header.version != 1u ||
+        header.payloadSize != payloadBytes.size() ||
+        header.previewSource > static_cast<std::uint32_t>(RawWorkerPreviewSource::WicRawDeveloped)) {
+        return false;
+    }
+    const std::uint64_t actualHash = payloadBytes.empty()
+        ? 0ull : Fnv1a64(payloadBytes.data(), payloadBytes.size());
+    if (header.payloadFnv1a != actualHash) return false;
+    previewSourceOut = static_cast<RawWorkerPreviewSource>(header.previewSource);
+    containerOrientationOut = header.containerOrientation;
+    return true;
 }
 
 struct EmbeddedPreviewCandidate {
@@ -1341,9 +1404,15 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     }
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    RawWorkerPreviewSource workerPreviewSource = RawWorkerPreviewSource::Unknown;
+    UINT workerContainerOrientation = 0u;
     const auto decodeFullRaster = [&]() -> HRESULT {
         const ULONGLONG libRawStarted = GetTickCount64();
         HRESULT hr = DecodeLibRawFullToFile(source, output);
+        if (SUCCEEDED(hr)) {
+            workerPreviewSource = RawWorkerPreviewSource::LibRawDeveloped;
+            workerContainerOrientation = 1u;
+        }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"RAW_FULL",
@@ -1355,6 +1424,10 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
         if (FAILED(hr)) {
             const ULONGLONG wicStarted = GetTickCount64();
             hr = DecodeWicRawFullToFile(source, output);
+            if (SUCCEEDED(hr)) {
+                workerPreviewSource = RawWorkerPreviewSource::WicRawDeveloped;
+                workerContainerOrientation = 1u;
+            }
             if (fasticc::VerboseDiagnosticsEnabled()) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"RAW_FULL",
@@ -1369,6 +1442,10 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     const auto decodeColorDraft = [&]() -> HRESULT {
         const ULONGLONG started = GetTickCount64();
         const HRESULT hr = DecodeLibRawColorDraftToFile(source, output);
+        if (SUCCEEDED(hr)) {
+            workerPreviewSource = RawWorkerPreviewSource::LibRawDeveloped;
+            workerContainerOrientation = 1u;
+        }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"RAW_DRAFT",
@@ -1398,7 +1475,9 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
         UINT embeddedPreviewEdge = 0u;
         ok = ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embeddedPreviewEdge) &&
             WriteBytes(output, embeddedPreview.data(), embeddedPreview.size());
-        if (!ok) {
+        if (ok) {
+            workerPreviewSource = RawWorkerPreviewSource::EmbeddedJpeg;
+        } else {
             // Main-canvas RAW pixels must stay clean. Never fall back to Explorer's
             // thumbnail provider here because Qiewer's shell provider can bake a
             // RAF/CR2/... badge into the HBITMAP. If no usable embedded JPEG exists,
@@ -1407,6 +1486,14 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
             ok = SUCCEEDED(fullResolutionHr);
         }
         (void)allowShell;
+    }
+    if (ok && !metadata && workerPreviewSource != RawWorkerPreviewSource::Unknown) {
+        std::vector<BYTE> outputBytes;
+        if (ReadFileLimited(output, outputBytes)) {
+            WritePreviewMetadata(
+                output, workerPreviewSource, workerContainerOrientation,
+                outputBytes.data(), outputBytes.size());
+        }
     }
     if (SUCCEEDED(com)) {
         CoUninitialize();
@@ -1446,21 +1533,32 @@ RawWorkerResult DecodeRawPreviewIsolated(
     const std::wstring legacyPersistentFailure = PersistentFailurePath(persistentCache);
     if (!legacyPersistentFailure.empty()) DeleteFileW(legacyPersistentFailure.c_str());
     if (!persistentCache.empty() && ReadFileLimited(persistentCache, result.encodedPreview)) {
-        result.result = S_OK;
-        result.usedShellFallback = false;
-        result.persistentCacheHit = true;
-        result.totalElapsedMs = GetTickCount64() - isolatedStarted;
-        // Refresh LRU time without rewriting the preview bytes.
-        HANDLE cacheFile = CreateFileW(persistentCache.c_str(), FILE_WRITE_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (cacheFile != INVALID_HANDLE_VALUE) {
-            FILETIME now{};
-            GetSystemTimeAsFileTime(&now);
-            SetFileTime(cacheFile, nullptr, nullptr, &now);
-            CloseHandle(cacheFile);
+        if (ReadPreviewMetadata(
+                persistentCache, result.encodedPreview,
+                result.previewSource, result.containerOrientation)) {
+            result.result = S_OK;
+            result.usedShellFallback = false;
+            result.persistentCacheHit = true;
+            result.totalElapsedMs = GetTickCount64() - isolatedStarted;
+            // Refresh LRU time without rewriting the preview bytes.
+            const auto touchFile = [](const std::wstring& filePath) {
+                HANDLE handle = CreateFileW(filePath.c_str(), FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (handle != INVALID_HANDLE_VALUE) {
+                    FILETIME now{};
+                    GetSystemTimeAsFileTime(&now);
+                    SetFileTime(handle, nullptr, nullptr, &now);
+                    CloseHandle(handle);
+                }
+            };
+            touchFile(persistentCache);
+            touchFile(PreviewMetadataPath(persistentCache));
+            return result;
         }
-        return result;
+        // Fail-closed: unverified persistent cache entries lacking matching .meta
+        // provenance are re-populated once through the isolated worker.
+        result.encodedPreview.clear();
     }
     if (shouldCancel && shouldCancel()) {
         result.cancelled = true;
@@ -1573,8 +1671,15 @@ RawWorkerResult DecodeRawPreviewIsolated(
         if (exitCode == 0u && outputRead) {
             result.result = S_OK;
             result.usedShellFallback = false;
+            (void)ReadPreviewMetadata(
+                output, result.encodedPreview, result.previewSource, result.containerOrientation);
             if (!persistentCache.empty()) {
                 WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
+                if (result.previewSource != RawWorkerPreviewSource::Unknown) {
+                    WritePreviewMetadata(
+                        persistentCache, result.previewSource, result.containerOrientation,
+                        result.encodedPreview.data(), result.encodedPreview.size());
+                }
                 static std::atomic<unsigned int> trimCounter{0};
                 if ((trimCounter.fetch_add(1) & 31u) == 0u) {
                     TrimPersistentRawCache(std::max<std::uintmax_t>(64ull * 1024ull * 1024ull, maximumCacheBytes));
@@ -1606,6 +1711,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     DeleteFileW(output.c_str());
+    DeleteFileW(PreviewMetadataPath(output).c_str());
     result.totalElapsedMs = GetTickCount64() - isolatedStarted;
     return result;
 }

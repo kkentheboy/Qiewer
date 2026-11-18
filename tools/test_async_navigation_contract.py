@@ -653,8 +653,10 @@ need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main a
      'imageCache_.SetPrefetchProtection(' in main,
      'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
 need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime_header and
-     main.count('FindDirectionalCandidateIndexNoWrap(') >= 3,
-     'local working-set/hot-ring offsets no longer count browsable Image2D candidates like Explorer order')
+     'FindDirectionalCandidateIndexWithWrap(' in browse_runtime_header and
+     'ResolveDirectionalImageCandidatePath(' in main and
+     main.count('ResolveDirectionalImageCandidatePath(') >= 3,
+     'local working-set/hot-ring offsets no longer resolve browsable Image2D/wraparound candidates through the shared authority')
 
 need('std::size_t PruneQueuedViewportPrefetch(' in image_cache_runtime and
      'request.fitViewportWidth != 0u && request.fitViewportHeight != 0u' in image_cache_runtime and
@@ -738,9 +740,10 @@ for forbidden in (
 need('void CancelSpeculativePrefetch()' in main, 'prefetch cancellation is not single-owner')
 need('request.epoch == imageCache_.CurrentPrefetchEpoch()' in main,
      'prefetch commit is not bound to the current epoch')
-need('const auto cancelled = [this, ticket = request.ticket, epoch = request.epoch]()' in main and
-     'ticket.cancellation.IsCancelled()' in main,
-     'prefetch decoder cancellation is not bound to its gate ticket and epoch')
+need('const auto cancelled = [this, ticket = request.ticket, epoch = request.epoch' in main and
+     'ticket.cancellation.IsCancelled()' in main and
+     'IsPrefetchPathCurrent(' in main,
+     'prefetch decoder cancellation is not bound to its gate ticket, epoch, and path revision')
 
 # A foreground result must pass both generation and current-path identity before
 # it can commit pixels. This prevents a late PSD/RAW/JPEG result from replacing a

@@ -29,6 +29,7 @@ struct DecodeRequest {
     bool idleDetailCache = false;
     std::uint32_t fitViewportWidth = 0u;
     std::uint32_t fitViewportHeight = 0u;
+    bool viewportQualityUpgrade = false;
 };
 
 struct PendingFullUpgradeRequest {

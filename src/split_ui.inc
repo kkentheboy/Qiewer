@@ -935,7 +935,7 @@
         if (retireDetection || retireExport) {
             CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::SliceExport, splitGeneration_.load());
             if (!closing) {
-                ShowToast(L"切割任务的结果无法接收，已保留原图和已发布的切片");
+                ShowToast(L"切割任务的结果无法接收，已保留原图和已发布的切片", fasticc::UiToastKind::WarningOrError);
                 UpdateToolbarState();
             }
         }
@@ -945,7 +945,7 @@
         bool forceLong = false, bool forceWide = false, bool redetect = false) {
         if (!IsSplitMode() || splitExporting_) return;
         if (!ArmOwnerCompletionTimer()) {
-            ShowToast(L"无法启动切割识别任务：界面结果通道不可用。");
+            ShowToast(L"无法启动切割识别任务：界面结果通道不可用。", fasticc::UiToastKind::WarningOrError);
             UpdateToolbarState();
             return;
         }
@@ -1034,7 +1034,7 @@
             splitPreparing_ = false;
             splitDetectionRequest_ = 0u;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
-            ShowToast(L"无法启动切割识别任务");
+            ShowToast(L"无法启动切割识别任务", fasticc::UiToastKind::WarningOrError);
             UpdateToolbarState();
             if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
@@ -1597,7 +1597,7 @@
             splitExporting_ = false;
             splitExportRequest_ = 0u;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
-            ShowToast(L"无法启动切片导出任务");
+            ShowToast(L"无法启动切片导出任务", fasticc::UiToastKind::WarningOrError);
             UpdateToolbarState();
             if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
@@ -1781,7 +1781,7 @@
             ShowToast(result->skippedBlank != 0u
                     ? L"全部切片均为纯白或纯黑，已自动跳过；原图已保留。"
                     : L"切片导出未生成输出文件，原图已保留。",
-                6000u);
+                fasticc::UiToastKind::WarningOrError);
             UpdateToolbarState();
             InvalidateImageViewport();
             return;
@@ -1800,7 +1800,7 @@
 
         if (result->removeSourceAfterExport) {
             if (!RemoveSplitSourceAndOpen(*result))
-                ShowToast(L"切片已保存，未移除原图；原图已保留", 6000u);
+                ShowToast(L"切片已保存，未移除原图；原图已保留", fasticc::UiToastKind::WarningOrError);
             return;
         }
 
@@ -1820,5 +1820,5 @@
             message += L"\n首张切片：" + std::filesystem::path(firstOutput).filename().wstring() +
                 L"；右键菜单可打开首张切片";
         }
-        ShowToast(message, 6000u);
+        ShowToast(message, fasticc::UiToastKind::ActionSuccess);
     }

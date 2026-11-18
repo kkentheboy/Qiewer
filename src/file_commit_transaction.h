@@ -148,6 +148,25 @@ struct FileCommitRecycleResult {
     std::wstring error;
 };
 
+struct FileCommitNativeRecycleItem {
+    std::wstring originalPath;
+    FileIdentityRecord originalIdentity{};
+    std::vector<unsigned char> recycleItemIdList;
+    std::wstring recycleFilePath;
+    FileIdentityRecord recycleIdentity{};
+    std::wstring recycleDisplayName;
+};
+
+struct FileCommitNativeRestoreResult {
+    bool restored = false;
+    bool unconfirmed = false;
+    bool cancelled = false;
+    unsigned long errorCode = 0ul;
+    std::wstring restoredPath;
+    FileIdentityRecord restoredIdentity{};
+    std::wstring error;
+};
+
 class FileCommitTransaction final {
 public:
     using RecoverableRecycleCallback = std::function<bool(const std::wstring& stagingPath)>;
@@ -250,6 +269,29 @@ public:
         const std::wstring& source,
         const FileIdentityRecord* expectedIdentity,
         HWND owner = nullptr,
+        const std::function<bool()>& shouldCancel = {});
+
+    // Restore one exact file previously recycled to Windows Recycle Bin back to
+    // its originalPath without overwriting any existing occupant. Verifies
+    // parent folder existence, occupied-slot absence, recycle-item identity and
+    // Recycle Bin namespace display names before invoking the Shell "undelete"
+    // verb, then waits cleanly for the restored file to satisfy identity checks.
+    static FileCommitNativeRestoreResult RestoreNativeRecycledSource(
+        const FileCommitNativeRecycleItem& item,
+        HWND owner = nullptr,
+        const std::function<bool()>& shouldCancel = {});
+
+    using ControlledRestoreInvokeHook = std::function<unsigned long(
+        const FileCommitNativeRecycleItem& item,
+        const std::function<bool()>& shouldCancel)>;
+
+    // Controlled test entry active only under QIEWER_CONTROLLED_GUI_TEST=1 so
+    // automated tests verify validation, preflight, race-conflict refusal,
+    // polling, cancellation and identity confirmation without touching the real
+    // Windows Recycle Bin.
+    static FileCommitNativeRestoreResult RestoreNativeRecycledSourceForControlledTest(
+        const FileCommitNativeRecycleItem& item,
+        const ControlledRestoreInvokeHook& controlledInvokeHook,
         const std::function<bool()>& shouldCancel = {});
 };
 

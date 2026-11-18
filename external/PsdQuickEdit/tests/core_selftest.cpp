@@ -473,6 +473,7 @@ bool runPsdQuickEditUiHistoryRegression() {
             layerList = GetDlgItem(session.workspace, kLayerListControlId);
             textEdit = GetDlgItem(session.workspace, kTextEditControlId);
             return layerList && textEdit &&
+                   IsWindowEnabled(layerList) != FALSE &&
                    SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
         }, std::chrono::seconds(5));
         if (!listReady) throw std::runtime_error("PSD layer list was not ready within 5 seconds");
@@ -535,6 +536,7 @@ bool runPsdQuickEditUiHistoryRegression() {
                 layerList = GetDlgItem(session.workspace, kLayerListControlId);
                 textEdit = GetDlgItem(session.workspace, kTextEditControlId);
                 return layerList && textEdit &&
+                    IsWindowEnabled(layerList) != FALSE &&
                     SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
             }, std::chrono::seconds(5))) {
             throw std::runtime_error("PSD workspace reopen after close race was not ready");

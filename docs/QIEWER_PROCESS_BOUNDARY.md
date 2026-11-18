@@ -52,7 +52,7 @@ they never launch a partial Viewer/conversion task. Null COM data arguments
 return E_INVALIDARG without starting a notification process. The independent
 presentation has no COM or Session authority. It shares the Viewer's stateless
 UiToastStyle and ToastFrame in ui_theme.h: dark translucent rounded card, white
-13-DIP text, bottom-center placement, 1.6-second lifetime and brief fades. It has
+13-DIP text, bottom-center placement, 1-second default lifetime and 80ms fades. It has
 no caption, buttons, activation or input capture; without a Viewer it uses the
 invoking foreground window clipped to its monitor work area. Its lifetime and
 rendering resources belong only to the bounded helper process. A failed toast
@@ -174,6 +174,13 @@ It is a bounded sensor development, not a second renderer and not a Full RAW
 then resize. `ViewerApp` retains the generation, timeout, color-authority and
 final presentation decision: it substitutes the draft only when sampled output
 has meaningful color, while Full RAW remains the existing separate quality path.
+Isolated preview results carry typed `RawWorkerPreviewSource` provenance
+(`EmbeddedJpeg`, `LibRawDeveloped`, `WicRawDeveloped`, or `Unknown`) and
+validated companion `.meta` payload checksums (`FNV-1a` over payload bytes on
+disk cache entries while retaining `kCacheVersion = 8`); unverified entries
+remain `Unknown` (fail-closed) and only verified embedded or sensor-developed
+previews prepared for display receive `ValidatedEmbedded` / `ValidatedLibRaw`
+reuse authority (including low-resolution verified RAW first-frame handoff).
 
 ## 5. 3D / AdvancedPreview worker
 
@@ -319,20 +326,27 @@ the transaction refuses a concurrent occupant. Already committed pages survive
 cancellation, stale UI completion and close. Photoshop outputs also retain
 unknown objects rather than recursively cleaning a directory by name or age.
 
-Native recycle is a separate execution boundary in FileCommitTransaction. It
-uses IFileOperation on the approved original path, checks the approved version
-before admission and in PreDeleteItem, requests recycle rather than permanent
-deletion, and records the actual PostDeleteItem result and returned recycle item.
-The user's 2026-10-25 source-change confirmation policy accepts standard Shell
-path-operation semantics; these checks are not an atomic physical-object lock.
-The existing deletion worker owns cancellation and per-member Undo/recovery;
-save/conversion/compression pass their checkpointed expected source versions to
-that same execution adapter. No helper becomes a Session or generation owner.
-The existing controlled GUI test context refuses native Shell execution before
-admission, so normal automated tests cannot modify the system Recycle Bin.
-Explicit independent native probes require the separate system-operation
-authorization prescribed in AGENTS.md. Unknown/partial results retain backups;
-late cancellation cannot erase an already confirmed recycle effect.
+Native recycle and native restore are execution boundaries in FileCommitTransaction
+(`RecycleNativeSource` and `RestoreNativeRecycledSource`). `RecycleNativeSource`
+uses IFileOperation on the approved original path without creating an independent
+backup copy for ordinary deletions, checks the approved version before admission
+and in PreDeleteItem, requests recycle rather than permanent deletion, and records
+the actual PostDeleteItem result and returned recycle item. `RestoreNativeRecycledSource`
+verifies original slot availability, parent directory existence, and Recycle Bin
+object identity (`FOLDERID_RecycleBinFolder` + `SIGDN_FILESYSPATH` +
+`SIGDN_NORMALDISPLAY`) before invoking the Shell `undelete` verb and confirming the
+restored file identity without overwriting third-party occupants. The existing
+deletion/Undo worker owns cancellation and per-member Undo state in `ViewerApp`
+without a second Undo manager. Edit overwrites, Split removal and legacy recovery
+retain their checkpointed `Checkpoint` execution path; save/conversion/compression
+pass their expected source versions to that same adapter. No helper becomes a
+Session or generation owner. The existing controlled GUI test context refuses live
+native Shell recycle and restore before admission, exercising only identity-verified
+controlled hooks (`RestoreNativeRecycledSourceForControlledTest`) so automated
+tests cannot modify the real system Recycle Bin. Explicit independent native
+probes (`tools/recycle_native_probe.cpp`) reuse `FileCommitTransaction::RestoreNativeRecycledSource`
+and require the separate system-operation authorization prescribed in AGENTS.md.
+Late cancellation cannot erase an already confirmed recycle effect.
 
 ## 7. AI PDFium is a separate boundary
 

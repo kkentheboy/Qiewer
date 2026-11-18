@@ -55,6 +55,7 @@ struct DecodedImage {
     bool sourceCmyk = false;
     bool fromRawPreview = false;
     bool fromPsdPreview = false;
+    bool psdEmbeddedResource = false;
     bool sequenceProxy = false;
     bool displayProxy = false;
     bool progressiveDraft = false;

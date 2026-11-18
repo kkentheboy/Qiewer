@@ -6125,7 +6125,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             const bool overCanvas = g_canvasRect.right <= g_canvasRect.left ||
                 g_canvasRect.bottom <= g_canvasRect.top || PtInRect(&g_canvasRect, wheelPoint);
-            if (g_doc && g_selectedImageLayer >= 0 && overCanvas) {
+            if (!g_psdInitialPreviewPending && g_doc && g_selectedImageLayer >= 0 && overCanvas) {
                 if (g_workspaceTool == PsdWorkspaceTool::SelectMove) return 0;
                 auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
                 const bool canWheel = (ii.containerMode == ContainerMode::Removed)
@@ -6161,6 +6161,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
         }
         case WM_LBUTTONDBLCLK:
+            if (g_psdInitialPreviewPending || !g_doc) return 0;
             if (g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top &&
                 !PtInRect(&g_canvasRect, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
             ResetCurrentImageTransform();
@@ -6177,7 +6178,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     static_cast<LPARAM>((shift ? 1u : 0u) << 29));
                 return 0;
             }
-            if (g_doc && g_selectedImageLayer >= 0) {
+            if (!g_psdInitialPreviewPending && g_doc && g_selectedImageLayer >= 0) {
                 auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
                 const double step = shift ? 10.0 : 1.0;
                 const bool isArrow = wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN;
@@ -7021,10 +7022,16 @@ void ShutdownPsdOpenWorker() {
     if (g_psdOpenWorker.joinable()) g_psdOpenWorker.join();
 }
 
-void OpenPsd(const std::wstring& path) {
+void OpenPsd(const std::wstring& path, bool retainHostEntryPreview = false) {
     StoreCurrentLayerEdits();
     CancelExactPreviewWork();
     g_psdDocumentViewportReady = false;
+    g_psdInitialPreviewPending = false;
+    g_psdWorkspaceReadyInfoText.clear();
+    if (!retainHostEntryPreview) {
+        ClearHostEntryPreview();
+        g_hostImageRectValid = false;
+    }
 
     // Opening/replacing a PSD used to parse the complete document and decode its
     // merged composite synchronously immediately after CreateWindowEx returned.
@@ -7044,6 +7051,7 @@ void OpenPsd(const std::wstring& path) {
     g_doc.reset();
     g_openVersion = {};
     ClearDocumentUi();
+    UpdateInitialPreviewPendingUiState();
     g_openPath = path;
     g_openIdentity = {};
     g_psdOpenBusy = true;
@@ -8731,6 +8739,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_psdOpenBusy = false;
             if (!result->error.empty() || !result->document) {
                 g_psdDocumentViewportReady = false;
+                g_psdInitialPreviewPending = false;
+                g_psdWorkspaceReadyInfoText.clear();
+                ClearHostEntryPreview();
+                UpdateInitialPreviewPendingUiState();
                 const std::wstring message = result->error.empty()
                     ? L"PSD 文档解析失败" : (L"打开失败：" + result->error);
                 SetWindowTextW(g_infoLabel, message.c_str());
@@ -8745,6 +8757,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 !fasticc::SameFileIdentity(
                     result->openedIdentity,
                     fasticc::QueryFileIdentity(result->path, false))) {
+                g_psdDocumentViewportReady = false;
+                g_psdInitialPreviewPending = false;
+                g_psdWorkspaceReadyInfoText.clear();
+                ClearHostEntryPreview();
+                UpdateInitialPreviewPendingUiState();
                 SetWindowTextW(g_infoLabel, L"PSD 在解析后已被外部修改，请重新打开。");
                 NotifyHostPsdReady(false);
                 EmitPsdMetricsOutcome(
@@ -9700,7 +9717,7 @@ HWND Open(const OpenOptions& options) {
         options.parent, nullptr, instance, nullptr);
     if (!workspace) return nullptr;
 
-    OpenPsd(options.path);
+    OpenPsd(options.path, true);
     SetWindowPos(workspace, HWND_TOP, rc.left, rc.top,
                  std::max<LONG>(1, rc.right - rc.left),
                  std::max<LONG>(1, rc.bottom - rc.top),

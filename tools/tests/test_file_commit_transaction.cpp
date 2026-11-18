@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -2014,6 +2015,156 @@ int RunTransactionParentTest() {
 
     assert(fasticc::FileCommitTransaction::DeleteUndoCheckpoint(
         backup.backupPath, backup.checkpointIdentity));
+
+    // Native Recycle Bin restore safety & controlled pipeline matrix.
+    {
+        fasticc::FileCommitNativeRecycleItem invalidItem{};
+        const auto invalidRes = fasticc::FileCommitTransaction::RestoreNativeRecycledSource(invalidItem);
+        assert(!invalidRes.restored && invalidRes.errorCode == ERROR_INVALID_PARAMETER);
+
+        const auto simFolder = root / L"native-restore-sim";
+        const auto simBinFolder = root / L"native-restore-bin";
+        std::filesystem::create_directories(simFolder);
+        std::filesystem::create_directories(simBinFolder);
+
+        const auto simOriginal = simFolder / L"photo.jpg";
+        WriteBytes(simOriginal, "native-recycle-restore-payload");
+        const auto simOrigIdentity = fasticc::QueryFileIdentity(simOriginal.wstring());
+        const auto simBinFile = simBinFolder / L"$RTEST01.jpg";
+        assert(MoveFileExW(simOriginal.c_str(), simBinFile.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE);
+        const auto simBinIdentity = fasticc::QueryFileIdentity(simBinFile.wstring());
+        assert(fasticc::SameFileIdentityIgnoringChangeTime(simOrigIdentity, simBinIdentity));
+
+        fasticc::FileCommitNativeRecycleItem simItem{};
+        simItem.originalPath = simOriginal.wstring();
+        simItem.originalIdentity = simOrigIdentity;
+        simItem.recycleFilePath = simBinFile.wstring();
+        simItem.recycleIdentity = simBinIdentity;
+        simItem.recycleDisplayName = simBinFile.wstring();
+
+        // Non-controlled mode rejects the controlled test seam.
+        assert(!fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+            simItem,
+            [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                return ERROR_SUCCESS;
+            }).restored);
+
+        ScopedEnvironmentVariable controlledEnv(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+
+        // Controlled context refuses live Shell restore.
+        const auto liveRefused =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSource(simItem);
+        assert(!liveRefused.restored && liveRefused.errorCode == ERROR_NOT_SUPPORTED);
+
+        // Pre-cancelled restore never calls hook.
+        bool cancelHookCalled = false;
+        const auto preCancelled =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                simItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    cancelHookCalled = true;
+                    return ERROR_SUCCESS;
+                },
+                []() { return true; });
+        assert(!preCancelled.restored && preCancelled.cancelled &&
+               preCancelled.errorCode == ERROR_CANCELLED && !cancelHookCalled);
+
+        // Occupied original slot is refused with ERROR_ALREADY_EXISTS and preserves occupant.
+        WriteBytes(simOriginal, "third-party-occupant");
+        bool occupiedHookCalled = false;
+        const auto occupiedRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                simItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    occupiedHookCalled = true;
+                    return ERROR_SUCCESS;
+                });
+        assert(!occupiedRes.restored && occupiedRes.errorCode == ERROR_ALREADY_EXISTS && !occupiedHookCalled);
+        assert(ReadBytes(simOriginal) == "third-party-occupant");
+        assert(ReadBytes(simBinFile) == "native-recycle-restore-payload");
+        assert(DeleteFileW(simOriginal.c_str()) != FALSE);
+
+        // Missing parent folder returns ERROR_PATH_NOT_FOUND cleanly.
+        fasticc::FileCommitNativeRecycleItem missingParentItem = simItem;
+        missingParentItem.originalPath = (root / L"gone-folder" / L"photo.jpg").wstring();
+        const auto missingParentRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                missingParentItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    return ERROR_SUCCESS;
+                });
+        assert(!missingParentRes.restored && missingParentRes.errorCode == ERROR_PATH_NOT_FOUND);
+
+        // Missing recycle bin file returns ERROR_FILE_NOT_FOUND cleanly.
+        fasticc::FileCommitNativeRecycleItem missingBinItem = simItem;
+        missingBinItem.recycleFilePath = (simBinFolder / L"$RMISSING.jpg").wstring();
+        const auto missingBinRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                missingBinItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    return ERROR_SUCCESS;
+                });
+        assert(!missingBinRes.restored && missingBinRes.errorCode == ERROR_FILE_NOT_FOUND);
+
+        // Mismatched recycle identity is refused with ERROR_INVALID_DATA.
+        const auto wrongBin = simBinFolder / L"$RWRONG.jpg";
+        WriteBytes(wrongBin, "wrong-bin-object");
+        fasticc::FileCommitNativeRecycleItem mismatchItem = simItem;
+        mismatchItem.recycleFilePath = wrongBin.wstring();
+        const auto mismatchRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                mismatchItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    return ERROR_SUCCESS;
+                });
+        assert(!mismatchRes.restored && mismatchRes.errorCode == ERROR_INVALID_DATA);
+        assert(!std::filesystem::exists(simOriginal));
+        assert(DeleteFileW(wrongBin.c_str()) != FALSE);
+
+        // Race occupant written during invoke returns ERROR_ALREADY_EXISTS and preserves occupant.
+        const auto raceRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                simItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    WriteBytes(simOriginal, "race-occupant");
+                    return ERROR_SUCCESS;
+                });
+        assert(!raceRes.restored && raceRes.errorCode == ERROR_ALREADY_EXISTS);
+        assert(ReadBytes(simOriginal) == "race-occupant");
+        assert(DeleteFileW(simOriginal.c_str()) != FALSE);
+
+        // Cancellation while waiting for delayed restore appearance returns cancelled + unconfirmed.
+        bool cancelWait = false;
+        const auto cancelWaitRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                simItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    cancelWait = true;
+                    return ERROR_SUCCESS;
+                },
+                [&]() { return cancelWait; });
+        assert(!cancelWaitRes.restored && cancelWaitRes.cancelled &&
+               cancelWaitRes.unconfirmed && cancelWaitRes.errorCode == ERROR_CANCELLED);
+
+        // Delayed async appearance succeeds once Shell move completes within poll window.
+        std::thread delayedMover;
+        const auto delayedRes =
+            fasticc::FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+                simItem,
+                [&](const fasticc::FileCommitNativeRecycleItem&, const std::function<bool()>&) -> unsigned long {
+                    delayedMover = std::thread([&]() {
+                        Sleep(60u);
+                        MoveFileExW(simBinFile.c_str(), simOriginal.c_str(), MOVEFILE_WRITE_THROUGH);
+                    });
+                    return ERROR_SUCCESS;
+                });
+        if (delayedMover.joinable()) delayedMover.join();
+        assert(delayedRes.restored && delayedRes.errorCode == ERROR_SUCCESS);
+        assert(fasticc::SameFileIdentityIgnoringChangeTime(simOrigIdentity, delayedRes.restoredIdentity));
+        assert(ReadBytes(simOriginal) == "native-recycle-restore-payload");
+        assert(!std::filesystem::exists(simBinFile));
+    }
+
     std::error_code error;
     std::filesystem::remove_all(root, error);
     return 0;
