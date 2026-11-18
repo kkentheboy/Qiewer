@@ -221,17 +221,21 @@ publication/recovery, while ordinary deletion retains partial/undelivered Undo
 responsibility in its existing owner. These execution and recovery rules are
 specified in `QIEWER_DOCUMENT_MODEL.md`; no helper becomes a save/session owner.
 
-Normal close retires ordinary in-place Undo copies only after the existing
+Normal close retires ordinary in-place Undo copies and Split source-removal checkpoints only after the existing
 owner accepted a clean physical publication. Its existing checkpoint identity
 map carries that acceptance across UI-history eviction. FileCommitTransaction
 protects and verifies the committed output while retiring the owned copy/map;
 failed, stale, undelivered, changed or otherwise unresolved recovery survives.
-Clean delivered native deletes use this same close owner: PostDeleteItem must
-return the selected object's stable filesystem identity and version, and close
-must protect and verify that Recycle Bin object before retiring the private
-backup/map. Undo revokes acceptance; history eviction does not. Only empty
-private directories are removed, while unknown or changed objects keep recovery.
-Ordinary retained backups and diagnostics are available on demand without an
+Ordinary deletion (normal browse, thumbnail wall, Compare and Save-then-DeleteSource)
+no longer creates independent physical checkpoints or `.qiewer_undo` backups:
+`FileCommitTransaction::RecycleNativeSource` moves the approved source to the
+Windows Recycle Bin, `DeletedAssetUndoRecord` records `DeletedAssetUndoSource::NativeRecycle`
+with the returned Recycle Bin object identity/PIDL and browse-restore context,
+and Ctrl+Z executes `FileCommitTransaction::RestoreNativeRecycledSource` without
+overwriting any occupied slot. Evicting history or closing the window leaves
+Recycle Bin items intact and owns no `.qiewer_undo` cleanup.
+Ordinary retained backups and diagnostics from edit overwrites, Split removal and
+interrupted legacy transactions remain available on demand without an
 open-time notification. Proactive recovery notices require a recognized
 interrupted transaction, verified recovery identities and a confirmed missing
 original, and name the affected file with its explicit recovery entry point.
@@ -311,11 +315,16 @@ OperationGate policy. Manual Delete compares the accepted image/pane or folder
 snapshot with the current file versions before dirty/tool/OCR, save, checkpoint
 or worker side effects. A changed or unknown reference requires explicit review
 of the disk's current files; cancellation leaves the existing owners unchanged.
-Only that request's local member versions change after consent. The user's
-2026-10-25 decision uses standard Windows original-path recycle with preflight
-and PreDeleteItem checks, rather than an atomic physical-object/CAS guarantee.
-FileCommitTransaction executes it; existing delete Undo and recovery retain
-checkpoint ownership. DeleteSource transports
+Only that request's local member versions change after consent. The user's updated deletion model uses standard Windows original-path recycle
+with worker-thread identity preflight and PreDeleteItem checks, without extra
+full-file backup copies on ordinary deletion, and restores exact Recycle Bin
+objects via `FileCommitTransaction::RestoreNativeRecycledSource`. Single-file
+delete and undo invalidate only target paths (and RAW/JPG aliases) using per-path
+invalidation revisions rather than advancing the global prefetch epoch, preserving
+unrelated neighbour decodes and warming the deletion neighbour during Shell work.
+Split removal, edit overwrites, compression/conversion overwrites and legacy
+discovered journals keep existing physical checkpoint ownership in `FileCommitTransaction`
+and `DeletedAssetUndoRecord` (`Checkpoint` source). DeleteSource transports
 the originally captured member identities in EditCommitPostAction; only a trusted
 in-place transaction result may replace the primary source identity. RecipeSaveRuntime
 and the existing post-action authority retain request/currentness ownership.

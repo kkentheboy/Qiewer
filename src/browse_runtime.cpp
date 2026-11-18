@@ -188,9 +188,12 @@ std::size_t CalculateHardwareAdaptiveCpuSoftQuota(
 
 std::size_t CalculateAdaptiveCacheItemLimit(
     std::uint64_t totalPhysBytes) noexcept {
-    const std::uint64_t totalPhysGiB = totalPhysBytes / (1024ull * 1024ull * 1024ull);
-    if (totalPhysGiB >= 64ull) return 32u;
-    if (totalPhysGiB >= 32ull) return 24u;
+    constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    // Account for hardware/firmware memory reservations (~1-2 GiB) so 64 GiB
+    // and 32 GiB systems do not drop a tier and evict warm proxies prematurely
+    // while byte quotas are still well within budget.
+    if (totalPhysBytes >= 60ull * kGiB) return 48u;
+    if (totalPhysBytes >= 28ull * kGiB) return 32u;
     return 16u;
 }
 

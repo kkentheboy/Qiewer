@@ -2750,7 +2750,7 @@ def main() -> int:
     deleted_undo_4535 = extract_function(main_cpp, "bool UndoLastDeletedAsset()")
     restore_members_4535 = extract_function(main_cpp, "static void RestoreDeletedAssetUndoMembers(")
     restore_execution_4535 = deleted_undo_4535
-    if "RestoreDeletedAssetUndoMembers(*result, cancelled)" in deleted_undo_4535:
+    if "RestoreDeletedAssetUndoMembers(*result, cancelled" in deleted_undo_4535:
         restore_execution_4535 += restore_members_4535
     if ("CreateHardLinkW(" in restore_execution_4535 or
         "DeleteFileW(path.c_str())" in restore_execution_4535 or

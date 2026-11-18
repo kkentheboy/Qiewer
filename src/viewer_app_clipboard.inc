@@ -546,7 +546,7 @@
                 ? L"无法准备完整分辨率图片，复制已取消。" : result->error;
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);
         } else if (!CopyImagePixelsToClipboard(result->image)) {
-            ShowToast(L"图片复制失败");
+            ShowToast(L"图片复制失败", fasticc::UiToastKind::WarningOrError);
         }
         UpdateTitle();
         InvalidateImageViewport();

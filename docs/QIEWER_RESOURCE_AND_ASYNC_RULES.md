@@ -416,6 +416,20 @@ View changes retain reusable pixels and ordinarily restart the 400 ms stable-vie
 window; a fully uploaded bitmap still waits for that qualification. Wheel
 input normally extends a separate 400 ms leeway even if damping has already
 stopped. The ordinary JPEG wheel policy below shares one 200 ms deadline.
+Quality replacement distinguishes three presentation tiers within `ViewerApp`:
+(A) first effective display (`fastBrowseFeedback`, `progressiveDraft`,
+`firstFrameOnly`, `psdEmbeddedResource`, or an unready bounded display proxy);
+(B) normal viewport clarity replacing Stage A during settled static browsing;
+and (C) Native/detail or high-resolution `RecipePreview` replacement. When
+no user interaction (zoom, pan, resize, minimize, held-key/fast browse, or
+tap-burst settle) is active and the current frame is Stage A, Stage B viewport
+clarity proceeds into the safe atomic/cooperative presentation path immediately
+without starting a redundant 400 ms settle wait (keeping 2 MiB cooperative
+slicing for `>= 32 MiB` or tiled uploads), and skips duplicate equal-or-smaller
+`psd-embedded` uploads once a clean first frame of equal or larger size is
+already on screen. Stage C Native/detail and `RecipePreview` measure their
+400 ms / 200 ms stable window from the last real user view/interaction change
+rather than restarting from zero on every background decode arrival.
 A bounded timer wakes retained quality work without a new input event.
 Newly active interaction pauses quality GPU copies and the final
 swap. After a stability wait the upload timer restores its short interval for
@@ -1480,12 +1494,18 @@ these facts. After all producers join, close releases only accepted copies whose
 final output is still the captured version, held against writes/deletes while
 the checkpoint and protected mapping are consumed. Missing/foreign maps, busy or
 changed outputs, failed/stale/undelivered results and unresolved deletion recovery stay.
-Clean delivered native deletion may accept the same session-only cleanup when
-PostDeleteItem returns the approved source object's stable filesystem identity
-and version in the Recycle Bin. Close protects and rechecks that returned object
-before retiring the owned backup/map; unknown or changed objects retain recovery.
-History eviction preserves this acceptance and starting Undo revokes it.
-The user-authorized successful Split removal also has session-only Undo. Its exact
+Ordinary deletion (normal browse, thumbnail wall, Compare and Save-then-DeleteSource)
+creates zero physical checkpoint backups (`CreateUndoCheckpoint` is reserved for
+edit/overwrite operations, Split source removal and legacy/checkpoint recovery).
+When `PostDeleteItem` returns a stable Recycle Bin item path/PIDL/identity,
+`DeletedAssetUndoRecord` records `DeletedAssetUndoSource::NativeRecycle` along
+with `NativeRecycleUndoMember` and `DeletedBrowseRestoreContext`. Evicting UI
+history or closing the window discards only the in-memory `NativeRecycle` record
+and never touches Windows Recycle Bin items or `.qiewer_undo`. Target cache
+invalidation on delete/undo bumps per-path invalidation revisions in
+`ImageCacheRuntime` (`InvalidateCachedPaths(..., false)`) without advancing the
+global `prefetchEpoch_`, keeping unrelated folder prefetch tasks alive.
+The user-authorized successful Split removal keeps checkpoint-backed session-only Undo. Its exact
 successful UI receipt accepts the captured slice versions in this same checkpoint
 owner; the worker never creates cleanup authority. After all producers join,
 normal close holds every slice against writes/deletes while consuming the owned
@@ -1706,3 +1726,21 @@ or closing after failure restores the quick `DocumentSession` or retries through
 only after admission and publishing the new generation token after fallible queue
 and bookkeeping allocations succeed. Ordinary new submissions continue through
 `BeginSubmission` / `EnqueueLatest`.
+
+Prefetch target selection (`ResolveDirectionalImageCandidatePath`), hot-ring
+warming (`WarmSettledBrowseGpuHotRing`), and idle Native gating
+(`ImmediateRasterNeighboursReady`) share one directional resolution rule that
+aligns with `Navigate()` circular wraparound only when folder scanning and
+applicable Explorer ordering boundaries are confirmed (`CanWrapPrefetchAroundFolderBoundary`),
+preserving RAW+JPG group representative selection without guessing across
+incomplete boundaries. `CalculateAdaptiveCacheItemLimit` accounts for firmware
+memory reservations (`>= 60 GiB` -> 48 items, `>= 28 GiB` -> 32 items, below
+that -> 16 items) while retaining CPU byte soft quotas, pressure trimming, and
+active/neighbour protection. Speculative decode output preserves producer
+`displayProxy` classification (for example PDF-compatible/native AI renders).
+Worker 2 (`workerIndex == 2u`) may assist Worker 1 strictly on non-heavy
+(`!heavyRaster`, `< 16 MiB`, non-PSD/AI/TIFF), non-RAW ordinary raster
+prefetch items during settled normal browsing (`extraRasterPrefetchAllowed_`,
+`!IsForegroundActive()`, `!IsViewportPrefetchPaused()`, `>= 32` item limit,
+`>= 4` hardware threads) at background priority without relaxing foreground
+priority or stacking dual heavy decodes.

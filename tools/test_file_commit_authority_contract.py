@@ -62,12 +62,15 @@ assert '!snapshot.committedIdentity.valid' in undo
 assert 'FileCommitTransaction::DeleteOwnedFile(' in undo
 
 # Ordinary deleted-photo worker must register its Shell commit before closing
-# admission may become true; a mere cancellation poll is insufficient.
+# admission may become true; ordinary delete uses native Recycle Bin without
+# creating a second physical checkpoint copy.
 delete_worker = block('bool DeletePhotoAsset(', 'bool MovePathToRecycleBin(')
 assert 'FileCommitActivity commitActivity(' in delete_worker
 assert 'if (!commitActivity.Allowed() || cancelled())' in delete_worker
 assert 'FileCommitTransaction::RecycleNativeSource(' in delete_worker
 assert 'expected.first, &expected.second, nullptr, cancelled' in delete_worker
+assert 'DeletedAssetUndoSource::NativeRecycle' in delete_worker
+assert 'CaptureOrdinaryDeletePlan(' in delete_worker
 # Shell may never claim success for zero files or silently skip a member.
 recycle_adapter = block('static bool MovePathsToRecycleBinWithOwner(', 'bool MovePathsToRecycleBin(')
 assert 'paths.empty() || !expectedVersions || expectedVersions->size() != paths.size()' in recycle_adapter
@@ -77,8 +80,9 @@ assert 'return false;' in recycle_adapter
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
 delete_undo = block('bool UndoLastDeletedAsset() {', 'void DeleteSnapshotBackup(')
-assert 'RestoreDeletedAssetUndoMembers(*result, cancelled)' in delete_undo
+assert 'RestoreDeletedAssetUndoMembers(*result, cancelled' in delete_undo
 restore_members = block('static void RestoreDeletedAssetUndoMembers(', 'static void PreserveDeleteRecoveryOnPartialRecycle(')
+assert 'FileCommitTransaction::RestoreNativeRecycledSource(' in restore_members
 assert 'FileCommitTransaction::RestoreCheckpointNew(' in restore_members
 assert 'FileCommitTransaction::RestoreRecoveredCheckpoint(' in restore_members
 assert 'CreateHardLinkW(' not in restore_members and 'DeleteFileW(' not in restore_members
@@ -89,6 +93,7 @@ assert 'PreserveDeleteRecoveryOnPartialRecycle(result->record' in delete_undo
 assert 'restoredIdentities' in delete_undo
 
 delete_cleanup = block('static void DeleteDeletedAssetUndoRecord(', 'void ClearDeletedAssetUndoHistory()')
+assert 'if (record.source == DeletedAssetUndoSource::NativeRecycle)' in delete_cleanup
 assert 'DeleteUndoCheckpoint(entry.second, owned->second)' in delete_cleanup
 assert 'GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES' not in delete_cleanup
 assert 'record.files.clear()' in delete_cleanup

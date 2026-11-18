@@ -80,7 +80,7 @@ need("splitSession_.PreviewRects()" in confirm_export and "splitSession_.ExportR
 need("TaskDialogIndirect" not in split_completion and
      "if (result->outputs.empty())" in split_completion and
      "切片导出未生成输出文件，原图已保留。" in split_completion and
-     "ShowToast(message, 6000u)" in split_completion and
+     "ShowToast(message, fasticc::UiToastKind::ActionSuccess)" in split_completion and
      "原图已保留）" in split_completion and
      "lastSplitOutputPath_ = firstOutput;" in split_completion and
      "右键菜单可打开首张切片" in split_completion and

@@ -355,11 +355,15 @@ int main() {
     const auto quotaLow = fasticc::CalculateHardwareAdaptiveCpuSoftQuota(16ull * kGiB, 500ull * kMiB);
     Check(quotaLow == 384ull * kMiB, "severe memory pressure must clamp to 384MiB floor");
 
-    // F3.1: Adaptive cache item limit
-    Check(fasticc::CalculateAdaptiveCacheItemLimit(64ull * kGiB) == 32u,
-        "64GB RAM item limit must be at least 32");
-    Check(fasticc::CalculateAdaptiveCacheItemLimit(32ull * kGiB) == 24u,
-        "32GB RAM item limit must be at least 24");
+    // F3.1 + Stage D: Adaptive cache item limit (accounting for firmware reservation)
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(64ull * kGiB) == 48u,
+        "64GB RAM item limit must be 48");
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(60ull * kGiB) == 48u,
+        "60GB firmware-reserved RAM item limit must still hit 48 tier");
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(32ull * kGiB) == 32u,
+        "32GB RAM item limit must be 32");
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(28ull * kGiB) == 32u,
+        "28GB firmware-reserved RAM item limit must still hit 32 tier");
     Check(fasticc::CalculateAdaptiveCacheItemLimit(16ull * kGiB) == 16u,
         "16GB RAM item limit must be 16");
 

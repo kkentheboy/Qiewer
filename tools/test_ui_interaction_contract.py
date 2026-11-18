@@ -704,7 +704,8 @@ require('SameFileIdentity(compression_.sourceIdentity, QueryFileIdentity(source)
         'error =' in compression_recycle,
         'compression commit does not retain source identity, stage and backup guards before replacement/recycle')
 require('if (!error.empty()) ShowCenteredMessageBox(hwnd_, error.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);' in commit_compression and
-        'ShowToast(compressionSummary, 6000u);' in commit_compression,
+        'ShowToast(compressionSummary,' in commit_compression and
+        'createCopy ? fasticc::UiToastKind::ActionSuccess : fasticc::UiToastKind::Undoable' in commit_compression,
         'compression completion does not separate real warnings from the single success feedback')
 
 # File info must stay below the toolbar panel in the D2D paint order.
@@ -953,6 +954,28 @@ helper_result = subprocess.run(
     cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
 require(helper_result.returncode == 0,
         'navigation ribbon pixel helpers failed: ' + helper_result.stdout + helper_result.stderr)
+
+ui_theme = (ROOT / 'src/ui_theme.h').read_text(encoding='utf-8')
+split_ui = (ROOT / 'src/split_ui.inc').read_text(encoding='utf-8')
+show_toast_block = block(main, '    void ShowToast(', '    void ClearEditorSaveFeedback()')
+require('enum class UiToastKind' in ui_theme and
+        'actionSuccessDurationMs = 800u;' in ui_theme and
+        'statusDurationMs = 1000u;' in ui_theme and
+        'undoableDurationMs = 2000u;' in ui_theme and
+        'warningDurationMs = 3000u;' in ui_theme and
+        'fadeInDurationMs = 80u;' in ui_theme and
+        'fadeOutDurationMs = 80u;' in ui_theme,
+        'UiToastStyle no longer centralizes the unified toast display and fade durations')
+require('fasticc::UiToastKind kind = fasticc::UiToastKind::Status' in show_toast_block and
+        'fasticc::ToastDurationMs(kind)' in show_toast_block and
+        'ShowToast(L"✓ " + text, fasticc::UiToastKind::ActionSuccess);' in show_toast_block and
+        'KillTimer(hwnd_, kToastTimerId);' in show_toast_block and
+        'SetTimer(hwnd_, kToastTimerId, toastDurationMs_, nullptr)' in show_toast_block,
+        'ShowToast/ShowActionToast do not share centralized UiToastKind replacement and timer control')
+require('kActionToastDurationMs' not in main,
+        'duplicate action toast duration constant returned to main.cpp')
+require(re.search(r'Show(?:Action)?Toast\s*\([^;\n]*,\s*\d+', main + '\n' + split_ui) is None,
+        'scattered hardcoded numeric toast durations returned to Viewer callsites')
 
 if failures:
     print('UI INTERACTION CONTRACT FAILED')

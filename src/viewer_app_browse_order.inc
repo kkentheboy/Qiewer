@@ -134,22 +134,176 @@
         }
     }
 
+    std::wstring ActiveBrowseDirectoryPath() const {
+        if (!files_.empty()) {
+            const std::size_t idx = currentIndex_ < files_.size() ? currentIndex_ : 0u;
+            return std::filesystem::path(files_[idx]).parent_path().wstring();
+        }
+        return lastEmptyBrowseFolderPath_;
+    }
+
+    static int CompareBrowseNaturalFileNames(const std::wstring& left, const std::wstring& right) noexcept {
+        const std::wstring leftName = std::filesystem::path(left).filename().wstring();
+        const std::wstring rightName = std::filesystem::path(right).filename().wstring();
+        const int logical = StrCmpLogicalW(leftName.c_str(), rightName.c_str());
+        if (logical != 0) return logical < 0 ? -1 : 1;
+        const int ci = _wcsicmp(left.c_str(), right.c_str());
+        return ci == 0 ? 0 : (ci < 0 ? -1 : 1);
+    }
+
+    std::size_t ComputeBrowseRestoreInsertIndex(
+        const std::vector<std::wstring>& existingPaths,
+        const std::wstring& addPath,
+        const DeletedBrowseRestoreContext* restoreContext,
+        std::optional<std::size_t> anchorIndex,
+        bool anchorPreserved) const {
+        if (existingPaths.empty()) return 0u;
+        if (restoreContext && restoreContext->valid) {
+            if (!restoreContext->previousNeighborPath.empty()) {
+                const auto prevKey = LogicalCacheKey(restoreContext->previousNeighborPath);
+                for (std::size_t i = 0u; i < existingPaths.size(); ++i) {
+                    if (LogicalCacheKey(existingPaths[i]) == prevKey) return i + 1u;
+                }
+            }
+            if (!restoreContext->nextNeighborPath.empty()) {
+                const auto nextKey = LogicalCacheKey(restoreContext->nextNeighborPath);
+                for (std::size_t i = 0u; i < existingPaths.size(); ++i) {
+                    if (LogicalCacheKey(existingPaths[i]) == nextKey) return i;
+                }
+            }
+            // Fall back to natural order only when surviving items are already
+            // naturally ordered; otherwise restore at clamped previousIndex so
+            // custom Explorer orders (date/size/reverse) stay undisturbed.
+            bool naturallyOrdered = true;
+            for (std::size_t i = 1u; i < existingPaths.size(); ++i) {
+                if (CompareBrowseNaturalFileNames(existingPaths[i - 1u], existingPaths[i]) > 0) {
+                    naturallyOrdered = false;
+                    break;
+                }
+            }
+            if (naturallyOrdered && !addPath.empty()) {
+                for (std::size_t i = 0u; i < existingPaths.size(); ++i) {
+                    if (CompareBrowseNaturalFileNames(addPath, existingPaths[i]) < 0) return i;
+                }
+                return existingPaths.size();
+            }
+            return std::min(restoreContext->previousIndex, existingPaths.size());
+        }
+        if (anchorIndex) {
+            const std::size_t base = anchorPreserved ? (*anchorIndex + 1u) : *anchorIndex;
+            return std::min(base, existingPaths.size());
+        }
+        return existingPaths.size();
+    }
+
     bool ApplyVerifiedBrowseChange(
         const std::wstring& anchor, const std::vector<std::wstring>& removed,
         const std::vector<std::pair<std::wstring, FileIdentityRecord>>& published,
-        const std::wstring& target) {
-        const auto policy = folderBrowse_.CompleteFolderProjectionPolicy();
-        if (policy == fasticc::PathCasePolicy::Unknown || folderBrowse_.HasExplicitInputSource() ||
-            folderBrowse_.InitialPathResolvePending() || workspaceMode_ != WorkspaceMode::Normal ||
-            shuttingDown_.load() || anchor.empty() || target.empty()) return false;
+        const std::wstring& target,
+        const DeletedBrowseRestoreContext* restoreContext = nullptr,
+        bool allowEmptyProjection = false) {
+        const bool restoringIntoExplicitEmpty =
+            files_.empty() && restoreContext && restoreContext->valid && restoreContext->explicitInputSource;
+        const bool explicitInputMode = folderBrowse_.HasExplicitInputSource() || restoringIntoExplicitEmpty;
+        if (explicitInputMode) {
+            if (!removed.empty() || published.empty() || !restoreContext || !restoreContext->valid ||
+                folderBrowse_.InitialPathResolvePending() || workspaceMode_ != WorkspaceMode::Normal ||
+                shuttingDown_.load() || target.empty()) return false;
+            const auto directoryKey = LogicalCacheKey(restoreContext->folderPath);
+            std::vector<std::pair<std::wstring, std::uint8_t>> additions;
+            additions.reserve(published.size());
+            const auto targetKey = LogicalCacheKey(target);
+            for (const auto& [path, identity] : published) {
+                const auto key = LogicalCacheKey(path);
+                if (path.empty() || key.empty() || !identity.valid ||
+                    (!directoryKey.empty() &&
+                     LogicalCacheKey(std::filesystem::path(path).parent_path().wstring()) != directoryKey)) {
+                    return false;
+                }
+                const bool alreadyPresent = std::any_of(files_.begin(), files_.end(),
+                    [&](const std::wstring& existing) { return LogicalCacheKey(existing) == key; });
+                if (!alreadyPresent) {
+                    std::uint8_t seqFlag = 0u;
+                    for (const auto& [seqPath, flag] : restoreContext->sequenceCandidates) {
+                        if (LogicalCacheKey(seqPath) == key) {
+                            seqFlag = flag;
+                            break;
+                        }
+                    }
+                    additions.emplace_back(path, seqFlag);
+                }
+            }
+            std::vector<std::wstring> nextFiles = files_;
+            std::vector<std::uint8_t> nextSeqFlags;
+            nextSeqFlags.reserve(files_.size() + additions.size());
+            for (std::size_t i = 0u; i < files_.size(); ++i) {
+                nextSeqFlags.push_back(sequenceSession_.CandidateAvailable(i) ? 1u : 0u);
+            }
+            if (!additions.empty()) {
+                std::size_t insertIdx = ComputeBrowseRestoreInsertIndex(
+                    nextFiles, additions.front().first, restoreContext, std::nullopt, false);
+                for (const auto& [addPath, addFlag] : additions) {
+                    nextFiles.insert(nextFiles.begin() + static_cast<std::ptrdiff_t>(insertIdx), addPath);
+                    nextSeqFlags.insert(nextSeqFlags.begin() + static_cast<std::ptrdiff_t>(insertIdx), addFlag);
+                    ++insertIdx;
+                }
+            }
+            std::optional<std::size_t> targetIndex;
+            for (std::size_t i = 0u; i < nextFiles.size(); ++i) {
+                if (LogicalCacheKey(nextFiles[i]) == targetKey) {
+                    targetIndex = i;
+                    break;
+                }
+            }
+            if (!targetIndex) return false;
+            lastEmptyBrowseFolderPath_.clear();
+            lastEmptyBrowseCasePolicy_ = fasticc::PathCasePolicy::Unknown;
+            lastEmptyBrowseExplicitSource_ = false;
+            files_ = std::move(nextFiles);
+            folderBrowse_.InstallExplicitInputSource(files_);
+            currentIndex_ = *targetIndex;
+            RebuildNavigationIndex();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            sequenceSession_.SetCandidateFlags(std::move(nextSeqFlags), files_.size());
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            PruneThumbnailInputSelection();
+            return true;
+        }
 
-        const auto anchorIndex = NavigationIndexForPath(anchor);
-        if (!anchorIndex || *anchorIndex >= files_.size()) return false;
-        const auto directoryKey = LogicalCacheKey(std::filesystem::path(anchor).parent_path().wstring());
+        auto policy = folderBrowse_.CompleteFolderProjectionPolicy();
+        if (policy == fasticc::PathCasePolicy::Unknown && files_.empty() &&
+            restoreContext && restoreContext->valid &&
+            restoreContext->pathCasePolicy != fasticc::PathCasePolicy::Unknown &&
+            !lastEmptyBrowseFolderPath_.empty() &&
+            SamePath(lastEmptyBrowseFolderPath_, restoreContext->folderPath)) {
+            policy = restoreContext->pathCasePolicy;
+        }
+        if (policy == fasticc::PathCasePolicy::Unknown ||
+            folderBrowse_.InitialPathResolvePending() || workspaceMode_ != WorkspaceMode::Normal ||
+            shuttingDown_.load() || target.empty()) return false;
+
+        std::optional<std::size_t> anchorIndex;
+        std::wstring folderPath;
+        if (!files_.empty()) {
+            if (!anchor.empty()) anchorIndex = NavigationIndexForPath(anchor);
+            if (!anchorIndex || *anchorIndex >= files_.size()) {
+                if (!restoreContext || !restoreContext->valid) return false;
+                folderPath = std::filesystem::path(files_.front()).parent_path().wstring();
+                if (!SamePath(folderPath, restoreContext->folderPath)) return false;
+            } else {
+                folderPath = std::filesystem::path(anchor).parent_path().wstring();
+            }
+        } else {
+            if (!restoreContext || !restoreContext->valid || published.empty()) return false;
+            folderPath = restoreContext->folderPath;
+        }
+        if (folderPath.empty()) return false;
+        const auto directoryKey = LogicalCacheKey(folderPath);
         const auto inFolder = [&](const std::wstring& path) {
-            return !path.empty() && !IsRawExtension(path) &&
+            return !path.empty() &&
                 LogicalCacheKey(std::filesystem::path(path).parent_path().wstring()) == directoryKey;
         };
+
         std::unordered_set<LogicalPathKey> removedKeys;
         std::unordered_set<LogicalPathKey> affectedStems;
         for (const auto& path : removed) {
@@ -157,7 +311,10 @@
             removedKeys.insert(LogicalCacheKey(path));
             affectedStems.insert(ThumbnailAssetKey(path));
         }
-        std::vector<std::wstring> additions;
+
+        const bool companionHiddenMode = settings_.preferRasterCompanion && !settings_.rawJpegGroupBrowse;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> publishedValidated;
+        publishedValidated.reserve(published.size());
         bool targetPublished = false;
         const auto targetKey = LogicalCacheKey(target);
         for (const auto& [path, identity] : published) {
@@ -165,41 +322,264 @@
             if (!inFolder(path) || key.empty() || !identity.valid || removedKeys.count(key) != 0u ||
                 (!identity.logicalPathKey.empty() && identity.logicalPathKey != key)) return false;
             affectedStems.insert(ThumbnailAssetKey(path));
-            if (!folderBrowse_.FindNavigationIndex(key)) additions.push_back(path);
+            publishedValidated.emplace_back(path, identity);
             if (key == targetKey) targetPublished = true;
         }
-        const auto existingTarget = folderBrowse_.FindNavigationIndex(targetKey);
-        if (targetKey.empty() || removedKeys.count(targetKey) != 0u ||
-            (!targetPublished && (!existingTarget || !CachedFolderIdentity(target).valid))) return false;
+
+        // Collapse RAW+raster pairs into one visible entry when preferRasterCompanion
+        // hides RAW companions behind their sibling raster image.
+        std::vector<std::pair<std::wstring, std::optional<std::pair<std::wstring, FileIdentityRecord>>>> visibleAdditions;
+        std::vector<std::tuple<LogicalPathKey, LogicalPathKey, std::wstring>> pendingCompanionPairs;
+        std::unordered_set<LogicalPathKey> hiddenCompanionRawKeys;
+        if (companionHiddenMode && !publishedValidated.empty()) {
+            std::unordered_map<LogicalPathKey, std::vector<std::pair<std::wstring, FileIdentityRecord>>> byStem;
+            for (const auto& item : publishedValidated) {
+                byStem[ThumbnailAssetKey(item.first)].push_back(item);
+            }
+            for (const auto& [stem, items] : byStem) {
+                const auto rasterIt = std::find_if(items.begin(), items.end(),
+                    [](const auto& item) { return !IsRawExtension(item.first); });
+                const auto rawIt = std::find_if(items.begin(), items.end(),
+                    [](const auto& item) { return IsRawExtension(item.first); });
+                if (rasterIt != items.end() && rawIt != items.end() && items.size() == 2u) {
+                    const auto rasterKey = LogicalCacheKey(rasterIt->first);
+                    const auto rawKey = LogicalCacheKey(rawIt->first);
+                    if (!folderBrowse_.FindNavigationIndex(rasterKey)) {
+                        visibleAdditions.emplace_back(rasterIt->first, *rawIt);
+                    }
+                    pendingCompanionPairs.emplace_back(rawKey, stem, rasterIt->first);
+                    hiddenCompanionRawKeys.insert(rawKey);
+                } else {
+                    for (const auto& item : items) {
+                        if (IsRawExtension(item.first) &&
+                            folderBrowse_.FindRasterCompanionByStem(stem).has_value()) {
+                            // Unpaired hidden companion recovery belongs to full reconcile.
+                            return false;
+                        }
+                        const auto key = LogicalCacheKey(item.first);
+                        if (!folderBrowse_.FindNavigationIndex(key)) {
+                            visibleAdditions.emplace_back(item.first, std::nullopt);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (const auto& item : publishedValidated) {
+                const auto key = LogicalCacheKey(item.first);
+                if (!folderBrowse_.FindNavigationIndex(key)) {
+                    visibleAdditions.emplace_back(item.first, std::nullopt);
+                }
+            }
+        }
+
+        // Only reject asymmetric legacy unindexed RAW stem collisions when a
+        // standalone RAW stays unremoved in files_ while its stem changes.
         if (std::any_of(files_.begin(), files_.end(), [&](const std::wstring& path) {
-                return IsRawExtension(path) && affectedStems.count(ThumbnailAssetKey(path)) != 0u;
-            })) return false;
+                return IsRawExtension(path) &&
+                    affectedStems.count(ThumbnailAssetKey(path)) != 0u &&
+                    removedKeys.count(LogicalCacheKey(path)) == 0u &&
+                    (!settings_.rawJpegGroupBrowse && !companionHiddenMode);
+            })) {
+            return false;
+        }
+
+        const auto existingTarget = folderBrowse_.FindNavigationIndex(targetKey);
+        const bool deletingLastToEmpty = visibleAdditions.empty() && !removedKeys.empty() &&
+            std::all_of(files_.begin(), files_.end(), [&](const std::wstring& path) {
+                return removedKeys.count(LogicalCacheKey(path)) != 0u;
+            });
+        if (!deletingLastToEmpty) {
+            if (targetKey.empty() || removedKeys.count(targetKey) != 0u ||
+                (!targetPublished && (!existingTarget || !CachedFolderIdentity(target).valid))) {
+                return false;
+            }
+        } else if (!allowEmptyProjection) {
+            return false;
+        }
 
         std::vector<std::wstring> paths;
         std::vector<std::uint8_t> sequenceFlags;
-        paths.reserve(files_.size() + additions.size());
+        paths.reserve(files_.size() + visibleAdditions.size());
         sequenceFlags.reserve(paths.capacity());
-        std::optional<std::size_t> targetIndex;
-        const auto append = [&](const std::wstring& path, const LogicalPathKey& key, bool sequenceCandidate) {
-            if (key == targetKey) targetIndex = paths.size();
-            paths.push_back(path);
-            sequenceFlags.push_back(sequenceCandidate ? 1u : 0u);
-        };
+        bool anchorPreserved = false;
+        std::optional<std::size_t> preservedAnchorIndex;
         for (std::size_t i = 0u; i < files_.size(); ++i) {
             const auto key = LogicalCacheKey(files_[i]);
-            if (removedKeys.count(key) == 0u)
-                append(files_[i], key, sequenceSession_.CandidateAvailable(i));
-            if (i == *anchorIndex) {
-                for (const auto& path : additions) append(path, LogicalCacheKey(path), false);
+            if (removedKeys.count(key) == 0u) {
+                if (anchorIndex && i == *anchorIndex) {
+                    anchorPreserved = true;
+                    preservedAnchorIndex = paths.size();
+                }
+                paths.push_back(files_[i]);
+                sequenceFlags.push_back(sequenceSession_.CandidateAvailable(i) ? 1u : 0u);
+            }
+        }
+
+        std::unordered_set<LogicalPathKey> demotedStandaloneRawKeys;
+        if (companionHiddenMode && !publishedValidated.empty()) {
+            // If an un-collapsed RAW companion was temporarily visible in paths
+            // (for example after partial pair recovery) and its sibling raster
+            // is now restored, promote the raster into the RAW slot instead of
+            // keeping both paths in files_.
+            std::vector<std::pair<std::wstring, FileIdentityRecord>> promotedCompanions;
+            for (const auto& [pubPath, pubIdentity] : publishedValidated) {
+                if (IsRawExtension(pubPath)) continue;
+                const auto stem = ThumbnailAssetKey(pubPath);
+                const auto pubKey = LogicalCacheKey(pubPath);
+                for (std::size_t k = 0u; k < paths.size(); ++k) {
+                    if (IsRawExtension(paths[k]) && ThumbnailAssetKey(paths[k]) == stem) {
+                        const auto rawKey = LogicalCacheKey(paths[k]);
+                        const auto rawPathStr = paths[k];
+                        const auto rawFp = folderBrowse_.FindFolderFingerprint(rawKey);
+                        pendingCompanionPairs.emplace_back(rawKey, stem, pubPath);
+                        demotedStandaloneRawKeys.insert(rawKey);
+                        hiddenCompanionRawKeys.insert(rawKey);
+                        // Remove any duplicate pubKey already at another index before promoting slot k.
+                        for (std::size_t j = paths.size(); j > 0u; --j) {
+                            const std::size_t idx = j - 1u;
+                            if (idx != k && LogicalCacheKey(paths[idx]) == pubKey) {
+                                paths.erase(paths.begin() + static_cast<std::ptrdiff_t>(idx));
+                                sequenceFlags.erase(sequenceFlags.begin() + static_cast<std::ptrdiff_t>(idx));
+                                if (idx < k) --k;
+                            }
+                        }
+                        paths[k] = pubPath;
+                        if (rawFp && rawFp->identity.valid) {
+                            promotedCompanions.emplace_back(rawPathStr, rawFp->identity);
+                        }
+                        break;
+                    }
+                }
+                (void)pubIdentity;
+            }
+            for (auto& comp : promotedCompanions) {
+                publishedValidated.push_back(std::move(comp));
+            }
+        }
+        if (!visibleAdditions.empty()) {
+            std::sort(visibleAdditions.begin(), visibleAdditions.end(),
+                [](const auto& left, const auto& right) {
+                    return CompareBrowseNaturalFileNames(left.first, right.first) < 0;
+                });
+            std::vector<decltype(visibleAdditions)::value_type> deferredInsertions;
+            deferredInsertions.reserve(visibleAdditions.size());
+            for (const auto& entry : visibleAdditions) {
+                const auto entryKey = LogicalCacheKey(entry.first);
+                const bool alreadyInPaths = std::any_of(paths.begin(), paths.end(),
+                    [&](const std::wstring& p) { return LogicalCacheKey(p) == entryKey; });
+                if (!alreadyInPaths) deferredInsertions.push_back(entry);
+            }
+            if (!deferredInsertions.empty()) {
+                std::size_t insertIdx = ComputeBrowseRestoreInsertIndex(
+                    paths, deferredInsertions.front().first, restoreContext,
+                    anchorPreserved ? preservedAnchorIndex : anchorIndex, anchorPreserved);
+                for (const auto& [addPath, pairedRaw] : deferredInsertions) {
+                    (void)pairedRaw;
+                    const auto addKey = LogicalCacheKey(addPath);
+                    std::uint8_t seqFlag = 0u;
+                    if (restoreContext) {
+                        for (const auto& [seqPath, flag] : restoreContext->sequenceCandidates) {
+                            if (LogicalCacheKey(seqPath) == addKey) {
+                                seqFlag = flag;
+                                break;
+                            }
+                        }
+                    }
+                    paths.insert(paths.begin() + static_cast<std::ptrdiff_t>(insertIdx), addPath);
+                    sequenceFlags.insert(sequenceFlags.begin() + static_cast<std::ptrdiff_t>(insertIdx), seqFlag);
+                    ++insertIdx;
+                }
+            }
+        }
+
+        if (paths.empty()) {
+            if (!allowEmptyProjection) return false;
+            for (const auto& key : removedKeys) folderBrowse_.EraseFolderFingerprint(key);
+            folderBrowse_.EraseCompanionEntries(removedKeys, affectedStems,
+                [&](const std::wstring& path) { return LogicalCacheKey(path); });
+            photoAssets_.erase(std::remove_if(photoAssets_.begin(), photoAssets_.end(),
+                [&](const fasticc::PhotoAsset& asset) {
+                    return removedKeys.count(asset.displayKey) != 0u ||
+                        (!asset.rawPath.empty() && removedKeys.count(LogicalCacheKey(asset.rawPath)) != 0u);
+                }), photoAssets_.end());
+            lastEmptyBrowseFolderPath_ = folderPath;
+            lastEmptyBrowseCasePolicy_ = policy;
+            lastEmptyBrowseExplicitSource_ = false;
+            files_.clear();
+            currentIndex_ = 0u;
+            RebuildNavigationIndex();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            sequenceSession_.ClearCandidateFlags();
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            PruneThumbnailInputSelection();
+            return true;
+        }
+
+        std::optional<std::size_t> targetIndex;
+        for (std::size_t i = 0u; i < paths.size(); ++i) {
+            if (LogicalCacheKey(paths[i]) == targetKey) {
+                targetIndex = i;
+                break;
             }
         }
         if (!targetIndex) return false;
+
+        lastEmptyBrowseFolderPath_.clear();
+        lastEmptyBrowseCasePolicy_ = fasticc::PathCasePolicy::Unknown;
+        lastEmptyBrowseExplicitSource_ = false;
+
         for (const auto& key : removedKeys) folderBrowse_.EraseFolderFingerprint(key);
+        folderBrowse_.EraseCompanionEntries(removedKeys, affectedStems,
+            [&](const std::wstring& path) { return LogicalCacheKey(path); });
+        for (const auto& [rawKey, stem, rasterPath] : pendingCompanionPairs) {
+            folderBrowse_.UpsertCompanionPair(rawKey, stem, rasterPath);
+        }
         photoAssets_.erase(std::remove_if(photoAssets_.begin(), photoAssets_.end(),
-            [&](const fasticc::PhotoAsset& asset) { return removedKeys.count(asset.displayKey) != 0u; }),
-            photoAssets_.end());
-        for (const auto& [path, identity] : published)
-            UpsertPublishedBrowsePath(path, identity, policy, !folderBrowse_.FindNavigationIndex(LogicalCacheKey(path)));
+            [&](const fasticc::PhotoAsset& asset) {
+                return removedKeys.count(asset.displayKey) != 0u ||
+                    demotedStandaloneRawKeys.count(asset.displayKey) != 0u;
+            }), photoAssets_.end());
+        for (auto& asset : photoAssets_) {
+            if (!asset.rawPath.empty() && removedKeys.count(LogicalCacheKey(asset.rawPath)) != 0u) {
+                asset.rawPath.clear();
+                asset.rawIdentity = {};
+            }
+        }
+        for (const auto& [path, identity] : publishedValidated) {
+            const auto key = LogicalCacheKey(path);
+            if (companionHiddenMode && IsRawExtension(path) &&
+                hiddenCompanionRawKeys.count(key) != 0u) {
+                // Hidden companion identity updates its paired visible PhotoAsset if present.
+                const auto stem = ThumbnailAssetKey(path);
+                for (auto& asset : photoAssets_) {
+                    if (ThumbnailAssetKey(asset.displayPath) == stem) {
+                        asset.rawPath = path;
+                        asset.rawIdentity = identity;
+                    }
+                }
+                UpsertPublishedBrowsePath(path, identity, policy, false);
+                continue;
+            }
+            const bool isNew = !folderBrowse_.FindNavigationIndex(key);
+            UpsertPublishedBrowsePath(path, identity, policy, isNew);
+            if (isNew) {
+                for (const auto& [addPath, pairedRaw] : visibleAdditions) {
+                    if (LogicalCacheKey(addPath) == key) {
+                        for (auto& asset : photoAssets_) {
+                            if (asset.displayKey == key) {
+                                asset.displayIdentity = identity;
+                                if (pairedRaw) {
+                                    asset.rawPath = pairedRaw->first;
+                                    asset.rawIdentity = pairedRaw->second;
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         files_ = std::move(paths);
         currentIndex_ = *targetIndex;
         RebuildNavigationIndex();
@@ -253,7 +633,7 @@
         }
         ClearPendingNavigationSteps();
         if (notifyUserIfUnbrowsable) {
-            ShowToast(L"文件夹扫描失败，无法切换图片");
+            ShowToast(L"文件夹扫描失败，无法切换图片", fasticc::UiToastKind::WarningOrError);
         }
     }
 

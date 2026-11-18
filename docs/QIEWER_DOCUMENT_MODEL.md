@@ -599,50 +599,47 @@ failure and stale/undelivered completion never delete a final output. Stage
 guards protect pathname ownership during encoding; publication compares the
 completed stage identity after transferring its handle protection.
 
-Ordinary image deletion projects the folder owner's case policy into JPG/RAW
-selection and deduplicates physical objects before checkpointing. Unknown or
-changed namespace/case policies cannot silently select different companions.
-The existing delete worker checkpoints each approved version and calls
-`RecycleNativeSource` on its original path. The user's 2026-10-25 behavior choice
-replaces the former native-recycle prohibition: identity/version preflight and
-PreDeleteItem detect changes, but there is no atomic binding between the final
-check and the Shell's path operation. The original path is not renamed into
-private staging, preserving native Restore naming. No permanent-deletion or
-private-trash fallback is introduced. Windows must report successful PostDeleteItem
-and a nonnull recycle item before a member counts as recycled; disappearance
-alone is insufficient. Known effects remain recorded even when cancellation or
-an operation-level error arrives afterward. Results notify only actually
-recycled members. A successful physical recycle with a finalization warning
-still reports that effect, but retains and surfaces the warning instead of
-claiming complete finalization. Partially completed or uncertain members retain
-their private Undo copies and any transaction recovery path. Delivered UI records follow
-the existing bounded Undo history, but evicting a record cannot discharge an
-independent physical checkpoint's recovery responsibility: its existing durable
-mapping and read-only discovery remain available. A clean delivered native-delete
-result may accept session-only Undo cleanup through the existing checkpoint owner
-when PostDeleteItem also supplies the same source object's filesystem path and
-version in the Recycle Bin. Normal close protects and rechecks that returned
-object before retiring its owned checkpoint and mapping; it removes only an
-empty `.qiewer_undo` directory. Acceptance survives history eviction, and starting
-Undo revokes it. Missing/changed/unknown recycle objects retain recovery copies;
-directory names, source absence and successful callbacks alone cannot authorize
-cleanup. Identity-verified complete restoration may also retire matching owned
-checkpoints. A stale result,
-cancellation, failed post, or shutdown also persists an exclusive `.recovery.txt`
-note alongside retained copies; the note is diagnostic, never replay or cleanup
-authority. New `qiewer_recovery_` checkpoint names are not candidates for legacy
-stale-PID cleanup. These are retained resources of the existing deletion Undo
-owner, not a second History or generation authority.
+Ordinary image deletion captures folder pairing case policy and open/scan
+member identities without synchronous UI-thread disk I/O (`CaptureOrdinaryDeletePlan`),
+verifies current disk versions on the existing delete worker (requesting explicit
+review before dirty-save or Recycle Bin side effects if versions changed), and
+calls `RecycleNativeSource` on the original path **without creating any full-file
+physical checkpoint backup**. Unknown or changed namespace/case policies cannot
+silently select different companions. No permanent-deletion or private-trash
+fallback is introduced: Windows must report successful `PostDeleteItem` and a
+nonnull recycle item before a member counts as recycled; disappearance alone is
+insufficient. Known effects remain recorded even when cancellation or an
+operation-level error arrives afterward. If `PostDeleteItem` yields a recyclable
+item without a recoverable filesystem identity or PIDL, UI surfaces that honestly
+without a false Ctrl+Z Undo hint.
 
-Undo restores each member independently through no-overwrite publication.
-An occupied or missing destination does not block other members: successfully
-published members remain published, their backups are retired only after the
-live result is accepted, and unresolved members stay in the existing Undo
-history for retry with a partial-recovery message. A stale, cancelled or
-undelivered Undo folds already-restored members back into the retained recovery
-note without deleting their published files. The UI invalidates and refreshes
-only members actually restored; a companion-only delete result does not clear
-or navigate away from a display pane whose exact path was retained.
+`DeletedAssetUndoRecord` explicitly separates `DeletedAssetUndoSource::NativeRecycle`
+(ordinary deletions, holding `NativeRecycleUndoMember` + `DeletedBrowseRestoreContext`
+for incremental browse order and thumbnail restoration) from
+`DeletedAssetUndoSource::Checkpoint` (Split source removal and discovered legacy
+backups, preserving `.qiewer_undo` / `.map` / `.recovery.txt` guarantees).
+Bounded history eviction and window close leave Windows Recycle Bin objects
+untouched and create zero physical recovery files for `NativeRecycle`.
+
+Ctrl+Z executes `FileCommitTransaction::RestoreNativeRecycledSource` for
+`NativeRecycle` records: it binds the identity-verified recycle path through
+`FOLDERID_RecycleBinFolder`, verifies `SIGDN_FILESYSPATH` and `SIGDN_NORMALDISPLAY`
+against `originalPath`, invokes Shell `undelete`, strictly refuses occupied
+destinations (`ERROR_ALREADY_EXISTS`), missing parent folders (`ERROR_PATH_NOT_FOUND`),
+missing/purged Recycle Bin items (`ERROR_FILE_NOT_FOUND`) or identity mismatches,
+and never overwrites third-party files. Partial batch restoration tracks per-member
+`restored` and `permanentlyUnavailable` states so retries never repeat already
+restored members and permanently unavailable entries are retired cleanly without
+wedging history. When still in the same replaceable folder (including empty-after-last-delete
+folders, explicit input sources, RAW/RAW+JPG companions and Explorer sort orders),
+`ApplyVerifiedBrowseChange` incrementally updates browse projection and selects/loads
+the restored image; if the user switched folders or is in a non-replaceable mode,
+disk restoration completes without yanking the active view.
+
+Checkpoint-backed operations (in-place edits, compression/format-conversion
+overwrites, Split source removal and restarted/discovered `.qiewer_undo` backups)
+retain their full `Checkpoint` restore, close acceptance and `.recovery.txt`
+obligations in `FileCommitTransaction` and `DeletedAssetUndoRecord`.
 
 - raster save remains the existing edit/save chain (`DocumentSession` state + workspace/recipe save lifecycle). Both a quick Session and the full workspace submit the same state snapshot; completion marks the exact submitted state saved, so a later S2 edit remains dirty after an S1 completion;
 - PSD save remains existing PsdQuickEdit until separately gated;

@@ -3686,4 +3686,628 @@ FileCommitRecycleResult FileCommitTransaction::RecycleNativeSource(
         source, expectedIdentity, owner, shouldCancel);
 }
 
+namespace {
+
+template <typename T>
+struct ScopedComInterface {
+    T* ptr = nullptr;
+
+    ScopedComInterface() = default;
+    ~ScopedComInterface() { reset(); }
+    ScopedComInterface(const ScopedComInterface&) = delete;
+    ScopedComInterface& operator=(const ScopedComInterface&) = delete;
+
+    void reset(T* replacement = nullptr) noexcept {
+        if (ptr) ptr->Release();
+        ptr = replacement;
+    }
+
+    T** put() noexcept {
+        reset();
+        return &ptr;
+    }
+
+    T* get() const noexcept { return ptr; }
+    T* operator->() const noexcept { return ptr; }
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
+struct ScopedCoTaskMem {
+    void* ptr = nullptr;
+
+    ScopedCoTaskMem() = default;
+    ~ScopedCoTaskMem() { reset(); }
+    ScopedCoTaskMem(const ScopedCoTaskMem&) = delete;
+    ScopedCoTaskMem& operator=(const ScopedCoTaskMem&) = delete;
+
+    void reset(void* replacement = nullptr) noexcept {
+        if (ptr) CoTaskMemFree(ptr);
+        ptr = replacement;
+    }
+};
+
+struct ScopedPopupMenu {
+    HMENU handle = nullptr;
+
+    ScopedPopupMenu() = default;
+    explicit ScopedPopupMenu(HMENU h) noexcept : handle(h) {}
+    ~ScopedPopupMenu() {
+        if (handle) DestroyMenu(handle);
+    }
+    ScopedPopupMenu(const ScopedPopupMenu&) = delete;
+    ScopedPopupMenu& operator=(const ScopedPopupMenu&) = delete;
+};
+
+bool SameNormalizedFilePath(
+    const std::wstring& left,
+    const std::wstring& right) noexcept {
+    if (left.empty() || right.empty()) return false;
+    auto normalize = [](const std::wstring& input) -> std::wstring {
+        try {
+            std::wstring normalized =
+                std::filesystem::path(input).lexically_normal().wstring();
+            std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
+            if (normalized.rfind(L"\\\\?\\", 0) == 0 && normalized.size() > 4u &&
+                normalized.rfind(L"\\\\?\\UNC\\", 0) != 0) {
+                normalized.erase(0u, 4u);
+            }
+            return normalized;
+        } catch (...) {
+            return input;
+        }
+    };
+    const std::wstring normLeft = normalize(left);
+    const std::wstring normRight = normalize(right);
+    return CompareStringOrdinal(
+        normLeft.c_str(), static_cast<int>(normLeft.size()),
+        normRight.c_str(), static_cast<int>(normRight.size()), TRUE) == CSTR_EQUAL;
+}
+
+DWORD Win32CodeFromHresult(HRESULT hr) noexcept {
+    if (SUCCEEDED(hr)) return ERROR_SUCCESS;
+    if (HRESULT_FACILITY(hr) == FACILITY_WIN32) {
+        const DWORD code = static_cast<DWORD>(HRESULT_CODE(hr));
+        return code == ERROR_SUCCESS ? ERROR_FUNCTION_FAILED : code;
+    }
+    return static_cast<DWORD>(hr);
+}
+
+bool ValidateRestoreParentDirectory(
+    const std::wstring& originalPath,
+    unsigned long& errorCode,
+    std::wstring& errorText) {
+    try {
+        const std::filesystem::path parent =
+            std::filesystem::path(originalPath).parent_path();
+        if (parent.empty()) return true;
+        SetLastError(ERROR_SUCCESS);
+        const DWORD parentAttrs = GetFileAttributesW(parent.c_str());
+        if (parentAttrs == INVALID_FILE_ATTRIBUTES) {
+            const DWORD lastError = GetLastError();
+            errorCode = (lastError == ERROR_FILE_NOT_FOUND || lastError == ERROR_PATH_NOT_FOUND)
+                ? ERROR_PATH_NOT_FOUND : lastError;
+            errorText = errorCode == ERROR_PATH_NOT_FOUND
+                ? L"原路径所在文件夹已不存在，无法恢复。"
+                : Win32ErrorText(L"无法访问原路径所在文件夹。Windows 错误代码：", errorCode);
+            return false;
+        }
+        if ((parentAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            errorCode = ERROR_PATH_NOT_FOUND;
+            errorText = L"原路径所在父位置不是文件夹，无法恢复。";
+            return false;
+        }
+        return true;
+    } catch (...) {
+        errorCode = ERROR_PATH_NOT_FOUND;
+        errorText = L"解析原路径所在文件夹时发生异常，未执行恢复。";
+        return false;
+    }
+}
+
+bool VerifyOriginalSlotAvailable(
+    const std::wstring& originalPath,
+    unsigned long& errorCode,
+    std::wstring& errorText) {
+    SetLastError(ERROR_SUCCESS);
+    const DWORD attrs = GetFileAttributesW(originalPath.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        errorCode = ERROR_ALREADY_EXISTS;
+        errorText = L"原路径已被其他文件占用，拒绝覆盖恢复。";
+        return false;
+    }
+    const DWORD lastError = GetLastError();
+    if (lastError == ERROR_FILE_NOT_FOUND || lastError == ERROR_PATH_NOT_FOUND) {
+        return true;
+    }
+    errorCode = lastError == ERROR_SUCCESS ? ERROR_ACCESS_DENIED : lastError;
+    errorText = Win32ErrorText(L"无法检查原路径是否可用。Windows 错误代码：", errorCode);
+    return false;
+}
+
+bool VerifyRecycleTargetObject(
+    const std::wstring& recyclePath,
+    const FileIdentityRecord& expectedIdentity,
+    unsigned long& errorCode,
+    std::wstring& errorText) {
+    if (recyclePath.empty()) {
+        errorCode = ERROR_FILE_NOT_FOUND;
+        errorText = L"缺少可核验的回收站对象路径，无法恢复。";
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    const DWORD attrs = GetFileAttributesW(recyclePath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD lastError = GetLastError();
+        if (lastError == ERROR_FILE_NOT_FOUND || lastError == ERROR_PATH_NOT_FOUND) {
+            errorCode = ERROR_FILE_NOT_FOUND;
+            errorText = L"回收站中的文件已不存在，无法撤销删除。";
+        } else {
+            errorCode = lastError == ERROR_SUCCESS ? ERROR_ACCESS_DENIED : lastError;
+            errorText = Win32ErrorText(
+                L"无法读取回收站中的目标文件。Windows 错误代码：", errorCode);
+        }
+        return false;
+    }
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        errorCode = ERROR_INVALID_DATA;
+        errorText = L"回收站目标不是受支持的常规文件，已拒绝恢复。";
+        return false;
+    }
+    const FileIdentityRecord actualIdentity = QueryFileIdentity(recyclePath, false);
+    if (!SameFileIdentityIgnoringChangeTime(expectedIdentity, actualIdentity)) {
+        errorCode = ERROR_INVALID_DATA;
+        errorText = L"回收站目标文件身份已变化或与删除记录不一致，已拒绝恢复。";
+        return false;
+    }
+    return true;
+}
+
+bool ResolveRecyclePathFromIdListOnComThread(
+    const std::vector<unsigned char>& idList,
+    std::wstring& resolvedPathOut,
+    unsigned long& errorCode,
+    std::wstring& errorText) {
+    resolvedPathOut.clear();
+    if (idList.size() < sizeof(USHORT)) {
+        errorCode = ERROR_INVALID_PARAMETER;
+        errorText = L"回收站对象 PIDL 无效，无法恢复。";
+        return false;
+    }
+    const auto* pidl = reinterpret_cast<PCIDLIST_ABSOLUTE>(idList.data());
+    if (ILGetSize(pidl) == 0u || ILGetSize(pidl) > idList.size()) {
+        errorCode = ERROR_INVALID_PARAMETER;
+        errorText = L"回收站对象 PIDL 大小校验失败，无法恢复。";
+        return false;
+    }
+    ScopedComInterface<IShellItem> shellItem;
+    const HRESULT hr = SHCreateItemFromIDList(pidl, IID_PPV_ARGS(shellItem.put()));
+    if (FAILED(hr) || !shellItem) {
+        errorCode = ERROR_FILE_NOT_FOUND;
+        errorText = HresultText(L"回收站对象 PIDL 已失效或不可访问：", hr);
+        return false;
+    }
+    PWSTR fsPath = nullptr;
+    const HRESULT pathHr = shellItem->GetDisplayName(SIGDN_FILESYSPATH, &fsPath);
+    ScopedCoTaskMem fsPathOwner;
+    fsPathOwner.reset(fsPath);
+    if (FAILED(pathHr) || !fsPath || fsPath[0] == L'\0') {
+        errorCode = ERROR_FILE_NOT_FOUND;
+        errorText = HresultText(L"无法从回收站 PIDL 获取文件路径：", pathHr);
+        return false;
+    }
+    resolvedPathOut = fsPath;
+    return true;
+}
+
+unsigned long InvokeRecycleBinUndeleteOnComThread(
+    const std::wstring& recyclePath,
+    const std::wstring& originalPath,
+    const FileIdentityRecord& expectedRecycleIdentity,
+    HWND owner,
+    const std::function<bool()>& shouldCancel,
+    std::wstring& errorText) {
+    PIDLIST_ABSOLUTE binIdRaw = nullptr;
+    HRESULT hr = SHGetKnownFolderIDList(
+        FOLDERID_RecycleBinFolder, 0u, nullptr, &binIdRaw);
+    ScopedCoTaskMem binIdOwner;
+    binIdOwner.reset(binIdRaw);
+    if (FAILED(hr) || !binIdRaw) {
+        errorText = HresultText(L"无法定位 Windows 回收站命名空间：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+
+    ScopedComInterface<IShellFolder> binFolder;
+    hr = SHBindToObject(
+        nullptr, binIdRaw, nullptr, IID_PPV_ARGS(binFolder.put()));
+    if (FAILED(hr) || !binFolder) {
+        errorText = HresultText(L"无法绑定 Windows 回收站目录对象：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+
+    std::wstring parsingName = recyclePath;
+    PIDLIST_RELATIVE relativeRaw = nullptr;
+    hr = binFolder->ParseDisplayName(
+        owner, nullptr, parsingName.data(), nullptr, &relativeRaw, nullptr);
+    ScopedCoTaskMem relativeOwner;
+    relativeOwner.reset(relativeRaw);
+    if (FAILED(hr) || !relativeRaw) {
+        const DWORD mapped = Win32CodeFromHresult(hr);
+        if (mapped == ERROR_FILE_NOT_FOUND || mapped == ERROR_PATH_NOT_FOUND ||
+            hr == E_INVALIDARG) {
+            errorText = L"回收站中的指定对象已不存在，无法恢复。";
+            return ERROR_FILE_NOT_FOUND;
+        }
+        errorText = HresultText(L"无法在回收站命名空间中解析目标对象：", hr);
+        return mapped;
+    }
+
+    const auto* child = ILFindLastID(relativeRaw);
+    if (!child || child->mkid.cb == 0u ||
+        static_cast<const void*>(child) != static_cast<const void*>(relativeRaw)) {
+        errorText = L"回收站命名空间返回了多级无效对象，已拒绝恢复。";
+        return ERROR_INVALID_DATA;
+    }
+
+    ScopedComInterface<IShellItem> shellItem;
+    hr = SHCreateItemWithParent(
+        binIdRaw, binFolder.get(), child, IID_PPV_ARGS(shellItem.put()));
+    if (FAILED(hr) || !shellItem) {
+        errorText = HresultText(L"无法创建回收站目标 IShellItem：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+
+    const auto matchesName = [&](SIGDN nameKind, const std::wstring& expectedPath) {
+        PWSTR value = nullptr;
+        const HRESULT nameHr = shellItem->GetDisplayName(nameKind, &value);
+        ScopedCoTaskMem valueOwner;
+        valueOwner.reset(value);
+        return SUCCEEDED(nameHr) && value && SameNormalizedFilePath(value, expectedPath);
+    };
+    if (!matchesName(SIGDN_FILESYSPATH, recyclePath) ||
+        !matchesName(SIGDN_NORMALDISPLAY, originalPath)) {
+        errorText = L"回收站目标的原始路径或存储路径校验不一致，已拒绝恢复。";
+        return ERROR_INVALID_DATA;
+    }
+
+    ScopedComInterface<IContextMenu> contextMenu;
+    hr = binFolder->GetUIObjectOf(
+        owner, 1u, &child, IID_IContextMenu, nullptr,
+        reinterpret_cast<void**>(contextMenu.put()));
+    if (FAILED(hr) || !contextMenu) {
+        errorText = HresultText(L"无法获取回收站对象的恢复菜单接口：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+
+    ScopedPopupMenu menu(CreatePopupMenu());
+    if (!menu.handle) {
+        const DWORD lastError = GetLastError();
+        errorText = Win32ErrorText(L"无法创建回收站恢复命令菜单。Windows 错误代码：", lastError);
+        return lastError == ERROR_SUCCESS ? ERROR_OUTOFMEMORY : lastError;
+    }
+
+    hr = contextMenu->QueryContextMenu(menu.handle, 0u, 1u, 0x1000u, CMF_NORMAL);
+    if (FAILED(hr)) {
+        errorText = HresultText(L"无法查询回收站对象恢复菜单：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+
+    UINT restoreOffset = 0u;
+    bool found = false;
+    const UINT count = LOWORD(hr);
+    for (UINT offset = 0u; offset < count; ++offset) {
+        wchar_t wideVerb[256]{};
+        char ansiVerb[256]{};
+        const bool wideMatch = SUCCEEDED(contextMenu->GetCommandString(
+            offset, GCS_VERBW, nullptr,
+            reinterpret_cast<char*>(wideVerb),
+            static_cast<UINT>(std::size(wideVerb)))) &&
+            std::wcscmp(wideVerb, L"undelete") == 0;
+        if (wideMatch || (SUCCEEDED(contextMenu->GetCommandString(
+                offset, GCS_VERBA, nullptr,
+                ansiVerb, static_cast<UINT>(std::size(ansiVerb)))) &&
+            std::strcmp(ansiVerb, "undelete") == 0)) {
+            restoreOffset = offset;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        errorText = L"回收站对象未提供原生恢复命令（undelete）。";
+        return ERROR_NOT_SUPPORTED;
+    }
+
+    if (CancellationRequested(shouldCancel)) {
+        errorText = L"原生恢复在执行前已取消，回收站对象保留。";
+        return ERROR_CANCELLED;
+    }
+
+    unsigned long preInvokeCode = ERROR_SUCCESS;
+    if (!VerifyRecycleTargetObject(
+            recyclePath, expectedRecycleIdentity, preInvokeCode, errorText)) {
+        return preInvokeCode;
+    }
+    if (!ValidateRestoreParentDirectory(originalPath, preInvokeCode, errorText) ||
+        !VerifyOriginalSlotAvailable(originalPath, preInvokeCode, errorText)) {
+        return preInvokeCode;
+    }
+
+    CMINVOKECOMMANDINFOEX invoke{};
+    invoke.cbSize = sizeof(invoke);
+    invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_FLAG_NO_UI;
+    invoke.hwnd = owner;
+    invoke.lpVerb = MAKEINTRESOURCEA(restoreOffset);
+    invoke.lpVerbW = MAKEINTRESOURCEW(restoreOffset);
+    invoke.nShow = SW_HIDE;
+    hr = contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&invoke));
+    if (FAILED(hr)) {
+        errorText = HresultText(L"调用 Windows 回收站原生恢复失败：", hr);
+        return Win32CodeFromHresult(hr);
+    }
+    return ERROR_SUCCESS;
+}
+
+FileCommitNativeRestoreResult RestoreNativeRecycledSourceCore(
+    const FileCommitNativeRecycleItem& item,
+    const std::function<unsigned long(
+        const std::wstring& resolvedRecyclePath,
+        const FileIdentityRecord& expectedRecycleIdentity,
+        std::wstring& invokeError)>& invokeCallback,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitNativeRestoreResult result;
+    if (item.originalPath.empty() || !HasStableIdentity(item.originalIdentity) ||
+        (item.recycleFilePath.empty() && item.recycleItemIdList.empty())) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"原生恢复请求的原路径、身份或回收站对象信息无效。";
+        return result;
+    }
+
+    FileIdentityRecord expectedRecycleIdentity = item.originalIdentity;
+    if (HasStableIdentity(item.recycleIdentity)) {
+        if (!SameFileIdentityIgnoringChangeTime(
+                item.originalIdentity, item.recycleIdentity)) {
+            result.errorCode = ERROR_INVALID_DATA;
+            result.error = L"回收站记录身份与原始文件身份不一致，未执行恢复。";
+            return result;
+        }
+        expectedRecycleIdentity = item.recycleIdentity;
+    }
+
+    if (CancellationRequested(shouldCancel)) {
+        result.cancelled = true;
+        result.errorCode = ERROR_CANCELLED;
+        result.error = L"原生恢复在执行前已取消，回收站对象保留。";
+        return result;
+    }
+
+    if (!ValidateRestoreParentDirectory(
+            item.originalPath, result.errorCode, result.error) ||
+        !VerifyOriginalSlotAvailable(
+            item.originalPath, result.errorCode, result.error)) {
+        return result;
+    }
+
+    std::wstring resolvedRecyclePath = item.recycleFilePath;
+    if (resolvedRecyclePath.empty()) {
+        if (!ResolveRecyclePathFromIdListOnComThread(
+                item.recycleItemIdList, resolvedRecyclePath,
+                result.errorCode, result.error)) {
+            return result;
+        }
+    }
+
+    if (!VerifyRecycleTargetObject(
+            resolvedRecyclePath, expectedRecycleIdentity,
+            result.errorCode, result.error)) {
+        return result;
+    }
+
+    std::wstring invokeError;
+    const unsigned long invokeCode =
+        invokeCallback(resolvedRecyclePath, expectedRecycleIdentity, invokeError);
+    if (invokeCode != ERROR_SUCCESS) {
+        result.errorCode = invokeCode;
+        result.cancelled = invokeCode == ERROR_CANCELLED;
+        result.error = invokeError;
+        return result;
+    }
+
+    constexpr ULONGLONG kRestorePollTimeoutMs = 15000ull;
+    const ULONGLONG deadline = GetTickCount64() + kRestorePollTimeoutMs;
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        const DWORD restoredAttrs = GetFileAttributesW(item.originalPath.c_str());
+        if (restoredAttrs != INVALID_FILE_ATTRIBUTES) {
+            if ((restoredAttrs &
+                 (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+                result.errorCode = ERROR_ALREADY_EXISTS;
+                result.error = L"恢复期间原路径出现非常规文件占用，未确认完成。";
+                return result;
+            }
+            const FileIdentityRecord restoredIdentity =
+                QueryFileIdentity(item.originalPath, false);
+            if (!SameFileIdentityIgnoringChangeTime(
+                    item.originalIdentity, restoredIdentity)) {
+                result.errorCode = ERROR_ALREADY_EXISTS;
+                result.error = L"恢复后原路径上的文件身份与被删除文件不一致。";
+                return result;
+            }
+            result.restored = true;
+            result.errorCode = ERROR_SUCCESS;
+            result.restoredPath = item.originalPath;
+            result.restoredIdentity = restoredIdentity;
+            result.error.clear();
+            return result;
+        }
+
+        const DWORD probeError = GetLastError();
+        if (probeError != ERROR_FILE_NOT_FOUND && probeError != ERROR_PATH_NOT_FOUND) {
+            result.unconfirmed = true;
+            result.errorCode = probeError == ERROR_SUCCESS ? ERROR_ACCESS_DENIED : probeError;
+            result.error = Win32ErrorText(
+                L"恢复命令已发送，但读取恢复结果失败。Windows 错误代码：", result.errorCode);
+            return result;
+        }
+
+        if (CancellationRequested(shouldCancel)) {
+            result.cancelled = true;
+            result.unconfirmed = true;
+            result.errorCode = ERROR_CANCELLED;
+            result.error = L"等待回收站恢复完成时操作被取消，请检查原路径与回收站状态。";
+            return result;
+        }
+        if (GetTickCount64() >= deadline) {
+            result.unconfirmed = true;
+            result.errorCode = ERROR_TIMEOUT;
+            result.error = L"恢复命令已发送，但原路径在超时窗口内未确认出现目标文件。";
+            return result;
+        }
+        Sleep(20u);
+    }
+}
+
+FileCommitNativeRestoreResult RestoreNativeRecycledSourceOnThread(
+    const FileCommitNativeRecycleItem& item,
+    HWND owner,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitNativeRestoreResult result;
+    try {
+        ScopedComApartment apartment;
+        if (FAILED(apartment.result)) {
+            result.errorCode = static_cast<unsigned long>(apartment.result);
+            result.error = HresultText(
+                L"无法在当前线程初始化 STA COM，未执行原生恢复：", apartment.result);
+            return result;
+        }
+        return RestoreNativeRecycledSourceCore(
+            item,
+            [&](const std::wstring& resolvedRecyclePath,
+                const FileIdentityRecord& expectedRecycleIdentity,
+                std::wstring& invokeError) {
+                return InvokeRecycleBinUndeleteOnComThread(
+                    resolvedRecyclePath, item.originalPath,
+                    expectedRecycleIdentity, owner, shouldCancel, invokeError);
+            },
+            shouldCancel);
+    } catch (...) {
+        result.restored = false;
+        result.unconfirmed = true;
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        try {
+            result.error = L"原生恢复发生未处理异常，结果未确认。";
+        } catch (...) {
+            result.error.clear();
+        }
+        return result;
+    }
+}
+
+} // namespace
+
+FileCommitNativeRestoreResult FileCommitTransaction::RestoreNativeRecycledSource(
+    const FileCommitNativeRecycleItem& item,
+    HWND owner,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitNativeRestoreResult result;
+    if (item.originalPath.empty() || !HasStableIdentity(item.originalIdentity) ||
+        (item.recycleFilePath.empty() && item.recycleItemIdList.empty())) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"原生恢复请求的原路径、身份或回收站对象信息无效。";
+        return result;
+    }
+    if (ControlledGuiTestEnabled()) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = L"受控测试上下文禁止执行原生 Shell 恢复，回收站对象保留。";
+        return result;
+    }
+    if (CancellationRequested(shouldCancel)) {
+        result.cancelled = true;
+        result.errorCode = ERROR_CANCELLED;
+        result.error = L"原生恢复在执行前已取消，回收站对象保留。";
+        return result;
+    }
+
+    ScopedComApartment apartmentProbe;
+    if (apartmentProbe.result == RPC_E_CHANGED_MODE) {
+        try {
+            std::thread sta([&]() {
+                try {
+                    result = RestoreNativeRecycledSourceOnThread(
+                        item, owner, shouldCancel);
+                } catch (...) {
+                    result.restored = false;
+                    result.unconfirmed = true;
+                    result.errorCode = ERROR_FUNCTION_FAILED;
+                    try {
+                        result.error = L"专用 STA 恢复线程发生未处理异常，结果未确认。";
+                    } catch (...) {
+                        result.error.clear();
+                    }
+                }
+            });
+            sta.join();
+        } catch (...) {
+            result.restored = false;
+            result.unconfirmed = true;
+            result.errorCode = ERROR_FUNCTION_FAILED;
+            try {
+                result.error = L"无法创建专用 STA 恢复线程，回收站对象保留。";
+            } catch (...) {
+                result.error.clear();
+            }
+        }
+        return result;
+    }
+    if (FAILED(apartmentProbe.result)) {
+        result.errorCode = static_cast<unsigned long>(apartmentProbe.result);
+        result.error = HresultText(
+            L"无法在当前线程初始化 STA COM，未执行原生恢复：", apartmentProbe.result);
+        return result;
+    }
+    return RestoreNativeRecycledSourceOnThread(item, owner, shouldCancel);
+}
+
+FileCommitNativeRestoreResult
+FileCommitTransaction::RestoreNativeRecycledSourceForControlledTest(
+    const FileCommitNativeRecycleItem& item,
+    const ControlledRestoreInvokeHook& controlledInvokeHook,
+    const std::function<bool()>& shouldCancel) {
+    FileCommitNativeRestoreResult result;
+    if (!ControlledGuiTestEnabled()) {
+        result.errorCode = ERROR_NOT_SUPPORTED;
+        result.error = L"非受控测试上下文禁止调用受控恢复测试入口。";
+        return result;
+    }
+    if (!controlledInvokeHook) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"受控恢复测试缺少模拟回调。";
+        return result;
+    }
+    return RestoreNativeRecycledSourceCore(
+        item,
+        [&](const std::wstring& resolvedRecyclePath,
+            const FileIdentityRecord& expectedRecycleIdentity,
+            std::wstring& invokeError) {
+            unsigned long checkCode = ERROR_SUCCESS;
+            if (!VerifyRecycleTargetObject(
+                    resolvedRecyclePath, expectedRecycleIdentity,
+                    checkCode, invokeError)) {
+                return checkCode;
+            }
+            if (!ValidateRestoreParentDirectory(
+                    item.originalPath, checkCode, invokeError) ||
+                !VerifyOriginalSlotAvailable(
+                    item.originalPath, checkCode, invokeError)) {
+                return checkCode;
+            }
+            const unsigned long hookCode = controlledInvokeHook(item, shouldCancel);
+            if (hookCode != ERROR_SUCCESS && invokeError.empty()) {
+                invokeError = hookCode == ERROR_CANCELLED
+                    ? L"受控恢复在执行中已取消。"
+                    : Win32ErrorText(L"受控恢复模拟失败。错误代码：", hookCode);
+            }
+            return hookCode;
+        },
+        shouldCancel);
+}
+
 } // namespace fasticc

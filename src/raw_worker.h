@@ -16,12 +16,21 @@ enum class RawWorkerFailureKind : std::uint8_t {
     StableUnsupported,
 };
 
+enum class RawWorkerPreviewSource : std::uint8_t {
+    Unknown = 0,
+    EmbeddedJpeg,
+    LibRawDeveloped,
+    WicRawDeveloped,
+};
+
 struct RawWorkerResult {
     HRESULT result = E_FAIL;
     bool timedOut = false;
     bool cancelled = false;
     bool usedShellFallback = false;
     RawWorkerFailureKind failureKind = RawWorkerFailureKind::None;
+    RawWorkerPreviewSource previewSource = RawWorkerPreviewSource::Unknown;
+    UINT containerOrientation = 0u;
     std::uint64_t processCreateMs = 0;
     std::uint64_t workerWaitMs = 0;
     std::uint64_t outputReadMs = 0;

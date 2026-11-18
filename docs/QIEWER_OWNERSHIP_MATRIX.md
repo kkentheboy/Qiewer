@@ -350,15 +350,25 @@ Copy publication never replaces those source identities; in-place publication
 transfers only the transaction-returned primary identity. All members are checked
 again before the existing delete preparation, without rescanning companions.
 
-Ordinary native deletion retains these same worker, mailbox, Undo and checkpoint
-owners. Changed-source consent updates only the request's captured member versions;
-display/folder versions remain with their existing authorities. FileCommitTransaction
-executes standard Shell original-path recycle with preflight and PreDeleteItem
-checks, without claiming atomic pathname binding. A clean delivered result may
-accept normal-close cleanup only with the returned recycle object's matching
-physical identity/version. The existing checkpoint map retains this acceptance
-across history eviction; Undo revokes it and close protects/rechecks the object.
-Unknown, changed, partial, stale or undelivered results retain recovery copies.
+Ordinary native deletion retains these same `ViewerApp` worker, `UiPayloadMailbox`,
+and `DeletedAssetUndoRecord` owners while separating `DeletedAssetUndoSource::NativeRecycle`
+from checkpoint-backed operations (`Checkpoint`). Zero `.qiewer_undo` physical
+backup copy is created for ordinary browse, thumbnail, Compare or `DeleteSource`
+recycle. Baseline open/scan identities and pairing policy are captured on UI
+without synchronous disk stats and verified on the delete worker before Shell
+admission; changed-source consent updates only that request's captured member
+versions. `FileCommitTransaction::RecycleNativeSource` and
+`FileCommitTransaction::RestoreNativeRecycledSource` execute Shell recycle and
+explicit Recycle Bin `undelete` restoration (refusing occupied slots, missing
+parent folders, missing Recycle Bin items, and identity mismatches), while
+`DeletedAssetUndoRecord` retains `NativeRecycleUndoMember` and
+`DeletedBrowseRestoreContext` without creating a second Undo manager. Target cache
+invalidation advances per-path invalidation revisions in `ImageCacheRuntime`
+without resetting the global `prefetchEpoch_`.
+
+Edit overwrites, Split removal, and legacy/interrupted recovery continue to use
+the `Checkpoint` source in `DeletedAssetUndoRecord` and the existing checkpoint
+identity map for close-time cleanup and recovery retention.
 
 1. Only the Current owner/writer may mutate the state in its row.
 2. A Worker owns execution-local parser/render/cache state only; it never becomes the Session owner.
@@ -394,9 +404,11 @@ cannot mutate the UI recovery projection or consume notification deduplication.
 The final UI check, projection and toast publication share commit admission's
 mutex; directory discovery and diagnostic I/O remain outside that short section.
 
-Paired delete clarification: full-scan PhotoAsset identities derive from that
+Paired delete clarification: full-scan `PhotoAsset` identities derive from that
 snapshot's existing fingerprints, while provisional assets remain presentation
-only. ViewerApp passes captured members to the existing delete worker;
-checkpoint preparation validates those exact versions on its source handles.
+only. ViewerApp captures paired members without UI-thread disk stats (`CaptureOrdinaryDeletePlan`)
+and passes them to the existing delete worker for off-thread identity and
+folder case-policy verification (`RecycleNativeSource` for ordinary deletion,
+`CreateUndoCheckpoint` only for checkpoint-backed Split removal).
 This transport neither becomes a second browse owner nor re-adopts a current
 RAW pathname after an old snapshot or request has been invalidated.
