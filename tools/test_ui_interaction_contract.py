@@ -977,6 +977,45 @@ require('kActionToastDurationMs' not in main,
 require(re.search(r'Show(?:Action)?Toast\s*\([^;\n]*,\s*\d+', main + '\n' + split_ui) is None,
         'scattered hardcoded numeric toast durations returned to Viewer callsites')
 
+start_auto_export = block(main, '    bool StartAutoImageExport(', '    void EditCurrentImage(bool)')
+run_auto_export_dialog = block(main, '    static bool RunAutoImageExportDialog(', '    static int RunBatchConversionCommandLine(')
+run_batch_cli = block(main, '    static int RunBatchConversionCommandLine(', '    static int RunPngCompressionWorker(')
+require('RunAutoImageExportDialog(' in start_auto_export and
+        'fasticc::ImageOutputIntent::AutoExportImage' in run_auto_export_dialog and
+        'MakeBatchConversionCallbacks()' in run_auto_export_dialog and
+        'RunAutoImageExportDialog(' in run_batch_cli,
+        'in-app StartAutoImageExport and CLI --export-image must share RunAutoImageExportDialog / AutoExportImage')
+for menu_fn, next_fn in (
+        ('    void ShowImageContextMenu(', '    void ToggleFullscreen()'),
+        ('    void ShowComparePaneContextMenu(', '    void DeleteCompareContextPane()'),
+        ('    bool ShowNormalThumbnailBrowserContextMenu(', '    void UpdateNormalThumbnailBrowserHover('),
+        ('    bool ShowCompareThumbnailBrowserContextMenu(', '    void UpdateCompareThumbnailBrowserHover(')):
+    menu_block = block(main, menu_fn, next_fn)
+    require('IsAutoExportImageExtension(' in menu_block and '导出图片' in menu_block,
+            f'{menu_fn.strip()} must query shared IsAutoExportImageExtension for 导出图片')
+
+compare_pane_menu = block(main, '    void ShowComparePaneContextMenu(', '    void DeleteCompareContextPane()')
+require('const std::wstring capturedPanePath = compareSession_.PanePath()[index];' in compare_pane_menu and
+        compare_pane_menu.find('capturedPanePath') < compare_pane_menu.find('TrackPopupMenu(') and
+        'StartAutoImageExport({capturedPanePath}' in compare_pane_menu and
+        'CurrentSourcePath()' not in compare_pane_menu and
+        'ActivePane()' not in compare_pane_menu[compare_pane_menu.find('TrackPopupMenu('):],
+        'ShowComparePaneContextMenu must freeze capturedPanePath before TrackPopupMenu and never read CurrentSourcePath/ActivePane')
+
+normal_thumb_menu = block(main, '    bool ShowNormalThumbnailBrowserContextMenu(', '    void UpdateNormalThumbnailBrowserHover(')
+require('target.path = *path;' in normal_thumb_menu and
+        'target.path = normalThumbnailSelection_' not in normal_thumb_menu,
+        'ShowNormalThumbnailBrowserContextMenu must export only the clicked thumbnail path, not the multi-selection')
+
+close_popup = (ROOT / 'src/viewer_app_chrome.inc').read_text(encoding='utf-8')
+close_popup_fn = block(close_popup, '    void CloseContextPopup(', '    void RecreateTimelineTextFormat(')
+require('if (!preservePendingContextExport)' in close_popup_fn and
+        'pendingContextExport_ = {};' in close_popup_fn,
+        'CloseContextPopup must clear pendingContextExport_ unless explicitly preserved for the export command')
+wm_close_block = block(main, '            case WM_CLOSE: {', '            case WM_DESTROY:')
+require('if (batchConversionDialogActive_) return 0;' in wm_close_block,
+        'WM_CLOSE must not destroy main window while modal batch/auto-export dialog owns it')
+
 if failures:
     print('UI INTERACTION CONTRACT FAILED')
     for failure in failures:

@@ -35,19 +35,22 @@ const wchar_t* AiElementTypeLabel(AiElementType type) noexcept {
 namespace qiewer::aiedit::detail {
 namespace {
 
-bool RenderCancelled(const std::atomic<std::uint64_t>* generation, std::uint64_t expected) noexcept {
-    return generation && generation->load(std::memory_order_acquire) != expected;
+bool RenderCancelled(const std::atomic<std::uint64_t>* generation, std::uint64_t expected,
+    const std::function<bool()>* cancelProbe = nullptr) noexcept {
+    if (generation && generation->load(std::memory_order_acquire) != expected) return true;
+    return cancelProbe && *cancelProbe && (*cancelProbe)();
 }
 
 struct ProgressivePauseContext {
     FPDF_IFSDK_PAUSE pause{};
     const std::atomic<std::uint64_t>* generation = nullptr;
     std::uint64_t expected = 0;
+    const std::function<bool()>* cancelProbe = nullptr;
 };
 
 FPDF_BOOL NeedToPauseProgressiveRender(FPDF_IFSDK_PAUSE* raw) {
     auto* ctx = raw ? static_cast<ProgressivePauseContext*>(raw->user) : nullptr;
-    return ctx && RenderCancelled(ctx->generation, ctx->expected) ? 1 : 0;
+    return ctx && RenderCancelled(ctx->generation, ctx->expected, ctx->cancelProbe) ? 1 : 0;
 }
 
 AiElementType ConvertType(int type) {
@@ -836,8 +839,10 @@ bool AiElementDocument::RenderConfiguredRegion(std::uint32_t pageIndex, const Ai
     std::uint32_t pagePixelHeight, std::uint32_t viewX, std::uint32_t viewY,
     std::uint32_t viewWidth, std::uint32_t viewHeight, bool transparent, AiBitmap& out,
     std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration,
-    std::uint64_t expectedGeneration) {
+    std::uint64_t expectedGeneration,
+    const std::function<bool()>& shouldCancel) {
     out = {};
+    const std::function<bool()>* const cancelProbePtr = shouldCancel ? &shouldCancel : nullptr;
     if (pageIndex >= pages_.size() || pageIndex >= snapshot_.pages.size() || !workspaceBounds.Valid() ||
         pagePixelWidth == 0 || pagePixelHeight == 0 ||
         viewWidth == 0 || viewHeight == 0 || viewX >= pagePixelWidth || viewY >= pagePixelHeight ||
@@ -847,7 +852,7 @@ bool AiElementDocument::RenderConfiguredRegion(std::uint32_t pageIndex, const Ai
         error = L"AI 渲染尺寸无效或过大";
         return false;
     }
-    if (RenderCancelled(cancelGeneration, expectedGeneration)) return false;
+    if (RenderCancelled(cancelGeneration, expectedGeneration, cancelProbePtr)) return false;
     const std::uint64_t stride64 = static_cast<std::uint64_t>(viewWidth) * 4ull;
     const std::uint64_t bytes64 = stride64 * static_cast<std::uint64_t>(viewHeight);
     if (bytes64 > 1024ull * 1024ull * 1024ull || bytes64 > std::numeric_limits<std::size_t>::max()) {
@@ -897,30 +902,41 @@ bool AiElementDocument::RenderConfiguredRegion(std::uint32_t pageIndex, const Ai
         api_->pageSetCropBox(pages_[pageIndex].page, oldCrop.left, oldCrop.bottom, oldCrop.right, oldCrop.top);
     };
     bool ok = true;
-    if (api_->renderPageBitmapStart && api_->renderPageContinue && api_->renderPageClose && cancelGeneration) {
+    const bool useProgressive = api_->renderPageBitmapStart && api_->renderPageContinue &&
+        api_->renderPageClose && (cancelGeneration != nullptr || cancelProbePtr != nullptr);
+    if (useProgressive) {
         ProgressivePauseContext pause{};
         pause.pause.version = 1;
         pause.pause.NeedToPauseNow = NeedToPauseProgressiveRender;
         pause.pause.user = &pause;
         pause.generation = cancelGeneration;
         pause.expected = expectedGeneration;
+        pause.cancelProbe = cancelProbePtr;
         int status = api_->renderPageBitmapStart(bitmap, pages_[pageIndex].page,
             -static_cast<int>(viewX), -static_cast<int>(viewY),
             static_cast<int>(pagePixelWidth), static_cast<int>(pagePixelHeight), 0, 0, &pause.pause);
-        while (status == FPDF_RENDER_TOBECONTINUED && !RenderCancelled(cancelGeneration, expectedGeneration)) {
+        while (status == FPDF_RENDER_TOBECONTINUED &&
+               !RenderCancelled(cancelGeneration, expectedGeneration, cancelProbePtr)) {
             status = api_->renderPageContinue(pages_[pageIndex].page, &pause.pause);
         }
         api_->renderPageClose(pages_[pageIndex].page);
-        ok = !RenderCancelled(cancelGeneration, expectedGeneration) && status != FPDF_RENDER_FAILED;
+        ok = !RenderCancelled(cancelGeneration, expectedGeneration, cancelProbePtr) &&
+            status != FPDF_RENDER_FAILED;
     } else {
         api_->renderPageBitmap(bitmap, pages_[pageIndex].page,
             -static_cast<int>(viewX), -static_cast<int>(viewY),
             static_cast<int>(pagePixelWidth), static_cast<int>(pagePixelHeight), 0, 0);
-        ok = !RenderCancelled(cancelGeneration, expectedGeneration);
+        ok = !RenderCancelled(cancelGeneration, expectedGeneration, cancelProbePtr);
     }
     restorePageBoxes();
     api_->bitmapDestroy(bitmap);
-    if (!ok) { out = {}; return false; }
+    if (!ok) {
+        if (error.empty() && RenderCancelled(cancelGeneration, expectedGeneration, cancelProbePtr)) {
+            error = L"AI 渲染已取消";
+        }
+        out = {};
+        return false;
+    }
     return true;
 }
 
@@ -1084,6 +1100,14 @@ bool AiElementDocument::RenderViewport(std::uint32_t pageIndex, const AiRectF& w
     error.clear();
     return RenderAdjustedRegion(pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight, viewX, viewY,
         viewWidth, viewHeight, out, error, cancelGeneration, expectedGeneration);
+}
+
+bool AiElementDocument::RenderArtboardForExport(std::uint32_t pageIndex, const AiRectF& artboardBounds,
+    std::uint32_t pixelWidth, std::uint32_t pixelHeight, bool transparent,
+    AiBitmap& out, std::wstring& error, const std::function<bool()>& shouldCancel) {
+    error.clear();
+    return RenderConfiguredRegion(pageIndex, artboardBounds, pixelWidth, pixelHeight, 0, 0,
+        pixelWidth, pixelHeight, transparent, out, error, nullptr, 0, shouldCancel);
 }
 
 bool AiElementDocument::CropToBounds(const AiBitmap& full, float pageWidth, float pageHeight,

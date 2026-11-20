@@ -209,8 +209,13 @@ int RunSelectionErrorPrompt(HINSTANCE instance, HRESULT code) {
 
 class DropTarget final : public IDropTarget {
     std::atomic_ulong references_{1};
+    ShellSelectionLaunchMode mode_{ShellSelectionLaunchMode::QuickCompression};
 public:
-    DropTarget() { ++objects; lastActivity = GetTickCount64(); }
+    explicit DropTarget(ShellSelectionLaunchMode mode)
+        : mode_(mode) {
+        ++objects;
+        lastActivity = GetTickCount64();
+    }
     ~DropTarget() { --objects; lastActivity = GetTickCount64(); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
         if (!value) return E_POINTER;
@@ -245,7 +250,7 @@ public:
         ShellSelectionError error;
         HRESULT hr = ExtractShellSelection(data, paths, 0u, false, &error);
         if (hr == S_OK) hr = LaunchQiewerForShellSelection(SiblingQiewerExecutable(nullptr),
-            paths, ShellSelectionLaunchMode::QuickCompression, &error);
+            paths, mode_, &error);
         if (FAILED(hr)) {
             // The notification is a separate short-lived process. Its failure
             // must never replace the original COM Drop HRESULT.
@@ -259,7 +264,10 @@ public:
 
 class Factory final : public IClassFactory {
     std::atomic_ulong references_{1};
+    ShellSelectionLaunchMode mode_{ShellSelectionLaunchMode::QuickCompression};
 public:
+    explicit Factory(ShellSelectionLaunchMode mode)
+        : mode_(mode) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
         if (!value) return E_POINTER;
         *value = nullptr;
@@ -274,7 +282,7 @@ public:
         if (!value) return E_POINTER;
         *value = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        auto* target = new (std::nothrow) DropTarget;
+        auto* target = new (std::nothrow) DropTarget(mode_);
         if (!target) return E_OUTOFMEMORY;
         const HRESULT hr = target->QueryInterface(iid, value); target->Release(); return hr;
     }
@@ -295,25 +303,50 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
         return parsed ? RunSelectionErrorPrompt(instance, code) : 2;
     }
+    ShellSelectionLaunchMode mode = ShellSelectionLaunchMode::QuickCompression;
     CLSID clsid = kDevShellDropHostClsid;
     HANDLE ready = nullptr;
-    bool allowed = argc == 2 && (_wcsicmp(argv[1], L"-Embedding") == 0 ||
-        _wcsicmp(argv[1], L"/Embedding") == 0);
+    bool hasEmbedding = false;
+    bool hasInvalidArg = false;
+    bool hasIsolatedTest = false;
+    std::wstring isolatedClsid;
+    std::wstring isolatedEvent;
+    for (int index = 1; index < argc; ++index) {
+        if (_wcsicmp(argv[index], L"--export-image") == 0) {
+            mode = ShellSelectionLaunchMode::ExportImage;
+        } else if (_wcsicmp(argv[index], L"--quick-compress") == 0) {
+            mode = ShellSelectionLaunchMode::QuickCompression;
+        } else if (_wcsicmp(argv[index], L"-Embedding") == 0 ||
+                   _wcsicmp(argv[index], L"/Embedding") == 0) {
+            hasEmbedding = true;
+        } else if (wcscmp(argv[index], L"--isolated-test") == 0 && index + 2 < argc && !hasIsolatedTest) {
+            hasIsolatedTest = true;
+            isolatedClsid = argv[++index];
+            isolatedEvent = argv[++index];
+        } else {
+            hasInvalidArg = true;
+            break;
+        }
+    }
+    if (mode == ShellSelectionLaunchMode::ExportImage) {
+        clsid = kDevExportImageDropHostClsid;
+    }
+    bool allowed = !hasInvalidArg && hasEmbedding && !hasIsolatedTest;
     // The independent test host supplies a fresh process-local activation CLSID.
     // This branch never writes registration and cannot activate the real DEV class.
     wchar_t controlled[4]{};
-    if (argc == 4 && wcscmp(argv[1], L"--isolated-test") == 0 &&
+    if (!hasInvalidArg && !hasEmbedding && hasIsolatedTest &&
         GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", controlled, 4) == 1 &&
-        controlled[0] == L'1' && SUCCEEDED(CLSIDFromString(argv[2], &clsid)) &&
-        clsid != kDevShellDropHostClsid) {
-        ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[3]);
+        controlled[0] == L'1' && SUCCEEDED(CLSIDFromString(isolatedClsid.c_str(), &clsid)) &&
+        clsid != kDevShellDropHostClsid && clsid != kDevExportImageDropHostClsid) {
+        ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, isolatedEvent.c_str());
         allowed = ready != nullptr;
     }
     LocalFree(argv);
     if (!allowed) return 2;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized)) { if (ready) CloseHandle(ready); return 3; }
-    auto* factory = new (std::nothrow) Factory;
+    auto* factory = new (std::nothrow) Factory(mode);
     DWORD cookie = 0;
     const HRESULT registered = factory ? CoRegisterClassObject(clsid, factory, CLSCTX_LOCAL_SERVER,
         REGCLS_SINGLEUSE, &cookie) : E_OUTOFMEMORY;

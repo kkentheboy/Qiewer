@@ -16,10 +16,15 @@ inline constexpr CLSID kDevShellDropHostClsid = {
     0xB6F57A3E, 0x7C8D, 0x4E4A, {0x9D, 0x31, 0x6D, 0x7F, 0x86, 0xC3, 0xA2, 0xB4}};
 inline constexpr wchar_t kDevShellDropHostClsidString[] =
     L"{B6F57A3E-7C8D-4E4A-9D31-6D7F86C3A2B4}";
+inline constexpr CLSID kDevExportImageDropHostClsid = {
+    0xD4F8E2A1, 0x3B9C, 0x4E17, {0x8F, 0x24, 0x5A, 0x19, 0x7C, 0x3D, 0x8E, 0x42}};
+inline constexpr wchar_t kDevExportImageDropHostClsidString[] =
+    L"{D4F8E2A1-3B9C-4E17-8F24-5A197C3D8E42}";
 
 enum class ShellSelectionLaunchMode {
     Open,
     QuickCompression,
+    ExportImage,
 };
 
 struct ShellSelectionError {

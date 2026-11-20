@@ -156,6 +156,45 @@ OperationGateDecision OperationGate::CanStartExternalEdit() const noexcept {
     return Allow();
 }
 
+OperationGateDecision OperationGate::CanOpenImageOutputDialog(bool requireSettledBrowse) const noexcept {
+    if (state_.shuttingDown) return Block(OperationGateBlock::ShuttingDown);
+    if (!state_.windowEnabled) return Block(OperationGateBlock::WindowDisabled);
+    if (state_.closeDrainPending) return Block(OperationGateBlock::CloseDrainPending);
+    if (state_.compareTransferLeaseActive) return Block(OperationGateBlock::CompareTransferLease);
+    if (!state_.normalWorkspace && !state_.compareMode) return Block(OperationGateBlock::WorkspaceMode);
+    if (state_.editWorkspaceActive) return Block(OperationGateBlock::WorkspaceMode);
+    if (state_.splitWorkspace) return Block(OperationGateBlock::SplitWorkspace);
+    if (state_.compressionWorkspace) return Block(OperationGateBlock::CompressionWorkspace);
+    if (state_.cropMode) return Block(OperationGateBlock::CropMode);
+    if (state_.chromaMode) return Block(OperationGateBlock::ChromaMode);
+    if (state_.redactMode) return Block(OperationGateBlock::RedactMode);
+    if (state_.sequenceActive || state_.sequenceWorkspace) return Block(OperationGateBlock::SequenceMode);
+    if (state_.psdQuickEditActive || state_.aiElementEditActive) return Block(OperationGateBlock::StructuredEditorActive);
+    if (state_.compressionBusy) return Block(OperationGateBlock::CompressionBusy);
+    if (state_.clipboardPasteBusy) return Block(OperationGateBlock::ClipboardPasteBusy);
+    if (state_.deleteBusy) return Block(OperationGateBlock::DeleteBusy);
+    if (state_.deletedUndoBusy) return Block(OperationGateBlock::DeletedUndoBusy);
+    if (state_.externalEditPrepareBusy) return Block(OperationGateBlock::ExternalEditPrepareBusy);
+    if (state_.recipeSaveBusy) return Block(OperationGateBlock::RecipeSaveBusy);
+    if (state_.fileCommitBusy) return Block(OperationGateBlock::FileCommitBusy);
+    if (state_.editSaveBusy) return Block(OperationGateBlock::EditSaveBusy);
+    if (state_.editExitVisualActive) return Block(OperationGateBlock::EditExitVisual);
+    if (state_.editCommitBusy) return Block(OperationGateBlock::EditCommitBusy);
+    if (requireSettledBrowse) {
+        if (state_.folderRefreshBusy) return Block(OperationGateBlock::FolderRefresh);
+        if (state_.normalWorkspace && state_.foregroundLoadBusy) return Block(OperationGateBlock::ForegroundLoad);
+    }
+    return Allow();
+}
+
+OperationGateDecision OperationGate::CanStartAutoImageExport() const noexcept {
+    return CanOpenImageOutputDialog(true);
+}
+
+OperationGateDecision OperationGate::CanStartBatchConversion() const noexcept {
+    return CanOpenImageOutputDialog(false);
+}
+
 OperationGateDecision OperationGate::CanPresentEditControls() const noexcept {
     if (!state_.windowEnabled) return Block(OperationGateBlock::WindowDisabled);
     if (!state_.normalWorkspace) return Block(OperationGateBlock::WorkspaceMode);

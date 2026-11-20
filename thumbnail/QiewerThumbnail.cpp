@@ -68,6 +68,9 @@ constexpr wchar_t kCompareDropClsidString[] = L"{442C9D47-882F-4106-8CC1-8B0CA58
 constexpr CLSID kFormatConversionDropClsid = {
     0x4B109C7B, 0xE95F, 0x4C82, {0x94, 0x05, 0x65, 0xEB, 0x6D, 0xBD, 0x64, 0xC1}};
 constexpr wchar_t kFormatConversionDropClsidString[] = L"{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}";
+constexpr CLSID kExportImageDropClsid = {
+    0x7E3B5D92, 0x4C18, 0x4A65, {0xB3, 0xE1, 0x9F, 0x42, 0xD8, 0xC1, 0x05, 0xA3}};
+constexpr wchar_t kExportImageDropClsidString[] = L"{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}";
 constexpr const wchar_t* kVersion = fasticc::thumbnail_versions::kShellProvider;
 constexpr wchar_t kClassKey[] =
     L"Software\\Classes\\CLSID\\{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}";
@@ -79,6 +82,8 @@ constexpr wchar_t kCompareDropClassKey[] =
     L"Software\\Classes\\CLSID\\{442C9D47-882F-4106-8CC1-8B0CA58D22F8}";
 constexpr wchar_t kFormatConversionDropClassKey[] =
     L"Software\\Classes\\CLSID\\{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}";
+constexpr wchar_t kExportImageDropClassKey[] =
+    L"Software\\Classes\\CLSID\\{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}";
 constexpr std::uint64_t kMaxStreamBytes = 8ull * 1024ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaxResourceSection = 256ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaxEmbeddedJpeg = 32ull * 1024ull * 1024ull;
@@ -2465,8 +2470,11 @@ HRESULT RegisterClass() noexcept {
     result = RegisterComClass(kCompareDropClassKey, L"Qiewer Compare Drop Target",
         L"QiewerCompareDropVersion");
     if (FAILED(result)) return result;
-    return RegisterComClass(kFormatConversionDropClassKey,
+    result = RegisterComClass(kFormatConversionDropClassKey,
         L"Qiewer Format Conversion Drop Target", L"QiewerFormatConversionDropVersion");
+    if (FAILED(result)) return result;
+    return RegisterComClass(kExportImageDropClassKey,
+        L"Qiewer Export Image Drop Target", L"QiewerExportImageDropVersion");
 }
 
 HRESULT DeleteComClass(const wchar_t* classKey, const wchar_t* description,
@@ -2490,11 +2498,14 @@ HRESULT UnregisterClass() noexcept {
         L"Qiewer Compare Drop Target", L"QiewerCompareDropVersion");
     const HRESULT formatConversion = DeleteComClass(kFormatConversionDropClassKey,
         L"Qiewer Format Conversion Drop Target", L"QiewerFormatConversionDropVersion");
+    const HRESULT exportImage = DeleteComClass(kExportImageDropClassKey,
+        L"Qiewer Export Image Drop Target", L"QiewerExportImageDropVersion");
     if (FAILED(thumbnail)) return thumbnail;
     if (FAILED(icon)) return icon;
     if (FAILED(modelThumbnail)) return modelThumbnail;
     if (FAILED(compare)) return compare;
-    return formatConversion;
+    if (FAILED(formatConversion)) return formatConversion;
+    return exportImage;
 }
 
 std::atomic<ULONG> gServerLocks{0};
@@ -2994,7 +3005,11 @@ private:
 
 class QiewerFormatConversionDropTarget final : public IDropTarget {
 public:
-    QiewerFormatConversionDropTarget() noexcept { ++gObjectCount; }
+    explicit QiewerFormatConversionDropTarget(
+        ShellSelectionLaunchMode mode = ShellSelectionLaunchMode::QuickCompression) noexcept
+        : mode_(mode) {
+        ++gObjectCount;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) noexcept override {
         if (!object) return E_POINTER;
         *object = nullptr;
@@ -3026,7 +3041,7 @@ public:
         // A zero maximum means all paths in the CF_HDROP payload. This keeps
         // the batch panel's input identical to Explorer's complete selection.
         HRESULT hr = ExtractShellSelection(dataObject, paths, 0u, false);
-        if (hr == S_OK) hr = LaunchQiewerForQuickCompressionSelection(paths);
+        if (hr == S_OK) hr = LaunchQiewerForShellSelection(paths, mode_);
         if (hr != S_OK) {
             if (FAILED(hr)) (void)qiewer::shell_integration::NotifyShellSelectionError(
                 reinterpret_cast<HMODULE>(&__ImageBase), hr);
@@ -3038,6 +3053,7 @@ public:
 private:
     ~QiewerFormatConversionDropTarget() { --gObjectCount; }
     std::atomic<ULONG> references_{1u};
+    ShellSelectionLaunchMode mode_{ShellSelectionLaunchMode::QuickCompression};
 };
 
 enum class QiewerComClass {
@@ -3046,6 +3062,7 @@ enum class QiewerComClass {
     ImageIconHandler,
     CompareDropTarget,
     FormatConversionDropTarget,
+    ExportImageDropTarget,
 };
 
 class QiewerThumbnailClassFactory final : public IClassFactory {
@@ -3096,7 +3113,15 @@ public:
                 return result;
             }
             if (comClass_ == QiewerComClass::FormatConversionDropTarget) {
-                auto* target = new QiewerFormatConversionDropTarget();
+                auto* target = new QiewerFormatConversionDropTarget(
+                    ShellSelectionLaunchMode::QuickCompression);
+                const HRESULT result = target->QueryInterface(iid, object);
+                target->Release();
+                return result;
+            }
+            if (comClass_ == QiewerComClass::ExportImageDropTarget) {
+                auto* target = new QiewerFormatConversionDropTarget(
+                    ShellSelectionLaunchMode::ExportImage);
                 const HRESULT result = target->QueryInterface(iid, object);
                 target->Release();
                 return result;
@@ -3146,6 +3171,8 @@ extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID clsid, REFIID iid, 
             comClass = QiewerComClass::CompareDropTarget;
         } else if (clsid == kFormatConversionDropClsid) {
             comClass = QiewerComClass::FormatConversionDropTarget;
+        } else if (clsid == kExportImageDropClsid) {
+            comClass = QiewerComClass::ExportImageDropTarget;
         } else {
             return CLASS_E_CLASSNOTAVAILABLE;
         }

@@ -33,6 +33,10 @@ bool IsAiExtension(std::wstring_view path) {
     return HasImageFeature(path, qiewer::preview::FormatFeature::Ai);
 }
 
+bool IsAutoExportImageExtension(std::wstring_view path) {
+    return IsPsdExtension(path) || IsAiExtension(path) || IsRawExtension(path);
+}
+
 bool IsJpegFamilyExtension(std::wstring_view path) {
     return HasImageFeature(path, qiewer::preview::FormatFeature::JpegFamily);
 }

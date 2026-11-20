@@ -67,11 +67,15 @@ ProgID switch are independent. Disable this preview when returning to formal
 installation acceptance, because the HKCU override otherwise continues to win
 over a later installation's HKLM conversion verb.
 
-The same preview plan includes the installer's PSD/PSB `导出图片` verbs, routed
-to `--export-psd` through the independent host. It derives the PSD/PSB Shell
-verb order from the installer: canonical Open/Edit, followed by adjacent
-`QiewerOpen` and `QiewerExportImage`. Neither Qiewer verb is pinned to the menu
-top or bottom. Open commands and selection transports retain their owners.
+The same preview plan includes the installer's PSD/PSB, AI, and RAW `导出图片`
+verbs (derived from the installer, whose RAW participation derives from
+`FormatFeature::Raw` in `format_catalogue.h`), routed to `--export-image`
+through the explicit DEV Export Image Drop Host COM class. It derives the
+PSD/PSB Shell verb order from the installer: canonical Open/Edit, followed by
+adjacent `QiewerOpen` and `QiewerExportImage`. Neither Qiewer verb is pinned to
+the menu top or bottom. Open commands and selection transports retain their
+owners. `--export-psd` remains a compatibility alias in `Qiewer.exe`
+forwarding to the same `AutoExportImage` intent.
 Older conversion-only, conversion-plus-export and superseded Position backups
 are still validated against their exact original plans before Disable; Disable then
 Enable (with the required system-integration confirmation) installs the expanded
@@ -84,13 +88,14 @@ copied into the output directory before any export):
 python tools/test_batch_conversion_gui.py --psd-export build/Qiewer.exe out/psd-export-check <real.psd> <real.psb>
 ```
 
-This bounded manual test exercises both PSD versions, actual alpha routing,
-full-size RGB export, numbered collisions, retained sources and comparison with
-the viewer decoder's lossless RGB output. Its tiny generated alpha fixtures
-complement the supplied real files. The independent Shell host test also accepts
-a PSD/PSB source to exercise CF_HDROP through either the built DLL or the DEV
-LocalServer host without registration. These tests do not establish installed
-Explorer visual acceptance.
+This bounded test exercises `--export-image` and legacy `--export-psd`
+forwarding, actual alpha routing, full-size RGB/CMYK/ICC/16->8 export,
+multi-artboard AI & non-thumbnail failure paths, RAW full-decode failure
+non-fallback, numbered collisions, retained sources, and comparison with the
+viewer decoder's RGB output. The independent Shell host test also accepts
+PSD/PSB/AI/RAW sources to exercise CF_HDROP through either the built DLL or the
+DEV LocalServer host without registration. These tests do not establish
+installed Explorer visual acceptance.
 
 Real preview operations run the same registration script in a local
 Windows-created, unelevated 64-bit process. The desktop transport owns no

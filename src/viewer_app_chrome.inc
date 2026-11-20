@@ -28,7 +28,12 @@
     }
 
 // PR01_MOVED: CloseContextPopup
-    void CloseContextPopup(bool preserveGestureSelection = false) {
+    void CloseContextPopup(
+        bool preserveGestureSelection = false,
+        bool preservePendingContextExport = false) {
+        if (!preservePendingContextExport) {
+            pendingContextExport_ = {};
+        }
         HWND popup = contextPopupWindow_;
         const bool wasGestureLoopPopup = contextPopupGestureLoopMode_;
         if (contextPopupOperationMode_) {

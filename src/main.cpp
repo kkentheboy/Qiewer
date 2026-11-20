@@ -124,6 +124,7 @@
 #include "ai_element_edit.h"
 #include "ai_document_source.h"
 #include "ai_native_pdf_bridge.h"
+#include "ai_element_document.h"
 
 #include <qiewer_preview/asset_loaders.h>
 #include <dwmapi.h>
@@ -644,6 +645,7 @@ constexpr UINT kContextFlipHorizontal = 1110;
 constexpr UINT kContextFlipVertical = 1111;
 constexpr UINT kContextCopyImage = 1112;
 constexpr UINT kContextCopyOriginalFile = 1118;
+constexpr UINT kContextExportImage = 1119;
 constexpr UINT kContextOcr = 1113;
 constexpr UINT kContextAnimationPlayPause = 1820;
 constexpr UINT kContextAnimationPrevFrame = 1821;
@@ -659,6 +661,7 @@ constexpr UINT kThumbnailCustomFilterEdit = 1844;
 constexpr UINT kThumbnailContextCompareSelection = 1841;
 constexpr UINT kThumbnailContextPinFolder = 1842;
 constexpr UINT kThumbnailContextUnpinFolder = 1843;
+constexpr UINT kThumbnailContextExportImage = 1845;
 constexpr UINT kOperationInvert = 1120;
 constexpr UINT kOperationChroma = 1121;
 constexpr UINT kOperationCompare = 1122;
@@ -688,6 +691,7 @@ constexpr UINT kCompareCurtainVertical = 1155;
 constexpr UINT kCompareCurtainHorizontal = 1156;
 constexpr UINT kCompareCurtainExit = 1157;
 constexpr UINT kCompareExcludePane = 1158;
+constexpr UINT kCompareExportPaneImage = 1159;
 constexpr UINT kMessageReloadBitmap = WM_APP + 1;
 constexpr UINT kMessageAsyncImageReady = WM_APP + 2;
 constexpr UINT kMessagePrefetchReady = WM_APP + 3;
@@ -2572,8 +2576,6 @@ CompareFileDispatchResult DispatchCompareFilesToExistingSession(
     struct Candidate {
         HWND hwnd = nullptr;
         ULONGLONG activeTick = 0u;
-        bool compareMaster = false;
-        bool normalHost = false;
     };
     std::vector<Candidate> candidates;
     EnumWindows([](HWND candidate, LPARAM raw) -> BOOL {
@@ -2585,34 +2587,18 @@ CompareFileDispatchResult DispatchCompareFilesToExistingSession(
         const ULONG_PTR protocol = reinterpret_cast<ULONG_PTR>(
             GetPropW(candidate, kCompareProtocolPropertyName));
         if (protocol != static_cast<ULONG_PTR>(kCompareIpcVersion)) return TRUE;
+        // Explorer Compare only joins an existing Compare session; normal
+        // browsing windows stay independent so the first selected file owns Original.
+        if (GetPropW(candidate, kCompareMasterPropertyName) == nullptr) return TRUE;
         Candidate item{};
         item.hwnd = candidate;
         item.activeTick = static_cast<ULONGLONG>(reinterpret_cast<ULONG_PTR>(
             GetPropW(candidate, kCompareActiveTickPropertyName)));
-        item.compareMaster = GetPropW(candidate, kCompareMasterPropertyName) != nullptr;
-        item.normalHost = GetPropW(candidate, kCompareNormalHostPropertyName) != nullptr;
         output->push_back(item);
         return TRUE;
     }, reinterpret_cast<LPARAM>(&candidates));
     if (candidates.empty()) return CompareFileDispatchResult::NoMaster;
-    const bool hasCompareMaster = std::any_of(candidates.begin(), candidates.end(), [](const Candidate& candidate) {
-        return candidate.compareMaster;
-    });
-    if (hasCompareMaster) {
-        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const Candidate& candidate) {
-            return !candidate.compareMaster;
-        }), candidates.end());
-    } else {
-        // A normal window is reusable only when it actually owns a file-backed
-        // browsing source. This avoids routing Explorer Compare into an empty
-        // startup window, while still letting a normal viewer become the master.
-        candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const Candidate& candidate) {
-            return !candidate.normalHost;
-        }), candidates.end());
-        if (candidates.empty()) return CompareFileDispatchResult::NoMaster;
-    }
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& left, const Candidate& right) {
-        if (left.compareMaster != right.compareMaster) return left.compareMaster;
         if (left.activeTick != right.activeTick) return left.activeTick > right.activeTick;
         return reinterpret_cast<UINT_PTR>(left.hwnd) < reinterpret_cast<UINT_PTR>(right.hwnd);
     });
@@ -2843,6 +2829,10 @@ bool IsAiExtension(const std::wstring& path) {
     return fasticc::IsAiExtension(path);
 }
 
+bool IsAutoExportImageExtension(const std::wstring& path) {
+    return fasticc::IsAutoExportImageExtension(path);
+}
+
 bool IsConservativelyMonochromeBgra(const std::vector<BYTE>& pixels) {
     if (pixels.size() < 4u) return false;
     const std::size_t pixelCount = pixels.size() / 4u;
@@ -3034,6 +3024,11 @@ bool IccProfileIsRgb(const std::vector<BYTE>& bytes) {
 
 bool IccProfileIsCmyk(const std::vector<BYTE>& bytes) {
     return fasticc::IsIccProfileCmyk(bytes);
+}
+
+bool IccProfileIsGray(const std::vector<BYTE>& bytes) {
+    return ValidateIccProfile(bytes) && bytes.size() >= 20u &&
+        std::memcmp(bytes.data() + 16u, "GRAY", 4u) == 0;
 }
 
 bool ReadBinaryFile(const std::wstring& path, std::vector<BYTE>& output) {
@@ -4192,6 +4187,68 @@ HRESULT ConvertEmbeddedIccCmykToSrgb(
     }
     SafeRelease(srgb);
     return hr;
+}
+
+HRESULT ConvertEmbeddedIccGrayToSrgb(
+    IWICImagingFactory* factory,
+    UINT width,
+    UINT height,
+    const std::vector<BYTE>& bgraPixels,
+    const std::vector<BYTE>& alphaPlane,
+    const std::vector<BYTE>& iccProfile,
+    std::vector<BYTE>& srgbPixels,
+    const std::function<bool()>& shouldCancel = {}) {
+    fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::Icc);
+    ScopedIccCpuMeasurement cpuMeasurement;
+    srgbPixels.clear();
+    const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(width) * height;
+    if (!factory || width == 0u || height == 0u ||
+        iccProfile.empty() || !IccProfileIsGray(iccProfile) ||
+        pixelCount64 > SIZE_MAX / 4u || pixelCount64 > UINT_MAX ||
+        bgraPixels.size() < static_cast<std::size_t>(pixelCount64) * 4u) {
+        return E_INVALIDARG;
+    }
+    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    const std::size_t pixelCount = static_cast<std::size_t>(pixelCount64);
+    std::vector<BYTE> grayPlane;
+    try {
+        grayPlane.resize(pixelCount);
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    for (std::size_t i = 0u; i < pixelCount; ++i) {
+        if ((i & 0xFFFFu) == 0u && shouldCancel && shouldCancel()) {
+            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
+        grayPlane[i] = bgraPixels[i * 4u];
+    }
+    IWICColorContext* sourceContext = nullptr;
+    IWICColorContext* destination = nullptr;
+    IWICBitmap* sourceBitmap = nullptr;
+    HRESULT hr = CreateValidatedIccContextFromBytes(factory, iccProfile, &sourceContext);
+    if (SUCCEEDED(hr)) hr = AcquireWorkerSrgbContext(factory, &destination);
+    if (SUCCEEDED(hr)) {
+        hr = factory->CreateBitmapFromMemory(
+            width, height, GUID_WICPixelFormat8bppGray,
+            width, static_cast<UINT>(pixelCount),
+            grayPlane.data(), &sourceBitmap);
+    }
+    if (SUCCEEDED(hr)) {
+        hr = ConvertColorContextParallel(
+            factory, sourceBitmap, sourceContext, destination,
+            GUID_WICPixelFormat32bppPBGRA, width, height, srgbPixels, shouldCancel);
+    }
+    SafeRelease(sourceBitmap);
+    SafeRelease(destination);
+    SafeRelease(sourceContext);
+    if (FAILED(hr)) {
+        srgbPixels.clear();
+        return hr;
+    }
+    if (!alphaPlane.empty() && alphaPlane.size() >= pixelCount) {
+        fasticc::ApplyAlphaPlaneToPbgra(alphaPlane, srgbPixels);
+    }
+    return S_OK;
 }
 
 HRESULT ConvertCmykToSrgbFallback(
@@ -5700,6 +5757,77 @@ bool ReadPsdDimensions(const std::wstring& path, UINT& width, UINT& height) {
         std::vector<BYTE>(std::begin(header), std::end(header)), width, height);
 }
 
+enum class BatchNativeColorModel : std::uint8_t {
+    Unsupported,
+    Gray,
+    Rgb,
+    Cmyk,
+};
+
+struct BatchNativeColorInput {
+    UINT width = 0u;
+    UINT height = 0u;
+    UINT bytesPerPixel = 0u;
+    WICPixelFormatGUID pixelFormat{};
+    BatchNativeColorModel model = BatchNativeColorModel::Unsupported;
+    bool hasAlpha = false;
+    bool meaningfulAlpha = false;
+    std::vector<BYTE> pixels;
+    std::vector<BYTE> iccProfile;
+};
+
+BatchNativeColorModel BatchColorModelForPixelFormat(
+    const WICPixelFormatGUID& format) noexcept {
+    if (format == GUID_WICPixelFormatBlackWhite || format == GUID_WICPixelFormat2bppGray ||
+        format == GUID_WICPixelFormat4bppGray || format == GUID_WICPixelFormat8bppGray ||
+        format == GUID_WICPixelFormat16bppGray) {
+        return BatchNativeColorModel::Gray;
+    }
+    if (IsWicCmykPixelFormat(format)) return BatchNativeColorModel::Cmyk;
+    if (format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat32bppBGR ||
+        format == GUID_WICPixelFormat32bppBGRA || format == GUID_WICPixelFormat32bppPBGRA ||
+        format == GUID_WICPixelFormat48bppRGB || format == GUID_WICPixelFormat64bppRGBA ||
+        format == GUID_WICPixelFormat64bppPRGBA ||
+        format == GUID_WICPixelFormat1bppIndexed || format == GUID_WICPixelFormat2bppIndexed ||
+        format == GUID_WICPixelFormat4bppIndexed || format == GUID_WICPixelFormat8bppIndexed) {
+        return BatchNativeColorModel::Rgb;
+    }
+    return BatchNativeColorModel::Unsupported;
+}
+
+BatchNativeColorModel BatchColorModelForIcc(
+    const std::vector<BYTE>& profile) noexcept {
+    if (!ValidateIccProfile(profile) || profile.size() < 20u)
+        return BatchNativeColorModel::Unsupported;
+    if (std::memcmp(profile.data() + 16u, "GRAY", 4u) == 0)
+        return BatchNativeColorModel::Gray;
+    if (std::memcmp(profile.data() + 16u, "RGB ", 4u) == 0)
+        return BatchNativeColorModel::Rgb;
+    if (std::memcmp(profile.data() + 16u, "CMYK", 4u) == 0)
+        return BatchNativeColorModel::Cmyk;
+    return BatchNativeColorModel::Unsupported;
+}
+
+bool BatchNativeFormatSupportedByTarget(
+    const GUID& container,
+    BatchNativeColorModel model,
+    bool meaningfulAlpha) noexcept {
+    if (IsEqualGUID(container, GUID_ContainerFormatJpeg)) {
+        return model == BatchNativeColorModel::Rgb || (!meaningfulAlpha &&
+            (model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Cmyk));
+    }
+    if (IsEqualGUID(container, GUID_ContainerFormatPng)) {
+        return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb;
+    }
+    if (IsEqualGUID(container, GUID_ContainerFormatTiff)) {
+        return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb ||
+            model == BatchNativeColorModel::Cmyk;
+    }
+    // BMP does not have the established embedded-profile path used by the
+    // color-aware JPEG, PNG and TIFF encoders.
+    return false;
+}
+
 HRESULT DecodePsdComposite(
     IWICImagingFactory* factory,
     const std::wstring& path,
@@ -5710,8 +5838,11 @@ HRESULT DecodePsdComposite(
     const std::function<bool()>& shouldCancel = {},
     UINT fitViewportWidth = 0u,
     UINT fitViewportHeight = 0u,
-    bool cmykProof = false) {
+    bool cmykProof = false,
+    BatchNativeColorInput* nativeColorOutput = nullptr,
+    bool skipSrgbWhenNativeReady = false) {
     output.reset();
+    if (nativeColorOutput) *nativeColorOutput = BatchNativeColorInput{};
     std::ifstream stream(std::filesystem::path(path), std::ios::binary);
     if (!stream) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 
@@ -5778,6 +5909,8 @@ HRESULT DecodePsdComposite(
     if (resourcesStart == std::streampos(-1) || resourcesLength > 512u * 1024u * 1024u) return WINCODEC_ERR_BADIMAGE;
     const std::streampos resourcesEnd = resourcesStart + static_cast<std::streamoff>(resourcesLength);
     std::vector<BYTE> embeddedIcc;
+    bool hasFirstAlphaId = false;
+    uint32_t firstAlphaId = 0u;
     for (;;) {
         const std::streampos resourcePos = stream.tellg();
         if (!stream || resourcePos == std::streampos(-1) ||
@@ -5801,6 +5934,10 @@ HRESULT DecodePsdComposite(
             try { embeddedIcc.resize(dataSize); }
             catch (...) { return E_OUTOFMEMORY; }
             if (!readExact(embeddedIcc.data(), embeddedIcc.size())) return WINCODEC_ERR_BADIMAGE;
+        } else if (resourceId == 1053u && dataSize >= 4u) {
+            if (!readU32(firstAlphaId)) return WINCODEC_ERR_BADIMAGE;
+            hasFirstAlphaId = true;
+            if (dataSize > 4u && !skipBytes(static_cast<uint64_t>(dataSize) - 4u)) break;
         } else if (!skipBytes(dataSize)) {
             break;
         }
@@ -5810,6 +5947,7 @@ HRESULT DecodePsdComposite(
     stream.seekg(resourcesEnd, std::ios::beg);
     if (!stream) return WINCODEC_ERR_BADIMAGE;
 
+    const UINT alphaChannel = colorMode == 4u ? 4u : (colorMode == 3u ? 3u : 1u);
     uint64_t layerMaskLength = 0u;
     if (version == 1u) {
         uint32_t length32 = 0u;
@@ -5818,7 +5956,151 @@ HRESULT DecodePsdComposite(
     } else if (!readU64(layerMaskLength)) {
         return WINCODEC_ERR_BADIMAGE;
     }
-    if (!skipBytes(layerMaskLength)) return WINCODEC_ERR_BADIMAGE;
+    if (layerMaskLength > static_cast<uint64_t>((std::numeric_limits<std::streamoff>::max)())) {
+        return WINCODEC_ERR_BADIMAGE;
+    }
+    const std::streampos layerMaskStart = stream.tellg();
+    if (layerMaskStart == std::streampos(-1)) return WINCODEC_ERR_BADIMAGE;
+    const std::streampos layerMaskEnd = layerMaskStart + static_cast<std::streamoff>(layerMaskLength);
+
+    // Per Adobe PSD/PSB specification, channel alphaChannel is merged composite
+    // transparency ONLY when:
+    //  - layerCount < 0 (or Lr16/Lr32 count < 0 / Mtrn/Mt16/Mt32 merged-transparency block), or
+    //  - flattened image (layerMaskLength == 0) whose first alpha identifier (1053) is 0 (or absent).
+    // Extra user alpha channels (saved selections, spot channels) must not be treated as alpha.
+    bool compositeHasTransparencyChannel = false;
+    if (channels > alphaChannel) {
+        if (layerMaskLength == 0u) {
+            compositeHasTransparencyChannel = !hasFirstAlphaId || firstAlphaId == 0u;
+        } else {
+            const uint64_t layerInfoFieldBytes = version == 1u ? 4u : 8u;
+            uint64_t layerInfoLength = 0u;
+            bool layerHeaderOk = layerMaskLength >= layerInfoFieldBytes;
+            if (layerHeaderOk) {
+                if (version == 1u) {
+                    uint32_t length32 = 0u;
+                    layerHeaderOk = readU32(length32);
+                    layerInfoLength = length32;
+                } else {
+                    layerHeaderOk = readU64(layerInfoLength);
+                }
+            }
+            const std::streampos layerInfoStart = stream.tellg();
+            if (layerHeaderOk && layerInfoStart != std::streampos(-1) &&
+                layerInfoLength <= layerMaskLength - layerInfoFieldBytes) {
+                if (layerInfoLength >= 2u) {
+                    uint16_t rawLayerCount = 0u;
+                    if (readU16(rawLayerCount) && static_cast<int16_t>(rawLayerCount) < 0) {
+                        compositeHasTransparencyChannel = true;
+                    }
+                }
+                if (!compositeHasTransparencyChannel) {
+                    const std::streampos layerInfoEnd =
+                        layerInfoStart + static_cast<std::streamoff>(layerInfoLength);
+                    stream.clear();
+                    stream.seekg(layerInfoEnd, std::ios::beg);
+                    const std::streampos afterLayerInfo = stream.tellg();
+                    if (stream && afterLayerInfo != std::streampos(-1) &&
+                        afterLayerInfo + std::streamoff(4) <= layerMaskEnd) {
+                        uint32_t globalLayerMaskLength = 0u;
+                        if (readU32(globalLayerMaskLength) &&
+                            static_cast<uint64_t>(globalLayerMaskLength) <=
+                                static_cast<uint64_t>(layerMaskEnd - stream.tellg()) &&
+                            skipBytes(globalLayerMaskLength)) {
+                            const auto isPsb64BitKey = [](const BYTE key[4]) noexcept {
+                                static constexpr const char* kKeys[] = {
+                                    "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32",
+                                    "Mtrn", "Alph", "FMsk", "lnk2", "lnk3", "FEid",
+                                    "FXid", "PxSD", "cinf", "lnkE", "pths"
+                                };
+                                for (const char* candidate : kKeys) {
+                                    if (std::memcmp(key, candidate, 4u) == 0) return true;
+                                }
+                                return false;
+                            };
+                            while (stream) {
+                                const std::streampos blockPos = stream.tellg();
+                                if (blockPos == std::streampos(-1) ||
+                                    blockPos + std::streamoff(12) > layerMaskEnd) {
+                                    break;
+                                }
+                                BYTE sig[4]{};
+                                BYTE key[4]{};
+                                if (!readExact(sig, 4u) || !readExact(key, 4u)) break;
+                                if (std::memcmp(sig, "8BIM", 4u) != 0 &&
+                                    std::memcmp(sig, "8B64", 4u) != 0) {
+                                    break;
+                                }
+                                const bool use64 = version == 2u && isPsb64BitKey(key);
+                                const uint64_t lenFieldBytes = use64 ? 8u : 4u;
+                                const uint64_t remainingAfterKey =
+                                    static_cast<uint64_t>(layerMaskEnd - stream.tellg());
+                                if (remainingAfterKey < lenFieldBytes) break;
+                                uint64_t blockLen = 0u;
+                                if (use64) {
+                                    if (!readU64(blockLen)) break;
+                                } else {
+                                    uint32_t len32 = 0u;
+                                    if (!readU32(len32)) break;
+                                    blockLen = len32;
+                                }
+                                const std::streampos blockDataStart = stream.tellg();
+                                if (blockDataStart == std::streampos(-1)) break;
+                                const uint64_t remainingData =
+                                    static_cast<uint64_t>(layerMaskEnd - blockDataStart);
+                                if (blockLen > remainingData) break;
+                                if (std::memcmp(key, "Mtrn", 4u) == 0 ||
+                                    std::memcmp(key, "Mt16", 4u) == 0 ||
+                                    std::memcmp(key, "Mt32", 4u) == 0) {
+                                    compositeHasTransparencyChannel = true;
+                                    break;
+                                }
+                                if ((std::memcmp(key, "Lr16", 4u) == 0 ||
+                                     std::memcmp(key, "Lr32", 4u) == 0) &&
+                                    blockLen >= 2u) {
+                                    uint16_t rawLrCount = 0u;
+                                    if (readU16(rawLrCount) &&
+                                        static_cast<int16_t>(rawLrCount) < 0) {
+                                        compositeHasTransparencyChannel = true;
+                                        break;
+                                    }
+                                }
+                                const uint64_t pad4 = (4u - (blockLen % 4u)) % 4u;
+                                uint64_t step = blockLen;
+                                if (blockLen <= remainingData - pad4) step = blockLen + pad4;
+                                else if ((blockLen & 1u) != 0u && blockLen < remainingData) {
+                                    step = blockLen + 1u;
+                                }
+                                std::streampos nextPos =
+                                    blockDataStart + static_cast<std::streamoff>(step);
+                                stream.clear();
+                                stream.seekg(nextPos, std::ios::beg);
+                                if (pad4 != (blockLen & 1u) &&
+                                    nextPos + std::streamoff(12) <= layerMaskEnd) {
+                                    BYTE peekSig[4]{};
+                                    const bool validNext = readExact(peekSig, 4u) &&
+                                        (std::memcmp(peekSig, "8BIM", 4u) == 0 ||
+                                         std::memcmp(peekSig, "8B64", 4u) == 0);
+                                    if (!validNext) {
+                                        const uint64_t pad2 = blockLen & 1u;
+                                        nextPos = blockDataStart +
+                                            static_cast<std::streamoff>(blockLen + pad2);
+                                    }
+                                    stream.clear();
+                                    stream.seekg(nextPos, std::ios::beg);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            stream.clear();
+            stream.seekg(layerMaskEnd, std::ios::beg);
+            if (!stream) return WINCODEC_ERR_BADIMAGE;
+        }
+    } else if (!skipBytes(layerMaskLength)) {
+        return WINCODEC_ERR_BADIMAGE;
+    }
 
     uint16_t compression = 0u;
     if (!readU16(compression) || compression > 3u) {
@@ -5864,8 +6146,7 @@ HRESULT DecodePsdComposite(
         for (size_t i = 0; i < targetPixels; ++i) outputPixels[i * 4u + 3u] = 255u;
     }
     std::vector<BYTE> separateAlpha;
-    const UINT alphaChannel = colorMode == 4u ? 4u : (colorMode == 3u ? 3u : 1u);
-    if (channels > alphaChannel) separateAlpha.assign(targetPixels, 255u);
+    if (compositeHasTransparencyChannel) separateAlpha.assign(targetPixels, 255u);
 
     // Bilinear source-coordinate maps. PSD stores composite channels in planar
     // order. Rows that cannot contribute to the target proxy are skipped using
@@ -5929,7 +6210,8 @@ HRESULT DecodePsdComposite(
         }
     };
 
-    for (UINT channel = 0u; channel < channels; ++channel) {
+    const UINT decodeChannels = compositeHasTransparencyChannel ? (alphaChannel + 1u) : alphaChannel;
+    for (UINT channel = 0u; channel < decodeChannels; ++channel) {
         std::fill(accumulated.begin(), accumulated.end(), 0u);
         for (UINT y = 0u; y < height; ++y) {
             // PSD composite work shares the raster foreground lane. Check every row so
@@ -6006,6 +6288,92 @@ HRESULT DecodePsdComposite(
         if (SUCCEEDED(hr)) output = std::move(proof);
         return hr;
     }
+    if (nativeColorOutput && maximumEdge == 0u && targetWidth == width && targetHeight == height) {
+        bool meaningfulAlpha = false;
+        if (colorMode == 4u) {
+            meaningfulAlpha = std::any_of(separateAlpha.begin(), separateAlpha.end(),
+                [](BYTE alpha) { return alpha < 255u; });
+        } else {
+            for (size_t i = 0; i < targetPixels; ++i) {
+                if (outputPixels[i * 4u + 3u] < 255u) {
+                    meaningfulAlpha = true;
+                    break;
+                }
+            }
+        }
+        const bool hasIcc = !embeddedIcc.empty();
+        const BatchNativeColorModel iccModel = hasIcc
+            ? BatchColorModelForIcc(embeddedIcc) : BatchNativeColorModel::Unsupported;
+        try {
+            if (colorMode == 4u) {
+                if (!meaningfulAlpha && (!hasIcc || iccModel == BatchNativeColorModel::Cmyk)) {
+                    nativeColorOutput->width = targetWidth;
+                    nativeColorOutput->height = targetHeight;
+                    nativeColorOutput->model = BatchNativeColorModel::Cmyk;
+                    nativeColorOutput->pixelFormat = GUID_WICPixelFormat32bppCMYK;
+                    nativeColorOutput->bytesPerPixel = 4u;
+                    nativeColorOutput->hasAlpha = false;
+                    nativeColorOutput->meaningfulAlpha = false;
+                    if (skipSrgbWhenNativeReady) {
+                        nativeColorOutput->pixels = std::move(cmykPixels);
+                        nativeColorOutput->iccProfile = std::move(embeddedIcc);
+                    } else {
+                        nativeColorOutput->pixels = cmykPixels;
+                        nativeColorOutput->iccProfile = embeddedIcc;
+                    }
+                }
+            } else if (colorMode == 3u) {
+                if (hasIcc && iccModel == BatchNativeColorModel::Rgb) {
+                    nativeColorOutput->width = targetWidth;
+                    nativeColorOutput->height = targetHeight;
+                    nativeColorOutput->model = BatchNativeColorModel::Rgb;
+                    nativeColorOutput->hasAlpha = meaningfulAlpha;
+                    nativeColorOutput->meaningfulAlpha = meaningfulAlpha;
+                    nativeColorOutput->bytesPerPixel = meaningfulAlpha ? 4u : 3u;
+                    nativeColorOutput->pixelFormat = meaningfulAlpha
+                        ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+                    nativeColorOutput->iccProfile = skipSrgbWhenNativeReady
+                        ? std::move(embeddedIcc) : embeddedIcc;
+                    if (meaningfulAlpha) {
+                        nativeColorOutput->pixels = skipSrgbWhenNativeReady
+                            ? std::move(outputPixels) : outputPixels;
+                    } else {
+                        nativeColorOutput->pixels.resize(targetPixels * 3u);
+                        for (size_t i = 0; i < targetPixels; ++i) {
+                            nativeColorOutput->pixels[i * 3u + 0u] = outputPixels[i * 4u + 0u];
+                            nativeColorOutput->pixels[i * 3u + 1u] = outputPixels[i * 4u + 1u];
+                            nativeColorOutput->pixels[i * 3u + 2u] = outputPixels[i * 4u + 2u];
+                        }
+                    }
+                }
+            } else if (colorMode == 1u) {
+                if (!meaningfulAlpha && (!hasIcc || iccModel == BatchNativeColorModel::Gray)) {
+                    nativeColorOutput->width = targetWidth;
+                    nativeColorOutput->height = targetHeight;
+                    nativeColorOutput->model = BatchNativeColorModel::Gray;
+                    nativeColorOutput->pixelFormat = GUID_WICPixelFormat8bppGray;
+                    nativeColorOutput->bytesPerPixel = 1u;
+                    nativeColorOutput->hasAlpha = false;
+                    nativeColorOutput->meaningfulAlpha = false;
+                    nativeColorOutput->iccProfile = skipSrgbWhenNativeReady
+                        ? std::move(embeddedIcc) : embeddedIcc;
+                    nativeColorOutput->pixels.resize(targetPixels);
+                    for (size_t i = 0; i < targetPixels; ++i) {
+                        nativeColorOutput->pixels[i] = outputPixels[i * 4u + 0u];
+                    }
+                }
+            }
+        } catch (...) {
+            *nativeColorOutput = BatchNativeColorInput{};
+        }
+        if (skipSrgbWhenNativeReady && nativeColorOutput->width > 0u &&
+            nativeColorOutput->height > 0u && !nativeColorOutput->pixels.empty()) {
+            ReleaseVectorStorage(outputPixels);
+            ReleaseVectorStorage(cmykPixels);
+            ReleaseVectorStorage(separateAlpha);
+            return S_OK;
+        }
+    }
     if (!embeddedIcc.empty() && colorMode == 3u) {
         const HRESULT iccHr = ConvertEmbeddedIccBgraToSrgb(
             factory, targetWidth, targetHeight, outputPixels, embeddedIcc,
@@ -6016,6 +6384,13 @@ HRESULT DecodePsdComposite(
     } else if (!embeddedIcc.empty() && colorMode == 4u) {
         const HRESULT iccHr = ConvertEmbeddedIccCmykToSrgb(
             factory, targetWidth, targetHeight, cmykPixels, separateAlpha,
+            embeddedIcc, srgbPixels, shouldCancel);
+        if (iccHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return iccHr;
+        usedDocumentIcc = SUCCEEDED(iccHr) && !srgbPixels.empty();
+        ignoredDocumentIcc = !usedDocumentIcc;
+    } else if (!embeddedIcc.empty() && colorMode == 1u) {
+        const HRESULT iccHr = ConvertEmbeddedIccGrayToSrgb(
+            factory, targetWidth, targetHeight, outputPixels, separateAlpha,
             embeddedIcc, srgbPixels, shouldCancel);
         if (iccHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return iccHr;
         usedDocumentIcc = SUCCEEDED(iccHr) && !srgbPixels.empty();
@@ -6928,6 +7303,155 @@ HRESULT DecodeNativeAiVectorThumbnail(
     return S_OK;
 }
 
+HRESULT ForEachAiArtboardForImageOutput(
+    const std::wstring& aiPath,
+    const std::function<bool()>& shouldCancel,
+    const std::function<HRESULT(std::uint32_t pageIndex, std::uint32_t pageCount,
+        std::shared_ptr<DecodedImage>&& pageImage, unsigned int pageDpi)>& onPage,
+    std::wstring& outError) {
+    outError.clear();
+    if (!onPage) return E_INVALIDARG;
+    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    std::wstring openError;
+    auto document = qiewer::aiedit::detail::AiElementDocument::Open(aiPath, openError, false);
+    if (!document) {
+        outError = openError.empty() ? L"无法解析 Illustrator 矢量文件，未导出缩略图。" : openError;
+        return WINCODEC_ERR_BADIMAGE;
+    }
+
+    const auto& pages = document->Snapshot().pages;
+    if (pages.empty()) {
+        outError = L"AI 文档不包含任何有效画板。";
+        return WINCODEC_ERR_BADIMAGE;
+    }
+
+    constexpr std::uint32_t kAiAutoExportDpi = 144u;
+    constexpr std::uint32_t kAiAutoExportMaxEdge = 12288u;
+    constexpr std::uint64_t kAiAutoExportPixelBudget = 64ull * 1024ull * 1024ull;
+    const std::uint32_t pageCount = static_cast<std::uint32_t>(pages.size());
+
+    for (std::uint32_t pageIndex = 0u; pageIndex < pageCount; ++pageIndex) {
+        if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        const auto& page = pages[pageIndex];
+        const qiewer::aiedit::AiRectF bounds = page.artboardBounds.Valid()
+            ? page.artboardBounds
+            : qiewer::aiedit::AiRectF{0.0f, 0.0f, page.widthPoints, page.heightPoints};
+        if (!bounds.Valid()) {
+            outError = L"AI 画板边界无效，无法完整渲染。";
+            return WINCODEC_ERR_BADIMAGE;
+        }
+        const double widthPt = static_cast<double>(bounds.right - bounds.left);
+        const double heightPt = static_cast<double>(bounds.top - bounds.bottom);
+        const double longestPt = std::max(widthPt, heightPt);
+        if (!(widthPt > 0.0) || !(heightPt > 0.0) || !std::isfinite(longestPt)) {
+            outError = L"AI 画板尺寸无效。";
+            return WINCODEC_ERR_BADIMAGE;
+        }
+        double scale = static_cast<double>(kAiAutoExportDpi) / 72.0;
+        if (longestPt * scale > static_cast<double>(kAiAutoExportMaxEdge)) {
+            scale = static_cast<double>(kAiAutoExportMaxEdge) / longestPt;
+        }
+        const double pixelArea = (widthPt * scale) * (heightPt * scale);
+        if (pixelArea > static_cast<double>(kAiAutoExportPixelBudget)) {
+            scale *= std::sqrt(static_cast<double>(kAiAutoExportPixelBudget) / pixelArea);
+        }
+        const UINT pixelWidth = std::max<UINT>(1u, static_cast<UINT>(std::lround(widthPt * scale)));
+        const UINT pixelHeight = std::max<UINT>(1u, static_cast<UINT>(std::lround(heightPt * scale)));
+        if (pixelWidth > static_cast<UINT>(INT_MAX) || pixelHeight > static_cast<UINT>(INT_MAX)) {
+            outError = L"AI 渲染尺寸超出上限。";
+            return E_OUTOFMEMORY;
+        }
+        const unsigned int pageDpi = static_cast<unsigned int>(
+            std::max<long>(1L, std::lround(scale * 72.0)));
+
+        qiewer::aiedit::AiBitmap bitmap;
+        std::wstring renderError;
+        if (!document->RenderArtboardForExport(
+                pageIndex, bounds, pixelWidth, pixelHeight, true, bitmap, renderError, shouldCancel)) {
+            if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            outError = renderError.empty() ? L"AI 画板完整渲染失败。" : renderError;
+            return E_FAIL;
+        }
+        if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        const std::size_t expectedBytes = static_cast<std::size_t>(bitmap.width) * bitmap.height * 4u;
+        if (bitmap.Empty() || bitmap.bgra.size() != expectedBytes) {
+            outError = L"AI 画板渲染结果为空。";
+            return WINCODEC_ERR_BADIMAGE;
+        }
+
+        // Premultiply in place to avoid duplicating up to ~256 MiB per 64 MP artboard.
+        for (std::size_t i = 0; i < expectedBytes; i += 4u) {
+            const UINT a = bitmap.bgra[i + 3u];
+            if (a == 255u) continue;
+            bitmap.bgra[i + 0u] = static_cast<BYTE>((static_cast<UINT>(bitmap.bgra[i + 0u]) * a + 127u) / 255u);
+            bitmap.bgra[i + 1u] = static_cast<BYTE>((static_cast<UINT>(bitmap.bgra[i + 1u]) * a + 127u) / 255u);
+            bitmap.bgra[i + 2u] = static_cast<BYTE>((static_cast<UINT>(bitmap.bgra[i + 2u]) * a + 127u) / 255u);
+        }
+
+        auto image = std::make_shared<DecodedImage>();
+        image->width = bitmap.width;
+        image->height = bitmap.height;
+        image->sourceWidth = bitmap.width;
+        image->sourceHeight = bitmap.height;
+        image->displayProxy = false;
+        image->maximumDecodedEdge = 0u;
+        image->srgbPixels = std::move(bitmap.bgra);
+
+        const HRESULT pageHr = onPage(pageIndex, pageCount, std::move(image), pageDpi);
+        if (FAILED(pageHr)) return pageHr;
+    }
+    return S_OK;
+}
+
+HRESULT DecodeRawFullForImageOutput(
+    IWICImagingFactory* factory,
+    const std::wstring& rawPath,
+    int fullTimeoutMs,
+    const std::function<bool()>& shouldCancel,
+    std::shared_ptr<DecodedImage>& output,
+    std::wstring& outError) {
+    output.reset();
+    outError.clear();
+    if (!factory || rawPath.empty()) return E_INVALIDARG;
+    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    fasticc::RawWorkerResult fullRaw =
+        fasticc::DecodeRawFullIsolated(rawPath, std::max(15000, fullTimeoutMs), shouldCancel);
+    if (fullRaw.cancelled || (shouldCancel && shouldCancel())) {
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
+    if (fullRaw.timedOut) {
+        outError = L"RAW 完整解码超时，未降级使用嵌入缩略图。";
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    if (FAILED(fullRaw.result) || fullRaw.encodedPreview.empty() || fullRaw.usedShellFallback) {
+        outError = fullRaw.result == WINCODEC_ERR_COMPONENTNOTFOUND
+            ? L"无法完整解码此 RAW 文件（未找到可用解码组件或格式受限），未导出嵌入缩略图。"
+            : L"无法完整解码 RAW 文件，未导出嵌入缩略图。";
+        return FAILED(fullRaw.result) ? fullRaw.result : WINCODEC_ERR_BADIMAGE;
+    }
+
+    const HRESULT hr = DecodeWithWicMemory(
+        factory, fullRaw.encodedPreview, L"", true, output, 0u, false, shouldCancel);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) || (shouldCancel && shouldCancel())) {
+        output.reset();
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
+    if (FAILED(hr) || !output || output->width == 0u || output->height == 0u ||
+        output->srgbPixels.empty() || output->displayProxy) {
+        output.reset();
+        outError = L"RAW 完整像素解码失败，未生成输出文件。";
+        return FAILED(hr) ? hr : WINCODEC_ERR_BADIMAGE;
+    }
+    output->fromRawPreview = false;
+    output->displayProxy = false;
+    output->maximumDecodedEdge = 0u;
+    output->sourceWidth = output->width;
+    output->sourceHeight = output->height;
+    return S_OK;
+}
+
 HRESULT DecodeEmbeddedPreview(
     IWICImagingFactory* factory,
     const std::wstring& path,
@@ -7683,11 +8207,25 @@ std::wstring BuildUniqueEditedPath(
 class ViewerApp {
 public:
     static int RunQuickCompressionCommandLine(const std::wstring& sourcePath);
+    static bool RunAutoImageExportDialog(
+        HWND owner,
+        HINSTANCE instance,
+        const std::vector<std::wstring>& sourcePaths) {
+        return fasticc::ShowBatchConversionDialog(
+            owner,
+            instance ? instance : GetModuleHandleW(nullptr),
+            sourcePaths,
+            MakeBatchConversionCallbacks(),
+            fasticc::ImageOutputIntent::AutoExportImage);
+    }
     static int RunBatchConversionCommandLine(HINSTANCE instance, const std::vector<std::wstring>& paths,
-        bool psdAutoExport = false) {
+        fasticc::ImageOutputIntent intent = fasticc::ImageOutputIntent::ManualConvert) {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (intent == fasticc::ImageOutputIntent::AutoExportImage) {
+            return RunAutoImageExportDialog(nullptr, instance, paths) ? 0 : 1;
+        }
         return fasticc::ShowBatchConversionDialog(nullptr, instance, paths,
-            MakeBatchConversionCallbacks(), psdAutoExport) ? 0 : 1;
+            MakeBatchConversionCallbacks(), intent) ? 0 : 1;
     }
     static int RunPngCompressionWorker(
         const std::wstring& sourcePath,
@@ -8387,103 +8925,11 @@ private:
         }
         const std::wstring currentPath = FullPath(CurrentSourcePath());
         if (currentPath.empty() || !SamePath(currentPath, FullPath(startupComparePaths_.front()))) return false;
-        if (IsPreviewCoreTexturePath(currentPath)) {
-            startupCompareStarted_ = true;
-            startupComparePaths_.clear();
-            ShowToast(kPreviewCoreTextureCompareReason);
-            return false;
-        }
 
         startupCompareStarted_ = true;
-
-        // Keep a lightweight session candidate pool beyond the four visible panes.
-        // Only A/B/C/D decode immediately; spare candidates remain path-only until
-        // a visible pane is explicitly excluded.
-        std::vector<std::wstring> paths;
-        paths.reserve(std::min<std::size_t>(startupComparePaths_.size(), kCompareCandidatePoolMaximumItems));
-        bool skippedPreviewCoreTexture = false;
-        for (const std::wstring& rawPath : startupComparePaths_) {
-            if (paths.size() >= kCompareCandidatePoolMaximumItems) break;
-            const std::wstring path = FullPath(rawPath);
-            if (path.empty() || BrowseContentKindForPath(path) != BrowseContentKind::Image2D) continue;
-            if (!IsCompareRasterPath(path)) {
-                skippedPreviewCoreTexture = true;
-                continue;
-            }
-            const bool duplicate = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& existing) {
-                return SamePath(existing, path);
-            });
-            if (!duplicate) paths.push_back(path);
-        }
+        auto requested = std::move(startupComparePaths_);
         startupComparePaths_.clear();
-        if (skippedPreviewCoreTexture) {
-            ShowToast(kPreviewCoreTextureCompareReason);
-        }
-        if (paths.size() < 2u || !SamePath(currentPath, paths.front())) {
-            ShowToast(L"至少需要 2 张不同图片才能进入对比");
-            return false;
-        }
-
-        EnsureCompareControls();
-        CancelAutoCompareTransfer();
-        const D2D1_RECT_F compareEntrySourceRect = DestinationRect();
-        ClearComparePanes();
-        SetWorkspaceMode(WorkspaceMode::Compare);
-        compareSession_.ConfigureCandidatePool(paths);
-        compareSession_.SetSyncOperations(settings_.compareDefaultSync);
-        compareSession_.SetFollowNavigation(true);
-        compareSession_.SetActivePane(0);
-
-        const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
-        const FileIdentityRecord originalIdentity = displayedSourceIdentity_.valid &&
-            SamePath(displayedSourceIdentityPath_, currentPath)
-            ? displayedSourceIdentity_ : CachedFolderIdentity(currentPath);
-        compareSession_.CommitPaneSource(
-            originalIndex, decodeOriginalInCompare ? nullptr : currentImage_,
-            FileImageLoadSource(currentPath), originalIdentity);
-        if (!decodeOriginalInCompare) {
-            EnsureRenderTarget();
-            AttachCurrentCompareOriginalPresentation(originalIndex);
-            StartCompareEnterVisualAnimation(compareEntrySourceRect);
-        }
-
-
-        const std::size_t compareCount = std::min<std::size_t>(3u, paths.size() - 1u);
-        CompareLayout initialLayout = CompareLayout::TwoVertical;
-        std::array<CompareRole, 3> initialMru{CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
-        if (compareCount >= 3u) {
-            initialLayout = CompareLayout::FourGrid;
-            initialMru = {CompareRole::Compare3, CompareRole::Compare2, CompareRole::Compare1};
-        } else if (compareCount == 2u) {
-            initialLayout = CompareLayout::ThreeColumns;
-            initialMru = {CompareRole::Compare2, CompareRole::Compare1, CompareRole::Compare3};
-        }
-        compareSession_.ConfigureLayout(initialLayout, initialMru, BuildCompareLayoutRoles(initialLayout));
-        ResetCompareTransforms();
-        RefreshCompareLayoutButtonVisuals();
-
-        if (decodeOriginalInCompare) {
-            imageLoad_.SetForegroundActive(false);
-            StartCompareLoadForRole(
-                FileImageLoadSource(currentPath), CompareRole::Original, CompareLoadReason::ManualOpen);
-        }
-        for (std::size_t index = 0u; index < compareCount; ++index) {
-            const CompareRole role = static_cast<CompareRole>(index);
-            StartCompareLoadForRole(
-                FileImageLoadSource(paths[index + 1u]), role,
-                CompareLoadReason::ManualOpen);
-        }
-        compareSession_.SetActivePane(std::max(0, ComparePaneForRole(compareSession_.RoleMru()[0])));
-        const auto startupFamily = fasticc::DescribeCompareFamilyPath(currentPath);
-        const bool versionPair = std::any_of(paths.begin() + 1, paths.end(), [&](const std::wstring& candidate) {
-            return fasticc::SameCompareFamily(startupFamily, fasticc::DescribeCompareFamilyPath(candidate));
-        });
-        if (versionPair) ActivatePrefixCompareRule(currentPath);
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateVisibleComparePanes();
-        return true;
+        return EnterExplicitMultiFileCompare(requested, decodeOriginalInCompare, DestinationRect());
     }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -8502,6 +8948,28 @@ private:
         }
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
+
+    enum class AutoImageExportRequestSource : std::uint8_t {
+        NormalCanvasContextMenu,
+        ComparePaneContextMenu,
+        NormalThumbnailContextMenu,
+        CompareThumbnailContextMenu,
+        CommandLine,
+    };
+
+    struct AutoImageExportRequestContext {
+        AutoImageExportRequestSource source = AutoImageExportRequestSource::NormalCanvasContextMenu;
+        int comparePane = -1;
+        std::optional<CompareRole> compareRole;
+        std::uint64_t normalGeneration = 0u;
+    };
+
+    struct PendingContextExportTarget {
+        std::wstring path;
+        AutoImageExportRequestContext context{};
+        UINT expectedCommandId = 0u;
+        bool armed = false;
+    };
 
     struct ContextPopupItem {
         UINT id = 0u;
@@ -8677,7 +9145,9 @@ private:
                     const UINT id = contextPopupItems_[static_cast<std::size_t>(index)].id;
                     const bool preserveGestureSelection = contextPopupGestureLoopMode_ &&
                         (id == kGestureLoopOcr || id == kGestureLoopQuickRedact);
-                    CloseContextPopup(preserveGestureSelection);
+                    const bool preservePendingContextExport =
+                        id == kContextExportImage || id == kThumbnailContextExportImage;
+                    CloseContextPopup(preserveGestureSelection, preservePendingContextExport);
                     PostMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(id, 0), 0);
                 } else {
                     RECT client{};
@@ -8698,7 +9168,9 @@ private:
                     const UINT id = contextPopupItems_[static_cast<std::size_t>(contextPopupHover_)].id;
                     const bool preserveGestureSelection = contextPopupGestureLoopMode_ &&
                         (id == kGestureLoopOcr || id == kGestureLoopQuickRedact);
-                    CloseContextPopup(preserveGestureSelection);
+                    const bool preservePendingContextExport =
+                        id == kContextExportImage || id == kThumbnailContextExportImage;
+                    CloseContextPopup(preserveGestureSelection, preservePendingContextExport);
                     PostMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(id, 0), 0);
                     return 0;
                 }
@@ -9106,8 +9578,8 @@ private:
     }
 
     LRESULT WndProc(UINT message, WPARAM wParam, LPARAM lParam) {
-        for (std::size_t index = 0u; index < 4u; ++index)
-            compareSession_.SettleUpgradeDeliveryFailure(index);
+        SettleCompareUpgradeDeliveryFailures(
+            message == WM_DESTROY || message == WM_CLOSE || shuttingDown_.load(std::memory_order_acquire));
         NavigationUiTrace uiTrace(L"WndProc", navigationActiveSerial_,
             imageLoad_.CurrentGeneration(), message, wParam);
         DrainUndeliveredRecipeSaves(shuttingDown_.load(std::memory_order_acquire));
@@ -11917,6 +12389,7 @@ private:
             }
 
             case WM_CLOSE: {
+                if (batchConversionDialogActive_) return 0;
                 if (AiElementEditActive() && !qiewer::aiedit::RequestClose(aiElementEditWindow_, false)) return 0;
                 if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_, false)) return 0;
                 if (!PrepareActiveWorkspaceForWindowClose()) return 0;
@@ -13827,10 +14300,26 @@ private:
     }
 
     void StartRunningImagePanelRequest(RunningImagePanelRequestKind kind) {
-        if (shuttingDown_.load()) return;
         const bool refreshRequest = kind == RunningImagePanelRequestKind::Refresh;
+        const auto rollbackAdmission = [&]() {
+            if (refreshRequest) {
+                runningImagePanelQueryActive_ = false;
+            } else {
+                runningImagePanelActionBusy_ = false;
+                if (kind == RunningImagePanelRequestKind::CloseReconcile)
+                    runningImagePanelCloseReconcilePending_ = false;
+            }
+        };
+        if (shuttingDown_.load()) {
+            if (!refreshRequest) rollbackAdmission();
+            return;
+        }
         if (refreshRequest && runningImagePanelQueryActive_) {
             runningImagePanelRefreshPending_ = true;
+            return;
+        }
+        if (!ArmOwnerCompletionTimer()) {
+            rollbackAdmission();
             return;
         }
         const auto candidates = EnumerateRunningImagePanelCandidates();
@@ -13846,83 +14335,97 @@ private:
             ? advancedPreviewHost_.RetainedHdrPixels(selfPath, selfIdentity) : nullptr;
         const bool failPanelPost = ControlledGuiValidationMode() &&
             GetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_POST", nullptr, 0u) != 0u;
+        const bool failPanelWorker = ControlledGuiValidationMode() &&
+            GetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_WORKER", nullptr, 0u) != 0u;
         if (refreshRequest) runningImagePanelQueryActive_ = true;
         ReapAuxiliaryThreads();
         try {
-            auxiliaryThreads_.emplace_back([this, owner, kind, candidates, selfPath, selfIdentity, generation,
-                previewMonitorProfile, failPanelPost, hdrPixels]() {
+            auxiliaryThreads_.emplace_back([this, owner, kind, refreshRequest, candidates, selfPath, selfIdentity,
+                generation, previewMonitorProfile, failPanelPost, failPanelWorker, hdrPixels]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
-                auto result = std::make_unique<RunningImagePanelAsyncResult>();
-                result->generation = generation;
-                result->kind = kind;
-                result->monitorProfilePath = previewMonitorProfile;
-                RunningImageWindowSnapshot self{};
-                self.hwnd = owner;
-                self.pid = GetCurrentProcessId();
-                self.path = selfPath;
-                self.identity = selfIdentity;
-                self.self = true;
-                self.eligible = !selfPath.empty() && selfIdentity.valid;
-                if (hdrPixels) {
-                    auto thumb = std::make_shared<DecodedImage>();
-                    thumb->srgbPixels.resize(static_cast<std::size_t>(kRunningPreviewEdge) * kRunningPreviewEdge * 4u);
-                    CopyHdrRunningPreview(*hdrPixels, thumb->width, thumb->height, thumb->srgbPixels.data());
-                    thumb->srgbPixels.resize(static_cast<std::size_t>(thumb->width) * thumb->height * 4u);
-                    thumb->displayPixels = thumb->srgbPixels;
-                    self.preview = std::move(thumb);
-                }
-                self.activeTick = static_cast<ULONGLONG>(reinterpret_cast<ULONG_PTR>(
-                    GetPropW(owner, kCompareActiveTickPropertyName)));
-                result->windows.push_back(std::move(self));
+                bool published = false;
+                try {
+                    if (failPanelWorker) throw std::runtime_error("controlled-running-panel-worker-failure");
+                    auto result = std::make_unique<RunningImagePanelAsyncResult>();
+                    result->generation = generation;
+                    result->kind = kind;
+                    result->monitorProfilePath = previewMonitorProfile;
+                    RunningImageWindowSnapshot self{};
+                    self.hwnd = owner;
+                    self.pid = GetCurrentProcessId();
+                    self.path = selfPath;
+                    self.identity = selfIdentity;
+                    self.self = true;
+                    self.eligible = !selfPath.empty() && selfIdentity.valid;
+                    if (hdrPixels) {
+                        auto thumb = std::make_shared<DecodedImage>();
+                        thumb->srgbPixels.resize(static_cast<std::size_t>(kRunningPreviewEdge) * kRunningPreviewEdge * 4u);
+                        CopyHdrRunningPreview(*hdrPixels, thumb->width, thumb->height, thumb->srgbPixels.data());
+                        thumb->srgbPixels.resize(static_cast<std::size_t>(thumb->width) * thumb->height * 4u);
+                        thumb->displayPixels = thumb->srgbPixels;
+                        self.preview = std::move(thumb);
+                    }
+                    self.activeTick = static_cast<ULONGLONG>(reinterpret_cast<ULONG_PTR>(
+                        GetPropW(owner, kCompareActiveTickPropertyName)));
+                    result->windows.push_back(std::move(self));
 
-                CompareIpcWorkerWindowState workerState{};
-                HWND requester = CreateCompareIpcWorkerWindow(&workerState);
-                if (!requester) {
-                    result->workerAvailable = false;
-                } else {
-                    std::uint64_t requestId = (generation << 16u) ^ 0x524950u;
-                    for (HWND candidate : candidates) {
-                        if (shuttingDown_.load()) break;
-                        if (!candidate || candidate == owner || !IsWindow(candidate)) continue;
-                        RunningImageWindowSnapshot item{};
-                        if (QueryRunningImageWindowStateFromWorker(
-                                requester, workerState, candidate, ++requestId, item)) {
-                            if (item.preview) {
-                                const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-                                IWICImagingFactory* factory = nullptr;
-                                const HRESULT created = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-                                try {
-                                if (previewMonitorProfile.empty()) item.preview->displayPixels = item.preview->srgbPixels;
-                                else if (FAILED(created) || FAILED(ConvertSrgbPixelsForMonitor(factory,
-                                        item.preview->width, item.preview->height, item.preview->srgbPixels,
-                                        previewMonitorProfile, item.preview->displayPixels))) item.preview.reset();
-                                } catch (...) { item.preview.reset(); }
-                                SafeRelease(factory);
-                                if (SUCCEEDED(com)) CoUninitialize();
+                    CompareIpcWorkerWindowState workerState{};
+                    HWND requester = CreateCompareIpcWorkerWindow(&workerState);
+                    struct WorkerWindowGuard {
+                        HWND hwnd = nullptr;
+                        ~WorkerWindowGuard() { if (hwnd) DestroyWindow(hwnd); }
+                    } requesterGuard{requester};
+                    if (!requester) {
+                        result->workerAvailable = false;
+                    } else {
+                        std::uint64_t requestId = (generation << 16u) ^ 0x524950u;
+                        for (HWND candidate : candidates) {
+                            if (shuttingDown_.load()) break;
+                            if (!candidate || candidate == owner || !IsWindow(candidate)) continue;
+                            RunningImageWindowSnapshot item{};
+                            if (QueryRunningImageWindowStateFromWorker(
+                                    requester, workerState, candidate, ++requestId, item)) {
+                                if (item.preview) {
+                                    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                                    IWICImagingFactory* factory = nullptr;
+                                    const HRESULT created = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                        CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+                                    try {
+                                    if (previewMonitorProfile.empty()) item.preview->displayPixels = item.preview->srgbPixels;
+                                    else if (FAILED(created) || FAILED(ConvertSrgbPixelsForMonitor(factory,
+                                            item.preview->width, item.preview->height, item.preview->srgbPixels,
+                                            previewMonitorProfile, item.preview->displayPixels))) item.preview.reset();
+                                    } catch (...) { item.preview.reset(); }
+                                    SafeRelease(factory);
+                                    if (SUCCEEDED(com)) CoUninitialize();
+                                }
+                                result->windows.push_back(std::move(item));
+                            } else {
+                                ++result->unresponsive;
                             }
-                            result->windows.push_back(std::move(item));
-                        } else {
-                            ++result->unresponsive;
                         }
                     }
-                    DestroyWindow(requester);
+                    const auto publication = runningImagePanelMailbox_.PublishRetained(std::move(result),
+                        [owner, failPanelPost](std::uintptr_t id) {
+                            return !failPanelPost && owner && IsWindow(owner) && PostMessageW(owner,
+                                kMessageRunningImagePanelReady, 0, static_cast<LPARAM>(id)) != FALSE;
+                        });
+                    published = publication.id != 0u;
+                } catch (...) {
                 }
-                runningImagePanelMailbox_.PublishRetained(std::move(result),
-                    [owner, failPanelPost](std::uintptr_t id) {
-                        return !failPanelPost && owner && IsWindow(owner) && PostMessageW(owner,
-                            kMessageRunningImagePanelReady, 0, static_cast<LPARAM>(id)) != FALSE;
-                    });
+                if (!published && !shuttingDown_.load(std::memory_order_acquire)) {
+                    auto& slot = refreshRequest
+                        ? runningImagePanelQueryTerminalFailure_
+                        : runningImagePanelActionTerminalFailure_;
+                    auto recorded = slot.load(std::memory_order_acquire);
+                    while (recorded < generation && !slot.compare_exchange_weak(
+                            recorded, generation, std::memory_order_acq_rel)) {}
+                }
             });
         } catch (...) {
-            if (refreshRequest) {
-                runningImagePanelQueryActive_ = false;
-            } else {
-                runningImagePanelActionBusy_ = false;
-                if (kind == RunningImagePanelRequestKind::CloseReconcile)
-                    runningImagePanelCloseReconcilePending_ = false;
-            }
+            rollbackAdmission();
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
     }
 
@@ -13933,9 +14436,30 @@ private:
             bool& active;
             ~DrainGuard() { active = false; }
         } guard{runningImagePanelDrainInProgress_};
-        if (closing) { runningImagePanelMailbox_.Close(); return; }
+        if (closing) {
+            runningImagePanelQueryTerminalFailure_.store(0u, std::memory_order_release);
+            runningImagePanelActionTerminalFailure_.store(0u, std::memory_order_release);
+            runningImagePanelMailbox_.Close();
+            return;
+        }
         while (auto result = runningImagePanelMailbox_.TakeOldest()) {
             ApplyRunningImagePanelResult(result.release());
+        }
+        const auto failedQuery = runningImagePanelQueryTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedQuery != 0u && runningImagePanelQueryActive_ &&
+            failedQuery == runningImagePanelGeneration_.load(std::memory_order_acquire)) {
+            runningImagePanelQueryActive_ = false;
+            if (runningImagePanelRefreshPending_) {
+                runningImagePanelRefreshPending_ = false;
+                ScheduleRunningImagePanelRefresh();
+            }
+        }
+        const auto failedAction = runningImagePanelActionTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedAction != 0u && runningImagePanelActionBusy_ &&
+            failedAction == runningImagePanelActionGeneration_.load(std::memory_order_acquire)) {
+            runningImagePanelActionBusy_ = false;
+            runningImagePanelCloseReconcilePending_ = false;
+            InvalidateRect(hwnd_, nullptr, FALSE);
         }
     }
 
@@ -14067,17 +14591,25 @@ private:
                 ScheduleRunningImagePanelRefresh();
                 return;
             }
+            if (IsPreviewCoreTexturePath(CurrentSourcePath())) {
+                ShowToast(kPreviewCoreTextureCompareReason);
+                return;
+            }
+            if (!CanStartBrowseCompare()) return;
             autoCompareReportEmpty_ = true;
             autoCompareRollbackEmptySession_ = true;
-            suppressAutoCompareOnEnter_ = true;
-            ToggleCompareMode();
-            suppressAutoCompareOnEnter_ = false;
-            if (workspaceMode_ == WorkspaceMode::Compare) {
+            CompareEntryRequest request;
+            request.autoFill = CompareEntryAutoFillPolicy::None;
+            request.directRecallSession = false;
+            request.initialLayout = CompareLayout::TwoVertical;
+            request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+            request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+            if (EnterCompareWorkspace(request)) {
                 BeginAutoCompareFromOtherWindows(&result->windows);
                 if (!autoCompareTransferActive_) {
                     autoCompareReportEmpty_ = false;
                     autoCompareRollbackEmptySession_ = false;
-                    ToggleCompareMode();
+                    ExitCompareWorkspace();
                     ShowToast(L"没有找到可安全合并的 Qiewer 窗口");
                 }
             } else {
@@ -18872,13 +19404,16 @@ void RefreshUiFeedbackTicker() {
         // sleeping removable drives and network paths before the UI could react.
 
         if (workspaceMode_ == WorkspaceMode::Normal) {
-            if (!CanBecomeExternalCompareSession()) return false;
+            if (!CanBecomeExternalCompareSession() || !CanStartBrowseCompare()) return false;
             const std::wstring currentPath = FullPath(CurrentSourcePath());
             if (!currentPath.empty() && SamePath(currentPath, path)) return true;
-            suppressAutoCompareOnEnter_ = true;
-            ToggleCompareMode();
-            suppressAutoCompareOnEnter_ = false;
-            if (workspaceMode_ != WorkspaceMode::Compare) return false;
+            CompareEntryRequest request;
+            request.autoFill = CompareEntryAutoFillPolicy::None;
+            request.directRecallSession = false;
+            request.initialLayout = CompareLayout::TwoVertical;
+            request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+            request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+            if (!EnterCompareWorkspace(request) || workspaceMode_ != WorkspaceMode::Compare) return false;
         }
         if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) {
             ShowToast(L"当前对比会话正在处理图片，请稍候再加入");
@@ -21562,6 +22097,32 @@ void RefreshUiFeedbackTicker() {
             case kThumbnailContextCompareSelection:
                 OpenNormalThumbnailSelectionInCompare();
                 return true;
+            case kThumbnailContextExportImage: {
+                const PendingContextExportTarget captured = std::exchange(pendingContextExport_, {});
+                if (!captured.armed || captured.expectedCommandId != kThumbnailContextExportImage ||
+                    captured.path.empty()) {
+                    return true;
+                }
+                bool contextStillValid = false;
+                if (captured.context.source == AutoImageExportRequestSource::NormalThumbnailContextMenu) {
+                    contextStillValid = workspaceMode_ == WorkspaceMode::Normal &&
+                        normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing;
+                } else if (captured.context.source == AutoImageExportRequestSource::CompareThumbnailContextMenu) {
+                    const int pane = captured.context.comparePane;
+                    if (workspaceMode_ == WorkspaceMode::Compare && !autoCompareTransferActive_ &&
+                        pane >= 0 && pane < ComparePaneCount() && ComparePaneShowsThumbnailBrowser(pane)) {
+                        const CompareRole currentRole = CompareRoleAtPane(pane);
+                        const std::size_t roleIndex = CompareRoleIndex(currentRole);
+                        contextStillValid = (!captured.context.compareRole || *captured.context.compareRole == currentRole) &&
+                            !compareThumbnailBrowserStates_[roleIndex].closing;
+                    }
+                }
+                if (!contextStillValid) {
+                    return true;
+                }
+                StartAutoImageExport({captured.path}, captured.context);
+                return true;
+            }
             case kThumbnailContextPinFolder:
                 if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
                 thumbnailSidebarContextPath_.clear();
@@ -22178,6 +22739,20 @@ void RefreshUiFeedbackTicker() {
                 StartCompression();
                 return true;
             case kOperationBatchConvert: {
+                if (shuttingDown_.load(std::memory_order_acquire) || batchConversionDialogActive_) {
+                    return true;
+                }
+                const fasticc::OperationGateDecision batchGate =
+                    CurrentOperationGate().CanStartBatchConversion();
+                if (!batchGate.allowed) {
+                    ShowToast(OperationGateReason(batchGate.block));
+                    return true;
+                }
+                struct ScopedBatchDialogFlag {
+                    bool& active;
+                    explicit ScopedBatchDialogFlag(bool& flag) noexcept : active(flag) { active = true; }
+                    ~ScopedBatchDialogFlag() noexcept { active = false; }
+                } dialogGuard(batchConversionDialogActive_);
                 const std::wstring source = CurrentSourcePath();
                 const std::vector<std::wstring> initialPaths =
                     workspaceMode_ == WorkspaceMode::Normal && IsOrdinary2DBrowsePath(source)
@@ -22229,6 +22804,21 @@ void RefreshUiFeedbackTicker() {
             case kContextEdit:
                 EditCurrentImage(false);
                 return true;
+            case kContextExportImage: {
+                const PendingContextExportTarget captured = std::exchange(pendingContextExport_, {});
+                if (!captured.armed || captured.expectedCommandId != kContextExportImage ||
+                    captured.path.empty()) {
+                    return true;
+                }
+                if (workspaceMode_ != WorkspaceMode::Normal ||
+                    captured.context.source != AutoImageExportRequestSource::NormalCanvasContextMenu ||
+                    captured.context.normalGeneration != imageLoad_.CurrentGeneration() ||
+                    !SamePath(CurrentSourcePath(), captured.path)) {
+                    return true;
+                }
+                StartAutoImageExport({captured.path}, captured.context);
+                return true;
+            }
             case kContextPsdQuickEdit:
                 EnterPsdQuickEdit();
                 return true;
@@ -22845,50 +23435,23 @@ void RefreshUiFeedbackTicker() {
             if (!reason.empty()) ShowToast(reason);
             return false;
         }
-
-        EnsureCompareControls();
-        CancelAutoCompareTransfer();
-        compareSession_.ClearAllPendingLoadsAndInvalidate();
-
-        const D2D1_RECT_F compareEntrySourceRect = EdgeCompareBrowseDestination();
-        const std::wstring originalPath = CurrentSourcePath();
-        const std::wstring originalDisplayName = originalPath.empty()
-            ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
-            : std::filesystem::path(originalPath).filename().wstring();
-        ClearComparePanes();
-        compareSession_.SetDirectRecallSession(false);
-        SetWorkspaceMode(WorkspaceMode::Compare);
-        compareSession_.ConfigureLayout(
-            CompareLayout::TwoVertical,
-            {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
-            BuildCompareLayoutRoles(CompareLayout::TwoVertical));
-        compareSession_.SetSyncOperations(settings_.compareDefaultSync);
-        compareSession_.SetFollowNavigation(true);
-        compareSession_.SetActivePane(ComparePaneForRole(CompareRole::Compare1));
-
-        const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
-        const FileIdentityRecord identity = originalPath.empty() ? FileIdentityRecord{} :
-            (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, originalPath)
-                ? displayedSourceIdentity_ : CachedFolderIdentity(originalPath));
-        compareSession_.CommitPaneSource(
-            originalIndex, preview2D ? nullptr : currentImage_, CurrentCompareOriginalSource(originalPath, originalDisplayName), identity);
-        ResetCompareTransforms();
-        if (preview2D) LoadCurrentHdrAsCompareOriginal(originalPath);
-        else {
-            AttachCurrentCompareOriginalPresentation(originalIndex);
-            StartCompareEnterVisualAnimation(compareEntrySourceRect);
+        if (IsPreviewCoreTexturePath(CurrentSourcePath())) {
+            ShowToast(kPreviewCoreTextureCompareReason);
+            return false;
         }
 
-        RefreshCompareLayoutButtonVisuals();
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateVisibleComparePanes();
         // Paste-created comparison sessions are intentionally local. Do not
         // auto-absorb other Qiewer windows just because the user chose Compare.
-        compareSession_.SetInitialPopulatePending(true);
-        StartCompareLoadForRole(source, CompareRole::Compare1, loadReason);
-        return true;
+        CompareEntryRequest request;
+        request.autoFill = CompareEntryAutoFillPolicy::None;
+        request.directRecallSession = false;
+        request.initialPopulatePending = true;
+        request.initialLayout = CompareLayout::TwoVertical;
+        request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        request.explicitActivePane = 1;
+        request.partnerSources.push_back({CompareRole::Compare1, source, loadReason});
+        return EnterCompareWorkspace(request);
     }
 
     void ReplaceNormalWithPastedSource(const ImageLoadSource& source) {
@@ -23458,64 +24021,246 @@ void RefreshUiFeedbackTicker() {
         if (!IsWindowVisible(frame.window)) ShowWindow(frame.window, SW_SHOWNOACTIVATE);
     }
 
+    enum class CompareEntryAutoFillPolicy : std::uint8_t {
+        None = 0,
+        RecallPrefixOrWindows,
+        GesturePrefixOnly
+    };
+
+    struct CompareEntryPartnerSource {
+        CompareRole role = CompareRole::Compare1;
+        ImageLoadSource source;
+        CompareLoadReason reason = CompareLoadReason::ManualOpen;
+    };
+
+    struct CompareEntryRequest {
+        CompareEntryAutoFillPolicy autoFill = CompareEntryAutoFillPolicy::None;
+        bool directRecallSession = false;
+        bool decodeOriginalInCompare = false;
+        bool initialPopulatePending = false;
+        bool edgeInitialDropPending = false;
+        bool hasEntrySourceRect = false;
+        D2D1_RECT_F entrySourceRect{};
+        CompareLayout initialLayout = CompareLayout::TwoVertical;
+        std::array<CompareRole, 4> roleOrder{
+            CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        std::array<CompareRole, 3> roleMru{
+            CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        std::optional<int> explicitActivePane;
+        std::vector<std::wstring> candidatePoolPaths;
+        std::vector<CompareEntryPartnerSource> partnerSources;
+    };
+
     bool EnterEmptyCompareFromGesture(const D2D1_RECT_F& sourceRect) {
         if (!CanStartBrowseCompare()) return false;
+        // Gesture entry keeps the current main image in the left pane and
+        // preserves the rightward preview position while matching only
+        // same-family partners without absorbing other Qiewer windows.
+        CompareEntryRequest request;
+        request.autoFill = CompareEntryAutoFillPolicy::GesturePrefixOnly;
+        request.directRecallSession = false;
+        request.hasEntrySourceRect = true;
+        request.entrySourceRect = sourceRect;
+        request.initialLayout = CompareLayout::TwoVertical;
+        request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        return EnterCompareWorkspace(request);
+    }
+
+    bool EnterCompareWorkspace(const CompareEntryRequest& request) {
         const bool preview2D = CurrentHdrBrowse2D();
         EnsureCompareControls();
         CancelAutoCompareTransfer();
+        compareSession_.ClearAllPendingLoadsAndInvalidate();
 
+        const D2D1_RECT_F sourceRect = request.hasEntrySourceRect
+            ? request.entrySourceRect : EdgeCompareBrowseDestination();
         const std::wstring originalPath = CurrentSourcePath();
         const std::wstring originalDisplayName = originalPath.empty()
             ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
             : std::filesystem::path(originalPath).filename().wstring();
 
         ClearComparePanes();
-        compareSession_.SetDirectRecallSession(false);
+        compareSession_.SetDirectRecallSession(request.directRecallSession);
         SetWorkspaceMode(WorkspaceMode::Compare);
+        ActivateModeGuidance();
+        compareSession_.ConfigureLayout(request.initialLayout, request.roleMru, request.roleOrder);
         compareSession_.SetSyncOperations(settings_.compareDefaultSync);
         compareSession_.SetFollowNavigation(true);
-        // Gesture entry keeps the current main image in the left pane. The
-        // rightward drag is only the trigger; its preview has already animated
-        // the original bitmap from the center into that left-pane destination.
-        compareSession_.ConfigureLayout(
-            CompareLayout::TwoVertical,
-            {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
-            BuildCompareLayoutRoles(CompareLayout::TwoVertical));
         compareSession_.SetActivePane(0);
 
         const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
         const FileIdentityRecord originalIdentity = originalPath.empty() ? FileIdentityRecord{} :
             (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, originalPath)
                 ? displayedSourceIdentity_ : CachedFolderIdentity(originalPath));
+        const bool deferOriginalToCompareDecode = preview2D || request.decodeOriginalInCompare;
         compareSession_.CommitPaneSource(
-            originalIndex, preview2D ? nullptr : currentImage_,
-            CurrentCompareOriginalSource(originalPath, originalDisplayName), originalIdentity);
+            originalIndex,
+            deferOriginalToCompareDecode ? nullptr : currentImage_,
+            CurrentCompareOriginalSource(originalPath, originalDisplayName),
+            originalIdentity);
         if (!originalPath.empty() && currentSourceFileSizeKnown_) {
             compareSession_.SetPaneFileMetadata(
                 originalIndex, currentSourceFileSize_, true, originalIdentity);
         }
+        if (!request.candidatePoolPaths.empty()) {
+            compareSession_.ConfigureCandidatePool(request.candidatePoolPaths);
+        } else if (!originalPath.empty()) {
+            compareSession_.AppendCandidate(originalPath);
+        }
+        if (!deferOriginalToCompareDecode && !originalPath.empty() && originalIdentity.valid && currentImage_) {
+            compareSession_.StoreSessionImage(originalPath, currentImage_, originalIdentity);
+        }
 
         ResetCompareTransforms();
-        ResetCompareEmptyPickerState();
-
-        if (preview2D) LoadCurrentHdrAsCompareOriginal(originalPath);
-        else {
+        if (request.decodeOriginalInCompare) {
+            previewGestureOverlay_.reset();
+            advancedPreviewHost_.LeaveAdvanced();
+            imageLoad_.SetForegroundActive(false);
+            StartCompareLoadForRole(
+                FileImageLoadSource(originalPath), CompareRole::Original, CompareLoadReason::ManualOpen);
+        } else if (preview2D) {
+            LoadCurrentHdrAsCompareOriginal(originalPath);
+        } else {
+            EnsureRenderTarget();
             AttachCurrentCompareOriginalPresentation(originalIndex);
             StartCompareEnterVisualAnimation(sourceRect);
         }
-        if (!originalPath.empty()) {
-            if (!SamePath(rightCompareCandidateSource_, originalPath) ||
-                (!rightCompareCandidatePending_ && !rightCompareCandidateReady_)) {
-                PrepareRightCompareCandidateAsync(originalPath);
-            }
-            ApplyPreparedRightCompareCandidateIfPossible(originalPath);
-        }
-        EnsureCompareThumbnailDirectory();
+
+        if (request.edgeInitialDropPending) edgeCompareInitialDropPending_ = true;
+        if (request.initialPopulatePending) compareSession_.SetInitialPopulatePending(true);
         RefreshCompareLayoutButtonVisuals();
+
+        for (const auto& partner : request.partnerSources) {
+            StartCompareLoadForRole(partner.source, partner.role, partner.reason);
+        }
+
+        if (request.autoFill == CompareEntryAutoFillPolicy::RecallPrefixOrWindows) {
+            const bool restoredDirectPairing = RestoreDirectCompareRecallIfEligible(originalPath);
+            const auto prefixCandidate = !restoredDirectPairing
+                ? FindPrefixCompareCandidate() : std::optional<std::wstring>{};
+            if (restoredDirectPairing) {
+                // Exact same image object re-entering Compare: restore the user's
+                // previous direct pairing.
+            } else if (prefixCandidate) {
+                const CompareRole role = CompareRole::Compare1;
+                ActivatePrefixCompareRule(originalPath);
+                StartCompareLoadForRole(
+                    FileImageLoadSource(*prefixCandidate), role, CompareLoadReason::ManualOpen);
+                compareSession_.SetActivePane(std::max(0, ComparePaneForRole(role)));
+            } else if (!originalPath.empty() &&
+                ((folderBrowse_.FolderScanPending() &&
+                  folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary &&
+                  SamePath(folderBrowse_.PendingFolderPath(), originalPath)) ||
+                 (HasCurrentDeferredFolderScan() && SamePath(folderBrowse_.DeferredFolderScanPath(), originalPath)))) {
+                // The initial index can still discover a same-family comparison.
+                compareSession_.MarkPendingPrefixAfterFolderScan();
+            } else {
+                BeginAutoCompareFromOtherWindows();
+            }
+        } else if (request.autoFill == CompareEntryAutoFillPolicy::GesturePrefixOnly) {
+            if (!originalPath.empty()) {
+                if (!SamePath(rightCompareCandidateSource_, originalPath) ||
+                    (!rightCompareCandidatePending_ && !rightCompareCandidateReady_)) {
+                    PrepareRightCompareCandidateAsync(originalPath);
+                }
+                ApplyPreparedRightCompareCandidateIfPossible(originalPath);
+            }
+        }
+
+        if (request.explicitActivePane) {
+            compareSession_.SetActivePane(std::max(0, *request.explicitActivePane));
+        } else if (!request.partnerSources.empty()) {
+            compareSession_.SetActivePane(std::max(0, ComparePaneForRole(compareSession_.RoleMru()[0])));
+        }
+
+        EnsureCompareThumbnailDirectory();
+        ScheduleNextCompareNativeWarmup();
         LayoutToolbarButtons();
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
+        return true;
+    }
+
+    bool EnterExplicitMultiFileCompare(
+        const std::vector<std::wstring>& rawPaths,
+        bool decodeOriginalInCompare = false,
+        std::optional<D2D1_RECT_F> entrySourceRect = std::nullopt) {
+        if (rawPaths.size() < 2u || workspaceMode_ != WorkspaceMode::Normal) return false;
+        const std::wstring currentPath = FullPath(CurrentSourcePath());
+        if (currentPath.empty() || !SamePath(currentPath, FullPath(rawPaths.front()))) return false;
+        if (IsPreviewCoreTexturePath(currentPath)) {
+            ShowToast(kPreviewCoreTextureCompareReason);
+            return false;
+        }
+        if (!decodeOriginalInCompare && (!currentImage_ || !bitmap_)) return false;
+
+        // Keep a lightweight session candidate pool beyond the four visible panes.
+        // Only A/B/C/D decode immediately; spare candidates remain path-only until
+        // a visible pane is explicitly excluded.
+        std::vector<std::wstring> paths;
+        paths.reserve(std::min<std::size_t>(rawPaths.size(), kCompareCandidatePoolMaximumItems));
+        bool skippedPreviewCoreTexture = false;
+        for (const std::wstring& rawPath : rawPaths) {
+            if (paths.size() >= kCompareCandidatePoolMaximumItems) break;
+            const std::wstring path = FullPath(rawPath);
+            if (path.empty() || BrowseContentKindForPath(path) != BrowseContentKind::Image2D) continue;
+            if (!IsCompareRasterPath(path)) {
+                skippedPreviewCoreTexture = true;
+                continue;
+            }
+            const bool duplicate = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& existing) {
+                return SamePath(existing, path);
+            });
+            if (!duplicate) paths.push_back(path);
+        }
+        if (skippedPreviewCoreTexture) {
+            ShowToast(kPreviewCoreTextureCompareReason);
+        }
+        if (paths.size() < 2u || !SamePath(currentPath, paths.front())) {
+            ShowToast(L"至少需要 2 张不同图片才能进入对比");
+            return false;
+        }
+
+        const std::size_t compareCount = std::min<std::size_t>(3u, paths.size() - 1u);
+        CompareLayout initialLayout = CompareLayout::TwoVertical;
+        std::array<CompareRole, 3> initialMru{CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        if (compareCount >= 3u) {
+            initialLayout = CompareLayout::FourGrid;
+            initialMru = {CompareRole::Compare3, CompareRole::Compare2, CompareRole::Compare1};
+        } else if (compareCount == 2u) {
+            initialLayout = CompareLayout::ThreeColumns;
+            initialMru = {CompareRole::Compare2, CompareRole::Compare1, CompareRole::Compare3};
+        }
+
+        CompareEntryRequest request;
+        request.autoFill = CompareEntryAutoFillPolicy::None;
+        request.directRecallSession = false;
+        request.decodeOriginalInCompare = decodeOriginalInCompare;
+        if (entrySourceRect) {
+            request.hasEntrySourceRect = true;
+            request.entrySourceRect = *entrySourceRect;
+        }
+        request.initialLayout = initialLayout;
+        request.roleOrder = BuildCompareLayoutRoles(initialLayout);
+        request.roleMru = initialMru;
+        request.candidatePoolPaths = paths;
+        request.partnerSources.reserve(compareCount);
+        for (std::size_t index = 0u; index < compareCount; ++index) {
+            request.partnerSources.push_back({
+                static_cast<CompareRole>(index),
+                FileImageLoadSource(paths[index + 1u]),
+                CompareLoadReason::ManualOpen
+            });
+        }
+        if (!EnterCompareWorkspace(request)) return false;
+
+        const auto startupFamily = fasticc::DescribeCompareFamilyPath(currentPath);
+        const bool versionPair = std::any_of(paths.begin() + 1, paths.end(), [&](const std::wstring& candidate) {
+            return fasticc::SameCompareFamily(startupFamily, fasticc::DescribeCompareFamilyPath(candidate));
+        });
+        if (versionPair) ActivatePrefixCompareRule(currentPath);
         return true;
     }
 
@@ -23527,55 +24272,32 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        const bool preview2D = CurrentHdrBrowse2D();
-        EnsureCompareControls();
-        CancelAutoCompareTransfer();
         StopEdgeComparePreviewAnimation();
         edgeCompareDragTracking_ = false;
         edgeComparePreviewZone_ = EdgeCompareDropZone::None;
 
-        const D2D1_RECT_F compareEntrySourceRect = EdgeCompareBrowseDestination();
-        const std::wstring originalPath = CurrentSourcePath();
-        const std::wstring originalDisplayName = originalPath.empty()
-            ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
-            : std::filesystem::path(originalPath).filename().wstring();
-        ClearComparePanes();
-        SetWorkspaceMode(WorkspaceMode::Compare);
-        compareSession_.SetSyncOperations(settings_.compareDefaultSync);
-        compareSession_.SetFollowNavigation(true);
         const CompareLayout edgeLayout = (zone == EdgeCompareDropZone::Left || zone == EdgeCompareDropZone::Right)
             ? CompareLayout::TwoVertical : CompareLayout::TwoHorizontal;
         const bool comparisonFirst = zone == EdgeCompareDropZone::Left || zone == EdgeCompareDropZone::Top;
         const std::array<CompareRole, 4> edgeOrder = comparisonFirst
             ? std::array<CompareRole, 4>{CompareRole::Compare1, CompareRole::Original, CompareRole::Compare2, CompareRole::Compare3}
             : std::array<CompareRole, 4>{CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
-        compareSession_.ConfigureLayout(
-            edgeLayout, {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3}, edgeOrder);
-        compareSession_.SetActivePane(comparisonFirst ? 0 : 1);
 
-        const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
-        const FileIdentityRecord originalIdentity = originalPath.empty() ? FileIdentityRecord{} :
-            (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, originalPath)
-                ? displayedSourceIdentity_ : CachedFolderIdentity(originalPath));
-        compareSession_.CommitPaneSource(
-            originalIndex, preview2D ? nullptr : currentImage_, CurrentCompareOriginalSource(originalPath, originalDisplayName), originalIdentity);
-        ResetCompareTransforms();
-        if (preview2D) LoadCurrentHdrAsCompareOriginal(originalPath);
-        else {
-            AttachCurrentCompareOriginalPresentation(originalIndex);
-            StartCompareEnterVisualAnimation(compareEntrySourceRect);
-        }
-        RefreshCompareLayoutButtonVisuals();
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateVisibleComparePanes();
-
-        edgeCompareInitialDropPending_ = true;
-        compareSession_.SetInitialPopulatePending(true);
-        StartCompareLoadForRole(
-            FileImageLoadSource(FullPath(selected)), CompareRole::Compare1,
-            CompareLoadReason::Drop);
+        CompareEntryRequest request;
+        request.autoFill = CompareEntryAutoFillPolicy::None;
+        request.directRecallSession = false;
+        request.edgeInitialDropPending = true;
+        request.initialPopulatePending = true;
+        request.initialLayout = edgeLayout;
+        request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        request.roleOrder = edgeOrder;
+        request.explicitActivePane = comparisonFirst ? 0 : 1;
+        request.partnerSources.push_back({
+            CompareRole::Compare1,
+            FileImageLoadSource(FullPath(selected)),
+            CompareLoadReason::Drop
+        });
+        EnterCompareWorkspace(request);
     }
 
     void HandleDroppedImagePath(
@@ -25174,7 +25896,6 @@ void RefreshUiFeedbackTicker() {
         entry.sequence = false;
         entry.nativeDetail = nativeDetail;
         entry.payloadBinding = image;
-        entry.payloadAddress = static_cast<const void*>(image.get());
         entry.displayProxy = image->displayProxy;
         entry.sourceWidth = image->sourceWidth;
         entry.sourceHeight = image->sourceHeight;
@@ -30652,13 +31373,20 @@ void RefreshUiFeedbackTicker() {
                 }
                 return;
             }
+            if (!CanStartBrowseCompare()) {
+                if (IsPreviewCoreTexturePath(CurrentSourcePath())) {
+                    ShowToast(kPreviewCoreTextureCompareReason);
+                }
+                return;
+            }
             normalThumbnailBrowserState_.visible = false;
             normalThumbnailBrowserState_.closing = false;
             CloseThumbnailPopupPanels(false);
             HideThumbnailSearchEdit();
-            suppressAutoCompareOnEnter_ = true;
-            ToggleCompareMode();
-            suppressAutoCompareOnEnter_ = false;
+            if (!EnterExplicitMultiFileCompare(paths, CurrentHdrBrowse2D())) return;
+            normalThumbnailSelection_.clear();
+            normalThumbnailSelectionAnchor_.reset();
+            return;
         }
         if (workspaceMode_ != WorkspaceMode::Compare) return;
         for (const auto& path : paths) {
@@ -30707,7 +31435,21 @@ void RefreshUiFeedbackTicker() {
             items.push_back({kThumbnailContextCompareSelection,
                 workspaceMode_ == WorkspaceMode::Compare ? L"追加到对比模式" : L"打开到对比模式",
                 normalThumbnailSelection_.size() >= 2u, false});
+            const bool canAutoExportFormat = !path->empty() && IsAutoExportImageExtension(*path);
+            if (canAutoExportFormat) {
+                const bool canAutoExportNow =
+                    CurrentOperationGate().CanStartAutoImageExport().allowed && !batchConversionDialogActive_;
+                items.push_back({kThumbnailContextExportImage, L"导出图片", canAutoExportNow, false});
+            }
             ShowRoundedContextPopup(std::move(items), screenX, screenY);
+            if (canAutoExportFormat && contextPopupWindow_) {
+                PendingContextExportTarget target{};
+                target.path = *path;
+                target.context.source = AutoImageExportRequestSource::NormalThumbnailContextMenu;
+                target.expectedCommandId = kThumbnailContextExportImage;
+                target.armed = true;
+                pendingContextExport_ = std::move(target);
+            }
             return true;
         }
         return true;
@@ -31776,7 +32518,24 @@ void RefreshUiFeedbackTicker() {
             if(!NormalThumbnailSelectionContains(*path)) SetCompareThumbnailSingleSelection(pane,*item);
             std::vector<ContextPopupItem> items;
             items.push_back({kThumbnailContextCompareSelection,L"追加到对比模式",normalThumbnailSelection_.size()>=2u,false});
+            const CompareRole role = CompareRoleAtPane(pane);
+            const bool canAutoExportFormat = !path->empty() && IsAutoExportImageExtension(*path);
+            if (canAutoExportFormat) {
+                const bool canAutoExportNow = !autoCompareTransferActive_ &&
+                    CurrentOperationGate().CanStartAutoImageExport().allowed && !batchConversionDialogActive_;
+                items.push_back({kThumbnailContextExportImage, L"导出图片", canAutoExportNow, false});
+            }
             ShowRoundedContextPopup(std::move(items),screenX,screenY);
+            if (canAutoExportFormat && contextPopupWindow_) {
+                PendingContextExportTarget target{};
+                target.path = *path;
+                target.context.source = AutoImageExportRequestSource::CompareThumbnailContextMenu;
+                target.context.comparePane = pane;
+                target.context.compareRole = role;
+                target.expectedCommandId = kThumbnailContextExportImage;
+                target.armed = true;
+                pendingContextExport_ = std::move(target);
+            }
             return true;
         }
         return true;
@@ -44421,6 +45180,7 @@ void RefreshUiFeedbackTicker() {
         bool deferForegroundUntilTapSettle = false,
         bool allowPathologicalJpegTapDeferral = false) {
         NavigationUiTrace uiTrace(L"LoadCurrent", navigationActiveSerial_, imageLoad_.CurrentGeneration());
+        pendingContextExport_ = {};
         if (advancedPreviewHost_.Browse2DActive() &&
             (temporaryGroupRightTracking_ || edgeComparePreviewStartedAt_ != 0u)) {
             CancelPointerInteraction();
@@ -51035,7 +51795,6 @@ void RefreshUiFeedbackTicker() {
             entry.height = currentImage_->height;
             entry.bytes = static_cast<std::size_t>(entry.width) * entry.height * 4u;
             entry.payloadBinding = currentImage_;
-            entry.payloadAddress = currentImage_.get();
             entry.displayProxy = currentImage_->displayProxy;
             entry.sourceWidth = currentImage_->sourceWidth;
             entry.sourceHeight = currentImage_->sourceHeight;
@@ -53133,77 +53892,6 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    enum class BatchNativeColorModel : std::uint8_t {
-        Unsupported,
-        Gray,
-        Rgb,
-        Cmyk,
-    };
-
-    struct BatchNativeColorInput {
-        UINT width = 0u;
-        UINT height = 0u;
-        UINT bytesPerPixel = 0u;
-        WICPixelFormatGUID pixelFormat{};
-        BatchNativeColorModel model = BatchNativeColorModel::Unsupported;
-        bool hasAlpha = false;
-        bool meaningfulAlpha = false;
-        std::vector<BYTE> pixels;
-        std::vector<BYTE> iccProfile;
-    };
-
-    static BatchNativeColorModel BatchColorModelForPixelFormat(
-        const WICPixelFormatGUID& format) noexcept {
-        if (format == GUID_WICPixelFormatBlackWhite || format == GUID_WICPixelFormat2bppGray ||
-            format == GUID_WICPixelFormat4bppGray || format == GUID_WICPixelFormat8bppGray ||
-            format == GUID_WICPixelFormat16bppGray) {
-            return BatchNativeColorModel::Gray;
-        }
-        if (IsWicCmykPixelFormat(format)) return BatchNativeColorModel::Cmyk;
-        if (format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat32bppBGR ||
-            format == GUID_WICPixelFormat32bppBGRA || format == GUID_WICPixelFormat32bppPBGRA ||
-            format == GUID_WICPixelFormat48bppRGB || format == GUID_WICPixelFormat64bppRGBA ||
-            format == GUID_WICPixelFormat64bppPRGBA ||
-            format == GUID_WICPixelFormat1bppIndexed || format == GUID_WICPixelFormat2bppIndexed ||
-            format == GUID_WICPixelFormat4bppIndexed || format == GUID_WICPixelFormat8bppIndexed) {
-            return BatchNativeColorModel::Rgb;
-        }
-        return BatchNativeColorModel::Unsupported;
-    }
-
-    static BatchNativeColorModel BatchColorModelForIcc(
-        const std::vector<BYTE>& profile) noexcept {
-        if (!ValidateIccProfile(profile) || profile.size() < 20u)
-            return BatchNativeColorModel::Unsupported;
-        if (std::memcmp(profile.data() + 16u, "GRAY", 4u) == 0)
-            return BatchNativeColorModel::Gray;
-        if (std::memcmp(profile.data() + 16u, "RGB ", 4u) == 0)
-            return BatchNativeColorModel::Rgb;
-        if (std::memcmp(profile.data() + 16u, "CMYK", 4u) == 0)
-            return BatchNativeColorModel::Cmyk;
-        return BatchNativeColorModel::Unsupported;
-    }
-
-    static bool BatchNativeFormatSupportedByTarget(
-        const GUID& container,
-        BatchNativeColorModel model,
-        bool meaningfulAlpha) noexcept {
-        if (IsEqualGUID(container, GUID_ContainerFormatJpeg)) {
-            return model == BatchNativeColorModel::Rgb || (!meaningfulAlpha &&
-                (model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Cmyk));
-        }
-        if (IsEqualGUID(container, GUID_ContainerFormatPng)) {
-            return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb;
-        }
-        if (IsEqualGUID(container, GUID_ContainerFormatTiff)) {
-            return model == BatchNativeColorModel::Gray || model == BatchNativeColorModel::Rgb ||
-                model == BatchNativeColorModel::Cmyk;
-        }
-        // BMP does not have the established embedded-profile path used by the
-        // color-aware JPEG, PNG and TIFF encoders.
-        return false;
-    }
-
     static HRESULT ReadBatchFrameIccProfile(
         IWICImagingFactory* factory,
         IWICBitmapFrameDecode* frame,
@@ -53475,30 +54163,117 @@ void RefreshUiFeedbackTicker() {
         return S_OK;
     }
 
-    static bool VerifyBatchNativeColorOutput(
+    static bool VerifyEncodedImageFile(
         const std::wstring& path,
-        const BatchNativeColorInput& expected,
+        UINT expectedWidth,
+        UINT expectedHeight,
+        bool requireMeaningfulAlpha,
+        const GUID* expectedContainer,
         IWICImagingFactory* factory,
-        const fasticc::BatchConversionCancellationProbe& shouldCancel) noexcept {
+        bool dimensionsAfterExifOrientation = false,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel = {},
+        const BatchNativeColorInput* expectedNative = nullptr,
+        bool verifyNormalizedSrgbColor = true) noexcept {
         if (!factory || path.empty() || (shouldCancel && shouldCancel())) return false;
         IWICBitmapDecoder* decoder = nullptr;
         IWICBitmapFrameDecode* frame = nullptr;
-        HRESULT hr = factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+        IWICFormatConverter* converter = nullptr;
+        HRESULT hr = factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ,
             WICDecodeMetadataCacheOnLoad, &decoder);
-        if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
-        WICPixelFormatGUID outputFormat{};
-        if (SUCCEEDED(hr)) hr = frame->GetPixelFormat(&outputFormat);
-        if (SUCCEEDED(hr) && BatchColorModelForPixelFormat(outputFormat) != expected.model) hr = E_FAIL;
-        if (SUCCEEDED(hr) && !expected.iccProfile.empty()) {
-            std::vector<BYTE> actualProfile;
-            bool profilePresent = false;
-            hr = ReadBatchFrameIccProfile(factory, frame, actualProfile, profilePresent);
-            if (SUCCEEDED(hr) && (hr != S_OK || !profilePresent || actualProfile != expected.iccProfile))
-                hr = E_FAIL;
+        if (SUCCEEDED(hr) && expectedContainer) {
+            GUID actualContainer{};
+            hr = decoder->GetContainerFormat(&actualContainer);
+            if (SUCCEEDED(hr) && !IsEqualGUID(actualContainer, *expectedContainer)) hr = E_FAIL;
         }
+        UINT frameCount = 0u;
+        if (SUCCEEDED(hr)) hr = decoder->GetFrameCount(&frameCount);
+        if (SUCCEEDED(hr) && frameCount == 0u) hr = WINCODEC_ERR_BADIMAGE;
+        if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
+        UINT width = 0u;
+        UINT height = 0u;
+        if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&width, &height);
+        if (SUCCEEDED(hr) && dimensionsAfterExifOrientation && ReadExifOrientation(frame) >= 5u) {
+            std::swap(width, height);
+        }
+        if (SUCCEEDED(hr) && ((expectedWidth != 0u && width != expectedWidth) ||
+                              (expectedHeight != 0u && height != expectedHeight))) {
+            hr = E_FAIL;
+        }
+        if (SUCCEEDED(hr) && frame && (expectedNative || verifyNormalizedSrgbColor)) {
+            WICPixelFormatGUID outputFormat{};
+            hr = frame->GetPixelFormat(&outputFormat);
+            if (SUCCEEDED(hr) && expectedNative) {
+                if (BatchColorModelForPixelFormat(outputFormat) != expectedNative->model) {
+                    hr = E_FAIL;
+                } else if (!expectedNative->iccProfile.empty()) {
+                    std::vector<BYTE> actualProfile;
+                    bool profilePresent = false;
+                    hr = ReadBatchFrameIccProfile(factory, frame, actualProfile, profilePresent);
+                    if (SUCCEEDED(hr) &&
+                        (hr != S_OK || !profilePresent || actualProfile != expectedNative->iccProfile)) {
+                        hr = E_FAIL;
+                    }
+                }
+            } else if (SUCCEEDED(hr) && verifyNormalizedSrgbColor) {
+                if (IsWicCmykPixelFormat(outputFormat)) {
+                    hr = E_FAIL;
+                } else {
+                    std::vector<BYTE> actualProfile;
+                    bool profilePresent = false;
+                    hr = ReadBatchFrameIccProfile(factory, frame, actualProfile, profilePresent);
+                    if (SUCCEEDED(hr) &&
+                        (hr != S_OK ||
+                         (profilePresent && !actualProfile.empty() &&
+                          BatchColorModelForIcc(actualProfile) != BatchNativeColorModel::Rgb))) {
+                        hr = E_FAIL;
+                    }
+                }
+            }
+        }
+        if (SUCCEEDED(hr) && requireMeaningfulAlpha) {
+            if (width == 0u || height == 0u ||
+                width > static_cast<UINT>(std::numeric_limits<INT>::max()) ||
+                height > static_cast<UINT>(std::numeric_limits<INT>::max()) ||
+                width > UINT_MAX / 4u) {
+                hr = E_FAIL;
+            } else {
+                hr = factory->CreateFormatConverter(&converter);
+                if (SUCCEEDED(hr) && converter) {
+                    hr = converter->Initialize(
+                        frame, GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                        WICBitmapPaletteTypeCustom);
+                }
+                std::vector<BYTE> row;
+                if (SUCCEEDED(hr)) {
+                    try { row.resize(static_cast<std::size_t>(width) * 4u); }
+                    catch (...) { hr = E_OUTOFMEMORY; }
+                }
+                bool foundAlpha = false;
+                for (UINT y = 0u; SUCCEEDED(hr) && !foundAlpha && y < height; ++y) {
+                    if (shouldCancel && shouldCancel()) {
+                        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                        break;
+                    }
+                    WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), 1};
+                    hr = converter->CopyPixels(
+                        &rect, width * 4u, width * 4u, row.data());
+                    if (FAILED(hr)) break;
+                    for (UINT x = 0u; x < width; ++x) {
+                        if (row[static_cast<std::size_t>(x) * 4u + 3u] < 255u) {
+                            foundAlpha = true;
+                            break;
+                        }
+                    }
+                }
+                if (SUCCEEDED(hr) && !foundAlpha) hr = E_FAIL;
+            }
+        }
+        SafeRelease(converter);
         SafeRelease(frame);
         SafeRelease(decoder);
-        return SUCCEEDED(hr);
+        return SUCCEEDED(hr) && width > 0u && height > 0u;
     }
 
     static HRESULT EncodeImageToFile(
@@ -53550,6 +54325,11 @@ void RefreshUiFeedbackTicker() {
         const bool outputNeedsAlpha = nativeColorInput
             ? nativeColorInput->meaningfulAlpha : HasMeaningfulAlpha(image);
         if (jpeg && outputNeedsAlpha) {
+            if (nativeColorInput &&
+                (nativeColorInput->bytesPerPixel != 4u ||
+                 !IsEqualGUID(nativeColorInput->pixelFormat, GUID_WICPixelFormat32bppBGRA))) {
+                return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+            }
             encodedPixels = *pixelsForEncoding;
             // Native RGB pixels are straight BGRA. The ordinary sRGB path
             // supplies premultiplied BGRA. Matte in each input's own space.
@@ -53710,6 +54490,22 @@ void RefreshUiFeedbackTicker() {
                         metadataQueryWriter->RemoveMetadataByName(L"/iCCP");
                         metadataQueryWriter->RemoveMetadataByName(L"/ifd/{ushort=34675}");
                         metadataQueryWriter->RemoveMetadataByName(L"/app1/ifd/{ushort=34675}");
+
+                        const auto normalizeExifColorSpace = [&](const wchar_t* queryPath) {
+                            PROPVARIANT existing{};
+                            PropVariantInit(&existing);
+                            if (SUCCEEDED(metadataQueryWriter->GetMetadataByName(queryPath, &existing))) {
+                                PropVariantClear(&existing);
+                                PROPVARIANT srgbTag{};
+                                srgbTag.vt = VT_UI2;
+                                srgbTag.uiVal = 1u;
+                                if (FAILED(metadataQueryWriter->SetMetadataByName(queryPath, &srgbTag))) {
+                                    metadataQueryWriter->RemoveMetadataByName(queryPath);
+                                }
+                            }
+                        };
+                        normalizeExifColorSpace(L"/app1/ifd/exif/{ushort=40961}");
+                        normalizeExifColorSpace(L"/ifd/exif/{ushort=40961}");
 
                         PROPVARIANT orientation{};
                         orientation.vt = VT_UI2;
@@ -53969,8 +54765,10 @@ void RefreshUiFeedbackTicker() {
             if (errorMessage) *errorMessage = message;
             return false;
         }
+        const bool expectSavedAlpha =
+            !IsEqualGUID(container, GUID_ContainerFormatJpeg) && HasMeaningfulAlpha(image);
         if (!VerifySavedImageFile(
-                temporary, image.width, image.height, HasMeaningfulAlpha(image), &container, factoryOverride)) {
+                temporary, image.width, image.height, expectSavedAlpha, &container, factoryOverride)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"临时保存文件重新解码校验失败，原文件未被替换。";
             return false;
@@ -54024,7 +54822,9 @@ void RefreshUiFeedbackTicker() {
             ShowCenteredMessageBox(hwnd_, message, L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
         }
-        if (!VerifySavedImageFile(temporary, image.width, image.height, HasMeaningfulAlpha(image), &container)) {
+        const bool expectSavedAlpha =
+            !IsEqualGUID(container, GUID_ContainerFormatJpeg) && HasMeaningfulAlpha(image);
+        if (!VerifySavedImageFile(temporary, image.width, image.height, expectSavedAlpha, &container)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             ShowCenteredMessageBox(hwnd_, L"临时保存文件校验失败，原文件未被替换。",
                 L"Qiewer", MB_OK | MB_ICONERROR);
@@ -56439,78 +57239,19 @@ void RefreshUiFeedbackTicker() {
         bool requireMeaningfulAlpha = false,
         const GUID* expectedContainer = nullptr,
         IWICImagingFactory* factoryOverride = nullptr,
-        bool dimensionsAfterExifOrientation = false) {
-        IWICImagingFactory* factory = factoryOverride ? factoryOverride : wicFactory_;
-        if (!factory || path.empty()) return false;
-        IWICBitmapDecoder* decoder = nullptr;
-        HRESULT hr = factory->CreateDecoderFromFilename(
-            path.c_str(), nullptr, GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad, &decoder);
-        if (FAILED(hr) || !decoder) {
-            SafeRelease(decoder);
-            return false;
-        }
-        if (SUCCEEDED(hr) && expectedContainer) {
-            GUID actualContainer{};
-            hr = decoder->GetContainerFormat(&actualContainer);
-            if (SUCCEEDED(hr) && !IsEqualGUID(actualContainer, *expectedContainer)) hr = E_FAIL;
-        }
-        UINT frameCount = 0;
-        if (SUCCEEDED(hr)) hr = decoder->GetFrameCount(&frameCount);
-        IWICBitmapFrameDecode* frame = nullptr;
-        if (SUCCEEDED(hr) && frameCount > 0) hr = decoder->GetFrame(0, &frame);
-        UINT width = 0;
-        UINT height = 0;
-        if (SUCCEEDED(hr) && frame) hr = frame->GetSize(&width, &height);
-        if (SUCCEEDED(hr) && dimensionsAfterExifOrientation && ReadExifOrientation(frame) >= 5u) {
-            std::swap(width, height);
-        }
-        if (SUCCEEDED(hr) && ((expectedWidth != 0 && width != expectedWidth) ||
-                             (expectedHeight != 0 && height != expectedHeight))) {
-            hr = E_FAIL;
-        }
-
-        if (SUCCEEDED(hr) && requireMeaningfulAlpha) {
-            if (width == 0 || height == 0 || width > static_cast<UINT>(std::numeric_limits<INT>::max()) ||
-                height > static_cast<UINT>(std::numeric_limits<INT>::max()) ||
-                width > std::numeric_limits<UINT>::max() / 4u) {
-                hr = E_FAIL;
-            } else {
-                IWICFormatConverter* converter = nullptr;
-                hr = factory->CreateFormatConverter(&converter);
-                if (SUCCEEDED(hr) && converter) {
-                    hr = converter->Initialize(
-                        frame, GUID_WICPixelFormat32bppPBGRA,
-                        WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-                }
-                bool foundAlpha = false;
-                if (SUCCEEDED(hr) && converter) {
-                    const UINT stride = width * 4u;
-                    std::vector<BYTE> row;
-                    try {
-                        row.resize(stride);
-                    } catch (...) {
-                        hr = E_OUTOFMEMORY;
-                    }
-                    for (UINT y = 0; y < height && SUCCEEDED(hr) && !foundAlpha; ++y) {
-                        WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), 1};
-                        hr = converter->CopyPixels(&rect, stride, stride, row.data());
-                        if (FAILED(hr)) break;
-                        for (UINT x = 0; x < width; ++x) {
-                            if (row[static_cast<std::size_t>(x) * 4u + 3u] < 255u) {
-                                foundAlpha = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (SUCCEEDED(hr) && !foundAlpha) hr = E_FAIL;
-                }
-                SafeRelease(converter);
-            }
-        }
-        SafeRelease(frame);
-        SafeRelease(decoder);
-        return SUCCEEDED(hr) && width > 0 && height > 0;
+        bool dimensionsAfterExifOrientation = false,
+        bool verifyNormalizedSrgbColor = true) {
+        return VerifyEncodedImageFile(
+            path,
+            expectedWidth,
+            expectedHeight,
+            requireMeaningfulAlpha,
+            expectedContainer,
+            factoryOverride ? factoryOverride : wicFactory_,
+            dimensionsAfterExifOrientation,
+            {},
+            nullptr,
+            verifyNormalizedSrgbColor);
     }
 
     std::vector<std::wstring> PhotoAssetPaths(const std::wstring& displayPath,
@@ -57629,7 +58370,7 @@ void RefreshUiFeedbackTicker() {
             HasMeaningfulAlpha(image);
         if (!VerifySavedImageFile(
                 temporary, image.width, image.height, expectSavedAlpha,
-                &container, factoryOverride)) {
+                &container, factoryOverride, false, !preservePngColorSemantics)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存文件重新解码校验失败，原文件未做任何处理。";
             else ShowCenteredMessageBox(hwnd_, L"保存文件校验失败，原文件未做任何处理。",
@@ -57841,7 +58582,7 @@ void RefreshUiFeedbackTicker() {
         UINT expectedHeight = sourceImage.sourceHeight ? sourceImage.sourceHeight : sourceImage.height;
         if ((quarterTurns & 1) != 0) std::swap(expectedWidth, expectedHeight);
         if (!VerifySavedImageFile(temporary, expectedWidth, expectedHeight, false,
-                &GUID_ContainerFormatJpeg, factoryOverride, true)) {
+                &GUID_ContainerFormatJpeg, factoryOverride, true, false)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             return LosslessJpegStageResult::FallbackToFullEncode;
         }
@@ -60556,9 +61297,16 @@ void RefreshUiFeedbackTicker() {
                 ShowToast(L"当前图片还没准备好进入对比，请稍后再试");
                 return;
             }
+            if (!CanStartBrowseCompare()) return;
             autoCompareReportEmpty_ = true;
             autoCompareRollbackEmptySession_ = true;
-            ToggleCompareMode();
+            CompareEntryRequest request;
+            request.autoFill = CompareEntryAutoFillPolicy::RecallPrefixOrWindows;
+            request.directRecallSession = true;
+            request.initialLayout = CompareLayout::TwoVertical;
+            request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+            request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+            EnterCompareWorkspace(request);
             if (workspaceMode_ == WorkspaceMode::Compare && !autoCompareTransferActive_) {
                 bool hasComparison = false;
                 for (CompareRole role : {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3}) {
@@ -60568,7 +61316,7 @@ void RefreshUiFeedbackTicker() {
                 if (!hasComparison) {
                     autoCompareReportEmpty_ = false;
                     autoCompareRollbackEmptySession_ = false;
-                    ToggleCompareMode();
+                    ExitCompareWorkspace();
                     ShowToast(L"没有找到可安全合并的 Qiewer 窗口");
                 }
             }
@@ -60671,7 +61419,7 @@ void RefreshUiFeedbackTicker() {
         autoCompareReportEmpty_ = false;
         autoCompareRollbackEmptySession_ = false;
         if (empty && reportEmpty) {
-            if (rollbackEmpty && workspaceMode_ == WorkspaceMode::Compare) ToggleCompareMode();
+            if (rollbackEmpty && workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
             ShowToast(result->workerAvailable ? L"没有找到可安全合并的 Qiewer 窗口" : L"无法启动窗口合并后台任务");
         } else if (result->skipped > 0u || result->closeFailed > 0u) {
             ShowToast(L"部分窗口未加入对比；未加入的窗口会继续保持打开");
@@ -61395,11 +62143,12 @@ void RefreshUiFeedbackTicker() {
             compareSession_.SetActivePane(std::max(0, ComparePaneForRole(role)));
             return;
         }
-        if (!suppressAutoCompareOnEnter_) BeginAutoCompareFromOtherWindows();
+        BeginAutoCompareFromOtherWindows();
     }
 
     void ExitCompareWorkspace() {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
+        pendingContextExport_ = {};
         if (autoCompareTransferActive_) {
             ShowToast(L"正在合并其他 Qiewer 窗口，请稍候");
             return;
@@ -61506,74 +62255,14 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!CanStartBrowseCompare()) return;
-        const bool preview2D = CurrentHdrBrowse2D();
         compareSession_.ClearAllPendingLoadsAndInvalidate();
-        const D2D1_RECT_F compareEntrySourceRect = EdgeCompareBrowseDestination();
-        const std::wstring originalPath = CurrentSourcePath();
-        const std::wstring originalDisplayName = originalPath.empty()
-            ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
-            : std::filesystem::path(originalPath).filename().wstring();
-        ClearComparePanes();
-        compareSession_.SetDirectRecallSession(true);
-        SetWorkspaceMode(WorkspaceMode::Compare);
-        ActivateModeGuidance();
-        compareSession_.ConfigureLayout(CompareLayout::TwoVertical, {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3}, BuildCompareLayoutRoles(CompareLayout::TwoVertical));
-        compareSession_.SetSyncOperations(settings_.compareDefaultSync);
-        compareSession_.SetFollowNavigation(true);
-        compareSession_.SetActivePane(0);
-        const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
-        FileIdentityRecord compareSourceIdentity{};
-        if (!originalPath.empty()) {
-            if (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, originalPath)) {
-                compareSourceIdentity = displayedSourceIdentity_;
-            } else {
-                compareSourceIdentity = CachedFolderIdentity(originalPath);
-            }
-        }
-        // Compare entry is a pure UI transition. Never synchronously stat the
-        // file here; the foreground/folder workers already own identity I/O.
-        compareSession_.CommitPaneSource(
-            originalIndex, preview2D ? nullptr : currentImage_, CurrentCompareOriginalSource(originalPath, originalDisplayName),
-            compareSourceIdentity);
-        if (!originalPath.empty()) compareSession_.AppendCandidate(originalPath);
-        if (!preview2D && !originalPath.empty() && compareSourceIdentity.valid) {
-            compareSession_.StoreSessionImage(originalPath, currentImage_, compareSourceIdentity);
-        }
-        ResetCompareTransforms();
-        if (preview2D) LoadCurrentHdrAsCompareOriginal(originalPath);
-        else {
-            AttachCurrentCompareOriginalPresentation(originalIndex);
-            StartCompareEnterVisualAnimation(compareEntrySourceRect);
-        }
-        RefreshCompareLayoutButtonVisuals();
-        const bool restoredDirectPairing = !suppressAutoCompareOnEnter_ && RestoreDirectCompareRecallIfEligible(originalPath);
-        const auto prefixCandidate = (!suppressAutoCompareOnEnter_ && !restoredDirectPairing)
-            ? FindPrefixCompareCandidate() : std::optional<std::wstring>{};
-        if (restoredDirectPairing) {
-            // Exact same image object re-entering Compare: restore the user's
-            // previous direct pairing. Other entry chains never use this path.
-        } else if (prefixCandidate) {
-            const CompareRole role = CompareRole::Compare1;
-            ActivatePrefixCompareRule(originalPath);
-            StartCompareLoadForRole(
-                FileImageLoadSource(*prefixCandidate), role, CompareLoadReason::ManualOpen);
-            compareSession_.SetActivePane(std::max(0, ComparePaneForRole(role)));
-        } else if (!originalPath.empty() &&
-            ((folderBrowse_.FolderScanPending() &&
-              folderBrowse_.PendingScanKind() == fasticc::FolderBrowseRuntime::ScanKind::Ordinary &&
-              SamePath(folderBrowse_.PendingFolderPath(), originalPath)) ||
-             (HasCurrentDeferredFolderScan() && SamePath(folderBrowse_.DeferredFolderScanPath(), originalPath)))) {
-            // The initial index can still discover a same-family comparison.
-            compareSession_.MarkPendingPrefixAfterFolderScan();
-        } else if (!suppressAutoCompareOnEnter_) {
-            BeginAutoCompareFromOtherWindows();
-        }
-        EnsureCompareThumbnailDirectory();
-        ScheduleNextCompareNativeWarmup();
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateVisibleComparePanes();
+        CompareEntryRequest request;
+        request.autoFill = CompareEntryAutoFillPolicy::RecallPrefixOrWindows;
+        request.directRecallSession = true;
+        request.initialLayout = CompareLayout::TwoVertical;
+        request.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        request.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        EnterCompareWorkspace(request);
     }
 
     void EnsureCompareThumbnailDirectory() {
@@ -62558,6 +63247,21 @@ void RefreshUiFeedbackTicker() {
         else if (pane >= 0) InvalidateComparePane(pane);
     }
 
+    void SettleCompareUpgradeDeliveryFailures(bool closing = false) {
+        bool settledAny = false;
+        for (std::size_t index = 0u; index < 4u; ++index) {
+            if (!compareSession_.SettleUpgradeDeliveryFailure(index)) continue;
+            settledAny = true;
+            if (!closing && !shuttingDown_.load(std::memory_order_acquire)) {
+                const int pane = ComparePaneForRole(static_cast<CompareRole>(index));
+                if (pane >= 0) FinalizeCompareThumbnailBrowserCloseIfReady(pane);
+            }
+        }
+        if (settledAny && !closing && !shuttingDown_.load(std::memory_order_acquire)) {
+            ScheduleNextCompareNativeWarmup();
+        }
+    }
+
     void QueueComparePaneUpgrade(int pane, UINT maximumEdge) {
         if (!IsCompareVisualMode() || pane < 0 || pane >= ComparePaneCount()) return;
         const std::size_t index = CompareStorageIndexForPane(pane);
@@ -62568,6 +63272,10 @@ void RefreshUiFeedbackTicker() {
         if (!image || !image->displayProxy) return;
         if (sourceKind == ImageLoadSourceKind::File && path.empty()) return;
         if (sourceKind == ImageLoadSourceKind::Clipboard && (!clipboardBytes || clipboardBytes->empty())) return;
+        if (!ArmOwnerCompletionTimer()) {
+            FailCompareNativePresentation(index, pane, E_FAIL);
+            return;
+        }
         // pending means "not yet dispatched", not "retry until success". Consume
         // it before spawning the worker so layout/paint/timer paths cannot queue
         // the same source-resolution decode again while this request is running.
@@ -62608,7 +63316,11 @@ void RefreshUiFeedbackTicker() {
                         result->source.encodedBytes = clipboardBytes;
                         result->ticket = ticket;
                         auto heavyOperationLock = AcquireHeavyOperation(fasticc::HeavyAdmissionLane::CompareDetail, cancelled);
-                        if (!heavyOperationLock.owns_lock() || cancelled()) return;
+                        if (!heavyOperationLock.owns_lock()) {
+                            if (!cancelled()) compareSession_.RecordUpgradeDeliveryFailure(index, ticket);
+                            return;
+                        }
+                        if (cancelled()) return;
                         MarkControlledHeavyBusiness(fasticc::HeavyAdmissionLane::CompareDetail, true);
                         com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                         result->result = CoCreateInstance(
@@ -62654,7 +63366,9 @@ void RefreshUiFeedbackTicker() {
                     if (SUCCEEDED(com)) CoUninitialize();
                     if (!cancelled() && compareSession_.DeliverUpgradeIfCurrent(
                             index, generation, ticket, [this, &result]() {
-                                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                return !(ControlledGuiValidationMode() &&
+                                    GetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_UPGRADE_POST", nullptr, 0u) != 0u) &&
+                                    hwnd_ && IsWindow(hwnd_) && PostMessageW(
                                     hwnd_, kMessageCompareDetailReady, 0,
                                     reinterpret_cast<LPARAM>(result.get()));
                             })) result.release();
@@ -62664,7 +63378,8 @@ void RefreshUiFeedbackTicker() {
             compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Decoding);
         } catch (...) {
             compareSession_.InvalidateUpgrade(index);
-            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
+            FailCompareNativePresentation(index, pane, E_FAIL);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
     }
 
@@ -64094,9 +64809,10 @@ void RefreshUiFeedbackTicker() {
                                 const UINT expectedWidth = sourceIsPng ? sourceDimensions.first : encodeSource->width;
                                 const UINT expectedHeight = sourceIsPng ? sourceDimensions.second : encodeSource->height;
                                 const bool requireAlpha = png && HasMeaningfulAlpha(*encodeSource);
+                                const bool verifyNormalizedSrgb = !(png && quickPngQuality == 100 && sourceIsPng);
                                 bool savedFileValid = VerifySavedImageFile(
                                     temporary, expectedWidth, expectedHeight,
-                                    requireAlpha, &expected, factory);
+                                    requireAlpha, &expected, factory, false, verifyNormalizedSrgb);
                                 if (!savedFileValid && !png && !cancelled()) {
                                     // libjpeg is the fast path, but some real camera/editor
                                     // metadata combinations can produce a JPEG that WIC refuses
@@ -64856,22 +65572,35 @@ void RefreshUiFeedbackTicker() {
         return shootingInfoReadPending_ || advancedPreviewBrowsePending_ || advancedPreviewActivationPending_ ||
             modelRealtimeActivationPending_ || autoCompareTransferActive_ || chromaBusy_ || ocrBusy_ ||
             rightCompareCandidatePending_ || rightCompareCandidateMailbox_.PendingCount() != 0u ||
+            rightCompareCandidateTerminal_.load(std::memory_order_acquire) != 0u ||
             compareLoadMailbox_.PendingCount() != 0u ||
+            compareSession_.HasLoadDeliveryFailure() ||
             std::any_of(compareSession_.PendingSourceByRole().begin(),
                 compareSession_.PendingSourceByRole().end(), [](const auto& source) { return source.has_value(); }) ||
+            compareSession_.AnyUpgradeInFlight() ||
+            compareSession_.HasUpgradeDeliveryFailure() ||
+            runningImagePanelQueryActive_ || runningImagePanelActionBusy_ ||
+            runningImagePanelMailbox_.PendingCount() != 0u ||
+            runningImagePanelQueryTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+            runningImagePanelActionTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             ocrPrepareMailbox_.PendingCount() != 0u || ocrResultMailbox_.PendingCount() != 0u ||
             ocrTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             (pdfRuntime_.DocumentActive() && !pdfRuntime_.Session()) ||
             pdfCompletionProducersInFlight_.load(std::memory_order_acquire) != 0u ||
             cmykProofPending_ ||
             temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
+            temporaryGroupExportTerminalFailure_.load(std::memory_order_acquire) ||
             pdfRuntime_.PageBusy() || pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() ||
             pdfRuntime_.ThumbnailBatchBusy() || pdfRuntime_.SearchBusy() ||
             pdfOpenTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             pdfPageTerminalFailure_.load(std::memory_order_acquire) != 0u ||
-            pdfExportMailbox_.PendingCount() != 0u || PdfMailboxAdmissionFallbackPending() ||
             pdfFileActionsInFlight_.load(std::memory_order_acquire) != 0u ||
-            aiPhotoshopMailbox_.PendingCount() != 0u || aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
+            pdfExportMailbox_.PendingCount() != 0u || PdfMailboxAdmissionFallbackPending() ||
+            pdfExportTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+            pdfPhotoshopTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+            aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
+            aiPhotoshopMailbox_.PendingCount() != 0u ||
+            aiPhotoshopTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             deletePhotoBusy_ || deletedAssetUndoBusy_ ||
             deletePhotoMailbox_.PendingCount() != 0u || deletedAssetUndoMailbox_.PendingCount() != 0u ||
             splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
@@ -64928,6 +65657,8 @@ void RefreshUiFeedbackTicker() {
             if (ticket && compareSession_.CanCommitLoad(index, generation, *ticket))
                 HandleCompareLoadTerminal(index, generation);
         }
+        SettleCompareUpgradeDeliveryFailures(false);
+        DrainRunningImagePanelResults(false);
         while (auto result = rightCompareCandidateMailbox_.TakeOldest())
             HandleRightCompareCandidateReady(result.release());
         const auto failedCandidate = rightCompareCandidateTerminal_.exchange(0u, std::memory_order_acq_rel);
@@ -65447,6 +66178,97 @@ void RefreshUiFeedbackTicker() {
         // Retire the accepted launch intent rather than scanning synchronously,
         // opening a picker, or starting an external process after failure.
         RetirePendingExternalEditDetection();
+    }
+
+    bool StartAutoImageExport(
+        const std::vector<std::wstring>& sourcePaths,
+        const AutoImageExportRequestContext& requestContext) {
+        const auto contextStillValid = [&](const std::wstring& expectedDirtyOriginal) -> bool {
+            switch (requestContext.source) {
+                case AutoImageExportRequestSource::NormalCanvasContextMenu:
+                    return workspaceMode_ == WorkspaceMode::Normal &&
+                        imageLoad_.CurrentGeneration() == requestContext.normalGeneration &&
+                        (expectedDirtyOriginal.empty() || SamePath(CurrentSourcePath(), expectedDirtyOriginal));
+                case AutoImageExportRequestSource::NormalThumbnailContextMenu:
+                    return workspaceMode_ == WorkspaceMode::Normal &&
+                        (expectedDirtyOriginal.empty() || SamePath(CurrentSourcePath(), expectedDirtyOriginal));
+                case AutoImageExportRequestSource::ComparePaneContextMenu:
+                case AutoImageExportRequestSource::CompareThumbnailContextMenu:
+                    if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) {
+                        return false;
+                    }
+                    if (!expectedDirtyOriginal.empty() &&
+                        !SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)],
+                                  expectedDirtyOriginal)) {
+                        return false;
+                    }
+                    return true;
+                case AutoImageExportRequestSource::CommandLine:
+                    return true;
+            }
+            return false;
+        };
+        if (shuttingDown_.load(std::memory_order_acquire) || batchConversionDialogActive_ ||
+            !contextStillValid(L"")) {
+            return false;
+        }
+        const fasticc::OperationGateDecision exportGate = CurrentOperationGate().CanStartAutoImageExport();
+        if (!exportGate.allowed) {
+            ShowToast(OperationGateReason(exportGate.block));
+            return false;
+        }
+
+        std::vector<std::wstring> validatedPaths;
+        validatedPaths.reserve(sourcePaths.size());
+        std::unordered_set<LogicalPathKey> seenKeys;
+        for (const std::wstring& candidate : sourcePaths) {
+            if (candidate.empty()) continue;
+            const DWORD attributes = GetFileAttributesW(candidate.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                continue;
+            }
+            if (!IsAutoExportImageExtension(candidate)) continue;
+            const LogicalPathKey key = LogicalCacheKey(candidate);
+            if (key.empty() || !seenKeys.insert(key).second) continue;
+            validatedPaths.push_back(candidate);
+        }
+        if (validatedPaths.empty()) {
+            ShowToast(L"当前文件不支持导出图片或源文件无法访问");
+            return false;
+        }
+
+        std::wstring dirtySourcePath;
+        if (dirty_) {
+            if (workspaceMode_ == WorkspaceMode::Compare) {
+                dirtySourcePath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+            } else if (workspaceMode_ == WorkspaceMode::Normal) {
+                dirtySourcePath = CurrentSourcePath();
+            }
+        }
+        if (dirty_ && !dirtySourcePath.empty() &&
+            std::any_of(validatedPaths.begin(), validatedPaths.end(), [&](const std::wstring& path) {
+                return SamePath(path, dirtySourcePath);
+            })) {
+            const int choice = ShowCenteredMessageBox(
+                hwnd_,
+                L"当前图片有未保存的编辑修改。\n\n“导出图片”会直接对磁盘上的原始源文件执行完整解码导出，不包含当前未保存的编辑结果，也不会修改或丢弃您当前的编辑状态。\n\n是否继续导出磁盘上的原始源文件？\n（如需保存编辑结果，请先点“否”并使用软件内保存功能）",
+                L"导出图片",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (choice != IDYES) return false;
+            if (shuttingDown_.load(std::memory_order_acquire) || batchConversionDialogActive_ ||
+                !CurrentOperationGate().CanStartAutoImageExport().allowed ||
+                !contextStillValid(dirtySourcePath)) {
+                return false;
+            }
+        }
+
+        struct ScopedBatchDialogFlag {
+            bool& active;
+            explicit ScopedBatchDialogFlag(bool& flag) noexcept : active(flag) { active = true; }
+            ~ScopedBatchDialogFlag() noexcept { active = false; }
+        } dialogGuard(batchConversionDialogActive_);
+        return RunAutoImageExportDialog(
+            hwnd_, instance_ ? instance_ : GetModuleHandleW(nullptr), validatedPaths);
     }
 
     void EditCurrentImage(bool) {
@@ -66137,7 +66959,16 @@ void RefreshUiFeedbackTicker() {
         const std::size_t index = CompareRoleIndex(role);
         if (IsComparisonRole(role)) TouchCompareRoleMru(role);
 
-        // Freeze the role now. TrackPopupMenu may run while the pointer moves.
+        // Freeze the pane, role, and real file path now. TrackPopupMenu may run
+        // while the pointer moves or focus shifts to another pane.
+        const ImageLoadSourceKind capturedSourceKind = compareSession_.PaneSourceKind()[index];
+        const std::wstring capturedPanePath = compareSession_.PanePath()[index];
+        const bool hasRealFile = capturedSourceKind == ImageLoadSourceKind::File && !capturedPanePath.empty();
+        const bool roleReplacementPending = compareSession_.PendingSourceByRole()[index].has_value();
+        const bool canAutoExportFormat = hasRealFile && IsAutoExportImageExtension(capturedPanePath);
+        const bool canAutoExportNow = canAutoExportFormat && !roleReplacementPending &&
+            CurrentOperationGate().CanStartAutoImageExport().allowed && !batchConversionDialogActive_;
+
         compareContextPane_ = pane;
         contextMenuTargetRole_ = role;
         HMENU menu = CreatePopupMenu();
@@ -66177,10 +67008,12 @@ void RefreshUiFeedbackTicker() {
                 kComparePasteImage, L"粘贴图片");
         }
 
-        const bool hasRealFile = compareSession_.PaneSourceKind()[index] == ImageLoadSourceKind::File &&
-            !compareSession_.PanePath()[index].empty();
-        const bool roleReplacementPending = compareSession_.PendingSourceByRole()[index].has_value();
         if (hasRealFile) {
+            if (canAutoExportFormat) {
+                AppendMenuW(menu, MF_SEPARATOR, 0u, nullptr);
+                AppendMenuW(menu, MF_STRING | (canAutoExportNow ? MF_ENABLED : MF_GRAYED),
+                    kCompareExportPaneImage, L"导出图片");
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0u, nullptr);
             AppendMenuW(menu, MF_STRING | (roleReplacementPending ? MF_GRAYED : MF_ENABLED),
                 kCompareExcludePane, L"排除当前照片");
@@ -66209,6 +67042,20 @@ void RefreshUiFeedbackTicker() {
             SwitchHiddenComparePaneRole(compareContextPane_, *switchRole);
         } else if (command == kComparePasteImage && contextMenuTargetRole_) {
             PasteClipboardIntoCompareRole(*contextMenuTargetRole_);
+        } else if (command == kCompareExportPaneImage) {
+            compareContextPane_ = -1;
+            contextMenuTargetRole_.reset();
+            if (workspaceMode_ == WorkspaceMode::Compare &&
+                !shuttingDown_.load(std::memory_order_acquire) &&
+                !autoCompareTransferActive_ &&
+                !capturedPanePath.empty()) {
+                AutoImageExportRequestContext exportContext{};
+                exportContext.source = AutoImageExportRequestSource::ComparePaneContextMenu;
+                exportContext.comparePane = pane;
+                exportContext.compareRole = role;
+                StartAutoImageExport({capturedPanePath}, exportContext);
+            }
+            return;
         } else if (command == kCompareExcludePane) {
             ExcludeCompareContextPane();
         } else if (command == kCompareDeletePane) {
@@ -66365,40 +67212,59 @@ void RefreshUiFeedbackTicker() {
             auxiliaryThreads_.emplace_back([this, generation, sourcePath, tempDirectory,
                     paths = std::move(paths), photoshop = std::move(photoshop)]() mutable {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
-                auto result = std::make_unique<AiPhotoshopAsyncResult>();
-                result->generation = generation;
-                result->sourcePath = sourcePath;
-                result->tempDirectory = tempDirectory;
-                std::wstring resolved = photoshop;
-                if (resolved.empty()) resolved = fasticc::DetectInstalledEditors([this]{ return shuttingDown_.load(); }).photoshop;
-                if (shuttingDown_.load()) {
-                    result->error = L"发送 Photoshop 已取消";
-                } else if (resolved.empty()) {
-                    result->error = L"未检测到 Adobe Photoshop";
-                } else {
-                    for (const auto& path : paths) {
-                        if (shuttingDown_.load()) { result->error = L"发送 Photoshop 已取消"; break; }
-                        if (!fasticc::LaunchEditor(hwnd_, resolved, path)) {
-                            result->error = L"Photoshop 打开 AI 元素失败";
-                            break;
+                struct InFlightGuard {
+                    std::atomic<unsigned>& count;
+                    ~InFlightGuard() noexcept { count.fetch_sub(1u, std::memory_order_acq_rel); }
+                } inFlightGuard{aiPhotoshopInFlight_};
+                bool published = false;
+                try {
+                    if (ControlledGuiValidationMode() &&
+                        GetEnvironmentVariableW(L"QIEWER_TEST_FAIL_AI_PHOTOSHOP_WORKER", nullptr, 0u) != 0u) {
+                        throw std::runtime_error("controlled-ai-photoshop-worker-failure");
+                    }
+                    auto result = std::make_unique<AiPhotoshopAsyncResult>();
+                    result->generation = generation;
+                    result->sourcePath = sourcePath;
+                    result->tempDirectory = tempDirectory;
+                    std::wstring resolved = photoshop;
+                    if (resolved.empty()) resolved = fasticc::DetectInstalledEditors([this]{ return shuttingDown_.load(); }).photoshop;
+                    if (shuttingDown_.load()) {
+                        result->error = L"发送 Photoshop 已取消";
+                    } else if (resolved.empty()) {
+                        result->error = L"未检测到 Adobe Photoshop";
+                    } else {
+                        for (const auto& path : paths) {
+                            if (shuttingDown_.load()) { result->error = L"发送 Photoshop 已取消"; break; }
+                            if (!fasticc::LaunchEditor(hwnd_, resolved, path)) {
+                                result->error = L"Photoshop 打开 AI 元素失败";
+                                break;
+                            }
+                            result->launchedPaths.push_back(path);
                         }
-                        result->launchedPaths.push_back(path);
+                    }
+                    if (!result->tempDirectory.empty()) {
+                        fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", result->tempDirectory);
+                        if (!result->error.empty())
+                            result->error += L"；暂存保留供检查：" + result->tempDirectory;
+                    }
+                    const auto publication = aiPhotoshopMailbox_.PublishRetained(std::move(result), [this](std::uintptr_t id) {
+                        return PostMessageW(hwnd_, kMessageAiPhotoshopReady, 0, static_cast<LPARAM>(id)) != FALSE;
+                    });
+                    published = publication.id != 0u;
+                } catch (...) {
+                    if (!tempDirectory.empty()) {
+                        try { fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", tempDirectory); } catch (...) {}
                     }
                 }
-                if (!result->tempDirectory.empty()) {
-                    fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", result->tempDirectory);
-                    if (!result->error.empty())
-                        result->error += L"；暂存保留供检查：" + result->tempDirectory;
+                if (!published && !shuttingDown_.load(std::memory_order_acquire)) {
+                    auto recorded = aiPhotoshopTerminalFailure_.load(std::memory_order_acquire);
+                    while (recorded < generation && !aiPhotoshopTerminalFailure_.compare_exchange_weak(
+                            recorded, generation, std::memory_order_acq_rel)) {}
                 }
-                const auto publication = aiPhotoshopMailbox_.PublishRetained(std::move(result), [this](std::uintptr_t id) {
-                    return PostMessageW(hwnd_, kMessageAiPhotoshopReady, 0, static_cast<LPARAM>(id)) != FALSE;
-                });
-                if (publication.id == 0u)
-                    aiPhotoshopTerminalFailure_.store(generation, std::memory_order_release);
-                aiPhotoshopInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
             aiPhotoshopInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             retainTemporaryDirectory(tempDirectory);
             ShowToast(L"无法启动 Photoshop 发送任务；暂存保留：" + tempDirectory, fasticc::UiToastKind::WarningOrError);
         }
@@ -66636,6 +67502,12 @@ void RefreshUiFeedbackTicker() {
         }
         items.push_back({kContextEdit, externalEditText,
             hasRealFile && contextOperationGate.CanStartExternalEdit().allowed, false});
+        const bool canAutoExportFormat = hasRealFile && IsAutoExportImageExtension(path);
+        if (canAutoExportFormat) {
+            const bool canAutoExportNow =
+                contextOperationGate.CanStartAutoImageExport().allowed && !batchConversionDialogActive_;
+            items.push_back({kContextExportImage, L"导出图片", canAutoExportNow, false});
+        }
         items.push_back({0u, L"", false, true});
         std::wstring ocrReason;
         const bool ocrAvailable = OperationAvailable(kOperationOcr, &ocrReason);
@@ -66677,6 +67549,15 @@ void RefreshUiFeedbackTicker() {
         items.push_back({0u, L"", false, true});
         items.push_back({kContextPasteImage, L"粘贴图片", ClipboardImageAvailable() && !clipboardPasteBusy_, false});
         ShowRoundedContextPopup(std::move(items), x, y, false, false, hasRealFile);
+        if (canAutoExportFormat && contextPopupWindow_) {
+            PendingContextExportTarget target{};
+            target.path = path;
+            target.context.source = AutoImageExportRequestSource::NormalCanvasContextMenu;
+            target.context.normalGeneration = imageLoad_.CurrentGeneration();
+            target.expectedCommandId = kContextExportImage;
+            target.armed = true;
+            pendingContextExport_ = std::move(target);
+        }
     }
 
     void ToggleFullscreen() {
@@ -71612,6 +72493,8 @@ private:
     std::unordered_map<std::wstring, std::uint64_t> thumbnailSidebarProbePending_;
     std::atomic<std::uint64_t> thumbnailSidebarProbeGeneration_{0u};
     std::wstring thumbnailSidebarContextPath_;
+    PendingContextExportTarget pendingContextExport_{};
+    bool batchConversionDialogActive_ = false;
     bool normalThumbnailBrowseOverrideActive_ = false;
     bool normalThumbnailFilterExpanded_ = false;
     bool normalThumbnailSortExpanded_ = false;
@@ -72608,11 +73491,12 @@ private:
     bool autoCompareTransferActive_ = false;
     std::mutex autoCompareCompletionMutex_;
     std::unique_ptr<AutoCompareIpcAsyncResult> autoCompareCompletion_;
-    bool suppressAutoCompareOnEnter_ = false;
     bool runningImageHostPublished_ = false;
     std::wstring runningImageHostPublishedPath_;
     std::atomic<std::uint64_t> runningImagePanelGeneration_{0u};
     std::atomic<std::uint64_t> runningImagePanelActionGeneration_{0u};
+    std::atomic<std::uint64_t> runningImagePanelQueryTerminalFailure_{0u};
+    std::atomic<std::uint64_t> runningImagePanelActionTerminalFailure_{0u};
     bool runningImagePanelQueryActive_ = false;
     bool runningImagePanelRefreshPending_ = false;
     bool runningImagePanelActionBusy_ = false;
@@ -72777,78 +73661,246 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
         return 1;
     }
 
+    const FileIdentityRecord sourceIdentity =
+        QueryFileIdentity(sourcePath, fasticc::FileIdentityQuerySite::DecodeBefore);
+    if (!sourceIdentity.valid) return 1;
+
+    const std::filesystem::path src(sourcePath);
+    const std::wstring ext = ToLower(src.extension().wstring());
+    if (ext == L".apng" || (ext == L".png" && HasAnimatedPngControlChunk(sourcePath))) {
+        return 1;
+    }
+
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
         return 1;
     }
+    struct ComScope final {
+        bool initialized = false;
+        ~ComScope() noexcept {
+            ClearWorkerColorContextCache();
+            if (initialized) CoUninitialize();
+        }
+    } comScope{SUCCEEDED(com)};
 
     IWICImagingFactory* factory = nullptr;
     HRESULT hr = CoCreateInstance(
         CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&factory));
     if (FAILED(hr) || !factory) {
-        if (SUCCEEDED(com)) CoUninitialize();
         return 1;
     }
+    struct FactoryScope final {
+        IWICImagingFactory* ptr = nullptr;
+        ~FactoryScope() noexcept { SafeRelease(ptr); }
+    } factoryScope{factory};
 
     const fasticc::AppSettings settings = fasticc::LoadSettings();
     const int jpegQuality = std::clamp(settings.quickJpegQuality, 1, 100);
     const int pngQuality = std::clamp(settings.quickPngQuality, 1, 100);
 
+    bool isPng = (ext == L".png");
+    const bool isJpeg = fasticc::IsJpegFamilyExtension(ext);
+    const bool structuredSource =
+        IsPsdExtension(sourcePath) || IsAiExtension(sourcePath) || IsRawExtension(sourcePath);
+
+    std::unique_ptr<BatchNativeColorInput> nativeInput;
+    if (!structuredSource) {
+        BatchNativeColorInput candidate{};
+        if (DecodeBatchNativeColorInput(factory, sourcePath, {}, candidate) == S_OK &&
+            candidate.width > 0u && candidate.height > 0u) {
+            nativeInput = std::make_unique<BatchNativeColorInput>(std::move(candidate));
+        }
+    }
+
+    bool prelimNativeSupported = false;
+    if (nativeInput) {
+        if (!isPng && !isJpeg) isPng = nativeInput->meaningfulAlpha;
+        const GUID prelimContainer = isPng ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
+        prelimNativeSupported = BatchNativeFormatSupportedByTarget(
+            prelimContainer, nativeInput->model, nativeInput->meaningfulAlpha);
+    }
+
     std::shared_ptr<DecodedImage> image;
-    hr = DecodeImageFile(factory, sourcePath, L"", image, 0u, false, false, nullptr);
-    if (FAILED(hr) || !image || image->width == 0u || image->height == 0u) {
-        SafeRelease(factory);
-        if (SUCCEEDED(com)) CoUninitialize();
+    std::shared_ptr<DecodedImage> quantizedPng;
+    const DecodedImage emptyImage{};
+    if (!prelimNativeSupported) {
+        nativeInput.reset();
+        hr = DecodeImageFile(factory, sourcePath, L"", image, 0u, false, false, nullptr);
+        if (FAILED(hr) || !image || image->width == 0u || image->height == 0u ||
+            image->srgbPixels.empty() || image->IsAnimated() || image->animationSource) {
+            return 1;
+        }
+        if (!isPng && !isJpeg) {
+            isPng = HasMeaningfulAlpha(*image);
+        }
+    }
+
+    const FileIdentityRecord decodedIdentity =
+        QueryFileIdentity(sourcePath, fasticc::FileIdentityQuerySite::DecodeAfter);
+    if (!SameFileIdentity(sourceIdentity, decodedIdentity)) {
         return 1;
     }
 
-    std::filesystem::path src(sourcePath);
-    std::wstring ext = ToLower(src.extension().wstring());
-    bool isPng = (ext == L".png");
-    const bool isJpeg = fasticc::IsJpegFamilyExtension(ext);
-    if (!isPng && !isJpeg) {
-        isPng = HasMeaningfulAlpha(*image);
-    }
+    const GUID container = isPng ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
     const std::wstring outExt = isPng ? L".png" : L".jpg";
-    const std::wstring stem = src.stem().wstring();
-    const std::filesystem::path parent = src.parent_path();
+    std::wstring stem = src.stem().wstring();
+    if (stem.empty()) stem = L"compressed";
+    const std::filesystem::path parent = src.parent_path().empty()
+        ? std::filesystem::path(L".") : src.parent_path();
     const std::wstring targetBase = stem + L"_compressed";
-    std::filesystem::path candidate = parent / (targetBase + outExt);
-    int counter = 1;
-    while (std::filesystem::exists(candidate)) {
-        candidate = parent / (targetBase + L"_" + std::to_wstring(counter++) + outExt);
-    }
-    const std::wstring outputPath = candidate.wstring();
+    const std::wstring safeMetadataSource = structuredSource ? std::wstring{} : sourcePath;
 
-    bool success = false;
-    if (isPng) {
-        DecodedImage quantized;
-        if (fasticc::ApplyPngPerceptualQuantization(*image, pngQuality, quantized, nullptr)) {
-            success = SUCCEEDED(EncodeImageToFile(
-                outputPath, GUID_ContainerFormatPng, quantized, 100, sourcePath, factory, false, 0u));
-        } else {
-            success = SUCCEEDED(EncodeImageToFile(
-                outputPath, GUID_ContainerFormatPng, *image, 100, sourcePath, factory, false, 0u));
+    constexpr unsigned int kMaxAttempts = 10000u;
+    for (unsigned int attempt = 0u; attempt < kMaxAttempts; ++attempt) {
+        const std::wstring suffix = attempt == 0u
+            ? std::wstring{} : L"_" + std::to_wstring(attempt);
+        const std::wstring outputPath = (parent / (targetBase + suffix + outExt)).wstring();
+        const DWORD dstAttr = GetFileAttributesW(outputPath.c_str());
+        if (dstAttr != INVALID_FILE_ATTRIBUTES) continue;
+        const DWORD probeErr = GetLastError();
+        if (probeErr != ERROR_FILE_NOT_FOUND && probeErr != ERROR_PATH_NOT_FOUND) return 1;
+
+        const FileIdentityRecord beforeEncode =
+            QueryFileIdentity(sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary);
+        if (!SameFileIdentity(sourceIdentity, beforeEncode)) return 1;
+
+        const std::wstring temporary = BuildSiblingTemporaryPath(outputPath, L".qcmp");
+        FileIdentityRecord stagedIdentity{};
+        const auto cleanupStage = [&]() noexcept {
+            if (stagedIdentity.valid) {
+                fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
+                stagedIdentity = {};
+            }
+        };
+
+        bool verified = false;
+        if (nativeInput) {
+            const HRESULT encodeHr = EncodeImageToFile(
+                temporary, container, emptyImage, jpegQuality, safeMetadataSource,
+                factory, false, 0u, &stagedIdentity, nativeInput.get());
+            if (encodeHr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT) {
+                cleanupStage();
+                nativeInput.reset();
+                if (!image) {
+                    hr = DecodeImageFile(factory, sourcePath, L"", image, 0u, false, false, nullptr);
+                    if (FAILED(hr) || !image || image->width == 0u || image->height == 0u ||
+                        image->srgbPixels.empty() || image->IsAnimated() || image->animationSource) {
+                        return 1;
+                    }
+                }
+            } else if (SUCCEEDED(encodeHr) && stagedIdentity.valid &&
+                       stagedIdentity.hasStableFileId && stagedIdentity.fileSize > 0u) {
+                const bool expectAlpha = isPng && nativeInput->meaningfulAlpha;
+                verified = VerifyEncodedImageFile(
+                    temporary, nativeInput->width, nativeInput->height, expectAlpha,
+                    &container, factory, false, {}, nativeInput.get(), true);
+                if (!verified) {
+                    cleanupStage();
+                    return 1;
+                }
+            } else {
+                cleanupStage();
+                return 1;
+            }
         }
-    } else {
-        fasticc::FastJpegEncodeOptions options{};
-        options.quality = jpegQuality;
-        options.optimizeHuffman = true;
-        options.progressive = false;
-        options.chroma444 = false;
-        if (!HasMeaningfulAlpha(*image)) {
-            success = fasticc::EncodeJpegFast(outputPath, *image, options, nullptr);
+        if (!nativeInput) {
+            const UINT expectedWidth = image->width;
+            const UINT expectedHeight = image->height;
+            const bool expectAlpha = isPng && HasMeaningfulAlpha(*image);
+            if (isPng) {
+                if (!quantizedPng) {
+                    auto candidateQuantized = std::make_shared<DecodedImage>();
+                    if (fasticc::ApplyPngPerceptualQuantization(
+                            *image, pngQuality, *candidateQuantized, nullptr)) {
+                        quantizedPng = std::move(candidateQuantized);
+                    } else {
+                        quantizedPng = image;
+                    }
+                }
+                const HRESULT encodeHr = EncodeImageToFile(
+                    temporary, GUID_ContainerFormatPng, *quantizedPng, 100, safeMetadataSource,
+                    factory, false, 0u, &stagedIdentity);
+                if (SUCCEEDED(encodeHr) && stagedIdentity.valid &&
+                    stagedIdentity.hasStableFileId && stagedIdentity.fileSize > 0u) {
+                    verified = VerifyEncodedImageFile(
+                        temporary, expectedWidth, expectedHeight, expectAlpha,
+                        &container, factory, false, {}, nullptr, true);
+                }
+            } else {
+                const bool allowFastJpeg = !HasMeaningfulAlpha(*image) &&
+                    !image->usedEmbeddedIcc && !image->ignoredBrokenIcc;
+                if (allowFastJpeg) {
+                    fasticc::FastJpegEncodeOptions options{};
+                    options.quality = jpegQuality;
+                    options.optimizeHuffman = true;
+                    options.progressive = false;
+                    options.chroma444 = false;
+                    options.metadataSource = safeMetadataSource;
+                    if (fasticc::EncodeJpegFast(
+                            temporary, *image, options, nullptr, nullptr, &stagedIdentity) &&
+                        stagedIdentity.valid && stagedIdentity.hasStableFileId &&
+                        stagedIdentity.fileSize > 0u) {
+                        verified = VerifyEncodedImageFile(
+                            temporary, expectedWidth, expectedHeight, false,
+                            &container, factory, false, {}, nullptr, true);
+                    }
+                    if (!verified) cleanupStage();
+                }
+                if (!verified) {
+                    const HRESULT encodeHr = EncodeImageToFile(
+                        temporary, GUID_ContainerFormatJpeg, *image, jpegQuality,
+                        image->ignoredBrokenIcc ? std::wstring{} : safeMetadataSource,
+                        factory, false, 0u, &stagedIdentity);
+                    if (SUCCEEDED(encodeHr) && stagedIdentity.valid &&
+                        stagedIdentity.hasStableFileId && stagedIdentity.fileSize > 0u) {
+                        verified = VerifyEncodedImageFile(
+                            temporary, expectedWidth, expectedHeight, false,
+                            &container, factory, false, {}, nullptr, true);
+                    }
+                }
+            }
+            if (!verified) {
+                cleanupStage();
+                return 1;
+            }
         }
-        if (!success) {
-            success = SUCCEEDED(EncodeImageToFile(
-                outputPath, GUID_ContainerFormatJpeg, *image, jpegQuality, sourcePath, factory, false, 0u));
+
+        const FileIdentityRecord beforePublish =
+            QueryFileIdentity(sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary);
+        if (!SameFileIdentity(sourceIdentity, beforePublish)) {
+            cleanupStage();
+            return 1;
         }
+
+        const fasticc::FileCommitPublishResult publication =
+            fasticc::FileCommitTransaction::PublishNew(temporary, outputPath, &stagedIdentity);
+        if (publication.committed) {
+            const std::wstring committedPath = publication.committedPath.empty()
+                ? outputPath : publication.committedPath;
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, committedPath.c_str(), nullptr);
+            return 0;
+        }
+        if (publication.publicationUnknown || !publication.recoveryPath.empty()) {
+            return 1;
+        }
+        if (publication.retainedStagedIdentity.valid &&
+            publication.retainedStagedIdentity.hasStableFileId) {
+            stagedIdentity = publication.retainedStagedIdentity;
+        }
+        if (!publication.stagedPath.empty() &&
+            !fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity)) {
+            return 1;
+        }
+        stagedIdentity = {};
+        if (publication.errorCode == ERROR_FILE_EXISTS ||
+            publication.errorCode == ERROR_ALREADY_EXISTS) {
+            continue;
+        }
+        return 1;
     }
 
-    SafeRelease(factory);
-    if (SUCCEEDED(com)) CoUninitialize();
-    return success ? 0 : 1;
+    return 1;
 }
 
 int ViewerApp::RunPngCompressionWorker(
@@ -73029,10 +74081,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (argv) LocalFree(argv);
         return result;
     }
-    if (argv && argc >= 3 && _wcsicmp(argv[1], L"--export-psd") == 0) {
+    if (argv && argc >= 3 && (_wcsicmp(argv[1], L"--export-image") == 0 ||
+                              _wcsicmp(argv[1], L"--export-psd") == 0)) {
         std::vector<std::wstring> paths;
         for (int index = 2; index < argc; ++index) paths.emplace_back(argv[index]);
-        const int result = ViewerApp::RunBatchConversionCommandLine(instance, paths, true);
+        const int result = ViewerApp::RunBatchConversionCommandLine(
+            instance, paths, fasticc::ImageOutputIntent::AutoExportImage);
         LocalFree(argv);
         return result;
     }

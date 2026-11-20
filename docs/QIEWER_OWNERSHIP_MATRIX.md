@@ -412,3 +412,13 @@ folder case-policy verification (`RecycleNativeSource` for ordinary deletion,
 `CreateUndoCheckpoint` only for checkpoint-backed Split removal).
 This transport neither becomes a second browse owner nor re-adopts a current
 RAW pathname after an old snapshot or request has been invalidated.
+
+In-app auto-export menus (`ShowImageContextMenu`, `ShowComparePaneContextMenu`,
+`ShowNormalThumbnailBrowserContextMenu`, `ShowCompareThumbnailBrowserContextMenu`)
+are pure request adapters governed by `OperationGate::CanStartAutoImageExport`
+(`CanStartBatchConversion` for `kOperationBatchConvert`). They capture the clicked
+item/pane path and `AutoImageExportRequestContext` into local/`pendingContextExport_`
+transport only for that popup invocation and forward to `StartAutoImageExport` ->
+`RunAutoImageExportDialog` (`ShowBatchConversionDialog` + `FileCommitTransaction`),
+without creating a second export runtime or mutating `CompareSessionRuntime`,
+navigation, or `EditWorkspaceSession` ownership.

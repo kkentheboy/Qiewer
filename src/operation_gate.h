@@ -125,10 +125,13 @@ public:
     OperationGateDecision CanRemoveSplitSource() const noexcept;
     OperationGateDecision CanEnterEdit() const noexcept;
     OperationGateDecision CanStartExternalEdit() const noexcept;
+    OperationGateDecision CanStartAutoImageExport() const noexcept;
+    OperationGateDecision CanStartBatchConversion() const noexcept;
     OperationGateDecision CanPresentEditControls() const noexcept;
 
 private:
     OperationGateDecision CanPrepareSourceRemoval() const noexcept;
+    OperationGateDecision CanOpenImageOutputDialog(bool requireSettledBrowse) const noexcept;
     static OperationGateDecision Allow() noexcept { return {true, OperationGateBlock::None}; }
     static OperationGateDecision Block(OperationGateBlock reason) noexcept { return {false, reason}; }
 

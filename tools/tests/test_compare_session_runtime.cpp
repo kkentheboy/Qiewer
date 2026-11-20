@@ -171,8 +171,11 @@ int main(){
         fasticc::CompareSessionRuntime delivery;
         const auto failed=delivery.BeginUpgradeRequest(0u,L"delivery.jpg");
         delivery.SetActualSizePending(0u,true);
+        assert(!delivery.HasUpgradeDeliveryFailure());
         assert(delivery.RecordUpgradeDeliveryFailure(0u,failed.ticket));
+        assert(delivery.HasUpgradeDeliveryFailure());
         assert(delivery.SettleUpgradeDeliveryFailure(0u));
+        assert(!delivery.HasUpgradeDeliveryFailure());
         assert(delivery.UpgradeState()[0]==fasticc::CompareUpgradeState::Failed &&
                !delivery.ActualSizePending()[0]);
         assert(!delivery.SettleUpgradeDeliveryFailure(0u));

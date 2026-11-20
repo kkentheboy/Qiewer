@@ -740,7 +740,6 @@ int main() {
         gpuEntry.height = 1080;
         gpuEntry.bytes = 1920 * 1080 * 4;
         gpuEntry.payloadBinding = img1;
-        gpuEntry.payloadAddress = img1.get();
         gpuEntry.displayProxy = true;
         gpuEntry.sourceWidth = 3840;
         gpuEntry.sourceHeight = 2160;
@@ -761,6 +760,51 @@ int main() {
         imgComposite->displayProxy = false;
         assert(!fasticc::MatchesGpuFrameVariant(gpuEntry, *imgComposite));
         assert(!fasticc::MatchesGpuFramePayload(gpuEntry, imgComposite));
+
+        // Ordinary raster exact live payloadBinding enforcement (expired/empty bindings fail closed)
+        {
+            auto raster1 = std::make_shared<fasticc::DecodedImage>();
+            raster1->width = 1600;
+            raster1->height = 1200;
+            raster1->sourceWidth = 1600;
+            raster1->sourceHeight = 1200;
+            raster1->maximumDecodedEdge = 0;
+            raster1->displayProxy = false;
+            raster1->fromPsdPreview = false;
+            raster1->fromRawPreview = false;
+            raster1->displayPixels = {5, 6, 7, 8};
+
+            fasticc::GpuFrameEntry rasterEntry{};
+            rasterEntry.bitmap = reinterpret_cast<ID2D1Bitmap*>(11u);
+            rasterEntry.width = raster1->width;
+            rasterEntry.height = raster1->height;
+            rasterEntry.bytes = static_cast<std::size_t>(raster1->width) * raster1->height * 4u;
+            rasterEntry.displayProxy = false;
+            rasterEntry.sourceWidth = raster1->sourceWidth;
+            rasterEntry.sourceHeight = raster1->sourceHeight;
+            rasterEntry.maximumDecodedEdge = 0;
+            rasterEntry.fromPsdPreview = false;
+            rasterEntry.fromRawPreview = false;
+            rasterEntry.displayPrepared = true;
+
+            // Default empty payloadBinding must NOT match even with identical variant
+            assert(!fasticc::MatchesGpuFramePayload(rasterEntry, raster1));
+
+            // Live binding matches exact same DecodedImage instance
+            rasterEntry.payloadBinding = raster1;
+            assert(fasticc::MatchesGpuFramePayload(rasterEntry, raster1));
+
+            // Different live object with identical variant must NOT match
+            auto raster2 = std::make_shared<fasticc::DecodedImage>(*raster1);
+            assert(!fasticc::MatchesGpuFramePayload(rasterEntry, raster2));
+
+            // Expired weak binding (original shared_ptr destroyed) must NOT match a new object
+            raster1.reset();
+            assert(rasterEntry.payloadBinding.expired());
+            auto raster3 = std::make_shared<fasticc::DecodedImage>(*raster2);
+            assert(!fasticc::MatchesGpuFramePayload(rasterEntry, raster2));
+            assert(!fasticc::MatchesGpuFramePayload(rasterEntry, raster3));
+        }
 
         // B2: PSD CPU cache downgrade protection
         fasticc::ImageCacheRuntime psdCache;
@@ -906,7 +950,6 @@ int main() {
         rawGpuEntry.width = rawImg->width;
         rawGpuEntry.height = rawImg->height;
         rawGpuEntry.payloadBinding = rawImg;
-        rawGpuEntry.payloadAddress = rawImg.get();
         rawGpuEntry.displayProxy = true;
         rawGpuEntry.fromRawPreview = true;
         rawGpuEntry.sourceWidth = rawImg->sourceWidth;

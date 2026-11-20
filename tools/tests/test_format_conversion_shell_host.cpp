@@ -31,6 +31,8 @@ BOOL WINAPI TrackSelectionCreateProcessW(LPCWSTR application, LPWSTR command,
 namespace {
 constexpr CLSID kConversionClass = {0x4b109c7b, 0xe95f, 0x4c82,
     {0x94, 0x05, 0x65, 0xeb, 0x6d, 0xbd, 0x64, 0xc1}};
+constexpr CLSID kExportImageClass = {0x7e3b5d92, 0x4c18, 0x4a65,
+    {0xb3, 0xe1, 0x9f, 0x42, 0xd8, 0xc1, 0x05, 0xa3}};
 struct WindowSearch {
     DWORD pid;
     HWND window = nullptr;
@@ -213,6 +215,22 @@ int RunSelectionErrorTests() {
         std::wstring(parsed[2]) == normal[0] && std::wstring(parsed[3]) == normal[1],
         "normal conversion retains flag and all selected paths");
     if (parsed) LocalFree(parsed);
+    const std::vector<std::wstring> psdSample = {L"C:\\photo folder\\a.psd", L"C:\\photo folder\\b.cr3"};
+    check(BuildQiewerShellSelectionCommand(modulePath, psdSample,
+        ShellSelectionLaunchMode::QuickCompression, command, &error) == S_OK,
+        "explicit conversion mode builds command without extension guessing");
+    parsed = CommandLineToArgvW(command.c_str(), &count);
+    check(parsed && count == 4 && std::wstring(parsed[1]) == L"--quick-compress",
+        "QuickCompression keeps --quick-compress regardless of file extensions");
+    if (parsed) LocalFree(parsed);
+    check(BuildQiewerShellSelectionCommand(modulePath, psdSample,
+        ShellSelectionLaunchMode::ExportImage, command, &error) == S_OK,
+        "explicit ExportImage mode builds --export-image command");
+    parsed = CommandLineToArgvW(command.c_str(), &count);
+    check(parsed && count == 4 && std::wstring(parsed[1]) == L"--export-image" &&
+        std::wstring(parsed[2]) == psdSample[0] && std::wstring(parsed[3]) == psdSample[1],
+        "ExportImage retains flag and all selected paths");
+    if (parsed) LocalFree(parsed);
     manyData->Release();
 
     std::cout << (passed ? "PASS" : "FAIL")
@@ -342,6 +360,10 @@ int wmain(int argc, wchar_t** argv) {
     const bool rejection = rejectPath || rejectCommand || rejectNull;
     const std::filesystem::path dll = std::filesystem::absolute(argv[1]);
     const std::filesystem::path source = std::filesystem::absolute(argv[2]);
+    const bool exportMode = !rejection &&
+        (qiewer::preview::HasFormatFeature(qiewer::preview::DescribeFormat(source.wstring()).features, qiewer::preview::FormatFeature::Psd) ||
+         qiewer::preview::HasFormatFeature(qiewer::preview::DescribeFormat(source.wstring()).features, qiewer::preview::FormatFeature::Ai) ||
+         qiewer::preview::HasFormatFeature(qiewer::preview::DescribeFormat(source.wstring()).features, qiewer::preview::FormatFeature::Raw));
     const std::filesystem::path root = std::filesystem::absolute(argv[3]) /
         (L"host-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     std::filesystem::create_directories(root);
@@ -367,7 +389,8 @@ int wmain(int argc, wchar_t** argv) {
         wchar_t guid[50]{}; StringFromGUID2(isolated, guid, 50);
         const std::wstring eventName = L"Local\\QiewerShellHostTest-" + std::to_wstring(GetCurrentProcessId());
         ready = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
-        std::wstring command = L"\"" + dll.wstring() + L"\" --isolated-test " + guid + L" \"" + eventName + L"\"";
+        std::wstring command = L"\"" + dll.wstring() + L"\" --isolated-test " + guid + L" \"" + eventName + L"\"" +
+            (exportMode ? L" --export-image" : L"");
         STARTUPINFOW startup{}; startup.cb = sizeof(startup);
         serverReady = ready && CreateProcessW(dll.c_str(), command.data(), nullptr, nullptr,
             FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &server);
@@ -386,7 +409,7 @@ int wmain(int argc, wchar_t** argv) {
     HRESULT hr = E_FAIL;
     if (passed && localServer) hr = CoCreateInstance(isolated, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&target));
     else if (passed) {
-        hr = getClass(kConversionClass, IID_PPV_ARGS(&factory));
+        hr = getClass(exportMode ? kExportImageClass : kConversionClass, IID_PPV_ARGS(&factory));
         if (SUCCEEDED(hr)) hr = factory->CreateInstance(nullptr, IID_PPV_ARGS(&target));
     }
     if (SUCCEEDED(hr)) {
@@ -475,10 +498,10 @@ int wmain(int argc, wchar_t** argv) {
         DWORD_PTR count = 0;
         passed = SendMessageTimeoutW(GetDlgItem(search.window, 6209), LVM_GETITEMCOUNT,
             0, 0, SMTO_ABORTIFHUNG, 5000, &count) && count == 2;
-        if (source.extension() == L".psd" || source.extension() == L".psb") {
+        if (exportMode) {
             wchar_t title[80]{};
             GetWindowTextW(search.window, title, 80);
-            passed = passed && wcscmp(title, L"PSD / PSB 导出图片") == 0;
+            passed = passed && wcscmp(title, L"导出图片") == 0;
             const ULONGLONG exportDeadline = GetTickCount64() + 30000;
             bool exported = false;
             while (passed && GetTickCount64() < exportDeadline) {

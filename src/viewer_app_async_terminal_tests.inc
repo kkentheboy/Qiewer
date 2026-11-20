@@ -249,15 +249,96 @@
 
         const std::wstring source = CurrentSourcePath();
         const std::wstring target = (std::filesystem::path(source).parent_path() / L"paired.jpg").wstring();
+
+        // Q2: Verify all five scalar terminal slots keep the owner timer alive
+        // even when busy/in-flight counts are zero, consume once on pure WM_TIMER,
+        // and stop the timer once idle; also verify AI Photoshop worker exception
+        // releases aiPhotoshopInFlight_ via RAII after publishing its terminal slot.
+        {
+            if (!WaitForControlledOwnerCompletion([&]() {
+                    return !OwnerCompletionTransportActive() && !ownerCompletionTimerArmed_;
+                })) return 10;
+
+            const auto savedAiGeneration = aiElementEditGeneration_;
+            aiElementEditGeneration_ = 777u;
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_AI_PHOTOSHOP_WORKER", L"1");
+            auto* aiReq = new qiewer::aiedit::PhotoshopSendRequest{};
+            aiReq->generation = 777u;
+            aiReq->sourcePath = source;
+            aiReq->paths.push_back(source);
+            HandleAiPhotoshopSend(aiReq);
+            const bool aiWorkerRecovered =
+                WaitForControlledOwnerCompletion([&]() {
+                    return aiPhotoshopInFlight_.load(std::memory_order_acquire) == 0u &&
+                        aiPhotoshopTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_AI_PHOTOSHOP_WORKER", nullptr);
+            aiElementEditGeneration_ = savedAiGeneration;
+            if (!aiWorkerRecovered || aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
+                aiPhotoshopTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+                ownerCompletionTimerArmed_) return 11;
+
+            const auto verifyTerminalSlot = [&](auto armSlot, auto isCleared) -> bool {
+                armSlot();
+                if (!OwnerCompletionTransportActive() || !ArmOwnerCompletionTimer()) return false;
+                return WaitForControlledOwnerCompletion([&]() {
+                    return isCleared() && !ownerCompletionTimerArmed_;
+                });
+            };
+            if (!verifyTerminalSlot(
+                    [&]() { aiPhotoshopTerminalFailure_.store(9001u, std::memory_order_release); },
+                    [&]() { return aiPhotoshopTerminalFailure_.load(std::memory_order_acquire) == 0u; })) return 12;
+            if (!verifyTerminalSlot(
+                    [&]() { rightCompareCandidateTerminal_.store(9002u, std::memory_order_release); },
+                    [&]() { return rightCompareCandidateTerminal_.load(std::memory_order_acquire) == 0u; })) return 13;
+            if (!verifyTerminalSlot(
+                    [&]() { temporaryGroupExportTerminalFailure_.store(true, std::memory_order_release); },
+                    [&]() { return !temporaryGroupExportTerminalFailure_.load(std::memory_order_acquire); })) return 14;
+            if (!verifyTerminalSlot(
+                    [&]() { pdfExportTerminalFailure_.store(9003u, std::memory_order_release); },
+                    [&]() { return pdfExportTerminalFailure_.load(std::memory_order_acquire) == 0u; })) return 15;
+            if (!verifyTerminalSlot(
+                    [&]() { pdfPhotoshopTerminalFailure_.store(9004u, std::memory_order_release); },
+                    [&]() { return pdfPhotoshopTerminalFailure_.load(std::memory_order_acquire) == 0u; })) return 16;
+        }
+
+        // Q3: Running-image panel post failure and worker exception both settle
+        // autonomously under pure WM_TIMER and stop the timer once idle.
+        {
+            SetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_POST", L"1");
+            StartRunningImagePanelRequest(RunningImagePanelRequestKind::Refresh);
+            const bool panelPostRecovered = runningImagePanelQueryActive_ && ownerCompletionTimerArmed_ &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !runningImagePanelQueryActive_ &&
+                        runningImagePanelMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            SetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_POST", nullptr);
+            if (!panelPostRecovered) return 17;
+
+            SetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_WORKER", L"1");
+            StartRunningImagePanelRequest(RunningImagePanelRequestKind::Refresh);
+            const bool panelWorkerRecovered = runningImagePanelQueryActive_ && ownerCompletionTimerArmed_ &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !runningImagePanelQueryActive_ &&
+                        runningImagePanelQueryTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            SetEnvironmentVariableW(L"QIEWER_TEST_RUNNING_PANEL_FAIL_WORKER", nullptr);
+            if (!panelWorkerRecovered) return 18;
+        }
+
         SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_LOAD_POST", L"1");
         PrepareRightCompareCandidateAsync();
         const bool candidateRecovered = rightCompareCandidatePending_ &&
             WaitForControlledOwnerCompletion([&]() { return !rightCompareCandidatePending_; }) &&
             rightCompareCandidateReady_;
         CancelRightCompareCandidatePreparation();
-        suppressAutoCompareOnEnter_ = true;
-        ToggleCompareMode();
-        suppressAutoCompareOnEnter_ = false;
+        CompareEntryRequest enterRequest;
+        enterRequest.autoFill = CompareEntryAutoFillPolicy::None;
+        enterRequest.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        EnterCompareWorkspace(enterRequest);
         if (!candidateRecovered || workspaceMode_ != WorkspaceMode::Compare) return 2;
         const std::size_t index = CompareRoleIndex(CompareRole::Compare1);
         const int pane = ComparePaneForRole(CompareRole::Compare1);
@@ -283,8 +364,56 @@
         if (PresentCachedCompareNative(pane) || wall.visible || wall.closing ||
             compareSession_.ReadyNativeImage()[index] || compareSession_.ActualSizePending()[index] ||
             compareSession_.PaneImage()[index] != proxy || !compareSession_.PaneBitmap()[index]) return 4;
+
+        // Q3: Compare upgrade post failure settles autonomously under pure WM_TIMER,
+        // closes the pending thumbnail wall for the failed pane, and continues
+        // sequential Native warm-up on the remaining pane.
+        {
+            const std::size_t otherIndex = CompareRoleIndex(CompareRole::Original);
+            const int otherPane = ComparePaneForRole(CompareRole::Original);
+            if (otherPane < 0 || !compareSession_.PaneImage()[otherIndex]) return 19;
+            auto otherProxy = std::make_shared<DecodedImage>(*compareSession_.PaneImage()[otherIndex]);
+            otherProxy->displayProxy = true;
+            const auto otherIdentity = compareSession_.PaneIdentity()[otherIndex];
+            const std::wstring otherPath = compareSession_.PanePath()[otherIndex];
+            compareSession_.CommitPaneSource(otherIndex, otherProxy, FileImageLoadSource(otherPath), otherIdentity);
+            auto otherNative = std::make_shared<DecodedImage>();
+            otherNative->width = 64u;
+            otherNative->height = 64u;
+            otherNative->sourceWidth = 64u;
+            otherNative->sourceHeight = 64u;
+            otherNative->displayProxy = false;
+            otherNative->srgbPixels.assign(64u * 64u * 4u, 0xCCu);
+            otherNative->displayPixels = otherNative->srgbPixels;
+            compareSession_.SetReadyNativeImage(otherIndex, otherNative, otherIdentity);
+            compareSession_.SetQualityIntent(otherIndex, fasticc::CompareQualityIntent::NativePreferred);
+            compareSession_.SetUpgradeState(otherIndex, fasticc::CompareUpgradeState::Idle);
+
+            compareSession_.SetQualityIntent(index, fasticc::CompareQualityIntent::NativePreferred);
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Idle);
+            compareSession_.SetActualSizePending(index, true);
+            wall.visible = wall.closing = true;
+            wall.selectedPath = target;
+            wall.transitionStartedAt = 0u;
+
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_UPGRADE_POST", L"1");
+            QueueComparePaneUpgrade(pane, 0u);
+            const bool upgradeArmed = ownerCompletionTimerArmed_ && compareSession_.AnyUpgradeInFlight();
+            const bool upgradeSettled = upgradeArmed &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return compareSession_.UpgradeState()[index] == fasticc::CompareUpgradeState::Failed &&
+                        !compareSession_.HasUpgradeDeliveryFailure() &&
+                        !ownerCompletionTimerArmed_;
+                });
+            SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_UPGRADE_POST", nullptr);
+            if (!upgradeSettled || wall.visible || wall.closing ||
+                compareSession_.ActualSizePending()[index] ||
+                compareSession_.PaneImage()[index] != proxy || !compareSession_.PaneBitmap()[index] ||
+                compareSession_.UpgradeState()[otherIndex] != fasticc::CompareUpgradeState::Ready ||
+                compareSession_.PaneImage()[otherIndex] != otherNative) return 20;
+        }
         fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST",
-            L"PASS local OCR preparation and recognition, right compare candidate, Compare load and Native upload failure");
+            L"PASS local OCR, five terminal slots, AI worker exception, running panel, right compare candidate, Compare load/upgrade post failure and Native upload failure");
         return 0;
     }
 
@@ -299,9 +428,10 @@
         auto proxy = fasticc::BuildPreviewProxy(*native, 960u);
         if (!proxy || !proxy->displayProxy) return 2;
 
-        suppressAutoCompareOnEnter_ = true;
-        ToggleCompareMode();
-        suppressAutoCompareOnEnter_ = false;
+        CompareEntryRequest enterRequest;
+        enterRequest.autoFill = CompareEntryAutoFillPolicy::None;
+        enterRequest.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        EnterCompareWorkspace(enterRequest);
         const auto role = CompareRole::Compare1;
         const auto index = CompareRoleIndex(role);
         const int pane = ComparePaneForRole(role);
@@ -409,9 +539,10 @@
         if (candidate == windows.end() || self == windows.end() ||
             !GetPropW(peer, L"Qiewer.ControlledRunningPanel")) return -1;
         const std::vector<RunningImageWindowSnapshot> selected{*self, *candidate};
-        suppressAutoCompareOnEnter_ = true;
-        ToggleCompareMode();
-        suppressAutoCompareOnEnter_ = false;
+        CompareEntryRequest enterRequest;
+        enterRequest.autoFill = CompareEntryAutoFillPolicy::None;
+        enterRequest.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        EnterCompareWorkspace(enterRequest);
         SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_COMPLETION_POST", L"1");
         BeginAutoCompareFromOtherWindows(&selected);
         const bool retired = autoCompareTransferActive_ &&

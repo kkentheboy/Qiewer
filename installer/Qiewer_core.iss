@@ -27,6 +27,8 @@
 #define CompareDropClsidInno "{{442C9D47-882F-4106-8CC1-8B0CA58D22F8}"
 #define FormatConversionDropClsid "{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}"
 #define FormatConversionDropClsidInno "{{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}"
+#define ExportImageDropClsid "{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}"
+#define ExportImageDropClsidInno "{{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
 #define CmykThumbnailProviderVersion "1.26.0"
@@ -281,18 +283,173 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell"; ValueType: string; ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell"; ValueType: string; ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"
 
-; PSD/PSB image export verb. Reuse the format-conversion DropTarget transport and
-; keep the command available for multi-selection through the Player model.
+; PSD/PSB/AI/RAW unified image export verb. Uses its explicit ExportImage
+; DropTarget COM class and keeps the command available for multi-selection through the Player model.
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-psd ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#FormatConversionDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-psd ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerExportImage"; ValueType: string; ValueName: ""; ValueData: "导出图片"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerExportImage"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerExportImage\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#ExportImageDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerExportImage"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerExportImage\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --export-image ""%1"""
 
 ; Unified Open verb: a single selection browses normally; a multi-selection uses the existing Compare session.
 ; Keep the selection transport on the same static QiewerOpen verb so Explorer presents only one Qiewer action.
@@ -1359,15 +1516,19 @@ end;
 function VerifyFormatConversionDropTargetClass: Boolean;
 var
   Actual: String;
+  ExportActual: String;
   Expected: String;
 begin
   Expected := ExpandConstant('{app}\{#ShellProviderFileName}');
   Result := RegQueryStringValue(HKLM,
     'Software\Classes\CLSID\{#FormatConversionDropClsid}\InprocServer32', '', Actual) and
-    (CompareText(Actual, Expected) = 0);
+    (CompareText(Actual, Expected) = 0) and
+    RegQueryStringValue(HKLM,
+      'Software\Classes\CLSID\{#ExportImageDropClsid}\InprocServer32', '', ExportActual) and
+    (CompareText(ExportActual, Expected) = 0);
   if not Result then begin
-    Log('[ERROR] Qiewer Format Conversion DropTarget class mismatch; expected=' +
-      Expected + '; actual=' + Actual);
+    Log('[ERROR] Qiewer Format Conversion / Export Image DropTarget class mismatch; expected=' +
+      Expected + '; conversion=' + Actual + '; export=' + ExportActual);
   end;
 end;
 
@@ -1414,8 +1575,13 @@ end;
 function VerifyImageConversionVerbBinding(const Ext, Verb: String): Boolean;
 var
   Actual: String;
+  ExpectedClsid: String;
 begin
   Actual := '';
+  if CompareText(Verb, 'QiewerExportImage') = 0 then
+    ExpectedClsid := '{#ExportImageDropClsid}'
+  else
+    ExpectedClsid := '{#FormatConversionDropClsid}';
   Result :=
     RegQueryStringValue(HKLM,
       'Software\Classes\SystemFileAssociations\' + Ext +
@@ -1424,10 +1590,10 @@ begin
     RegQueryStringValue(HKLM,
       'Software\Classes\SystemFileAssociations\' + Ext +
       '\shell\' + Verb + '\DropTarget', 'Clsid', Actual) and
-    (CompareText(Actual, '{#FormatConversionDropClsid}') = 0);
+    (CompareText(Actual, ExpectedClsid) = 0);
   if not Result then begin
-    Log('[ERROR] Qiewer format conversion verb binding mismatch for ' + Ext +
-      '; expected Player/Clsid={#FormatConversionDropClsid}; actual=' + Actual);
+    Log('[ERROR] Qiewer format conversion/export verb binding mismatch for ' + Ext +
+      '; expected Player/Clsid=' + ExpectedClsid + '; actual=' + Actual);
   end;
 end;
 
@@ -1441,6 +1607,37 @@ begin
   Result :=
     VerifyImageConversionVerbBinding('.psd', 'QiewerExportImage') and
     VerifyImageConversionVerbBinding('.psb', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.ai', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.3fr', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.ari', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.arw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.bay', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.cr2', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.cr3', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.crw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.dcr', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.dng', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.erf', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.fff', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.gpr', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.iiq', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.k25', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.kdc', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.mef', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.mos', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.mrw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.nef', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.nrw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.orf', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.pef', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.raf', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.raw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.rw2', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.rwl', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.sr2', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.srf', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.srw', 'QiewerExportImage') and
+    VerifyImageConversionVerbBinding('.x3f', 'QiewerExportImage') and
     VerifyFormatConversionVerbBinding('.jpg') and
     VerifyFormatConversionVerbBinding('.jpeg') and
     VerifyFormatConversionVerbBinding('.jpe') and

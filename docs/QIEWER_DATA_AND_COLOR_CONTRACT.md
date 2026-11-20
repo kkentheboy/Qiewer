@@ -355,17 +355,62 @@ RawCore consumes unpacked RAW-domain samples and produces `linearWorkingRgb`. Th
 
 The existing legacy bitmap adapter is a compatibility boundary from Working data to the established 8-bit viewer path. Unsupported RAW layouts use guarded legacy fallback rather than mislabeling unsupported data.
 
-## 9. PSD
+## 9. Unified Image Output (`ImageOutputIntent::AutoExportImage`, `ManualConvert`, `--quick-compress`, In-App Save)
 
-Explorer's PSD/PSB Export Image command uses `DecodePsdComposite` at native
-dimensions with no monitor profile. It exports the same normalized sRGB
-composite used by the viewer, including its existing embedded/default CMYK ICC
-and fallback transforms. Monitor-prepared pixels and embedded-thumbnail fallback
-cannot authorize export. The full composite's actual alpha pixels select PNG
-when any pixel is nonopaque, otherwise JPEG (quality 95). An unused extra channel
-alone does not select PNG. Composite export supports 8- and 16-bit grayscale,
-RGB and CMYK. The export dialog reports unsupported pixel formats on the input
-row. The source PSD/PSB is retained.
+Explorer's `QiewerExportImage` (`--export-image` and legacy `--export-psd`) and all
+four in-app image context menus (`ShowImageContextMenu`, `ShowComparePaneContextMenu`,
+`ShowNormalThumbnailBrowserContextMenu`, `ShowCompareThumbnailBrowserContextMenu`)
+route through `StartAutoImageExport` / `RunAutoImageExportDialog` into the same
+`ShowBatchConversionDialog(..., MakeBatchConversionCallbacks(), ImageOutputIntent::AutoExportImage)`
+executor. `AutoExportImage`, `ManualConvert` (`ImageOutputIntent`), single-file
+`RunQuickCompressionCommandLine` (`--quick-compress`), and in-app save paths
+(`SaveImageOverPath`, `SaveImageOverOriginal`, `SaveImageToChosenPath`, `StartCompression`)
+share the same encoding (`EncodeImageToFile`), single-open verification
+(`VerifyEncodedImageFile` / `VerifySavedImageFile`), `FileCommitTransaction`
+(`PublishNew` / `ReplaceSource`), and `SHChangeNotify` capabilities, while each mode
+retains its own UI/document/session ownership. Eligible `AutoExportImage` extensions
+derive solely from `fasticc::IsAutoExportImageExtension`
+(`FormatFeature::{Psd, Ai, Raw}`), gated by `OperationGate::CanStartAutoImageExport`
+(`CanStartBatchConversion` for `kOperationBatchConvert`), with clicked context-menu
+targets and `AutoImageExportRequestContext` validated across unsaved-edit (`dirty_`)
+prompts so edits are neither silently discarded nor replaced by `displayPixels`/thumbnails.
+
+- **PSD/PSB**: `DecodePsdComposite` decodes at full native composite dimensions
+  with no monitor profile (`8-bit`, or `16-bit -> 8-bit` MSB precision reduction),
+  supporting RGB (`ConvertEmbeddedIccBgraToSrgb`), Gray (`ConvertEmbeddedIccGrayToSrgb`),
+  and CMYK (`ConvertEmbeddedIccCmykToSrgb`) ICC profiles as well as `BatchNativeColorInput`
+  preservation when the target container supports the color model (opaque CMYK -> JPEG
+  retains CMYK + CMYK ICC; Gray/RGB+ICC retain native model/ICC when compatible;
+  transparent CMYK -> PNG converts via ICC transform to sRGB with no CMYK ICC).
+  `AutoExportImage` skips redundant sRGB conversion when a ready native buffer suffices
+  and lazily falls back on unsupported native encoder negotiation. PSD/PSB files
+  never bypass the composite decoder with in-process WIC `CreateDecoderFromFilename`
+  metadata probing.
+- **AI**: `AiElementDocument::Open` + streaming `ForEachAiArtboardForImageOutput`
+  (using cancellation-aware `RenderArtboardForExport` directly without retained-scene
+  overhead) renders one artboard at a time at full vector scale (`144 DPI`, bounded
+  by `12288px` edge / `64M` pixel budget, carrying exact per-page DPI scaled on
+  resize) into premultiplied sRGB (`32bppPBGRA`). Each page is encoded, verified,
+  and published before rendering the next (`<stem>_page_1..N` for multi-artboard
+  documents), with prior committed pages preserved and reported if a later page
+  fails or is cancelled. Invalid/unsupported AI documents fail explicitly without
+  XMP or Shell thumbnail fallback.
+- **RAW**: `DecodeRawFullForImageOutput` runs `DecodeRawFullIsolated` (`raw_worker`
+  full development with camera color/white-balance/orientation) and decodes the
+  full bitmap via `DecodeWithWicMemory(..., L"", true, ...)`. RAW sources stay
+  isolated from in-process WIC metadata decoding and never fall back to
+  `DecodeRawPreviewIsolated`, embedded JPEG previews, or Shell thumbnails.
+- **Automatic target, metadata, & verification**: The full decoded/native image's real
+  alpha pixels select PNG (`HasMeaningfulAlpha` or `native.meaningfulAlpha`),
+  otherwise JPEG (quality 95; JPEG saves never require alpha verification).
+  Normalized sRGB saves strip incompatible ICC tags and normalize copied EXIF
+  `ColorSpace` tags (`40961`) to `1` (`sRGB`). `VerifyEncodedImageFile` performs
+  single-open validation of container, frame count, full dimensions, meaningful
+  alpha (for PNG), pixel color model / ICC bytes (for native outputs), and sRGB/RGB
+  ICC consistency (rejecting CMYK pixel formats or CMYK/Gray ICC leaks on normalized
+  sRGB outputs unless `verifyNormalizedSrgbColor == false` for explicit lossless
+  pass-through) before atomic `FileCommitTransaction::PublishNew` / `ReplaceSource`
+  and `SHChangeNotify`.
 
 `CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
 

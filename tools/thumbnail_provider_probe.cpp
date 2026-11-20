@@ -47,6 +47,9 @@ constexpr CLSID kProbeModelThumbnailClsid = {
 constexpr CLSID kProbeFormatConversionDropClsid = {
     0x4B109C7B, 0xE95F, 0x4C82,
     {0x94, 0x05, 0x65, 0xEB, 0x6D, 0xBD, 0x64, 0xC1}};
+constexpr CLSID kProbeExportImageDropClsid = {
+    0x7E3B5D92, 0x4C18, 0x4A65,
+    {0xB3, 0xE1, 0x9F, 0x42, 0xD8, 0xC1, 0x05, 0xA3}};
 constexpr CLSID kProbeRasterThumbnailClsid = {
     0x754a66fe, 0xd13e, 0x445b, {0xba, 0x7e, 0x57, 0x90, 0x86, 0xff, 0x28, 0x2b}};
 
@@ -146,11 +149,19 @@ public:
     }
 
     HRESULT CreateFormatConversionDropTarget(IDropTarget** target) const {
+        return CreateDropTargetForClsid(kProbeFormatConversionDropClsid, target);
+    }
+
+    HRESULT CreateExportImageDropTarget(IDropTarget** target) const {
+        return CreateDropTargetForClsid(kProbeExportImageDropClsid, target);
+    }
+
+    HRESULT CreateDropTargetForClsid(const CLSID& clsid, IDropTarget** target) const {
         if (!target) return E_POINTER;
         *target = nullptr;
         if (!getClassObject_) return E_UNEXPECTED;
         IClassFactory* factory = nullptr;
-        const HRESULT factoryResult = getClassObject_(kProbeFormatConversionDropClsid,
+        const HRESULT factoryResult = getClassObject_(clsid,
             IID_IClassFactory, reinterpret_cast<void**>(&factory));
         if (FAILED(factoryResult) || !factory) return FAILED(factoryResult) ? factoryResult : E_FAIL;
         const HRESULT result = factory->CreateInstance(nullptr, IID_IDropTarget,
@@ -1344,9 +1355,9 @@ bool HasShellNotificationChild() {
     return found;
 }
 
-bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
+bool RunDropTargetSmokeForClsid(const DirectProviderHost& host, const CLSID& clsid, const wchar_t* label) {
     IDropTarget* target = nullptr;
-    const HRESULT createHr = host.CreateFormatConversionDropTarget(&target);
+    const HRESULT createHr = host.CreateDropTargetForClsid(clsid, &target);
     POINTL point{};
     DWORD enterEffect = DROPEFFECT_NONE;
     DWORD overEffect = DROPEFFECT_NONE;
@@ -1365,12 +1376,17 @@ bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
         enterEffect == DROPEFFECT_COPY && SUCCEEDED(overHr) &&
         overEffect == DROPEFFECT_COPY && SUCCEEDED(leaveHr) &&
         dropHr == E_INVALIDARG && dropEffect == DROPEFFECT_NONE && !HasShellNotificationChild();
-    std::wcout << L"Format conversion DropTarget factory/invalid Drop: " <<
+    std::wcout << label << L" DropTarget factory/invalid Drop: " <<
         (ok ? L"passed" : L"failed") << L" (create=0x" << std::hex <<
         static_cast<unsigned long>(createHr) << L", drop=0x" <<
         static_cast<unsigned long>(dropHr) << std::dec << L")\n";
     if (target) target->Release();
     return ok;
+}
+
+bool RunFormatConversionDropTargetSmoke(const DirectProviderHost& host) {
+    return RunDropTargetSmokeForClsid(host, kProbeFormatConversionDropClsid, L"Format conversion") &&
+        RunDropTargetSmokeForClsid(host, kProbeExportImageDropClsid, L"Export image");
 }
 
 bool RunIsolatedFileStress(const std::filesystem::path& path, std::size_t calls) {

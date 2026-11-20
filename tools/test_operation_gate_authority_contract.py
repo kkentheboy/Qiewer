@@ -11,7 +11,7 @@ CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
 for token in (
     'class OperationGate', 'OperationGateState', 'OperationGateDecision',
     'CanMutateImage()', 'CanCommit()', 'CanReplaceSource()', 'CanNavigate()',
-    'CanDelete()', 'CanEnterEdit()', 'CanStartExternalEdit()',
+    'CanDelete()', 'CanEnterEdit()', 'CanStartExternalEdit()', 'CanStartAutoImageExport()',
     'CanPresentEditControls()'):
     assert token in GATE_H + GATE_CPP, token
 
@@ -52,6 +52,11 @@ assert '.CanNavigate()' in block('void NavigateTo(size_t index,', 'void Navigate
 assert '.CanDelete()' in block('bool DeletePhotoAsset(', 'void HandleDeletePhotoReady(')
 assert '.CanEnterEdit()' in block('bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepareTerminal(')
 assert '.CanStartExternalEdit()' in block('void EditCurrentImage(bool)', 'void HandleExternalEditReturn(')
+assert '.CanStartAutoImageExport()' in block('bool StartAutoImageExport(', 'void EditCurrentImage(bool)')
+assert '.CanStartAutoImageExport()' in block('void ShowImageContextMenu(', 'void ToggleFullscreen()')
+assert '.CanStartAutoImageExport()' in block('void ShowComparePaneContextMenu(', 'void DeleteCompareContextPane()')
+assert '.CanStartAutoImageExport()' in block('bool ShowNormalThumbnailBrowserContextMenu(', 'void UpdateNormalThumbnailBrowserHover(')
+assert '.CanStartAutoImageExport()' in block('bool ShowCompareThumbnailBrowserContextMenu(', 'void UpdateCompareThumbnailBrowserHover(')
 assert '.CanMutateImage()' in block('void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
 assert '.CanMutateImage()' in block('void FlipCurrent(bool horizontal)', 'void EnterChromaMode()')
 assert '.CanMutateImage()' in block('void EnterChromaMode()', 'void FinishChromaMode(')

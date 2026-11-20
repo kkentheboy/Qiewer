@@ -64,13 +64,21 @@ it remains separate from non-GUI CTest and installed-Explorer acceptance.
 The probes use an independent host; building it never authorizes registration or
 loading a development DLL into the real Explorer.
 
-The PSD/PSB `QiewerExportImage` verb reuses that same installed/DEV DropTarget.
-The shared transport derives PSD participation from the format catalogue; a
-selection containing PSD uses `--export-psd` and retains every selected path.
-Non-PSD members fail explicitly in the export executor. Export starts one batch
-dialog automatically with fixed native-size/automatic-format options. Formal
-verb registration and DEV participation derive from `installer/Qiewer_core.iss`;
-neither building nor testing this route authorizes real Shell registration.
+The unified `QiewerExportImage` (`导出图片`) verb covers `.psd`, `.psb`, `.ai`,
+and all `FormatFeature::Raw` extensions derived from `format_catalogue.h`. It
+uses its explicit installed (`kExportImageDropClsid`) and DEV
+(`kDevExportImageDropHostClsid`, `--export-image`) DropTarget COM classes while
+sharing `src/shell_integration/qiewer_shell_selection.cpp` CF_HDROP extraction,
+quoting, validation, and process launch with `QiewerQuickCompress`
+(`--quick-compress`). Extension-based guessing is never used to rewrite
+`--quick-compress` into export; `ExportImage` routes explicitly to
+`--export-image` (`--export-psd` forwards to the same `AutoExportImage` path)
+and retains every selected path. Unsupported members fail explicitly per row
+in the batch executor. Export starts one batch dialog automatically with
+fixed native-size/automatic-format options (`ImageOutputIntent::AutoExportImage`).
+Formal verb registration and DEV participation derive from
+`installer/Qiewer_core.iss`; neither building nor testing this route authorizes
+real Shell registration.
 
 The DEV preview uses `QiewerShellDropHost.exe`, a single-use out-of-process
 IDropTarget server with a separate LocalServer32 CLSID. Both adapters delegate

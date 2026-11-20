@@ -238,15 +238,9 @@ HRESULT BuildQiewerShellSelectionCommand(const std::wstring& executable,
         }
         command = QuoteShellArgument(executable);
         if (mode == ShellSelectionLaunchMode::QuickCompression) {
-            // Both installed and DEV DropTargets share this transport. A PSD
-            // export keeps the complete selection and never opens compression.
-            const bool psdSelection = std::any_of(paths.begin(), paths.end(),
-                [](const std::wstring& path) {
-                    return qiewer::preview::HasFormatFeature(
-                        qiewer::preview::DescribeFormat(path).features,
-                        qiewer::preview::FormatFeature::Psd);
-                });
-            command += psdSelection ? L" --export-psd" : L" --quick-compress";
+            command += L" --quick-compress";
+        } else if (mode == ShellSelectionLaunchMode::ExportImage) {
+            command += L" --export-image";
         } else if (paths.size() > 1u) {
             command += L" --compare-files";
         }

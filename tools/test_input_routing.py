@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -132,6 +133,39 @@ def main() -> int:
             failures = [line for line in details.splitlines() if "[NATIVE_NAVIGATION_TEST]" in line and "FAIL " in line]
             raise AssertionError(f"Compare directory regression failed: {compare_directory_result.value}\n" + "\n".join(failures))
         print("PASS Compare directory preparation, snapshot reuse, failure and truncation")
+    get_prop = gui.user32.GetPropW
+    get_prop.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+    get_prop.restype = wintypes.HANDLE
+    with viewer(exe, root / "C.png") as (normal_process, normal_hwnd):
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and not get_prop(normal_hwnd, "Qiewer.Compare.NormalHost"):
+            if normal_process.poll() is not None:
+                raise AssertionError("normal host exited before setting NormalHost property")
+            time.sleep(0.05)
+        if not get_prop(normal_hwnd, "Qiewer.Compare.NormalHost"):
+            raise AssertionError("normal host window never published Qiewer.Compare.NormalHost")
+        with viewer(exe, "--compare-files", root / "A.png", root / "B.png") as (compare_process, compare_hwnd):
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and not get_prop(compare_hwnd, "Qiewer.Compare.Master"):
+                if compare_process.poll() is not None:
+                    raise AssertionError(f"--compare-files exited unexpectedly: {compare_process.returncode}")
+                time.sleep(0.05)
+            if not get_prop(compare_hwnd, "Qiewer.Compare.Master"):
+                raise AssertionError("--compare-files did not create a Compare master window")
+            if compare_hwnd == normal_hwnd or get_prop(normal_hwnd, "Qiewer.Compare.Master"):
+                raise AssertionError("--compare-files hijacked the existing normal browsing window")
+            if normal_process.poll() is not None:
+                raise AssertionError("existing normal browsing window closed during --compare-files launch")
+            join_result = subprocess.run(
+                [str(exe), "--compare-files", str(root / "C.png")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if join_result.returncode != 0:
+                raise AssertionError(f"single-file --compare-files did not forward to active Compare master: {join_result.returncode}")
+        print("PASS --compare-files preserves existing normal windows and joins active Compare master")
     for name in ("A.png", "B.png", "C.png"):
         if not (root / name).is_file():
             raise AssertionError(f"Delete sink did not preserve fixture {name}")

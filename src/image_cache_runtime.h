@@ -81,7 +81,6 @@ struct GpuFrameEntry {
     bool nativeDetail = false;
 
     std::weak_ptr<const DecodedImage> payloadBinding{};
-    const void* payloadAddress = nullptr;
     bool displayProxy = false;
     std::uint32_t sourceWidth = 0;
     std::uint32_t sourceHeight = 0;
@@ -240,19 +239,10 @@ inline bool MatchesGpuFramePayload(
     if (!image) return false;
     if (!MatchesGpuFrameVariant(entry, *image)) return false;
     auto locked = entry.payloadBinding.lock();
-    if (locked) {
-        if (locked.get() != image.get()) return false;
-        if (entry.fromRawPreview &&
-            entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedEmbedded &&
-            entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedLibRaw) {
-            return false;
-        }
-        return true;
-    }
-    if (entry.payloadAddress != nullptr && entry.payloadAddress != static_cast<const void*>(image.get())) {
-        return false;
-    }
-    if (image->fromPsdPreview || entry.fromPsdPreview || image->fromRawPreview || entry.fromRawPreview) {
+    if (!locked || locked.get() != image.get()) return false;
+    if (entry.fromRawPreview &&
+        entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedEmbedded &&
+        entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedLibRaw) {
         return false;
     }
     return true;
