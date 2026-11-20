@@ -279,6 +279,12 @@ public:
     std::optional<UiAsyncTicket> TakeUpgradeDeliveryFailure(std::size_t index) {
         return index<kPaneCount ? async_.TakeDeliveryFailure(index,CompareAsyncLane::Upgrade) : std::nullopt;
     }
+    bool HasUpgradeDeliveryFailure() const noexcept {
+        return async_.HasDeliveryFailure(CompareAsyncLane::Upgrade);
+    }
+    bool HasLoadDeliveryFailure() const noexcept {
+        return async_.HasDeliveryFailure(CompareAsyncLane::Load);
+    }
     // UI-owner settlement for a failed upgrade pointer delivery. A stale or
     // already-consumed ticket leaves the current slot untouched.
     bool SettleUpgradeDeliveryFailure(std::size_t index) {
@@ -464,6 +470,7 @@ public:
     }
 
     CompareAsyncRuntime& Async() noexcept { return async_; }
+    const CompareAsyncRuntime& Async() const noexcept { return async_; }
     std::vector<CompareUpgradeThreadEntry>& UpgradeThreads() noexcept { return upgradeThreads_; }
     std::array<std::thread,4>& LoadThreads() noexcept { return loadThreads_; }
 

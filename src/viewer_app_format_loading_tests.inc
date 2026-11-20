@@ -989,8 +989,6 @@ void RunControlledCompareDirectoryTests(const std::wstring& path, Check&& check,
         if (!initialScanSettled) return;
         const std::wstring sourceDirectory =
             std::filesystem::path(path).parent_path().lexically_normal().wstring();
-        const bool previousSuppressAutoCompare = suppressAutoCompareOnEnter_;
-        suppressAutoCompareOnEnter_ = true;
 
         // Clear only the already-derived picker projection. This makes the
         // follow-up thumbnail scan observable while leaving FolderBrowseRuntime
@@ -1008,7 +1006,10 @@ void RunControlledCompareDirectoryTests(const std::wstring& path, Check&& check,
         check(HasCurrentDeferredFolderScan() && !folderBrowse_.FolderScanPending(),
             L"same-folder ordinary scan is deferred before Compare entry");
 
-        ToggleCompareMode();
+        CompareEntryRequest enterRequest;
+        enterRequest.autoFill = CompareEntryAutoFillPolicy::None;
+        enterRequest.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        EnterCompareWorkspace(enterRequest);
         const bool prefixWaitWasArmed = compareSession_.PendingPrefixAfterFolderScan();
         check(workspaceMode_ == WorkspaceMode::Compare &&
             folderBrowse_.FolderScanPending() &&
@@ -1135,7 +1136,60 @@ void RunControlledCompareDirectoryTests(const std::wstring& path, Check&& check,
             check(!stalePublished, L"stale different-folder files stay out of the Compare picker");
             if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
         }
-        suppressAutoCompareOnEnter_ = previousSuppressAutoCompare;
+        if (workspaceMode_ == WorkspaceMode::Normal && currentImage_ && bitmap_) {
+            const std::wstring partnerB = (std::filesystem::path(sourceDirectory) / L"B.png").wstring();
+            const std::wstring partnerC = (std::filesystem::path(sourceDirectory) / L"C.png").wstring();
+            std::error_code partnerError;
+            const bool hasPartnerB = std::filesystem::is_regular_file(partnerB, partnerError);
+            const bool hasPartnerC = std::filesystem::is_regular_file(partnerC, partnerError);
+            const auto assertUnifiedSessionState = [&](const wchar_t* label) {
+                const bool originalCached = !displayedSourceIdentity_.valid ||
+                    compareSession_.LookupSessionImage(path, displayedSourceIdentity_, false).image == currentImage_;
+                const bool originalCandidate = std::any_of(
+                    compareSession_.CandidatePool().begin(),
+                    compareSession_.CandidatePool().end(),
+                    [&](const std::wstring& item) { return SamePath(item, path); });
+                check(workspaceMode_ == WorkspaceMode::Compare &&
+                    modeGuidanceStartedAt_ != 0u &&
+                    SamePath(folderBrowse_.ThumbnailDirectory(), sourceDirectory) &&
+                    originalCached && originalCandidate,
+                    label);
+            };
+
+            if (EnterEmptyCompareFromGesture(EdgeCompareBrowseDestination())) {
+                assertUnifiedSessionState(L"gesture Compare initializes guidance, thumbnail dir, cache and candidate pool");
+                check(!compareSession_.DirectRecallSession() && !autoCompareTransferActive_,
+                    L"gesture Compare preserves lightweight non-recall and no-window-merge intent");
+                ExitCompareWorkspace();
+            }
+            if (hasPartnerB) {
+                if (EnterCompareWithPastedSource(FileImageLoadSource(partnerB), CompareLoadReason::ManualOpen)) {
+                    assertUnifiedSessionState(L"paste Compare initializes unified session state");
+                    check(compareSession_.ActivePane() == ComparePaneForRole(CompareRole::Compare1) &&
+                        !compareSession_.DirectRecallSession(),
+                        L"paste Compare focuses Compare1 without enabling recall");
+                    ExitCompareWorkspace();
+                }
+                CommitEdgeCompareDrop(partnerB, EdgeCompareDropZone::Left);
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    assertUnifiedSessionState(L"edge-drop Compare initializes unified session state");
+                    check(compareSession_.Layout() == CompareLayout::TwoVertical &&
+                        CompareRoleAtPane(0) == CompareRole::Compare1 &&
+                        CompareRoleAtPane(1) == CompareRole::Original &&
+                        compareSession_.ActivePane() == 0,
+                        L"left-edge drop preserves Compare1-before-Original ordering");
+                    ExitCompareWorkspace();
+                }
+                if (hasPartnerC && EnterExplicitMultiFileCompare({path, partnerB, partnerC}, false, DestinationRect())) {
+                    assertUnifiedSessionState(L"explicit multi-file Compare initializes unified session state");
+                    check(compareSession_.Layout() == CompareLayout::ThreeColumns &&
+                        compareSession_.CandidatePool().size() >= 3u &&
+                        !compareSession_.DirectRecallSession(),
+                        L"explicit 3-file Compare selects ThreeColumns and seeds candidate pool");
+                    ExitCompareWorkspace();
+                }
+            }
+        }
     }
 }
 

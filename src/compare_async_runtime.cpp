@@ -91,6 +91,24 @@ std::optional<UiAsyncTicket> CompareAsyncRuntime::TakeDeliveryFailure(
     return failure;
 }
 
+bool CompareAsyncRuntime::HasDeliveryFailure(
+    std::size_t roleIndex,
+    CompareAsyncLane lane) const noexcept {
+    if (roleIndex >= kRoleCount) return false;
+    std::lock_guard<std::mutex> lock(failureMutex_);
+    const auto& slot = FailureSlots(lane)[roleIndex];
+    return slot.has_value() && CanCommit(roleIndex, lane, *slot);
+}
+
+bool CompareAsyncRuntime::HasDeliveryFailure(CompareAsyncLane lane) const noexcept {
+    std::lock_guard<std::mutex> lock(failureMutex_);
+    const auto& slots = FailureSlots(lane);
+    for (std::size_t i = 0u; i < kRoleCount; ++i) {
+        if (slots[i].has_value() && CanCommit(i, lane, *slots[i])) return true;
+    }
+    return false;
+}
+
 void CompareAsyncRuntime::SetWindowAlive(bool alive) {
     for (auto& gate : load_) gate.SetWindowAlive(alive);
     for (auto& gate : upgrade_) gate.SetWindowAlive(alive);

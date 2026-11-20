@@ -41,6 +41,10 @@ public:
     std::optional<UiAsyncTicket> TakeDeliveryFailure(
         std::size_t roleIndex,
         CompareAsyncLane lane);
+    bool HasDeliveryFailure(
+        std::size_t roleIndex,
+        CompareAsyncLane lane) const noexcept;
+    bool HasDeliveryFailure(CompareAsyncLane lane) const noexcept;
 
     void SetWindowAlive(bool alive);
     void SetClosing(bool closing);

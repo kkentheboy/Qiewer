@@ -33,8 +33,13 @@ inline constexpr std::array<BatchConversionFormatInfo, 4> kBatchConversionFormat
     {BatchConversionFormat::Tiff, L"TIFF", L".tiff"},
 }};
 
+enum class ImageOutputIntent : std::uint8_t {
+    ManualConvert,
+    AutoExportImage,
+};
+
 struct BatchConversionOptions {
-    bool psdAutoExport = false; // Full composite: meaningful alpha -> PNG, otherwise JPEG.
+    ImageOutputIntent intent = ImageOutputIntent::ManualConvert;
     BatchConversionFormat format = BatchConversionFormat::Jpeg;
     int quality = 95; // Used by JPEG; kept in the shared options for callbacks.
     std::uint32_t maxLongEdge = 0u; // Zero preserves the source dimensions.
@@ -57,6 +62,10 @@ struct BatchConversionResult {
     bool success = false;
     bool cancelled = false;
     std::wstring outputPath;
+    std::vector<std::wstring> outputPaths;
+    std::uint64_t sourceBytes = 0u;
+    std::uint32_t sourceWidth = 0u;
+    std::uint32_t sourceHeight = 0u;
     std::uint32_t width = 0u;
     std::uint32_t height = 0u;
     std::uint64_t bytes = 0u;
@@ -85,6 +94,6 @@ bool ShowBatchConversionDialog(
     HINSTANCE instance,
     const std::vector<std::wstring>& initialPaths,
     BatchConversionCallbacks callbacks,
-    bool psdAutoExport = false);
+    ImageOutputIntent intent = ImageOutputIntent::ManualConvert);
 
 } // namespace fasticc

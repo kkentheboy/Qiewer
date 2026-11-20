@@ -33,8 +33,10 @@ $extensions = @([regex]::Matches($installer,
     ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
 $header = [IO.File]::ReadAllText((Join-Path $root 'src\shell_integration\qiewer_shell_selection.h'))
 $match = [regex]::Match($header, 'kDevShellDropHostClsidString\[\]\s*=\s*L"(\{[0-9A-Fa-f-]+\})"')
-if (-not $extensions.Count -or -not $match.Success) { throw 'Cannot derive the DEV conversion registration.' }
+$exportMatch = [regex]::Match($header, 'kDevExportImageDropHostClsidString\[\]\s*=\s*L"(\{[0-9A-Fa-f-]+\})"')
+if (-not $extensions.Count -or -not $match.Success -or -not $exportMatch.Success) { throw 'Cannot derive the DEV conversion registration.' }
 $clsid = $match.Groups[1].Value
+$exportClsid = $exportMatch.Groups[1].Value
 $classRoot = "Software\Classes\CLSID\$clsid"
 $plan = @([pscustomobject]@{Key=$classRoot; Name=''; Data='Qiewer DEV Format Conversion Drop Host'},
     [pscustomobject]@{Key="$classRoot\LocalServer32"; Name=''; Data=('"' + $hostExe + '"')},
@@ -51,9 +53,14 @@ foreach ($ext in $extensions) {
 }
 $legacyPlanCount = $plan.Count
 # Export participation and command come from the formal installer as well.
-# Append to keep the exact legacy conversion backup plan restorable.
+$exportClassRoot = "Software\Classes\CLSID\$exportClsid"
+$plan += @(
+    [pscustomobject]@{Key=$exportClassRoot; Name=''; Data='Qiewer DEV Export Image Drop Host'},
+    [pscustomobject]@{Key="$exportClassRoot\LocalServer32"; Name=''; Data=('"' + $hostExe + '" --export-image')},
+    [pscustomobject]@{Key=$exportClassRoot; Name='AppID'; Data=$exportClsid},
+    [pscustomobject]@{Key="Software\Classes\AppID\$exportClsid"; Name=''; Data='Qiewer DEV Export Image Drop Host'})
 $exportExtensions = @([regex]::Matches($installer,
-    'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\r\n]*--export-psd') |
+    'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\r\n]*--export-(?:image|psd)') |
     ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Sort-Object -Unique)
 foreach ($ext in $exportExtensions) {
     $verb = "Software\Classes\SystemFileAssociations\$ext\shell\QiewerExportImage"
@@ -61,17 +68,35 @@ foreach ($ext in $exportExtensions) {
         [pscustomobject]@{Key=$verb; Name=''; Data='导出图片'},
         [pscustomobject]@{Key=$verb; Name='Icon'; Data=('"' + $viewer + '",0')},
         [pscustomobject]@{Key=$verb; Name='MultiSelectModel'; Data='Player'},
+        [pscustomobject]@{Key="$verb\command"; Name=''; Data=('"' + $viewer + '" --export-image "%1"')},
+        [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; Data=$exportClsid})
+}
+$exportPlanCount = $plan.Count
+# Retain exact restore support for prior HEAD plans (before --export-image,
+# the dedicated ExportImage DropTarget CLSID, and AI/RAW participation).
+# They are validated against exact historical entries and never applied again.
+$legacyPlan = @($plan | Select-Object -First $legacyPlanCount)
+$legacyPsdExportPlan = @($legacyPlan)
+foreach ($ext in @('.psb', '.psd')) {
+    $verb = "Software\Classes\SystemFileAssociations\$ext\shell\QiewerExportImage"
+    $legacyPsdExportPlan += @(
+        [pscustomobject]@{Key=$verb; Name=''; Data='导出图片'},
+        [pscustomobject]@{Key=$verb; Name='Icon'; Data=('"' + $viewer + '",0')},
+        [pscustomobject]@{Key=$verb; Name='MultiSelectModel'; Data='Player'},
         [pscustomobject]@{Key="$verb\command"; Name=''; Data=('"' + $viewer + '" --export-psd "%1"')},
         [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; Data=$clsid})
 }
-$exportPlanCount = $plan.Count
-# Retain exact restore support for the superseded, append-only Position plan.
-# Its participation comes from the same export rows; it is never applied again.
-$oldPositionPlan = @($plan)
-foreach ($ext in @($exportExtensions | Sort-Object -Descending)) {
-    $oldPositionPlan += [pscustomobject]@{
+$legacyPsdPositionPlan = @($legacyPsdExportPlan)
+foreach ($ext in @('.psd', '.psb')) {
+    $legacyPsdPositionPlan += [pscustomobject]@{
         Key="Software\Classes\SystemFileAssociations\$ext\shell\QiewerOpen";
         Name='Position'; Data='Top'}
+}
+$legacyPsdOrderPlan = @($legacyPsdExportPlan)
+foreach ($ext in @('.psd', '.psb')) {
+    $legacyPsdOrderPlan += [pscustomobject]@{
+        Key="Software\Classes\SystemFileAssociations\$ext\shell";
+        Name=''; Data='open,edit,QiewerOpen,QiewerExportImage'}
 }
 # Explicit order keeps the pair together after canonical verbs, without Top.
 $shellOrders = [regex]::Matches($installer,
@@ -136,9 +161,11 @@ function Restore-State($State) {
     $restorePlan = $null
     $candidates = @(
         [pscustomobject]@{Items=@($plan)},
-        [pscustomobject]@{Items=@($oldPositionPlan)},
         [pscustomobject]@{Items=@($plan | Select-Object -First $exportPlanCount)},
-        [pscustomobject]@{Items=@($plan | Select-Object -First $legacyPlanCount)})
+        [pscustomobject]@{Items=@($legacyPsdOrderPlan)},
+        [pscustomobject]@{Items=@($legacyPsdPositionPlan)},
+        [pscustomobject]@{Items=@($legacyPsdExportPlan)},
+        [pscustomobject]@{Items=@($legacyPlan)})
     foreach ($candidate in $candidates) {
         if ($entryCount -ne $candidate.Items.Count) { continue }
         $matches = $true

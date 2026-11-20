@@ -182,5 +182,63 @@ int main() {
         state.structuredEditReady = false;
         assert(!fasticc::OperationGate(state).CanEnterEdit().allowed);
     }
+
+    {
+        // CanStartAutoImageExport permits Normal and Compare entry points,
+        // even when a thumbnail/pane caller supplies an explicit path while hasSource is false,
+        // and blocks conflicting workspaces, busy pipelines, shutdown, and Compare transfer lease.
+        fasticc::OperationGateState state = NormalState();
+        state.hasSource = false;
+        assert(fasticc::OperationGate(state).CanStartAutoImageExport().allowed);
+
+        auto compareState = state;
+        compareState.normalWorkspace = false;
+        compareState.compareMode = true;
+        compareState.foregroundLoadBusy = true; // Compare background loads must not block pane/thumbnail export.
+        assert(fasticc::OperationGate(compareState).CanStartAutoImageExport().allowed);
+
+        auto checkBlocked = [](auto mutate, OperationGateBlock expected) {
+            auto s = NormalState();
+            mutate(s);
+            const auto decision = fasticc::OperationGate(s).CanStartAutoImageExport();
+            assert(!decision.allowed);
+            assert(decision.block == expected);
+        };
+        checkBlocked([](auto& s) { s.shuttingDown = true; }, OperationGateBlock::ShuttingDown);
+        checkBlocked([](auto& s) { s.windowEnabled = false; }, OperationGateBlock::WindowDisabled);
+        checkBlocked([](auto& s) { s.closeDrainPending = true; }, OperationGateBlock::CloseDrainPending);
+        checkBlocked([](auto& s) { s.compareTransferLeaseActive = true; }, OperationGateBlock::CompareTransferLease);
+        checkBlocked([](auto& s) { s.normalWorkspace = false; }, OperationGateBlock::WorkspaceMode);
+        checkBlocked([](auto& s) { s.editWorkspaceActive = true; }, OperationGateBlock::WorkspaceMode);
+        checkBlocked([](auto& s) { s.splitWorkspace = true; }, OperationGateBlock::SplitWorkspace);
+        checkBlocked([](auto& s) { s.compressionWorkspace = true; }, OperationGateBlock::CompressionWorkspace);
+        checkBlocked([](auto& s) { s.cropMode = true; }, OperationGateBlock::CropMode);
+        checkBlocked([](auto& s) { s.chromaMode = true; }, OperationGateBlock::ChromaMode);
+        checkBlocked([](auto& s) { s.redactMode = true; }, OperationGateBlock::RedactMode);
+        checkBlocked([](auto& s) { s.sequenceActive = true; }, OperationGateBlock::SequenceMode);
+        checkBlocked([](auto& s) { s.sequenceWorkspace = true; }, OperationGateBlock::SequenceMode);
+        checkBlocked([](auto& s) { s.psdQuickEditActive = true; }, OperationGateBlock::StructuredEditorActive);
+        checkBlocked([](auto& s) { s.aiElementEditActive = true; }, OperationGateBlock::StructuredEditorActive);
+        checkBlocked([](auto& s) { s.compressionBusy = true; }, OperationGateBlock::CompressionBusy);
+        checkBlocked([](auto& s) { s.clipboardPasteBusy = true; }, OperationGateBlock::ClipboardPasteBusy);
+        checkBlocked([](auto& s) { s.folderRefreshBusy = true; }, OperationGateBlock::FolderRefresh);
+        checkBlocked([](auto& s) { s.deleteBusy = true; }, OperationGateBlock::DeleteBusy);
+        checkBlocked([](auto& s) { s.deletedUndoBusy = true; }, OperationGateBlock::DeletedUndoBusy);
+        checkBlocked([](auto& s) { s.externalEditPrepareBusy = true; }, OperationGateBlock::ExternalEditPrepareBusy);
+        checkBlocked([](auto& s) { s.recipeSaveBusy = true; }, OperationGateBlock::RecipeSaveBusy);
+        checkBlocked([](auto& s) { s.fileCommitBusy = true; }, OperationGateBlock::FileCommitBusy);
+        checkBlocked([](auto& s) { s.editSaveBusy = true; }, OperationGateBlock::EditSaveBusy);
+        checkBlocked([](auto& s) { s.editExitVisualActive = true; }, OperationGateBlock::EditExitVisual);
+        checkBlocked([](auto& s) { s.editCommitBusy = true; }, OperationGateBlock::EditCommitBusy);
+        checkBlocked([](auto& s) { s.foregroundLoadBusy = true; }, OperationGateBlock::ForegroundLoad);
+
+        // Batch conversion shares workspace/commit safety while permitting initial browse warmup.
+        auto warmupState = NormalState();
+        warmupState.folderRefreshBusy = true;
+        warmupState.foregroundLoadBusy = true;
+        assert(fasticc::OperationGate(warmupState).CanStartBatchConversion().allowed);
+        warmupState.cropMode = true;
+        assert(fasticc::OperationGate(warmupState).CanStartBatchConversion().block == OperationGateBlock::CropMode);
+    }
     return 0;
 }

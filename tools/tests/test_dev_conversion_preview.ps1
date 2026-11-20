@@ -32,10 +32,14 @@ Need (Test-Path -LiteralPath $state) 'Backup must exist before Enable succeeds.'
 Need ($store[$key][''].Data -eq '使用 Qiewer 格式转换') 'Conversion label was not enabled.'
 $exportKey = 'Software\Classes\SystemFileAssociations\.psd\shell\QiewerExportImage'
 $psbExportKey = 'Software\Classes\SystemFileAssociations\.psb\shell\QiewerExportImage'
-foreach ($exportVerb in @($exportKey, $psbExportKey)) {
-    Need ($store[$exportVerb][''].Data -eq '导出图片') 'PSD/PSB export verb label is missing.'
-    Need ($store["$exportVerb\command"][''].Data -like '* --export-psd "%1"') 'Export command is missing.'
-    Need ($store["$exportVerb\DropTarget"]['Clsid'].Data -eq $store["$key\DropTarget"]['Clsid'].Data) 'Export must reuse the independent DEV transport.'
+$aiExportKey = 'Software\Classes\SystemFileAssociations\.ai\shell\QiewerExportImage'
+$cr3ExportKey = 'Software\Classes\SystemFileAssociations\.cr3\shell\QiewerExportImage'
+foreach ($exportVerb in @($exportKey, $psbExportKey, $aiExportKey, $cr3ExportKey)) {
+    Need ($store[$exportVerb][''].Data -eq '导出图片') 'Export verb label is missing.'
+    Need ($store["$exportVerb\command"][''].Data -like '* --export-image "%1"') 'Export command is missing.'
+    Need ($store["$exportVerb\DropTarget"]['Clsid'].Data -ne $store["$key\DropTarget"]['Clsid'].Data) 'Export must use its explicit DEV ExportImage transport.'
+    $exportHostClsid = $store["$exportVerb\DropTarget"]['Clsid'].Data
+    Need ($store["Software\Classes\CLSID\$exportHostClsid\LocalServer32"][''].Data -like '* --export-image') 'Export LocalServer32 command must pass --export-image.'
 }
 foreach ($shell in @($psdShell, $psbShell)) {
     Need ($store[$shell][''].Kind -eq 'String' -and
@@ -77,47 +81,87 @@ Need ($empty.Count -eq 0) 'Empty-key cleanup left an owned key behind.'
 $legacy = @{}; $legacyPath = Join-Path $run 'legacy.clixml'
 & $script -Mode Enable -RegistryStore $legacy -TestStatePath $legacyPath
 $legacyBackup = Import-Clixml -LiteralPath $legacyPath
-$legacyBackup.Entries = @($legacyBackup.Entries | Where-Object { $_.Key -notlike '*\QiewerExportImage*' })
-$legacyBackup.Entries = @($legacyBackup.Entries | Where-Object { $_.Key -notmatch 'SystemFileAssociations\\\.ps[db]\\shell$' })
-$legacyBackup.MissingNodes = @($legacyBackup.MissingNodes | Where-Object { $_ -notlike '*\QiewerExportImage*' -and
-    $_ -notlike '*\QiewerOpen' -and
-    $_ -notmatch 'SystemFileAssociations\\\.ps[db](\\shell)?$' })
+$exportClsids = @($legacy.Keys | Where-Object { $_ -like '*\QiewerExportImage\DropTarget' } |
+    ForEach-Object { $legacy[$_]['Clsid'].Data } | Sort-Object -Unique)
+$legacyBackup.Entries = @($legacyBackup.Entries | Where-Object {
+    $_.Key -notlike '*\QiewerExportImage*' -and
+    $_.Key -notmatch 'SystemFileAssociations\\\.ps[db]\\shell$' -and
+    ($exportClsids -notcontains ($_.Key -replace '^Software\\Classes\\(?:CLSID|AppID)\\([^\\]+).*$', '$1')) })
+$allowedLegacyNodes = @{}
+foreach ($e in $legacyBackup.Entries) {
+    $cursor = $e.Key
+    while ($cursor -and $cursor -ne 'Software\Classes') {
+        $allowedLegacyNodes[$cursor] = $true
+        $cursor = $cursor.Substring(0, $cursor.LastIndexOf('\'))
+    }
+}
+$legacyBackup.MissingNodes = @($legacyBackup.MissingNodes | Where-Object { $allowedLegacyNodes.ContainsKey([string]$_) })
 $legacyBackup | Export-Clixml -LiteralPath $legacyPath -Depth 8
 foreach ($entryKey in @($legacy.Keys)) {
-    if ($entryKey -like '*\QiewerExportImage*' -or $entryKey -like '*\QiewerOpen' -or
-        $entryKey -match 'SystemFileAssociations\\\.ps[db](\\shell)?$') { $legacy.Remove($entryKey) }
+    if (-not $allowedLegacyNodes.ContainsKey([string]$entryKey)) { $legacy.Remove($entryKey) }
 }
 & $script -Mode Disable -RegistryStore $legacy -TestStatePath $legacyPath
 Need ($legacy.Count -eq 0) 'The exact legacy backup did not restore cleanly.'
 
-# The previous conversion-plus-export layout remains restorable as well.
-$previous = @{}; $previousPath = Join-Path $run 'previous-export.clixml'
-& $script -Mode Enable -RegistryStore $previous -TestStatePath $previousPath
-$previousBackup = Import-Clixml -LiteralPath $previousPath
-$previousBackup.Entries = @($previousBackup.Entries | Where-Object { $_.Key -notmatch 'SystemFileAssociations\\\.ps[db]\\shell$' })
-$previousBackup.MissingNodes = @($previousBackup.MissingNodes | Where-Object { $_ -notlike '*\QiewerOpen' })
-$previousBackup | Export-Clixml -LiteralPath $previousPath -Depth 8
-foreach ($entryKey in @($previous.Keys)) {
-    if ($entryKey -in @($psdShell,$psbShell)) { $previous[$entryKey].Remove('') }
+# The previous conversion-plus-export layout (HEAD before --export-image) remains restorable as well.
+$viewerExe = Join-Path $env:LOCALAPPDATA 'Programs\QiewerDev\Qiewer.exe'
+$legacyConvClsid = ($legacyBackup.Entries | Where-Object { $_.Key -like '*\QiewerQuickCompress\DropTarget' } | Select-Object -First 1).OwnedData
+function New-LegacyPsdEntries {
+    $rows = @()
+    foreach ($ext in @('.psb', '.psd')) {
+        $verb = "Software\Classes\SystemFileAssociations\$ext\shell\QiewerExportImage"
+        $rows += @(
+            [pscustomobject]@{Key=$verb; Name=''; OwnedData='导出图片'; Existed=$false; Kind='String'; Data=$null},
+            [pscustomobject]@{Key=$verb; Name='Icon'; OwnedData=('"' + $viewerExe + '",0'); Existed=$false; Kind='String'; Data=$null},
+            [pscustomobject]@{Key=$verb; Name='MultiSelectModel'; OwnedData='Player'; Existed=$false; Kind='String'; Data=$null},
+            [pscustomobject]@{Key="$verb\command"; Name=''; OwnedData=('"' + $viewerExe + '" --export-psd "%1"'); Existed=$false; Kind='String'; Data=$null},
+            [pscustomobject]@{Key="$verb\DropTarget"; Name='Clsid'; OwnedData=$legacyConvClsid; Existed=$false; Kind='String'; Data=$null})
+    }
+    return $rows
 }
-& $script -Mode Disable -RegistryStore $previous -TestStatePath $previousPath
-Need ($previous.Count -eq 0) 'The previous export backup did not restore cleanly.'
+function Populate-SimulatedFromEntries([hashtable]$Store, $Entries) {
+    $nodes = @{}
+    foreach ($entry in $Entries) {
+        $cursor = $entry.Key
+        while ($cursor -and $cursor -ne 'Software\Classes') {
+            $nodes[$cursor] = $true
+            if (-not $Store.ContainsKey($cursor)) { $Store[$cursor] = @{} }
+            $cursor = $cursor.Substring(0, $cursor.LastIndexOf('\'))
+        }
+        $Store[$entry.Key][$entry.Name] = [pscustomobject]@{Kind='String'; Data=$entry.OwnedData}
+    }
+    return @($nodes.Keys)
+}
 
-# The superseded Top plan has the same entry count as the new Shell-order plan.
+$previous = @{}; $previousPath = Join-Path $run 'previous-export.clixml'
+$prevEntries = @($legacyBackup.Entries) + @(New-LegacyPsdEntries)
+$prevNodes = Populate-SimulatedFromEntries $previous $prevEntries
+([pscustomobject]@{Version=1; Entries=$prevEntries; MissingNodes=$prevNodes}) | Export-Clixml -LiteralPath $previousPath -Depth 8
+& $script -Mode Disable -RegistryStore $previous -TestStatePath $previousPath
+Need ($previous.Count -eq 0) 'The previous PSD export backup did not restore cleanly.'
+
+# The superseded legacy Position=Top plan has the same entry count as the prior shell-order plan.
 # Validate its exact fields rather than accepting a count-compatible backup.
 $oldTop = @{}; $oldTopPath = Join-Path $run 'old-top.clixml'
-& $script -Mode Enable -RegistryStore $oldTop -TestStatePath $oldTopPath
-$oldTopBackup = Import-Clixml -LiteralPath $oldTopPath
-$oldTopBackup.Entries = @($oldTopBackup.Entries | Where-Object { $_.Key -notin @($psdShell,$psbShell) })
-foreach ($openVerb in @($psdOpen,$psbOpen)) {
-    $oldTopBackup.Entries += [pscustomobject]@{Key=$openVerb; Name='Position'; OwnedData='Top'; Existed=$false; Kind='String'; Data=$null}
-    $oldTopBackup.MissingNodes += $openVerb
-    $oldTop[$openVerb] = @{'Position'=[pscustomobject]@{Kind='String'; Data='Top'}}
+$oldTopEntries = @($prevEntries)
+foreach ($openVerb in @($psdOpen, $psbOpen)) {
+    $oldTopEntries += [pscustomobject]@{Key=$openVerb; Name='Position'; OwnedData='Top'; Existed=$false; Kind='String'; Data=$null}
 }
-foreach ($shell in @($psdShell,$psbShell)) { $oldTop[$shell].Remove('') }
-$oldTopBackup | Export-Clixml -LiteralPath $oldTopPath -Depth 8
+$oldTopNodes = Populate-SimulatedFromEntries $oldTop $oldTopEntries
+([pscustomobject]@{Version=1; Entries=$oldTopEntries; MissingNodes=$oldTopNodes}) | Export-Clixml -LiteralPath $oldTopPath -Depth 8
 & $script -Mode Disable -RegistryStore $oldTop -TestStatePath $oldTopPath
 Need ($oldTop.Count -eq 0) 'The superseded Top backup did not restore cleanly.'
+
+# Exact prior-HEAD backup with shell order on .psd and .psb also restores cleanly.
+$legacyOrder = @{}; $legacyOrderPath = Join-Path $run 'legacy-order.clixml'
+$legacyOrderEntries = @($prevEntries)
+foreach ($shell in @($psdShell, $psbShell)) {
+    $legacyOrderEntries += [pscustomobject]@{Key=$shell; Name=''; OwnedData='open,edit,QiewerOpen,QiewerExportImage'; Existed=$false; Kind='String'; Data=$null}
+}
+$legacyOrderNodes = Populate-SimulatedFromEntries $legacyOrder $legacyOrderEntries
+([pscustomobject]@{Version=1; Entries=$legacyOrderEntries; MissingNodes=$legacyOrderNodes}) | Export-Clixml -LiteralPath $legacyOrderPath -Depth 8
+& $script -Mode Disable -RegistryStore $legacyOrder -TestStatePath $legacyOrderPath
+Need ($legacyOrder.Count -eq 0) 'The prior HEAD shell-order backup did not restore cleanly.'
 
 # A later third-party ordering choice is not ours to roll back.
 $changedOrder = @{}; $changedOrderPath = Join-Path $run 'changed-order.clixml'

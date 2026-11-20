@@ -128,6 +128,17 @@ int main() {
     CHECK(fasticc::IsRawExtension(L"capture.CR3"));
     CHECK(fasticc::IsPsdExtension(L"layout.PSB"));
     CHECK(fasticc::IsAiExtension(L"logo.AI"));
+    for (const wchar_t* supported : {
+             L"artwork.psd", L"banner.PSB", L"logo.Ai", L"C:\\Work\\shot.cr2",
+             L"shot.CR3", L"shot.nef", L"shot.ARW", L"shot.dng", L"shot.RAF",
+             L"shot.rw2", L"shot.Orf", L"shot.srw", L"shot.RAW"}) {
+        CHECK(fasticc::IsAutoExportImageExtension(supported));
+    }
+    for (const wchar_t* unsupported : {
+             L"", L"photo.jpg", L"photo.JPEG", L"alpha.png", L"frame.bmp",
+             L"scan.tiff", L"web.webp", L"doc.pdf", L"mesh.fbx"}) {
+        CHECK(!fasticc::IsAutoExportImageExtension(unsupported));
+    }
     CHECK(fasticc::IsJpegFamilyExtension(L".jpg"));
     CHECK(fasticc::IsJpegFamilyExtension(L"C:\\Work\\Photo.JPEG"));
     CHECK(fasticc::IsJpegFamilyExtension(L"photo.JpE"));

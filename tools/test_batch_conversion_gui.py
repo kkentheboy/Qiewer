@@ -53,6 +53,8 @@ user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user.GetAncestor.restype = wintypes.HWND
 user.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user.AttachThreadInput.restype = wintypes.BOOL
+user.GetUpdateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT), wintypes.BOOL]
+user.GetUpdateRect.restype = wintypes.BOOL
 user.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
     wintypes.UINT, wintypes.UINT, wintypes.UINT]
 user.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -650,14 +652,35 @@ def main():
         assert len(list(out.glob("*.png"))) == 4
         assert all(path.read_bytes() == content for path, content in snapshot.items())
 
-    # The legacy single-file Shell command must finish without any panel.
+    # The legacy single-file Shell command must finish without any panel, publish
+    # atomically with collision numbering, and preserve CMYK color models.
+    from PIL import Image
     env = os.environ.copy()
     env.update(QIEWER_CONTROLLED_GUI_TEST="1", QIEWER_CONTROLLED_GUI_TEST_ROOT=str(root),
         TEMP=str(root), TMP=str(root))
     result = subprocess.run([str(exe), "--quick-compress", str(jpg)], env=env, timeout=45)
     assert result.returncode == 0
-    assert list(root.glob("*_compressed*.jpg"))
+    first_quick = root / "中文 photo_compressed.jpg"
+    assert first_quick.is_file()
+    first_quick_bytes = first_quick.read_bytes()
+    result2 = subprocess.run([str(exe), "--quick-compress", str(jpg)], env=env, timeout=45)
+    assert result2.returncode == 0
+    second_quick = root / "中文 photo_compressed_1.jpg"
+    assert second_quick.is_file()
+    assert first_quick.read_bytes() == first_quick_bytes
+    assert not list(root.glob(".qiewer_*")), "quick-compress leaked an owned stage"
     assert jpg.read_bytes() == originals[jpg]
+
+    cmyk_quick = root / "cmyk_quick.jpg"
+    Image.new("CMYK", (16, 16), (30, 150, 220, 10)).save(cmyk_quick, quality=95)
+    result_cmyk = subprocess.run([str(exe), "--quick-compress", str(cmyk_quick)], env=env, timeout=45)
+    assert result_cmyk.returncode == 0
+    cmyk_quick_out = root / "cmyk_quick_compressed.jpg"
+    assert cmyk_quick_out.is_file()
+    with Image.open(cmyk_quick_out) as cmyk_img:
+        assert cmyk_img.mode == "CMYK", cmyk_img.mode
+        assert cmyk_img.size == (16, 16), cmyk_img.size
+    assert not list(root.glob(".qiewer_*"))
 
     with dialog(exe, ["--batch-convert"], root) as (process, hwnd):
         assert send(control(hwnd, 6209), 0x1004) == 0
@@ -826,9 +849,93 @@ def main():
     return 0
 
 
+def _build_minimal_gray_icc():
+    """Return a minimal valid v2.1 Grayscale ICC profile (wtpt + kTRC gamma 2.2)."""
+    wtpt = b"XYZ \x00\x00\x00\x00" + struct.pack(">iii", 63190, 65536, 54061)
+    ktrc = b"curv\x00\x00\x00\x00\x00\x00\x00\x01" + struct.pack(">H", 563) + b"\x00\x00"
+    cprt = b"text\x00\x00\x00\x00qiewer\x00\x00"
+    desc_ascii = b"Gray Gamma 2.2\x00"
+    desc = (
+        b"desc\x00\x00\x00\x00"
+        + struct.pack(">I", len(desc_ascii))
+        + desc_ascii
+        + b"\x00" * 76
+    )
+    desc += b"\x00" * ((4 - len(desc) % 4) % 4)
+    tags = [(b"cprt", cprt), (b"desc", desc), (b"kTRC", ktrc), (b"wtpt", wtpt)]
+    table_start = 128 + 4 + len(tags) * 12
+    offset = table_start
+    table = bytearray(struct.pack(">I", len(tags)))
+    bodies = bytearray()
+    for sig, payload in tags:
+        table += sig + struct.pack(">II", offset, len(payload))
+        bodies += payload
+        offset += len(payload)
+    total = 128 + len(table) + len(bodies)
+    header = bytearray(128)
+    struct.pack_into(">I4sI4s4s4s", header, 0, total, b"none", 0x02100000, b"mntr", b"GRAY", b"XYZ ")
+    header[36:40] = b"acsp"
+    header[40:44] = b"MSFT"
+    struct.pack_into(">iii", header, 68, 63190, 65536, 54061)
+    return bytes(header + table + bodies)
+
+
+def _write_psd_fixture(path: Path, version: int, width: int, height: int, channels: int,
+                       color_mode: int, plane_bytes: bytes, icc_profile: bytes | None = None,
+                       layer_payload: bytes = b"", extra_resources: bytes = b""):
+    hdr = b"8BPS" + struct.pack(">H6sHIIHH", version, b"\0" * 6, channels, height, width, 8, color_mode)
+    res = bytearray(extra_resources)
+    if icc_profile:
+        block = b"8BIM" + struct.pack(">H", 1039) + b"\x00\x00" + struct.pack(">I", len(icc_profile)) + icc_profile
+        if len(icc_profile) % 2 == 1:
+            block += b"\x00"
+        res += block
+    layer_sec = struct.pack(">I" if version == 1 else ">Q", len(layer_payload)) + layer_payload
+    path.write_bytes(
+        hdr
+        + struct.pack(">I", 0)
+        + struct.pack(">I", len(res)) + bytes(res)
+        + layer_sec
+        + b"\0\0"
+        + plane_bytes
+    )
+
+
+def _write_minimal_two_page_ai(path: Path):
+    """Build a minimal valid 2-page PDF-compatible .ai file with distinct page boxes and alpha."""
+    page1_stream = (
+        b"0.1 0.25 0.55 rg 0 0 200 100 re f "
+        b"0.95 0.8 0.2 rg 40 20 120 60 re f\n"
+    )
+    page2_stream = b"0.9 0.2 0.1 rg 15 15 40 40 re f\n"
+    objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << >> >>",
+        4: b"<< /Length " + str(len(page1_stream)).encode() + b" >>\nstream\n" + page1_stream + b"endstream",
+        5: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 80] /Contents 6 0 R /Resources << >> >>",
+        6: b"<< /Length " + str(len(page2_stream)).encode() + b" >>\nstream\n" + page2_stream + b"endstream",
+    }
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = [0]
+    for obj_id in sorted(objs):
+        offsets.append(len(pdf))
+        pdf += f"{obj_id} 0 obj\n".encode() + objs[obj_id] + b"\nendobj\n"
+    xref_pos = len(pdf)
+    pdf += f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode()
+    for off in offsets[1:]:
+        pdf += f"{off:010d} 00000 n \n".encode()
+    pdf += (
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+    )
+    path.write_bytes(bytes(pdf))
+
+
 def psd_export_main():
     """Explicit manual production test: <exe> <project-output> [real PSD/PSB...]."""
     from PIL import Image, ImageChops, ImageStat
+    global _capture_desktop
+    _capture_desktop = kernel32.GetCurrentThreadId()
     exe, output = (Path(arg).resolve() for arg in sys.argv[2:4])
     if not output.is_relative_to(ROOT):
         raise ValueError("test outputs must stay in project")
@@ -860,15 +967,96 @@ def psd_export_main():
     before = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p, _, _ in sources}
     broken = root / "broken.psd"
     broken.write_bytes(b"8BPS broken")
+    broken_ai = root / "broken.ai"
+    broken_ai.write_bytes(b"%!PS-Adobe-3.0\n%%BrokenLegacyAiWithoutPrivateVector\n")
+    broken_raw = root / "broken.cr3"
+    broken_raw.write_bytes(b"NOT_A_VALID_CR3_RAW_FILE")
+
+    # Deterministic CMYK + Grayscale + Gray ICC PSD tests
+    cmyk_opaque = root / "cmyk-opaque.psd"
+    cmyk_hdr = b"8BPS" + struct.pack(">H6sHIIHH", 1, b"\0" * 6, 4, 2, 2, 8, 4)
+    cmyk_secs = b"\0" * 12
+    # Ink values: in PSD 8-bit raw/inverted, 255 = 0% ink, 0 = 100% ink
+    cmyk_opaque.write_bytes(cmyk_hdr + cmyk_secs + b"\0\0" +
+                            bytes((0,) * 4) + bytes((255,) * 4) + bytes((255,) * 4) + bytes((255,) * 4))
+    cmyk_alpha = root / "cmyk-alpha.psd"
+    cmyk_a_hdr = b"8BPS" + struct.pack(">H6sHIIHH", 1, b"\0" * 6, 5, 2, 2, 8, 4)
+    cmyk_alpha.write_bytes(cmyk_a_hdr + cmyk_secs + b"\0\0" +
+                           bytes((255,) * 4) + bytes((0,) * 4) + bytes((255,) * 4) + bytes((255,) * 4) +
+                           bytes((255, 128, 255, 255)))
+    gray_icc = _build_minimal_gray_icc()
+    gray_opaque = root / "gray-opaque.psd"
+    _write_psd_fixture(gray_opaque, 1, 2, 2, 1, 1, bytes((64, 128, 192, 255)))
+    gray_icc_psd = root / "gray-icc.psd"
+    _write_psd_fixture(gray_icc_psd, 1, 2, 2, 1, 1, bytes((64, 128, 192, 255)), icc_profile=gray_icc)
+    gray_alpha = root / "gray-alpha.psd"
+    _write_psd_fixture(gray_alpha, 1, 2, 2, 2, 1, bytes((180,) * 4) + bytes((255, 128, 0, 255)), icc_profile=gray_icc)
+
+    # PSD transparency-channel specification regressions:
+    # Only negative layerCount / Mt16 / Mt32 / Mtrn / Lr16(<0) / Lr32(<0) (or flat alpha ID 0)
+    # makes channel 3 merged transparency; user alpha/selection channels keep RGB opaque -> JPG.
+    rgb_sel_planes = bytes((180,) * 4) + bytes((90,) * 4) + bytes((30,) * 4) + bytes((0,) * 4)
+    rgb_trans_planes = bytes((180,) * 4) + bytes((90,) * 4) + bytes((30,) * 4) + bytes((255, 128, 0, 255))
+    layered_opaque_selection = root / "layered-opaque-selection.psd"
+    _write_psd_fixture(
+        layered_opaque_selection, 1, 2, 2, 4, 3, rgb_sel_planes,
+        layer_payload=struct.pack(">IhI", 2, 1, 0),
+    )
+    layered_transparent = root / "layered-transparent.psd"
+    _write_psd_fixture(
+        layered_transparent, 1, 2, 2, 4, 3, rgb_trans_planes,
+        layer_payload=struct.pack(">IhI", 2, -1, 0),
+    )
+    res_1053 = b"8BIM" + struct.pack(">H", 1053) + b"\x00\x00" + struct.pack(">II", 4, 1)
+    flat_extra_alpha_1053 = root / "flat-extra-alpha-1053.psd"
+    _write_psd_fixture(
+        flat_extra_alpha_1053, 1, 2, 2, 4, 3, rgb_sel_planes,
+        extra_resources=res_1053,
+    )
+    ali_mt16 = b"8BIMMt16" + struct.pack(">I", 0) + b"8BIMLr16" + struct.pack(">Ih", 2, 1)
+    layered_mt16_transparent = root / "layered-mt16-transparent.psd"
+    _write_psd_fixture(
+        layered_mt16_transparent, 1, 2, 2, 4, 3, rgb_trans_planes,
+        layer_payload=struct.pack(">II", 0, 0) + ali_mt16,
+    )
+
+    for item, ext_expected in ((cmyk_opaque, ".jpg"), (cmyk_alpha, ".png"),
+                               (gray_opaque, ".jpg"), (gray_icc_psd, ".jpg"),
+                               (gray_alpha, ".png"),
+                               (layered_opaque_selection, ".jpg"),
+                               (layered_transparent, ".png"),
+                               (flat_extra_alpha_1053, ".jpg"),
+                               (layered_mt16_transparent, ".png")):
+        sources.append((item, ext_expected, (2, 2)))
+        before[item] = (item.stat().st_size, item.stat().st_mtime_ns)
+
     # A rejected row must not prevent the remaining selection from exporting.
-    for repetition in range(2):
-        with dialog(exe, ["--export-psd", broken, *(p for p, _, _ in sources)], root) as (process, hwnd):
-            assert text(hwnd) == "PSD / PSB 导出图片"
+    # Run once with unified --export-image and once with legacy compatibility --export-psd.
+    for repetition, cli_flag in enumerate(("--export-image", "--export-psd")):
+        with dialog(exe, [cli_flag, broken, broken_ai, broken_raw, *(p for p, _, _ in sources)], root) as (process, hwnd):
+            assert text(hwnd) == "导出图片"
             assert not user.IsWindowEnabled(control(hwnd, 6201))
-            expected = f"已完成 {len(sources)}；失败 1"
+            expected = f"已完成 {len(sources)}；失败 3"
             wait(process, lambda: expected in text(control(hwnd, 6211)) and
                 "正在后台处理" not in text(control(hwnd, 6211)), expected, timeout=180)
             assert "原尺寸" in text(control(hwnd, 6216))
+            if repetition == 0:
+                wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "export start/retry settled")
+                time.sleep(0.08)
+                disabled_ids = (6201, 6202, 6203, 6204, 6205, 6206, 6207, 6208, 6217)
+                button_ids = (1, 6213, 2)
+                for _ in range(25):
+                    for cid in disabled_ids:
+                        ctrl = control(hwnd, cid)
+                        assert not user.IsWindowEnabled(ctrl), f"disabled control {cid} flipped enabled while idle"
+                        assert not user.GetUpdateRect(ctrl, None, False), f"disabled control {cid} invalidated while idle"
+                    for cid in button_ids:
+                        ctrl = control(hwnd, cid)
+                        assert not user.GetUpdateRect(ctrl, None, False), f"button {cid} invalidated while idle"
+                    time.sleep(0.01)
+        # Verify rejected AI/RAW did NOT produce fallback thumbnail files.
+        assert not any(p.stem.startswith(("broken",)) and p.suffix.lower() in (".jpg", ".png")
+                       for p in root.iterdir()), "Rejected PSD/AI/RAW produced fallback output!"
         for source, suffix, dimensions in sources:
             stem = source.stem + ("_2" if repetition else "")
             candidates = [root / (stem + ext) for ext in (".png", ".jpg")]
@@ -879,10 +1067,38 @@ def psd_export_main():
                 assert target.suffix == suffix, target
             with Image.open(target) as image:
                 assert image.size == dimensions, (target, image.size, dimensions)
-                assert image.mode in ("RGB", "RGBA"), (target, image.mode)
-                if suffix == ".png":
+                if source == cmyk_opaque:
+                    assert image.mode == "CMYK", (target, image.mode)
+                elif source in (gray_opaque, gray_icc_psd):
+                    assert image.mode == "L", (target, image.mode)
+                    if source == gray_icc_psd:
+                        assert image.info.get("icc_profile") == gray_icc, "Grayscale ICC profile stripped"
+                else:
+                    assert image.mode in ("RGB", "RGBA"), (target, image.mode)
+                if source in (layered_opaque_selection, flat_extra_alpha_1053):
+                    assert image.mode == "RGB", (target, image.mode)
+                    assert all(abs(c - e) <= 3 for c, e in zip(image.getpixel((0, 0)), (180, 90, 30))), (
+                        target, image.getpixel((0, 0)))
+                if source == cmyk_alpha:
+                    assert list(image.getchannel("A").getdata()) == [255, 128, 255, 255]
+                elif suffix == ".png":
                     assert list(image.getchannel("A").getdata()) == [255, 128, 0, 255]
             assert (source.stat().st_size, source.stat().st_mtime_ns) == before[source]
+
+    # ManualConvert on Gray ICC PSD -> PNG exercises ConvertEmbeddedIccGrayToSrgb.
+    gray_manual_out = root / "gray-manual-png"
+    gray_manual_out.mkdir()
+    with dialog(exe, ["--batch-convert", gray_icc_psd], root) as (process, hwnd):
+        wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)), "gray ICC inspection")
+        set_format(hwnd, 1)  # PNG
+        set_text(control(hwnd, 6204), str(gray_manual_out))
+        command(hwnd, 1)
+        finished(process, hwnd, "已完成 1；失败 0")
+    gray_png_out = gray_manual_out / "gray-icc.png"
+    assert gray_png_out.is_file()
+    with Image.open(gray_png_out) as gimg:
+        assert gimg.size == (2, 2)
+        assert gimg.mode == "L" or gimg.mode == "RGB", gimg.mode
     # Compare real exports with the established viewer decoder's lossless RGB
     # conversion. This exercises CMYK normalization without using monitor pixels.
     reference = root / "reference"
@@ -935,7 +1151,7 @@ def psd_export_main():
             shutil.copyfile(real_sources[0], source)
             psd_cancel_sources.append(source)
             psd_cancel_before[source] = (source.stat().st_size, source.stat().st_mtime_ns)
-        with dialog(exe, ["--export-psd", *psd_cancel_sources], root) as (process, hwnd):
+        with dialog(exe, ["--export-image", *psd_cancel_sources], root) as (process, hwnd):
             command(hwnd, 6213)
             wait(process, lambda: user.IsWindowEnabled(control(hwnd, 1)) and
                 "正在后台处理" not in text(control(hwnd, 6211)) and
@@ -954,5 +1170,531 @@ def psd_export_main():
     return 0
 
 
+def in_app_export_main():
+    """End-to-end production GUI regression for all 4 in-app AutoExportImage context menus + CMYK/ICC."""
+    import math
+    from PIL import Image
+    if len(sys.argv) < 4:
+        raise SystemExit("Usage: test_batch_conversion_gui.py --in-app-export <Qiewer.exe> <test_artifacts_dir>")
+    exe, output = (Path(arg).resolve() for arg in sys.argv[2:4])
+    if not output.is_relative_to(ROOT):
+        raise ValueError("test outputs must stay in project")
+    # Stay on the calling process desktop (where subprocess.Popen launches Qiewer)
+    # instead of calling bind_input_desktop(), so EnumWindows and dialog() see all windows.
+    global _capture_desktop
+    _capture_desktop = kernel32.GetCurrentThreadId()
+    try:
+        user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+
+    root = output / f"in-app-export-{time.monotonic_ns()}"
+    root.mkdir(parents=True)
+
+    user.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user.GetMenuItemCount.argtypes = [wintypes.HMENU]
+    user.GetMenuItemCount.restype = ctypes.c_int
+    user.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
+    user.GetMenuItemID.restype = wintypes.UINT
+    user.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+    user.GetMenuState.restype = wintypes.UINT
+    user.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT]
+    user.GetMenuStringW.restype = ctypes.c_int
+    user.GetMenuItemRect.argtypes = [wintypes.HWND, wintypes.HMENU, wintypes.UINT, ctypes.POINTER(wintypes.RECT)]
+    user.GetMenuItemRect.restype = wintypes.BOOL
+    user.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user.SendMessageW.restype = ctypes.c_ssize_t
+
+    def mul_div_dpi(value, dpi):
+        clamped = max(96, dpi)
+        return (value * clamped + 48) // 96
+
+    def class_name(hwnd):
+        buf = ctypes.create_unicode_buffer(128)
+        user.GetClassNameW(hwnd, buf, len(buf))
+        return buf.value
+
+    def find_owned_popup(pid, cls_name="QiewerContextPopup"):
+        found = []
+        @Callback
+        def visit(hwnd, _):
+            owner_pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner_pid))
+            if owner_pid.value == pid and class_name(hwnd) == cls_name and user.IsWindowVisible(hwnd):
+                found.append(hwnd)
+            return True
+        user.EnumWindows(visit, 0)
+        return found[0] if found else 0
+
+    def find_win32_menu(pid):
+        return find_owned_popup(pid, "#32768")
+
+    def client_size(hwnd):
+        r = wintypes.RECT()
+        assert user.GetClientRect(hwnd, ctypes.byref(r))
+        return r.right - r.left, r.bottom - r.top
+
+    def to_screen(hwnd, cx, cy):
+        pt = wintypes.POINT(int(cx), int(cy))
+        assert user.ClientToScreen(hwnd, ctypes.byref(pt))
+        return pt.x, pt.y
+
+    def post_context_menu(hwnd, cx, cy):
+        sx, sy = to_screen(hwnd, cx, cy)
+        lp = (sy << 16) | (sx & 0xFFFF)
+        assert user.PostMessageW(hwnd, 0x007B, hwnd, lp)
+
+    def open_popup_for_canvas(process, main_hwnd, min_height_dip=140):
+        dpi = user.GetDpiForWindow(main_hwnd) or 96
+        min_h = mul_div_dpi(min_height_dip, dpi)
+        cw, ch = client_size(main_hwnd)
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise AssertionError(f"viewer exited prematurely: {process.returncode}")
+            post_context_menu(main_hwnd, cw // 2, ch // 2)
+            time.sleep(0.15)
+            popup = find_owned_popup(process.pid, "QiewerContextPopup")
+            if popup:
+                r = bounds(popup)
+                if r.bottom - r.top >= min_h:
+                    return popup
+                # Dismiss incomplete popup (e.g. while initial image load was active)
+                user.PostMessageW(popup, 0x0100, 0x1B, 1)  # WM_KEYDOWN VK_ESCAPE
+                time.sleep(0.15)
+        raise AssertionError("timed out waiting for full canvas QiewerContextPopup")
+
+    def click_popup_row(popup, row_index):
+        dpi = user.GetDpiForWindow(popup) or 96
+        margin = mul_div_dpi(4, dpi)
+        row_h = mul_div_dpi(29, dpi)
+        pw, _ = client_size(popup)
+        y = margin + row_index * row_h + row_h // 2
+        x = pw // 2
+        user.PostMessageW(popup, 0x0202, 0, (y << 16) | (x & 0xFFFF))  # WM_LBUTTONUP
+
+    def run_and_close_export_dialog(process, main_hwnd, expected_stem, expected_suffix, expected_size, out_dir):
+        panel = wait(process, lambda: next(iter(windows(process.pid)), 0), "in-app export dialog")
+        assert text(panel) == "导出图片", f"unexpected dialog title: {text(panel)!r}"
+        wait(process, lambda: send(control(panel, 6209), 0x1004) == 1, "dialog row count == 1")
+        finished(process, panel, "已完成 1；失败 0")
+        assert user.PostMessageW(panel, 0x0010, 0, 0)
+        wait(process, lambda: user.IsWindowEnabled(main_hwnd), "main window re-enabled after export dialog")
+        candidates = [p for p in out_dir.iterdir()
+                      if p.is_file() and p.stem.startswith(expected_stem) and p.suffix.lower() in (".jpg", ".png")]
+        assert len(candidates) >= 1, f"expected export for {expected_stem} in {list(out_dir.iterdir())}"
+        target = out_dir / (expected_stem + expected_suffix)
+        assert target.exists(), f"missing expected output {target}: {candidates}"
+        with Image.open(target) as img:
+            assert img.size == expected_size, (target, img.size, expected_size)
+        return target
+
+    @contextmanager
+    def viewer(args):
+        env = os.environ.copy()
+        env.update(QIEWER_CONTROLLED_GUI_TEST="1", QIEWER_VERBOSE_DIAGNOSTICS="1",
+                   QIEWER_CONTROLLED_GUI_TEST_ROOT=str(root),
+                   TEMP=str(root), TMP=str(root))
+        proc = subprocess.Popen([str(exe), *map(str, args)], env=env)
+        hwnd = 0
+        try:
+            hwnd = wait(proc, lambda: next(iter(windows(proc.pid, "QiewerWindow")), 0), "viewer window")
+            focus_capture_target(hwnd)
+            yield proc, hwnd
+        finally:
+            if proc.poll() is None:
+                if hwnd:
+                    user.PostMessageW(hwnd, 0x0010, 0, 0)
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    # ------------------------------------------------------------------
+    # 1. Normal Canvas context menu across PSD, transparent PSD, PSB, AI, RAW, JPG
+    # ------------------------------------------------------------------
+    import argparse
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--real-psd")
+    parser.add_argument("--real-semi-psd")
+    parser.add_argument("--real-psb")
+    parser.add_argument("--real-ai")
+    parser.add_argument("--real-raw")
+    parser.add_argument("--real-cmyk-psd")
+    opts = parser.parse_args(sys.argv[4:])
+
+    def _validated_real(arg_value):
+        if not arg_value:
+            return None
+        candidate = Path(arg_value).resolve()
+        if not candidate.is_relative_to(ROOT):
+            raise ValueError(f"real fixture must stay in project: {candidate}")
+        if not candidate.is_file():
+            raise FileNotFoundError(candidate)
+        return candidate
+
+    def _psd_dimensions(path: Path):
+        with path.open("rb") as stream:
+            hdr = stream.read(26)
+        assert hdr[:4] == b"8BPS", path
+        _, _, _, h, w, _, _ = struct.unpack(">H6sHIIHH", hdr[4:])
+        return (w, h)
+
+    canvas_dir = root / "canvas"
+    canvas_dir.mkdir()
+    psd_src = canvas_dir / "sample_psd.psd"
+    semi_src = canvas_dir / "sample_semi.psd"
+    psb_src = canvas_dir / "sample_psb.psb"
+    ai_src = canvas_dir / "sample_ai.ai"
+    jpg_src = canvas_dir / "sample_jpg.jpg"
+
+    real_psd = _validated_real(opts.real_psd)
+    real_semi_psd = _validated_real(opts.real_semi_psd)
+    real_psb = _validated_real(opts.real_psb)
+    real_ai = _validated_real(opts.real_ai)
+    real_raw = _validated_real(opts.real_raw)
+    real_cmyk_psd = _validated_real(opts.real_cmyk_psd)
+
+    if real_psd:
+        shutil.copyfile(real_psd, psd_src)
+    else:
+        _write_psd_fixture(psd_src, 1, 101, 55, 3, 3,
+                           bytes((180,) * (101 * 55)) + bytes((90,) * (101 * 55)) + bytes((30,) * (101 * 55)))
+    if real_semi_psd:
+        shutil.copyfile(real_semi_psd, semi_src)
+    else:
+        alpha_plane = bytes([0 if (i % 5 == 0) else (128 if i % 3 == 0 else 255) for i in range(40 * 40)])
+        _write_psd_fixture(semi_src, 1, 40, 40, 4, 3,
+                           bytes((40,) * (40 * 40)) + bytes((160,) * (40 * 40)) + bytes((220,) * (40 * 40)) + alpha_plane)
+    if real_psb:
+        shutil.copyfile(real_psb, psb_src)
+    else:
+        _write_psd_fixture(psb_src, 2, 101, 55, 3, 3,
+                           bytes((60,) * (101 * 55)) + bytes((140,) * (101 * 55)) + bytes((200,) * (101 * 55)))
+    if real_ai:
+        shutil.copyfile(real_ai, ai_src)
+    else:
+        _write_minimal_two_page_ai(ai_src)
+    shutil.copyfile(ROOT / "tools/test_assets/jpeg_exif/left01.jpg", jpg_src)
+    psd_size = _psd_dimensions(psd_src)
+    semi_size = _psd_dimensions(semi_src)
+    psb_size = _psd_dimensions(psb_src)
+    psd_bytes = psd_src.read_bytes()
+
+    # Measure ordinary JPG menu height and confirm no "导出图片" row exists.
+    with viewer([jpg_src]) as (proc, hwnd):
+        jpg_popup = open_popup_for_canvas(proc, hwnd, min_height_dip=140)
+        jpg_popup_rect = bounds(jpg_popup)
+        jpg_popup_h = jpg_popup_rect.bottom - jpg_popup_rect.top
+        # Row index 1 on JPG is a separator (9 DIP tall), not "导出图片", so clicking it is ignored.
+        click_popup_row(jpg_popup, 1)
+        time.sleep(0.25)
+        assert not windows(proc.pid), "JPG context menu unexpectedly opened batch conversion"
+        if find_owned_popup(proc.pid, "QiewerContextPopup"):
+            user.PostMessageW(jpg_popup, 0x0100, 0x1B, 1)
+
+    # PSD: Esc dismissal + stale WM_COMMAND guard + export + collision _2 export.
+    with viewer([psd_src]) as (proc, hwnd):
+        psd_popup = open_popup_for_canvas(proc, hwnd, min_height_dip=140)
+        psd_popup_rect = bounds(psd_popup)
+        psd_popup_h = psd_popup_rect.bottom - psd_popup_rect.top
+        dpi = user.GetDpiForWindow(hwnd) or 96
+        assert psd_popup_h >= jpg_popup_h + mul_div_dpi(20, dpi), (
+            f"PSD menu height ({psd_popup_h}) should exceed JPG menu height ({jpg_popup_h}) by ~1 row")
+        user.PostMessageW(psd_popup, 0x0100, 0x1B, 1)  # VK_ESCAPE
+        wait(proc, lambda: not find_owned_popup(proc.pid), "PSD popup closed by Esc")
+        # Stale WM_COMMAND for kContextExportImage (1119) after Esc must be a no-op.
+        user.PostMessageW(hwnd, 0x0111, 1119, 0)
+        time.sleep(0.25)
+        assert not windows(proc.pid), "stale WM_COMMAND 1119 opened export dialog after Esc"
+
+        # Now open again and export via click on item 1 ("导出图片").
+        psd_popup = open_popup_for_canvas(proc, hwnd)
+        click_popup_row(psd_popup, 1)
+        run_and_close_export_dialog(proc, hwnd, "sample_psd", ".jpg", psd_size, canvas_dir)
+
+        # Second export must auto-number to sample_psd_2.jpg and keep source untouched.
+        psd_popup = open_popup_for_canvas(proc, hwnd)
+        click_popup_row(psd_popup, 1)
+        panel = wait(proc, lambda: next(iter(windows(proc.pid)), 0), "second PSD export dialog")
+        finished(proc, panel, "已完成 1；失败 0")
+        user.PostMessageW(panel, 0x0010, 0, 0)
+        wait(proc, lambda: user.IsWindowEnabled(hwnd), "main enabled after second export")
+        assert (canvas_dir / "sample_psd_2.jpg").exists(), "collision auto-numbering missing"
+        assert psd_src.read_bytes() == psd_bytes
+
+    # Transparent PSD -> PNG, PSB -> JPG, AI -> JPG/PNG (multi-page streaming + 144 DPI).
+    for path, stem, suffix, size in (
+        (semi_src, "sample_semi", ".png", semi_size),
+        (psb_src, "sample_psb", ".jpg", psb_size),
+    ):
+        with viewer([path]) as (proc, hwnd):
+            popup = open_popup_for_canvas(proc, hwnd)
+            click_popup_row(popup, 1)
+            out = run_and_close_export_dialog(proc, hwnd, stem, suffix, size, canvas_dir)
+            if suffix == ".png":
+                with Image.open(out) as img:
+                    assert img.mode == "RGBA", (out, img.mode)
+                    assert min(img.getchannel("A").getdata()) < 255
+
+    with viewer([ai_src]) as (proc, hwnd):
+        popup = open_popup_for_canvas(proc, hwnd)
+        click_popup_row(popup, 1)
+        panel = wait(proc, lambda: next(iter(windows(proc.pid)), 0), "AI in-app export dialog")
+        finished(proc, panel, "已完成 1；失败 0")
+        user.PostMessageW(panel, 0x0010, 0, 0)
+        wait(proc, lambda: user.IsWindowEnabled(hwnd), "main enabled after AI export")
+        ai_outputs = [p for p in canvas_dir.iterdir()
+                      if p.stem.startswith("sample_ai") and p.suffix.lower() in (".png", ".jpg")]
+        assert len(ai_outputs) >= 1, list(canvas_dir.iterdir())
+        if not real_ai:
+            page1 = canvas_dir / "sample_ai_page_1.jpg"
+            page2 = canvas_dir / "sample_ai_page_2.png"
+            assert page1.exists() and page2.exists(), ai_outputs
+            with Image.open(page1) as img1, Image.open(page2) as img2:
+                assert img1.size == (400, 200), img1.size
+                assert img2.size == (240, 160), img2.size
+                assert all(abs(d - 144) <= 1 for d in img1.info.get("dpi", ())), img1.info
+                assert all(abs(d - 144) <= 1 for d in img2.info.get("dpi", ())), img2.info
+        else:
+            with Image.open(ai_outputs[0]) as img:
+                assert min(img.size) >= 100, (ai_outputs[0], img.size)
+
+    if real_raw:
+        raw_src = canvas_dir / ("sample_raw" + real_raw.suffix)
+        shutil.copyfile(real_raw, raw_src)
+        with viewer([raw_src]) as (proc, hwnd):
+            popup = open_popup_for_canvas(proc, hwnd)
+            click_popup_row(popup, 1)
+            panel = wait(proc, lambda: next(iter(windows(proc.pid)), 0), "RAW in-app export dialog")
+            wait(proc, lambda: "已完成 1；失败 0" in text(control(panel, 6211)) and
+                 "正在后台处理" not in text(control(panel, 6211)), "RAW full export", timeout=120)
+            user.PostMessageW(panel, 0x0010, 0, 0)
+            wait(proc, lambda: user.IsWindowEnabled(hwnd), "main enabled after RAW export")
+            raw_out = canvas_dir / "sample_raw.jpg"
+            assert raw_out.exists(), list(canvas_dir.iterdir())
+            with Image.open(raw_out) as img:
+                assert img.size[0] >= 2000 and img.size[1] >= 1500, (raw_out, img.size)
+
+    # ------------------------------------------------------------------
+    # 2. Compare Pane context menu (ShowComparePaneContextMenu)
+    # ------------------------------------------------------------------
+    compare_dir = root / "compare"
+    compare_dir.mkdir()
+    cmp_left = compare_dir / "cmp_left.psd"
+    cmp_right = compare_dir / "cmp_right.psb"
+    shutil.copyfile(psd_src, cmp_left)
+    shutil.copyfile(psb_src, cmp_right)
+
+    with viewer(["--compare-files", cmp_left, cmp_right]) as (proc, hwnd):
+        cw, ch = client_size(hwnd)
+        # Right-click Pane 1 (right half) while Pane 0 is active; retry briefly while
+        # Compare startup decode settles, then inspect #32768 menu.
+        right_cx, right_cy = (cw * 3) // 4, ch // 2
+        menu_win = 0
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and not menu_win:
+            if proc.poll() is not None:
+                raise AssertionError(f"compare viewer exited: {proc.returncode}")
+            post_context_menu(hwnd, right_cx, right_cy)
+            time.sleep(0.25)
+            menu_win = find_win32_menu(proc.pid)
+        assert menu_win, "Compare pane #32768 menu did not open"
+        hmenu = user.SendMessageW(menu_win, 0x01E1, 0, 0)  # MN_GETHMENU
+        assert hmenu, "MN_GETHMENU returned null"
+        item_count = user.GetMenuItemCount(hmenu)
+        export_idx = -1
+        for i in range(item_count):
+            if user.GetMenuItemID(hmenu, i) == 1159:
+                label_buf = ctypes.create_unicode_buffer(64)
+                user.GetMenuStringW(hmenu, i, label_buf, len(label_buf), 0x0400)  # MF_BYPOSITION
+                state_flags = user.GetMenuState(hmenu, i, 0x0400)
+                assert label_buf.value == "导出图片", f"unexpected label {label_buf.value!r}"
+                assert (state_flags & 0x0003) == 0, f"expected enabled menu item, flags={state_flags}"
+                export_idx = i
+                break
+        assert export_idx >= 0, "kCompareExportPaneImage (1159) not found in Compare context menu"
+
+        # Move pointer onto Pane 0 while menu stays open to confirm frozen Pane 1 capture!
+        left_sx, left_sy = to_screen(hwnd, cw // 4, ch // 2)
+        user.SetCursorPos(left_sx, left_sy)
+        # Select item index via keyboard messages directly on #32768 so it works even on non-input desktops.
+        # Note: Win32 #32768 skips MF_SEPARATOR (0x0800) on VK_DOWN, but still visits MF_GRAYED items.
+        down_steps = sum(
+            1 for j in range(export_idx + 1)
+            if (user.GetMenuState(hmenu, j, 0x0400) & 0x0800) == 0
+        )
+        for _ in range(down_steps):
+            user.PostMessageW(menu_win, 0x0100, 0x28, 1)  # VK_DOWN
+            time.sleep(0.03)
+        user.PostMessageW(menu_win, 0x0100, 0x0D, 1)  # VK_RETURN
+        run_and_close_export_dialog(proc, hwnd, "cmp_right", ".jpg", psb_size, compare_dir)
+        assert not (compare_dir / "cmp_left.jpg").exists(), "Pane 0 was unexpectedly exported instead of Pane 1"
+
+        # Now test Pane 0 as well.
+        post_context_menu(hwnd, cw // 4, ch // 2)
+        menu_win = wait(proc, lambda: find_win32_menu(proc.pid), "Compare pane 0 #32768 menu")
+        hmenu = user.SendMessageW(menu_win, 0x01E1, 0, 0)
+        export_idx = next(i for i in range(user.GetMenuItemCount(hmenu)) if user.GetMenuItemID(hmenu, i) == 1159)
+        down_steps = sum(
+            1 for j in range(export_idx + 1)
+            if (user.GetMenuState(hmenu, j, 0x0400) & 0x0800) == 0
+        )
+        for _ in range(down_steps):
+            user.PostMessageW(menu_win, 0x0100, 0x28, 1)
+            time.sleep(0.03)
+        user.PostMessageW(menu_win, 0x0100, 0x0D, 1)
+        run_and_close_export_dialog(proc, hwnd, "cmp_left", ".jpg", psd_size, compare_dir)
+
+    # ------------------------------------------------------------------
+    # 3. Normal Thumbnail Browser context menu (ShowNormalThumbnailBrowserContextMenu)
+    # ------------------------------------------------------------------
+    norm_thumb_dir = root / "norm_thumb"
+    norm_thumb_dir.mkdir()
+    nt_first = norm_thumb_dir / "01_first.jpg"
+    nt_second = norm_thumb_dir / "02_second.psd"
+    nt_third = norm_thumb_dir / "03_third.psb"
+    shutil.copyfile(ROOT / "tools/test_assets/jpeg_exif/left01.jpg", nt_first)
+    shutil.copyfile(psd_src, nt_second)
+    shutil.copyfile(psb_src, nt_third)
+
+    with viewer([nt_first]) as (proc, hwnd):
+        user.MoveWindow(hwnd, 40, 40, 1280, 800, True)
+        time.sleep(0.35)
+        dpi = user.GetDpiForWindow(hwnd) or 96
+        cw, ch = client_size(hwnd)
+        # Trigger kButtonThumbnailList (1028) to enter Normal Thumbnail Browser, wait for sidebar transition.
+        user.PostMessageW(hwnd, 0x0111, 1028, 0)  # WM_COMMAND BN_CLICKED kButtonThumbnailList
+        time.sleep(0.5)
+        sidebar_w = mul_div_dpi(280, dpi)
+        grid_left = float(sidebar_w)
+        avail_w = max(1.0, (cw - grid_left) - 2.0 * (18.0 * dpi / 96.0))
+        gap = 18.0 * dpi / 96.0
+        pref = min(142.0 * dpi / 96.0, max(82.0 * dpi / 96.0, avail_w / 5.2))
+        target_w = max(pref, 90.0 * dpi / 96.0)
+        cols = max(1, int(math.floor((avail_w + gap) / (target_w + gap))))
+        cell = min(avail_w, max(90.0 * dpi / 96.0, (avail_w - gap * max(0, cols - 1)) / cols))
+        cell_h = cell * (4.0 / 3.0)
+        content_left = grid_left + 18.0 * dpi / 96.0
+        content_top = (82.0 + 18.0) * dpi / 96.0
+        card0 = (int(content_left + cell * 0.5), int(content_top + cell_h * 0.5))
+        card1 = (int(content_left + cell + gap + cell * 0.5), int(content_top + cell_h * 0.5))
+
+        # Marquee-select Card 0 + Card 1 from empty space below row 0 so
+        # normalThumbnailSelection_ contains 2 items, then right-click Card 1
+        # (02_second.psd) and confirm ONLY 02_second.psd exports.
+        marquee_start = (int(content_left + cell + gap + cell * 0.5), int(content_top + cell_h + 24.0 * dpi / 96.0))
+        marquee_end = (card0[0], card0[1])
+        user.PostMessageW(hwnd, 0x0201, 0x0001, (marquee_start[1] << 16) | (marquee_start[0] & 0xFFFF))
+        time.sleep(0.05)
+        user.PostMessageW(hwnd, 0x0200, 0x0001, (marquee_end[1] << 16) | (marquee_end[0] & 0xFFFF))
+        time.sleep(0.05)
+        user.PostMessageW(hwnd, 0x0202, 0, (marquee_end[1] << 16) | (marquee_end[0] & 0xFFFF))
+        time.sleep(0.15)
+        post_context_menu(hwnd, card1[0], card1[1])
+        thumb_popup = wait(proc, lambda: find_owned_popup(proc.pid, "QiewerContextPopup"),
+                           "Normal thumbnail card QiewerContextPopup")
+        # Thumbnail card popup only has 2 items (~66 DIP), verifying we did NOT hit canvas menu!
+        tp_rect = bounds(thumb_popup)
+        assert (tp_rect.bottom - tp_rect.top) < mul_div_dpi(100, dpi), tp_rect
+        click_popup_row(thumb_popup, 1)
+        run_and_close_export_dialog(proc, hwnd, "02_second", ".jpg", psd_size, norm_thumb_dir)
+        assert not (norm_thumb_dir / "03_third.jpg").exists()
+
+    # ------------------------------------------------------------------
+    # 4. Compare Thumbnail Browser context menu (ShowCompareThumbnailBrowserContextMenu)
+    # ------------------------------------------------------------------
+    cmp_thumb_dir = root / "cmp_thumb"
+    cmp_thumb_dir.mkdir()
+    ct_a = cmp_thumb_dir / "01_a.jpg"
+    ct_b = cmp_thumb_dir / "02_b.jpg"
+    ct_psd = cmp_thumb_dir / "03_target.psd"
+    shutil.copyfile(ROOT / "tools/test_assets/jpeg_exif/left01.jpg", ct_a)
+    shutil.copyfile(ROOT / "tools/test_assets/jpeg_exif/left01.jpg", ct_b)
+    shutil.copyfile(psd_src, ct_psd)
+
+    with viewer(["--compare-files", ct_a, ct_b]) as (proc, hwnd):
+        user.MoveWindow(hwnd, 40, 40, 1400, 800, True)
+        time.sleep(0.8)
+        dpi = user.GetDpiForWindow(hwnd) or 96
+        cw, ch = client_size(hwnd)
+        # Click inside Pane 1 (right pane) to make Pane 1 active, then toggle its thumbnail browser.
+        pane1_cx, pane1_cy = (cw * 3) // 4, ch // 2
+        user.PostMessageW(hwnd, 0x0201, 0x0001, (pane1_cy << 16) | (pane1_cx & 0xFFFF))
+        user.PostMessageW(hwnd, 0x0202, 0, (pane1_cy << 16) | (pane1_cx & 0xFFFF))
+        time.sleep(0.15)
+        user.PostMessageW(hwnd, 0x0111, 1028, 0)  # WM_COMMAND BN_CLICKED kButtonThumbnailList
+        time.sleep(0.5)
+        pane_left = cw * 0.5
+        pane_w = cw * 0.5
+        cmp_sidebar = min(238.0 * dpi / 96.0, max(178.0 * dpi / 96.0, pane_w * 0.30))
+        c_grid_left = pane_left + cmp_sidebar
+        c_avail_w = max(1.0, (cw - c_grid_left) - 2.0 * (12.0 * dpi / 96.0))
+        c_gap = 12.0 * dpi / 96.0
+        c_pref = min(118.0 * dpi / 96.0, max(74.0 * dpi / 96.0, c_avail_w / 4.4))
+        c_target = max(c_pref, 90.0 * dpi / 96.0)
+        c_cols = max(1, int(math.floor((c_avail_w + c_gap) / (c_target + c_gap))))
+        c_cell = min(c_avail_w, max(90.0 * dpi / 96.0, (c_avail_w - c_gap * max(0, c_cols - 1)) / c_cols))
+        c_cell_h = c_cell * (4.0 / 3.0)
+        c_content_left = c_grid_left + 12.0 * dpi / 96.0
+        c_content_top = (76.0 + 44.0) * dpi / 96.0
+        # Card 0 is 02_b.jpg, Card 1 is 03_target.psd (because Original 01_a.jpg is excluded).
+        c_card1 = (int(c_content_left + c_cell + c_gap + c_cell * 0.5), int(c_content_top + c_cell_h * 0.5))
+        post_context_menu(hwnd, c_card1[0], c_card1[1])
+        cthumb_popup = wait(proc, lambda: find_owned_popup(proc.pid, "QiewerContextPopup"),
+                            "Compare thumbnail card QiewerContextPopup")
+        assert (bounds(cthumb_popup).bottom - bounds(cthumb_popup).top) < mul_div_dpi(100, dpi)
+        click_popup_row(cthumb_popup, 1)
+        run_and_close_export_dialog(proc, hwnd, "03_target", ".jpg", psd_size, cmp_thumb_dir)
+
+    # ------------------------------------------------------------------
+    # 5. Opaque CMYK PSD with REAL embedded CMYK ICC profile (1039) + optional real CMYK PSD
+    # ------------------------------------------------------------------
+    cmyk_dir = root / "cmyk_icc"
+    cmyk_dir.mkdir()
+    rswop_path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/spool/drivers/color/RSWOP.icm"
+    assert rswop_path.exists(), f"missing standard Windows CMYK ICC profile: {rswop_path}"
+    rswop_bytes = rswop_path.read_bytes()
+    cmyk_icc_psd = cmyk_dir / "cmyk_rswop.psd"
+    _write_psd_fixture(
+        cmyk_icc_psd, 1, 2, 2, 4, 4,
+        bytes((20,) * 4) + bytes((180,) * 4) + bytes((220,) * 4) + bytes((240,) * 4),
+        icc_profile=rswop_bytes,
+    )
+    export_inputs = [cmyk_icc_psd]
+    real_cmyk_copy = None
+    real_cmyk_size = None
+    if real_cmyk_psd:
+        real_cmyk_copy = cmyk_dir / "real_cmyk.psd"
+        shutil.copyfile(real_cmyk_psd, real_cmyk_copy)
+        real_cmyk_size = _psd_dimensions(real_cmyk_copy)
+        export_inputs.append(real_cmyk_copy)
+
+    with dialog(exe, ["--export-image", *export_inputs], root) as (proc, hwnd):
+        finished(proc, hwnd, f"已完成 {len(export_inputs)}；失败 0")
+    out_cmyk_icc = cmyk_dir / "cmyk_rswop.jpg"
+    assert out_cmyk_icc.exists(), list(cmyk_dir.iterdir())
+    with Image.open(out_cmyk_icc) as img:
+        assert img.mode == "CMYK", (out_cmyk_icc, img.mode)
+        assert img.size == (2, 2), (out_cmyk_icc, img.size)
+        assert img.info.get("icc_profile") == rswop_bytes, "CMYK ICC profile was altered or stripped"
+    if real_cmyk_copy is not None:
+        out_real_cmyk = cmyk_dir / "real_cmyk.jpg"
+        assert out_real_cmyk.exists()
+        with Image.open(out_real_cmyk) as img:
+            assert img.size == real_cmyk_size, img.size
+            assert img.mode == "CMYK", img.mode
+
+    print(f"PASS: In-app canvas, Compare pane, Normal thumbnail, Compare thumbnail AutoExportImage menus + CMYK ICC. Artifacts: {root}")
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(psd_export_main() if len(sys.argv) >= 4 and sys.argv[1] == "--psd-export" else main())
+    if len(sys.argv) >= 4 and sys.argv[1] == "--psd-export":
+        raise SystemExit(psd_export_main())
+    if len(sys.argv) >= 4 and sys.argv[1] == "--in-app-export":
+        raise SystemExit(in_app_export_main())
+    raise SystemExit(main())

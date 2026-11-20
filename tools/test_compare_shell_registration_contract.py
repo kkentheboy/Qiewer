@@ -89,24 +89,34 @@ for ext in conversion_exts:
         print(f'FAIL: {ext} lost the single-file --quick-compress command fallback')
         sys.exit(1)
 
-# PSD/PSB export rows are intentionally derived from the installer rather than
-# maintaining a second format whitelist in this test.
+# PSD/PSB/AI/RAW export rows are derived from the installer and cross-checked
+# against the single RAW catalogue authority in format_catalogue.h.
+catalogue_text = (
+    root / 'external' / 'QiewerAdvancedPreview' / 'preview' / 'include' / 'qiewer_preview' / 'format_catalogue.h'
+).read_text(encoding='utf-8')
+catalogue_raw_exts = set(re.findall(r'\{L"(\.[a-z0-9]+)"[^\n]*FormatFeature::Raw', catalogue_text))
+if len(catalogue_raw_exts) < 20:
+    print('FAIL: could not parse FormatFeature::Raw extensions from format_catalogue.h')
+    sys.exit(1)
+expected_export_exts = {'.psd', '.psb', '.ai'} | catalogue_raw_exts
 export_exts = set(re.findall(
-    r'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\n]*--export-psd',
+    r'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage\\command"[^\n]*--export-image',
     text, re.I))
 export_verbs = set(re.findall(
     r'SystemFileAssociations\\(\.[A-Za-z0-9]+)\\shell\\QiewerExportImage"',
     text, re.I))
-if export_exts != export_verbs or export_exts != {'.psd', '.psb'}:
-    print('FAIL: PSD/PSB export verbs and command rows must cover exactly .psd/.psb: ' +
-          ', '.join(sorted(export_verbs)))
+if export_exts != export_verbs or export_exts != expected_export_exts:
+    print('FAIL: QiewerExportImage verbs/commands must match {.psd, .psb, .ai} | FormatFeature::Raw. '
+          'Missing=' + ', '.join(sorted(expected_export_exts - export_exts)) +
+          '; Extra=' + ', '.join(sorted(export_exts - expected_export_exts)))
     sys.exit(1)
-for ext in export_exts:
-    shell_prefix = f'SystemFileAssociations\\{ext}\\shell"'
-    order_lines = [ln for ln in text.splitlines() if shell_prefix in ln and 'Root: HKLM;' in ln]
-    if not any('ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"' in ln for ln in order_lines):
-        print(f'FAIL: {ext} Open and image export must be adjacent after canonical verbs')
-        sys.exit(1)
+for ext in sorted(export_exts):
+    if ext in ('.psd', '.psb'):
+        shell_prefix = f'SystemFileAssociations\\{ext}\\shell"'
+        order_lines = [ln for ln in text.splitlines() if shell_prefix in ln and 'Root: HKLM;' in ln]
+        if not any('ValueName: ""; ValueData: "open,edit,QiewerOpen,QiewerExportImage"' in ln for ln in order_lines):
+            print(f'FAIL: {ext} Open and image export must be adjacent after canonical verbs')
+            sys.exit(1)
     for verb in ('QiewerOpen', 'QiewerExportImage'):
         prefix = f'SystemFileAssociations\\{ext}\\shell\\{verb}"'
         if any(prefix in ln and 'ValueName: "Position"' in ln for ln in text.splitlines()):
@@ -115,22 +125,22 @@ for ext in export_exts:
     prefix = f'SystemFileAssociations\\{ext}\\shell\\QiewerExportImage'
     ext_lines = [ln for ln in text.splitlines() if prefix in ln and 'Root: HKLM;' in ln]
     if not any('ValueName: ""; ValueData: "导出图片"' in ln for ln in ext_lines):
-        print(f'FAIL: {ext} does not use the PSD/PSB export label')
+        print(f'FAIL: {ext} does not use the unified Export Image label')
         sys.exit(1)
     if not any('ValueName: "MultiSelectModel"; ValueData: "Player"' in ln for ln in ext_lines):
         print(f'FAIL: {ext} is missing MultiSelectModel=Player')
         sys.exit(1)
     if not any(r'\DropTarget"' in ln and 'ValueName: "Clsid"' in ln and
-               'FormatConversionDropClsidInno' in ln for ln in ext_lines):
-        print(f'FAIL: {ext} is missing the shared format-conversion DropTarget')
+               'ExportImageDropClsidInno' in ln for ln in ext_lines):
+        print(f'FAIL: {ext} is missing the explicit ExportImage DropTarget')
         sys.exit(1)
     if not any('ValueName: "Icon"; ValueData: "{app}\\{#MyAppExeName},0"' in ln
                for ln in ext_lines):
         print(f'FAIL: {ext} is missing the Qiewer executable icon')
         sys.exit(1)
-    if not any(r'\command"' in ln and '--export-psd' in ln and '"%1"' in ln
+    if not any(r'\command"' in ln and '--export-image' in ln and '"%1"' in ln
                for ln in ext_lines):
-        print(f'FAIL: {ext} lost the single-file --export-psd command')
+        print(f'FAIL: {ext} lost the single-file --export-image command')
         sys.exit(1)
 verified_exports = set(re.findall(
     r"VerifyImageConversionVerbBinding\('(\.[a-z0-9]+)', 'QiewerExportImage'\)", text))
@@ -142,28 +152,35 @@ if '使用 Qiewer 快速压缩' in text:
     sys.exit(1)
 for needle in (
     'kFormatConversionDropClsid',
+    'kExportImageDropClsid',
     'kFormatConversionDropClassKey',
+    'kExportImageDropClassKey',
     'QiewerFormatConversionDropTarget',
-    'LaunchQiewerForQuickCompressionSelection',
+    'ShellSelectionLaunchMode::QuickCompression',
+    'ShellSelectionLaunchMode::ExportImage',
     'ExtractShellSelection(dataObject, paths, 0u, false)',
     'command.size() >= kMaxCreateProcessCommand',
     'HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW)',
     'NotifyShellSelectionError',
     'QiewerComClass::FormatConversionDropTarget',
+    'QiewerComClass::ExportImageDropTarget',
     'Qiewer Format Conversion Drop Target',
+    'Qiewer Export Image Drop Target',
     'QiewerFormatConversionDropVersion',
+    'QiewerExportImageDropVersion',
 ):
     if needle not in implementation:
-        print(f'FAIL: conversion DropTarget implementation is missing {needle!r}')
+        print(f'FAIL: conversion/export DropTarget implementation is missing {needle!r}')
         sys.exit(1)
 if 'L" --quick-compress"' not in implementation:
     print('FAIL: conversion DropTarget implementation is missing the quick-compress transport command')
     sys.exit(1)
-if 'L" --export-psd"' not in implementation:
-    print('FAIL: PSD export selection transport command is missing the export branch')
+if 'L" --export-image"' not in implementation:
+    print('FAIL: export DropTarget implementation is missing the export-image transport command')
     sys.exit(1)
 for needle in (
     'CreateFormatConversionDropTarget(IDropTarget** target)',
+    'CreateExportImageDropTarget(IDropTarget** target)',
     'IID_IDropTarget',
     'RunFormatConversionDropTargetSmoke',
     'target->Drop(nullptr',
@@ -171,8 +188,8 @@ for needle in (
     if needle not in provider_probe:
         print(f'FAIL: isolated DropTarget host coverage is missing {needle!r}')
         sys.exit(1)
-if 'FormatConversionDropClsid' not in text:
-    print('FAIL: installer has no conversion DropTarget CLSID')
+if 'FormatConversionDropClsid' not in text or 'ExportImageDropClsid' not in text:
+    print('FAIL: installer has no conversion/export DropTarget CLSID')
     sys.exit(1)
 if 'function VerifyFormatConversionDropTargetClass: Boolean;' not in text or \
    'function VerifyFormatConversionVerbBindings: Boolean;' not in text:
@@ -195,8 +212,11 @@ for package_loop in re.findall(r'for %%F in \((Qiewer\.exe [^\r\n]+)\) do', vsco
 cleanup = (root / 'installer' / 'qiewer-shell-user-cleanup.ps1').read_text(encoding='utf-8')
 for needle in (
     "Id = '{4B109C7B-E95F-4C82-9405-65EB6DBD64C1}'; Legacy = $false",
+    "Id = '{7E3B5D92-4C18-4A65-B3E1-9F42D8C105A3}'; Legacy = $false",
     "'Qiewer Format Conversion Drop Target'",
+    "'Qiewer Export Image Drop Target'",
     "'QiewerFormatConversionDropVersion'",
+    "'QiewerExportImageDropVersion'",
 ):
     if needle not in cleanup:
         print(f'FAIL: user shadow cleanup does not cover conversion class field {needle!r}')
@@ -204,7 +224,7 @@ for needle in (
 if sys.platform == 'win32':
     from shell_menu_order_probe import verify_shell_menu_order
     menu_cases = []
-    for ext in sorted(export_exts):
+    for ext in ('.psd', '.psb'):
         def registry_value(suffix):
             pattern = (r'Subkey: "Software\\Classes\\SystemFileAssociations\\' +
                        re.escape(ext) + re.escape(suffix) +
@@ -218,4 +238,4 @@ else:
     print('NOT_RUN: native Shell menu ordering requires Windows')
 print(f'UNIFIED SHELL OPEN + FORMAT CONVERSION CONTRACT PASS '
       f'({len(lines)} open DropTarget entries, {len(conversion_drop_lines)} conversion entries, '
-      f'{len(export_exts)} PSD/PSB export entries)')
+      f'{len(export_exts)} PSD/PSB/AI/RAW export entries)')

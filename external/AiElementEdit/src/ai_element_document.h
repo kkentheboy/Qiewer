@@ -9,6 +9,7 @@
 #include "../../../src/qiewer_document.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -73,6 +74,9 @@ public:
         std::uint32_t viewX, std::uint32_t viewY, std::uint32_t viewWidth, std::uint32_t viewHeight,
         AiBitmap& out, std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration = nullptr,
         std::uint64_t expectedGeneration = 0);
+    bool RenderArtboardForExport(std::uint32_t pageIndex, const AiRectF& artboardBounds,
+        std::uint32_t pixelWidth, std::uint32_t pixelHeight, bool transparent,
+        AiBitmap& out, std::wstring& error, const std::function<bool()>& shouldCancel = {});
     bool RenderSelection(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
         std::uint32_t dpi, bool transparent, AiBitmap& out, AiRectF* selectionBounds, std::wstring& error);
     bool SaveSelectionPng(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
@@ -150,7 +154,8 @@ private:
         std::uint32_t pagePixelHeight, std::uint32_t viewX, std::uint32_t viewY,
         std::uint32_t viewWidth, std::uint32_t viewHeight, bool transparent, AiBitmap& out,
         std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration,
-        std::uint64_t expectedGeneration);
+        std::uint64_t expectedGeneration,
+        const std::function<bool()>& shouldCancel = {});
     void ApplyBaseVisibility(PageRecord& page);
     void SetAllActive(PageRecord& page, bool active);
     void ActivateSubtree(PageRecord& page, std::uint64_t id);

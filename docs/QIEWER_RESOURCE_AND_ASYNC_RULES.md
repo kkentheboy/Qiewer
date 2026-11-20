@@ -546,10 +546,19 @@ post-dialog continuation rechecks the original operation context.
 For retained completions, `ViewerApp` uses its single local `kOwnerCompletionTimerId` at
 100 ms. Each tick only invokes the existing owner mailbox drains; it is
 transport maintenance, not scheduling, currentness, or a second owner. The
-timer stops when no active request or retained terminal remains and is stopped
-on shutdown. If arming fails, the owner does not launch the corresponding
-worker. Owners that already claimed busy/overlay state retire it through their
-existing launch-failure path; PDF pages arm before claiming that state.
+timer stays active while any in-flight request, retained mailbox payload, or
+unconsumed scalar terminal slot remains (including Right Compare candidate,
+temporary-group export, PDF export/Photoshop, AI Photoshop with RAII in-flight
+retirement and exception boundary, running-image panel queries/actions/scalar
+fallbacks, and Compare upgrade in-flight or delivery-failure tickets), and stops
+when idle or on shutdown. Producer in-flight counts are observed before their
+corresponding mailboxes and scalar terminal slots so a terminal publication
+cannot be missed before stopping the timer. Settling a Compare upgrade delivery
+failure also closes any pending Compare thumbnail wall on that pane and resumes
+sequential Native warm-up for remaining panes. If arming fails, the owner does
+not launch the corresponding worker. Owners that already claimed busy/overlay
+state retire it through their existing launch-failure path; PDF pages arm before
+claiming that state.
 Transport ids do not grant currentness. A failed post retains its payload for
 the next owner action; shutdown transfers pending payloads to owner cleanup
 after stopping workers. Cleanup retires only the matching request generation,
@@ -753,7 +762,7 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - CPU keeps the bounded interactive Proxy independently from a same-identity Native result. Fast navigation may present Proxy first; when the target settles, Native lookup is checked before arming another full decode. A Native hit is presentation work, not decode work, and uses the existing stable-presentation gate.
 - When the final browse target already has a current bounded FastView decode, the settle timer gives that request a short remaining budget before falling back to foreground. It must not cancel and restart the same expensive decoder just because key release occurred. During this handoff, the window title remains paired with the displayed image and advances when the matching target frame commits.
 - GPU keeps Proxy and Native-recent entries in separate quality slots and separate byte accounting. Native-recent uses a soft budget; normal browsing reserves a Proxy floor. If the protected current Native is itself larger than its soft share, total GPU residency may temporarily exceed the nominal cache target rather than evicting the Proxy base below that floor.
-- GPU frame entries bind to the exact DecodedImage payload instance (payloadBinding / payloadAddress) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags). Reusing cached D2D bitmaps requires matching payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
+- GPU frame entries bind strictly to the live DecodedImage payload instance (`payloadBinding.lock()`) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags); expired or empty weak bindings fail closed without any raw-address fallback. Reusing cached D2D bitmaps requires matching live payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
 - RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source pixels plus either a complete transformed display buffer or an explicit identity-sRGB display descriptor, and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
 - The normal viewer can warm the current CMYK proof after the ordinary first
