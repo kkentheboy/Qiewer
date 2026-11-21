@@ -199,8 +199,8 @@ struct AppSettings {
     std::uint16_t shortcutColorSampler = MakeShortcutBinding('I');
     std::uint16_t shortcutPrevious = MakeShortcutBinding(VK_LEFT);
     std::uint16_t shortcutNext = MakeShortcutBinding(VK_RIGHT);
-    std::uint16_t shortcutRotateLeft = 0u;
-    std::uint16_t shortcutRotateRight = 0u;
+    std::uint16_t shortcutRotateLeft = MakeShortcutBinding(VK_UP);
+    std::uint16_t shortcutRotateRight = MakeShortcutBinding(VK_DOWN);
     std::uint16_t shortcutZoomIn = MakeShortcutBinding(VK_ADD);
     std::uint16_t shortcutZoomOut = MakeShortcutBinding(VK_SUBTRACT);
     std::uint16_t shortcutThumbnail = MakeShortcutBinding('F');
@@ -259,8 +259,8 @@ inline constexpr std::array<ShortcutDefinition, 20> kShortcutDefinitions = {{
     {ShortcutAction::ColorSampler, &AppSettings::shortcutColorSampler, L"ColorSampler", L"取色"},
     {ShortcutAction::Previous, &AppSettings::shortcutPrevious, L"Previous", L"上一张"},
     {ShortcutAction::Next, &AppSettings::shortcutNext, L"Next", L"下一张"},
-    {ShortcutAction::RotateLeft, &AppSettings::shortcutRotateLeft, L"RotateLeft", L"向左旋转", true, true},
-    {ShortcutAction::RotateRight, &AppSettings::shortcutRotateRight, L"RotateRight", L"向右旋转", true, true},
+    {ShortcutAction::RotateLeft, &AppSettings::shortcutRotateLeft, L"RotateLeft", L"向左旋转", true},
+    {ShortcutAction::RotateRight, &AppSettings::shortcutRotateRight, L"RotateRight", L"向右旋转", true},
     {ShortcutAction::ZoomIn, &AppSettings::shortcutZoomIn, L"ZoomIn", L"放大", true},
     {ShortcutAction::ZoomOut, &AppSettings::shortcutZoomOut, L"ZoomOut", L"缩小", true},
     {ShortcutAction::ToggleThumbnailBrowser, &AppSettings::shortcutThumbnail, L"ThumbnailBrowser", L"缩略图", true},

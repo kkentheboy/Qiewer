@@ -118,9 +118,9 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
     WM_CLOSE = 0x0010
     WM_KEYDOWN = 0x0100
     WM_KEYUP = 0x0101
-    # Use VK_DOWN (fixedNextAlias) so backgrounded test windows exercise the exact same
+    # Use VK_NEXT (fixedNextAlias) so backgrounded test windows exercise the exact same
     # BeginBrowseKeyHold/EndBrowseKeyHold path without GetKeyState modifier interference.
-    VK_DOWN = 0x28
+    VK_NEXT = 0x22
     SMTO_ABORTIFHUNG = 0x0002
 
     def find_window(pid: int) -> int | None:
@@ -194,14 +194,14 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
 
     def tap_to_psd_and_wait_preview(hwnd: int, log_path: Path) -> tuple[int, int]:
         t_first = time.monotonic()
-        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_NEXT, 0)
         time.sleep(0.020)
-        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_NEXT, 0)
         remaining = 0.210 - (time.monotonic() - t_first)
         if remaining > 0:
             time.sleep(remaining)
         idx_nav2 = len(_read_lines(log_path))
-        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_NEXT, 0)
         idx_paint, _ = _wait_for_log(
             log_path, idx_nav2,
             lambda s: is_preview_paint(s, '02-burst-b.psd'),
@@ -247,11 +247,11 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
         # Dispatch WM_KEYUP synchronously before WA_INACTIVE so Windows does not
         # process non-queued SendMessage(WM_ACTIVATE) ahead of queued PostMessage(WM_KEYUP).
         res = ctypes.c_size_t()
-        assert user32.SendMessageTimeoutW(hwnd, WM_KEYUP, VK_DOWN, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
+        assert user32.SendMessageTimeoutW(hwnd, WM_KEYUP, VK_NEXT, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
         assert user32.SendMessageTimeoutW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0, SMTO_ABORTIFHUNG, 1000, ctypes.byref(res))
         idx_keyup, _ = _wait_for_log(
             log_path, idx_hk,
-            lambda s: 'stage=WndProc' in s and 'message=257 ' in s and f'parameter={VK_DOWN}' in s and 'event=end' in s,
+            lambda s: 'stage=WndProc' in s and 'message=257 ' in s and f'parameter={VK_NEXT}' in s and 'event=end' in s,
             timeout=2.0,
         )
         idx_inactive, _ = _wait_for_log(
@@ -283,7 +283,7 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
     proc, hwnd, log_path = launch('held_keyup_expanded_prefetch', seed_jpg)
     try:
         idx0 = len(_read_lines(log_path))
-        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_NEXT, 0)
         idx_paint, _ = _wait_for_log(
             log_path, idx0,
             lambda s: is_preview_paint(s, '01-burst-a.psb'),
@@ -294,7 +294,7 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
             lambda s: 'stage=WndProc' in s and 'message=32848' in s and 'event=end' in s,
             timeout=3.0,
         )
-        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYUP, VK_NEXT, 0)
         idx_up, _ = _wait_for_log(
             log_path, idx_hk,
             lambda s: '[UPGRADE]' in s and 'atomic detail upgrade committed' in s and '01-burst-a.psb' in s,
@@ -313,7 +313,7 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
     proc, hwnd, log_path = launch('held_direct_inactive', seed_jpg)
     try:
         idx0 = len(_read_lines(log_path))
-        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0)
+        assert user32.PostMessageW(hwnd, WM_KEYDOWN, VK_NEXT, 0)
         idx_paint, _ = _wait_for_log(
             log_path, idx0,
             lambda s: is_preview_paint(s, '01-burst-a.psb'),
@@ -372,8 +372,8 @@ def _run_controlled_behavior_suite(exe_path: Path, run_root: Path) -> None:
         _wait_for_log(large_log, 0, lambda s: '[BROWSE_VIEW_PAINT]' in s and '0000.jpg' in s, timeout=8.0)
         _wait_for_log(large_log, 0, lambda s: '[STARTUP]' in s, timeout=8.0)
         idx_before_nav = len(_read_lines(large_log))
-        assert user32.PostMessageW(large_hwnd, WM_KEYDOWN, VK_DOWN, 0)
-        assert user32.PostMessageW(large_hwnd, WM_KEYUP, VK_DOWN, 0)
+        assert user32.PostMessageW(large_hwnd, WM_KEYDOWN, VK_NEXT, 0)
+        assert user32.PostMessageW(large_hwnd, WM_KEYUP, VK_NEXT, 0)
         _wait_for_log(
             large_log, idx_before_nav,
             lambda s: '[NAV_INPUT_ACK]' in s and '0001.jpg' in s,

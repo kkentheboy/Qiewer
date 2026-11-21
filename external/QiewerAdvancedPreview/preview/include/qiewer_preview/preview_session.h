@@ -177,6 +177,8 @@ public:
     PreviewCommandEffect Execute(PreviewCommand command);
 
     void Orbit(float dx, float dy) { renderer_.Orbit(dx, dy); }
+    void Roll(float dx) { renderer_.Roll(dx); }
+    void ResetRoll() noexcept { renderer_.ResetRoll(); }
     void OrbitLight(float dx, float dy);
     void Pan(float dx, float dy) { renderer_.Pan(dx, dy); }
     void Zoom(float wheelDelta) { renderer_.Zoom(wheelDelta); }

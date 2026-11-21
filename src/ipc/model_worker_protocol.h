@@ -37,6 +37,8 @@ enum class ControlCommand : std::uint16_t {
     Focus = 9,
     AdjustFocalLength = 10,
     ToggleSmoothShading = 11,
+    Roll = 12,
+    ResetRoll = 13,
 };
 
 enum class Status : std::uint32_t {
@@ -205,6 +207,8 @@ inline ErrorCode ValidateControlPayload(const ControlPayload& payload, std::uint
     case ControlCommand::Focus:
     case ControlCommand::AdjustFocalLength:
     case ControlCommand::ToggleSmoothShading:
+    case ControlCommand::Roll:
+    case ControlCommand::ResetRoll:
         return ErrorCode::None;
     default:
         return ErrorCode::InvalidMessageType;

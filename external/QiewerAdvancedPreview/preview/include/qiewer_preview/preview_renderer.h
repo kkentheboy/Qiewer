@@ -245,6 +245,8 @@ public:
     void ResetView();
     void FitModel();
     void Orbit(float dx, float dy);
+    void Roll(float dx);
+    void ResetRoll() noexcept;
     void OrbitLight(float dx, float dy);
     void Pan(float dx, float dy);
     void Zoom(float wheelDelta);
@@ -347,6 +349,7 @@ private:
 
     float yaw_ = 0.65f;
     float pitch_ = 0.35f;
+    float roll_ = 0.0f;
     static constexpr float kModelSensorHeightMm = 24.0f;
     float modelFocalLengthMm_ = kDefaultModelFocalLengthMm;
     float distance_ = 3.0f;
@@ -357,6 +360,7 @@ private:
 
     float imageYaw_ = 0.0f;
     float imagePitch_ = 0.0f;
+    float imageRoll_ = 0.0f;
     float imageFov_ = 90.0f;
     float imageZoom_ = 1.0f;
     float imagePanX_ = 0.0f;

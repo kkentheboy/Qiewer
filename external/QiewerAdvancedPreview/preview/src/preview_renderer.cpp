@@ -198,6 +198,7 @@ float3 present(float3 c) {
 float3 backgroundPresent(float3 c){return params4.x>0.5?pow(saturate(c),2.2):saturate(c);}
 float3 rotX(float3 v,float a){float s=sin(a),c=cos(a);return float3(v.x,c*v.y-s*v.z,s*v.y+c*v.z);}
 float3 rotY(float3 v,float a){float s=sin(a),c=cos(a);return float3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);}
+float3 rotZ(float3 v,float a){float s=sin(a),c=cos(a);return float3(c*v.x-s*v.y,s*v.x+c*v.y,v.z);}
 float4 PSMain(VSOut i):SV_TARGET {
     float screenAspect=params1.x, imageAspect=params1.y, mode=params1.z;
     if(mode>1.5){
@@ -225,7 +226,7 @@ float4 PSMain(VSOut i):SV_TARGET {
         return float4(present(tex0.SampleLevel(samp0,uv,0).rgb),1);
     }
     float2 ndc=i.uv*2.0-1.0; float t=tan(params0.z*0.5); float3 d=normalize(float3(ndc.x*screenAspect*t,-ndc.y*t,1.0));
-    d=rotX(d,params0.y); d=rotY(d,params0.x); const float PI=3.14159265359;
+    d=rotZ(d,-params4.w); d=rotX(d,params0.y); d=rotY(d,params0.x); const float PI=3.14159265359;
     float2 uv; uv.x=frac(atan2(d.x,d.z)/(2.0*PI)+0.5); uv.y=0.5-asin(clamp(d.y,-1.0,1.0))/PI;
     float halfTexel=0.5/max(params1.w,1.0);uv.y=clamp(uv.y,halfTexel,1.0-halfTexel);
     return float4(present(tex0.SampleLevel(samp0,uv,0).rgb),1);
@@ -591,8 +592,10 @@ void D3D11PreviewRenderer::ClearContent(){
 ID3D11SamplerState* D3D11PreviewRenderer::MaterialSampler(const TextureSamplingData&s) const{const size_t f=(size_t)s.filter,u=(size_t)s.wrapU,v=(size_t)s.wrapV;const size_t ix=std::min<size_t>(17,f*9+u*3+v);return materialSamplers_[ix].Get();}
 
 void D3D11PreviewRenderer::FitModel(){if(mode_!=Mode::Model)return;target_={(boundsMin_.x+boundsMax_.x)*0.5f,(boundsMin_.y+boundsMax_.y)*0.5f,(boundsMin_.z+boundsMax_.z)*0.5f};float dx=boundsMax_.x-boundsMin_.x,dy=boundsMax_.y-boundsMin_.y,dz=boundsMax_.z-boundsMin_.z;modelRadius_=std::max(0.001f,0.5f*std::sqrt(dx*dx+dy*dy+dz*dz));distance_=modelRadius_*2.8f*sinf(XM_PIDIV4*0.5f)/sinf(ModelVerticalFov()*0.5f);}
-void D3D11PreviewRenderer::ResetView(){if(mode_==Mode::Model){yaw_=0.65f;pitch_=0.35f;modelFocalLengthMm_=kDefaultModelFocalLengthMm;FitModel();lightYaw_=materialPreview_?-2.1815f:0.0f;lightPitch_=materialPreview_?-1.0228175f:0.0f;}else if(mode_==Mode::Image){imageYaw_=0;imagePitch_=0;imageFov_=90.0f;imageZoom_=1.0f;imagePanX_=imagePanY_=0.0f;}}
+void D3D11PreviewRenderer::ResetView(){if(mode_==Mode::Model){yaw_=0.65f;pitch_=0.35f;roll_=0.0f;modelFocalLengthMm_=kDefaultModelFocalLengthMm;FitModel();lightYaw_=materialPreview_?-2.1815f:0.0f;lightPitch_=materialPreview_?-1.0228175f:0.0f;}else if(mode_==Mode::Image){imageYaw_=0;imagePitch_=0;imageRoll_=0.0f;imageFov_=90.0f;imageZoom_=1.0f;imagePanX_=imagePanY_=0.0f;}}
 void D3D11PreviewRenderer::Orbit(float dx,float dy){if(mode_==Mode::Model){yaw_+=dx*0.008f;pitch_=std::clamp(pitch_-dy*0.008f,-1.50f,1.50f);}else if(mode_==Mode::Image&&image360_){imageYaw_+=dx*0.0035f;imagePitch_=std::clamp(imagePitch_+dy*0.0035f,-1.50f,1.50f);}}
+void D3D11PreviewRenderer::Roll(float dx){if(!std::isfinite(dx))return;if(mode_==Mode::Model){roll_=std::remainder(roll_-dx*0.008f,XM_2PI);}else if(mode_==Mode::Image&&image360_){imageRoll_=std::remainder(imageRoll_-dx*0.008f,XM_2PI);}}
+void D3D11PreviewRenderer::ResetRoll() noexcept{if(mode_==Mode::Model)roll_=0.0f;else if(mode_==Mode::Image)imageRoll_=0.0f;}
 void D3D11PreviewRenderer::OrbitLight(float dx,float dy){if(mode_!=Mode::Model)return;lightYaw_+=dx*0.008f;lightPitch_=std::clamp(lightPitch_+dy*0.008f,-1.50f,1.50f);}
 float D3D11PreviewRenderer::ImageActualZoom() const noexcept {
     if(mode_!=Mode::Image||image360_||imageWidth_<=0||imageHeight_<=0||width_==0||height_==0)return 1.0f;
@@ -669,7 +672,7 @@ void D3D11PreviewRenderer::SetHdr360(bool enabled){if(mode_==Mode::Image&&imageH
 void D3D11PreviewRenderer::ToggleHdr360(){SetHdr360(!image360_);}
 
 void D3D11PreviewRenderer::ComputeCamera(XMMATRIX&view,XMMATRIX&proj,XMVECTOR&eye)const{
-    float aspect=(float)width_/(float)height_;float cp=cosf(pitch_),sp=sinf(pitch_),cy=cosf(yaw_),sy=sinf(yaw_);XMVECTOR target=XMLoadFloat3(&target_);XMVECTOR dir=XMVectorSet(cp*sy,sp,cp*cy,0);eye=target-dir*distance_;view=XMMatrixLookAtLH(eye,target,XMVectorSet(0,1,0,0));const float radius=std::max(modelRadius_,1.0e-6f);const float closestSurface=distance_-radius*1.05f;const float minNear=std::max(radius*1.0e-4f,distance_*0.002f);const float nearZ=closestSurface>minNear?closestSurface:minNear;const float farZ=std::max(nearZ*1.01f,distance_+radius*1.10f);proj=XMMatrixPerspectiveFovLH(ModelVerticalFov(),aspect,nearZ,farZ);
+    float aspect=(float)width_/(float)height_;float cp=cosf(pitch_),sp=sinf(pitch_),cy=cosf(yaw_),sy=sinf(yaw_);XMVECTOR target=XMLoadFloat3(&target_);XMVECTOR dir=XMVectorSet(cp*sy,sp,cp*cy,0);XMVECTOR baseEye=target-dir*distance_;XMMATRIX baseView=XMMatrixLookAtLH(baseEye,target,XMVectorSet(0,1,0,0));if(roll_!=0.0f){XMVECTOR modelCenter=XMVectorSet((boundsMin_.x+boundsMax_.x)*0.5f,(boundsMin_.y+boundsMax_.y)*0.5f,(boundsMin_.z+boundsMax_.z)*0.5f,1.0f);XMVECTOR centerView=XMVector3TransformCoord(modelCenter,baseView);const float anchorX=XMVectorGetX(centerView),anchorY=XMVectorGetY(centerView);view=baseView*XMMatrixTranslation(-anchorX,-anchorY,0.0f)*XMMatrixRotationZ(roll_)*XMMatrixTranslation(anchorX,anchorY,0.0f);eye=XMMatrixInverse(nullptr,view).r[3];}else{view=baseView;eye=baseEye;}const float radius=std::max(modelRadius_,1.0e-6f);const float closestSurface=distance_-radius*1.05f;const float minNear=std::max(radius*1.0e-4f,distance_*0.002f);const float nearZ=closestSurface>minNear?closestSurface:minNear;const float farZ=std::max(nearZ*1.01f,distance_+radius*1.10f);proj=XMMatrixPerspectiveFovLH(ModelVerticalFov(),aspect,nearZ,farZ);
 }
 
 bool D3D11PreviewRenderer::FocusAtScreen(int x,int y){
@@ -697,7 +700,7 @@ void D3D11PreviewRenderer::RenderEnvironmentBackground(){
     cb.params0={yaw_+rotation,-pitch_,ModelVerticalFov(),-0.5f+std::log2(intensity)};
     cb.params1={(float)width_/(float)height_,envHeight_?((float)envWidth_/envHeight_):2.0f,1.0f,(float)envHeight_};
     cb.params2={1,1,0,0};
-    cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};
+    cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,roll_};
     D3D11_MAPPED_SUBRESOURCE map{};
     if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}
     ctx_->Draw(3,0);
@@ -834,7 +837,7 @@ void D3D11PreviewRenderer::Render(bool present){
         cb.params1 = {static_cast<float>(width_) / height_, static_cast<float>(imageWidth_) / imageHeight_,
             image360_ ? 1.0f : 0.0f, static_cast<float>(imageHeight_)};
         cb.params2 = {imageHdr_ ? 1.0f : 0.0f, imageZoom_, imagePanX_, imagePanY_};
-        cb.params4 = {advancedColorOutput_ ? 1.0f : 0.0f, kFlatCanvasGray, 0.0f, 0.0f};
+        cb.params4 = {advancedColorOutput_ ? 1.0f : 0.0f, kFlatCanvasGray, 0.0f, image360_ ? imageRoll_ : 0.0f};
         if (!image360_ && !IsRectEmpty(&image2DPresentationRect_)) {
             const auto& rect = image2DPresentationRect_;
             cb.params3 = {static_cast<float>(rect.left), static_cast<float>(rect.top),

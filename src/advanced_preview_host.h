@@ -201,7 +201,10 @@ public:
                                 qiewer::preview::pbr::ExportFormat format, int jpegQuality = 90);
     bool PbrExportBusy() const noexcept { return exportBusy_.load(std::memory_order_acquire); }
     void Orbit(float dx, float dy);
+    void Roll(float dx);
+    void ResetRoll();
     bool SubmitModelOrbit(float dx, float dy) { return bridge_.SubmitModelOrbit(dx, dy); }
+    bool SubmitModelRoll(float dx) { return bridge_.SubmitModelRoll(dx); }
     auto CurrentModelInfo() const { return bridge_.CurrentModelInfo(); }
     bool ModelOrbitFramePending() const noexcept { return bridge_.ModelOrbitFramePending(); }
     void PollModelOrbitFrame() { bridge_.PollModelOrbitFrame(); }

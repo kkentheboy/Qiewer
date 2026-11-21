@@ -585,6 +585,12 @@ private:
         case ControlCommand::Orbit:
             session_.Orbit(payload.x, payload.y);
             break;
+        case ControlCommand::Roll:
+            session_.Roll(payload.x);
+            break;
+        case ControlCommand::ResetRoll:
+            session_.ResetRoll();
+            break;
         case ControlCommand::OrbitLight:
             session_.OrbitLight(payload.x, payload.y);
             break;

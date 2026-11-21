@@ -109,6 +109,8 @@ public:
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return session_.ActiveMode(); }
 
     void Orbit(float dx, float dy) { session_.Orbit(dx, dy); }
+    void Roll(float dx) { session_.Roll(dx); }
+    void ResetRoll() noexcept { session_.ResetRoll(); }
     void OrbitLight(float dx, float dy) { session_.OrbitLight(dx, dy); }
     void Pan(float dx, float dy) { session_.Pan(dx, dy); }
     void Zoom(float delta) { session_.Zoom(delta); }

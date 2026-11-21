@@ -853,6 +853,37 @@ int wmain(int argc, wchar_t** argv) {
                OpenAndConsumeSharedSurface(frame, false, &reset) &&
                EqualRect(&reset, &initialModel),
                "model reset did not restore the original lens and framing")) return 1;
+    RECT rolledSmall{}, rolledMore{}, pannedBeforeRoll{}, pannedRolled{}, afterResetRoll{}, rolledReset{};
+    if (!Check(client.TryControl(ControlCommand::Roll, loadedGeneration, 25.0f, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &rolledSmall) &&
+               client.TryControl(ControlCommand::Roll, loadedGeneration, 90.0f, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &rolledMore),
+               "camera roll command did not publish incremental frames")) return 1;
+    if (!Check(!EqualRect(&initialModel, &rolledSmall) && !EqualRect(&rolledSmall, &rolledMore),
+               "camera roll should rotate the viewport incrementally rather than snapping")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame) &&
+               client.TryControl(ControlCommand::Pan, loadedGeneration, 35.0f, 20.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &pannedBeforeRoll) &&
+               client.TryControl(ControlCommand::Roll, loadedGeneration, 196.0f, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, &pannedRolled),
+               "panned camera roll did not publish a frame")) return 1;
+    const LONG pannedCenterX = (pannedBeforeRoll.left + pannedBeforeRoll.right) / 2;
+    const LONG pannedCenterY = (pannedBeforeRoll.top + pannedBeforeRoll.bottom) / 2;
+    const LONG rolledCenterX = (pannedRolled.left + pannedRolled.right) / 2;
+    const LONG rolledCenterY = (pannedRolled.top + pannedRolled.bottom) / 2;
+    if (!Check(!EqualRect(&pannedBeforeRoll, &pannedRolled) &&
+               std::abs(rolledCenterX - pannedCenterX) <= 12 &&
+               std::abs(rolledCenterY - pannedCenterY) <= 12,
+               "camera roll should pivot around the model geometric center instead of viewport center")) return 1;
+    if (!Check(client.TryControl(ControlCommand::ResetRoll, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, &afterResetRoll) &&
+               EqualRect(&afterResetRoll, &pannedBeforeRoll),
+               "ResetRoll should clear only rotation angle while preserving pan")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, &rolledReset) &&
+               EqualRect(&rolledReset, &initialModel),
+               "model reset did not restore original framing after pan and roll")) return 1;
 
     // Resize is a host-generation-tagged worker request. A successful resize
     // returns a distinct descriptor/lease while the old frame remains valid

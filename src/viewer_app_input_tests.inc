@@ -1768,6 +1768,29 @@
             normalThumbnailBrowserState_.Reset(true);
             settings_ = fasticc::AppSettings{};
             settings_.uiAnimations = false;
+            key(hwnd_, VK_LEFT);
+            key(hwnd_, VK_RIGHT);
+            check(controlledInputActions_ == std::vector<std::wstring>{L"Navigate", L"Navigate"},
+                L"default Left/Right arrows navigate previous/next");
+            controlledInputActions_.clear();
+            key(hwnd_, VK_UP);
+            key(hwnd_, VK_DOWN);
+            check(controlledInputActions_ == std::vector<std::wstring>{L"RotateLeft", L"RotateRight"},
+                L"default Up/Down arrows rotate counterclockwise and clockwise instead of navigating");
+            controlledInputActions_.clear();
+            settings_.shortcutRotateLeft = 0u;
+            settings_.shortcutRotateRight = 0u;
+            key(hwnd_, VK_UP);
+            key(hwnd_, VK_DOWN);
+            check(controlledInputActions_.empty(),
+                L"clearing Up/Down rotation bindings leaves Up/Down non-navigating");
+            settings_.shortcutRotateLeft = fasticc::MakeShortcutBinding('Q');
+            key(hwnd_, 'Q');
+            check(controlledInputActions_ == std::vector<std::wstring>{L"RotateLeft"},
+                L"custom single-key rotation works without a modifier");
+            controlledInputActions_.clear();
+            settings_ = fasticc::AppSettings{};
+            settings_.uiAnimations = false;
             settings_.shortcutRotateRight = fasticc::MakeShortcutBinding('U', fasticc::kShortcutModifierAlt);
             key(hwnd_, 'U', false, false, true);
             key(hwnd_, 'U', false, false, true, true);
@@ -1801,10 +1824,90 @@
             check(controlledInputActions_.empty(), L"side button capture loss retires pending navigation");
             SetWorkspaceMode(WorkspaceMode::Compare);
             key(hwnd_, 'U', false, false, true);
+            key(hwnd_, VK_UP);
+            key(hwnd_, VK_DOWN);
             SendMessageW(hwnd_, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), position);
             SendMessageW(hwnd_, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), position);
-            check(controlledInputActions_.empty(), L"Compare consumes rotation and side buttons without browse actions");
+            check(controlledInputActions_.empty(), L"Compare consumes rotation, Up/Down, and side buttons without browse actions");
             SetWorkspaceMode(WorkspaceMode::Normal);
+            if (!files_.empty() && currentIndex_ < files_.size()) {
+                const std::wstring savedPath = files_[currentIndex_];
+                files_[currentIndex_] = L"C:\\synthetic\\preview_roll_check.glb";
+                controlledInputActions_.clear();
+                key(hwnd_, 'R');
+                check(controlledInputActions_.empty(),
+                    L"tapping plain R in 3D viewport does not reset or rotate without mouse movement");
+                controlledInputActions_.clear();
+                BYTE savedRollKeys[256]{}; GetKeyboardState(savedRollKeys);
+                BYTE rollKeys[256]{}; rollKeys['R'] = 0x80; SetKeyboardState(rollKeys);
+                SetFocus(hwnd_);
+                SendMessageW(hwnd_, WM_KEYDOWN, 'R', 0);
+                SendMessageW(hwnd_, WM_KEYDOWN, 'R', static_cast<LPARAM>(std::uintptr_t{1} << 30u));
+                const int cx = (canvas.left + canvas.right) / 2;
+                const int cy = (canvas.top + canvas.bottom) / 2;
+                SendMessageW(hwnd_, WM_MOUSEMOVE, 0, MAKELPARAM(cx + 80, cy));
+                SendMessageW(hwnd_, WM_MOUSEMOVE, 0, MAKELPARAM(cx + 80, cy + 20));
+                SendMessageW(hwnd_, WM_MOUSEMOVE, 0, MAKELPARAM(cx + 80, cy + 40));
+                SendMessageW(hwnd_, WM_KEYUP, 'R', 0);
+                SetKeyboardState(savedRollKeys);
+                check(controlledInputActions_ == std::vector<std::wstring>{L"ModelViewRoll", L"ModelViewRoll"},
+                    L"holding R and moving mouse in 3D viewport rolls incrementally without resetting on release");
+                controlledInputActions_.clear();
+                key(hwnd_, 'R', false, false, true);
+                check(controlledInputActions_ == std::vector<std::wstring>{L"ModelViewResetRoll"},
+                    L"Alt+R in 3D viewport resets only rotation angle");
+                controlledInputActions_.clear();
+                files_[currentIndex_] = savedPath;
+            }
+            {
+                const bool savedDirty = dirty_;
+                const auto savedDefault = sessionUnsavedEditsDefault_;
+                const bool savedAutoSave = settings_.autoSaveEdits;
+                settings_.autoSaveEdits = false;
+                dirty_ = true;
+                sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
+                int promptCalls = 0;
+                int nextChoice = IDNO;
+                BOOL nextRemember = FALSE;
+                controlledUnsavedEditsPrompt_ = [&](int& outChoice, BOOL& outRemember) -> HRESULT {
+                    ++promptCalls;
+                    outChoice = nextChoice;
+                    outRemember = nextRemember;
+                    return S_OK;
+                };
+                check(ConfirmSaveOrDiscardEdits() && promptCalls == 1 &&
+                    sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Ask,
+                    L"unchecked Discard does not remember session default");
+                nextChoice = IDCANCEL;
+                nextRemember = TRUE;
+                check(!ConfirmSaveOrDiscardEdits() && promptCalls == 2 &&
+                    sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Ask,
+                    L"checked Cancel never remembers a session default");
+                nextChoice = IDNO;
+                nextRemember = TRUE;
+                check(ConfirmSaveOrDiscardEdits() && promptCalls == 3 &&
+                    sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Discard,
+                    L"checked Discard remembers session Discard default");
+                check(ConfirmSaveOrDiscardEdits() && promptCalls == 3,
+                    L"remembered Discard skips subsequent unsaved prompts in the same process");
+                sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
+                controlledInputActions_.clear();
+                nextChoice = IDYES;
+                nextRemember = TRUE;
+                check(ConfirmSaveOrDiscardEdits() && promptCalls == 4 &&
+                    sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Save &&
+                    controlledInputActions_ == std::vector<std::wstring>{L"Save"},
+                    L"checked Save remembers session Save default");
+                controlledInputActions_.clear();
+                check(ConfirmSaveOrDiscardEdits() && promptCalls == 4 &&
+                    controlledInputActions_ == std::vector<std::wstring>{L"Save"},
+                    L"remembered Save skips subsequent unsaved prompts and auto-saves");
+                controlledInputActions_.clear();
+                controlledUnsavedEditsPrompt_ = {};
+                sessionUnsavedEditsDefault_ = savedDefault;
+                dirty_ = savedDirty;
+                settings_.autoSaveEdits = savedAutoSave;
+            }
         }
         {
             normal();

@@ -1984,6 +1984,8 @@ qiewer::preview::PreviewCommandEffect AdvancedPreviewHost::Execute(qiewer::previ
 }
 
 void AdvancedPreviewHost::Orbit(float dx, float dy) { bridge_.Orbit(dx, dy); Render(); }
+void AdvancedPreviewHost::Roll(float dx) { bridge_.Roll(dx); Render(); }
+void AdvancedPreviewHost::ResetRoll() { bridge_.ResetRoll(); Render(); }
 void AdvancedPreviewHost::OrbitLight(float dx, float dy) { bridge_.OrbitLight(dx, dy); Render(); }
 void AdvancedPreviewHost::Pan(float dx, float dy) { bridge_.Pan(dx, dy); Render(); }
 void AdvancedPreviewHost::Zoom(float delta) { bridge_.Zoom(delta); Render(); }

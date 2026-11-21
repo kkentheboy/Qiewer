@@ -154,7 +154,7 @@ constexpr std::array<const wchar_t*, kHelpNavCount> kHelpSectionHeadings = {
 
 constexpr wchar_t kHelpText[] =
     L"浏览\r\n"
-    L"• 默认方向键上一张/下一张、0 适应、1 实际大小；可在“快捷键”修改；滚轮动作以“浏览”的鼠标滚轮设置为准；拖动画面可漫游。\r\n"
+    L"• 默认 ← / → 上一张/下一张、↑ / ↓ 逆时针/顺时针旋转、0 适应、1 实际大小；可在“快捷键”修改；滚轮动作以“浏览”的鼠标滚轮设置为准；拖动画面可漫游。\r\n"
     L"• GIF 默认在普通浏览模式按原始帧时间自动播放，也可手动进入序列帧模式；WebP、APNG 保留序列帧浏览。\r\n"
     L"• Ctrl+V 粘贴图片时按场景提供“取消 / 进入对比 / 替换”，避免直接覆盖当前浏览内容。\r\n"
     L"• 启用右键手势时，单图浏览中按住右键向右拖动；达到视口宽度 32% 后松开——进入双图对比。当前主图默认位于左侧，新加入图片位于右侧；未达到阈值或中途取消时图片自动回弹。\r\n\r\n"
@@ -199,8 +199,8 @@ constexpr wchar_t kHelpText[] =
     L"• 选片篮只保存用户主动加入的图片。固定目录请用缩略图侧栏的「常用文件夹」。\r\n\r\n"
 
     L"快捷键\r\n"
-    L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
-    L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
+    L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张 / 旋转可在“快捷键”页直接录入修改。\r\n"
+    L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→、↑（逆时针旋转）、↓（顺时针旋转）。\r\n"
     L"• 普通浏览优先执行当前自定义组合；C 未被其他绑定占用时才进入快速裁剪；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
     L"• 普通浏览的快速裁剪使用未被自定义绑定占用的 C；确认保存或退出后返回浏览。\r\n"
     L"• 对比：按住 D——黑白差异热力图，松开恢复；文件信息快捷键默认 H，可在设置中修改；缩略图侧栏由边缘箭头独立展开或收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
@@ -272,11 +272,29 @@ void SetControlText(HWND control, const std::wstring& text) {
 
 WORD HotkeyControlWordFromBinding(std::uint16_t binding) noexcept {
     BYTE modifiers = 0u;
+    const std::uint8_t virtualKey = ShortcutVirtualKey(binding);
     const std::uint8_t stored = ShortcutModifiers(binding);
     if ((stored & kShortcutModifierCtrl) != 0u) modifiers |= HOTKEYF_CONTROL;
     if ((stored & kShortcutModifierShift) != 0u) modifiers |= HOTKEYF_SHIFT;
     if ((stored & kShortcutModifierAlt) != 0u) modifiers |= HOTKEYF_ALT;
-    return MAKEWORD(ShortcutVirtualKey(binding), modifiers);
+    switch (virtualKey) {
+    case VK_LEFT:
+    case VK_RIGHT:
+    case VK_UP:
+    case VK_DOWN:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:
+    case VK_NEXT:
+    case VK_INSERT:
+    case VK_DELETE:
+    case VK_DIVIDE:
+        modifiers |= HOTKEYF_EXT;
+        break;
+    default:
+        break;
+    }
+    return MAKEWORD(virtualKey, modifiers);
 }
 
 std::uint16_t BindingFromHotkeyControlWord(WORD hotkey) noexcept {
@@ -2828,7 +2846,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             constexpr int safetyCardY = shortcutCardHeight + 24;
             AddSectionCard(*state, L"模式内安全键", 184, safetyCardY, 696, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"旋转默认留空，录入时需加 Ctrl、Alt 或 Shift。Esc、Enter、Alt+F4 保留。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
+            AddLabel(*state, L"← / → 默认切图，↑ / ↓ 默认逆时针 / 顺时针旋转，均可在上方自定义。Esc、Enter、Alt+F4 保留。3D 视口：按住 R 移动鼠标旋转镜头，Alt+R 重置旋转角度。",
                 200, safetyCardY + 26, 668);
             AddLabel(*state, L"对比：按住 D 显示差异热力图，Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
                 200, safetyCardY + 58, 668);

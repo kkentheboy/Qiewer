@@ -127,12 +127,28 @@ int main() {
     CHECK(!migratedFallback && migrated.shortcutOpen == MakeShortcutBinding('H') &&
         migrated.shortcutNext == MakeShortcutBinding('J'));
     CHECK(migrated.shortcutFileDetails == 0u && migrated.shortcutSwitchRawJpeg == 0u &&
-        migrated.shortcutRotateLeft == 0u && migrated.shortcutRotateRight == 0u);
+        migrated.shortcutRotateLeft == MakeShortcutBinding(VK_UP) &&
+        migrated.shortcutRotateRight == MakeShortcutBinding(VK_DOWN));
+    const auto migratedRotateDefaults = DecodeSettingsIni(ParseSettingsIni(
+        L"[General]\nDefaultsRevision=540\n[Shortcuts]\nRotateLeft=0\nRotateRight=0\n"));
+    CHECK(migratedRotateDefaults.shortcutRotateLeft == MakeShortcutBinding(VK_UP) &&
+        migratedRotateDefaults.shortcutRotateRight == MakeShortcutBinding(VK_DOWN));
+    const auto migratedRotateConflict = DecodeSettingsIni(ParseSettingsIni(
+        L"[General]\nDefaultsRevision=540\n[Shortcuts]\nFit=38\nRotateLeft=0\nRotateRight=0\n"));
+    CHECK(migratedRotateConflict.shortcutFit == MakeShortcutBinding(VK_UP) &&
+        migratedRotateConflict.shortcutRotateLeft == 0u &&
+        migratedRotateConflict.shortcutRotateRight == MakeShortcutBinding(VK_DOWN));
+    const auto clearedRotateDefaults = DecodeSettingsIni(ParseSettingsIni(
+        L"[General]\nDefaultsRevision=550\n[Shortcuts]\nRotateLeft=0\nRotateRight=0\n"));
+    CHECK(clearedRotateDefaults.shortcutRotateLeft == 0u && clearedRotateDefaults.shortcutRotateRight == 0u);
     AppSettings configured = defaultShortcuts;
+    CHECK(defaultShortcuts.shortcutRotateLeft == MakeShortcutBinding(VK_UP) &&
+        defaultShortcuts.shortcutRotateRight == MakeShortcutBinding(VK_DOWN));
     configured.shortcutRotateRight = MakeShortcutBinding('U');
-    CHECK(ValidateShortcutSet(configured).issue == ShortcutValidationIssue::ModifierRequired);
+    CHECK(ValidateShortcutSet(configured).valid);
     configured.shortcutRotateRight = MakeShortcutBinding(VK_DELETE, kShortcutModifierCtrl);
     CHECK(ValidateShortcutSet(configured).issue == ShortcutValidationIssue::Reserved);
+    configured.shortcutRotateLeft = 0u;
     configured.shortcutRotateRight = MakeShortcutBinding('U', kShortcutModifierCtrl);
     configured.shortcutZoomIn = MakeShortcutBinding('Q');
     CHECK(ValidateShortcutSet(configured).valid);

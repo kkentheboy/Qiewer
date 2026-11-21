@@ -554,6 +554,16 @@ public:
             client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy);
         else legacy_.Orbit(dx, dy);
     }
+    void Roll(float dx) {
+        if (externalActive_.load(std::memory_order_acquire))
+            client_.TryControl(ControlCommand::Roll, CurrentGeneration(), dx, 0.0f);
+        else legacy_.Roll(dx);
+    }
+    void ResetRoll() {
+        if (externalActive_.load(std::memory_order_acquire))
+            client_.TryControl(ControlCommand::ResetRoll, CurrentGeneration());
+        else legacy_.ResetRoll();
+    }
     bool SubmitModelOrbit(float dx, float dy) {
         if (!externalActive_.load(std::memory_order_acquire)) {
             legacy_.Orbit(dx, dy);
@@ -564,6 +574,20 @@ public:
         bool busy = false;
         if (!client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy, &busy)) {
             return !busy; // Busy keeps the motion pending; a dead transport retires it.
+        }
+        orbitFrameRequestedAt_ = GetTickCount64();
+        return true;
+    }
+    bool SubmitModelRoll(float dx) {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            legacy_.Roll(dx);
+            legacy_.Render();
+            return true;
+        }
+        if (orbitFrameRequestedAt_ != 0u) return false;
+        bool busy = false;
+        if (!client_.TryControl(ControlCommand::Roll, CurrentGeneration(), dx, 0.0f, &busy)) {
+            return !busy;
         }
         orbitFrameRequestedAt_ = GetTickCount64();
         return true;

@@ -10916,6 +10916,7 @@ private:
             case WM_KILLFOCUS:
                 quickCropWheelRemainder_ = 0;
                 fileDetailsToggleKeyDown_ = false;
+                ResetModelViewRollHold();
                 if (IsSplitMode()) {
                     ClearSplitHoverFeedback(false);
                     if (!wParam || !IsChild(hwnd_, reinterpret_cast<HWND>(wParam))) {
@@ -10938,6 +10939,7 @@ private:
                     ClearSplitBoundaryFeedback();
                     ClearPdfScrollIndicatorInteraction();
                     fileDetailsToggleKeyDown_ = false;
+                    ResetModelViewRollHold();
                     CloseModeGuidancePopup();
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
                     DWORD activatedProcessId = 0u;
@@ -11588,7 +11590,20 @@ private:
                 return 0;
             }
 
-            case WM_SYSKEYDOWN:
+            case WM_SYSKEYDOWN: {
+                const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                if (wParam == 'R' && altDown && !controlDown && ModelViewRollViewportActive()) {
+                    const auto routeOwner = fasticc::ResolveKeyRoute(
+                        BuildCurrentKeyRouteContext(), static_cast<unsigned int>(wParam), false);
+                    if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D ||
+                        (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel())) {
+                        const bool repeat =
+                            (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
+                        if (!repeat) ResetModelViewRoll();
+                        return 0;
+                    }
+                }
                 // Only user-configured Alt combinations are promoted into the
                 // normal shortcut dispatcher. Leave Alt+F4 and unrelated system
                 // keys to DefWindowProc so window/system behavior is unchanged.
@@ -11598,6 +11613,13 @@ private:
                     diagLastKeyDownQpc_ = fasticc::QueryPerformanceTicks();
                     HandleKey(wParam);
                     navigationKeyAutoRepeat_ = false;
+                    return 0;
+                }
+                break;
+            }
+
+            case WM_SYSCHAR:
+                if ((wParam == L'r' || wParam == L'R') && ModelViewRollViewportActive()) {
                     return 0;
                 }
                 break;
@@ -12187,6 +12209,7 @@ private:
                 return 0;
 
             case WM_CANCELMODE:
+                ResetModelViewRollHold();
                 if (advancedPreviewMiddlePan_ ||
                     pointerInteractionOwner_ == fasticc::PointerInteractionOwner::BrowseSideButton ||
                     pointerInteractionOwner_ == fasticc::PointerInteractionOwner::TemporaryGroupRight) {
@@ -12241,6 +12264,11 @@ private:
                 }
                 if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() && modelStaticPreviewActive_) {
                     if (ToolbarPanelContainsPoint(x, y)) return 0;
+                    if (modelViewRollKeyDown_) {
+                        modelViewRollLastPoint_ = POINT{x, y};
+                        modelViewRollHasLastPoint_ = true;
+                        return 0;
+                    }
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
@@ -12252,6 +12280,11 @@ private:
                 }
                 if (advancedPreviewHost_.AdvancedActive()) {
                     if (ToolbarPanelContainsPoint(x, y)) return 0;
+                    if (modelViewRollKeyDown_) {
+                        modelViewRollLastPoint_ = POINT{x, y};
+                        modelViewRollHasLastPoint_ = true;
+                        return 0;
+                    }
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
@@ -12295,6 +12328,7 @@ private:
                 UpdateToolbarAutoHideFromCursor();
                 // A captured interaction owns Move before any hover/presentation path.
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
+                if (HandleModelViewRollMouseMove(x, y)) return 0;
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
@@ -35791,7 +35825,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     static bool IsBrowseNavigationKey(WPARAM key) noexcept {
-        return key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN ||
+        return key == VK_LEFT || key == VK_RIGHT ||
             key == VK_PRIOR || key == VK_NEXT || key == VK_BACK || key == VK_SPACE;
     }
 
@@ -36504,6 +36538,11 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (key == 'H') editOriginalToggleKeyDown_ = false;
+        if (key == 'R' && modelViewRollKeyDown_) {
+            ResetModelViewRollHold();
+            FlushPendingModelOrbit();
+            RefreshUiFeedbackTicker();
+        }
         if (fasticc::ShortcutVirtualKey(settings_.shortcutFileDetails) == static_cast<std::uint8_t>(key & 0xffu))
             fileDetailsToggleKeyDown_ = false;
         if (IsBrowseNavigationKey(key) ||
@@ -37026,7 +37065,7 @@ void RefreshUiFeedbackTicker() {
             // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
             // Page/Space are therefore swallowed instead of changing viewer.
             if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
-            else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+            else if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') BeginModelViewRollHold();
             else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
@@ -37037,12 +37076,14 @@ void RefreshUiFeedbackTicker() {
             ExecuteShortcutAction(fasticc::ShortcutAction::ToggleThumbnailBrowser, key);
             return;
         }
-        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
-        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
+        if (ShortcutMatches(settings_.shortcutPrevious, key) ||
+            key == VK_LEFT || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
+        if (ShortcutMatches(settings_.shortcutNext, key) ||
+            key == VK_RIGHT || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
         if (key == VK_HOME || key == VK_END) return;
         if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
         else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
-        else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+        else if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') BeginModelViewRollHold();
         else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
@@ -37198,8 +37239,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleSequenceKeyRoute(WPARAM key) {
-        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
-        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
+        if (key == VK_LEFT || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
+        if (key == VK_RIGHT || key == VK_NEXT) { StepSequence(1); return; }
         if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
         if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
         if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
@@ -37249,16 +37290,17 @@ void RefreshUiFeedbackTicker() {
         // Passive Preview2D exposes only browse navigation after its own
         // viewport controls. Do not fall through into Normal edit/clipboard
         // shortcuts just because a navigation key was pressed.
-        if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
-
         const bool configuredPrevious =
             ShortcutMatches(settings_.shortcutPrevious, key);
         const bool configuredNext =
             ShortcutMatches(settings_.shortcutNext, key);
+        if (!configuredPrevious && !configuredNext && !IsBrowseNavigationKey(key) &&
+            key != VK_HOME && key != VK_END) return;
+
         const bool fixedPreviousAlias =
-            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+            key == VK_PRIOR || key == VK_BACK;
         const bool fixedNextAlias =
-            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+            key == VK_NEXT || key == VK_SPACE;
         if (configuredPrevious || configuredNext || fixedPreviousAlias || fixedNextAlias) {
             BeginBrowseKeyHold(key);
         }
@@ -37266,12 +37308,10 @@ void RefreshUiFeedbackTicker() {
         if (configuredNext) { Navigate(1); return; }
 
         switch (key) {
-            case VK_UP:
             case VK_PRIOR:
             case VK_BACK:
                 Navigate(-1);
                 return;
-            case VK_DOWN:
             case VK_NEXT:
             case VK_SPACE:
                 Navigate(1);
@@ -37321,10 +37361,9 @@ void RefreshUiFeedbackTicker() {
         } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
             ToggleFullscreen();
         } else if (IsSingleImageCompareSession() &&
-                   (key == VK_UP || key == VK_DOWN || key == VK_PRIOR ||
-                    key == VK_NEXT || key == VK_BACK || key == VK_SPACE)) {
+                   (key == VK_PRIOR || key == VK_NEXT || key == VK_BACK || key == VK_SPACE)) {
             const int direction =
-                (key == VK_UP || key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
+                (key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
             NavigateSingleComparePane(direction);
         }
         // Comparison is self-contained; every other key is swallowed.
@@ -37347,9 +37386,9 @@ void RefreshUiFeedbackTicker() {
         const bool configuredNext =
             ShortcutMatches(settings_.shortcutNext, key);
         const bool fixedPreviousAlias =
-            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+            key == VK_PRIOR || key == VK_BACK;
         const bool fixedNextAlias =
-            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+            key == VK_NEXT || key == VK_SPACE;
         if (configuredPrevious || configuredNext ||
             fixedPreviousAlias || fixedNextAlias) {
             BeginBrowseKeyHold(key);
@@ -37368,12 +37407,10 @@ void RefreshUiFeedbackTicker() {
         }
 
         switch (key) {
-            case VK_UP:
             case VK_PRIOR:
             case VK_BACK:
                 Navigate(-1);
                 return;
-            case VK_DOWN:
             case VK_NEXT:
                 Navigate(1);
                 return;
@@ -37433,7 +37470,7 @@ void RefreshUiFeedbackTicker() {
             } else if (ocrOverlay_.UsesSplitWorkspace()) {
                 help = L"文字识别\n在识别结果区域选择、搜索或复制文本。搜索框与文本输入优先处理自己的按键。\n使用关闭按钮返回图片；正在识别时取消由现有识别任务处理。";
             } else if (advancedPreviewHost_.AdvancedActive()) {
-                help = L"高级预览\n使用预览工具栏切换视图、适应窗口或返回浏览。3D 模型的旋转、平移、环境和材质参数由预览面板控制。\n预览不会直接覆盖源文件。";
+                help = L"高级预览\n使用预览工具栏切换视图、适应窗口或返回浏览。左键拖动环绕视角，中键拖动平移，按住 R 移动鼠标围绕模型几何中心旋转镜头视图，Alt+R 重置旋转角度。\n预览不会直接覆盖源文件。";
             }
             if (!help.empty()) { ShowCenteredMessageBox(hwnd_, help.c_str(), L"模式帮助", MB_OK | MB_ICONINFORMATION); return; }
         }
@@ -37522,8 +37559,8 @@ void RefreshUiFeedbackTicker() {
             // The staged model card is already the entry surface of the standalone
             // 3D file viewer. Do not let ordinary image shortcuts escape to another
             // source before realtime D3D is realized on first interaction.
-            if (!control && key == 'R') {
-                ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Reset);
+            if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') {
+                BeginModelViewRollHold();
             } else if (ShortcutMatches(settings_.shortcutFit, key)) {
                 ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
             } else if (const short delta = KeyZoomDelta(key)) {
@@ -37774,6 +37811,45 @@ void RefreshUiFeedbackTicker() {
     }
 
 
+    enum class SessionUnsavedEditsDefault : std::uint8_t {
+        Ask,
+        Save,
+        Discard
+    };
+
+    int PromptUnsavedEditsChoice(const wchar_t* mainInstruction, const wchar_t* content,
+        const wchar_t* saveLabel, const wchar_t* discardLabel, const wchar_t* cancelLabel,
+        bool& rememberForSession) {
+        rememberForSession = false;
+        if (sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Save) return IDYES;
+        if (sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Discard) return IDNO;
+        const TASKDIALOG_BUTTON buttons[] = {
+            {IDYES, saveLabel},
+            {IDNO, discardLabel},
+            {IDCANCEL, cancelLabel}
+        };
+        TASKDIALOGCONFIG config{};
+        config.cbSize = sizeof(config);
+        config.hwndParent = hwnd_;
+        config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+        config.pszMainIcon = TD_WARNING_ICON;
+        config.pszWindowTitle = L"Qiewer";
+        config.pszMainInstruction = mainInstruction;
+        config.pszContent = content;
+        config.cButtons = static_cast<UINT>(std::size(buttons));
+        config.pButtons = buttons;
+        config.nDefaultButton = IDYES;
+        config.pszVerificationText = L"程序退出前不再提醒";
+        int choice = IDCANCEL;
+        BOOL checked = FALSE;
+        const HRESULT hr = ControlledGuiValidationMode() && controlledUnsavedEditsPrompt_
+            ? controlledUnsavedEditsPrompt_(choice, checked)
+            : TaskDialogIndirect(&config, &choice, nullptr, &checked);
+        if (FAILED(hr)) return IDCANCEL;
+        rememberForSession = checked != FALSE;
+        return choice;
+    }
+
     bool ConfirmSaveOrDiscardEdits() {
         if (IsChromaMode()) {
             if (HasPendingChromaAction()) CancelPendingChromaAction();
@@ -37799,18 +37875,26 @@ void RefreshUiFeedbackTicker() {
             if (IsCompareVisualMode()) ToggleCompareMode();
             return SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
         }
+        const bool rememberedSessionChoice = sessionUnsavedEditsDefault_ != SessionUnsavedEditsDefault::Ask;
         const auto viewGeneration = imageLoad_.CurrentGeneration();
-        const int choice = ShowCenteredMessageBox(
-            hwnd_,
-            L"当前图片有未保存的修改。\n\n是：保存后继续\n否：放弃修改\n取消：留在当前图片",
-            L"Qiewer",
-            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+        bool rememberForSession = false;
+        const int choice = PromptUnsavedEditsChoice(
+            L"当前图片有未保存的修改",
+            L"保存后继续，或放弃本次修改；选择取消可留在当前图片。",
+            L"保存", L"放弃修改", L"取消",
+            rememberForSession);
         if (choice == IDCANCEL || choice == 0 || viewGeneration != imageLoad_.CurrentGeneration()) return false;
         if (choice == IDYES) {
             if (IsCompareVisualMode()) ToggleCompareMode();
-            return SaveCurrentEdits(fasticc::ViewerSaveRequest{true, {}});
+            const bool saved = SaveCurrentEdits(fasticc::ViewerSaveRequest{!rememberedSessionChoice, {}});
+            if (saved && rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Save;
+            return saved;
         }
-        return choice == IDNO;
+        if (choice == IDNO) {
+            if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Discard;
+            return true;
+        }
+        return false;
     }
 
     bool ConfirmBrowseNavigationTarget(std::size_t& target) {
@@ -38342,6 +38426,8 @@ void RefreshUiFeedbackTicker() {
         pendingModelFocalDelta_ = 0.0f;
         pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        pendingModelRollDelta_ = 0.0f;
+        ResetModelViewRollHold();
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
         modelStaticPreviewActive_ = false;
@@ -42086,16 +42172,100 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool ModelViewRollViewportActive() const {
+        if (advancedPreviewHost_.AdvancedActive()) return true;
+        return workspaceMode_ == WorkspaceMode::Normal && CurrentBrowseContentIsModel();
+    }
+
+    void ResetModelViewRollHold() noexcept {
+        modelViewRollKeyDown_ = false;
+        modelViewRollHasLastPoint_ = false;
+    }
+
+    void BeginModelViewRollHold() {
+        if (navigationKeyAutoRepeat_ && modelViewRollKeyDown_) return;
+        modelViewRollKeyDown_ = true;
+        modelViewRollHasLastPoint_ = false;
+    }
+
+    void ResetModelViewRoll() {
+        ResetModelViewRollHold();
+        pendingModelRollDelta_ = 0.0f;
+        if (CaptureControlledInputAction(L"ModelViewResetRoll")) return;
+        if (advancedPreviewHost_.AdvancedActive()) {
+            FlushPendingModelOrbit();
+            advancedPreviewHost_.ResetRoll();
+            InvalidateImageViewport();
+        }
+    }
+
+    bool HandleModelViewRollMouseMove(int x, int y) {
+        if (!modelViewRollKeyDown_) return false;
+        if (!ModelViewRollViewportActive() ||
+            fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            ResetModelViewRollHold();
+            return false;
+        }
+        if (!modelViewRollHasLastPoint_) {
+            modelViewRollLastPoint_ = POINT{x, y};
+            modelViewRollHasLastPoint_ = true;
+            return true;
+        }
+        const POINT prev = modelViewRollLastPoint_;
+        modelViewRollLastPoint_ = POINT{x, y};
+        const float dx = static_cast<float>(x - prev.x);
+        const float dy = static_cast<float>(y - prev.y);
+        if (dx == 0.0f && dy == 0.0f) return true;
+        const RECT canvas = ImageCanvasRect();
+        const float centerX = (static_cast<float>(canvas.left) + static_cast<float>(canvas.right)) * 0.5f;
+        const float centerY = (static_cast<float>(canvas.top) + static_cast<float>(canvas.bottom)) * 0.5f;
+        const float vx0 = static_cast<float>(prev.x) - centerX;
+        const float vy0 = static_cast<float>(prev.y) - centerY;
+        const float vx1 = static_cast<float>(x) - centerX;
+        const float vy1 = static_cast<float>(y) - centerY;
+        const float r0 = std::hypot(vx0, vy0);
+        const float r1 = std::hypot(vx1, vy1);
+        float delta = 0.0f;
+        if (r0 >= 24.0f && r1 >= 24.0f) {
+            constexpr float kTwoPi = 6.28318530717958647692f;
+            const float angleDelta = std::remainder(std::atan2(vy1, vx1) - std::atan2(vy0, vx0), kTwoPi);
+            delta = angleDelta / 0.008f;
+        } else {
+            delta = dx;
+        }
+        if (std::abs(delta) < 1.0e-4f) return true;
+        if (CaptureControlledInputAction(L"ModelViewRoll")) return true;
+        if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel()) {
+            pendingModelRollDelta_ += delta;
+            ActivateModelRealtimeFromInteraction();
+        } else if (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+            const bool alreadyQueued = PendingModelOrbitReady();
+            pendingModelRollDelta_ += delta;
+            if (!alreadyQueued && PendingModelOrbitReady()) RefreshUiFeedbackTicker();
+        } else if (advancedPreviewHost_.AdvancedActive()) {
+            advancedPreviewHost_.Roll(delta);
+        }
+        return true;
+    }
+
     bool PendingModelOrbitReady() const {
-        return (pendingModelOrbitDx_ != 0.0f || pendingModelOrbitDy_ != 0.0f) &&
+        return (pendingModelOrbitDx_ != 0.0f || pendingModelOrbitDy_ != 0.0f ||
+                pendingModelRollDelta_ != 0.0f) &&
             advancedPreviewHost_.AdvancedActive() &&
             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
     }
 
     void FlushPendingModelOrbit() {
-        if (PendingModelOrbitReady() &&
-            advancedPreviewHost_.SubmitModelOrbit(pendingModelOrbitDx_, pendingModelOrbitDy_)) {
-            pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        if (!PendingModelOrbitReady()) return;
+        if (pendingModelOrbitDx_ != 0.0f || pendingModelOrbitDy_ != 0.0f) {
+            if (advancedPreviewHost_.SubmitModelOrbit(pendingModelOrbitDx_, pendingModelOrbitDy_)) {
+                pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+            }
+            return;
+        }
+        if (pendingModelRollDelta_ != 0.0f &&
+            advancedPreviewHost_.SubmitModelRoll(pendingModelRollDelta_)) {
+            pendingModelRollDelta_ = 0.0f;
         }
     }
 
@@ -42126,6 +42296,10 @@ void RefreshUiFeedbackTicker() {
             pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         }
         FlushPendingModelOrbit();
+        if (pendingModelRollDelta_ != 0.0f) {
+            advancedPreviewHost_.Roll(pendingModelRollDelta_);
+            pendingModelRollDelta_ = 0.0f;
+        }
         if (pendingModelLightOrbitDx_ != 0.0f || pendingModelLightOrbitDy_ != 0.0f) {
             advancedPreviewHost_.OrbitLight(pendingModelLightOrbitDx_, pendingModelLightOrbitDy_);
             pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
@@ -44675,6 +44849,8 @@ void RefreshUiFeedbackTicker() {
         pendingModelFocalDelta_ = 0.0f;
         pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        pendingModelRollDelta_ = 0.0f;
+        ResetModelViewRollHold();
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
 
@@ -44761,6 +44937,8 @@ void RefreshUiFeedbackTicker() {
         pendingModelWheelDelta_ = pendingModelFocalDelta_ = 0.0f;
         pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        pendingModelRollDelta_ = 0.0f;
+        ResetModelViewRollHold();
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
         if (advancedPreviewMiddlePan_) {
@@ -45357,6 +45535,8 @@ void RefreshUiFeedbackTicker() {
         pendingModelFocalDelta_ = 0.0f;
         pendingModelPanDx_ = pendingModelPanDy_ = 0.0f;
         pendingModelOrbitDx_ = pendingModelOrbitDy_ = 0.0f;
+        pendingModelRollDelta_ = 0.0f;
+        ResetModelViewRollHold();
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
         modelStaticPreviewActive_ = false;
@@ -53244,24 +53424,43 @@ void RefreshUiFeedbackTicker() {
         constexpr int kEditSave = 2251;
         constexpr int kEditDiscard = 2252;
         constexpr int kEditCancel = 2253;
-        const TASKDIALOG_BUTTON buttons[] = {
-            {kEditSave, L"保存"}, {kEditDiscard, L"放弃修改"}, {kEditCancel, L"取消"}
-        };
-        TASKDIALOGCONFIG config{};
-        config.cbSize = sizeof(config);
-        config.hwndParent = hwnd_;
-        config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
-        config.pszWindowTitle = L"Qiewer";
-        config.pszMainInstruction = L"退出编辑工作区？";
-        config.pszContent = L"当前有尚未保存的编辑操作。保存后退出，或放弃修改；选择取消可继续编辑。";
-        config.cButtons = static_cast<UINT>(std::size(buttons));
-        config.pButtons = buttons;
-        config.nDefaultButton = kEditSave;
         int selected = kEditCancel;
-        if (ControlledGuiValidationMode() && controlledEditExitChoice_ != 0) selected = controlledEditExitChoice_;
-        else TaskDialogIndirect(&config, &selected, nullptr, nullptr);
-        if (selected == kEditDiscard) BeginEditWorkspaceExitAnimation();
-        else if (selected == kEditSave) {
+        BOOL rememberForSession = FALSE;
+        if (ControlledGuiValidationMode() && controlledEditExitChoice_ != 0) {
+            selected = controlledEditExitChoice_;
+        } else if (sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Save) {
+            selected = kEditSave;
+        } else if (sessionUnsavedEditsDefault_ == SessionUnsavedEditsDefault::Discard) {
+            selected = kEditDiscard;
+        } else {
+            const TASKDIALOG_BUTTON buttons[] = {
+                {kEditSave, L"保存"}, {kEditDiscard, L"放弃修改"}, {kEditCancel, L"取消"}
+            };
+            TASKDIALOGCONFIG config{};
+            config.cbSize = sizeof(config);
+            config.hwndParent = hwnd_;
+            config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
+            config.pszWindowTitle = L"Qiewer";
+            config.pszMainInstruction = L"退出编辑工作区？";
+            config.pszContent = L"当前有尚未保存的编辑操作。保存后退出，或放弃修改；选择取消可继续编辑。";
+            config.cButtons = static_cast<UINT>(std::size(buttons));
+            config.pButtons = buttons;
+            config.nDefaultButton = kEditSave;
+            config.pszVerificationText = L"程序退出前不再提醒";
+            if (ControlledGuiValidationMode() && controlledUnsavedEditsPrompt_) {
+                int mapped = IDCANCEL;
+                if (SUCCEEDED(controlledUnsavedEditsPrompt_(mapped, rememberForSession))) {
+                    selected = mapped == IDYES ? kEditSave : (mapped == IDNO ? kEditDiscard : kEditCancel);
+                }
+            } else {
+                TaskDialogIndirect(&config, &selected, nullptr, &rememberForSession);
+            }
+        }
+        if (selected == kEditDiscard) {
+            if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Discard;
+            BeginEditWorkspaceExitAnimation();
+        } else if (selected == kEditSave) {
+            if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Save;
             QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
         }
     }
@@ -66282,26 +66481,30 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (dirty_) {
+            const bool rememberedSessionChoice = sessionUnsavedEditsDefault_ != SessionUnsavedEditsDefault::Ask;
+            bool rememberForSession = false;
             int choice = IDYES;
             if (!settings_.autoSaveEdits) {
-                choice = ShowCenteredMessageBox(
-                    hwnd_,
-                    L"当前图片有未保存的修改。\n\n是：保存后打开外部编辑器\n否：放弃修改并打开外部编辑器\n取消：返回",
-                    L"Qiewer",
-                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
+                choice = PromptUnsavedEditsChoice(
+                    L"当前图片有未保存的修改",
+                    L"保存后打开外部编辑器，或放弃修改并打开外部编辑器；选择取消可返回。",
+                    L"保存", L"放弃修改", L"取消",
+                    rememberForSession);
             }
             if (choice == IDCANCEL || choice == 0) return;
             if (choice == IDYES) {
                 const fasticc::ViewerSaveRequest saveRequest{
-                    !settings_.autoSaveEdits,
+                    !settings_.autoSaveEdits && !rememberedSessionChoice,
                     MakePostCommitAction(
                         fasticc::EditCommitPostActionKind::OpenExternalEditor, path)};
                 if (!SaveCurrentEdits(saveRequest)) return;
+                if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Save;
                 if (recipeSave_.PendingCount() > 0u) {
                     ShowToast(L"保存完成后将打开外部编辑器");
                 }
                 return;
             } else if (choice == IDNO) {
+                if (rememberForSession) sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Discard;
                 ResetEditSession();
                 InvalidateCachedPath(path);
                 LoadCurrent();
@@ -72718,6 +72921,10 @@ private:
     float pendingModelPanDy_ = 0.0f;
     float pendingModelOrbitDx_ = 0.0f;
     float pendingModelOrbitDy_ = 0.0f;
+    float pendingModelRollDelta_ = 0.0f;
+    bool modelViewRollKeyDown_ = false;
+    bool modelViewRollHasLastPoint_ = false;
+    POINT modelViewRollLastPoint_{};
     float pendingModelLightOrbitDx_ = 0.0f;
     float pendingModelLightOrbitDy_ = 0.0f;
     std::optional<qiewer::preview::PreviewCommand> pendingModelPreviewCommand_;
@@ -73348,6 +73555,8 @@ private:
     std::atomic_bool controlledPrefetchAliasPause_{false};
     std::atomic_bool controlledPrefetchAliasPaused_{false};
     std::function<HRESULT(int&, BOOL&)> controlledSaveWritePrompt_;
+    SessionUnsavedEditsDefault sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
+    std::function<HRESULT(int&, BOOL&)> controlledUnsavedEditsPrompt_;
     bool controlledRestoreCaptureSave_ = false;
     std::unique_ptr<RecipeSaveAsyncResult> controlledRestoreSaveResult_;
     std::uint64_t restorePreviewMisses_ = 0u;

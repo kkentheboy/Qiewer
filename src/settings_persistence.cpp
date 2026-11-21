@@ -497,6 +497,11 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
         const auto& definition = kShortcutDefinitions[index];
         settings.*definition.member = DecodeShortcutBinding(document, definition,
             settings.*definition.member, malformedShortcutGroup, storedShortcuts[index]);
+        if (defaultsRevision < 550 && storedShortcuts[index] && settings.*definition.member == 0u &&
+            (definition.action == ShortcutAction::RotateLeft || definition.action == ShortcutAction::RotateRight)) {
+            settings.*definition.member = AppSettings{}.*definition.member;
+            storedShortcuts[index] = false;
+        }
     }
     for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
         const auto& definition = kShortcutDefinitions[index];
@@ -604,7 +609,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
     document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
     document.Set(L"General", L"RawJpegGroupBrowse", settings.rawJpegGroupBrowse ? L"1" : L"0");
-    document.Set(L"General", L"DefaultsRevision", L"540");
+    document.Set(L"General", L"DefaultsRevision", L"550");
     document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & AllAssociationExtensionMask()));
 #undef QIEWER_STORE
     return document;
