@@ -361,15 +361,26 @@
 
 // PR01_MOVED: QueueClipboardCopy
     void QueueClipboardCopy() {
-        if (auto undelivered = clipboardMailbox_.TakeOldest()) {
-            HandleClipboardReady(undelivered.release());
+        const WorkspaceMode callerMode = workspaceMode_;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::uint64_t callerContentRev = contentMutationRevision_;
+        const bool callerDirty = dirty_;
+        const DecodedImage* callerImage = currentImage_.get();
+        const bool callerHdr = CurrentHdrBrowse2D();
+        const bool drained = DrainUndeliveredClipboardCopy();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained && (workspaceMode_ != callerMode ||
+                imageLoad_.CurrentGeneration() != callerGen ||
+                contentMutationRevision_ != callerContentRev ||
+                dirty_ != callerDirty ||
+                !SamePath(CurrentSourcePath(), callerSource) ||
+                currentImage_.get() != callerImage ||
+                CurrentHdrBrowse2D() != callerHdr)) {
+            ShowToast(L"当前图片状态已变化，请重试复制");
             return;
         }
-        const auto terminal = clipboardTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == clipboardGeneration_.load()) {
-            HandleClipboardTerminal(terminal);
-            return;
-        }
+        if (!CanCopyCurrentImage()) return;
         const std::wstring path = CurrentSourcePath();
         const bool preview2D = CurrentHdrBrowse2D();
         if (!currentImage_ && !preview2D) return;
@@ -383,6 +394,10 @@
         const FileIdentityRecord sourceIdentity = ClipboardCopySourceIdentity(path, sessionBacked);
         if (!path.empty() && !sourceIdentity.valid) return;
         if (clipboardCopyBusy_) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动复制结果通知", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
         clipboardCopyBusy_ = true;
         const std::uint64_t generation = ++clipboardGeneration_;
         bool overlayAttempted = false;
@@ -395,6 +410,7 @@
                 UpdateTitle();
                 InvalidateImageViewport();
             }
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         };
         try {
             auto pending = std::make_unique<ClipboardAsyncResult>();
@@ -475,12 +491,14 @@
                             }
                             return;
                         }
-                        const auto publication = clipboardMailbox_.PublishRetained(
-                            std::move(result), [this](std::uintptr_t id) {
-                                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                    hwnd_, kMessageClipboardReady, 0,
-                                    static_cast<LPARAM>(id));
-                            });
+                        const auto publication = ControlledN09AdmissionAllowed()
+                            ? clipboardMailbox_.PublishRetained(
+                                std::move(result), [this](std::uintptr_t id) {
+                                    return ControlledN09PostAllowed() && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                        hwnd_, kMessageClipboardReady, 0,
+                                        static_cast<LPARAM>(id));
+                                })
+                            : fasticc::UiPayloadMailbox<ClipboardAsyncResult>::PublishResult{};
                         if (!publication.posted) {
                             if (publication.id == 0u && result) result.reset();
                             if (!SignalUiTerminalMessage(
@@ -526,7 +544,11 @@
         std::unique_ptr<ClipboardAsyncResult> result(rawResult);
         if (!result) return;
         const bool currentGeneration = result->generation == clipboardGeneration_.load();
-        if (currentGeneration) clipboardCopyBusy_ = false;
+        if (currentGeneration) {
+            std::uint64_t expectedFallback = result->generation;
+            clipboardTerminalFallbackGeneration_.compare_exchange_strong(expectedFallback, 0u);
+            clipboardCopyBusy_ = false;
+        }
         if (!currentGeneration || !IsClipboardCopyResultCurrent(*result)) {
             if (currentGeneration) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);

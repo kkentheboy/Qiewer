@@ -680,6 +680,7 @@ public:
         orderThread_ = std::thread(std::forward<Worker>(worker));
     }
     bool OrderWorkerJoinable() const noexcept { return orderThread_.joinable(); }
+    std::thread::native_handle_type OrderWorkerNativeHandle() { return orderThread_.native_handle(); }
     void JoinOrderWorker() { if (orderThread_.joinable()) orderThread_.join(); }
     void RequestOrderWorkerStop() {
         { std::lock_guard<std::mutex> lock(orderMutex_); orderStop_ = true; orderPending_.reset(); }

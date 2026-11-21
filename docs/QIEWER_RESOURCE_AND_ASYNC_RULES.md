@@ -547,7 +547,9 @@ For retained completions, `ViewerApp` uses its single local `kOwnerCompletionTim
 100 ms. Each tick only invokes the existing owner mailbox drains; it is
 transport maintenance, not scheduling, currentness, or a second owner. The
 timer stays active while any in-flight request, retained mailbox payload, or
-unconsumed scalar terminal slot remains (including Right Compare candidate,
+unconsumed scalar terminal slot remains (including clipboard copy/paste,
+compression, external-editor preparation/probe, delete/deleted-asset Undo
+scalar terminals, Right Compare candidate,
 temporary-group export, PDF export/Photoshop, AI Photoshop with RAII in-flight
 retirement and exception boundary, running-image panel queries/actions/scalar
 fallbacks, and Compare upgrade in-flight or delivery-failure tickets), and stops
@@ -557,8 +559,21 @@ cannot be missed before stopping the timer. Settling a Compare upgrade delivery
 failure also closes any pending Compare thumbnail wall on that pane and resumes
 sequential Native warm-up for remaining panes. If arming fails, the owner does
 not launch the corresponding worker. Owners that already claimed busy/overlay
-state retire it through their existing launch-failure path; PDF pages arm before
-claiming that state.
+state retire it through their existing launch-failure path; PDF pages, the five
+N09 lanes, and Delete/Undo arm before claiming that state. The five N09 UI
+entries (and outer normal paste) drain any undelivered mailbox payload or
+matching scalar terminal first, then re-read fresh workspace/source/generation/
+dirty/OperationGate state before continuing the current command or safely
+refusing when the drained result changed the source or mode; `StartCompression`
+captures and resets its one-shot `forceQuickCompressionJpeg_` intent before
+draining. Delete and deleted-asset Undo workers wrap execution in exception
+boundaries and publish scalar terminal failure generations plus owner-side
+fallback recovery slots when worker execution throws or mailbox admission
+returns `id == 0u`: pre-commit delete failures settle cleanly as unmodified,
+while post-attempt/uncertain delete failures and pre-restore/partial-restore
+Undo failures retain `NativeRecycle` and `Checkpoint` recovery records without
+losing `NativeRecycle` Undo stack entries or leaving busy/lease/OperationGate
+state wedged.
 Transport ids do not grant currentness. A failed post retains its payload for
 the next owner action; shutdown transfers pending payloads to owner cleanup
 after stopping workers. Cleanup retires only the matching request generation,
@@ -612,7 +627,15 @@ Controlled tests refuse real Shell execution, and simulations do not establish
 real Recycle Bin Restore naming/location. The user-authorized Split removal uses
 checkpoint-backed DeleteOwnedFile as described in the current file-commit rules
 below. The shutdown watchdog does not forcibly terminate the host after its
-diagnostic deadline: I/O that remains blocked may delay program exit. Existing
+diagnostic deadline: I/O that remains blocked may delay program exit. Before
+arming the watchdog and before `~ViewerApp()` begins joining/clearing worker
+`std::thread` containers (after `shuttingDown_` closes new worker admission),
+the UI thread duplicates independent Win32 thread handles
+(`THREAD_TERMINATE | SYNCHRONIZE`) into a shutdown-cancel handle snapshot;
+the watchdog's 45s safety-budget branch retries `CancelSynchronousIo` solely
+through that duplicated handle snapshot under a short lock that never spans
+`join()`, and `~ViewerApp()` closes the duplicated handles after joining the
+watchdog thread. Existing
 commit admission and versioned journals do not establish real-system acceptance.
 
 PSD Save Copy publishes only a new name and rejects existing targets (including

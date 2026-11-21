@@ -228,6 +228,31 @@ void EditWorkspaceRuntime::CancelRecipePreviewSynchronousIo() {
     ReapFinishedRecipePreviewWorkers();
 }
 
+void EditWorkspaceRuntime::DuplicateRecipePreviewWorkerHandles(std::vector<void*>& out) {
+    const HANDLE selfProcess = GetCurrentProcess();
+    const auto capture = [&](HANDLE raw) {
+        if (!raw) return;
+        HANDLE duplicated = nullptr;
+        if (DuplicateHandle(
+                selfProcess, raw, selfProcess, &duplicated,
+                THREAD_TERMINATE | SYNCHRONIZE, FALSE, 0) != FALSE && duplicated) {
+            out.push_back(duplicated);
+        }
+    };
+    {
+        std::lock_guard<std::mutex> lock(latestPreviewMutex_);
+        if (latestPreviewWorker_.joinable()) {
+            capture(latestPreviewWorker_.native_handle());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(recipePreviewMutex_);
+        for (std::thread& worker : recipePreviewThreads_) {
+            if (worker.joinable()) capture(worker.native_handle());
+        }
+    }
+}
+
 void EditWorkspaceRuntime::JoinRecipePreviewWorkers() {
     std::function<void()> pending;
     std::thread latestWorker;

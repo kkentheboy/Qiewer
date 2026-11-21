@@ -329,6 +329,239 @@
             if (!panelWorkerRecovered) return 18;
         }
 
+        // C1: Verify all five N09 lanes complete autonomously under pure WM_TIMER
+        // on both post failure (retained payload) and admission+post failure
+        // (scalar fallback), and verify single-click drain-then-continue vs safe
+        // refusal when draining changed source/mode.
+        {
+            struct ControlledN09Scope {
+                ViewerApp* app;
+                int savedJpegQuality = 85;
+                bool savedAutoRefresh = false;
+                std::wstring savedWatchPath;
+                FileIdentityRecord savedWatchIdentity;
+                ~ControlledN09Scope() {
+                    app->controlledFailN09Post_.store(false, std::memory_order_release);
+                    app->controlledFailN09Admission_.store(false, std::memory_order_release);
+                    app->controlledInputCapture_ = false;
+                    app->settings_.quickJpegQuality = savedJpegQuality;
+                    app->settings_.autoRefreshExternalChanges = savedAutoRefresh;
+                    app->externalEditWatchPath_ = savedWatchPath;
+                    app->externalEditWatchIdentity_ = savedWatchIdentity;
+                    app->forceQuickCompressionJpeg_ = false;
+                }
+            } n09Scope{this, settings_.quickJpegQuality, settings_.autoRefreshExternalChanges,
+                       externalEditWatchPath_, externalEditWatchIdentity_};
+
+            // 1) ClipboardCopy: post failure, admission+post failure, same-premise re-entry
+            controlledFailN09Post_.store(true, std::memory_order_release);
+            controlledFailN09Admission_.store(false, std::memory_order_release);
+            QueueClipboardCopy();
+            if (!clipboardCopyBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !clipboardCopyBusy_ && clipboardMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 21;
+
+            controlledFailN09Admission_.store(true, std::memory_order_release);
+            QueueClipboardCopy();
+            if (!clipboardCopyBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !clipboardCopyBusy_ &&
+                        clipboardTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 22;
+
+            {
+                const std::uint64_t staleGen = ++clipboardGeneration_;
+                clipboardCopyBusy_ = true;
+                clipboardTerminalFallbackGeneration_.store(staleGen, std::memory_order_release);
+                controlledFailN09Admission_.store(false, std::memory_order_release);
+                QueueClipboardCopy();
+                if (!clipboardCopyBusy_ || clipboardGeneration_.load(std::memory_order_acquire) <= staleGen ||
+                    clipboardTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
+                    !WaitForControlledOwnerCompletion([&]() {
+                        return !clipboardCopyBusy_ && clipboardMailbox_.PendingCount() == 0u &&
+                            !ownerCompletionTimerArmed_;
+                    })) return 23;
+            }
+
+            // 2) Compression: scalar fallback, retained payload, same-premise re-entry
+            // preserving forceQuickCompressionJpeg_, and safe refusal when drained
+            // old result switches to CompressionCompare.
+            settings_.quickJpegQuality = 40;
+            controlledFailN09Post_.store(true, std::memory_order_release);
+            controlledFailN09Admission_.store(true, std::memory_order_release);
+            StartCompression();
+            if (!compression_.busy || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !compression_.busy && workspaceMode_ == WorkspaceMode::Normal &&
+                        compressionTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 24;
+
+            controlledFailN09Admission_.store(false, std::memory_order_release);
+            StartCompression();
+            if (!compression_.busy || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !compression_.busy && compressionMailbox_.PendingCount() == 0u &&
+                        !compressionPreviewUpload_ && !ownerCompletionTimerArmed_;
+                })) return 25;
+            if (workspaceMode_ != WorkspaceMode::CompressionCompare) return 26;
+            CancelCompression();
+            if (workspaceMode_ != WorkspaceMode::Normal) return 27;
+
+            {
+                const std::uint64_t staleGen = ++compressionGeneration_;
+                compression_.busy = true;
+                compressionTerminalFallbackGeneration_.store(staleGen, std::memory_order_release);
+                forceQuickCompressionJpeg_ = true;
+                controlledFailN09Admission_.store(true, std::memory_order_release);
+                StartCompression();
+                if (forceQuickCompressionJpeg_ || !compression_.busy ||
+                    compressionGeneration_.load(std::memory_order_acquire) <= staleGen ||
+                    !WaitForControlledOwnerCompletion([&]() {
+                        return !compression_.busy && workspaceMode_ == WorkspaceMode::Normal &&
+                            compressionTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                            !ownerCompletionTimerArmed_;
+                    })) return 28;
+            }
+            {
+                const std::wstring stagedTemp = BuildSiblingTemporaryPath(source, L".jpg");
+                const BOOL copied = CopyFileW(source.c_str(), stagedTemp.c_str(), FALSE);
+                if (copied == FALSE) {
+                    fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST", L"FAIL 29 copy_failed");
+                    return 29;
+                }
+                const std::uint64_t retainedGen = ++compressionGeneration_;
+                auto staged = std::make_unique<CompressionAsyncResult>();
+                staged->generation = retainedGen;
+                staged->sourcePath = source;
+                staged->temporaryPath = stagedTemp;
+                staged->sourceIdentity = QueryFileIdentity(source);
+                staged->stagedIdentity = QueryFileIdentity(stagedTemp);
+                staged->sourceBytes = staged->sourceIdentity.fileSize;
+                staged->compressedBytes = staged->sourceBytes > 16u ? staged->sourceBytes / 2u : 1u;
+                staged->sourcePreview = currentImage_;
+                staged->preview = currentImage_;
+                staged->outputWidth = currentImage_->width;
+                staged->outputHeight = currentImage_->height;
+                const auto pub = compressionMailbox_.PublishRetained(
+                    std::move(staged), [](std::uintptr_t) { return false; });
+                StartCompression();
+                const WorkspaceMode modeAfter = workspaceMode_;
+                const std::uint64_t genAfter = compressionGeneration_.load(std::memory_order_acquire);
+                const bool busyAfter = compression_.busy;
+                const bool enteredCompareWithoutRelaunch =
+                    modeAfter == WorkspaceMode::CompressionCompare &&
+                    genAfter == retainedGen &&
+                    !busyAfter;
+                CancelCompression();
+                DeleteFileW(stagedTemp.c_str());
+                if (!enteredCompareWithoutRelaunch || workspaceMode_ != WorkspaceMode::Normal) {
+                    fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST",
+                        L"FAIL 29 pubId=" + std::to_wstring(pub.id) +
+                        L" modeAfter=" + std::to_wstring(static_cast<int>(modeAfter)) +
+                        L" genAfter=" + std::to_wstring(genAfter) +
+                        L" retainedGen=" + std::to_wstring(retainedGen) +
+                        L" busyAfter=" + std::to_wstring(busyAfter ? 1 : 0) +
+                        L" modeFinal=" + std::to_wstring(static_cast<int>(workspaceMode_)));
+                    return 29;
+                }
+            }
+
+            // 3) ExternalEditPrepare (StartWebpPhotoshopConversion): scalar fallback,
+            // retained payload, and same-premise single-call re-entry.
+            controlledInputCapture_ = true;
+            controlledFailN09Post_.store(true, std::memory_order_release);
+            controlledFailN09Admission_.store(true, std::memory_order_release);
+            StartWebpPhotoshopConversion(source, L"C:\\Photoshop.exe");
+            if (!externalEditPrepareBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !externalEditPrepareBusy_ &&
+                        externalEditPrepareTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 30;
+
+            controlledFailN09Admission_.store(false, std::memory_order_release);
+            controlledInputActions_.clear();
+            StartWebpPhotoshopConversion(source, L"C:\\Photoshop.exe");
+            if (!externalEditPrepareBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !externalEditPrepareBusy_ && externalEditPrepareMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 31;
+            const bool launchedExternalAfterTimer = std::find(
+                controlledInputActions_.begin(), controlledInputActions_.end(), L"ExternalEditor") !=
+                controlledInputActions_.end();
+            if (!launchedExternalAfterTimer) return 32;
+
+            {
+                const std::uint64_t staleGen = ++externalEditPrepareGeneration_;
+                externalEditPrepareBusy_ = true;
+                externalEditPrepareTerminalFallbackGeneration_.store(staleGen, std::memory_order_release);
+                controlledFailN09Admission_.store(true, std::memory_order_release);
+                StartWebpPhotoshopConversion(source, L"C:\\Photoshop.exe");
+                if (!externalEditPrepareBusy_ ||
+                    externalEditPrepareGeneration_.load(std::memory_order_acquire) <= staleGen ||
+                    !WaitForControlledOwnerCompletion([&]() {
+                        return !externalEditPrepareBusy_ &&
+                            externalEditPrepareTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                            !ownerCompletionTimerArmed_;
+                    })) return 33;
+            }
+            // Remove any generated .jpg sibling created by WebP->JPEG conversion test.
+            {
+                std::error_code ec;
+                const auto dir = std::filesystem::path(source).parent_path();
+                for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                    const std::wstring fname = entry.path().filename().wstring();
+                    if (fname.rfind(L"fruits (", 0u) == 0u || fname.rfind(L"fruits_", 0u) == 0u) {
+                        std::filesystem::remove(entry.path(), ec);
+                    }
+                }
+            }
+            controlledInputCapture_ = false;
+
+            // 4) ExternalEditWatch (HandleExternalEditReturn): retained payload,
+            // scalar fallback, and same-premise single-call re-entry.
+            settings_.autoRefreshExternalChanges = true;
+            externalEditWatchPath_ = source;
+            externalEditWatchIdentity_ = QueryFileIdentity(source);
+            controlledFailN09Post_.store(true, std::memory_order_release);
+            controlledFailN09Admission_.store(false, std::memory_order_release);
+            HandleExternalEditReturn();
+            if (!externalEditWatchProbeBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !externalEditWatchProbeBusy_ && externalEditWatchMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 34;
+
+            controlledFailN09Admission_.store(true, std::memory_order_release);
+            HandleExternalEditReturn();
+            if (!externalEditWatchProbeBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !externalEditWatchProbeBusy_ &&
+                        externalEditWatchTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 35;
+
+            {
+                const std::uint64_t staleGen = ++externalEditWatchGeneration_;
+                externalEditWatchProbeBusy_ = true;
+                externalEditWatchTerminalFallbackGeneration_.store(staleGen, std::memory_order_release);
+                controlledFailN09Admission_.store(true, std::memory_order_release);
+                HandleExternalEditReturn();
+                if (!externalEditWatchProbeBusy_ ||
+                    externalEditWatchGeneration_.load(std::memory_order_acquire) <= staleGen ||
+                    !WaitForControlledOwnerCompletion([&]() {
+                        return !externalEditWatchProbeBusy_ &&
+                            externalEditWatchTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                            !ownerCompletionTimerArmed_;
+                    })) return 36;
+            }
+        }
+
         SetEnvironmentVariableW(L"QIEWER_TEST_FAIL_COMPARE_LOAD_POST", L"1");
         PrepareRightCompareCandidateAsync();
         const bool candidateRecovered = rightCompareCandidatePending_ &&
@@ -412,8 +645,115 @@
                 compareSession_.UpgradeState()[otherIndex] != fasticc::CompareUpgradeState::Ready ||
                 compareSession_.PaneImage()[otherIndex] != otherNative) return 20;
         }
+
+        // C1 (5/5): ClipboardPaste (StartNormalClipboardLoad + outer PasteClipboardIntoNormal)
+        // autonomous WM_TIMER recovery on scalar fallback & retained payload,
+        // same-premise single-click continue, and safe refusal when drained old paste
+        // changed current image.
+        {
+            ExitCompareWorkspace();
+            if (workspaceMode_ != WorkspaceMode::Normal) return 37;
+            auto encodedBytes = std::make_shared<std::vector<BYTE>>();
+            {
+                std::ifstream input(std::filesystem::path(source), std::ios::binary);
+                if (!input) return 38;
+                input.seekg(0, std::ios::end);
+                const auto size = input.tellg();
+                if (size <= 0) return 38;
+                input.seekg(0, std::ios::beg);
+                encodedBytes->resize(static_cast<std::size_t>(size));
+                input.read(reinterpret_cast<char*>(encodedBytes->data()), size);
+            }
+            ImageLoadSource clipSource{};
+            clipSource.kind = ImageLoadSourceKind::Clipboard;
+            clipSource.encodedBytes = encodedBytes;
+            clipSource.displayName = L"controlled-paste.jpg";
+            clipSource.displayFormat = L"JPEG";
+
+            struct PasteFlagGuard {
+                ViewerApp* app;
+                ~PasteFlagGuard() {
+                    app->controlledFailN09Post_.store(false, std::memory_order_release);
+                    app->controlledFailN09Admission_.store(false, std::memory_order_release);
+                }
+            } pasteGuard{this};
+
+            // Scalar fallback (admission + post fail) clears clipboardPasteBusy_ and unblocks OperationGate
+            controlledFailN09Post_.store(true, std::memory_order_release);
+            controlledFailN09Admission_.store(true, std::memory_order_release);
+            StartNormalClipboardLoad(clipSource);
+            if (!clipboardPasteBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !clipboardPasteBusy_ &&
+                        clipboardPasteTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 39;
+            if (!CurrentOperationGate().CanStartAutoImageExport().allowed) return 40;
+
+            // Retained payload (post fail only) adopts clipboard image via pure WM_TIMER
+            controlledFailN09Admission_.store(false, std::memory_order_release);
+            StartNormalClipboardLoad(clipSource);
+            if (!clipboardPasteBusy_ || !ownerCompletionTimerArmed_ ||
+                !WaitForControlledOwnerCompletion([&]() {
+                    return !clipboardPasteBusy_ && clipboardPasteMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                })) return 41;
+            if (!currentImage_ || !CurrentSourcePath().empty()) return 42;
+
+            // Same-premise single-call re-entry after scalar terminal fallback
+            {
+                const std::uint64_t staleGen = ++clipboardPasteGeneration_;
+                clipboardPasteBusy_ = true;
+                clipboardPasteTerminalFallbackGeneration_.store(staleGen, std::memory_order_release);
+                controlledFailN09Admission_.store(true, std::memory_order_release);
+                StartNormalClipboardLoad(clipSource);
+                if (!clipboardPasteBusy_ ||
+                    clipboardPasteGeneration_.load(std::memory_order_acquire) <= staleGen ||
+                    !WaitForControlledOwnerCompletion([&]() {
+                        return !clipboardPasteBusy_ &&
+                            clipboardPasteTerminalFallbackGeneration_.load(std::memory_order_acquire) == 0u &&
+                            !ownerCompletionTimerArmed_;
+                    })) return 43;
+            }
+
+            // Changed-premise safe refusal: draining retained valid paste adopts old image
+            // and refuses to launch the second paste request automatically.
+            {
+                const std::uint64_t retainedGen = ++clipboardPasteGeneration_;
+                auto staged = std::make_unique<ClipboardPasteAsyncResult>();
+                staged->generation = retainedGen;
+                staged->result = S_OK;
+                staged->source = clipSource;
+                staged->image = std::make_shared<DecodedImage>(*currentImage_);
+                clipboardPasteBusy_ = true;
+                clipboardPasteMailbox_.PublishRetained(std::move(staged), [](std::uintptr_t) { return false; });
+                const std::uint64_t loadGenBefore = imageLoad_.CurrentGeneration();
+                StartNormalClipboardLoad(clipSource);
+                if (clipboardPasteBusy_ ||
+                    clipboardPasteGeneration_.load(std::memory_order_acquire) != retainedGen ||
+                    imageLoad_.CurrentGeneration() == loadGenBefore) return 44;
+            }
+
+            // Outer PasteClipboardIntoNormal drains retained paste and refuses silently
+            // when the drained result changed currentImage_.
+            {
+                const std::uint64_t retainedGen = ++clipboardPasteGeneration_;
+                auto staged = std::make_unique<ClipboardPasteAsyncResult>();
+                staged->generation = retainedGen;
+                staged->result = S_OK;
+                staged->source = clipSource;
+                staged->image = std::make_shared<DecodedImage>(*currentImage_);
+                clipboardPasteBusy_ = true;
+                clipboardPasteMailbox_.PublishRetained(std::move(staged), [](std::uintptr_t) { return false; });
+                const std::uint64_t loadGenBefore = imageLoad_.CurrentGeneration();
+                PasteClipboardIntoNormal();
+                if (clipboardPasteBusy_ ||
+                    clipboardPasteGeneration_.load(std::memory_order_acquire) != retainedGen ||
+                    imageLoad_.CurrentGeneration() == loadGenBefore) return 45;
+            }
+        }
         fasticc::AppendDiagnosticLog(L"RETAINED_COMPLETION_TEST",
-            L"PASS local OCR, five terminal slots, AI worker exception, running panel, right compare candidate, Compare load/upgrade post failure and Native upload failure");
+            L"PASS local OCR, five N09 lanes + outer paste re-entry, five terminal slots, AI worker exception, running panel, right compare candidate, Compare load/upgrade post failure and Native upload failure");
         return 0;
     }
 
@@ -1349,9 +1689,240 @@
         check(exists(retainedBackup) && readText(closeSource) == "external-close-change",
             L"normal close retains recovery when final output changed externally");
         ClearEditHistory();
+
+        // C2: DeletePhotoAsset & UndoLastDeletedAsset dual-track exception and
+        // mailbox-admission-failure recovery boundaries.
+        {
+            struct C2Guard {
+                ViewerApp* app;
+                bool savedConfirmDelete = false;
+                ControlledNativeRecycleHook savedRecycleHook;
+                fasticc::FileCommitTransaction::ControlledRestoreInvokeHook savedRestoreHook;
+                ~C2Guard() {
+                    app->controlledThrowDeletePhotoPreflight_.store(false, std::memory_order_release);
+                    app->controlledFailDeletePhotoAdmission_.store(false, std::memory_order_release);
+                    app->controlledThrowDeletedAssetUndoBeforeRestore_.store(false, std::memory_order_release);
+                    app->controlledFailDeletedAssetUndoAdmission_.store(false, std::memory_order_release);
+                    app->settings_.confirmDelete = savedConfirmDelete;
+                    app->controlledNativeRecycleHook_ = std::move(savedRecycleHook);
+                    app->controlledNativeRestoreHook_ = std::move(savedRestoreHook);
+                    app->ClearDeletedAssetUndoHistory();
+                }
+            } c2Guard{this, settings_.confirmDelete, std::move(controlledNativeRecycleHook_),
+                      std::move(controlledNativeRestoreHook_)};
+
+            const auto c2Root = fixture / L"c2-delete-undo";
+            std::filesystem::create_directory(c2Root, pathError);
+            const std::wstring preflightTarget = CurrentSourcePath();
+            const auto preflightIdBefore = QueryFileIdentity(preflightTarget, false);
+            check(!preflightTarget.empty() && preflightIdBefore.valid,
+                L"C2 preflight fixture targets the real loaded photo");
+
+            // C2-1a: DeletePhotoAsset preflightOnly worker exception settles cleanly and leaves source intact.
+            settings_.confirmDelete = true;
+            controlledThrowDeletePhotoPreflight_.store(true, std::memory_order_release);
+            const bool startedPreflightThrow = DeletePhotoAsset(preflightTarget, true);
+            const bool settledPreflightThrow = startedPreflightThrow &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletePhotoBusy_ &&
+                        deletePhotoTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            controlledThrowDeletePhotoPreflight_.store(false, std::memory_order_release);
+            check(settledPreflightThrow &&
+                SameFileIdentity(preflightIdBefore, QueryFileIdentity(preflightTarget, false)) &&
+                CurrentOperationGate().CanDelete().allowed &&
+                CurrentOperationGate().CanStartAutoImageExport().allowed,
+                L"C2 preflight exception retires delete busy/lease/gate and leaves source intact");
+
+            // C2-1b: DeletePhotoAsset preflightOnly admission failure (id == 0u) settles cleanly.
+            controlledFailDeletePhotoAdmission_.store(true, std::memory_order_release);
+            const bool startedPreflightAdmissionFail = DeletePhotoAsset(preflightTarget, true);
+            const bool settledPreflightAdmissionFail = startedPreflightAdmissionFail &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletePhotoBusy_ &&
+                        deletePhotoTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            controlledFailDeletePhotoAdmission_.store(false, std::memory_order_release);
+            check(settledPreflightAdmissionFail &&
+                SameFileIdentity(preflightIdBefore, QueryFileIdentity(preflightTarget, false)) &&
+                CurrentOperationGate().CanDelete().allowed &&
+                CurrentOperationGate().CanStartAutoImageExport().allowed,
+                L"C2 preflight admission failure retires delete busy/lease/gate and leaves source intact");
+
+            // C2-2: DeletePhotoAsset NativeRecycle recycles member #1 then fails admission (id == 0u).
+            controlledFailDeletePhotoAdmission_.store(true, std::memory_order_release);
+            const auto recycleTarget = c2Root / L"native_recycle.jpg";
+            const auto recycleBinCopy = c2Root / L"native_recycle.recycled";
+            check(writeText(recycleTarget, "native-recycle-bytes"), L"C2 native recycle fixture created");
+            const auto recycleId = QueryFileIdentity(recycleTarget.wstring(), false);
+            std::vector<std::pair<std::wstring, FileIdentityRecord>> recycleMembers{{recycleTarget.wstring(), recycleId}};
+
+            controlledNativeRecycleHook_ = [&](const std::wstring& path,
+                                               const FileIdentityRecord* expected,
+                                               const std::function<bool()>&) {
+                fasticc::FileCommitRecycleResult out{};
+                const auto cur = QueryFileIdentity(path, false);
+                if (!expected || !SameFileIdentity(*expected, cur)) {
+                    out.error = L"identity mismatch";
+                    return out;
+                }
+                if (MoveFileExW(path.c_str(), recycleBinCopy.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE) {
+                    out.recycled = true;
+                    out.nativePostDeleteCalled = true;
+                    out.nativeNewlyCreated = true;
+                    out.nativePostDeleteHr = 0ul;
+                    out.nativePerformOperationsHr = 0ul;
+                    out.nativeRecycleFilePath = recycleBinCopy.wstring();
+                    out.nativeRecycleFileIdentity = QueryFileIdentity(recycleBinCopy.wstring(), false);
+                    out.nativeRecycleItemDisplayName = std::filesystem::path(path).filename().wstring();
+                } else {
+                    out.error = L"simulated recycle move failed";
+                }
+                return out;
+            };
+            settings_.confirmDelete = false;
+            ClearDeletedAssetUndoHistory();
+            const bool startedNativeAdmissionFail = DeletePhotoAsset(
+                recycleTarget.wstring(), false, -1, CompareRole::Original, false,
+                &recycleId, &recycleMembers, nullptr, false, true);
+            const bool settledNativeAdmissionFail = startedNativeAdmissionFail &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletePhotoBusy_ &&
+                        deletePhotoTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            controlledFailDeletePhotoAdmission_.store(false, std::memory_order_release);
+            check(settledNativeAdmissionFail && !exists(recycleTarget) && exists(recycleBinCopy) &&
+                CurrentOperationGate().CanDelete().allowed &&
+                CurrentOperationGate().CanStartAutoImageExport().allowed &&
+                !deletedAssetUndoStack_.empty() &&
+                deletedAssetUndoStack_.back().source == DeletedAssetUndoSource::NativeRecycle &&
+                deletedAssetUndoStack_.back().HasRestorableMembers(),
+                L"C2 NativeRecycle post-recycle admission failure preserves undo record and clears gate");
+
+            // C2-3a: UndoLastDeletedAsset throws BEFORE restore -> NativeRecycle record NOT lost!
+            controlledThrowDeletedAssetUndoBeforeRestore_.store(true, std::memory_order_release);
+            const bool startedUndoPreThrow = UndoLastDeletedAsset();
+            const bool settledUndoPreThrow = startedUndoPreThrow &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletedAssetUndoBusy_ &&
+                        deletedAssetUndoTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            controlledThrowDeletedAssetUndoBeforeRestore_.store(false, std::memory_order_release);
+            check(settledUndoPreThrow && !exists(recycleTarget) && exists(recycleBinCopy) &&
+                !deletedAssetUndoStack_.empty() &&
+                deletedAssetUndoStack_.back().source == DeletedAssetUndoSource::NativeRecycle &&
+                deletedAssetUndoStack_.back().HasRestorableMembers() &&
+                CurrentOperationGate().CanStartAutoImageExport().allowed,
+                L"C2 Undo pre-restore exception preserves NativeRecycle record on undo stack");
+
+            // C2-3b: UndoLastDeletedAsset fails restore + admission (id == 0u) -> record STILL preserved!
+            bool allowControlledRestore = false;
+            controlledNativeRestoreHook_ = [&](const fasticc::FileCommitNativeRecycleItem& item,
+                                               const std::function<bool()>&) -> unsigned long {
+                if (!allowControlledRestore) {
+                    return ERROR_SHARING_VIOLATION;
+                }
+                if (MoveFileW(item.recycleFilePath.c_str(), item.originalPath.c_str()) != FALSE) {
+                    return ERROR_SUCCESS;
+                }
+                return GetLastError();
+            };
+            controlledFailDeletedAssetUndoAdmission_.store(true, std::memory_order_release);
+            const bool startedUndoAdmissionFail = UndoLastDeletedAsset();
+            const bool settledUndoAdmissionFail = startedUndoAdmissionFail &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletedAssetUndoBusy_ &&
+                        deletedAssetUndoTerminalFailure_.load(std::memory_order_acquire) == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            controlledFailDeletedAssetUndoAdmission_.store(false, std::memory_order_release);
+            check(settledUndoAdmissionFail && !exists(recycleTarget) && exists(recycleBinCopy) &&
+                !deletedAssetUndoStack_.empty() &&
+                deletedAssetUndoStack_.back().source == DeletedAssetUndoSource::NativeRecycle &&
+                deletedAssetUndoStack_.back().HasRestorableMembers(),
+                L"C2 Undo admission failure preserves remaining NativeRecycle record on undo stack");
+
+            // C2-3c: Subsequent Ctrl+Z retry actually restores the file from the preserved record!
+            allowControlledRestore = true;
+            const bool startedUndoRetry = UndoLastDeletedAsset();
+            const bool settledUndoRetry = startedUndoRetry &&
+                WaitForControlledOwnerCompletion([&]() {
+                    return !deletedAssetUndoBusy_ &&
+                        deletedAssetUndoMailbox_.PendingCount() == 0u &&
+                        !ownerCompletionTimerArmed_;
+                });
+            check(settledUndoRetry && exists(recycleTarget) && !exists(recycleBinCopy) &&
+                readText(recycleTarget) == "native-recycle-bytes",
+                L"C2 subsequent Undo restores NativeRecycle file cleanly after prior failures");
+        }
+
         fasticc::AppendDiagnosticLog(
             L"DELETE_RECOVERY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
+    }
+
+    LRESULT RunControlledWatchdogShutdownInterleaveTest() {
+        if (!ControlledGuiValidationMode()) return -1;
+        SetEnvironmentVariableW(L"QIEWER_TEST_WATCHDOG_INITIAL_WAIT_MS", L"20");
+        SetEnvironmentVariableW(L"QIEWER_TEST_WATCHDOG_COMMIT_WAIT_MS", L"30");
+        SetEnvironmentVariableW(L"QIEWER_TEST_WATCHDOG_POLL_MS", L"10");
+        SetEnvironmentVariableW(L"QIEWER_TEST_WATCHDOG_GRACE_MS", L"500");
+
+        auto commitEntered = std::make_shared<std::atomic_bool>(false);
+        ReapAuxiliaryThreads();
+        auxiliaryThreads_.emplace_back([this, commitEntered]() {
+            fasticc::PrepareCurrentThreadCrashDiagnostics();
+            FileCommitActivity commitActivity(
+                activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
+            commitEntered->store(commitActivity.Allowed(), std::memory_order_release);
+            const ULONGLONG waitDeadline = GetTickCount64() + 5000u;
+            while (!shuttingDown_.load(std::memory_order_acquire) && GetTickCount64() < waitDeadline) {
+                Sleep(5u);
+            }
+            // Hold FileCommitActivity across the 20ms+30ms controlled watchdog
+            // budget so ArmShutdownWatchdog executes CancelShutdownSynchronousIoFromSnapshot
+            // while ~ViewerApp() is concurrently joining/clearing worker containers.
+            Sleep(180u);
+        });
+        for (DWORD delayMs : {35u, 70u, 110u}) {
+            auxiliaryThreads_.emplace_back([this, delayMs]() {
+                fasticc::PrepareCurrentThreadCrashDiagnostics();
+                const ULONGLONG waitDeadline = GetTickCount64() + 5000u;
+                while (!shuttingDown_.load(std::memory_order_acquire) && GetTickCount64() < waitDeadline) {
+                    Sleep(5u);
+                }
+                Sleep(delayMs);
+            });
+        }
+        CompareUpgradeThreadEntry upgradeEntry{};
+        upgradeEntry.roleIndex = 0u;
+        upgradeEntry.worker = std::thread([this]() {
+            fasticc::PrepareCurrentThreadCrashDiagnostics();
+            const ULONGLONG waitDeadline = GetTickCount64() + 5000u;
+            while (!shuttingDown_.load(std::memory_order_acquire) && GetTickCount64() < waitDeadline) {
+                Sleep(5u);
+            }
+            Sleep(60u);
+        });
+        compareSession_.UpgradeThreads().push_back(std::move(upgradeEntry));
+
+        const ULONGLONG readyDeadline = GetTickCount64() + 5000u;
+        while (!commitEntered->load(std::memory_order_acquire) && GetTickCount64() < readyDeadline) {
+            Sleep(5u);
+        }
+        if (!commitEntered->load(std::memory_order_acquire) ||
+            activeFileCommitCount_.load(std::memory_order_acquire) == 0u) {
+            return 1;
+        }
+        fasticc::AppendDiagnosticLog(
+            L"WATCHDOG_SHUTDOWN_TEST",
+            L"PASS armed activeFileCommits=" +
+                std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)));
+        return 0;
     }
 
     int RunControlledPrefetchHandoffTests() {

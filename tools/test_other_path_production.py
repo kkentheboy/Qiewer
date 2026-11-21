@@ -1469,10 +1469,11 @@ def main() -> int:
         44: "RETAINED_COMPLETION_TEST",
         45: "ADVANCED_COMPLETION_TEST",
         49: "COMPARE_NATIVE_UPLOAD_TEST",
+        50: "WATCHDOG_SHUTDOWN_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25, 37)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41, 44-45, 49")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-35, 37-41, 44-45, 49-50")
         return 2
     if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26, 27, 28, 30, 31, 32, 37, 39, 41, 49):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
@@ -1665,6 +1666,24 @@ def main() -> int:
         log = run / "Logs/Qiewer.log"
         if case == 40:
             _run_heavy_admission_case40(exe, run, source, samples, log)
+            continue
+        if case == 50:
+            with viewer(exe, source) as (process, hwnd):
+                time.sleep(2)
+                result = _send_controlled_message(hwnd, case, timeout_ms=15_000)
+                if not result["sent"] or result["return_code"] != 0:
+                    raise AssertionError(f"case 50 arm result={result}: " + _read_log(log)[-5000:])
+                wait_for(process, log, "[WATCHDOG_SHUTDOWN_TEST]", timeout=5)
+            text = _read_log(log)
+            if "watchdog waiting up to 45s for an atomic file commit to reach a safe boundary" not in text:
+                raise AssertionError("case 50 did not observe watchdog commit wait:\n" + text[-5000:])
+            match = re.search(
+                r"atomic file commit exceeded the 45s shutdown safety budget; snapshotHandles=(\d+)",
+                text,
+            )
+            if not match or int(match.group(1)) < 5:
+                raise AssertionError("case 50 did not observe snapshot handle cancel (>=5):\n" + text[-5000:])
+            print(f"PASS case=50 watchdog snapshot cancel interleaved with destructor join/clear; snapshotHandles={match.group(1)}")
             continue
         commit_event = None
         if case == 24:

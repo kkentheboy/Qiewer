@@ -8345,6 +8345,7 @@ public:
         deletePhotoBusy_ = false;
         deletedAssetUndoBusy_ = false;
         externalEditWatchProbeBusy_ = false;
+        CaptureShutdownCancelHandlesSnapshot();
         CancelShutdownSynchronousIo();
         StopFolderScanWorker();
         StopUpgradeWorker();
@@ -8565,6 +8566,7 @@ public:
         }
         shutdownWatchdogCondition_.notify_all();
         if (shutdownWatchdogThread_.joinable()) shutdownWatchdogThread_.join();
+        ClearShutdownCancelHandles();
     }
 
     void SetPossibleExplorerSource(HWND source) {
@@ -9875,6 +9877,7 @@ private:
                         reinterpret_cast<HWND>(lParam));
                     if (wParam == 47u) return RunControlledNativeNavigationTests(true);
                     if (wParam == 49u) return RunControlledCompareNativeUploadTests();
+                    if (wParam == 50u) return RunControlledWatchdogShutdownInterleaveTest();
                     if (wParam == 42u) return RunControlledDeleteBrowseReplacementTests();
                     if (wParam == 43u && GetEnvironmentVariableW(L"QIEWER_TEST_EDITOR_DPI", nullptr, 0u) != 0u &&
                         (lParam == 96 || lParam == 144 || lParam == 192)) {
@@ -12502,6 +12505,7 @@ private:
                 advancedPreviewHost_.RequestStop();
                 ++autoCompareIpcGeneration_;
                 CancelOcr();
+                CaptureShutdownCancelHandlesSnapshot();
                 ArmShutdownWatchdog();
                 editWorkspaceRuntime_.CancelRestoreRequest();
                 compareSession_.InvalidateAllGenerations();
@@ -16678,6 +16682,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool QueueTemporaryGroupThumbnailCacheWrite(const std::wstring& requestedPath) {
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
         const std::wstring path = FullPath(requestedPath);
         if (path.empty() || !TemporaryGroupContainsPath(path)) return false;
         const std::wstring key = ToLower(path);
@@ -23291,13 +23296,21 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartNormalClipboardLoad(const ImageLoadSource& source) {
-        if (auto undelivered = clipboardPasteMailbox_.TakeOldest()) {
-            HandleClipboardPasteReady(undelivered.release());
-            return;
-        }
-        const auto terminal = clipboardPasteTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == clipboardPasteGeneration_.load()) {
-            HandleClipboardPasteTerminal(terminal);
+        const WorkspaceMode callerMode = workspaceMode_;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::uint64_t callerContentRev = contentMutationRevision_;
+        const DecodedImage* callerImage = currentImage_.get();
+        const bool callerHdr = CurrentHdrBrowse2D();
+        const bool drained = DrainUndeliveredClipboardPaste();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained && (workspaceMode_ != callerMode ||
+                imageLoad_.CurrentGeneration() != callerGen ||
+                contentMutationRevision_ != callerContentRev ||
+                !SamePath(CurrentSourcePath(), callerSource) ||
+                currentImage_.get() != callerImage ||
+                CurrentHdrBrowse2D() != callerHdr)) {
+            ShowToast(L"上一条粘贴结果刚刚生效，当前画面已更新，请重新粘贴");
             return;
         }
         if (workspaceMode_ != WorkspaceMode::Normal || source.kind != ImageLoadSourceKind::Clipboard || !source.Valid()) return;
@@ -23307,6 +23320,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!ConfirmSaveOrDiscardEdits()) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动剪贴板图片加载结果通知", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
         // Paste becomes the pending source replacement immediately. Invalidate any
         // older foreground decode so it cannot repaint over the clipboard request.
         CancelForegroundLoadOverlays();
@@ -23352,12 +23369,14 @@ void RefreshUiFeedbackTicker() {
                     SafeRelease(factory);
                     if (SUCCEEDED(com)) CoUninitialize();
                     if (!cancelled()) {
-                        const auto publication = clipboardPasteMailbox_.PublishRetained(
-                            std::move(result), [this](std::uintptr_t id) {
-                                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                    hwnd_, kMessageClipboardPasteReady, 0,
-                                    static_cast<LPARAM>(id));
-                            });
+                        const auto publication = ControlledN09AdmissionAllowed()
+                            ? clipboardPasteMailbox_.PublishRetained(
+                                std::move(result), [this](std::uintptr_t id) {
+                                    return ControlledN09PostAllowed() && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                        hwnd_, kMessageClipboardPasteReady, 0,
+                                        static_cast<LPARAM>(id));
+                                })
+                            : fasticc::UiPayloadMailbox<ClipboardPasteAsyncResult>::PublishResult{};
                         if (!publication.posted) {
                             if (publication.id == 0u && result) result.reset();
                             if (!SignalUiTerminalMessage(
@@ -23385,6 +23404,7 @@ void RefreshUiFeedbackTicker() {
             normalClipboardPendingSource_.reset();
             ++clipboardPasteGeneration_;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             UpdateToolbarState();
             ShowToast(L"无法启动剪贴板图片加载任务", fasticc::UiToastKind::WarningOrError);
         }
@@ -23393,6 +23413,8 @@ void RefreshUiFeedbackTicker() {
     void HandleClipboardPasteReady(ClipboardPasteAsyncResult* rawResult) {
         std::unique_ptr<ClipboardPasteAsyncResult> result(rawResult);
         if (!result || result->generation != clipboardPasteGeneration_.load()) return;
+        std::uint64_t expectedFallback = result->generation;
+        clipboardPasteTerminalFallbackGeneration_.compare_exchange_strong(expectedFallback, 0u);
         clipboardPasteBusy_ = false;
         normalClipboardPendingSource_.reset();
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
@@ -23506,13 +23528,21 @@ void RefreshUiFeedbackTicker() {
 
     void PasteClipboardIntoNormal() {
         if (CaptureControlledInputAction(L"PasteNormal")) return;
-        if (auto undelivered = clipboardPasteMailbox_.TakeOldest()) {
-            HandleClipboardPasteReady(undelivered.release());
-            return;
-        }
-        const auto terminal = clipboardPasteTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == clipboardPasteGeneration_.load()) {
-            HandleClipboardPasteTerminal(terminal);
+        const WorkspaceMode callerMode = workspaceMode_;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::uint64_t callerContentRev = contentMutationRevision_;
+        const DecodedImage* callerImage = currentImage_.get();
+        const bool callerHdr = CurrentHdrBrowse2D();
+        const bool drained = DrainUndeliveredClipboardPaste();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained && (workspaceMode_ != callerMode ||
+                imageLoad_.CurrentGeneration() != callerGen ||
+                contentMutationRevision_ != callerContentRev ||
+                !SamePath(CurrentSourcePath(), callerSource) ||
+                currentImage_.get() != callerImage ||
+                CurrentHdrBrowse2D() != callerHdr)) {
+            ShowToast(L"上一条粘贴结果刚刚生效，当前画面已更新，请重新粘贴");
             return;
         }
         if (workspaceMode_ != WorkspaceMode::Normal) return;
@@ -37641,6 +37671,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartClearCachesAsync(HWND requester) {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
         if (cacheClearBusy_.exchange(true)) {
             ShowToast(L"正在清理浏览缓存…");
             return;
@@ -37842,6 +37873,12 @@ void RefreshUiFeedbackTicker() {
         config.pszVerificationText = L"程序退出前不再提醒";
         int choice = IDCANCEL;
         BOOL checked = FALSE;
+        if (ControlledGuiValidationMode() && !controlledUnsavedEditsPrompt_ &&
+            gControlledFileSafetyDialogCapture) {
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_DIALOG",
+                content ? content : (mainInstruction ? mainInstruction : L""));
+            return IDCANCEL;
+        }
         const HRESULT hr = ControlledGuiValidationMode() && controlledUnsavedEditsPrompt_
             ? controlledUnsavedEditsPrompt_(choice, checked)
             : TaskDialogIndirect(&config, &choice, nullptr, &checked);
@@ -41205,7 +41242,18 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool ControlledN09PostAllowed() const noexcept {
+        return !(ControlledGuiValidationMode() &&
+            controlledFailN09Post_.load(std::memory_order_acquire));
+    }
+
+    bool ControlledN09AdmissionAllowed() const noexcept {
+        return !(ControlledGuiValidationMode() &&
+            controlledFailN09Admission_.load(std::memory_order_acquire));
+    }
+
     bool SignalUiTerminalMessage(UINT message, WPARAM wParam, LPARAM lParam) noexcept {
+        if (!ControlledN09PostAllowed()) return false;
         const HWND owner = hwnd_;
         if (!owner || shuttingDown_.load(std::memory_order_acquire) || !IsWindow(owner)) return false;
         if (PostMessageW(owner, message, wParam, lParam)) return true;
@@ -41232,6 +41280,40 @@ void RefreshUiFeedbackTicker() {
             std::wstring diagnostic;
             PreserveDeleteRecoveryOnPartialRecycle(entry.second->record, diagnostic);
             DeleteDeletedAssetUndoRecord(entry.second->record);
+        }
+        deletePhotoTerminalFailure_.store(0u, std::memory_order_release);
+        deletePhotoTerminalStage_.store(0u, std::memory_order_release);
+        deletedAssetUndoTerminalFailure_.store(0u, std::memory_order_release);
+        {
+            std::optional<DeletedAssetUndoRecord> pendingDeleteFallback;
+            {
+                std::lock_guard<std::mutex> lock(deletePhotoFallbackMutex_);
+                pendingDeleteFallback = std::move(deletePhotoFallbackUndoRecord_);
+                deletePhotoFallbackUndoRecord_.reset();
+                deletePhotoFallbackRecycledPaths_.clear();
+                deletePhotoFallbackGeneration_ = 0u;
+                deletePhotoFallbackDeletingCurrent_ = false;
+            }
+            if (pendingDeleteFallback) {
+                std::wstring diagnostic;
+                PreserveDeleteRecoveryOnPartialRecycle(*pendingDeleteFallback, diagnostic);
+                DeleteDeletedAssetUndoRecord(*pendingDeleteFallback);
+            }
+        }
+        {
+            std::optional<DeletedAssetUndoRecord> pendingUndoFallback;
+            {
+                std::lock_guard<std::mutex> lock(deletedAssetUndoFallbackMutex_);
+                pendingUndoFallback = std::move(deletedAssetUndoFallbackRecord_);
+                deletedAssetUndoFallbackRecord_.reset();
+                deletedAssetUndoFallbackGeneration_ = 0u;
+                deletedAssetUndoFallbackAttemptedRestore_ = false;
+            }
+            if (pendingUndoFallback) {
+                std::wstring diagnostic;
+                PreserveDeleteRecoveryOnPartialRecycle(*pendingUndoFallback, diagnostic);
+                DeleteDeletedAssetUndoRecord(*pendingUndoFallback);
+            }
         }
         // Stop accepting first, then reclaim any result whose posted message
         // will never be dispatched. Compression/WebP payloads own staging
@@ -41401,6 +41483,7 @@ void RefreshUiFeedbackTicker() {
         CancelAllDecoderSynchronousIo();
         if (fastBrowseFeedbackThread_.joinable()) CancelSynchronousIo(fastBrowseFeedbackThread_.native_handle());
         if (folderBrowse_.ScanWorkerJoinable()) CancelSynchronousIo(folderBrowse_.ScanWorkerNativeHandle());
+        if (folderBrowse_.OrderWorkerJoinable()) CancelSynchronousIo(folderBrowse_.OrderWorkerNativeHandle());
         if (recipeSave_.WorkerJoinable()) CancelSynchronousIo(recipeSave_.WorkerNativeHandle());
         if (temporaryGroupRuntime_.AvailabilityWorkerJoinable())
             CancelSynchronousIo(temporaryGroupRuntime_.AvailabilityWorkerNativeHandle());
@@ -41419,6 +41502,89 @@ void RefreshUiFeedbackTicker() {
         editWorkspaceRuntime_.CancelRecipePreviewSynchronousIo();
         for (std::thread& worker : auxiliaryThreads_) {
             if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+        }
+    }
+
+    void CaptureShutdownCancelHandlesSnapshot() {
+        // Called on the UI owner thread after shuttingDown_ closes new worker
+        // admission and before any shutdown join()/clear() begins. Duplicate
+        // independent Win32 thread handles so the background shutdown watchdog
+        // can retry CancelSynchronousIo without ever reading std::thread
+        // objects or containers that ~ViewerApp() is concurrently joining.
+        std::vector<OwnedShutdownThreadHandle> snapshot;
+        const HANDLE selfProcess = GetCurrentProcess();
+        const auto captureHandle = [&](HANDLE raw) {
+            if (!raw) return;
+            HANDLE duplicated = nullptr;
+            if (DuplicateHandle(
+                    selfProcess, raw, selfProcess, &duplicated,
+                    THREAD_TERMINATE | SYNCHRONIZE, FALSE, 0) != FALSE && duplicated) {
+                snapshot.emplace_back(duplicated);
+            }
+        };
+        for (std::size_t workerIndex = 0u; workerIndex < imageLoad_.ForegroundWorkerCount(); ++workerIndex) {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex))
+                captureHandle(imageLoad_.ForegroundWorkerNativeHandle(workerIndex));
+        }
+        if (imageLoad_.UpgradeWorkerJoinable()) captureHandle(imageLoad_.UpgradeWorkerNativeHandle());
+        for (std::thread& worker : imageCache_.PrefetchWorkerThreads()) {
+            if (worker.joinable()) captureHandle(worker.native_handle());
+        }
+        if (fastBrowseFeedbackThread_.joinable()) captureHandle(fastBrowseFeedbackThread_.native_handle());
+        if (folderBrowse_.ScanWorkerJoinable()) captureHandle(folderBrowse_.ScanWorkerNativeHandle());
+        if (folderBrowse_.OrderWorkerJoinable()) captureHandle(folderBrowse_.OrderWorkerNativeHandle());
+        if (recipeSave_.WorkerJoinable()) captureHandle(recipeSave_.WorkerNativeHandle());
+        if (temporaryGroupRuntime_.AvailabilityWorkerJoinable())
+            captureHandle(temporaryGroupRuntime_.AvailabilityWorkerNativeHandle());
+        if (folderBrowse_.InitialPathWorkerJoinable())
+            captureHandle(folderBrowse_.InitialPathWorkerNativeHandle());
+        if (animationColorWindowThread_.joinable())
+            captureHandle(animationColorWindowThread_.native_handle());
+        if (monitorColorRefreshThread_.joinable())
+            captureHandle(monitorColorRefreshThread_.native_handle());
+        if (chromaPreviewThread_.joinable())
+            captureHandle(chromaPreviewThread_.native_handle());
+        for (std::thread& worker : compareSession_.LoadThreads()) {
+            if (worker.joinable()) captureHandle(worker.native_handle());
+        }
+        for (auto& entry : compareSession_.UpgradeThreads()) {
+            if (entry.worker.joinable()) captureHandle(entry.worker.native_handle());
+        }
+        std::vector<void*> recipePreviewHandles;
+        editWorkspaceRuntime_.DuplicateRecipePreviewWorkerHandles(recipePreviewHandles);
+        for (void* raw : recipePreviewHandles) {
+            if (raw) snapshot.emplace_back(static_cast<HANDLE>(raw));
+        }
+        for (std::thread& worker : auxiliaryThreads_) {
+            if (worker.joinable()) captureHandle(worker.native_handle());
+        }
+        std::vector<OwnedShutdownThreadHandle> previous;
+        {
+            std::lock_guard<std::mutex> lock(shutdownCancelHandlesMutex_);
+            previous.swap(shutdownCancelHandles_);
+            shutdownCancelHandles_.swap(snapshot);
+        }
+        // Destroy any replaced duplicated handles outside the lock.
+    }
+
+    std::size_t CancelShutdownSynchronousIoFromSnapshot() {
+        std::size_t handleCount = 0u;
+        {
+            std::lock_guard<std::mutex> lock(shutdownCancelHandlesMutex_);
+            handleCount = shutdownCancelHandles_.size();
+            for (const auto& handle : shutdownCancelHandles_) {
+                if (handle.get()) CancelSynchronousIo(handle.get());
+            }
+        }
+        shutdownWatchdogCancelPasses_.fetch_add(1u, std::memory_order_acq_rel);
+        return handleCount;
+    }
+
+    void ClearShutdownCancelHandles() {
+        std::vector<OwnedShutdownThreadHandle> released;
+        {
+            std::lock_guard<std::mutex> lock(shutdownCancelHandlesMutex_);
+            released.swap(shutdownCancelHandles_);
         }
     }
 
@@ -53151,7 +53317,7 @@ void RefreshUiFeedbackTicker() {
         // arrives the editor continues to display and accept input on the frame that
         // was already on screen, eliminating the previous click -> blank/wait gap.
         const UINT maxEdge = std::max(sourceImage->width, sourceImage->height);
-        if (maxEdge <= 2048u) return true;
+        if (maxEdge <= 2048u || shuttingDown_.load(std::memory_order_acquire)) return true;
         const UINT previewEdge = 2048u;
         const std::wstring monitorProfile = monitorProfilePath_;
         const FileIdentityRecord sourceIdentity = editWorkspaceRuntime_.SourceIdentity();
@@ -56566,13 +56732,18 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool UndoLastDeletedAsset() {
-        while (auto result = deletedAssetUndoMailbox_.TakeOldest())
-            HandleDeletedAssetUndoReady(result.release());
+        DrainDeletedAssetUndoChannel(false);
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
         if (deletedAssetUndoBusy_ || deletedAssetUndoStack_.empty()) return false;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动删除撤销结果通知", fasticc::UiToastKind::WarningOrError);
+            return false;
+        }
         ResetDeleteVisualState();
         DeletedAssetUndoRecord record = std::move(deletedAssetUndoStack_.back());
         deletedAssetUndoStack_.pop_back();
         if (record.source == DeletedAssetUndoSource::NativeRecycle && !record.HasRestorableMembers()) {
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             ShowToast(L"回收站中的文件已不存在，无法撤销删除", fasticc::UiToastKind::WarningOrError);
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -56599,32 +56770,69 @@ void RefreshUiFeedbackTicker() {
         try {
             auxiliaryThreads_.emplace_back(
                 [this, generation, pendingRecord, controlledHook]() mutable {
-                    auto result = std::make_unique<DeletedAssetUndoAsyncResult>();
-                    result->generation = generation;
-                    result->record = std::move(*pendingRecord);
-                    fasticc::PrepareCurrentThreadCrashDiagnostics();
-                    fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
-                    result->record.recoveryRequired = true;
-                    FileCommitActivity commitActivity(
-                        activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
-                    auto cancelled = [this, generation]() {
-                        return shuttingDown_.load(std::memory_order_acquire) ||
-                            deletedAssetUndoGeneration_.load(std::memory_order_acquire) != generation;
+                    std::unique_ptr<DeletedAssetUndoAsyncResult> result;
+                    bool restoreAttempted = false;
+                    const auto preserveUndeliverableUndo = [this, generation](
+                        DeletedAssetUndoRecord& rec, bool attempted) {
+                        if (rec.source == DeletedAssetUndoSource::Checkpoint) {
+                            std::wstring diagnostic;
+                            PreserveDeleteRecoveryOnPartialRecycle(rec, diagnostic);
+                        }
+                        if (!shuttingDown_.load(std::memory_order_acquire) &&
+                            deletedAssetUndoGeneration_.load(std::memory_order_acquire) == generation) {
+                            if (rec.HasRestorableMembers() || !rec.files.empty()) {
+                                rec.recoveryRequired = true;
+                                if (attempted) rec.containsUncertain = true;
+                                std::lock_guard<std::mutex> lock(deletedAssetUndoFallbackMutex_);
+                                deletedAssetUndoFallbackRecord_.emplace(std::move(rec));
+                                deletedAssetUndoFallbackGeneration_ = generation;
+                                deletedAssetUndoFallbackAttemptedRestore_ = attempted;
+                            }
+                            deletedAssetUndoTerminalFailure_.store(generation, std::memory_order_release);
+                        }
                     };
-                    if (!commitActivity.Allowed() || cancelled()) {
-                        result->error = ERROR_CANCELLED;
-                        result->record.containsUncertain = true;
-                    } else {
-                        RestoreDeletedAssetUndoMembers(*result, cancelled, controlledHook);
-                    }
-                    // Partial success retains remaining records; no path-based rollback.
-                    const HWND owner = hwnd_;
-                    const auto publication = deletedAssetUndoMailbox_.PublishRetained(std::move(result),
-                        [owner](std::uintptr_t id) { return owner && PostMessageW(
-                            owner, kMessageDeletedAssetUndoReady, 0, static_cast<LPARAM>(id)); });
-                    if (publication.id == 0u && result) {
-                        std::wstring diagnostic;
-                        PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
+                    try {
+                        fasticc::PrepareCurrentThreadCrashDiagnostics();
+                        fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
+                        if (ControlledGuiValidationMode() &&
+                            controlledThrowDeletedAssetUndoBeforeRestore_.load(std::memory_order_acquire)) {
+                            throw std::runtime_error("controlled undo pre-restore exception");
+                        }
+                        result = std::make_unique<DeletedAssetUndoAsyncResult>();
+                        result->generation = generation;
+                        result->record = std::move(*pendingRecord);
+                        result->record.recoveryRequired = true;
+                        FileCommitActivity commitActivity(
+                            activeFileCommitCount_, fileCommitActivityRevision_, shuttingDown_, fileCommitAdmissionMutex_);
+                        auto cancelled = [this, generation]() {
+                            return shuttingDown_.load(std::memory_order_acquire) ||
+                                deletedAssetUndoGeneration_.load(std::memory_order_acquire) != generation;
+                        };
+                        if (!commitActivity.Allowed() || cancelled()) {
+                            result->error = ERROR_CANCELLED;
+                            result->record.containsUncertain = true;
+                        } else {
+                            restoreAttempted = true;
+                            RestoreDeletedAssetUndoMembers(*result, cancelled, controlledHook);
+                        }
+                        // Partial success retains remaining records; no path-based rollback.
+                        const HWND owner = hwnd_;
+                        const bool admissionAllowed = !(ControlledGuiValidationMode() &&
+                            controlledFailDeletedAssetUndoAdmission_.load(std::memory_order_acquire));
+                        const auto publication = admissionAllowed
+                            ? deletedAssetUndoMailbox_.PublishRetained(std::move(result),
+                                [this, owner](std::uintptr_t id) {
+                                    return ControlledN09PostAllowed() && owner && PostMessageW(
+                                        owner, kMessageDeletedAssetUndoReady, 0, static_cast<LPARAM>(id));
+                                })
+                            : fasticc::UiPayloadMailbox<DeletedAssetUndoAsyncResult>::PublishResult{};
+                        if (publication.id == 0u) {
+                            if (result) preserveUndeliverableUndo(result->record, restoreAttempted);
+                            else if (pendingRecord) preserveUndeliverableUndo(*pendingRecord, restoreAttempted);
+                        }
+                    } catch (...) {
+                        if (result) preserveUndeliverableUndo(result->record, restoreAttempted);
+                        else if (pendingRecord) preserveUndeliverableUndo(*pendingRecord, restoreAttempted);
                     }
                 });
         } catch (...) {
@@ -56633,10 +56841,10 @@ void RefreshUiFeedbackTicker() {
             if (pendingRecord && (pendingRecord->HasRestorableMembers() || !pendingRecord->files.empty())) {
                 deletedAssetUndoStack_.push_back(std::move(*pendingRecord));
             }
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             ShowToast(L"无法启动删除撤销任务", fasticc::UiToastKind::WarningOrError);
             return false;
         }
-        ArmOwnerCompletionTimer();
         UpdateToolbarState();
         InvalidateImageViewport();
         return true;
@@ -56688,6 +56896,16 @@ void RefreshUiFeedbackTicker() {
             PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
             DeleteDeletedAssetUndoRecord(result->record);
             return;
+        }
+        std::uint64_t expectedFallback = result->generation;
+        deletedAssetUndoTerminalFailure_.compare_exchange_strong(expectedFallback, 0u, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(deletedAssetUndoFallbackMutex_);
+            if (deletedAssetUndoFallbackGeneration_ == result->generation) {
+                deletedAssetUndoFallbackRecord_.reset();
+                deletedAssetUndoFallbackGeneration_ = 0u;
+                deletedAssetUndoFallbackAttemptedRestore_ = false;
+            }
         }
         deletedAssetUndoBusy_ = false;
         ResetDeleteVisualState();
@@ -57880,7 +58098,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool DeletePhotoAsset(
-        const std::wstring& displayPath,
+        std::wstring displayPath,
         bool confirm,
         int comparePane = -1,
         CompareRole compareRole = CompareRole::Original,
@@ -57890,6 +58108,8 @@ void RefreshUiFeedbackTicker() {
         const SplitExportAsyncResult* splitExport = nullptr,
         bool sourceChangeConfirmed = false,
         bool preflightVerified = false) {
+        DrainDeletePhotoChannel(false);
+        if (shuttingDown_.load(std::memory_order_acquire)) return false;
         // Product capability is checked before dirty/tool/OCR/Undo handling.
         // A refusal owns presentation only, never a save or delete request.
         if (!splitExport && !fasticc::OperationGate::NativeRecycleAvailable()) {
@@ -58064,6 +58284,11 @@ void RefreshUiFeedbackTicker() {
             ? controlledNativeRecycleHook_
             : ControlledNativeRecycleHook{};
 
+        if (!ArmOwnerCompletionTimer()) {
+            pendingThumbnailDeletePresentation_.reset();
+            ShowToast(L"无法启动删除结果通知", fasticc::UiToastKind::WarningOrError);
+            return false;
+        }
         deletePhotoBusy_ = true;
         const std::uint64_t generation = ++deletePhotoGeneration_;
         BeginOverlayLease(fasticc::OverlayLeaseKind::UserSaveAction, generation,
@@ -58084,11 +58309,60 @@ void RefreshUiFeedbackTicker() {
                  deletionIdentity, splitRemoval, expectedPairPolicy, pairDirectory,
                  asyncVersionVerifyNeeded, preflightOnly, sourceChangeConfirmed, confirm,
                  browseRestoreContext, controlledRecycleHook]() mutable {
+                    std::unique_ptr<DeletePhotoAsyncResult> result;
+                    bool sourceRemovalAttempted = false;
+                    const auto cancelled = [this, generation]() {
+                        return shuttingDown_.load(std::memory_order_acquire) ||
+                            deletePhotoGeneration_.load(std::memory_order_acquire) != generation;
+                    };
+                    const auto publishDeleteTerminalFailure = [&](bool removalAttempted) {
+                        if (removalAttempted) {
+                            if (result) {
+                                if (result->undoRecord.source == DeletedAssetUndoSource::Checkpoint) {
+                                    std::wstring diagnostic;
+                                    PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                                }
+                                if (!cancelled() && (result->undoRecord.HasRestorableMembers() ||
+                                        !result->undoRecord.files.empty() || !result->paths.empty())) {
+                                    result->undoRecord.recoveryRequired = true;
+                                    result->undoRecord.containsUncertain = true;
+                                    std::lock_guard<std::mutex> lock(deletePhotoFallbackMutex_);
+                                    deletePhotoFallbackUndoRecord_.emplace(std::move(result->undoRecord));
+                                    deletePhotoFallbackRecycledPaths_ = std::move(result->paths);
+                                    deletePhotoFallbackGeneration_ = generation;
+                                    deletePhotoFallbackDeletingCurrent_ = deletingCurrentNormalPhoto;
+                                } else {
+                                    DeleteDeletedAssetUndoRecord(result->undoRecord);
+                                }
+                            }
+                            if (!cancelled()) {
+                                deletePhotoTerminalStage_.store(
+                                    static_cast<std::uint8_t>(DeletePhotoTerminalStage::CommitAttemptedOrUncertain),
+                                    std::memory_order_release);
+                                deletePhotoTerminalFailure_.store(generation, std::memory_order_release);
+                            }
+                        } else {
+                            if (result) {
+                                DeleteDeletedAssetUndoRecord(result->undoRecord);
+                            }
+                            if (!cancelled()) {
+                                deletePhotoTerminalStage_.store(
+                                    static_cast<std::uint8_t>(DeletePhotoTerminalStage::PreflightOrBeforeCommit),
+                                    std::memory_order_release);
+                                deletePhotoTerminalFailure_.store(generation, std::memory_order_release);
+                            }
+                        }
+                    };
+                    try {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(
                         deletingCurrentNormalPhoto ? fasticc::TaskPriority::Interactive
                                                    : fasticc::TaskPriority::Background);
-                    auto result = std::make_unique<DeletePhotoAsyncResult>();
+                    if (ControlledGuiValidationMode() &&
+                        controlledThrowDeletePhotoPreflight_.load(std::memory_order_acquire)) {
+                        throw std::runtime_error("controlled delete preflight exception");
+                    }
+                    result = std::make_unique<DeletePhotoAsyncResult>();
                     result->generation = generation;
                     result->splitSourceRemoval = splitRemoval != nullptr;
                     if (splitRemoval) {
@@ -58114,10 +58388,6 @@ void RefreshUiFeedbackTicker() {
                     result->thumbnailNeighbor = thumbnailNeighbor;
                     result->thumbnailCandidateRevision = thumbnailCandidateRevision;
                     result->preflightConfirmFlag = confirm;
-                    const auto cancelled = [this, generation]() {
-                        return shuttingDown_.load(std::memory_order_acquire) ||
-                            deletePhotoGeneration_.load(std::memory_order_acquire) != generation;
-                    };
                     if (cancelled()) return;
 
                     if (splitRemoval) {
@@ -58171,6 +58441,7 @@ void RefreshUiFeedbackTicker() {
                                 result->error = L"关闭中，未启动图片回收；原文件保留。";
                                 completed = false;
                             } else {
+                                sourceRemovalAttempted = true;
                                 result->sourceRemovalAttempted = true;
                                 for (std::size_t member = 0; member < identitiesAfterBackup.size(); ++member) {
                                     if (cancelled()) {
@@ -58253,6 +58524,7 @@ void RefreshUiFeedbackTicker() {
                                 result->error = L"关闭中，未启动图片回收；原文件保留。";
                                 completed = false;
                             } else {
+                                sourceRemovalAttempted = true;
                                 result->sourceRemovalAttempted = true;
                                 for (const auto& expected : verifiedMembers) {
                                     if (cancelled()) {
@@ -58286,34 +58558,40 @@ void RefreshUiFeedbackTicker() {
 
                     if (cancelled()) {
                         std::wstring recoveryDiagnostic;
-                        PreserveDeleteRecoveryOnPartialRecycle(
-                            result->undoRecord, recoveryDiagnostic);
+                        if (sourceRemovalAttempted) {
+                            PreserveDeleteRecoveryOnPartialRecycle(
+                                result->undoRecord, recoveryDiagnostic);
+                        }
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                         return;
                     }
                     const HWND owner = hwnd_;
-                    const auto publication = deletePhotoMailbox_.PublishRetained(std::move(result),
-                        [owner](std::uintptr_t id) { return owner && PostMessageW(
-                            owner, kMessageDeletePhotoReady, 0, static_cast<LPARAM>(id)); });
-                    if (publication.id == 0u && result && result->sourceRemovalAttempted) {
-                        std::wstring diagnostic;
-                        PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
-                        DeleteDeletedAssetUndoRecord(result->undoRecord);
-                    } else if (publication.id == 0u && result) {
-                        result->undoRecord.recoveryRequired = true;
-                        DeleteDeletedAssetUndoRecord(result->undoRecord);
+                    const bool admissionAllowed = !(ControlledGuiValidationMode() &&
+                        controlledFailDeletePhotoAdmission_.load(std::memory_order_acquire));
+                    const auto publication = admissionAllowed
+                        ? deletePhotoMailbox_.PublishRetained(std::move(result),
+                            [this, owner](std::uintptr_t id) {
+                                return ControlledN09PostAllowed() && owner && PostMessageW(
+                                    owner, kMessageDeletePhotoReady, 0, static_cast<LPARAM>(id));
+                            })
+                        : fasticc::UiPayloadMailbox<DeletePhotoAsyncResult>::PublishResult{};
+                    if (publication.id == 0u) {
+                        publishDeleteTerminalFailure(sourceRemovalAttempted);
+                    }
+                    } catch (...) {
+                        publishDeleteTerminalFailure(sourceRemovalAttempted);
                     }
                 });
         } catch (...) {
             deletePhotoBusy_ = false;
             CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, generation);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             ShowToast(L"无法启动删除任务", fasticc::UiToastKind::WarningOrError);
             return false;
         }
         if (!preflightOnly && deletingCurrentNormalPhoto) BeginDeleteAcceptedPulse(displayPath);
         UpdateToolbarState();
         InvalidateImageViewport();
-        ArmOwnerCompletionTimer();
         return true;
     }
 
@@ -58328,6 +58606,17 @@ void RefreshUiFeedbackTicker() {
                 } else DeleteDeletedAssetUndoRecord(result->undoRecord);
             }
             return;
+        }
+        std::uint64_t expectedFallback = result->generation;
+        deletePhotoTerminalFailure_.compare_exchange_strong(expectedFallback, 0u, std::memory_order_acq_rel);
+        {
+            std::lock_guard<std::mutex> lock(deletePhotoFallbackMutex_);
+            if (deletePhotoFallbackGeneration_ == result->generation) {
+                deletePhotoFallbackUndoRecord_.reset();
+                deletePhotoFallbackRecycledPaths_.clear();
+                deletePhotoFallbackGeneration_ = 0u;
+                deletePhotoFallbackDeletingCurrent_ = false;
+            }
         }
         deletePhotoBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, result->generation);
@@ -58949,6 +59238,117 @@ void RefreshUiFeedbackTicker() {
         } else if (!result->backupPath.empty()) RetireUncommittedRecipeCheckpoint(*result);
     }
 
+    void DrainDeletePhotoChannel(bool closing) {
+        while (auto result = deletePhotoMailbox_.TakeOldest()) {
+            if (!closing) HandleDeletePhotoReady(result.release());
+            else {
+                std::wstring diagnostic;
+                if (result->sourceRemovalAttempted) PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                else DeleteDeletedAssetUndoRecord(result->undoRecord);
+            }
+        }
+        const auto failedGen = deletePhotoTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedGen != 0u) {
+            const auto stage = static_cast<DeletePhotoTerminalStage>(
+                deletePhotoTerminalStage_.exchange(0u, std::memory_order_acq_rel));
+            std::optional<DeletedAssetUndoRecord> fallbackRecord;
+            std::vector<std::wstring> fallbackPaths;
+            {
+                std::lock_guard<std::mutex> lock(deletePhotoFallbackMutex_);
+                if (deletePhotoFallbackGeneration_ == failedGen) {
+                    fallbackRecord = std::move(deletePhotoFallbackUndoRecord_);
+                    fallbackPaths = std::move(deletePhotoFallbackRecycledPaths_);
+                    deletePhotoFallbackUndoRecord_.reset();
+                    deletePhotoFallbackRecycledPaths_.clear();
+                    deletePhotoFallbackGeneration_ = 0u;
+                    deletePhotoFallbackDeletingCurrent_ = false;
+                }
+            }
+            if (!closing && !shuttingDown_.load(std::memory_order_acquire) &&
+                failedGen == deletePhotoGeneration_.load(std::memory_order_acquire)) {
+                deletePhotoBusy_ = false;
+                CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, failedGen);
+                ResetDeleteVisualState();
+                pendingThumbnailDeletePresentation_.reset();
+                if (stage == DeletePhotoTerminalStage::PreflightOrBeforeCommit) {
+                    ShowToast(L"删除任务在执行前中断，原文件未修改", fasticc::UiToastKind::WarningOrError);
+                } else {
+                    if (fallbackRecord && (fallbackRecord->HasRestorableMembers() || !fallbackRecord->files.empty())) {
+                        PushDeletedAssetUndoRecord(std::move(*fallbackRecord));
+                        fallbackRecord.reset();
+                    }
+                    if (!fallbackPaths.empty()) {
+                        for (const auto& recycledPath : fallbackPaths) {
+                            SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, recycledPath.c_str(), nullptr);
+                        }
+                        InvalidateCachedPaths(fallbackPaths, false);
+                    }
+                    if (workspaceMode_ == WorkspaceMode::Normal &&
+                        !ActiveBrowseDirectoryPath().empty() &&
+                        !folderBrowse_.HasExplicitInputSource()) {
+                        const std::wstring refreshAnchor = CurrentSourcePath().empty()
+                            ? ActiveBrowseDirectoryPath() : CurrentSourcePath();
+                        QueueFolderScan(refreshAnchor, folderBrowse_.NextScanGeneration(), true, true);
+                    }
+                    ShowToast(L"删除结果未能完整投递，部分文件可能已移入回收站或保留恢复备份，请检查当前目录/回收站",
+                        fasticc::UiToastKind::WarningOrError);
+                }
+                UpdateToolbarState();
+                InvalidateImageViewport();
+            } else if (fallbackRecord) {
+                std::wstring diagnostic;
+                PreserveDeleteRecoveryOnPartialRecycle(*fallbackRecord, diagnostic);
+                DeleteDeletedAssetUndoRecord(*fallbackRecord);
+            }
+        }
+    }
+
+    void DrainDeletedAssetUndoChannel(bool closing) {
+        while (auto result = deletedAssetUndoMailbox_.TakeOldest()) {
+            if (!closing) HandleDeletedAssetUndoReady(result.release());
+            else { std::wstring diagnostic; PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic); }
+        }
+        const auto failedGen = deletedAssetUndoTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedGen != 0u) {
+            std::optional<DeletedAssetUndoRecord> fallbackRecord;
+            bool attemptedRestore = false;
+            {
+                std::lock_guard<std::mutex> lock(deletedAssetUndoFallbackMutex_);
+                if (deletedAssetUndoFallbackGeneration_ == failedGen) {
+                    fallbackRecord = std::move(deletedAssetUndoFallbackRecord_);
+                    attemptedRestore = deletedAssetUndoFallbackAttemptedRestore_;
+                    deletedAssetUndoFallbackRecord_.reset();
+                    deletedAssetUndoFallbackGeneration_ = 0u;
+                    deletedAssetUndoFallbackAttemptedRestore_ = false;
+                }
+            }
+            if (!closing && !shuttingDown_.load(std::memory_order_acquire) &&
+                failedGen == deletedAssetUndoGeneration_.load(std::memory_order_acquire)) {
+                deletedAssetUndoBusy_ = false;
+                ResetDeleteVisualState();
+                CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, failedGen);
+                if (fallbackRecord && (fallbackRecord->HasRestorableMembers() || !fallbackRecord->files.empty())) {
+                    fallbackRecord->recoveryRequired = true;
+                    deletedAssetUndoStack_.push_back(std::move(*fallbackRecord));
+                    ShowToast(
+                        attemptedRestore
+                            ? L"撤销删除结果未能完整投递，部分文件可能已恢复，剩余项已保留可按 Ctrl+Z 重试"
+                            : L"撤销删除任务未能执行，记录已保留，可按 Ctrl+Z 重试",
+                        fasticc::UiToastKind::WarningOrError);
+                } else {
+                    ShowToast(L"撤销删除结果未能完整投递，请检查当前目录或回收站",
+                        fasticc::UiToastKind::WarningOrError);
+                }
+                UpdateToolbarState();
+                InvalidateImageViewport();
+            } else if (fallbackRecord) {
+                std::wstring diagnostic;
+                PreserveDeleteRecoveryOnPartialRecycle(*fallbackRecord, diagnostic);
+                DeleteDeletedAssetUndoRecord(*fallbackRecord);
+            }
+        }
+    }
+
     void DrainUndeliveredRecipeSaves(bool closing) {
         if (drainingUndeliveredRecipeSaves_) return;
         drainingUndeliveredRecipeSaves_ = true;
@@ -58959,18 +59359,8 @@ void RefreshUiFeedbackTicker() {
                 RetirePostCommitActionAuthority(drain->authority);
             if (!closing) UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount());
         }
-        while (auto result = deletePhotoMailbox_.TakeOldest()) {
-            if (!closing) HandleDeletePhotoReady(result.release());
-            else {
-                std::wstring diagnostic;
-                if (result->sourceRemovalAttempted) PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
-                else DeleteDeletedAssetUndoRecord(result->undoRecord);
-            }
-        }
-        while (auto result = deletedAssetUndoMailbox_.TakeOldest()) {
-            if (!closing) HandleDeletedAssetUndoReady(result.release());
-            else { std::wstring diagnostic; PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic); }
-        }
+        DrainDeletePhotoChannel(closing);
+        DrainDeletedAssetUndoChannel(closing);
         while (auto result = recipeSaveMailbox_.TakeOldest()) {
             if (closing) RetireRecipeSaveOnClose(std::move(result));
             else {
@@ -63462,6 +63852,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void QueueComparePaneUpgrade(int pane, UINT maximumEdge) {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
         if (!IsCompareVisualMode() || pane < 0 || pane >= ComparePaneCount()) return;
         const std::size_t index = CompareStorageIndexForPane(pane);
         const auto& image = compareSession_.PaneImage()[index];
@@ -64785,19 +65176,27 @@ void RefreshUiFeedbackTicker() {
 
 
     void StartCompression() {
-        if (auto undelivered = compressionMailbox_.TakeOldest()) {
-            HandleCompressionReady(undelivered.release());
-            return;
-        }
-        const auto terminal = compressionTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == compressionGeneration_.load()) {
-            HandleCompressionTerminal(terminal);
-            return;
-        }
         const bool forceJpeg = forceQuickCompressionJpeg_;
         forceQuickCompressionJpeg_ = false;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::uint64_t callerContentRev = contentMutationRevision_;
+        const bool callerDirty = dirty_;
+        const bool drained = DrainUndeliveredCompression();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained) {
+            if (workspaceMode_ == WorkspaceMode::CompressionCompare) return;
+            if (imageLoad_.CurrentGeneration() != callerGen ||
+                contentMutationRevision_ != callerContentRev ||
+                dirty_ != callerDirty ||
+                !SamePath(CurrentSourcePath(), callerSource)) {
+                ShowToast(L"当前图片状态已变化，请重试压缩");
+                return;
+            }
+        }
         if (!IsCurrentImageReadyForEditing() || workspaceMode_ != WorkspaceMode::Normal || dirty_ ||
             IsRawExtension(CurrentSourcePath()) || IsCropMode() || compression_.busy) return;
+        if (!CurrentOperationGate().CanReplaceSource().allowed) return;
         const std::wstring sourcePath = CurrentSourcePath();
         if (sourcePath.empty() || !currentImage_) return;
         const FileIdentityRecord identity = QueryFileIdentity(sourcePath);
@@ -64869,6 +65268,11 @@ void RefreshUiFeedbackTicker() {
         // descriptive metadata and color tagging regardless of the user's edit-save
         // metadata preference; otherwise a "lossless" PNG compression could become
         // smaller simply by silently stripping DPI/EXIF information.
+        if (!ArmOwnerCompletionTimer()) {
+            ExitCompressionCompareTransition();
+            ShowToast(L"无法启动压缩结果通知", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
         const std::wstring profile = monitorProfilePath_;
         const std::uint64_t generation = ++compressionGeneration_;
         compression_.Clear();
@@ -65139,11 +65543,13 @@ void RefreshUiFeedbackTicker() {
                     ClearWorkerColorContextCache();
                     SafeRelease(factory);
                     if (SUCCEEDED(com)) CoUninitialize();
-                    const auto publication = compressionMailbox_.PublishRetained(
-                        std::move(result), [this](std::uintptr_t id) {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessageCompressionReady, 0, static_cast<LPARAM>(id));
-                        });
+                    const auto publication = ControlledN09AdmissionAllowed()
+                        ? compressionMailbox_.PublishRetained(
+                            std::move(result), [this](std::uintptr_t id) {
+                                return ControlledN09PostAllowed() && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                    hwnd_, kMessageCompressionReady, 0, static_cast<LPARAM>(id));
+                            })
+                        : fasticc::UiPayloadMailbox<CompressionAsyncResult>::PublishResult{};
                     if (!publication.posted) {
                         if (publication.id == 0u && result) {
                             if (!result->temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
@@ -65180,6 +65586,7 @@ void RefreshUiFeedbackTicker() {
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
             if (workspaceMode_ == WorkspaceMode::CompressionCompare) ExitCompressionCompareTransition();
             else UpdateToolbarState();
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             ShowCenteredMessageBox(hwnd_, L"无法启动压缩后台任务。", L"Qiewer", MB_OK | MB_ICONERROR);
         }
     }
@@ -65282,6 +65689,10 @@ void RefreshUiFeedbackTicker() {
         std::unique_ptr<CompressionAsyncResult> result(rawResult);
         if (!result) return;
         const bool currentGeneration = result->generation == compressionGeneration_.load();
+        if (currentGeneration) {
+            std::uint64_t expectedFallback = result->generation;
+            compressionTerminalFallbackGeneration_.compare_exchange_strong(expectedFallback, 0u);
+        }
         const bool currentSource = SamePath(result->sourcePath, CurrentSourcePath());
         const bool sourceUnchanged =
             SameFileIdentity(result->sourceIdentity, QueryFileIdentity(result->sourcePath));
@@ -65767,9 +66178,75 @@ void RefreshUiFeedbackTicker() {
         if (current) LaunchExternalEditorAfterDetection(path);
     }
 
+    template <typename Mailbox, typename ReadyFn, typename TerminalFn>
+    bool DrainUndeliveredN09Channel(
+        Mailbox& mailbox,
+        std::atomic<std::uint64_t>& fallbackGeneration,
+        const std::atomic<std::uint64_t>& currentGeneration,
+        ReadyFn&& handleReady,
+        TerminalFn&& handleTerminal) {
+        bool drained = false;
+        while (auto undelivered = mailbox.TakeOldest()) {
+            drained = true;
+            handleReady(undelivered.release());
+            if (shuttingDown_.load(std::memory_order_acquire)) return drained;
+        }
+        const auto terminal = fallbackGeneration.exchange(0u, std::memory_order_acq_rel);
+        if (terminal != 0u && terminal == currentGeneration.load(std::memory_order_acquire)) {
+            drained = true;
+            handleTerminal(terminal);
+        }
+        return drained;
+    }
+
+    bool DrainUndeliveredClipboardCopy() {
+        return DrainUndeliveredN09Channel(
+            clipboardMailbox_, clipboardTerminalFallbackGeneration_, clipboardGeneration_,
+            [this](ClipboardAsyncResult* r) { HandleClipboardReady(r); },
+            [this](std::uint64_t g) { HandleClipboardTerminal(g); });
+    }
+
+    bool DrainUndeliveredClipboardPaste() {
+        return DrainUndeliveredN09Channel(
+            clipboardPasteMailbox_, clipboardPasteTerminalFallbackGeneration_, clipboardPasteGeneration_,
+            [this](ClipboardPasteAsyncResult* r) { HandleClipboardPasteReady(r); },
+            [this](std::uint64_t g) { HandleClipboardPasteTerminal(g); });
+    }
+
+    bool DrainUndeliveredCompression() {
+        return DrainUndeliveredN09Channel(
+            compressionMailbox_, compressionTerminalFallbackGeneration_, compressionGeneration_,
+            [this](CompressionAsyncResult* r) { HandleCompressionReady(r); },
+            [this](std::uint64_t g) { HandleCompressionTerminal(g); });
+    }
+
+    bool DrainUndeliveredExternalEditPrepare() {
+        return DrainUndeliveredN09Channel(
+            externalEditPrepareMailbox_, externalEditPrepareTerminalFallbackGeneration_, externalEditPrepareGeneration_,
+            [this](ExternalEditPrepareAsyncResult* r) { HandleExternalEditPrepared(r); },
+            [this](std::uint64_t g) { HandleExternalEditPrepareTerminal(g); });
+    }
+
+    bool DrainUndeliveredExternalEditWatch() {
+        return DrainUndeliveredN09Channel(
+            externalEditWatchMailbox_, externalEditWatchTerminalFallbackGeneration_, externalEditWatchGeneration_,
+            [this](ExternalEditWatchAsyncResult* r) { HandleExternalEditWatchReady(r); },
+            [this](std::uint64_t g) { HandleExternalEditWatchTerminal(g); });
+    }
+
     bool OwnerCompletionTransportActive() const noexcept {
         return shootingInfoReadPending_ || advancedPreviewBrowsePending_ || advancedPreviewActivationPending_ ||
             modelRealtimeActivationPending_ || autoCompareTransferActive_ || chromaBusy_ || ocrBusy_ ||
+            clipboardCopyBusy_ || clipboardMailbox_.PendingCount() != 0u ||
+            clipboardTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
+            clipboardPasteBusy_ || clipboardPasteMailbox_.PendingCount() != 0u ||
+            clipboardPasteTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
+            compression_.busy || compressionMailbox_.PendingCount() != 0u ||
+            compressionTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
+            externalEditPrepareBusy_ || externalEditPrepareMailbox_.PendingCount() != 0u ||
+            externalEditPrepareTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
+            externalEditWatchProbeBusy_ || externalEditWatchMailbox_.PendingCount() != 0u ||
+            externalEditWatchTerminalFallbackGeneration_.load(std::memory_order_acquire) != 0u ||
             rightCompareCandidatePending_ || rightCompareCandidateMailbox_.PendingCount() != 0u ||
             rightCompareCandidateTerminal_.load(std::memory_order_acquire) != 0u ||
             compareLoadMailbox_.PendingCount() != 0u ||
@@ -65802,6 +66279,8 @@ void RefreshUiFeedbackTicker() {
             aiPhotoshopTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             deletePhotoBusy_ || deletedAssetUndoBusy_ ||
             deletePhotoMailbox_.PendingCount() != 0u || deletedAssetUndoMailbox_.PendingCount() != 0u ||
+            deletePhotoTerminalFailure_.load(std::memory_order_acquire) != 0u ||
+            deletedAssetUndoTerminalFailure_.load(std::memory_order_acquire) != 0u ||
             splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
             splitPreparing_ || splitExporting_ ||
             splitDetectionTerminal_.load(std::memory_order_acquire) != 0u ||
@@ -65874,6 +66353,11 @@ void RefreshUiFeedbackTicker() {
         DrainSplitCompletions(false);
         DrainEditorDetectionCompletions(false);
         DrainUndeliveredRecipeSaves(false);
+        DrainUndeliveredClipboardCopy();
+        DrainUndeliveredClipboardPaste();
+        DrainUndeliveredCompression();
+        DrainUndeliveredExternalEditPrepare();
+        DrainUndeliveredExternalEditWatch();
         DrainCmykProof();
         while (auto result = temporaryGroupExportMailbox_.TakeOldest())
             HandleTemporaryGroupExportReady(result.release());
@@ -66080,24 +66564,47 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartWebpPhotoshopConversion(const std::wstring& path, const std::wstring& executable) {
-        if (auto undelivered = externalEditPrepareMailbox_.TakeOldest()) {
-            HandleExternalEditPrepared(undelivered.release());
+        const std::wstring requestedPath = path;
+        const std::wstring requestedExecutable = executable;
+        const WorkspaceMode callerMode = workspaceMode_;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::uint64_t callerContentRev = contentMutationRevision_;
+        const bool callerDirty = dirty_;
+        const std::uint64_t callerWatchGen = externalEditWatchGeneration_.load(std::memory_order_acquire);
+        const bool drained = DrainUndeliveredExternalEditPrepare();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained && (workspaceMode_ != callerMode ||
+                imageLoad_.CurrentGeneration() != callerGen ||
+                contentMutationRevision_ != callerContentRev ||
+                dirty_ != callerDirty ||
+                !SamePath(CurrentSourcePath(), callerSource) ||
+                !SamePath(requestedPath, CurrentSourcePath()) ||
+                externalEditWatchGeneration_.load(std::memory_order_acquire) != callerWatchGen)) {
+            if (externalEditWatchGeneration_.load(std::memory_order_acquire) == callerWatchGen) {
+                ShowToast(L"当前图片或外编状态已变化，请重试");
+            }
             return;
         }
-        const auto terminal = externalEditPrepareTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == externalEditPrepareGeneration_.load()) {
-            HandleExternalEditPrepareTerminal(terminal);
-            return;
-        }
+        if (requestedPath.empty()) return;
         if (externalEditPrepareBusy_) {
             ShowToast(L"正在转换 WebP，请稍候");
             return;
         }
-        const std::filesystem::path sourcePath(path);
+        const fasticc::OperationGateDecision externalGate = CurrentOperationGate().CanStartExternalEdit();
+        if (!externalGate.allowed) {
+            ShowToast(OperationGateReason(externalGate.block));
+            return;
+        }
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 WebP 转换结果通知", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const std::filesystem::path sourcePath(requestedPath);
         const std::wstring outputPath = BuildUniqueEditedPath(
-            sourcePath.parent_path().wstring(), path, L"", L".jpg");
+            sourcePath.parent_path().wstring(), requestedPath, L"", L".jpg");
         std::shared_ptr<DecodedImage> sourceImage;
-        if (SamePath(path, CurrentSourcePath()) && currentImage_ && !currentImage_->displayProxy &&
+        if (SamePath(requestedPath, CurrentSourcePath()) && currentImage_ && !currentImage_->displayProxy &&
             currentImage_->width == (currentImage_->sourceWidth ? currentImage_->sourceWidth : currentImage_->width) &&
             currentImage_->height == (currentImage_->sourceHeight ? currentImage_->sourceHeight : currentImage_->height)) {
             sourceImage = currentImage_;
@@ -66108,8 +66615,8 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t imageGeneration = imageLoad_.CurrentGeneration();
         const std::uint64_t contentRevision = contentMutationRevision_;
         const FileIdentityRecord sourceIdentity =
-            displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, path)
-                ? displayedSourceIdentity_ : QueryFileIdentity(path);
+            displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, requestedPath)
+                ? displayedSourceIdentity_ : QueryFileIdentity(requestedPath);
         externalEditPrepareBusy_ = true;
         BeginOverlayLease(fasticc::OverlayLeaseKind::WebpConvert, generation, L"正在转换 WebP 为 JPEG…");
         UpdateToolbarState();
@@ -66118,7 +66625,8 @@ void RefreshUiFeedbackTicker() {
         try {
             auto pending = std::make_unique<ExternalEditPrepareAsyncResult>();
             auxiliaryThreads_.emplace_back(
-                [this, generation, imageGeneration, contentRevision, sourceIdentity, path, outputPath, executable,
+                [this, generation, imageGeneration, contentRevision, sourceIdentity,
+                 path = requestedPath, outputPath, executable = requestedExecutable,
                  profile, saveSettings, sourceImage, result = std::move(pending)]() mutable {
                     try {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
@@ -66193,12 +66701,14 @@ void RefreshUiFeedbackTicker() {
                         }
                     }
                     if (!cancelled()) {
-                        const auto publication = externalEditPrepareMailbox_.PublishRetained(
-                            std::move(result), [this](std::uintptr_t id) {
-                                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                    hwnd_, kMessageExternalEditPrepared, 0,
-                                    static_cast<LPARAM>(id));
-                        });
+                        const auto publication = ControlledN09AdmissionAllowed()
+                            ? externalEditPrepareMailbox_.PublishRetained(
+                                std::move(result), [this](std::uintptr_t id) {
+                                    return ControlledN09PostAllowed() && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                        hwnd_, kMessageExternalEditPrepared, 0,
+                                        static_cast<LPARAM>(id));
+                                })
+                            : fasticc::UiPayloadMailbox<ExternalEditPrepareAsyncResult>::PublishResult{};
                         if (!publication.posted) {
                             if (publication.id == 0u && result) {
                                 DeleteOwnedExternalEditOutput(*result);
@@ -66233,6 +66743,7 @@ void RefreshUiFeedbackTicker() {
         } catch (...) {
             externalEditPrepareBusy_ = false;
             CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::WebpConvert, generation);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
             ShowCenteredMessageBox(hwnd_, L"无法启动 WebP 转换任务。", L"Qiewer", MB_OK | MB_ICONWARNING);
             UpdateToolbarState();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -66246,6 +66757,8 @@ void RefreshUiFeedbackTicker() {
             DeleteOwnedExternalEditOutput(*result);
             return;
         }
+        std::uint64_t expectedFallback = result->generation;
+        externalEditPrepareTerminalFallbackGeneration_.compare_exchange_strong(expectedFallback, 0u);
         externalEditPrepareBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::WebpConvert, result->generation);
         UpdateToolbarState();
@@ -66514,19 +67027,23 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleExternalEditReturn() {
-        if (auto undelivered = externalEditWatchMailbox_.TakeOldest()) {
-            HandleExternalEditWatchReady(undelivered.release());
-            return;
-        }
-        const auto terminal = externalEditWatchTerminalFallbackGeneration_.exchange(0u);
-        if (terminal != 0u && terminal == externalEditWatchGeneration_.load()) {
-            HandleExternalEditWatchTerminal(terminal);
+        const WorkspaceMode callerMode = workspaceMode_;
+        const std::wstring callerSource = CurrentSourcePath();
+        const std::uint64_t callerGen = imageLoad_.CurrentGeneration();
+        const std::wstring callerWatchPath = externalEditWatchPath_;
+        const bool drained = DrainUndeliveredExternalEditWatch();
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (drained && (workspaceMode_ != callerMode ||
+                imageLoad_.CurrentGeneration() != callerGen ||
+                !SamePath(CurrentSourcePath(), callerSource) ||
+                !SamePath(externalEditWatchPath_, callerWatchPath))) {
             return;
         }
         if (!settings_.autoRefreshExternalChanges || externalEditWatchProbeBusy_) return;
         if (externalEditWatchPath_.empty() || dirty_ || workspaceMode_ != WorkspaceMode::Normal ||
             imageLoad_.IsForegroundActive() || compression_.busy) return;
         if (!SamePath(externalEditWatchPath_, CurrentSourcePath())) return;
+        if (!ArmOwnerCompletionTimer()) return;
 
         // File identity can block for seconds on sleeping NAS/removable media.
         // Foreground activation only schedules the probe; UI restoration is never
@@ -66550,12 +67067,14 @@ void RefreshUiFeedbackTicker() {
                         externalEditWatchGeneration_.load(std::memory_order_acquire) != generation) {
                         return;
                     }
-                    const auto publication = externalEditWatchMailbox_.PublishRetained(
-                        std::move(result), [this](std::uintptr_t id) {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessageExternalEditWatchReady, 0,
-                                static_cast<LPARAM>(id));
-                    });
+                    const auto publication = ControlledN09AdmissionAllowed()
+                        ? externalEditWatchMailbox_.PublishRetained(
+                            std::move(result), [this](std::uintptr_t id) {
+                                return ControlledN09PostAllowed() && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                    hwnd_, kMessageExternalEditWatchReady, 0,
+                                    static_cast<LPARAM>(id));
+                            })
+                        : fasticc::UiPayloadMailbox<ExternalEditWatchAsyncResult>::PublishResult{};
                     if (!publication.posted) {
                         if (!SignalUiTerminalMessage(
                                 kMessageExternalEditWatchTerminal,
@@ -66578,12 +67097,15 @@ void RefreshUiFeedbackTicker() {
             });
         } catch (...) {
             externalEditWatchProbeBusy_ = false;
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
     }
 
     void HandleExternalEditWatchReady(ExternalEditWatchAsyncResult* rawResult) {
         std::unique_ptr<ExternalEditWatchAsyncResult> result(rawResult);
         if (!result || result->generation != externalEditWatchGeneration_.load()) return;
+        std::uint64_t expectedFallback = result->generation;
+        externalEditWatchTerminalFallbackGeneration_.compare_exchange_strong(expectedFallback, 0u);
         externalEditWatchProbeBusy_ = false;
         if (shuttingDown_.load() || !settings_.autoRefreshExternalChanges ||
             dirty_ || workspaceMode_ != WorkspaceMode::Normal || imageLoad_.IsForegroundActive() ||
@@ -69874,8 +70396,30 @@ void RefreshUiFeedbackTicker() {
 
     void ArmShutdownWatchdog() {
         if (shutdownWatchdogArmed_.exchange(true)) return;
+        auto initialWait = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(12));
+        auto commitWait = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(45));
+        auto pollInterval = std::chrono::milliseconds(500);
+        auto finalGrace = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(5));
+        if (ControlledGuiValidationMode()) {
+            const auto parseOverride = [](const wchar_t* name, std::chrono::milliseconds& target,
+                                          unsigned long minMs, unsigned long maxMs) {
+                wchar_t text[32]{};
+                const DWORD len = GetEnvironmentVariableW(name, text, static_cast<DWORD>(std::size(text)));
+                if (len > 0u && len < std::size(text)) {
+                    wchar_t* end = nullptr;
+                    const unsigned long value = wcstoul(text, &end, 10);
+                    if (end != text && *end == L'\0') {
+                        target = std::chrono::milliseconds(std::clamp(value, minMs, maxMs));
+                    }
+                }
+            };
+            parseOverride(L"QIEWER_TEST_WATCHDOG_INITIAL_WAIT_MS", initialWait, 10ul, 12000ul);
+            parseOverride(L"QIEWER_TEST_WATCHDOG_COMMIT_WAIT_MS", commitWait, 10ul, 45000ul);
+            parseOverride(L"QIEWER_TEST_WATCHDOG_POLL_MS", pollInterval, 5ul, 500ul);
+            parseOverride(L"QIEWER_TEST_WATCHDOG_GRACE_MS", finalGrace, 10ul, 5000ul);
+        }
         try {
-            shutdownWatchdogThread_ = std::thread([this]() {
+            shutdownWatchdogThread_ = std::thread([this, initialWait, commitWait, pollInterval, finalGrace]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 std::unique_lock<std::mutex> lock(shutdownWatchdogMutex_);
                 const auto stopped = [this]() {
@@ -69886,7 +70430,7 @@ void RefreshUiFeedbackTicker() {
                 // aggressive for slow filesystems/decoder teardown and could turn
                 // a safe close into a forced process kill.
                 if (shutdownWatchdogCondition_.wait_for(
-                        lock, std::chrono::seconds(12), stopped)) {
+                        lock, initialWait, stopped)) {
                     return;
                 }
                 lock.unlock();
@@ -69894,7 +70438,7 @@ void RefreshUiFeedbackTicker() {
                 bool loggedCommitWait = false;
                 // Never force-kill in the middle of an atomic file publication, but
                 // the following deadlines are diagnostic intervals, never authority to kill.
-                const auto commitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+                const auto commitDeadline = std::chrono::steady_clock::now() + commitWait;
                 while (!gViewerShutdownCompleted.load(std::memory_order_acquire) &&
                        activeFileCommitCount_.load(std::memory_order_acquire) > 0u &&
                        std::chrono::steady_clock::now() < commitDeadline) {
@@ -69906,14 +70450,16 @@ void RefreshUiFeedbackTicker() {
                     }
                     std::unique_lock<std::mutex> waitLock(shutdownWatchdogMutex_);
                     if (shutdownWatchdogCondition_.wait_for(
-                            waitLock, std::chrono::milliseconds(500), stopped)) {
+                            waitLock, pollInterval, stopped)) {
                         return;
                     }
                 }
                 if (activeFileCommitCount_.load(std::memory_order_acquire) > 0u) {
+                    const std::size_t cancelledHandles = CancelShutdownSynchronousIoFromSnapshot();
                     fasticc::AppendDiagnosticLog(
-                        L"SHUTDOWN", L"atomic file commit exceeded the 45s shutdown safety budget");
-                    CancelShutdownSynchronousIo();
+                        L"SHUTDOWN",
+                        L"atomic file commit exceeded the 45s shutdown safety budget; snapshotHandles=" +
+                            std::to_wstring(cancelledHandles));
                 }
                 if (gViewerShutdownCompleted.load(std::memory_order_acquire)) return;
 
@@ -69923,7 +70469,7 @@ void RefreshUiFeedbackTicker() {
                 {
                     std::unique_lock<std::mutex> waitLock(shutdownWatchdogMutex_);
                     if (shutdownWatchdogCondition_.wait_for(
-                            waitLock, std::chrono::seconds(5), stopped)) {
+                            waitLock, finalGrace, stopped)) {
                         return;
                     }
                 }
@@ -73530,6 +74076,33 @@ private:
     std::wstring invertToggleSourcePath_;
     bool invertToggleDirty_ = false;
 
+    struct OwnedShutdownThreadHandle {
+        HANDLE handle = nullptr;
+        OwnedShutdownThreadHandle() = default;
+        explicit OwnedShutdownThreadHandle(HANDLE h) noexcept : handle(h) {}
+        OwnedShutdownThreadHandle(const OwnedShutdownThreadHandle&) = delete;
+        OwnedShutdownThreadHandle& operator=(const OwnedShutdownThreadHandle&) = delete;
+        OwnedShutdownThreadHandle(OwnedShutdownThreadHandle&& other) noexcept : handle(other.handle) {
+            other.handle = nullptr;
+        }
+        OwnedShutdownThreadHandle& operator=(OwnedShutdownThreadHandle&& other) noexcept {
+            if (this != &other) {
+                reset();
+                handle = other.handle;
+                other.handle = nullptr;
+            }
+            return *this;
+        }
+        ~OwnedShutdownThreadHandle() { reset(); }
+        HANDLE get() const noexcept { return handle; }
+        void reset() noexcept {
+            if (handle) {
+                CloseHandle(handle);
+                handle = nullptr;
+            }
+        }
+    };
+
     std::atomic_bool shuttingDown_{false};
     std::atomic_bool shutdownWatchdogArmed_{false};
     std::atomic<unsigned int> shutdownPhase_{0u};
@@ -73540,6 +74113,9 @@ private:
     std::mutex shutdownWatchdogMutex_;
     std::condition_variable shutdownWatchdogCondition_;
     bool shutdownWatchdogStop_ = false;
+    std::mutex shutdownCancelHandlesMutex_;
+    std::vector<OwnedShutdownThreadHandle> shutdownCancelHandles_;
+    std::atomic<unsigned int> shutdownWatchdogCancelPasses_{0u};
     std::atomic_bool cacheClearBusy_{false};
     fasticc::RestoreExecutionService restoreExecutionService_{};
     fasticc::RestoreArtifactCache restoreArtifactCache_{};
@@ -73552,6 +74128,31 @@ private:
     std::atomic<DWORD> controlledRestoreDelayMs_{0u};
     std::atomic_bool controlledRestorePostFailure_{false};
     std::atomic_bool controlledRestoreExecutionFailure_{false};
+    enum class DeletePhotoTerminalStage : std::uint8_t {
+        None = 0u,
+        PreflightOrBeforeCommit = 1u,
+        CommitAttemptedOrUncertain = 2u
+    };
+    std::mutex deletePhotoFallbackMutex_;
+    std::optional<DeletedAssetUndoRecord> deletePhotoFallbackUndoRecord_;
+    std::vector<std::wstring> deletePhotoFallbackRecycledPaths_;
+    std::uint64_t deletePhotoFallbackGeneration_ = 0u;
+    bool deletePhotoFallbackDeletingCurrent_ = false;
+    std::atomic<std::uint64_t> deletePhotoTerminalFailure_{0u};
+    std::atomic<std::uint8_t> deletePhotoTerminalStage_{0u};
+
+    std::mutex deletedAssetUndoFallbackMutex_;
+    std::optional<DeletedAssetUndoRecord> deletedAssetUndoFallbackRecord_;
+    std::uint64_t deletedAssetUndoFallbackGeneration_ = 0u;
+    bool deletedAssetUndoFallbackAttemptedRestore_ = false;
+    std::atomic<std::uint64_t> deletedAssetUndoTerminalFailure_{0u};
+
+    std::atomic_bool controlledFailN09Post_{false};
+    std::atomic_bool controlledFailN09Admission_{false};
+    std::atomic_bool controlledFailDeletePhotoAdmission_{false};
+    std::atomic_bool controlledThrowDeletePhotoPreflight_{false};
+    std::atomic_bool controlledFailDeletedAssetUndoAdmission_{false};
+    std::atomic_bool controlledThrowDeletedAssetUndoBeforeRestore_{false};
     std::atomic_bool controlledPrefetchAliasPause_{false};
     std::atomic_bool controlledPrefetchAliasPaused_{false};
     std::function<HRESULT(int&, BOOL&)> controlledSaveWritePrompt_;

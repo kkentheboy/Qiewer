@@ -158,6 +158,7 @@ public:
     }
     void ReapFinishedRecipePreviewWorkers();
     void CancelRecipePreviewSynchronousIo();
+    void DuplicateRecipePreviewWorkerHandles(std::vector<void*>& out);
     void JoinRecipePreviewWorkers();
 
     void SetWindowAlive(bool alive);
