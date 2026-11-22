@@ -35,7 +35,8 @@ enum class ThumbnailSortMode : std::uint8_t {
     Explorer = 0, NameAscending, NameDescending, CreatedDescending, CreatedAscending,
     ModifiedDescending, ModifiedAscending, SizeDescending, SizeAscending,
     PixelCountDescending, PixelCountAscending, WidthDescending, WidthAscending,
-    HeightDescending, HeightAscending, ExtensionAscending, ExtensionDescending
+    HeightDescending, HeightAscending, ExtensionAscending, ExtensionDescending,
+    AspectRatioDescending, AspectRatioAscending
 };
 
 enum class ThumbnailOrientationFilter : std::uint8_t { Any = 0, Landscape, Portrait, Square };
@@ -48,9 +49,23 @@ enum class FolderEnumerationState : std::uint8_t {
     IdentityVerified
 };
 
+enum ThumbnailTypeFilterMask : std::uint32_t {
+    kThumbnailTypeMaskNone = 0u,
+    kThumbnailTypeMaskJpg  = 1u << 0,
+    kThumbnailTypeMaskPng  = 1u << 1,
+    kThumbnailTypeMaskWebp = 1u << 2,
+    kThumbnailTypeMaskGif  = 1u << 3,
+    kThumbnailTypeMaskTiff = 1u << 4,
+    kThumbnailTypeMaskPsd  = 1u << 5,
+    kThumbnailTypeMaskRaw  = 1u << 6,
+    kThumbnailTypeMaskHdr  = 1u << 7,
+    kThumbnailTypeMaskVec  = 1u << 8,
+};
+
 struct ThumbnailFilterState {
     std::wstring filenameQuery;
     std::wstring extension;
+    std::uint32_t typeMask = 0u;
     int createdWithinDays = 0;
     int modifiedWithinDays = 0;
     std::uint64_t minimumBytes = 0u;
@@ -66,7 +81,7 @@ struct ThumbnailFilterState {
     bool similarityEnabled = false;
 
     bool Active() const noexcept {
-        return !filenameQuery.empty() || !extension.empty() || createdWithinDays > 0 || modifiedWithinDays > 0 ||
+        return !filenameQuery.empty() || !extension.empty() || typeMask != 0u || createdWithinDays > 0 || modifiedWithinDays > 0 ||
             minimumBytes || maximumBytes || minimumWidth || maximumWidth || minimumHeight || maximumHeight ||
             minimumPixels || maximumPixels || orientation != ThumbnailOrientationFilter::Any || aspectClass != 0;
     }
@@ -79,6 +94,7 @@ struct ThumbnailFileMetadata {
     std::uint32_t width = 0u;
     std::uint32_t height = 0u;
     bool dimensionsKnown = false;
+    bool dimensionsProbed = false;
 };
 
 struct ThumbnailSimilaritySignature {
@@ -440,6 +456,8 @@ public:
     const ThumbnailFilterState& ThumbnailFilter() const noexcept { return thumbnailFilter_; }
     ThumbnailSortMode ThumbnailSort() const noexcept { return thumbnailSort_; }
     void SetThumbnailSort(ThumbnailSortMode value) noexcept { thumbnailSort_ = value; }
+    const std::wstring& ThumbnailSimilarityReferencePath() const noexcept { return thumbnailSimilarityReferencePath_; }
+    void SetThumbnailSimilarityReferencePath(std::wstring path) { thumbnailSimilarityReferencePath_ = std::move(path); }
     void ClearThumbnailFilter() {
         // Search and similarity are top-level controls, not members of the Filter
         // pop-up. "清除全部筛选" must not silently clear either of them.
@@ -461,7 +479,7 @@ public:
     void UpdateThumbnailDimensions(const std::wstring& path, std::uint32_t width, std::uint32_t height) {
         if (path.empty() || width == 0u || height == 0u) return;
         auto& metadata = thumbnailMetadata_[KeyForPath(path)];
-        metadata.width = width; metadata.height = height; metadata.dimensionsKnown = true;
+        metadata.width = width; metadata.height = height; metadata.dimensionsKnown = true; metadata.dimensionsProbed = true;
     }
 
     // Similarity workers consume only already-decoded thumbnail/proxy pixels. They never
@@ -1374,6 +1392,7 @@ private:
     std::uint64_t thumbnailVisitSession_ = 1u;
     ThumbnailFilterState thumbnailFilter_{};
     ThumbnailSortMode thumbnailSort_ = ThumbnailSortMode::Explorer;
+    std::wstring thumbnailSimilarityReferencePath_;
     std::unordered_map<LogicalPathKey,ThumbnailFileMetadata> thumbnailMetadata_;
 
     mutable std::mutex similarityMutex_;

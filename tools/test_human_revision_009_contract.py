@@ -64,10 +64,10 @@ require('customFilterApplyButton' in MAIN and 'L"应用"' in MAIN,
 require('D2D1_RECT_F sortAscendingButton{};' in MAIN and 'D2D1_RECT_F sortDescendingButton{};' in MAIN and
         'SetThumbnailSortDirection(bool descending)' in MAIN,
         'sort direction must be split into two external top-chrome controls')
-require('ExtensionDescending' in FOLDER and 'std::clamp(settings_.thumbnailSortMode, 0, 16)' in MAIN,
-        'file-type sorting must support both directions and persist the new enum range')
-require('ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 16)' in PERSIST,
-        'sort persistence must accept the new descending extension mode')
+require('ExtensionDescending' in FOLDER and 'AspectRatioAscending' in FOLDER and 'std::clamp(settings_.thumbnailSortMode, 0, 18)' in MAIN,
+        'file-type and aspect-ratio sorting must support both directions and persist the new enum range')
+require('ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 18)' in PERSIST,
+        'sort persistence must accept the new descending extension and aspect-ratio modes')
 sort_panel = block(MAIN, 'void DrawThumbnailSortPanel(', 'bool HandleThumbnailSortPanelClick(')
 require('L"↑"' not in sort_panel and 'L"↓"' not in sort_panel,
         'sort popup rows must no longer carry per-row direction arrows')

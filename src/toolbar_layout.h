@@ -134,6 +134,7 @@ enum class EditorCardId : unsigned char {
     AnnotationTool = 12,
     RedactionStyle = 13,
     BrushSize = 14,
+    CropFlip = 15,
 };
 
 enum class EditorInspectorActionId : unsigned char {
@@ -164,6 +165,8 @@ enum class EditorInspectorActionId : unsigned char {
     AnnotationFill = 24,
     AnnotationBrushSize = 25,
     AnnotationDeleteLast = 26,
+    CropFlipHorizontal = 27,
+    CropFlipVertical = 28,
 };
 
 struct EditorInspectorLayoutInput {

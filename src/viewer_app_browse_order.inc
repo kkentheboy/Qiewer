@@ -984,6 +984,94 @@
         return explorerOrderPending_;
     }
 
+    bool NormalBrowseThumbnailOrderProjectionActive() const noexcept {
+        if (workspaceMode_ != WorkspaceMode::Normal || files_.empty() ||
+            normalThumbnailRecursiveSearchActive_) {
+            return false;
+        }
+        const auto& filter = folderBrowse_.ThumbnailFilter();
+        const bool hasFilterOrSimilarity = filter.Active() || filter.similarityEnabled;
+        const bool hasCustomSort = folderBrowse_.ThumbnailSort() != fasticc::ThumbnailSortMode::Explorer;
+        if (!hasFilterOrSimilarity && !hasCustomSort) return false;
+        const std::wstring thumbDir = ThumbnailCommittedDirectory();
+        return thumbDir.empty() || SamePath(thumbDir, ActiveBrowseDirectoryPath());
+    }
+
+    std::optional<std::size_t> ResolveThumbnailProjectedBrowseStep(
+        std::size_t baseFileIndex, int direction, std::uint64_t stepCount = 1u, bool allowWrap = true) const {
+        if (!NormalBrowseThumbnailOrderProjectionActive() || direction == 0 || stepCount == 0u ||
+            baseFileIndex >= files_.size()) {
+            return std::nullopt;
+        }
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        const auto& candidates = NormalThumbnailBrowserCandidateIndices();
+        if (candidates.empty()) return std::nullopt;
+
+        const bool sameVector = (&sourceFiles == &files_);
+        std::unordered_map<LogicalPathKey, std::size_t> fallbackMap;
+        const auto resolveFileIndex = [&](std::size_t srcIdx) -> std::optional<std::size_t> {
+            if (sameVector) {
+                return srcIdx < files_.size() ? std::optional<std::size_t>(srcIdx) : std::nullopt;
+            }
+            if (srcIdx >= sourceFiles.size()) return std::nullopt;
+            const auto key = LogicalCacheKey(sourceFiles[srcIdx]);
+            if (const auto found = folderBrowse_.FindNavigationIndex(key)) {
+                if (*found < files_.size() && LogicalCacheKey(files_[*found]) == key) return found;
+            }
+            if (fallbackMap.empty()) {
+                fallbackMap.reserve(files_.size());
+                for (std::size_t i = 0u; i < files_.size(); ++i) {
+                    fallbackMap.emplace(LogicalCacheKey(files_[i]), i);
+                }
+            }
+            const auto it = fallbackMap.find(key);
+            return it == fallbackMap.end() ? std::nullopt : std::optional<std::size_t>(it->second);
+        };
+
+        const bool groupActive = RawJpegGroupNavigationActive();
+        const auto baseOther = groupActive ? folderBrowse_.OtherMember(baseFileIndex) : std::nullopt;
+
+        std::vector<std::size_t> sequence;
+        sequence.reserve(candidates.size());
+        std::optional<std::size_t> currentPos;
+        for (const std::size_t srcIdx : candidates) {
+            const auto resolved = resolveFileIndex(srcIdx);
+            if (!resolved || *resolved >= files_.size()) continue;
+            const std::size_t idx = *resolved;
+            const bool isCurrent = (idx == baseFileIndex) || (baseOther && idx == *baseOther);
+            if (groupActive && !isCurrent && !IsRawJpegGroupRepresentative(idx)) continue;
+            if (isCurrent && !currentPos) {
+                currentPos = sequence.size();
+                sequence.push_back(baseFileIndex);
+            } else if (!isCurrent) {
+                sequence.push_back(idx);
+            }
+        }
+        if (sequence.empty()) return std::nullopt;
+        if (!currentPos) {
+            return direction > 0 ? sequence.front() : sequence.back();
+        }
+        if (sequence.size() == 1u) {
+            return baseFileIndex;
+        }
+
+        const std::size_t count = sequence.size();
+        if (!allowWrap) {
+            if (direction > 0) {
+                if (*currentPos + stepCount >= count) return std::nullopt;
+                return sequence[*currentPos + static_cast<std::size_t>(stepCount)];
+            } else {
+                if (*currentPos < stepCount) return std::nullopt;
+                return sequence[*currentPos - static_cast<std::size_t>(stepCount)];
+            }
+        }
+        const std::size_t offset = static_cast<std::size_t>(stepCount % count);
+        const std::size_t nextPos = direction > 0
+            ? (*currentPos + offset) % count
+            : (*currentPos + count - offset) % count;
+        return sequence[nextPos];
+    }
+
     void ProcessPendingNavigationIntent() {
         if (ShouldDeferGroupedNavigation()) {
             return;
@@ -1012,6 +1100,11 @@
             ? static_cast<std::uint64_t>(-(stepDelta + 1)) + 1u
             : static_cast<std::uint64_t>(stepDelta);
         while (stepsRemaining > 0u) {
+            if (const auto projected = ResolveThumbnailProjectedBrowseStep(target, replayDirection, stepsRemaining, true)) {
+                target = *projected;
+                stepsRemaining = 0u;
+                break;
+            }
             if (groupNavigationActive) {
                 if (const auto groupedTarget = RawJpegGroupNeighbour(target, replayDirection)) {
                     target = *groupedTarget;

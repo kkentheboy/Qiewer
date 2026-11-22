@@ -346,17 +346,34 @@ void TestEditorInspectorGeometryAndStableIds() {
 
     input.tool = fasticc::EditTool::CropTransform;
     const auto crop = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(crop.cards.size() == 2u);
+    CHECK(crop.cards.size() == 3u);
     CHECK(crop.cards[0].id == fasticc::EditorCardId::CropAspect);
     CHECK(crop.cards[1].id == fasticc::EditorCardId::CropDimensions);
+    CHECK(crop.cards[2].id == fasticc::EditorCardId::CropFlip);
+    CHECK(crop.cards[2].canReset);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspect) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropWidth) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspectLock) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropHeight) != nullptr);
+    const auto* cropFlipH = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropFlipHorizontal);
+    const auto* cropFlipV = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropFlipVertical);
+    CHECK(cropFlipH != nullptr && cropFlipH->visible && cropFlipH->cardId == fasticc::EditorCardId::CropFlip);
+    CHECK(cropFlipV != nullptr && cropFlipV->visible && cropFlipV->cardId == fasticc::EditorCardId::CropFlip);
+    if (cropFlipH && cropFlipV) {
+        CHECK(NearlyEqual(cropFlipH->bounds.top, cropFlipV->bounds.top));
+        CHECK(cropFlipH->bounds.right < cropFlipV->bounds.left);
+    }
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm)->visible);
+    // Constant right scrollbar gutter reservation: non-overflowing tools keep
+    // the exact same card right boundary (viewport.right - 20 DIP) as overflowing
+    // tools so scrollbars never trigger horizontal reflow.
+    CHECK(NearlyEqual(crop.maximumScrollOffsetPx, 0.0f));
+    CHECK(NearlyEqual(crop.content.right, crop.viewport.right - 20.0f));
+    CHECK(NearlyEqual(color.content.right, color.viewport.right - 20.0f));
+    CHECK(NearlyEqual(crop.content.right, color.content.right));
 
     input.tool = fasticc::EditTool::Mask;
     const auto mask = fasticc::BuildEditorInspectorLayout(input);

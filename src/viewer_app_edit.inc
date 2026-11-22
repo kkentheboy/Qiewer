@@ -420,6 +420,8 @@
             case EditorInspectorActionId::CropWidth: return cropPixelWidthEdit_;
             case EditorInspectorActionId::CropAspectLock: return cropAspectLockButton_;
             case EditorInspectorActionId::CropHeight: return cropPixelHeightEdit_;
+            case EditorInspectorActionId::CropFlipHorizontal: return editorCropFlipHorizontalButton_;
+            case EditorInspectorActionId::CropFlipVertical: return editorCropFlipVerticalButton_;
             case EditorInspectorActionId::CropReset: return editorCropResetButton_;
             case EditorInspectorActionId::CropCancel: return editorCropCancelButton_;
             case EditorInspectorActionId::CropConfirm: return editorCropConfirmButton_;
@@ -505,6 +507,20 @@
                     cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
                     UpdateCropDimensionsDisplay();
                     InvalidateImageViewport();
+                }
+                break;
+            case EditorCardId::CropFlip:
+                if (state.crop.flipHorizontal || state.crop.flipVertical) {
+                    const bool hadFlipH = state.crop.flipHorizontal;
+                    const bool hadFlipV = state.crop.flipVertical;
+                    state.crop.flipHorizontal = false;
+                    state.crop.flipVertical = false;
+                    if (hadFlipH) MirrorPendingCropSelection(true);
+                    if (hadFlipV) MirrorPendingCropSelection(false);
+                    if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                        preservePendingCropOverlayOnce_ = true;
+                    }
+                    session.Checkpoint(L"重置画面翻转");
                 }
                 break;
             case EditorCardId::MaskSampling:
@@ -609,11 +625,13 @@
             auto& widget = editorParameterWidgets_[i];
             if (widget.value) continue;
             const auto kind = static_cast<EditorParameterKind>(i);
-            widget.value = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | WS_BORDER |
+            widget.value = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP |
                 ES_RIGHT | ES_AUTOHSCROLL, 0, 0, 1, 1, hwnd_,
                 reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditorParameterValueBase + i)), instance_, nullptr);
             SendMessageW(widget.value, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), FALSE);
             SendMessageW(widget.value, EM_SETLIMITTEXT, 32, 0);
+            fasticc::MakeEditControlVerticallyCentered(widget.value);
+            fasticc::EnableCenteredEditRoundedBorder(widget.value);
             SetWindowSubclass(widget.value, EditorParameterValueSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
             widget.slider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_TABSTOP |
                 TBS_HORZ | TBS_NOTICKS, 0, 0, 1, 1, hwnd_,
@@ -707,6 +725,13 @@
         if (!control) return false;
         for (const auto& widget : editorParameterWidgets_)
             if (control == widget.minimum || control == widget.maximum) return true;
+        return false;
+    }
+
+    bool IsEditorParameterValueEdit(HWND control) const noexcept {
+        if (!control) return false;
+        for (std::size_t i = 1; i < kEditorParameterCount; ++i)
+            if (control == editorParameterWidgets_[i].value) return true;
         return false;
     }
 

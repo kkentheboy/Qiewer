@@ -73,6 +73,7 @@
             return;
         }
         SafeRelease(imageInfoTextFormat_);
+        SafeRelease(timelineEllipsisSign_);
         SafeRelease(timelineTextFormat_);
         SafeRelease(editorInspectorTitleFormat_);
         SafeRelease(editorInspectorHintFormat_);
@@ -89,6 +90,8 @@
                 &timelineTextFormat_)) && timelineTextFormat_) {
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            timelineTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            dwriteFactory_->CreateEllipsisTrimmingSign(timelineTextFormat_, &timelineEllipsisSign_);
         }
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
                 L"Microsoft YaHei UI",
@@ -110,6 +113,13 @@
                 *format) {
                 (*format)->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
                 (*format)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                (*format)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                IDWriteInlineObject* ellipsis = nullptr;
+                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(*format, &ellipsis)) && ellipsis) {
+                    const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+                    (*format)->SetTrimming(&trimming, ellipsis);
+                    SafeRelease(ellipsis);
+                }
             }
         };
         createInspectorFormat(15.0f, &editorInspectorTitleFormat_);

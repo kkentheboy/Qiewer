@@ -1154,6 +1154,140 @@
         check(ThumbnailMetadataPassesFilter((root / L"sample.jfif").wstring()) &&
             !ThumbnailMetadataPassesFilter((root / L"sample.png").wstring()),
             L"thumbnail JPG filter accepts JFIF via the shared JPEG family");
+
+        // Thumbnail sizing presets, adaptive width fill, Ctrl+wheel zoom + scroll anchor preservation.
+        {
+            normal();
+            const D2D1_RECT_F wideSide = D2D1::RectF(0.0f, 0.0f, UiF(1280.0f), UiF(720.0f));
+            ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Small), 0);
+            const auto smallLayout = BuildNormalThumbnailBrowserLayout(wideSide, 80u);
+            ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Medium), 0);
+            const auto medLayout = BuildNormalThumbnailBrowserLayout(wideSide, 80u);
+            ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Large), 0);
+            const auto largeLayout = BuildNormalThumbnailBrowserLayout(wideSide, 80u);
+            check(largeLayout.cell > medLayout.cell && medLayout.cell > smallLayout.cell,
+                L"thumbnail size presets strictly increase cell width Small < Medium < Large");
+            const float wideAvailW = largeLayout.content.right - largeLayout.content.left;
+            const float wideSpan = largeLayout.columns * largeLayout.cell +
+                std::max(0, largeLayout.columns - 1) * largeLayout.gap;
+            check(std::fabs(wideSpan - wideAvailW) <= UiF(2.0f),
+                L"adaptive thumbnail grid fills available width without trailing gap");
+            check(std::fabs(largeLayout.cellHeight - (largeLayout.cell + ThumbnailCardFilenameBandHeight(largeLayout.cell))) <= UiF(1.0f),
+                L"large thumbnail card height uses fixed filename band without bottom whitespace");
+
+            // Ctrl+wheel zoom and scrollRow anchor preservation
+            ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Small), 0);
+            normalThumbnailBrowserState_.scrollRow = 2;
+            const auto beforeWheel = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), 80u);
+            const std::size_t expectedAnchor = beforeWheel.firstItem;
+            const D2D1_RECT_F gridRect = NormalThumbnailBrowserGridRect();
+            const int wheelX = static_cast<int>((gridRect.left + gridRect.right) * 0.5f);
+            const int wheelY = static_cast<int>((gridRect.top + gridRect.bottom) * 0.5f);
+            const int prevCustomDip = settings_.thumbnailCustomCellDip;
+            check(HandleNormalThumbnailBrowserWheel(wheelX, wheelY, WHEEL_DELTA, true) &&
+                settings_.thumbnailCustomCellDip > prevCustomDip,
+                L"Ctrl+wheel increases thumbnail custom cell width");
+            const auto afterWheel = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), 80u);
+            check(expectedAnchor == 0u || afterWheel.firstItem <= expectedAnchor + static_cast<std::size_t>(afterWheel.columns),
+                L"thumbnail size change preserves scroll anchor neighborhood");
+            ApplyThumbnailSizeChange(static_cast<int>(ThumbnailSizePreset::Medium), 0);
+        }
+
+        // Multi-select type filter, reset, custom expression Enter/clear/units, dimension probe backfill,
+        // aspect-ratio sort, sort panel auto-toggle/close, browse projection and similarity reference.
+        {
+            normal();
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+            ApplyThumbnailFilterCommand(ThumbnailFilterTypeJpg);
+            ApplyThumbnailFilterCommand(ThumbnailFilterTypePng);
+            check(ThumbnailMetadataPassesFilter((root / L"one.jpg").wstring()) &&
+                ThumbnailMetadataPassesFilter((root / L"two.png").wstring()) &&
+                !ThumbnailMetadataPassesFilter((root / L"three.webp").wstring()),
+                L"multi-select type filter accepts JPG+PNG and rejects WEBP");
+            ApplyThumbnailFilterCommand(ThumbnailFilterTypeJpg);
+            check(!ThumbnailMetadataPassesFilter((root / L"one.jpg").wstring()) &&
+                ThumbnailMetadataPassesFilter((root / L"two.png").wstring()),
+                L"toggling an active type chip removes only that type bit");
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+            check(ThumbnailActiveFilterCount() == 0 && folderBrowse_.ThumbnailFilter().typeMask == 0u,
+                L"filter reset clears multi-select type mask");
+
+            check(ApplyThumbnailCustomFilterExpression(L"大小>=1M 类型=jpg,gif 方向=横"),
+                L"custom filter parses shorthand units, comma-separated types and orientation");
+            check(folderBrowse_.ThumbnailFilter().minimumBytes == 1024ull * 1024ull &&
+                (folderBrowse_.ThumbnailFilter().typeMask & fasticc::kThumbnailTypeMaskJpg) != 0u &&
+                (folderBrowse_.ThumbnailFilter().typeMask & fasticc::kThumbnailTypeMaskGif) != 0u &&
+                folderBrowse_.ThumbnailFilter().orientation == fasticc::ThumbnailOrientationFilter::Landscape,
+                L"custom filter populates bytes, typeMask and orientation accurately");
+            EnsureThumbnailCustomFilterEdit();
+            if (thumbnailCustomFilterEdit_) {
+                SetWindowTextW(thumbnailCustomFilterEdit_, L"宽>=2000");
+                SendMessageW(thumbnailCustomFilterEdit_, WM_KEYDOWN, VK_RETURN, 0);
+                check(folderBrowse_.ThumbnailFilter().minimumWidth == 2000u,
+                    L"Enter in custom filter edit applies expression immediately");
+                SetWindowTextW(thumbnailCustomFilterEdit_, L"");
+                ApplyThumbnailCustomFilterFromControl();
+                check(ThumbnailActiveFilterCount() == 0 && thumbnailCustomFilterExpression_.empty(),
+                    L"applying empty custom filter clears active filters");
+            }
+
+            // Dimension probe backfill and dimensionsProbed filtering
+            const std::wstring widePath = (root / L"wide.jpg").wstring();
+            const std::wstring tallPath = (root / L"tall.png").wstring();
+            const std::wstring brokenPath = (root / L"broken.png").wstring();
+            files_ = {widePath, tallPath, brokenPath};
+            currentIndex_ = 0u;
+            normalThumbnailBrowseOverrideActive_ = false;
+            normalThumbnailBrowseCommittedDirectory_ = root.wstring();
+            RebuildNavigationIndex();
+            folderBrowse_.UpsertThumbnailMetadata(widePath, {});
+            folderBrowse_.UpsertThumbnailMetadata(tallPath, {});
+            folderBrowse_.UpsertThumbnailMetadata(brokenPath, {});
+            folderBrowse_.ThumbnailFilter().minimumWidth = 1000u;
+            check(ThumbnailMetadataPassesFilter(brokenPath), L"unprobed entry stays provisional");
+            auto* probeBatch = new ThumbnailDimensionProbeAsyncResult();
+            probeBatch->generation = thumbnailDimensionProbeGeneration_.load(std::memory_order_acquire);
+            probeBatch->entries.push_back({widePath, 3000u, 1000u, true});
+            probeBatch->entries.push_back({tallPath, 1200u, 2400u, true});
+            probeBatch->entries.push_back({brokenPath, 0u, 0u, false});
+            thumbnailDimensionProbeInFlight_ = true;
+            HandleThumbnailDimensionProbeBatchReady(probeBatch);
+            check(ThumbnailMetadataPassesFilter(widePath) && ThumbnailMetadataPassesFilter(tallPath) &&
+                !ThumbnailMetadataPassesFilter(brokenPath),
+                L"dimension probe backfill commits real sizes and filters probed-invalid entries");
+
+            // Aspect ratio sort + browse projection into normal Left/Right navigation
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+            SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::AspectRatioDescending);
+            const auto& sortedAsc = NormalThumbnailBrowserCandidateIndices();
+            check(sortedAsc.size() >= 2u && sortedAsc[0] == 0u && sortedAsc[1] == 1u,
+                L"aspect ratio descending ranks wider image first");
+            SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::AspectRatioAscending);
+            const auto& sortedRev = NormalThumbnailBrowserCandidateIndices();
+            check(sortedRev.size() >= 3u && sortedRev.back() == 0u,
+                L"aspect ratio ascending ranks widest image last");
+            const auto projectedNext = ResolveThumbnailProjectedBrowseStep(1u, 1, 1u, true);
+            check(projectedNext && *projectedNext == 0u,
+                L"normal browse navigation projects active thumbnail sort order");
+
+            // Sort panel active click toggles direction and closes popup
+            normalThumbnailSortExpanded_ = true;
+            const auto sortChrome = BuildNormalThumbnailBrowserChromeLayout();
+            const float pad = UiF(9), rowH = UiF(26);
+            const int aspectRowX = static_cast<int>((sortChrome.popupPanel.left + sortChrome.popupPanel.right) * 0.5f);
+            const int aspectRowY = static_cast<int>(sortChrome.popupPanel.top + pad + 8.5f * rowH);
+            check(HandleThumbnailSortPanelClick(sortChrome, aspectRowX, aspectRowY) &&
+                !normalThumbnailSortExpanded_ &&
+                folderBrowse_.ThumbnailSort() == fasticc::ThumbnailSortMode::AspectRatioDescending,
+                L"clicking active sort criterion flips direction and closes sort menu");
+
+            // Custom similarity reference path
+            folderBrowse_.SetThumbnailSimilarityReferencePath(tallPath);
+            check(SamePath(EffectiveThumbnailSimilarityReferencePath(), tallPath),
+                L"custom similarity reference overrides current viewed path");
+            folderBrowse_.SetThumbnailSimilarityReferencePath({});
+            SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::Explorer);
+        }
         // Exercise the production rail hit-test and pointer teardown with a
         // multi-page descriptor. No backend is installed: this is an input
         // lifecycle test, not PDF rendering or visual acceptance.

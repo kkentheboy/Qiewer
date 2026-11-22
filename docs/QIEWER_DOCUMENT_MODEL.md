@@ -270,8 +270,11 @@ checkpoint on release, including capture loss. Widgets project Session values
 after Undo/Redo and remain subject to existing busy/save/exit mutation admission.
 The upper Inspector and lower History retain their independent ViewerApp scroll
 offsets and use native scrollbar controls only as input/presentation projections.
-Overflow reserves a 20-DIP right gutter before laying out cards, fields and history
-rows. The Inspector range uses the actual viewport remaining above History and
+Both panes always reserve the 20-DIP right scrollbar gutter from initial layout
+(cards and history list right edge anchored at `viewportRight - 20 DIP`, leaving a
+4-DIP gap before the 12-DIP scrollbar slot `[viewportRight - 16 DIP, viewportRight - 4 DIP]`)
+so appearing or disappearing scrollbars never cause horizontal reflow.
+The Inspector range uses the actual viewport remaining above History and
 the same content clamp as EditorShellLayout; all tool heights include actual card
 headers, rows, gaps, actions and expanded sliders. Divider movement and History
 collapse recompute both ranges; scrolling never changes Session history.
@@ -308,9 +311,11 @@ without changing its draft cannot write a rounded display value back to the Sess
 Session-backed whole-image quarter turns use `CropTransformState::quarterTurns`
 (normalized to 0–3) and the existing Rotate90 recipe, independently of the crop's
 fine `rotationDegrees` correction. A turn remaps normalized crop bounds and swaps
-the horizontal/vertical flip axes. While the Crop tool is open, its preview may
-hide the pending crop and fine-angle correction, but it still presents accepted
-whole-image turns; confirming the crop preserves those turns. The rotation visual
+the horizontal/vertical flip axes. While the Crop tool is open, its preview hides only the pending crop and
+fine-angle correction while presenting accepted whole-image quarter turns and
+horizontal/vertical flips live; toggling flip in the Crop tool mirrors any
+pending crop selection across the flip axis, and confirming the crop maps that
+selection back so the committed output matches the live preview. The rotation visual
 starts only after an accepted preview for the current source.
 The image interpolates from its retained browse rectangle to editor Fit
 with cubic ease-out over 280 ms; native children honor the host animation setting.
