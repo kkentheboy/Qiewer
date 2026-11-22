@@ -281,7 +281,10 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(EditTool to
                 ActionRow(Shape::Full, {Action::CropAspect})}},
             {EditorCardId::CropDimensions, L"目标尺寸 (像素)", true, {
                 ActionRow(Shape::CropDimensions,
-                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight})}}};
+                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight})}},
+            {EditorCardId::CropFlip, L"画面翻转", true, {
+                ActionRow(Shape::TwoColumns,
+                    {Action::CropFlipHorizontal, Action::CropFlipVertical})}}};
         auto& mask = result[3];
         mask = {
             {EditorCardId::MaskSampling, L"取样设置", true, {
@@ -491,10 +494,11 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
         layout.scrollbar = ToolbarRectF{scrollbarLeft, scrollbarTop, scrollbarRight, scrollbarBottom};
     }
 
-    float contentRight = horizontal.second;
-    if (layout.maximumScrollOffsetPx > 0.0f)
-        contentRight = std::max(horizontal.first,
-            contentRight - Scale(kInspectorScrollbarReserveDip, uiScale));
+    // Always reserve the 20-DIP right scrollbar slot from initial layout so
+    // cards stay anchored at [viewportLeft + 14, viewportRight - 20] and never
+    // reflow horizontally when a scrollbar appears in [right - 16, right - 4].
+    const float contentRight = std::max(
+        horizontal.first, viewportRight - Scale(kInspectorScrollbarReserveDip, uiScale));
     layout.content = ToolbarRectF{
         horizontal.first,
         vertical.first - layout.scrollOffsetPx,

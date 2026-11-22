@@ -1,12 +1,17 @@
 #pragma once
 
+#include "editor_shell_theme.h"
+
 #include <windows.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <cstdint>
 
 namespace fasticc {
 
 constexpr UINT_PTR kCenteredEditSubclassId = 0x45444954; // 'EDIT'
+constexpr DWORD_PTR kCenteredEditRoundedFrameFlag = 0x10000u;
+constexpr wchar_t kCenteredEditBaseColorProp[] = L"QiewerCenteredEditBaseColor";
 
 inline int CenteredEditFrameThicknessPx(UINT dpi, bool focused, int focusedFrameDip = 1) noexcept {
     if (!focused || focusedFrameDip <= 1) return 1;
@@ -20,19 +25,34 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
     WPARAM wParam,
     LPARAM lParam,
     UINT_PTR uIdSubclass,
-    DWORD_PTR drawFrame) {
+    DWORD_PTR refData) {
+    const bool roundedFrame = (refData & kCenteredEditRoundedFrameFlag) != 0u;
+    const DWORD_PTR drawFrame = roundedFrame ? 0u : refData;
     switch (message) {
         case WM_NCCALCSIZE: {
-            if (wParam || drawFrame) {
+            if (wParam || drawFrame || roundedFrame) {
                 RECT& client = wParam ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]
                     : *reinterpret_cast<RECT*>(lParam);
                 const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
                 const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                const bool hasNativeBorder = !drawFrame && (style & WS_BORDER) != 0 &&
+                const bool hasNativeBorder = !drawFrame && !roundedFrame && (style & WS_BORDER) != 0 &&
                     (exStyle & WS_EX_CLIENTEDGE) == 0;
                 const LRESULT nativeResult = hasNativeBorder
                     ? DefSubclassProc(hwnd, message, wParam, lParam) : 0;
-                if (drawFrame) {
+                if (roundedFrame) {
+                    const UINT dpi = GetDpiForWindow(hwnd);
+                    const int effectiveDpi = dpi > 0u ? static_cast<int>(dpi) : 96;
+                    const int insetX = std::max(3, MulDiv(5, effectiveDpi, 96));
+                    const int insetY = std::max(1, MulDiv(2, effectiveDpi, 96));
+                    if (client.right - client.left > insetX * 2) {
+                        client.left += insetX;
+                        client.right -= insetX;
+                    }
+                    if (client.bottom - client.top > insetY * 2) {
+                        client.top += insetY;
+                        client.bottom -= insetY;
+                    }
+                } else if (drawFrame) {
                     const int frameDip = std::max(2, static_cast<int>(drawFrame));
                     const UINT dpi = GetDpiForWindow(hwnd);
                     const int inset = std::max(1, MulDiv(frameDip, static_cast<int>(dpi > 0u ? dpi : 96u), 96));
@@ -68,8 +88,9 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
             const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
             if ((exStyle & WS_EX_CLIENTEDGE) != 0)
                 return DefSubclassProc(hwnd, message, wParam, lParam);
-            const bool hasNativeBorder = (style & WS_BORDER) != 0;
-            const LRESULT nativeResult = drawFrame ? 0 : DefSubclassProc(hwnd, message, wParam, lParam);
+            const bool hasNativeBorder = !roundedFrame && (style & WS_BORDER) != 0;
+            const LRESULT nativeResult = (drawFrame || roundedFrame)
+                ? 0 : DefSubclassProc(hwnd, message, wParam, lParam);
 
             RECT windowRect{};
             RECT clientRect{};
@@ -91,6 +112,32 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
 
             HDC dc = GetWindowDC(hwnd);
             if (!dc) return nativeResult;
+
+            if (roundedFrame) {
+                ExcludeClipRect(dc, clientLeft, clientTop, clientRight, clientBottom);
+                const UINT dpi = GetDpiForWindow(hwnd);
+                const float scale = static_cast<float>(dpi > 0u ? dpi : 96u) / 96.0f;
+                const bool focused = GetFocus() == hwnd;
+                const HANDLE rawBase = GetPropW(hwnd, kCenteredEditBaseColorProp);
+                const COLORREF baseColor = rawBase
+                    ? static_cast<COLORREF>(reinterpret_cast<std::uintptr_t>(rawBase) & 0x00FFFFFFu)
+                    : RGB(255, 255, 255);
+                const COLORREF borderColor = focused ? RGB(181, 115, 53) : RGB(218, 222, 228);
+                const RECT bounds{0, 0, windowWidth, windowHeight};
+                qiewer::editorshell::PaintSmoothRoundRect(
+                    dc,
+                    bounds,
+                    5.0f * scale,
+                    baseColor,
+                    true,
+                    RGB(255, 255, 255),
+                    true,
+                    borderColor,
+                    std::max(1.0f, 1.0f * scale));
+                ReleaseDC(hwnd, dc);
+                return 0;
+            }
+
             HWND parent = GetParent(hwnd);
             HBRUSH brush = nullptr;
             if (parent) {
@@ -182,13 +229,14 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
         }
         case WM_SETFOCUS:
         case WM_KILLFOCUS:
-            if (drawFrame) {
+            if (drawFrame || roundedFrame) {
                 const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
                 RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
                 return result;
             }
             break;
         case WM_NCDESTROY:
+            RemovePropW(hwnd, kCenteredEditBaseColorProp);
             RemoveWindowSubclass(hwnd, CenteredEditSubclassProc, uIdSubclass);
             break;
     }
@@ -201,7 +249,35 @@ inline int GetCenteredEditFocusedFrameDip(HWND hwnd) noexcept {
     if (!GetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId, &refData)) {
         return 0;
     }
+    if ((refData & kCenteredEditRoundedFrameFlag) != 0u) return 1;
     return static_cast<int>(refData);
+}
+
+inline bool SetCenteredEditRoundedBorderBaseColor(HWND hwnd, COLORREF baseColor) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    const auto tagged = static_cast<std::uintptr_t>(baseColor & 0x00FFFFFFu) |
+        static_cast<std::uintptr_t>(0x01000000u);
+    return SetPropW(hwnd, kCenteredEditBaseColorProp, reinterpret_cast<HANDLE>(tagged)) != FALSE;
+}
+
+inline bool EnableCenteredEditRoundedBorder(
+    HWND hwnd,
+    COLORREF baseColor = RGB(255, 255, 255)) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if ((style & ES_MULTILINE) != 0) return false;
+    if ((style & WS_BORDER) != 0) {
+        SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_BORDER);
+    }
+    SetCenteredEditRoundedBorderBaseColor(hwnd, baseColor);
+    if (!SetWindowSubclass(hwnd, CenteredEditSubclassProc, kCenteredEditSubclassId,
+            kCenteredEditRoundedFrameFlag)) {
+        return false;
+    }
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ERASE);
+    return true;
 }
 
 inline bool MakeEditControlVerticallyCentered(

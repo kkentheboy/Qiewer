@@ -1409,5 +1409,70 @@ int main(){
         ok &= restored.Active() && restored.State().crop.quarterTurns == 0;
     }
 
+    // CropTransform live flip preview: applyCropTransform=false preserves
+    // horizontal/vertical flips while hiding the pending sub-crop, and a
+    // mirrored crop selection confirmed back to pre-flip Session space matches
+    // cropping directly on the flipped preview pixel-for-pixel.
+    {
+        DecodedImage img{};
+        img.width = 16u;
+        img.height = 12u;
+        img.sourceWidth = 16u;
+        img.sourceHeight = 12u;
+        img.srgbPixels.resize(static_cast<std::size_t>(img.width) * img.height * 4u);
+        for (std::uint32_t y = 0u; y < img.height; ++y) {
+            for (std::uint32_t x = 0u; x < img.width; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * img.width + x) * 4u;
+                img.srgbPixels[off + 0u] = static_cast<BYTE>(x * 15u);
+                img.srgbPixels[off + 1u] = static_cast<BYTE>(y * 20u);
+                img.srgbPixels[off + 2u] = static_cast<BYTE>((x + y) * 8u);
+                img.srgbPixels[off + 3u] = 255u;
+            }
+        }
+        EditSessionState st{};
+        st.crop.enabled = true;
+        st.crop.flipHorizontal = true;
+        st.crop.flipVertical = false;
+        // User selects [0.25, 0.25] -> [0.75, 0.75] with +12 deg on the
+        // horizontally flipped canvas; mapped to pre-flip Session space:
+        // left' = 1 - 0.75 = 0.25, right' = 1 - 0.25 = 0.75, rot' = -12 deg.
+        // Use asymmetric box [0.125, 0.25] -> [0.625, 0.75] on flipped canvas:
+        // pre-flip is [0.375, 0.25] -> [0.875, 0.75], rot = -12 deg.
+        st.crop.left = 0.375f;
+        st.crop.top = 0.25f;
+        st.crop.right = 0.875f;
+        st.crop.bottom = 0.75f;
+        st.crop.rotationDegrees = -12.0f;
+
+        EditSessionRenderOptions toolPreviewOpts{};
+        toolPreviewOpts.applyCropTransform = false;
+        const auto toolPreview = RenderEditSession(img, st, toolPreviewOpts);
+        ok &= toolPreview != nullptr && toolPreview->width == img.width && toolPreview->height == img.height;
+        if (toolPreview) {
+            // Top-left pixel of horizontally flipped preview must match top-right of original.
+            const std::size_t srcTopRight = static_cast<std::size_t>(img.width - 1u) * 4u;
+            ok &= toolPreview->srgbPixels[0] == img.srgbPixels[srcTopRight + 0u] &&
+                  toolPreview->srgbPixels[1] == img.srgbPixels[srcTopRight + 1u] &&
+                  toolPreview->srgbPixels[2] == img.srgbPixels[srcTopRight + 2u];
+
+            EditSessionRenderOptions committedOpts{};
+            committedOpts.applyCropTransform = true;
+            const auto committed = RenderEditSession(img, st, committedOpts);
+            EditRecipe directCrop;
+            EditOperation cropOp;
+            cropOp.kind = EditOperationKind::Crop;
+            cropOp.left = 0.125f;
+            cropOp.top = 0.25f;
+            cropOp.right = 0.625f;
+            cropOp.bottom = 0.75f;
+            cropOp.cropRotationDegrees = 12.0f;
+            directCrop.Append(cropOp);
+            const auto expected = ApplyEditRecipe(*toolPreview, directCrop);
+            ok &= committed != nullptr && expected != nullptr &&
+                  committed->width == expected->width && committed->height == expected->height &&
+                  committed->srgbPixels == expected->srgbPixels;
+        }
+    }
+
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;
 }

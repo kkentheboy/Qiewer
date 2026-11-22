@@ -5402,10 +5402,297 @@
         editorHistoryVisible_ = true;
         editorHistoryHeightDip_ = previousHistoryHeight;
 
-        // Restore the exact browse presentation held by the caller.  The test
-        // only uses in-memory Session state and never writes a source file.
+        // Live quality audit for UI/Editor optimizations 1..5 in a running Viewer window.
+        {
+            // Item 1a: DirectWrite single-line formats enforce NO_WRAP + text measurement.
+            check(timelineTextFormat_ &&
+                timelineTextFormat_->GetWordWrapping() == DWRITE_WORD_WRAPPING_NO_WRAP &&
+                editorInspectorTitleFormat_ &&
+                editorInspectorTitleFormat_->GetWordWrapping() == DWRITE_WORD_WRAPPING_NO_WRAP &&
+                editorInspectorHintFormat_ &&
+                editorInspectorHintFormat_->GetWordWrapping() == DWRITE_WORD_WRAPPING_NO_WRAP,
+                L"quality item1: single-line DWrite text formats enforce NO_WRAP");
+            check(MeasureSingleLineTextWidth(L"包括子目录") >= UiF(50.0f) &&
+                MeasureSingleLineTextWidth(L"排序 · 文件夹") >= UiF(60.0f),
+                L"quality item1: MeasureSingleLineTextWidth measures Chinese single-line widths cleanly");
+
+            // Item 2: Inspector & History reserve scrollbar gutter unconditionally (zero horizontal reflow).
+            editorHistoryVisible_ = false;
+            SelectEditTool(fasticc::EditTool::ColorAdjustment);
+            for (std::size_t i = static_cast<std::size_t>(EditorParameterKind::Exposure); i < kEditorParameterCount; ++i)
+                editorParameterWidgets_[i].expanded = true;
+            LayoutToolbarButtons();
+            const auto overflowShell = CurrentEditorShellLayout();
+            const auto overflowInspector = CurrentEditorInspectorLayout(overflowShell);
+            SelectEditTool(fasticc::EditTool::CropTransform);
+            LayoutToolbarButtons();
+            const auto nonOverflowShell = CurrentEditorShellLayout();
+            const auto nonOverflowInspector = CurrentEditorInspectorLayout(nonOverflowShell);
+            check(overflowInspector.maximumScrollOffsetPx > 0.0f &&
+                nonOverflowInspector.maximumScrollOffsetPx == 0.0f &&
+                std::fabs(overflowInspector.content.right - (overflowShell.inspectorViewport.right - UiF(kEditorScrollbarReserveDip))) < 0.01f &&
+                std::fabs(nonOverflowInspector.content.right - (nonOverflowShell.inspectorViewport.right - UiF(kEditorScrollbarReserveDip))) < 0.01f &&
+                std::fabs(overflowInspector.content.right - nonOverflowInspector.content.right) < 0.01f,
+                L"quality item2: Inspector reserves 20 DIP scrollbar gutter regardless of scroll overflow");
+            editorHistoryVisible_ = true;
+            LayoutToolbarButtons();
+            const auto histPanel = EditorHistoryPanelRect();
+            const float expectedHistRight = std::max(histPanel.left + UiF(14.0f), histPanel.right - UiF(kEditorScrollbarReserveDip));
+            check(expectedHistRight <= histPanel.right - UiF(19.5f) &&
+                EditHistoryMaximumScroll(histPanel, 1u) == 0.0f &&
+                EditHistoryMaximumScroll(histPanel, 64u) > 0.0f,
+                L"quality item2: History list reserves constant scrollbar gutter before and after overflow");
+
+            // Item 3: Crop & 20 Inspector parameter value EDIT boxes remove WS_BORDER, match lock height,
+            // center vertically, keep white interior in both WM_CTLCOLOREDIT and disabled WM_CTLCOLORSTATIC,
+            // and render smooth rounded non-black borders.
+            bool allEditsBorderlessCentered = cropPixelWidthEdit_ && cropPixelHeightEdit_ && cropAspectLockButton_;
+            std::vector<HWND> roundedEdits;
+            if (cropPixelWidthEdit_) roundedEdits.push_back(cropPixelWidthEdit_);
+            if (cropPixelHeightEdit_) roundedEdits.push_back(cropPixelHeightEdit_);
+            for (std::size_t i = 1; i < kEditorParameterCount; ++i) {
+                if (editorParameterWidgets_[i].value) roundedEdits.push_back(editorParameterWidgets_[i].value);
+                else allEditsBorderlessCentered = false;
+            }
+            for (HWND edit : roundedEdits) {
+                const LONG style = GetWindowLongW(edit, GWL_STYLE);
+                const LONG exStyle = GetWindowLongW(edit, GWL_EXSTYLE);
+                if (!IsWindow(edit) || (style & WS_BORDER) != 0 || (exStyle & WS_EX_CLIENTEDGE) != 0 ||
+                    fasticc::GetCenteredEditFocusedFrameDip(edit) != 1 ||
+                    !GetPropW(edit, fasticc::kCenteredEditBaseColorProp)) {
+                    allEditsBorderlessCentered = false;
+                    break;
+                }
+            }
+            check(allEditsBorderlessCentered && roundedEdits.size() == 22u,
+                L"quality item3: all 2 crop + 20 parameter edits use borderless rounded centering");
+
+            RECT widthWin{}, heightWin{}, lockWin{}, widthClient{};
+            GetWindowRect(cropPixelWidthEdit_, &widthWin);
+            GetWindowRect(cropPixelHeightEdit_, &heightWin);
+            GetWindowRect(cropAspectLockButton_, &lockWin);
+            GetClientRect(cropPixelWidthEdit_, &widthClient);
+            POINT widthClientOrigin{0, 0};
+            ClientToScreen(cropPixelWidthEdit_, &widthClientOrigin);
+            const int widthH = widthWin.bottom - widthWin.top;
+            const int heightH = heightWin.bottom - heightWin.top;
+            const int lockH = lockWin.bottom - lockWin.top;
+            const int topPad = widthClientOrigin.y - widthWin.top;
+            const int bottomPad = widthWin.bottom - (widthClientOrigin.y + (widthClient.bottom - widthClient.top));
+            check(IsWindowVisible(cropPixelWidthEdit_) && IsWindowVisible(cropPixelHeightEdit_) &&
+                IsWindowVisible(cropAspectLockButton_) && widthH == lockH && heightH == lockH &&
+                topPad >= 3 && bottomPad >= 3 && std::abs(topPad - bottomPad) <= 1,
+                L"quality item3: crop pixel edits match lock button height and vertically center client text");
+
+            // Check disabled EDIT WM_CTLCOLORSTATIC + PaintSmoothRoundRect white/accent pixels.
+            SelectEditTool(fasticc::EditTool::AutoOptimize);
+            editWorkspaceRuntime_.Session().State().autoOptimize.enabled = false;
+            UpdateToolbarState();
+            LayoutToolbarButtons();
+            const HWND disabledAutoEdit = editorParameterWidgets_[static_cast<std::size_t>(EditorParameterKind::AutoStrength)].value;
+            const HWND enabledExposureEdit = editorParameterWidgets_[static_cast<std::size_t>(EditorParameterKind::Exposure)].value;
+            bool ctColorWhiteValid = false;
+            bool roundedSurfaceNonBlack = false;
+            if (HDC screenDc = GetDC(hwnd_)) {
+                HDC memDc = CreateCompatibleDC(screenDc);
+                HBITMAP memBmp = memDc ? CreateCompatibleBitmap(screenDc, 80, 36) : nullptr;
+                if (memDc && memBmp) {
+                    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+                    if (disabledAutoEdit && !IsWindowEnabled(disabledAutoEdit)) {
+                        HBRUSH staticBrush = reinterpret_cast<HBRUSH>(SendMessageW(
+                            hwnd_, WM_CTLCOLORSTATIC, reinterpret_cast<WPARAM>(memDc), reinterpret_cast<LPARAM>(disabledAutoEdit)));
+                        const COLORREF staticBk = GetBkColor(memDc);
+                        const COLORREF staticFg = GetTextColor(memDc);
+                        RECT r{0, 0, 16, 16};
+                        if (staticBrush) FillRect(memDc, &r, staticBrush);
+                        const COLORREF staticPx = GetPixel(memDc, 8, 8);
+                        HBRUSH editBrush = reinterpret_cast<HBRUSH>(SendMessageW(
+                            hwnd_, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(memDc), reinterpret_cast<LPARAM>(enabledExposureEdit)));
+                        const COLORREF editBk = GetBkColor(memDc);
+                        if (editBrush) FillRect(memDc, &r, editBrush);
+                        const COLORREF editPx = GetPixel(memDc, 8, 8);
+                        ctColorWhiteValid = staticBk == RGB(255, 255, 255) &&
+                            staticFg == RGB(148, 163, 184) && staticPx == RGB(255, 255, 255) &&
+                            editBk == RGB(255, 255, 255) && editPx == RGB(255, 255, 255);
+                    }
+                    const RECT b{0, 0, 80, 36};
+                    qiewer::editorshell::PaintSmoothRoundRect(memDc, b, UiF(5.0f), RGB(246, 246, 246),
+                        true, RGB(255, 255, 255), true, RGB(218, 222, 228), std::max(1.0f, UiF(1.0f)));
+                    const COLORREF unfocusedEdge = GetPixel(memDc, 40, 0);
+                    const COLORREF interiorPad = GetPixel(memDc, 40, 4);
+                    bool anyBlackBorder = false;
+                    for (int bx = 0; bx < 80 && !anyBlackBorder; ++bx) {
+                        if (GetPixel(memDc, bx, 0) == RGB(0, 0, 0) || GetPixel(memDc, bx, 35) == RGB(0, 0, 0))
+                            anyBlackBorder = true;
+                    }
+                    qiewer::editorshell::PaintSmoothRoundRect(memDc, b, UiF(5.0f), RGB(246, 246, 246),
+                        true, RGB(255, 255, 255), true, RGB(181, 115, 53), std::max(1.0f, UiF(1.0f)));
+                    const COLORREF focusedEdge = GetPixel(memDc, 40, 0);
+                    roundedSurfaceNonBlack = !anyBlackBorder && interiorPad == RGB(255, 255, 255) &&
+                        unfocusedEdge != focusedEdge && GetRValue(focusedEdge) > GetBValue(focusedEdge);
+                    SelectObject(memDc, oldBmp);
+                }
+                if (memBmp) DeleteObject(memBmp);
+                if (memDc) DeleteDC(memDc);
+                ReleaseDC(hwnd_, screenDc);
+            }
+            check(ctColorWhiteValid && roundedSurfaceNonBlack,
+                L"quality item3: disabled WM_CTLCOLORSTATIC & rounded border keep pure white fill with zero black border");
+
+            // Item 4 & Item 5 inside EditTool::CropTransform:
+            if (!editWorkspaceRuntime_.Session().State().crop.IsIdentity()) {
+                editWorkspaceRuntime_.Session().State().crop = fasticc::CropTransformState{};
+                editWorkspaceRuntime_.Session().Checkpoint(L"clean crop baseline");
+            }
+            editorHistoryVisible_ = false;
+            SelectEditTool(fasticc::EditTool::CropTransform);
+            waitRestoreIdleForEditTest(10000u);
+            LayoutToolbarButtons();
+            check(editorCropFlipHorizontalButton_ && editorCropFlipVerticalButton_ &&
+                IsWindowVisible(editorCropFlipHorizontalButton_) && IsWindowVisible(editorCropFlipVerticalButton_),
+                L"quality item4: CropTransform shows horizontal and vertical flip buttons");
+
+            if (currentImage_ && currentImage_->width >= 20u && currentImage_->height >= 20u) {
+                const float imgW = static_cast<float>(currentImage_->width);
+                const float imgH = static_cast<float>(currentImage_->height);
+                const D2D1_RECT_F initialSelection = D2D1::RectF(
+                    imgW * 0.10f, imgH * 0.20f, imgW * 0.80f, imgH * 0.70f);
+                cropHasSelection_ = true;
+                cropRectImage_ = initialSelection;
+                cropRotationDegrees_ = 12.0f;
+
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipHorizontal, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(editorCropFlipHorizontalButton_));
+                const auto nearF = [](float a, float b) { return std::fabs(a - b) <= 0.05f; };
+                const bool mirroredHImmediate = CurrentEditSessionState().crop.flipHorizontal &&
+                    !CurrentEditSessionState().crop.flipVertical &&
+                    nearF(cropRectImage_.left, imgW * 0.20f) &&
+                    nearF(cropRectImage_.right, imgW * 0.90f) &&
+                    nearF(cropRectImage_.top, imgH * 0.20f) &&
+                    nearF(cropRectImage_.bottom, imgH * 0.70f) &&
+                    nearF(cropRotationDegrees_, -12.0f);
+                waitRestoreIdleForEditTest(10000u);
+                const auto expectedFlipHPreview = editWorkspaceRuntime_.OriginalPreview()
+                    ? fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), editWorkspaceRuntime_.Session().State())
+                    : std::shared_ptr<DecodedImage>{};
+                const bool flipHPreviewSynced = mirroredHImmediate && currentImage_ && expectedFlipHPreview &&
+                    currentImage_->width == expectedFlipHPreview->width &&
+                    currentImage_->height == expectedFlipHPreview->height &&
+                    currentImage_->srgbPixels == expectedFlipHPreview->srgbPixels &&
+                    cropHasSelection_ && nearF(cropRectImage_.left, imgW * 0.20f) &&
+                    nearF(cropRotationDegrees_, -12.0f);
+                check(flipHPreviewSynced,
+                    L"quality item4: horizontal flip updates preview live and mirrors crop rect & rotation");
+
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipVertical, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(editorCropFlipVerticalButton_));
+                waitRestoreIdleForEditTest(10000u);
+                check(CurrentEditSessionState().crop.flipHorizontal &&
+                    CurrentEditSessionState().crop.flipVertical &&
+                    nearF(cropRectImage_.top, imgH * 0.30f) &&
+                    nearF(cropRectImage_.bottom, imgH * 0.80f) &&
+                    nearF(cropRotationDegrees_, 12.0f),
+                    L"quality item4: vertical flip toggles live and mirrors crop rect & rotation");
+
+                // Double-click CropFlip card header to reset both flips back to initial selection.
+                const auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto flipCard = std::find_if(cropInspector.cards.begin(), cropInspector.cards.end(),
+                    [](const auto& card) { return card.id == fasticc::EditorCardId::CropFlip; });
+                bool flipHeaderResetOk = false;
+                if (flipCard != cropInspector.cards.end() && flipCard->canReset &&
+                    flipCard->headerHit.bottom > flipCard->headerHit.top) {
+                    const int hx = static_cast<int>(std::lround((flipCard->headerHit.left + flipCard->headerHit.right) * 0.5f));
+                    const int hy = static_cast<int>(std::lround((flipCard->headerHit.top + flipCard->headerHit.bottom) * 0.5f));
+                    if (HitTestEditorCardHeader(static_cast<float>(hx), static_cast<float>(hy)) == fasticc::EditorCardId::CropFlip) {
+                        const ULONGLONG now = GetTickCount64();
+                        if (now <= suppressViewportDoubleClickUntil_) {
+                            Sleep(static_cast<DWORD>(suppressViewportDoubleClickUntil_ - now + 1u));
+                            while (GetTickCount64() <= suppressViewportDoubleClickUntil_) Sleep(1u);
+                        }
+                        SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(hx, hy));
+                        waitRestoreIdleForEditTest(10000u);
+                        flipHeaderResetOk = !CurrentEditSessionState().crop.flipHorizontal &&
+                            !CurrentEditSessionState().crop.flipVertical &&
+                            nearF(cropRectImage_.left, initialSelection.left) &&
+                            nearF(cropRectImage_.top, initialSelection.top) &&
+                            nearF(cropRectImage_.right, initialSelection.right) &&
+                            nearF(cropRectImage_.bottom, initialSelection.bottom) &&
+                            nearF(cropRotationDegrees_, 12.0f) &&
+                            currentHistoryLabel() == L"重置画面翻转";
+                    }
+                }
+                check(flipHeaderResetOk,
+                    L"quality item4: CropFlip card header double-click resets flips and mirrors selection back");
+
+                // Flip horizontal once and confirm crop -> committed Session maps back to pre-flip space cleanly.
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipHorizontal, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(editorCropFlipHorizontalButton_));
+                waitRestoreIdleForEditTest(10000u);
+                const bool confirmedCrop = ConfirmEditorCrop();
+                waitRestoreIdleForEditTest(10000u);
+                const auto& committedCrop = CurrentEditSessionState().crop;
+                check(confirmedCrop && committedCrop.enabled && committedCrop.flipHorizontal &&
+                    !committedCrop.flipVertical &&
+                    std::fabs(committedCrop.left - 0.10) < 0.005 &&
+                    std::fabs(committedCrop.top - 0.20) < 0.005 &&
+                    std::fabs(committedCrop.right - 0.80) < 0.005 &&
+                    std::fabs(committedCrop.bottom - 0.70) < 0.005 &&
+                    std::fabs(committedCrop.rotationDegrees - 12.0) < 0.05,
+                    L"quality item4: ConfirmEditorCrop maps flipped selection back to Session space 1:1");
+
+                // Undo ConfirmEditorCrop + flip so Item 5 runs on the clean full image in CropTransform.
+                while (editWorkspaceRuntime_.Session().CanUndo() &&
+                       !CurrentEditSessionState().crop.IsIdentity()) {
+                    UndoEditSessionState();
+                }
+                waitRestoreIdleForEditTest(10000u);
+                SelectEditTool(fasticc::EditTool::CropTransform);
+                waitRestoreIdleForEditTest(10000u);
+                const float cleanW = static_cast<float>(currentImage_->width);
+                const float cleanH = static_cast<float>(currentImage_->height);
+                cropHasSelection_ = true;
+                cropRotationDegrees_ = 0.0f;
+                cropRectImage_ = D2D1::RectF(cleanW * 0.20f, cleanH * 0.20f, cleanW * 0.80f, cleanH * 0.80f);
+                LayoutToolbarButtons();
+
+                // Item 5: 4 outer corner rotation hotzones, 4 curved cursors, upright crop frame & rotation fit.
+                const D2D1_RECT_F scr = CropRectToScreen();
+                const float diag = UiF(15.0f);
+                check(HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(scr.top - diag))) == CropDragMode::RotateTopLeft &&
+                    HitTestCrop(static_cast<int>(std::lround(scr.right + diag)), static_cast<int>(std::lround(scr.top - diag))) == CropDragMode::RotateTopRight &&
+                    HitTestCrop(static_cast<int>(std::lround(scr.right + diag)), static_cast<int>(std::lround(scr.bottom + diag))) == CropDragMode::RotateBottomRight &&
+                    HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(scr.bottom + diag))) == CropDragMode::RotateBottomLeft,
+                    L"quality item5: HitTestCrop detects all 4 outer corner rotation zones");
+                const HCURSOR handCursor = LoadCursorW(nullptr, IDC_HAND);
+                const HCURSOR rotTL = GetCropRotateCursor(CropDragMode::RotateTopLeft);
+                const HCURSOR rotTR = GetCropRotateCursor(CropDragMode::RotateTopRight);
+                const HCURSOR rotBR = GetCropRotateCursor(CropDragMode::RotateBottomRight);
+                const HCURSOR rotBL = GetCropRotateCursor(CropDragMode::RotateBottomLeft);
+                check(rotTL && rotTR && rotBR && rotBL &&
+                    rotTL != handCursor && rotTR != handCursor && rotBR != handCursor && rotBL != handCursor &&
+                    rotTL != rotTR && rotTL != rotBR && rotTL != rotBL &&
+                    rotTR != rotBR && rotTR != rotBL && rotBR != rotBL,
+                    L"quality item5: GetCropRotateCursor builds 4 distinct custom curved rotation cursors");
+
+                cropRotationDegrees_ = 18.0f;
+                const auto uprightCorners = CropScreenCorners();
+                const D2D1_RECT_F fittedRotated = CropRectFittedToRotation(18.0f, D2D1::RectF(0.0f, 0.0f, cleanW, cleanH));
+                check(std::fabs(uprightCorners[0].y - uprightCorners[1].y) < 0.01f &&
+                    std::fabs(uprightCorners[1].x - uprightCorners[2].x) < 0.01f &&
+                    (fittedRotated.right - fittedRotated.left) < cleanW &&
+                    CropRotationFitsImage(18.0f, fittedRotated),
+                    L"quality item5: crop frame stays upright during rotation and fits strictly inside rotated canvas");
+            }
+            editorHistoryVisible_ = true;
+        }
+
+        // Restore the exact browse presentation held by the caller before checking Browse/Compare/Chroma chrome.
+        editWorkspaceRuntime_.CancelRestoreRequest();
+        pendingRestorePreviewToken_ = {};
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
         editorPresentation_ = EditorPresentation::Browse;
         editWorkspacePresentationReady_ = false;
+        editActiveTool_ = fasticc::EditTool::None;
         editWorkspaceRuntime_.ResetWorkspace();
         ResetEditSession();
         SetWorkspaceMode(WorkspaceMode::Normal);
@@ -5416,6 +5703,88 @@
             RecreateD2DBitmap();
         }
         UpdateToolbarState();
+
+        // Item 1b: Browse/Compare thumbnail chrome adaptive layout & filter popup alignment + Compare/Chroma bars.
+        {
+            const bool savedFilterExpanded = normalThumbnailFilterExpanded_;
+            const int savedComparePane = thumbnailChromeActiveComparePane_;
+            normalThumbnailFilterExpanded_ = true;
+            thumbnailChromeActiveComparePane_ = 0;
+
+            const auto normalChrome = BuildNormalThumbnailBrowserChromeLayout();
+            check(normalChrome.searchField.right > normalChrome.searchField.left + UiF(40.0f) &&
+                (normalChrome.searchRecursiveToggle.right - normalChrome.searchRecursiveToggle.left) - UiF(40.0f) >=
+                    MeasureSingleLineTextWidth(normalChrome.searchScopeLabel) - UiF(0.5f) &&
+                (normalChrome.sortButton.right - normalChrome.sortButton.left) - UiF(42.0f) >=
+                    MeasureSingleLineTextWidth(normalChrome.sortLabel) - UiF(0.5f) &&
+                normalChrome.customFilterField.left >= normalChrome.popupPanel.left + UiF(88.0f),
+                L"quality item1: normal thumbnail browser & filter popup avoid wrapping and overlap");
+
+            const auto compareChrome = BuildCompareThumbnailBrowserChromeLayout(0);
+            check(compareChrome.searchField.right > compareChrome.searchField.left + UiF(36.0f) &&
+                (compareChrome.searchRecursiveToggle.right - compareChrome.searchRecursiveToggle.left) - UiF(40.0f) >=
+                    MeasureSingleLineTextWidth(compareChrome.searchScopeLabel) - UiF(0.5f) &&
+                (compareChrome.sortButton.right - compareChrome.sortButton.left) - UiF(42.0f) >=
+                    MeasureSingleLineTextWidth(compareChrome.sortLabel) - UiF(0.5f) &&
+                compareChrome.customFilterField.left >= compareChrome.popupPanel.left + UiF(88.0f),
+                L"quality item1: compare thumbnail browser & filter popup avoid wrapping and overlap");
+
+            normalThumbnailFilterExpanded_ = savedFilterExpanded;
+            thumbnailChromeActiveComparePane_ = savedComparePane;
+
+            const WorkspaceMode savedMode = workspaceMode_;
+            EnsureCompareControls();
+            workspaceMode_ = WorkspaceMode::Compare;
+            LayoutToolbarButtons();
+            RECT syncRect{}, followRect{};
+            if (compareSyncButton_) GetWindowRect(compareSyncButton_, &syncRect);
+            if (compareFollowButton_) GetWindowRect(compareFollowButton_, &followRect);
+            const int syncW = syncRect.right - syncRect.left;
+            const int followW = followRect.right - followRect.left;
+            workspaceMode_ = savedMode;
+            LayoutToolbarButtons();
+            check(syncW >= Ui(78) && followW >= Ui(78) && syncW == followW,
+                L"quality item1: compare sync and follow buttons have unified wide width");
+
+            EnterChromaMode();
+            if (IsChromaMode()) {
+                chromaParametersVisible_ = true;
+                UpdateChromaControlTexts();
+                wchar_t tolBuf[32]{};
+                wchar_t connBuf[32]{};
+                RECT tolRect{};
+                if (chromaToleranceScrubButton_) {
+                    GetWindowTextW(chromaToleranceScrubButton_, tolBuf, static_cast<int>(std::size(tolBuf)));
+                    GetWindowRect(chromaToleranceScrubButton_, &tolRect);
+                }
+                if (chromaConnectivityScrubButton_) {
+                    GetWindowTextW(chromaConnectivityScrubButton_, connBuf, static_cast<int>(std::size(connBuf)));
+                }
+                check(std::wstring(tolBuf) == L"容差" &&
+                    std::wstring(connBuf) == L"连通限制" &&
+                    (tolRect.right - tolRect.left) >= Ui(46),
+                    L"quality item1: Quick Chroma scrub buttons show clean parameter names without duplicate values");
+                ExitChromaModeDiscard();
+                waitRestoreIdleForEditTest(5000u);
+                editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            } else {
+                check(false, L"quality item1: Quick Chroma entered cleanly for label verification");
+            }
+
+            editWorkspaceRuntime_.CancelRestoreRequest();
+            pendingRestorePreviewToken_ = {};
+            editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+            editWorkspaceRuntime_.ResetWorkspace();
+            ResetEditSession();
+            SetWorkspaceMode(WorkspaceMode::Normal);
+            currentImage_ = sourceImage;
+            currentImageMatchesSource_ = true;
+            if (currentImage_) {
+                ReleaseCurrentImagePresentation();
+                RecreateD2DBitmap();
+            }
+            UpdateToolbarState();
+        }
         UpdateTitle();
         InvalidateImageViewport();
         fasticc::AppendDiagnosticLog(

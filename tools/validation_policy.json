@@ -180,6 +180,10 @@
       "tests": ["tools/test_human_revision_008_contract.py"]
     },
     {
+      "paths": ["tools/test_human_revision_009_contract.py"],
+      "tests": ["tools/test_human_revision_009_contract.py"]
+    },
+    {
       "paths": ["tools/test_opencv_restore_v13_contract.py"],
       "tests": ["tools/test_opencv_restore_v13_contract.py"]
     },

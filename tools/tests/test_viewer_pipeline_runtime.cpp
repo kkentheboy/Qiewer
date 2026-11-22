@@ -216,10 +216,14 @@ void TestThumbnailSharedMechanics() {
         SimpleRect addressBar{100, 0, 200, 10};
         SimpleRect compareButton{200, 0, 210, 10};
         SimpleRect filterButton{210, 0, 220, 10};
-        SimpleRect sortButton{220, 0, 230, 10};
-        SimpleRect sortAscendingButton{230, 0, 240, 10};
-        SimpleRect sortDescendingButton{240, 0, 250, 10};
-        SimpleRect similarityButton{250, 0, 260, 10};
+        SimpleRect filterResetButton{220, 0, 230, 10};
+        SimpleRect sortButton{230, 0, 240, 10};
+        SimpleRect sortAscendingButton{240, 0, 250, 10};
+        SimpleRect sortDescendingButton{250, 0, 260, 10};
+        SimpleRect similarityButton{260, 0, 270, 10};
+        SimpleRect sizeLargeButton{270, 0, 280, 10};
+        SimpleRect sizeMediumButton{280, 0, 290, 10};
+        SimpleRect sizeSmallButton{290, 0, 300, 10};
         SimpleRect popupPanel{200, 20, 300, 100};
         SimpleRect sidebar{0, 20, 100, 200};
         SimpleRect topBar{0, 0, 500, 20};
@@ -234,6 +238,17 @@ void TestThumbnailSharedMechanics() {
     // With draft query, it hits SearchClear
     hitState.hasDraftQuery = true;
     CHECK(fasticc::HandleThumbnailChromeClick(dummy, 65.0f, 5.0f, hitState, hitDummy) == fasticc::ThumbnailChromeHitAction::SearchClear);
+
+    // FilterReset requires hasActiveFilters
+    const auto hitFilterReset = [&](const SimpleRect& r) { return inside(r, 225.0f, 5.0f); };
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 225.0f, 5.0f, hitState, hitFilterReset) == fasticc::ThumbnailChromeHitAction::TopBarConsumed);
+    hitState.hasActiveFilters = true;
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 225.0f, 5.0f, hitState, hitFilterReset) == fasticc::ThumbnailChromeHitAction::FilterReset);
+
+    // Size preset buttons
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 275.0f, 5.0f, hitState, [&](const SimpleRect& r) { return inside(r, 275.0f, 5.0f); }) == fasticc::ThumbnailChromeHitAction::SizeLarge);
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 285.0f, 5.0f, hitState, [&](const SimpleRect& r) { return inside(r, 285.0f, 5.0f); }) == fasticc::ThumbnailChromeHitAction::SizeMedium);
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 295.0f, 5.0f, hitState, [&](const SimpleRect& r) { return inside(r, 295.0f, 5.0f); }) == fasticc::ThumbnailChromeHitAction::SizeSmall);
 
     // Popup clicks
     hitState.filterExpanded = true;

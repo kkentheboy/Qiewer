@@ -469,7 +469,12 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.fileDetailsHidden = document.GetInt(L"Viewing", L"FileDetailsHidden", 0) != 0;
     settings.thumbnailSidebarExpanded = document.GetInt(L"Viewing", L"ThumbnailSidebarExpanded", settings.fileDetailsHidden ? 0 : 1) != 0;
     settings.thumbnailSidebarWidth = ClampInt(document, L"Viewing", L"ThumbnailSidebarWidth", 280, 240, 340);
-    settings.thumbnailSortMode = ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 16);
+    settings.thumbnailSortMode = ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 18);
+    settings.thumbnailSizeMode = ClampInt(document, L"Viewing", L"ThumbnailSizeMode", 1, 0, 2);
+    {
+        const int customCellDip = document.GetInt(L"Viewing", L"ThumbnailCustomCellDip", 0);
+        settings.thumbnailCustomCellDip = customCellDip > 0 ? std::clamp(customCellDip, 84, 520) : 0;
+    }
     settings.thumbnailRecentFolders = document.Get(L"Viewing", L"ThumbnailRecentFolders");
     settings.thumbnailFrequentFolders = document.Get(L"Viewing", L"ThumbnailFrequentFolders");
     settings.thumbnailFavoriteFolders = document.Get(L"Viewing", L"ThumbnailFavoriteFolders");
@@ -568,6 +573,8 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Viewing", L"ThumbnailSidebarExpanded", settings.thumbnailSidebarExpanded ? L"1" : L"0");
     QIEWER_STORE(L"Viewing", L"ThumbnailSidebarWidth", thumbnailSidebarWidth);
     QIEWER_STORE(L"Viewing", L"ThumbnailSortMode", thumbnailSortMode);
+    QIEWER_STORE(L"Viewing", L"ThumbnailSizeMode", thumbnailSizeMode);
+    QIEWER_STORE(L"Viewing", L"ThumbnailCustomCellDip", thumbnailCustomCellDip);
     document.Set(L"Viewing", L"ThumbnailRecentFolders", settings.thumbnailRecentFolders);
     document.Set(L"Viewing", L"ThumbnailFrequentFolders", settings.thumbnailFrequentFolders);
     document.Set(L"Viewing", L"ThumbnailFavoriteFolders", settings.thumbnailFavoriteFolders);
@@ -620,7 +627,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(rawJpegGroupBrowse); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
-    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode);
+    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode); QIEWER_MERGE_FIELD(thumbnailSizeMode); QIEWER_MERGE_FIELD(thumbnailCustomCellDip);
     QIEWER_MERGE_FIELD(thumbnailRecentFolders); QIEWER_MERGE_FIELD(thumbnailFrequentFolders); QIEWER_MERGE_FIELD(thumbnailFavoriteFolders); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);

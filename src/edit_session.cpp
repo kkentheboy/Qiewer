@@ -833,7 +833,7 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     const CropTransformState& crop,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
-    bool applyCropAndFlips = true) {
+    bool applyCrop = true) {
     if (crop.IsIdentity()) return CloneImage(source);
     EditRecipe recipe;
     if (crop.quarterTurns % 4 != 0) {
@@ -842,7 +842,7 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
         rotate.quarterTurns = crop.quarterTurns;
         recipe.Append(rotate);
     }
-    if (applyCropAndFlips && crop.enabled) {
+    if (applyCrop && crop.enabled) {
         EditOperation cropOp;
         cropOp.kind = EditOperationKind::Crop;
         cropOp.left = crop.left;
@@ -852,17 +852,17 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
         cropOp.cropRotationDegrees = crop.rotationDegrees;
         recipe.Append(cropOp);
     }
-    if (applyCropAndFlips && crop.flipHorizontal) {
+    if (crop.flipHorizontal) {
         EditOperation flipOp;
         flipOp.kind = EditOperationKind::FlipHorizontal;
         recipe.Append(flipOp);
     }
-    if (applyCropAndFlips && crop.flipVertical) {
+    if (crop.flipVertical) {
         EditOperation flipOp;
         flipOp.kind = EditOperationKind::FlipVertical;
         recipe.Append(flipOp);
     }
-    if (applyCropAndFlips && crop.scale > 1.000001) {
+    if (applyCrop && crop.scale > 1.000001) {
         EditOperation scale;
         scale.kind = EditOperationKind::Scale;
         scale.scaleFactor = crop.scale;

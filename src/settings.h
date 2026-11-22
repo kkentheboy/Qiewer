@@ -167,6 +167,8 @@ struct AppSettings {
     bool thumbnailSidebarExpanded = true;
     int thumbnailSidebarWidth = 280;
     int thumbnailSortMode = 0;
+    int thumbnailSizeMode = 1;       // 0=Small, 1=Medium, 2=Large
+    int thumbnailCustomCellDip = 0;  // 0=use preset, otherwise 84..520 DIP
     std::wstring thumbnailRecentFolders;
     std::wstring thumbnailFrequentFolders;
     std::wstring thumbnailFavoriteFolders;

@@ -172,6 +172,7 @@ enum class ThumbnailChromeHitAction {
     SearchButton,
     SearchField,
     FilterButton,
+    FilterReset,
     SortButton,
     SortAscending,
     SortDescending,
@@ -180,6 +181,9 @@ enum class ThumbnailChromeHitAction {
     ClosePopups,
     SimilarityToggle,
     CompareButton,
+    SizeLarge,
+    SizeMedium,
+    SizeSmall,
     Sidebar,
     TopBarConsumed
 };
@@ -189,6 +193,7 @@ struct ThumbnailChromeHitState {
     bool filterExpanded = false;
     bool sortExpanded = false;
     bool sidebarVisible = false;
+    bool hasActiveFilters = false;
 };
 
 template<class ChromeLayout, class RectHitTest>
@@ -206,6 +211,7 @@ ThumbnailChromeHitAction HandleThumbnailChromeClick(
     if (hit(chrome.searchButton)) return ThumbnailChromeHitAction::SearchButton;
     if (hit(chrome.searchField)) return ThumbnailChromeHitAction::SearchField;
     if (hit(chrome.filterButton)) return ThumbnailChromeHitAction::FilterButton;
+    if (state.hasActiveFilters && hit(chrome.filterResetButton)) return ThumbnailChromeHitAction::FilterReset;
     if (hit(chrome.sortButton)) return ThumbnailChromeHitAction::SortButton;
     if (hit(chrome.sortAscendingButton)) return ThumbnailChromeHitAction::SortAscending;
     if (hit(chrome.sortDescendingButton)) return ThumbnailChromeHitAction::SortDescending;
@@ -214,6 +220,9 @@ ThumbnailChromeHitAction HandleThumbnailChromeClick(
     if (state.filterExpanded || state.sortExpanded) return ThumbnailChromeHitAction::ClosePopups;
     if (hit(chrome.similarityButton)) return ThumbnailChromeHitAction::SimilarityToggle;
     if (hit(chrome.compareButton)) return ThumbnailChromeHitAction::CompareButton;
+    if (hit(chrome.sizeLargeButton)) return ThumbnailChromeHitAction::SizeLarge;
+    if (hit(chrome.sizeMediumButton)) return ThumbnailChromeHitAction::SizeMedium;
+    if (hit(chrome.sizeSmallButton)) return ThumbnailChromeHitAction::SizeSmall;
     if (state.sidebarVisible && hit(chrome.sidebar)) return ThumbnailChromeHitAction::Sidebar;
     if (hit(chrome.topBar)) return ThumbnailChromeHitAction::TopBarConsumed;
     return ThumbnailChromeHitAction::None;

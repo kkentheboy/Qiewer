@@ -376,7 +376,9 @@ int main() {
     persisted.fileDetailsHidden = true;
     persisted.thumbnailSidebarExpanded = false;
     persisted.thumbnailSidebarWidth = 333;
-    persisted.thumbnailSortMode = 5;
+    persisted.thumbnailSortMode = 18;
+    persisted.thumbnailSizeMode = 2;
+    persisted.thumbnailCustomCellDip = 312;
     persisted.thumbnailRecentFolders = L"C:\\recent";
     persisted.thumbnailFrequentFolders = L"C:\\frequent";
     persisted.thumbnailFavoriteFolders = L"C:\\favorite";
@@ -403,7 +405,8 @@ int main() {
     CHECK(loaded.lastSequenceFps == 72 && loaded.cropJpegQuality == 86);
     CHECK(loaded.fileDetailsHidden);
     CHECK(!loaded.thumbnailSidebarExpanded && loaded.thumbnailSidebarWidth == 333);
-    CHECK(loaded.thumbnailSortMode == 5);
+    CHECK(loaded.thumbnailSortMode == 18);
+    CHECK(loaded.thumbnailSizeMode == 2 && loaded.thumbnailCustomCellDip == 312);
     CHECK(loaded.thumbnailRecentFolders == L"C:\\recent");
     CHECK(loaded.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
@@ -420,7 +423,9 @@ int main() {
     };
     CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarExpanded") == L"0");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarWidth") == L"333");
-    CHECK(readDiskValue(L"Viewing", L"ThumbnailSortMode") == L"5");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailSortMode") == L"18");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailSizeMode") == L"2");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailCustomCellDip") == L"312");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailRecentFolders") == L"C:\\recent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFrequentFolders") == L"C:\\frequent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
@@ -441,7 +446,8 @@ int main() {
     const AppSettings afterUnrelatedSave = secondReader.Load();
     CHECK(afterUnrelatedSave.quickPngQuality == 66);
     CHECK(!afterUnrelatedSave.thumbnailSidebarExpanded && afterUnrelatedSave.thumbnailSidebarWidth == 333);
-    CHECK(afterUnrelatedSave.thumbnailSortMode == 5);
+    CHECK(afterUnrelatedSave.thumbnailSortMode == 18);
+    CHECK(afterUnrelatedSave.thumbnailSizeMode == 2 && afterUnrelatedSave.thumbnailCustomCellDip == 312);
     CHECK(afterUnrelatedSave.thumbnailRecentFolders == L"C:\\recent");
     CHECK(afterUnrelatedSave.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(afterUnrelatedSave.thumbnailFavoriteFolders == L"C:\\favorite");
@@ -602,7 +608,7 @@ int main() {
     CHECK(concurrentSaved.chromaLastCombineMode == 2 && concurrentSaved.wheelBehavior == 1);
     CHECK(concurrentSaved.showModeHelpButton);
     CHECK(!concurrentSaved.thumbnailSidebarExpanded && concurrentSaved.thumbnailSidebarWidth == 333);
-    CHECK(concurrentSaved.thumbnailSortMode == 5);
+    CHECK(concurrentSaved.thumbnailSortMode == 18 && concurrentSaved.thumbnailSizeMode == 2 && concurrentSaved.thumbnailCustomCellDip == 312);
     CHECK(concurrentSaved.thumbnailRecentFolders == L"C:\\recent");
     CHECK(concurrentSaved.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(concurrentSaved.thumbnailFavoriteFolders == L"C:\\favorite");
