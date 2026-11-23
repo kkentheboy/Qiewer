@@ -1,5 +1,6 @@
 #include <Windows.h>
 
+#include <qiewer_preview/asset_loaders.h>
 #include <qiewer_preview/preview_session.h>
 
 #include "ipc/model_worker_protocol.h"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -260,17 +262,20 @@ bool WriteExact(HANDLE pipe, const void* data, DWORD bytes, DWORD timeoutMs = kW
 
 class WorkerServer final {
 public:
-    explicit WorkerServer(UniqueWinHandle pipe)
-        : pipe_(std::move(pipe)) {}
+    explicit WorkerServer(UniqueWinHandle pipe, bool browse2dOnly = false)
+        : pipe_(std::move(pipe)), browse2dOnly_(browse2dOnly) {}
 
     bool Initialize(std::wstring& error) {
+        if (browse2dOnly_) {
+            return true;
+        }
         return session_.InitializeOffscreen(kBootstrapSurfaceEdge, kBootstrapSurfaceEdge, error);
     }
 
     int Run() {
         for (;;) {
             MessageHeader header{};
-            const bool idle = currentPath_.empty() && !staged_.has_value();
+            const bool idle = currentPath_.empty() && !staged_.has_value() && !browse2dSurface_.IsValid();
             const DWORD headerTimeout = idle ? kWorkerIdleTimeoutMs : INFINITE;
             fasticc::ipc::pipe::IoStatus readStatus = fasticc::ipc::pipe::IoStatus::Error;
             if (!ReadExact(pipe_.Get(), &header, sizeof(header), headerTimeout, &readStatus)) {
@@ -289,6 +294,32 @@ public:
                     return 12;
                 }
                 ReleaseScene();
+                continue;
+            }
+            if (type == MessageType::DecodeBrowse2D) {
+                if (!HandleDecodeBrowse2D(header)) return 26;
+                continue;
+            }
+            if (type == MessageType::ReleaseBrowse2DResource) {
+                if (!HandleReleaseBrowse2DResource(header)) return 27;
+                continue;
+            }
+            if (browse2dOnly_ &&
+                (type == MessageType::LoadModel || type == MessageType::Resize ||
+                 type == MessageType::ActivateStagedModel || type == MessageType::Environment ||
+                 type == MessageType::Control)) {
+                if (header.payloadSize > 0u) {
+                    std::vector<std::uint8_t> drain(header.payloadSize);
+                    if (!ReadExact(pipe_.Get(), drain.data(), header.payloadSize)) {
+                        return 28;
+                    }
+                }
+                if (!SendError(
+                        header,
+                        Status::InvalidMessage,
+                        L"3D worker: 3D requests are disabled in browse2d-only mode.")) {
+                    return 28;
+                }
                 continue;
             }
             if (type == MessageType::LoadModel) {
@@ -659,12 +690,146 @@ private:
         currentGeneration_ = 0u;
         sourceBytes_ = 0u;
         lease_.handleValue = 0u;
+        browse2dSurface_.Reset();
+        browse2dLease_ = {};
         hasEnvironment_ = false;
         session_.RetireGpuPipeline();
         HeapCompact(GetProcessHeap(), 0);
     }
 
+    bool HandleDecodeBrowse2D(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(DecodeBrowse2DPayload) ||
+            header.payloadSize > fasticc::ipc::kMaxControlPayloadBytes) {
+            return SendError(header, Status::InvalidPayload, L"3D worker: truncated 2D decode request.");
+        }
+        DecodeBrowse2DPayload req{};
+        if (!ReadExact(pipe_.Get(), &req, sizeof(req))) return false;
+        const std::uint32_t pathBytes = header.payloadSize - static_cast<std::uint32_t>(sizeof(req));
+        if (ValidateDecodeBrowse2DPayload(req, header.payloadSize) != ErrorCode::None) {
+            std::vector<std::uint8_t> drain(pathBytes);
+            if (pathBytes && !ReadExact(pipe_.Get(), drain.data(), pathBytes)) return false;
+            return SendError(header, Status::InvalidPayload, L"3D worker: invalid 2D decode request.");
+        }
+        std::wstring path(req.pathChars, L'\0');
+        if (pathBytes && !ReadExact(pipe_.Get(), path.data(), pathBytes)) return false;
+
+        browse2dSurface_.Reset();
+        browse2dLease_ = {};
+
+        qiewer::preview::Browse2DCpuPayload cpuPayload;
+        std::uint32_t sourceWidth = 0u;
+        std::uint32_t sourceHeight = 0u;
+        std::wstring error;
+        const bool ok = req.bounded != 0u
+            ? session_.DecodeBrowse2DBounded(path, req.maximumEdge, cpuPayload, sourceWidth, sourceHeight, error)
+            : session_.DecodeBrowse2D(path, cpuPayload, error);
+        if (!ok || cpuPayload.empty()) {
+            return SendError(
+                header,
+                Status::LoadFailed,
+                error.empty() ? L"3D worker: 2D browse decode failed." : error);
+        }
+
+        Browse2DPayloadKind kind = Browse2DPayloadKind::HdrHalfRgba;
+        const void* srcData = nullptr;
+        std::uint64_t byteCount64 = 0u;
+        std::uint32_t width = 0u;
+        std::uint32_t height = 0u;
+        std::uint8_t explicitEquirect = 0u;
+        std::uint8_t suggestedEquirect = 0u;
+        if (cpuPayload.kind == qiewer::preview::Browse2DCpuPayload::Kind::Hdr && cpuPayload.hdr) {
+            kind = Browse2DPayloadKind::HdrHalfRgba;
+            srcData = cpuPayload.hdr->rgba16.data();
+            byteCount64 = static_cast<std::uint64_t>(cpuPayload.hdr->rgba16.size()) * sizeof(std::uint16_t);
+            width = static_cast<std::uint32_t>(cpuPayload.hdr->width);
+            height = static_cast<std::uint32_t>(cpuPayload.hdr->height);
+            if (req.bounded == 0u) {
+                sourceWidth = width;
+                sourceHeight = height;
+            }
+            explicitEquirect = cpuPayload.hdr->explicitEquirectangular ? 1u : 0u;
+            suggestedEquirect = cpuPayload.hdr->suggestedEquirectangular ? 1u : 0u;
+        } else if (cpuPayload.kind == qiewer::preview::Browse2DCpuPayload::Kind::Texture && cpuPayload.texture) {
+            const auto& tex = *cpuPayload.texture;
+            if (tex.storage == qiewer::preview::TextureStorage::Dds) {
+                kind = Browse2DPayloadKind::TextureDdsEncoded;
+                srcData = tex.encoded.data();
+                byteCount64 = static_cast<std::uint64_t>(tex.encoded.size());
+            } else {
+                kind = Browse2DPayloadKind::TextureRgba8;
+                srcData = tex.rgba8.data();
+                byteCount64 = static_cast<std::uint64_t>(tex.rgba8.size());
+            }
+            width = static_cast<std::uint32_t>(tex.width);
+            height = static_cast<std::uint32_t>(tex.height);
+            sourceWidth = width;
+            sourceHeight = height;
+        } else {
+            return SendError(header, Status::LoadFailed, L"3D worker: unsupported 2D browse payload.");
+        }
+
+        if (!srcData || byteCount64 == 0u || byteCount64 > kMaxBrowse2DPayloadBytes ||
+            byteCount64 > static_cast<std::uint64_t>((std::numeric_limits<std::uint32_t>::max)())) {
+            return SendError(
+                header,
+                Status::SharedSurfaceFailed,
+                L"3D worker: 2D decode payload exceeds shared-memory limit.");
+        }
+
+        fasticc::ipc::CpuSharedSurface surface = fasticc::ipc::CpuSharedSurface::Create(byteCount64, false);
+        if (!surface.IsValid()) {
+            return SendError(header, Status::SharedSurfaceFailed, L"3D worker: failed to allocate 2D shared buffer.");
+        }
+        std::memcpy(surface.Data(), srcData, static_cast<std::size_t>(byteCount64));
+
+        ++resourceId_;
+        if (resourceId_ == 0u) ++resourceId_;
+        ++leaseId_;
+        if (leaseId_ == 0u) ++leaseId_;
+        browse2dSurface_ = std::move(surface);
+        browse2dLease_ = browse2dSurface_.Lease(resourceId_, leaseId_);
+
+        DecodeBrowse2DReadyPayload payload{};
+        payload.lease = browse2dLease_;
+        payload.kind = kind;
+        payload.width = width;
+        payload.height = height;
+        payload.sourceWidth = sourceWidth;
+        payload.sourceHeight = sourceHeight;
+        payload.dataBytes = static_cast<std::uint32_t>(byteCount64);
+        payload.explicitEquirectangular = explicitEquirect;
+        payload.suggestedEquirectangular = suggestedEquirect;
+        const std::size_t labelCopy = (std::min)(cpuPayload.formatLabel.size(), std::size_t{31u});
+        if (labelCopy > 0u) {
+            std::memcpy(payload.formatLabel, cpuPayload.formatLabel.data(), labelCopy * sizeof(wchar_t));
+        }
+
+        MessageHeader response{};
+        response.version = kModelProtocolVersion;
+        response.type = WireType(MessageType::DecodeBrowse2DReady);
+        response.payloadSize = sizeof(payload);
+        response.requestId = header.requestId;
+        response.generation = header.generation;
+        response.resourceId = browse2dLease_.resourceId;
+        return WriteExact(pipe_.Get(), &response, sizeof(response)) &&
+               WriteExact(pipe_.Get(), &payload, sizeof(payload));
+    }
+
+    bool HandleReleaseBrowse2DResource(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(ReleaseBrowse2DResourcePayload)) return false;
+        ReleaseBrowse2DResourcePayload req{};
+        if (!ReadExact(pipe_.Get(), &req, sizeof(req))) return false;
+        if (browse2dSurface_.IsValid() &&
+            req.resourceId == browse2dLease_.resourceId &&
+            req.leaseId == browse2dLease_.leaseId) {
+            browse2dSurface_.Reset();
+            browse2dLease_ = {};
+        }
+        return true;
+    }
+
     UniqueWinHandle pipe_{};
+    bool browse2dOnly_ = false;
     qiewer::preview::PreviewSession session_{};
     std::optional<qiewer::preview::PreparedPreview> staged_{};
     std::wstring stagedPath_;
@@ -677,6 +842,8 @@ private:
     UniqueWinHandle sharedHandle_{};
     SurfaceDescriptor sharedDescriptor_{};
     ResourceLease lease_{};
+    fasticc::ipc::CpuSharedSurface browse2dSurface_{};
+    ResourceLease browse2dLease_{};
     std::uint64_t resourceId_ = 0u;
     std::uint64_t leaseId_ = 0u;
     bool hasEnvironment_ = false;
@@ -685,17 +852,24 @@ private:
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4 || !argv[1] || !argv[2] || !argv[3] ||
+    if ((argc != 4 && argc != 5) || !argv[1] || !argv[2] || !argv[3] ||
         std::wcscmp(argv[1], L"--qiewer-model-worker") != 0 ||
         std::wcscmp(argv[2], L"--pipe") != 0 || !*argv[3]) {
         return 2;
+    }
+    bool browse2dOnly = false;
+    if (argc == 5) {
+        if (!argv[4] || std::wcscmp(argv[4], L"--browse2d-only") != 0) {
+            return 2;
+        }
+        browse2dOnly = true;
     }
     UniqueWinHandle pipe;
     if (!fasticc::ipc::pipe::ConnectClientPipe(argv[3], pipe, 5000u)) {
         return 3;
     }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    WorkerServer server(std::move(pipe));
+    WorkerServer server(std::move(pipe), browse2dOnly);
     std::wstring error;
     const bool initialized = server.Initialize(error);
     const int result = initialized ? server.Run() : 4;

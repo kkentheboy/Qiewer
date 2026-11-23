@@ -1,6 +1,9 @@
 #include "raw_worker.h"
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
+#ifndef QIEWER_MEDIA_WORKER_SERVER
+#include "ipc/media_worker_client_win.h"
+#endif
 #include "performance_metrics.h"
 #include "raw_core/raw_core_libraw_adapter.h"
 #include "raw_orientation.h"
@@ -990,10 +993,11 @@ struct LibRawApi {
     }
 };
 
-bool WriteLibRawBitmap(
-    const std::wstring& outputPath,
+bool EncodeLibRawBitmapToMemory(
     const LibRawProcessedImage& image,
-    UINT orientation) {
+    UINT orientation,
+    std::vector<BYTE>& outBytes) {
+    outBytes.clear();
     if (image.width == 0u || image.height == 0u || image.bits != 8u ||
         image.colors != 3u) {
         return false;
@@ -1013,55 +1017,29 @@ bool WriteLibRawBitmap(
     fileHeader.bfType = 0x4D42u;
     fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
     const std::uint64_t totalBytes = static_cast<std::uint64_t>(fileHeader.bfOffBits) + bitmapBytes;
-    if (totalBytes > std::numeric_limits<DWORD>::max()) return false;
+    if (totalBytes > std::numeric_limits<DWORD>::max() || totalBytes > kMaximumFullRawBytes) return false;
     fileHeader.bfSize = static_cast<DWORD>(totalBytes);
     infoHeader.biSize = sizeof(BITMAPINFOHEADER);
     infoHeader.biWidth = static_cast<LONG>(oriented.width);
-    infoHeader.biHeight = -static_cast<LONG>(oriented.height); // Oriented output remains top-down.
+    infoHeader.biHeight = -static_cast<LONG>(oriented.height);
     infoHeader.biPlanes = 1u;
     infoHeader.biBitCount = 24u;
     infoHeader.biCompression = BI_RGB;
     infoHeader.biSizeImage = static_cast<DWORD>(bitmapBytes);
 
-    const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    bool ok = true;
-    auto writeExact = [&](const void* data, DWORD bytes) {
-        const auto* cursor = static_cast<const unsigned char*>(data);
-        DWORD remaining = bytes;
-        while (remaining != 0u) {
-            DWORD written = 0u;
-            if (!WriteFile(file, cursor, remaining, &written, nullptr) || written == 0u) return false;
-            cursor += written;
-            remaining -= written;
-        }
-        return true;
-    };
-    constexpr std::size_t kBmpWriteChunkBytes = 2u * 1024u * 1024u;
+    try {
+        outBytes.resize(static_cast<std::size_t>(totalBytes));
+    } catch (...) {
+        outBytes.clear();
+        return false;
+    }
     const std::size_t headerBytes = sizeof(fileHeader) + sizeof(infoHeader);
-    const std::size_t chunkCapacity = std::max<std::size_t>(kBmpWriteChunkBytes, headerBytes + stride);
-    std::vector<unsigned char> chunk;
-    chunk.resize(chunkCapacity);
-    std::size_t chunkUsed = 0u;
-    auto flushChunk = [&]() {
-        if (chunkUsed == 0u) return true;
-        const bool flushed = writeExact(chunk.data(), static_cast<DWORD>(chunkUsed));
-        chunkUsed = 0u;
-        return flushed;
-    };
-    std::memcpy(chunk.data(), &fileHeader, sizeof(fileHeader));
-    std::memcpy(chunk.data() + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
-    chunkUsed = headerBytes;
-
+    std::memcpy(outBytes.data(), &fileHeader, sizeof(fileHeader));
+    std::memcpy(outBytes.data() + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
     const std::size_t pixelRowBytes = static_cast<std::size_t>(oriented.width) * 3u;
     const std::size_t padBytes = stride - pixelRowBytes;
-    for (std::uint32_t y = 0u; ok && y < oriented.height; ++y) {
-        if (chunkUsed + stride > chunk.size()) {
-            ok = flushChunk();
-            if (!ok) break;
-        }
-        unsigned char* row = chunk.data() + chunkUsed;
+    for (std::uint32_t y = 0u; y < oriented.height; ++y) {
+        unsigned char* row = outBytes.data() + headerBytes + static_cast<std::size_t>(y) * stride;
         for (std::uint32_t x = 0u; x < oriented.width; ++x) {
             const auto sourcePoint = qiewer::raw::MapOrientedRawPixelToSource(
                 x, y, image.width, image.height, orientation);
@@ -1073,9 +1051,33 @@ bool WriteLibRawBitmap(
             row[out + 2u] = image.data[in + 0u];
         }
         if (padBytes != 0u) std::memset(row + pixelRowBytes, 0, padBytes);
-        chunkUsed += stride;
     }
-    if (ok) ok = flushChunk();
+    return true;
+}
+
+bool WriteLibRawBitmap(
+    const std::wstring& outputPath,
+    const LibRawProcessedImage& image,
+    UINT orientation) {
+    std::vector<BYTE> bytes;
+    if (!EncodeLibRawBitmapToMemory(image, orientation, bytes) || bytes.empty()) return false;
+
+    const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    const BYTE* cursor = bytes.data();
+    std::size_t remaining = bytes.size();
+    while (remaining != 0u) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 2u * 1024u * 1024u));
+        DWORD written = 0u;
+        if (!WriteFile(file, cursor, chunk, &written, nullptr) || written == 0u) {
+            ok = false;
+            break;
+        }
+        cursor += written;
+        remaining -= written;
+    }
     CloseHandle(file);
     if (!ok) DeleteFileW(outputPath.c_str());
     return ok;
@@ -1086,10 +1088,12 @@ enum class LibRawRenderProfile : std::uint8_t {
     BoundedColorDraft,
 };
 
-HRESULT DecodeLibRawToFile(
+HRESULT DecodeLibRawInternal(
     const std::wstring& source,
     const std::wstring& outputPath,
-    LibRawRenderProfile profile) {
+    LibRawRenderProfile profile,
+    std::vector<BYTE>* outMemoryBytes = nullptr) {
+    if (outMemoryBytes) outMemoryBytes->clear();
     auto logRawMetadata = [&](const rawcore::RawCoreInputDiagnostics& input, const char* detail) {
         if (!fasticc::VerboseDiagnosticsEnabled()) return;
         const wchar_t* wbSource = input.cameraWhiteBalanceValid ? L"camera" :
@@ -1144,11 +1148,16 @@ HRESULT DecodeLibRawToFile(
         rawcore::RawCoreProductionSnapshot rawCoreProduction;
         rawcore::RunRawCoreProduction(raw, rawCoreProduction);
         logRawMetadata(rawCoreProduction.input, rawCoreProduction.detail.c_str());
-        if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
-            rawcore::WriteRawCoreLegacyBitmap(
-                outputPath, rawCoreProduction.result, sourceOrientation)) {
-            api.close(raw);
-            return S_OK;
+        if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok) {
+            const bool producedOk = outMemoryBytes
+                ? rawcore::EncodeRawCoreLegacyBitmapToMemory(
+                    rawCoreProduction.result, sourceOrientation, *outMemoryBytes)
+                : rawcore::WriteRawCoreLegacyBitmap(
+                    outputPath, rawCoreProduction.result, sourceOrientation);
+            if (producedOk) {
+                api.close(raw);
+                return S_OK;
+            }
         }
     }
 
@@ -1201,22 +1210,32 @@ HRESULT DecodeLibRawToFile(
     // dcraw_make_mem_image is an output-stage API: LibRaw has already applied
     // imgdata.sizes.flip/user_flip to this raster. Applying sourceOrientation a
     // second time here double-rotates portrait RAWs on legacy/fallback routes.
-    const bool written = error == 0 && image &&
-        WriteLibRawBitmap(outputPath, *image, 1u);
+    const bool written = error == 0 && image && (outMemoryBytes
+        ? EncodeLibRawBitmapToMemory(*image, 1u, *outMemoryBytes)
+        : WriteLibRawBitmap(outputPath, *image, 1u));
     if (image) api.clearMem(image);
     api.close(raw);
     if (!written) {
-        DeleteFileW(outputPath.c_str());
+        if (!outMemoryBytes && !outputPath.empty()) DeleteFileW(outputPath.c_str());
+        if (outMemoryBytes) outMemoryBytes->clear();
         return error == 0 ? E_FAIL : HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
     }
     return S_OK;
+}
+
+HRESULT DecodeLibRawToFile(
+    const std::wstring& source,
+    const std::wstring& outputPath,
+    LibRawRenderProfile profile) {
+    return DecodeLibRawInternal(source, outputPath, profile, nullptr);
 }
 
 HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
     return DecodeLibRawToFile(source, outputPath, LibRawRenderProfile::Full);
 }
 
-bool ReadLibRawShootingMetadataToFile(const std::wstring& source, const std::wstring& outputPath) {
+bool FormatLibRawShootingMetadataBytes(const std::wstring& source, std::vector<BYTE>& outBytes) {
+    outBytes.clear();
     LibRawApi api;
     if (!api.Load()) return false;
     std::unique_ptr<LibRawDataOpaque, LibRawApi::CloseFn> raw(api.init(0u), api.close);
@@ -1229,8 +1248,17 @@ bool ReadLibRawShootingMetadataToFile(const std::wstring& source, const std::wst
         ShootingCameraName(text(raw->idata.make), text(raw->idata.model)),
         text(raw->lens.Lens), fields.focal_len, fields.aperture, fields.shutter, fields.iso_speed};
     const auto display = FormatShootingMetadata(info);
-    return WriteBytes(outputPath, reinterpret_cast<const BYTE*>(display.data()),
-        display.size() * sizeof(wchar_t));
+    if (display.empty()) return false;
+    const std::size_t bytes = display.size() * sizeof(wchar_t);
+    outBytes.resize(bytes);
+    std::memcpy(outBytes.data(), display.data(), bytes);
+    return true;
+}
+
+bool ReadLibRawShootingMetadataToFile(const std::wstring& source, const std::wstring& outputPath) {
+    std::vector<BYTE> bytes;
+    return FormatLibRawShootingMetadataBytes(source, bytes) &&
+        WriteBytes(outputPath, bytes.data(), bytes.size());
 }
 
 HRESULT DecodeLibRawColorDraftToFile(const std::wstring& source, const std::wstring& outputPath) {
@@ -1252,7 +1280,11 @@ WICBitmapTransformOptions RawOrientationToTransform(UINT orientation) noexcept {
     }
 }
 
-HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+HRESULT DecodeWicRawFullInternal(
+    const std::wstring& source,
+    const std::wstring& outputPath,
+    std::vector<BYTE>* outMemoryBytes = nullptr) {
+    if (outMemoryBytes) outMemoryBytes->clear();
     IWICImagingFactory* factory = nullptr;
     IWICBitmapDecoder* decoder = nullptr;
     IWICBitmapFrameDecode* frame = nullptr;
@@ -1260,7 +1292,9 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
     IWICColorContext* srgb = nullptr;
     IWICBitmapFlipRotator* rotator = nullptr;
     IWICFormatConverter* converter = nullptr;
-    IWICStream* stream = nullptr;
+    IWICStream* fileStream = nullptr;
+    IStream* memStream = nullptr;
+    IStream* encodeStream = nullptr;
     IWICBitmapEncoder* encoder = nullptr;
     IWICBitmapFrameEncode* outputFrame = nullptr;
     IPropertyBag2* properties = nullptr;
@@ -1274,14 +1308,10 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
     if (SUCCEEDED(hr)) hr = frame->QueryInterface(IID_PPV_ARGS(&developRaw));
     if (SUCCEEDED(hr) && developRaw) {
-        // A full-detail request must use the RAW codec's real developed raster,
-        // not another embedded JPEG. RAW codecs are required to support render
-        // mode; treat a rejected BestQuality request as an unavailable full path.
         developRaw->LoadParameterSet(WICAsShotParameterSet);
         hr = developRaw->SetRenderMode(WICRawRenderModeBestQuality);
         if (SUCCEEDED(hr) && SUCCEEDED(factory->CreateColorContext(&srgb)) && srgb &&
             SUCCEEDED(srgb->InitializeFromExifColorSpace(1u))) {
-            // Destination profile support varies by codec, so keep this best-effort.
             developRaw->SetDestinationColorContext(srgb);
         }
     }
@@ -1308,10 +1338,18 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
             0.0,
             WICBitmapPaletteTypeCustom);
     }
-    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(outputPath.c_str(), GENERIC_WRITE);
+    if (SUCCEEDED(hr)) {
+        if (outMemoryBytes) {
+            hr = CreateStreamOnHGlobal(nullptr, TRUE, &memStream);
+            encodeStream = memStream;
+        } else {
+            hr = factory->CreateStream(&fileStream);
+            if (SUCCEEDED(hr)) hr = fileStream->InitializeFromFilename(outputPath.c_str(), GENERIC_WRITE);
+            encodeStream = fileStream;
+        }
+    }
     if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatBmp, nullptr, &encoder);
-    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(encodeStream, WICBitmapEncoderNoCache);
     if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&outputFrame, &properties);
     if (SUCCEEDED(hr)) hr = outputFrame->Initialize(properties);
     if (SUCCEEDED(hr)) hr = outputFrame->SetSize(width, height);
@@ -1323,11 +1361,36 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
     if (SUCCEEDED(hr)) hr = outputFrame->WriteSource(converter, nullptr);
     if (SUCCEEDED(hr)) hr = outputFrame->Commit();
     if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (SUCCEEDED(hr) && outMemoryBytes && memStream) {
+        STATSTG stat{};
+        HGLOBAL hglobal = nullptr;
+        if (SUCCEEDED(memStream->Stat(&stat, STATFLAG_NONAME)) &&
+            SUCCEEDED(GetHGlobalFromStream(memStream, &hglobal)) &&
+            hglobal && stat.cbSize.QuadPart > 0u &&
+            stat.cbSize.QuadPart <= kMaximumFullRawBytes) {
+            void* locked = GlobalLock(hglobal);
+            if (locked) {
+                try {
+                    outMemoryBytes->resize(static_cast<std::size_t>(stat.cbSize.QuadPart));
+                    std::memcpy(outMemoryBytes->data(), locked, outMemoryBytes->size());
+                } catch (...) {
+                    outMemoryBytes->clear();
+                    hr = E_OUTOFMEMORY;
+                }
+                GlobalUnlock(hglobal);
+            } else {
+                hr = E_FAIL;
+            }
+        } else if (SUCCEEDED(hr)) {
+            hr = E_FAIL;
+        }
+    }
 
     if (properties) properties->Release();
     if (outputFrame) outputFrame->Release();
     if (encoder) encoder->Release();
-    if (stream) stream->Release();
+    if (fileStream) fileStream->Release();
+    if (memStream) memStream->Release();
     if (converter) converter->Release();
     if (rotator) rotator->Release();
     if (srgb) srgb->Release();
@@ -1336,12 +1399,14 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
     if (decoder) decoder->Release();
     if (factory) factory->Release();
     if (hr == E_NOINTERFACE) {
-        // A decoder that can open the file but does not expose IWICDevelopRaw
-        // only provides preview/container access; it is not a full RAW codec.
         hr = WINCODEC_ERR_COMPONENTNOTFOUND;
     }
-    if (FAILED(hr)) DeleteFileW(outputPath.c_str());
+    if (FAILED(hr) && !outMemoryBytes && !outputPath.empty()) DeleteFileW(outputPath.c_str());
     return hr;
+}
+
+HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+    return DecodeWicRawFullInternal(source, outputPath, nullptr);
 }
 
 
@@ -1546,6 +1611,23 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     return 3;
 }
 
+static void PersistRawPreviewCacheEntry(
+    const std::wstring& persistentCache,
+    const RawWorkerResult& result,
+    std::uintmax_t maximumCacheBytes) {
+    if (persistentCache.empty() || result.encodedPreview.empty()) return;
+    WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
+    if (result.previewSource != RawWorkerPreviewSource::Unknown) {
+        WritePreviewMetadata(
+            persistentCache, result.previewSource, result.containerOrientation,
+            result.encodedPreview.data(), result.encodedPreview.size());
+    }
+    static std::atomic<unsigned int> trimCounter{0};
+    if ((trimCounter.fetch_add(1) & 31u) == 0u) {
+        TrimPersistentRawCache(std::max<std::uintmax_t>(64ull * 1024ull * 1024ull, maximumCacheBytes));
+    }
+}
+
 RawWorkerResult DecodeRawPreviewIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
@@ -1554,7 +1636,6 @@ RawWorkerResult DecodeRawPreviewIsolated(
     std::uintmax_t maximumCacheBytes,
     bool backgroundLane,
     const std::function<bool()>& shouldCancel) {
-    (void)backgroundLane;
     RawWorkerResult result;
     const ULONGLONG isolatedStarted = GetTickCount64();
     requestedEdge = NormalizeRawPreviewEdge(requestedEdge);
@@ -1599,6 +1680,31 @@ RawWorkerResult DecodeRawPreviewIsolated(
         result.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
         return result;
     }
+
+#ifndef QIEWER_MEDIA_WORKER_SERVER
+    {
+        auto& client = ipc::mediaworker::MediaWorkerClient::Shared();
+        const auto mediaStatus = client.DecodeRawPreview(
+            sourcePath, timeoutMs, allowShellFallback, requestedEdge,
+            backgroundLane, result, shouldCancel);
+        if (mediaStatus == ipc::mediaworker::CallStatus::Success && !result.encodedPreview.empty()) {
+            PersistRawPreviewCacheEntry(persistentCache, result, maximumCacheBytes);
+            result.totalElapsedMs = GetTickCount64() - isolatedStarted;
+            return result;
+        }
+        const bool fallbackToOneShot =
+            mediaStatus == ipc::mediaworker::CallStatus::Disabled ||
+            (mediaStatus == ipc::mediaworker::CallStatus::WorkerUnavailable &&
+             !ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
+        if (!fallbackToOneShot) {
+            result.totalElapsedMs = GetTickCount64() - isolatedStarted;
+            return result;
+        }
+        result = {};
+    }
+#else
+    (void)backgroundLane;
+#endif
 
     // Do not keep a RAW worker process resident. Vendor codecs can retain
     // hundreds of megabytes and a blocked provider previously survived behind
@@ -1707,18 +1813,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
             result.usedShellFallback = false;
             (void)ReadPreviewMetadata(
                 output, result.encodedPreview, result.previewSource, result.containerOrientation);
-            if (!persistentCache.empty()) {
-                WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
-                if (result.previewSource != RawWorkerPreviewSource::Unknown) {
-                    WritePreviewMetadata(
-                        persistentCache, result.previewSource, result.containerOrientation,
-                        result.encodedPreview.data(), result.encodedPreview.size());
-                }
-                static std::atomic<unsigned int> trimCounter{0};
-                if ((trimCounter.fetch_add(1) & 31u) == 0u) {
-                    TrimPersistentRawCache(std::max<std::uintmax_t>(64ull * 1024ull * 1024ull, maximumCacheBytes));
-                }
-            }
+            PersistRawPreviewCacheEntry(persistentCache, result, maximumCacheBytes);
         } else if (exitCode == 10u) {
             result.result = WINCODEC_ERR_COMPONENTNOTFOUND;
             result.failureKind = RawWorkerFailureKind::StableUnsupported;
@@ -1866,6 +1961,18 @@ RawWorkerResult DecodeRawColorDraftIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
     const std::function<bool()>& shouldCancel) {
+#ifndef QIEWER_MEDIA_WORKER_SERVER
+    {
+        RawWorkerResult result;
+        const auto mediaStatus = ipc::mediaworker::MediaWorkerClient::Shared().DecodeRawColorDraft(
+            sourcePath, timeoutMs, result, shouldCancel);
+        const bool fallbackToOneShot =
+            mediaStatus == ipc::mediaworker::CallStatus::Disabled ||
+            (mediaStatus == ipc::mediaworker::CallStatus::WorkerUnavailable &&
+             !ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
+        if (!fallbackToOneShot) return result;
+    }
+#endif
     return DecodeRawLibRawIsolated(sourcePath, timeoutMs, LibRawWorkerRequest::Draft, shouldCancel);
 }
 
@@ -1873,11 +1980,35 @@ RawWorkerResult DecodeRawFullIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
     const std::function<bool()>& shouldCancel) {
+#ifndef QIEWER_MEDIA_WORKER_SERVER
+    {
+        RawWorkerResult result;
+        const auto mediaStatus = ipc::mediaworker::MediaWorkerClient::Shared().DecodeRawFull(
+            sourcePath, timeoutMs, result, shouldCancel);
+        const bool fallbackToOneShot =
+            mediaStatus == ipc::mediaworker::CallStatus::Disabled ||
+            (mediaStatus == ipc::mediaworker::CallStatus::WorkerUnavailable &&
+             !ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
+        if (!fallbackToOneShot) return result;
+    }
+#endif
     return DecodeRawLibRawIsolated(sourcePath, timeoutMs, LibRawWorkerRequest::Full, shouldCancel);
 }
 
 std::wstring ReadRawShootingMetadataIsolated(
     const std::wstring& sourcePath, const std::function<bool()>& shouldCancel) {
+#ifndef QIEWER_MEDIA_WORKER_SERVER
+    {
+        std::wstring metadata;
+        const auto mediaStatus = ipc::mediaworker::MediaWorkerClient::Shared().ReadRawShootingMetadata(
+            sourcePath, 4000, metadata, shouldCancel);
+        const bool fallbackToOneShot =
+            mediaStatus == ipc::mediaworker::CallStatus::Disabled ||
+            (mediaStatus == ipc::mediaworker::CallStatus::WorkerUnavailable &&
+             !ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
+        if (!fallbackToOneShot) return metadata;
+    }
+#endif
     const auto result = DecodeRawLibRawIsolated(
         sourcePath, 4000, LibRawWorkerRequest::ShootingMetadata, shouldCancel);
     const auto& bytes = result.encodedPreview;
@@ -1905,5 +2036,69 @@ bool ClearRawPreviewCache() {
     }
     return ok;
 }
+
+namespace raw_worker_ops {
+
+HRESULT DecodeRawPreviewInMemory(
+    const std::wstring& sourcePath,
+    bool allowShellFallback,
+    UINT requestedEdge,
+    std::vector<BYTE>& outBytes,
+    RawWorkerPreviewSource& outSource,
+    UINT& outContainerOrientation,
+    RawWorkerFailureKind& outFailureKind) {
+    (void)allowShellFallback;
+    outBytes.clear();
+    outSource = RawWorkerPreviewSource::Unknown;
+    outContainerOrientation = 0u;
+    outFailureKind = RawWorkerFailureKind::None;
+    const UINT edge = NormalizeRawPreviewEdge(requestedEdge);
+    UINT embeddedEdge = 0u;
+    if (ExtractEmbeddedJpegToBytes(sourcePath, outBytes, edge, {}, &embeddedEdge, &outContainerOrientation) &&
+        !outBytes.empty()) {
+        outSource = RawWorkerPreviewSource::EmbeddedJpeg;
+        return S_OK;
+    }
+    return DecodeRawFullInMemory(sourcePath, false, outBytes, outSource, outFailureKind);
+}
+
+HRESULT DecodeRawFullInMemory(
+    const std::wstring& sourcePath,
+    bool colorDraft,
+    std::vector<BYTE>& outBytes,
+    RawWorkerPreviewSource& outSource,
+    RawWorkerFailureKind& outFailureKind) {
+    outBytes.clear();
+    outSource = RawWorkerPreviewSource::Unknown;
+    outFailureKind = RawWorkerFailureKind::None;
+    const LibRawRenderProfile profile =
+        colorDraft ? LibRawRenderProfile::BoundedColorDraft : LibRawRenderProfile::Full;
+    HRESULT hr = DecodeLibRawInternal(sourcePath, {}, profile, &outBytes);
+    if (SUCCEEDED(hr) && !outBytes.empty()) {
+        outSource = RawWorkerPreviewSource::LibRawDeveloped;
+        return S_OK;
+    }
+    outBytes.clear();
+    if (!colorDraft) {
+        hr = DecodeWicRawFullInternal(sourcePath, {}, &outBytes);
+        if (SUCCEEDED(hr) && !outBytes.empty()) {
+            outSource = RawWorkerPreviewSource::WicRawDeveloped;
+            return S_OK;
+        }
+        outBytes.clear();
+    }
+    outFailureKind = hr == WINCODEC_ERR_COMPONENTNOTFOUND
+        ? RawWorkerFailureKind::StableUnsupported
+        : RawWorkerFailureKind::OutputFailure;
+    return FAILED(hr) ? hr : E_FAIL;
+}
+
+bool ReadRawShootingMetadataInMemory(
+    const std::wstring& sourcePath,
+    std::vector<BYTE>& outBytes) {
+    return FormatLibRawShootingMetadataBytes(sourcePath, outBytes);
+}
+
+}  // namespace raw_worker_ops
 
 }  // namespace fasticc

@@ -142,9 +142,17 @@ call :require_artifact "build\QiewerCmykThumbnail.dll"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerAiPreviewHost.exe"
 if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerMediaWorker.exe"
+if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerModelPreviewHost.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerModelWorker.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerRestoreWorker.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerMediaWorkerTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerRestoreWorkerTests.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerThumbnailRegistrationProbe.exe"
 if errorlevel 1 goto :failed
@@ -273,8 +281,10 @@ copy /y "build\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_
 copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
+copy /y "build\QiewerMediaWorker.exe" "dist\QiewerMediaWorker.exe" >nul
 copy /y "build\QiewerModelPreviewHost.exe" "dist\QiewerModelPreviewHost.exe" >nul
 copy /y "build\QiewerModelWorker.exe" "dist\QiewerModelWorker.exe" >nul
+copy /y "build\QiewerRestoreWorker.exe" "dist\QiewerRestoreWorker.exe" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed
@@ -288,8 +298,10 @@ if not exist "dist\haarcascades\haarcascade_eye.xml" goto :failed
 if not exist "dist\QiewerThumbnail.dll" goto :failed
 if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
 if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
+if not exist "dist\QiewerMediaWorker.exe" goto :failed
 if not exist "dist\QiewerModelPreviewHost.exe" goto :failed
 if not exist "dist\QiewerModelWorker.exe" goto :failed
+if not exist "dist\QiewerRestoreWorker.exe" goto :failed
 
 rem Compile the installer from a private stage, not dist\. dist may contain a
 rem Qiewer.exe currently used for manual testing or DLLs temporarily held by
@@ -315,8 +327,10 @@ copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\haarcascades\h
 copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed
+copy /y "build\QiewerMediaWorker.exe" "%PACKAGE_STAGE%\QiewerMediaWorker.exe" >nul || goto :failed
 copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHost.exe" >nul || goto :failed
 copy /y "build\QiewerModelWorker.exe" "%PACKAGE_STAGE%\QiewerModelWorker.exe" >nul || goto :failed
+copy /y "build\QiewerRestoreWorker.exe" "%PACKAGE_STAGE%\QiewerRestoreWorker.exe" >nul || goto :failed
 
 rem Compile the installer from the private release stage.
 "%PYTHON_EXE%" tools\generate_installer_registry_cleanup.py --output installer\_package_stage\qiewer-owned-registry-values.json

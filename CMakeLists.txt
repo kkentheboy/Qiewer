@@ -96,7 +96,13 @@ endif()
 
 if(QIEWER_OPENCV_ENABLED)
     set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp src/auto_optimize_restore_adapter.cpp)
-    set(QIEWER_RESTORE_ENGINE_SOURCE src/restore_engine.cpp)
+    if(WIN32)
+        set(QIEWER_RESTORE_ENGINE_SOURCE
+            src/restore_engine.cpp
+            src/ipc/restore_worker_client_win.cpp)
+    else()
+        set(QIEWER_RESTORE_ENGINE_SOURCE src/restore_engine.cpp)
+    endif()
 else()
     set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp)
     set(QIEWER_RESTORE_ENGINE_SOURCE)
@@ -353,8 +359,10 @@ if(WIN32)
         src/settings.cpp
         src/file_scan.cpp
         src/raw_worker.cpp
+        src/ipc/media_worker_client_win.cpp
         src/raw_core/raw_core.cpp
-        src/raw_core/raw_core_libraw_adapter.cpp        src/jpeg_transform.cpp
+        src/raw_core/raw_core_libraw_adapter.cpp
+        src/jpeg_transform.cpp
         src/jpeg_fast_decoder.cpp
         src/sequence_runtime.cpp
         src/animation_runtime.cpp
@@ -393,6 +401,7 @@ if(WIN32)
         src/batch_conversion_ui.cpp
         src/tooltip_catalog.cpp
         src/png_structure.cpp
+        src/png_lossless_reencode.cpp
         src/png_quantizer.cpp
         src/png_perceptual.cpp
         src/performance_metrics.cpp
@@ -636,6 +645,106 @@ if(WIN32)
             $<$<CONFIG:Release>:/OPT:REF>
             $<$<CONFIG:Release>:/OPT:ICF>)
     endif()
+
+    # Persistent background/foreground worker for PNG lossless re-encode and
+    # RAW/shooting-metadata decode. Keeps LibRaw/WIC isolation out of Qiewer.exe.
+    add_executable(QiewerMediaWorker
+        tools/media_worker.cpp
+        src/png_lossless_reencode.cpp
+        src/png_structure.cpp
+        src/raw_worker.cpp
+        src/raw_core/raw_core.cpp
+        src/raw_core/raw_core_libraw_adapter.cpp
+        src/atomic_file_writer.cpp
+        src/diagnostics.cpp
+        src/file_identity.cpp
+        src/path_utils.cpp
+        src/performance_metrics.cpp
+        src/thread_pool.cpp
+    )
+    target_compile_features(QiewerMediaWorker PRIVATE cxx_std_17)
+    target_include_directories(QiewerMediaWorker PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${QIEWER_LIBRAW_INCLUDE_DIR}")
+    target_compile_definitions(QiewerMediaWorker PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+        QIEWER_MEDIA_WORKER_SERVER=1
+        QIEWER_HAS_GENERATED_SOURCE_FINGERPRINT=1
+        QIEWER_VERSION_DEFINE="${QIEWER_VERSION}"
+        QIEWER_VERSION_WIDE=L\"${QIEWER_VERSION}\")
+    target_link_libraries(QiewerMediaWorker PRIVATE
+        advapi32
+        dbghelp
+        gdi32
+        ole32
+        propsys
+        shell32
+        shlwapi
+        user32
+        windowscodecs)
+    set_target_properties(QiewerMediaWorker PROPERTIES
+        OUTPUT_NAME "QiewerMediaWorker"
+        VERSION "${QIEWER_VERSION}")
+    if(MSVC)
+        set_property(TARGET QiewerMediaWorker PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerMediaWorker PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/GL>)
+        target_link_options(QiewerMediaWorker PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+    if(QIEWER_LIBRAW_DLL)
+        add_custom_command(TARGET QiewerMediaWorker POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_LIBRAW_DLL}" "$<TARGET_FILE_DIR:QiewerMediaWorker>/libraw.dll"
+            COMMENT "QiewerMediaWorker: staging bundled LibRaw runtime")
+    endif()
+
+    # Persistent isolated worker for restore_sdk.dll (zero OpenCV dependency).
+    add_executable(QiewerRestoreWorker
+        tools/restore_worker.cpp
+    )
+    target_compile_features(QiewerRestoreWorker PRIVATE cxx_std_17)
+    target_include_directories(QiewerRestoreWorker PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerRestoreWorker PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerRestoreWorker PRIVATE
+        advapi32
+        ole32
+        shell32
+        shlwapi
+        user32)
+    set_target_properties(QiewerRestoreWorker PROPERTIES
+        OUTPUT_NAME "QiewerRestoreWorker"
+        VERSION "${QIEWER_VERSION}")
+    if(MSVC)
+        set_property(TARGET QiewerRestoreWorker PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerRestoreWorker PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/GL>)
+        target_link_options(QiewerRestoreWorker PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+
+    add_dependencies(Qiewer QiewerMediaWorker QiewerRestoreWorker)
 
     add_executable(QiewerThumbnailRegistrationProbe
         tools/thumbnail_registration_probe.cpp
@@ -1001,7 +1110,7 @@ if(WIN32)
             "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
         ENVIRONMENT
             "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
-    add_dependencies(QiewerCoreTests QiewerStageRestoreSdkRuntime)
+    add_dependencies(QiewerCoreTests QiewerStageRestoreSdkRuntime QiewerRestoreWorker)
 endif()
 
 add_executable(QiewerPathUtilsTests
@@ -1727,9 +1836,66 @@ if(WIN32)
             "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
         ENVIRONMENT
             "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
+    add_dependencies(QiewerEditHistoryTests QiewerStageRestoreSdkRuntime QiewerRestoreWorker)
 endif()
 
 if(WIN32)
+    add_executable(QiewerMediaWorkerTests
+        tools/tests/test_media_worker.cpp
+        src/ipc/media_worker_client_win.cpp
+        src/file_identity.cpp
+        src/path_utils.cpp
+    )
+    target_compile_features(QiewerMediaWorkerTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerMediaWorkerTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerMediaWorkerTests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerMediaWorkerTests PRIVATE
+        advapi32 ole32 shell32 shlwapi user32 windowscodecs)
+    if(MSVC)
+        set_property(TARGET QiewerMediaWorkerTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerMediaWorkerTests PRIVATE /W4 /WX /permissive- /utf-8 /UNDEBUG)
+    endif()
+    add_dependencies(QiewerMediaWorkerTests QiewerMediaWorker)
+    add_test(NAME QiewerMediaWorkerTests COMMAND QiewerMediaWorkerTests)
+
+    if(QIEWER_OPENCV_ENABLED)
+        add_executable(QiewerRestoreWorkerTests
+            tools/tests/test_restore_worker.cpp
+            ${QIEWER_RESTORE_ENGINE_SOURCE}
+        )
+        target_compile_features(QiewerRestoreWorkerTests PRIVATE cxx_std_17)
+        target_include_directories(QiewerRestoreWorkerTests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            ${OpenCV_INCLUDE_DIRS})
+        target_compile_definitions(QiewerRestoreWorkerTests PRIVATE
+            FASTICC_HAVE_OPENCV=1
+            UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+        target_link_libraries(QiewerRestoreWorkerTests PRIVATE
+            ${OpenCV_LIBS}
+            advapi32 ole32 shell32 shlwapi user32)
+        if(MSVC)
+            set_property(TARGET QiewerRestoreWorkerTests PROPERTY
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            target_compile_options(QiewerRestoreWorkerTests PRIVATE /W4 /WX /permissive- /utf-8 /UNDEBUG)
+        endif()
+        if(EXISTS "${QIEWER_OPENCV_RUNTIME}")
+            add_custom_command(TARGET QiewerRestoreWorkerTests POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:QiewerRestoreWorkerTests>/opencv_world4130.dll"
+                COMMENT "QiewerRestoreWorkerTests: staging OpenCV runtime")
+        endif()
+        add_dependencies(QiewerRestoreWorkerTests QiewerRestoreWorker QiewerStageRestoreSdkRuntime)
+        add_test(NAME QiewerRestoreWorkerTests COMMAND QiewerRestoreWorkerTests)
+        set_tests_properties(QiewerRestoreWorkerTests PROPERTIES
+            ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
+            ENVIRONMENT
+                "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
+    endif()
+
     add_executable(QiewerThumbnailBadgeTests
         tools/tests/test_thumbnail_badge.cpp)
     target_compile_features(QiewerThumbnailBadgeTests PRIVATE cxx_std_17)
@@ -1931,8 +2097,12 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerShellDropHost
     QiewerCmykThumbnail
     QiewerAiPreviewHost
+    QiewerMediaWorker
     QiewerModelPreviewHost
     QiewerModelWorker
+    QiewerRestoreWorker
+    QiewerMediaWorkerTests
+    QiewerRestoreWorkerTests
     QiewerThumbnailRegistrationProbe
     QiewerThumbnailProviderProbe
     QiewerFormatConversionShellHostTests

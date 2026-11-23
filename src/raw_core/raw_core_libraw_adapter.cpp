@@ -467,10 +467,11 @@ void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& sna
         snapshot.detail, snapshot.captureMicros, snapshot.coreMicros, snapshot.input);
 }
 
-bool WriteRawCoreLegacyBitmap(
-    const std::wstring& outputPath,
+bool EncodeRawCoreLegacyBitmapToMemory(
     qiewer::raw::RawCoreResult& result,
-    std::uint32_t orientation) noexcept {
+    std::uint32_t orientation,
+    std::vector<unsigned char>& outBitmapBytes) noexcept {
+    outBitmapBytes.clear();
     try {
         if (result.width == 0u || result.height == 0u) return false;
         auto owner = std::make_shared<qiewer::raw::RawCoreResult>(std::move(result));
@@ -492,7 +493,10 @@ bool WriteRawCoreLegacyBitmap(
         fileHeader.bfType = 0x4D42u;
         fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
         const std::uint64_t totalBytes = static_cast<std::uint64_t>(fileHeader.bfOffBits) + bitmapBytes;
-        if (totalBytes > (std::numeric_limits<DWORD>::max)()) return false;
+        if (totalBytes > (std::numeric_limits<DWORD>::max)() ||
+            totalBytes > 768ull * 1024ull * 1024ull) {
+            return false;
+        }
         fileHeader.bfSize = static_cast<DWORD>(totalBytes);
         infoHeader.biSize = sizeof(BITMAPINFOHEADER);
         infoHeader.biWidth = static_cast<LONG>(oriented.width);
@@ -502,44 +506,14 @@ bool WriteRawCoreLegacyBitmap(
         infoHeader.biCompression = BI_RGB;
         infoHeader.biSizeImage = static_cast<DWORD>(bitmapBytes);
 
-        const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
-            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        bool ok = true;
-        auto writeExact = [&](const void* data, DWORD bytes) {
-            const auto* cursor = static_cast<const unsigned char*>(data);
-            DWORD remaining = bytes;
-            while (remaining != 0u) {
-                DWORD written = 0u;
-                if (!WriteFile(file, cursor, remaining, &written, nullptr) || written == 0u) return false;
-                cursor += written;
-                remaining -= written;
-            }
-            return true;
-        };
-        constexpr std::size_t kBmpWriteChunkBytes = 2u * 1024u * 1024u;
+        outBitmapBytes.resize(static_cast<std::size_t>(totalBytes));
+        std::memcpy(outBitmapBytes.data(), &fileHeader, sizeof(fileHeader));
+        std::memcpy(outBitmapBytes.data() + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
         const std::size_t headerBytes = sizeof(fileHeader) + sizeof(infoHeader);
-        const std::size_t chunkCapacity = std::max<std::size_t>(kBmpWriteChunkBytes, headerBytes + stride);
-        std::vector<unsigned char> chunk(chunkCapacity);
-        std::size_t chunkUsed = 0u;
-        auto flushChunk = [&]() {
-            if (chunkUsed == 0u) return true;
-            const bool flushed = writeExact(chunk.data(), static_cast<DWORD>(chunkUsed));
-            chunkUsed = 0u;
-            return flushed;
-        };
-        std::memcpy(chunk.data(), &fileHeader, sizeof(fileHeader));
-        std::memcpy(chunk.data() + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
-        chunkUsed = headerBytes;
-
         const std::size_t pixelRowBytes = static_cast<std::size_t>(oriented.width) * 3u;
         const std::size_t padBytes = stride - pixelRowBytes;
-        for (std::uint32_t y = 0u; ok && y < oriented.height; ++y) {
-            if (chunkUsed + stride > chunk.size()) {
-                ok = flushChunk();
-                if (!ok) break;
-            }
-            unsigned char* row = chunk.data() + chunkUsed;
+        for (std::uint32_t y = 0u; y < oriented.height; ++y) {
+            unsigned char* row = outBitmapBytes.data() + headerBytes + static_cast<std::size_t>(y) * stride;
             for (std::uint32_t x = 0u; x < oriented.width; ++x) {
                 const auto sourcePoint = qiewer::raw::MapOrientedRawPixelToSource(
                     x, y, dimensions.width, dimensions.height, orientation);
@@ -551,9 +525,39 @@ bool WriteRawCoreLegacyBitmap(
                 row[out + 2u] = rgb[in];
             }
             if (padBytes != 0u) std::memset(row + pixelRowBytes, 0, padBytes);
-            chunkUsed += stride;
         }
-        if (ok) ok = flushChunk();
+        return true;
+    } catch (...) {
+        outBitmapBytes.clear();
+        return false;
+    }
+}
+
+bool WriteRawCoreLegacyBitmap(
+    const std::wstring& outputPath,
+    qiewer::raw::RawCoreResult& result,
+    std::uint32_t orientation) noexcept {
+    try {
+        std::vector<unsigned char> bitmapBytes;
+        if (!EncodeRawCoreLegacyBitmapToMemory(result, orientation, bitmapBytes) || bitmapBytes.empty()) {
+            return false;
+        }
+        const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        bool ok = true;
+        const unsigned char* cursor = bitmapBytes.data();
+        std::size_t remaining = bitmapBytes.size();
+        while (remaining != 0u) {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(remaining, 2u * 1024u * 1024u));
+            DWORD written = 0u;
+            if (!WriteFile(file, cursor, chunk, &written, nullptr) || written == 0u) {
+                ok = false;
+                break;
+            }
+            cursor += written;
+            remaining -= written;
+        }
         CloseHandle(file);
         if (!ok) DeleteFileW(outputPath.c_str());
         return ok;

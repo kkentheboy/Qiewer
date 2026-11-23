@@ -1,4 +1,5 @@
 #include "restore_engine.h"
+#include "ipc/restore_worker_client_win.h"
 #include "../third_party/restore_sdk/include/restore_sdk.h"
 
 #include <opencv2/core.hpp>
@@ -245,28 +246,88 @@ public:
 class RestoreExecutionService::Impl final {
 public:
     RestoreSdkRuntime runtime;
+#ifdef _WIN32
+    fasticc::ipc::restoreworker::RestoreWorkerClient workerClient;
+#endif
 };
 
 RestoreExecutionService::RestoreExecutionService()
     : impl_(std::make_unique<Impl>()) {}
 
-RestoreExecutionService::~RestoreExecutionService() = default;
+RestoreExecutionService::~RestoreExecutionService() {
+    Shutdown();
+}
 
 RestoreSdkRunStatus RestoreExecutionService::Process(
     const cv::Mat& inputBgr8,
     cv::Mat& outputBgr8,
     RestoreSdkDiagnostics& diagnostics,
     const std::function<bool()>& shouldCancel) {
-    return impl_ ? impl_->runtime.Process(inputBgr8, outputBgr8, diagnostics, shouldCancel)
-                 : RestoreSdkRunStatus::Unavailable;
+    if (!impl_) {
+        return RestoreSdkRunStatus::Unavailable;
+    }
+    diagnostics = {};
+    if (inputBgr8.empty() || inputBgr8.cols <= 0 || inputBgr8.rows <= 0 ||
+        inputBgr8.type() != CV_8UC3) {
+        return impl_->runtime.Process(inputBgr8, outputBgr8, diagnostics, shouldCancel);
+    }
+#ifdef _WIN32
+    cv::Mat workerOutput(inputBgr8.rows, inputBgr8.cols, CV_8UC3);
+    RestoreSdkRunStatus workerStatus = RestoreSdkRunStatus::Unavailable;
+    RestoreSdkDiagnostics workerDiagnostics{};
+    const auto outcome = impl_->workerClient.ProcessBgr8(
+        static_cast<std::uint32_t>(inputBgr8.cols),
+        static_cast<std::uint32_t>(inputBgr8.rows),
+        static_cast<std::uint32_t>(inputBgr8.step[0]),
+        inputBgr8.data,
+        static_cast<std::uint32_t>(workerOutput.step[0]),
+        workerOutput.data,
+        workerStatus,
+        workerDiagnostics,
+        shouldCancel);
+    if (outcome == fasticc::ipc::restoreworker::TransportOutcome::Completed) {
+        diagnostics = workerDiagnostics;
+        if (workerStatus == RestoreSdkRunStatus::Success) {
+            outputBgr8 = std::move(workerOutput);
+        }
+        return workerStatus;
+    }
+    if (outcome == fasticc::ipc::restoreworker::TransportOutcome::Cancelled) {
+        diagnostics = workerDiagnostics;
+        return RestoreSdkRunStatus::Cancelled;
+    }
+    if (outcome == fasticc::ipc::restoreworker::TransportOutcome::TransportFailed) {
+        diagnostics = workerDiagnostics;
+        if (diagnostics.mode.empty()) {
+            diagnostics.mode = "worker";
+        }
+        if (diagnostics.error.empty()) {
+            diagnostics.error = "QiewerRestoreWorker transport failed";
+        }
+        return RestoreSdkRunStatus::Failed;
+    }
+#endif
+    return impl_->runtime.Process(inputBgr8, outputBgr8, diagnostics, shouldCancel);
 }
 
 void RestoreExecutionService::Trim() noexcept {
-    if (impl_) impl_->runtime.Trim();
+    if (!impl_) {
+        return;
+    }
+#ifdef _WIN32
+    impl_->workerClient.Trim();
+#endif
+    impl_->runtime.Trim();
 }
 
 void RestoreExecutionService::Shutdown() noexcept {
-    if (impl_) impl_->runtime.Shutdown();
+    if (!impl_) {
+        return;
+    }
+#ifdef _WIN32
+    impl_->workerClient.Shutdown();
+#endif
+    impl_->runtime.Shutdown();
 }
 
 RestoreSdkRunStatus ProcessRestoreSdkBgr8(

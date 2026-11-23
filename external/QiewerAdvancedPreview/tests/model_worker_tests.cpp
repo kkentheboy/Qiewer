@@ -1019,6 +1019,99 @@ int wmain(int argc, wchar_t** argv) {
     }
     CloseHandle(shutdownObserver);
 
+    // 2D isolated worker mode (--browse2d-only): decodes HDR/EXR out-of-process,
+    // rejects 3D requests cleanly, bounds fast-browse resolution, recovers from crashes,
+    // and honors QIEWER_MODEL_2D_WORKER=0 opt-out.
+    {
+        ModelWorkerClient browse2dClient(true);
+        fasticc::ipc::model3d::Browse2DReply fullHdr;
+        error.clear();
+        const auto fullOutcome = browse2dClient.DecodeBrowse2D(
+            environmentHdr.wstring(), 1u, fullHdr, error);
+        if (!Check(fullOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Completed &&
+                   fullHdr.kind == fasticc::ipc::model3d::Browse2DPayloadKind::HdrHalfRgba &&
+                   fullHdr.width > 0u && fullHdr.height > 0u && !fullHdr.hdrRgba16.empty(),
+                   "browse2d worker failed full HDR decode")) {
+            PrintError(error);
+            return 1;
+        }
+        const DWORD browse2dPid1 = browse2dClient.WorkerProcessId();
+        if (!Check(browse2dPid1 != 0u, "browse2d worker did not record a PID")) return 1;
+
+        error.clear();
+        SurfaceReply rejected3dSurface;
+        if (!Check(!browse2dClient.LoadModel(models.front().wstring(), 2u, 64u, 64u, false, &rejected3dSurface, error) &&
+                   browse2dClient.WorkerAlive() && browse2dClient.WorkerProcessId() == browse2dPid1,
+                   "browse2d-only worker must reject 3D LoadModel while staying alive")) {
+            return 1;
+        }
+
+        fasticc::ipc::model3d::Browse2DReply boundedHdr;
+        error.clear();
+        const auto boundedOutcome = browse2dClient.DecodeBrowse2DBounded(
+            environmentHdr.wstring(), 3u, 4u, boundedHdr, error);
+        if (!Check(boundedOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Completed &&
+                   boundedHdr.width > 0u && boundedHdr.height > 0u &&
+                   boundedHdr.width <= 4u && boundedHdr.height <= 4u &&
+                   boundedHdr.sourceWidth == fullHdr.width && boundedHdr.sourceHeight == fullHdr.height &&
+                   !boundedHdr.hdrRgba16.empty(),
+                   "browse2d worker failed bounded HDR decode")) {
+            PrintError(error);
+            return 1;
+        }
+
+        fasticc::ipc::model3d::Browse2DReply missingHdr;
+        error.clear();
+        const auto domainOutcome = browse2dClient.DecodeBrowse2D(
+            (temp.root / L"missing-2d.hdr").wstring(), 4u, missingHdr, error);
+        if (!Check(domainOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::DomainError &&
+                   browse2dClient.WorkerAlive() && browse2dClient.WorkerProcessId() == browse2dPid1,
+                   "browse2d worker domain error killed worker")) {
+            return 1;
+        }
+
+        HANDLE crashed2d = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, browse2dPid1);
+        if (!Check(crashed2d != nullptr, "could not open browse2d worker for crash test")) return 1;
+        if (!Check(TerminateProcess(crashed2d, 0xD13u) != FALSE && WaitForProcessExit(crashed2d),
+                   "browse2d worker crash injection failed")) {
+            CloseHandle(crashed2d);
+            return 1;
+        }
+        CloseHandle(crashed2d);
+
+        fasticc::ipc::model3d::Browse2DReply recoveredHdr;
+        error.clear();
+        const auto recoveredOutcome = browse2dClient.DecodeBrowse2D(
+            environmentHdr.wstring(), 5u, recoveredHdr, error);
+        const DWORD browse2dPid2 = browse2dClient.WorkerProcessId();
+        if (!Check(recoveredOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Completed &&
+                   browse2dPid2 != 0u && browse2dPid2 != browse2dPid1 &&
+                   recoveredHdr.width == fullHdr.width && recoveredHdr.height == fullHdr.height,
+                   "browse2d worker did not recover on fresh process after crash")) {
+            PrintError(error);
+            return 1;
+        }
+
+        HANDLE shutdown2d = OpenProcess(SYNCHRONIZE, FALSE, browse2dPid2);
+        browse2dClient.Shutdown();
+        if (shutdown2d != nullptr) {
+            const bool exited = WaitForProcessExit(shutdown2d);
+            CloseHandle(shutdown2d);
+            if (!Check(exited, "browse2d worker stayed alive after Shutdown")) return 1;
+        }
+
+        SetEnvironmentVariableW(L"QIEWER_MODEL_2D_WORKER", L"0");
+        fasticc::ipc::model3d::Browse2DReply disabledHdr;
+        error.clear();
+        const auto disabledOutcome = browse2dClient.DecodeBrowse2D(
+            environmentHdr.wstring(), 6u, disabledHdr, error);
+        SetEnvironmentVariableW(L"QIEWER_MODEL_2D_WORKER", nullptr);
+        if (!Check(disabledOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Disabled,
+                   "QIEWER_MODEL_2D_WORKER=0 did not disable 2D worker client")) {
+            return 1;
+        }
+    }
+
     std::cout << "Qiewer model worker contract: PASS\n";
     return 0;
 }

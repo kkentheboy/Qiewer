@@ -15,13 +15,37 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace fasticc::ipc::model3d {
+
+enum class Browse2DTransportOutcome : std::uint8_t {
+    Completed = 0,
+    DomainError,
+    Disabled,
+    WorkerExecutableMissing,
+    TransportFailed,
+    Cancelled,
+};
+
+struct Browse2DReply final {
+    Browse2DPayloadKind kind = Browse2DPayloadKind::HdrHalfRgba;
+    std::uint32_t width = 0u;
+    std::uint32_t height = 0u;
+    std::uint32_t sourceWidth = 0u;
+    std::uint32_t sourceHeight = 0u;
+    bool explicitEquirectangular = false;
+    bool suggestedEquirectangular = false;
+    std::wstring formatLabel;
+    std::vector<std::uint16_t> hdrRgba16;
+    std::vector<std::uint8_t> textureBytes;
+};
 
 struct SurfaceReply final {
     SurfaceDescriptor surface{};
@@ -39,16 +63,48 @@ public:
     static constexpr DWORD kControlTimeoutMs = 15000u;
     static constexpr DWORD kLoadTimeoutMs = 60000u;
 
-    ModelWorkerClient()
-        : cancelEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    explicit ModelWorkerClient(bool browse2dOnly = false)
+        : browse2dOnly_(browse2dOnly),
+          cancelEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
     ~ModelWorkerClient() { Shutdown(); }
 
     ModelWorkerClient(const ModelWorkerClient&) = delete;
     ModelWorkerClient& operator=(const ModelWorkerClient&) = delete;
 
+    static bool EnabledForBrowse2D() noexcept {
+        wchar_t buffer[16]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_MODEL_2D_WORKER", buffer, 16u);
+        if (length == 0u) {
+            return true;
+        }
+        if (length >= 16u) {
+            return true;
+        }
+        return std::wcscmp(buffer, L"0") != 0;
+    }
+
     static bool WorkerExecutableAvailable() noexcept {
         const std::wstring workerPath = WorkerExecutablePath();
         return !workerPath.empty() && GetFileAttributesW(workerPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    Browse2DTransportOutcome DecodeBrowse2D(
+        const std::wstring& path,
+        std::uint64_t generation,
+        Browse2DReply& outReply,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        return DecodeBrowse2DInternal(path, generation, 0u, false, outReply, error, shouldCancel);
+    }
+
+    Browse2DTransportOutcome DecodeBrowse2DBounded(
+        const std::wstring& path,
+        std::uint64_t generation,
+        std::uint32_t maximumEdge,
+        Browse2DReply& outReply,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        return DecodeBrowse2DInternal(path, generation, maximumEdge, true, outReply, error, shouldCancel);
     }
 
     // Lock-free wake for any blocked overlapped pipe operation. Safe to call on
@@ -382,7 +438,7 @@ private:
             return false;
         }
 
-        const std::wstring pipeName = fasticc::ipc::pipe::MakeUniquePipeName(L"model");
+        const std::wstring pipeName = fasticc::ipc::pipe::MakeUniquePipeName(browse2dOnly_ ? L"model2d" : L"model");
         UniqueWinHandle serverPipe;
         DWORD pipeErr = ERROR_SUCCESS;
         if (!fasticc::ipc::pipe::CreateServerPipe(pipeName, serverPipe, 65536u, &pipeErr)) {
@@ -407,7 +463,8 @@ private:
         // given to the untrusted 3D worker.
         fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
         launchOptions.applicationPath = workerPath.c_str();
-        launchOptions.commandLine = L"\"" + workerPath + L"\" --qiewer-model-worker --pipe \"" + pipeName + L"\"";
+        launchOptions.commandLine = L"\"" + workerPath + L"\" --qiewer-model-worker --pipe \"" + pipeName + L"\"" +
+            (browse2dOnly_ ? L" --browse2d-only" : L"");
         launchOptions.inheritedHandles = nullptr;
         launchOptions.inheritedHandleCount = 0u;
         launchOptions.priorityClass = NORMAL_PRIORITY_CLASS;
@@ -705,6 +762,201 @@ private:
         processId_ = 0u;
     }
 
+    Browse2DTransportOutcome DecodeBrowse2DInternal(
+        const std::wstring& path,
+        std::uint64_t generation,
+        std::uint32_t maximumEdge,
+        bool bounded,
+        Browse2DReply& outReply,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel) {
+        outReply = {};
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: 2D decode cancelled.";
+            return Browse2DTransportOutcome::Cancelled;
+        }
+        if (!EnabledForBrowse2D()) {
+            error = L"3D worker: 2D isolation disabled by QIEWER_MODEL_2D_WORKER.";
+            return Browse2DTransportOutcome::Disabled;
+        }
+        if (!WorkerExecutableAvailable()) {
+            error = L"3D worker executable is missing.";
+            return Browse2DTransportOutcome::WorkerExecutableMissing;
+        }
+
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (!EnsureWorkerLocked(error, shouldCancel)) {
+            const bool cancelledNow = shouldCancel && shouldCancel();
+            ResetWorkerLocked();
+            return cancelledNow
+                ? Browse2DTransportOutcome::Cancelled
+                : Browse2DTransportOutcome::TransportFailed;
+        }
+        ResetCancelEventLocked();
+
+        DecodeBrowse2DPayload req{};
+        req.maximumEdge = maximumEdge;
+        req.pathChars = static_cast<std::uint32_t>(path.size());
+        req.bounded = bounded ? 1u : 0u;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendPathMessageLocked(
+                MessageType::DecodeBrowse2D, generation, req, path, requestId,
+                kLoadTimeoutMs, shouldCancel, error)) {
+            const bool cancelledNow = shouldCancel && shouldCancel();
+            ResetWorkerLocked();
+            return cancelledNow
+                ? Browse2DTransportOutcome::Cancelled
+                : Browse2DTransportOutcome::TransportFailed;
+        }
+
+        fasticc::ipc::MessageHeader header{};
+        if (!ReadExactLocked(&header, sizeof(header), kLoadTimeoutMs, shouldCancel, error)) {
+            const bool cancelledNow = shouldCancel && shouldCancel();
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return cancelledNow
+                ? Browse2DTransportOutcome::Cancelled
+                : Browse2DTransportOutcome::TransportFailed;
+        }
+
+        const auto headerError = model3d::ValidateHeader(header);
+        if (headerError != ErrorCode::None || header.requestId != requestId ||
+            header.generation.Value() != generation) {
+            error = L"3D worker: invalid or stale 2D decode envelope.";
+            ResetWorkerLocked();
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        if (ModelType(header) == MessageType::Error) {
+            if (header.payloadSize < sizeof(ResultPayload)) {
+                error = L"3D worker: malformed 2D decode error response.";
+                ResetWorkerLocked();
+                return Browse2DTransportOutcome::TransportFailed;
+            }
+            ResultPayload result{};
+            if (!ReadExactLocked(&result, sizeof(result), kLoadTimeoutMs, shouldCancel, error)) {
+                const bool cancelledNow = shouldCancel && shouldCancel();
+                ResetWorkerLocked();
+                return cancelledNow
+                    ? Browse2DTransportOutcome::Cancelled
+                    : Browse2DTransportOutcome::TransportFailed;
+            }
+            const std::uint32_t textBytes = header.payloadSize - static_cast<std::uint32_t>(sizeof(result));
+            if (!IsKnownStatus(result.status) || result.status == Status::Ok ||
+                textBytes % sizeof(wchar_t) != 0u || textBytes / sizeof(wchar_t) > kMaxErrorChars ||
+                result.messageChars != textBytes / sizeof(wchar_t)) {
+                error = L"3D worker: malformed 2D decode error text.";
+                ResetWorkerLocked();
+                return Browse2DTransportOutcome::TransportFailed;
+            }
+            std::wstring message(textBytes / sizeof(wchar_t), L'\0');
+            if (textBytes && !ReadExactLocked(message.data(), textBytes, kLoadTimeoutMs, shouldCancel, error)) {
+                const bool cancelledNow = shouldCancel && shouldCancel();
+                ResetWorkerLocked();
+                return cancelledNow
+                    ? Browse2DTransportOutcome::Cancelled
+                    : Browse2DTransportOutcome::TransportFailed;
+            }
+            error = message.empty() ? L"3D worker: 2D decode failed." : std::move(message);
+            return Browse2DTransportOutcome::DomainError;
+        }
+
+        if (ModelType(header) != MessageType::DecodeBrowse2DReady ||
+            header.payloadSize != sizeof(DecodeBrowse2DReadyPayload)) {
+            error = L"3D worker: unexpected 2D decode response.";
+            ResetWorkerLocked();
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        DecodeBrowse2DReadyPayload payload{};
+        if (!ReadExactLocked(&payload, sizeof(payload), kLoadTimeoutMs, shouldCancel, error)) {
+            const bool cancelledNow = shouldCancel && shouldCancel();
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return cancelledNow
+                ? Browse2DTransportOutcome::Cancelled
+                : Browse2DTransportOutcome::TransportFailed;
+        }
+
+        if (ValidateDecodeBrowse2DReadyPayload(payload, header.payloadSize) != ErrorCode::None) {
+            error = L"3D worker: invalid 2D shared-buffer descriptor.";
+            ResetWorkerLocked();
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        if ((cancelEvent_ && WaitForSingleObject(cancelEvent_.Get(), 0u) == WAIT_OBJECT_0) ||
+            (shouldCancel && shouldCancel())) {
+            error = L"3D worker: 2D decode cancelled before handle adoption.";
+            SendReleaseBrowse2DResourceLocked(payload.lease);
+            return Browse2DTransportOutcome::Cancelled;
+        }
+
+        HANDLE workerHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(payload.lease.handleValue));
+        if (workerHandle == nullptr || workerHandle == INVALID_HANDLE_VALUE || !process_) {
+            error = L"3D worker: invalid worker 2D shared-buffer handle.";
+            ResetWorkerLocked();
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        HANDLE localHandle = nullptr;
+        if (!DuplicateHandle(
+                process_.Get(), workerHandle, GetCurrentProcess(), &localHandle,
+                0u, FALSE, DUPLICATE_SAME_ACCESS) || !localHandle) {
+            error = L"3D worker: failed to pull 2D shared-buffer handle (" +
+                    std::to_wstring(GetLastError()) + L").";
+            ResetWorkerLocked();
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        fasticc::ipc::CpuSharedSurface surface =
+            fasticc::ipc::CpuSharedSurface::OpenInherited(localHandle, payload.lease.byteSize);
+        if (!surface.IsValid()) {
+            CloseHandle(localHandle);
+            error = L"3D worker: failed to map 2D shared buffer.";
+            if (!SendReleaseBrowse2DResourceLocked(payload.lease)) {
+                ResetWorkerLocked();
+            }
+            return Browse2DTransportOutcome::TransportFailed;
+        }
+
+        outReply.kind = payload.kind;
+        outReply.width = payload.width;
+        outReply.height = payload.height;
+        outReply.sourceWidth = payload.sourceWidth;
+        outReply.sourceHeight = payload.sourceHeight;
+        outReply.explicitEquirectangular = payload.explicitEquirectangular != 0u;
+        outReply.suggestedEquirectangular = payload.suggestedEquirectangular != 0u;
+        const std::size_t labelLen = ::wcsnlen(payload.formatLabel, 32u);
+        outReply.formatLabel.assign(payload.formatLabel, labelLen);
+
+        if (payload.kind == Browse2DPayloadKind::HdrHalfRgba) {
+            const std::size_t halfCount = static_cast<std::size_t>(payload.dataBytes) / sizeof(std::uint16_t);
+            outReply.hdrRgba16.resize(halfCount);
+            std::memcpy(outReply.hdrRgba16.data(), surface.Data(), payload.dataBytes);
+        } else {
+            outReply.textureBytes.resize(payload.dataBytes);
+            std::memcpy(outReply.textureBytes.data(), surface.Data(), payload.dataBytes);
+        }
+
+        surface.Reset();
+        if (!SendReleaseBrowse2DResourceLocked(payload.lease)) {
+            ResetWorkerLocked();
+        }
+        return Browse2DTransportOutcome::Completed;
+    }
+
+    bool SendReleaseBrowse2DResourceLocked(const ResourceLease& lease) noexcept {
+        ReleaseBrowse2DResourcePayload payload{};
+        payload.resourceId = lease.resourceId;
+        payload.leaseId = lease.leaseId;
+        std::wstring ignored;
+        return SendHeaderLocked(
+                   MessageType::ReleaseBrowse2DResource, 0u, sizeof(payload),
+                   NextRequestIdLocked(), 1000u, {}, ignored) &&
+               WriteExactLocked(&payload, sizeof(payload), 1000u, {}, ignored);
+    }
+
+    bool browse2dOnly_ = false;
     mutable std::mutex ioMutex_;
     UniqueWinHandle cancelEvent_{};
     UniqueWinHandle pipe_{};

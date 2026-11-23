@@ -54,6 +54,9 @@ void CompleteRawCoreShadow(
     std::size_t legacyDataSize) noexcept;
 
 void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& snapshot) noexcept;
+bool EncodeRawCoreLegacyBitmapToMemory(qiewer::raw::RawCoreResult& result,
+                                      std::uint32_t orientation,
+                                      std::vector<unsigned char>& outBitmapBytes) noexcept;
 bool WriteRawCoreLegacyBitmap(const std::wstring& outputPath,
                               qiewer::raw::RawCoreResult& result,
                               std::uint32_t orientation = 1u) noexcept;

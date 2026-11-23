@@ -20,9 +20,12 @@ enum class MessageType : std::uint16_t {
     ReleaseScene = 0x0104,
     Shutdown = 0x0105,
     Resize = 0x0106,
+    DecodeBrowse2D = 0x0107,
+    ReleaseBrowse2DResource = 0x0108,
     Result = 0x0180,
     SurfaceReady = 0x0181,
     Error = 0x0182,
+    DecodeBrowse2DReady = 0x0183,
 };
 
 enum class ControlCommand : std::uint16_t {
@@ -58,7 +61,48 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
-constexpr ProtocolVersion kModelProtocolVersion{1u, 3u};
+constexpr ProtocolVersion kModelProtocolVersion{1u, 4u};
+
+constexpr std::uint64_t kMaxBrowse2DPayloadBytes = 512ull * 1024ull * 1024ull;
+
+enum class Browse2DPayloadKind : std::uint32_t {
+    HdrHalfRgba = 1u,
+    TextureRgba8 = 2u,
+    TextureDdsEncoded = 3u,
+};
+
+struct DecodeBrowse2DPayload final {
+    std::uint32_t maximumEdge = 0u;
+    std::uint32_t pathChars = 0u;
+    std::uint8_t bounded = 0u;
+    std::uint8_t reserved[7]{};
+};
+
+struct DecodeBrowse2DReadyPayload final {
+    ResourceLease lease{};
+    Browse2DPayloadKind kind = Browse2DPayloadKind::HdrHalfRgba;
+    std::uint32_t width = 0u;
+    std::uint32_t height = 0u;
+    std::uint32_t sourceWidth = 0u;
+    std::uint32_t sourceHeight = 0u;
+    std::uint32_t dataBytes = 0u;
+    std::uint8_t explicitEquirectangular = 0u;
+    std::uint8_t suggestedEquirectangular = 0u;
+    std::uint8_t reserved[6]{};
+    wchar_t formatLabel[32]{};
+};
+
+struct ReleaseBrowse2DResourcePayload final {
+    ResourceId resourceId = 0u;
+    LeaseId leaseId = 0u;
+};
+
+static_assert(std::is_standard_layout_v<DecodeBrowse2DPayload> && std::is_trivially_copyable_v<DecodeBrowse2DPayload>);
+static_assert(std::is_standard_layout_v<DecodeBrowse2DReadyPayload> && std::is_trivially_copyable_v<DecodeBrowse2DReadyPayload>);
+static_assert(std::is_standard_layout_v<ReleaseBrowse2DResourcePayload> && std::is_trivially_copyable_v<ReleaseBrowse2DResourcePayload>);
+static_assert(sizeof(DecodeBrowse2DPayload) == 16u);
+static_assert(sizeof(DecodeBrowse2DReadyPayload) == 72u + 32u * sizeof(wchar_t));
+static_assert(sizeof(ReleaseBrowse2DResourcePayload) == 16u);
 
 struct LoadModelPayload final {
     std::uint32_t width = 0u;
@@ -136,9 +180,12 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::ReleaseScene:
     case MessageType::Shutdown:
     case MessageType::Resize:
+    case MessageType::DecodeBrowse2D:
+    case MessageType::ReleaseBrowse2DResource:
     case MessageType::Result:
     case MessageType::SurfaceReady:
     case MessageType::Error:
+    case MessageType::DecodeBrowse2DReady:
         return true;
     default:
         return false;
@@ -227,6 +274,47 @@ inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std:
         return ErrorCode::InvalidLease;
     }
     return ErrorCode::None;
+}
+
+inline ErrorCode ValidateDecodeBrowse2DPayload(
+    const DecodeBrowse2DPayload& payload,
+    std::uint32_t payloadBytes) noexcept {
+    if (payload.bounded > 1u) return ErrorCode::InvalidHeader;
+    return ValidateUtf16Payload(sizeof(DecodeBrowse2DPayload), payload.pathChars, kMaxPathChars, payloadBytes);
+}
+
+inline ErrorCode ValidateDecodeBrowse2DReadyPayload(
+    const DecodeBrowse2DReadyPayload& payload,
+    std::uint32_t payloadBytes) noexcept {
+    if (payloadBytes != sizeof(DecodeBrowse2DReadyPayload)) return ErrorCode::InvalidCount;
+    const auto leaseError = ValidateLease(payload.lease);
+    if (leaseError != ErrorCode::None) return leaseError;
+    if (payload.lease.handleType != HandleType::Win32FileMapping) return ErrorCode::InvalidHandleType;
+    if (payload.width == 0u || payload.height == 0u || payload.dataBytes == 0u ||
+        payload.explicitEquirectangular > 1u || payload.suggestedEquirectangular > 1u ||
+        static_cast<std::uint64_t>(payload.dataBytes) > payload.lease.byteSize ||
+        payload.lease.byteSize > kMaxBrowse2DPayloadBytes) {
+        return ErrorCode::InvalidSurfaceSize;
+    }
+    const std::uint64_t pixelCount =
+        static_cast<std::uint64_t>(payload.width) * static_cast<std::uint64_t>(payload.height);
+    if (pixelCount == 0u || pixelCount > (kMaxBrowse2DPayloadBytes / 4ull)) {
+        return ErrorCode::InvalidSurfaceSize;
+    }
+    switch (payload.kind) {
+    case Browse2DPayloadKind::HdrHalfRgba:
+        return pixelCount * 4ull * sizeof(std::uint16_t) == payload.dataBytes
+            ? ErrorCode::None
+            : ErrorCode::SurfaceByteRangeOverflow;
+    case Browse2DPayloadKind::TextureRgba8:
+        return pixelCount * 4ull == payload.dataBytes
+            ? ErrorCode::None
+            : ErrorCode::SurfaceByteRangeOverflow;
+    case Browse2DPayloadKind::TextureDdsEncoded:
+        return ErrorCode::None;
+    default:
+        return ErrorCode::InvalidPixelFormat;
+    }
 }
 
 } // namespace fasticc::ipc::model3d

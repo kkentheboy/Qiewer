@@ -66,7 +66,7 @@ SetupLogging=yes
 ; Explorer may keep old shell-extension DLLs loaded. The installer uses a content-hashed
 ; side-by-side DLL name, so upgrades never overwrite a mapped Explorer module.
 CloseApplications=yes
-CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerModelPreviewHost.exe,QiewerModelWorker.exe,QiewerPdfWorker.exe,QiewerShellDropHost.exe
+CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerMediaWorker.exe,QiewerModelPreviewHost.exe,QiewerModelWorker.exe,QiewerPdfWorker.exe,QiewerRestoreWorker.exe,QiewerShellDropHost.exe
 RestartApplications=no
 RestartIfNeededByRun=no
 DisableFinishedPage=no
@@ -98,9 +98,11 @@ Source: "{#PackageStageDir}\haarcascades\haarcascade_eye.xml"; DestDir: "{app}\h
 Source: "{#PackageStageDir}\QiewerThumbnail.dll"; DestDir: "{app}"; DestName: "{#ShellProviderFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerCmykThumbnail.dll"; DestDir: "{app}"; DestName: "{#CmykThumbnailFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerAiPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageStageDir}\QiewerMediaWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerModelPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerModelWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerPdfWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageStageDir}\QiewerRestoreWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerShellDropHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qiewer-shell-user-cleanup.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-registry-key.ps1"; DestDir: "{app}\association"; Flags: ignoreversion

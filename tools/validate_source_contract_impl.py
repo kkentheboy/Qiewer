@@ -2105,9 +2105,11 @@ def main() -> int:
     # changed thumbnails, similar culling persists its per-session bracket seed
     # and retains one tied strong candidate, and the normal image context menu is
     # Qiewer's rounded popup rather than the square native HMENU.
+    png_lossless_reencode_cpp = read_text_if_present(SRC / "png_lossless_reencode.cpp")
+    png_lossless_scope = main_cpp + "\n" + png_lossless_reencode_cpp
     for token in ("ReadPngLosslessInfo", "VerifyPngNativePixelsExact", "VerifyPngPixelsExact",
                   "ApplyPngPerceptualQuantization"):
-        if token not in main_cpp:
+        if token not in png_lossless_scope:
             failures.append(f"4.5.26 pixel-safe PNG compression missing: {token}")
     for token in ("CompressionTransaction", "compression_.busy = true", "if (compression_.busy) return reject",
                   "DeleteOwnedFile(result->temporaryPath, result->stagedIdentity)"):
@@ -2189,8 +2191,10 @@ def main() -> int:
             "candidateInfo.taggedSrgb != sourcePngInfo.taggedSrgb" not in compression_4529:
         failures.append("4.5.29 PNG compression does not preserve/verify tag semantics")
     for token in ("ReencodePngNativeLossless", "VerifyPngNativePixelsExact", "sourceIsPng"):
-        if token not in main_cpp:
+        if token not in png_lossless_scope:
             failures.append(f"4.5.29 native PNG recompression path missing: {token}")
+    if "ReencodePngNativeLossless(" not in main_cpp:
+        failures.append("4.5.29 native PNG fallback path in main.cpp missing")
     if "pngInfo.colorType" in compression_4529:
         failures.append("4.5.29 stale PNG variable name would fail MSVC compilation")
     run_4529 = extract_function(main_cpp, "int Run(")
@@ -2220,11 +2224,11 @@ def main() -> int:
 
 
     # 4.5.30 final transaction/chunk-preserving PNG regressions.
-    png_reencode_4530 = extract_function(main_cpp, "HRESULT ReencodePngNativeLossless(")
+    png_reencode_4530 = extract_function(png_lossless_reencode_cpp, "HRESULT ReencodePngNativeLossless(")
     for token in ("SplicePngIdatPreservingChunks", "VerifyPngNativePixelsExact", ".wicstage"):
         if token not in png_reencode_4530:
             failures.append(f"4.5.30 PNG chunk-preserving path missing: {token}")
-    png_splice_4530 = extract_function(main_cpp, "HRESULT SplicePngIdatPreservingChunks(")
+    png_splice_4530 = extract_function(png_lossless_reencode_cpp, "HRESULT SplicePngIdatPreservingChunks(")
     for token in ("candidateIdat", "sourceStructure.ihdr != candidateStructure.ihdr", "CopyFileRange"):
         if token not in png_splice_4530:
             failures.append(f"4.5.30 PNG IDAT splice guard missing: {token}")
@@ -2310,7 +2314,7 @@ def main() -> int:
         "JOB_OBJECT_LIMIT_PROCESS_MEMORY",
         "PROC_THREAD_ATTRIBUTE_HANDLE_LIST",
     ), failures)
-    png_reencode_4531 = extract_function(main_cpp, "static HRESULT ReencodePngNativeLossless(")
+    png_reencode_4531 = extract_function(png_lossless_reencode_cpp, "HRESULT ReencodePngNativeLossless(")
     if "WriteSource(" in png_reencode_4531 or "WritePixels(" not in png_reencode_4531:
         failures.append("4.5.31 PNG encoder still uses unsafe WIC WriteSource path")
     if "--qiewer-png-worker" not in main_cpp or "RunPngCompressionWorker" not in main_cpp:
@@ -2361,7 +2365,7 @@ def main() -> int:
     if "std::clamp(saveSettings.cropJpegQuality, 60, 100)" not in main_cpp or "settings_.cropJpegQuality" not in save_original_4532:
         failures.append("4.5.32 JPEG save quality setting not applied to overwrite saves")
     compression_4532 = extract_function(main_cpp, "void StartCompression(")
-    png_lossless_core_4532 = extract_function(main_cpp, "static HRESULT ReencodePngNativeLossless(")
+    png_lossless_core_4532 = extract_function(png_lossless_reencode_cpp, "HRESULT ReencodePngNativeLossless(")
     if ("RunIsolatedPngReencode" not in compression_4532 or
             "EncodePerceptualPngCandidate" not in compression_4532 or
             "VerifyPngNativePixelsExact" not in png_lossless_core_4532 or
@@ -2389,7 +2393,7 @@ def main() -> int:
             "UnsafeUnknownAncillaryChunk", "0x7FFFFFFF", "idatRunEnded", "stream.eof()"):
         if token not in png_structure_h_4534 + png_structure_cpp_4534:
             failures.append(f"4.5.34 strict PNG structure validation missing: {token}")
-    png_reencode_4534 = extract_function(main_cpp, "static HRESULT ReencodePngNativeLossless(")
+    png_reencode_4534 = extract_function(png_lossless_reencode_cpp, "HRESULT ReencodePngNativeLossless(")
     for token in ("InterlaceOption", "VT_BOOL", "sourceStructure.interlaced()",
                   "ReadValidatedPngStructure"):
         if token not in png_reencode_4534:
@@ -2397,9 +2401,9 @@ def main() -> int:
     for token in ("sourceStructure.ihdr[9] == 4u", "source, outputCreator, 0u,"):
         if token not in png_reencode_4534:
             failures.append(f"GrayAlpha PNG lossless compatibility fallback missing: {token}")
-    if "SetResolution(" in png_reencode_4534 or "sourceHasPhysicalResolution" in main_cpp:
+    if "SetResolution(" in png_reencode_4534 or "sourceHasPhysicalResolution" in png_lossless_scope:
         failures.append("4.5.34 PNG staging still writes redundant resolution metadata")
-    png_splice_4534 = extract_function(main_cpp, "HRESULT SplicePngIdatPreservingChunks(")
+    png_splice_4534 = extract_function(png_lossless_reencode_cpp, "HRESULT SplicePngIdatPreservingChunks(")
     for token in ("candidateStructure", "ReadValidatedPngStructure",
                   "sourceStructure.ihdr != candidateStructure.ihdr", "candidateIdat"):
         if token not in png_splice_4534:
@@ -2797,7 +2801,7 @@ def main() -> int:
         failures.append("4.5.34 large worker buffer returned to the Windows thread stack")
     if "wchar_t buffer[32768]" in main_cpp or "wchar_t folder[32768]" in (SRC / "editor_integration.cpp").read_text(encoding="utf-8"):
         failures.append("4.5.34 avoidable 64 KiB Windows path buffer returned to the thread stack")
-    copy_range_4534 = extract_function(main_cpp, "static bool CopyFileRange(")
+    copy_range_4534 = extract_function(png_lossless_reencode_cpp, "bool CopyFileRange(")
     if "std::vector<char> buffer" not in copy_range_4534 or "buffer.resize(1024u * 1024u)" not in copy_range_4534:
         failures.append("4.5.34 PNG worker copy buffer is not heap-backed")
     if "SequenceAvailableFramesAhead() == 0u" not in extract_function(main_cpp, "void RefreshSequencePlaybackMode()"):

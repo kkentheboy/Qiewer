@@ -11,9 +11,9 @@
   "groups": {
     "docs": ["AGENTS.md", "docs/**", "README.md"],
     "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**"],
-    "png": ["src/png_*", "src/compression_runtime*", "tools/test_png_worker.py"],
+    "png": ["src/png_*", "src/compression_runtime*", "src/ipc/media_worker_*", "tools/media_worker.cpp", "tools/tests/test_media_worker.cpp", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
-    "restore": ["src/restore_*", "src/auto_optimize*", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
+    "restore": ["src/restore_*", "src/auto_optimize*", "src/ipc/restore_worker_*", "tools/restore_worker.cpp", "tools/tests/test_restore_worker.cpp", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
     "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
     "installer": ["installer/**", "version.iss"],

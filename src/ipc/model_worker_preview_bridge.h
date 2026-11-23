@@ -57,6 +57,7 @@ public:
     ~ModelWorkerPreviewBridge() {
         SetResizeWorkCallback({});
         SetRequestRenderCallback({});
+        browse2dClient_.Shutdown();
         client_.Shutdown();
         BindResourceBudget(nullptr);
     }
@@ -252,7 +253,22 @@ public:
         qiewer::preview::Browse2DCpuPayload& outPayload,
         std::wstring& error,
         const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
-        return legacy_.DecodeBrowse2DFor(path, outPayload, error, cancelled);
+        outPayload = {};
+        Browse2DReply reply;
+        const std::uint64_t gen = browse2dGeneration_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const auto outcome = browse2dClient_.DecodeBrowse2D(path, gen, reply, error, cancelled);
+        if (outcome == Browse2DTransportOutcome::Completed) {
+            if (PopulateBrowse2DCpuPayload(std::move(reply), path, outPayload)) {
+                return true;
+            }
+            error = L"3D worker: decoded empty 2D payload.";
+            return false;
+        }
+        if (outcome == Browse2DTransportOutcome::Disabled ||
+            outcome == Browse2DTransportOutcome::WorkerExecutableMissing) {
+            return legacy_.DecodeBrowse2DFor(path, outPayload, error, cancelled);
+        }
+        return false;
     }
 
     bool DecodeBrowse2DBoundedFor(
@@ -263,11 +279,29 @@ public:
         std::uint32_t& sourceHeight,
         std::wstring& error,
         const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
-        // Only Model3D work leaves the process. HDR/EXR Browse2D remains on the
-        // legacy PreviewCore path and must preserve the host's single worker /
-        // generation / commit authority.
-        return legacy_.DecodeBrowse2DBoundedFor(
-            path, maximumEdge, outPayload, sourceWidth, sourceHeight, error, cancelled);
+        outPayload = {};
+        sourceWidth = 0u;
+        sourceHeight = 0u;
+        Browse2DReply reply;
+        const std::uint64_t gen = browse2dGeneration_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const auto outcome = browse2dClient_.DecodeBrowse2DBounded(
+            path, gen, maximumEdge, reply, error, cancelled);
+        if (outcome == Browse2DTransportOutcome::Completed) {
+            sourceWidth = reply.sourceWidth;
+            sourceHeight = reply.sourceHeight;
+            if (PopulateBrowse2DCpuPayload(std::move(reply), path, outPayload)) {
+                return true;
+            }
+            error = L"3D worker: decoded empty bounded 2D payload.";
+            return false;
+        }
+        if (outcome == Browse2DTransportOutcome::Disabled ||
+            outcome == Browse2DTransportOutcome::WorkerExecutableMissing) {
+            // Keep explicit fallback reference when out-of-proc 2D worker is disabled.
+            return legacy_.DecodeBrowse2DBoundedFor(
+                path, maximumEdge, outPayload, sourceWidth, sourceHeight, error, cancelled);
+        }
+        return false;
     }
 
     bool PrepareFromCpuFor(
@@ -285,7 +319,9 @@ public:
         qiewer::preview::PreparedPreview& out,
         std::wstring& error,
         const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
-        return legacy_.PrepareBrowse2DFor(path, generation, out, error, cancelled);
+        qiewer::preview::Browse2DCpuPayload payload;
+        if (!DecodeBrowse2DFor(path, payload, error, cancelled)) return false;
+        return PrepareFromCpuFor(payload, generation, path, out, error);
     }
 
     bool PrepareAdvancedFor(
@@ -854,8 +890,50 @@ private:
     static constexpr wchar_t kEnvironmentMarker[] = L"3D Worker Environment";
     static constexpr std::uint32_t kWarmWorkerRotationScenes = 200u;
 
+    static bool PopulateBrowse2DCpuPayload(
+        Browse2DReply&& reply,
+        const std::wstring& sourcePath,
+        qiewer::preview::Browse2DCpuPayload& outPayload) {
+        outPayload = {};
+        outPayload.formatLabel = std::move(reply.formatLabel);
+        if (reply.kind == Browse2DPayloadKind::HdrHalfRgba) {
+            if (reply.width == 0u || reply.height == 0u || reply.hdrRgba16.empty()) return false;
+            auto hdr = std::make_shared<qiewer::preview::HdrImageData>();
+            hdr->width = static_cast<int>(reply.width);
+            hdr->height = static_cast<int>(reply.height);
+            hdr->rgba16 = std::move(reply.hdrRgba16);
+            hdr->sourcePath = sourcePath;
+            hdr->explicitEquirectangular = reply.explicitEquirectangular;
+            hdr->suggestedEquirectangular = reply.suggestedEquirectangular;
+            outPayload.kind = qiewer::preview::Browse2DCpuPayload::Kind::Hdr;
+            outPayload.hdr = std::move(hdr);
+            return !outPayload.empty();
+        }
+        if (reply.kind == Browse2DPayloadKind::TextureRgba8 ||
+            reply.kind == Browse2DPayloadKind::TextureDdsEncoded) {
+            if (reply.width == 0u || reply.height == 0u || reply.textureBytes.empty()) return false;
+            auto tex = std::make_shared<qiewer::preview::TextureImageData>();
+            tex->width = static_cast<int>(reply.width);
+            tex->height = static_cast<int>(reply.height);
+            tex->sourceLabel = outPayload.formatLabel;
+            if (reply.kind == Browse2DPayloadKind::TextureDdsEncoded) {
+                tex->storage = qiewer::preview::TextureStorage::Dds;
+                tex->encoded = std::move(reply.textureBytes);
+            } else {
+                tex->storage = qiewer::preview::TextureStorage::Rgba8;
+                tex->rgba8 = std::move(reply.textureBytes);
+            }
+            outPayload.kind = qiewer::preview::Browse2DCpuPayload::Kind::Texture;
+            outPayload.texture = std::move(tex);
+            return !outPayload.empty();
+        }
+        return false;
+    }
+
     mutable qiewer::integration::QiewerPreviewBridge legacy_{};
     mutable ModelWorkerClient client_{};
+    mutable ModelWorkerClient browse2dClient_{true};
+    mutable std::atomic<std::uint64_t> browse2dGeneration_{0u};
     mutable std::atomic<std::uint32_t> warmSceneLoads_{0u};
     mutable std::mutex externalMutex_;
     mutable Microsoft::WRL::ComPtr<IDXGIKeyedMutex> pendingKeyedMutex_;

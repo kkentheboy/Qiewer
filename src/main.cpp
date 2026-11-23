@@ -67,7 +67,10 @@
 #include "file_scan.h"
 #include "folder_browse_runtime.h"
 #include "raw_worker.h"
+#include "png_lossless_reencode.h"
 #include "ipc/isolated_process_launch.h"
+#include "ipc/media_worker_client_win.h"
+#include "ipc/model_worker_client_win.h"
 #include "ipc/pdf_worker_client_win.h"
 #include "raw_orientation.h"
 #include "thumbnail_registration.h"
@@ -8663,6 +8666,8 @@ public:
         // session lease never leave QiewerPdfWorker.exe alive until static
         // destructor order.
         fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+        fasticc::ipc::mediaworker::MediaWorkerClient::Shared().Shutdown();
+        browse2dHdrClient_.Shutdown();
         restoreExecutionService_.Shutdown();
         // All Qiewer-owned callers that may wait on pool futures have stopped.
         // Shut the shared pool down while the shutdown watchdog is still active;
@@ -66572,538 +66577,6 @@ void RefreshUiFeedbackTicker() {
         return identity;
     }
 
-    static bool CopyFileRange(
-        HANDLE input,
-        HANDLE output,
-        std::uint64_t offset,
-        std::uint64_t bytes,
-        const std::function<bool()>& cancelled) {
-        if (input == INVALID_HANDLE_VALUE || input == nullptr ||
-            output == INVALID_HANDLE_VALUE || output == nullptr) return false;
-        LARGE_INTEGER position{};
-        position.QuadPart = static_cast<LONGLONG>(offset);
-        if (!SetFilePointerEx(input, position, nullptr, FILE_BEGIN)) return false;
-        std::vector<char> buffer;
-        try {
-            buffer.resize(1024u * 1024u);
-        } catch (...) {
-            return false;
-        }
-        while (bytes > 0u) {
-            if (cancelled && cancelled()) return false;
-            const DWORD request = static_cast<DWORD>((std::min)(
-                bytes, static_cast<std::uint64_t>(buffer.size())));
-            DWORD actual = 0u;
-            if (!ReadFile(input, buffer.data(), request, &actual, nullptr) ||
-                actual != request) return false;
-            std::size_t writtenTotal = 0u;
-            while (writtenTotal < actual) {
-                if (cancelled && cancelled()) return false;
-                const DWORD writeRequest = static_cast<DWORD>(actual - writtenTotal);
-                DWORD written = 0u;
-                if (!WriteFile(output, buffer.data() + writtenTotal, writeRequest,
-                        &written, nullptr) || written == 0u) return false;
-                writtenTotal += written;
-            }
-            bytes -= actual;
-        }
-        return true;
-    }
-
-    static bool CopyFileRange(
-        std::ifstream& input,
-        HANDLE output,
-        std::uint64_t offset,
-        std::uint64_t bytes,
-        const std::function<bool()>& cancelled) {
-        if (output == INVALID_HANDLE_VALUE || output == nullptr) return false;
-        input.clear();
-        input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        if (!input) return false;
-        std::vector<char> buffer;
-        try {
-            buffer.resize(1024u * 1024u);
-        } catch (...) {
-            return false;
-        }
-        while (bytes > 0u) {
-            if (cancelled && cancelled()) return false;
-            const std::size_t count = static_cast<std::size_t>(
-                std::min<std::uint64_t>(bytes, buffer.size()));
-            input.read(buffer.data(), static_cast<std::streamsize>(count));
-            if (input.gcount() != static_cast<std::streamsize>(count)) return false;
-            std::size_t writtenTotal = 0u;
-            while (writtenTotal < count) {
-                if (cancelled && cancelled()) return false;
-                const DWORD request = static_cast<DWORD>(count - writtenTotal);
-                DWORD written = 0u;
-                if (!WriteFile(output, buffer.data() + writtenTotal, request, &written, nullptr) ||
-                    written == 0u) return false;
-                writtenTotal += written;
-            }
-            bytes -= count;
-        }
-        return true;
-    }
-
-    static HRESULT PngStructureStatusToHresult(fasticc::PngStructureStatus status) {
-        switch (status) {
-            case fasticc::PngStructureStatus::Ok:
-                return S_OK;
-            case fasticc::PngStructureStatus::Cancelled:
-                return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-            case fasticc::PngStructureStatus::UnknownCriticalChunk:
-            case fasticc::PngStructureStatus::UnsafeUnknownAncillaryChunk:
-                return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            default:
-                return WINCODEC_ERR_BADIMAGE;
-        }
-    }
-
-    static HRESULT SplicePngIdatPreservingChunks(
-        const std::wstring& sourcePath,
-        const fasticc::PngStructureInfo& sourceStructure,
-        HANDLE candidate,
-        HANDLE output,
-        const std::function<bool()>& cancelled) {
-        if (candidate == INVALID_HANDLE_VALUE || candidate == nullptr) {
-            return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
-        }
-        LARGE_INTEGER beginning{};
-        if (!SetFilePointerEx(candidate, beginning, nullptr, FILE_BEGIN)) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        fasticc::PngStructureInfo candidateStructure;
-        fasticc::FileHandleInputStreamBuf candidateBuffer(candidate);
-        std::istream candidateStream(&candidateBuffer);
-        const auto candidateStatus = fasticc::ReadValidatedPngStructure(
-            candidateStream, candidateStructure, cancelled);
-        if (candidateStatus != fasticc::PngStructureStatus::Ok) {
-            return PngStructureStatusToHresult(candidateStatus);
-        }
-        if (sourceStructure.animated || candidateStructure.animated ||
-            sourceStructure.ihdr != candidateStructure.ihdr) {
-            return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        }
-        std::vector<fasticc::PngChunkRecord> candidateIdat;
-        for (const auto& chunk : candidateStructure.chunks) {
-            if (chunk.type == std::array<char, 4>{'I','D','A','T'}) candidateIdat.push_back(chunk);
-        }
-        if (candidateIdat.empty()) return WINCODEC_ERR_BADIMAGE;
-
-        std::ifstream source(std::filesystem::path(sourcePath), std::ios::binary);
-        if (!source || output == INVALID_HANDLE_VALUE || output == nullptr)
-            return HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
-        if (!SetFilePointerEx(output, beginning, nullptr, FILE_BEGIN) ||
-            !SetEndOfFile(output)) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        if (!CopyFileRange(source, output, 0u, 8u, cancelled)) return E_FAIL;
-
-        bool insertedIdat = false;
-        for (const auto& chunk : sourceStructure.chunks) {
-            if (cancelled && cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-            const bool isIdat = chunk.type == std::array<char, 4>{'I','D','A','T'};
-            if (isIdat) {
-                if (!insertedIdat) {
-                    for (const auto& idat : candidateIdat) {
-                        const std::uint64_t total = static_cast<std::uint64_t>(idat.length) + 12u;
-                        if (!CopyFileRange(candidate, output, idat.offset, total, cancelled)) return E_FAIL;
-                    }
-                    insertedIdat = true;
-                }
-                continue;
-            }
-            const std::uint64_t total = static_cast<std::uint64_t>(chunk.length) + 12u;
-            if (!CopyFileRange(source, output, chunk.offset, total, cancelled)) return E_FAIL;
-        }
-        if (!insertedIdat || !FlushFileBuffers(output)) return E_FAIL;
-        return S_OK;
-    }
-
-    static HRESULT ReencodePngNativeLossless(
-        const std::wstring& sourcePath,
-        const std::wstring& outputPath,
-        IWICImagingFactory* factory,
-        const std::function<bool()>& cancelled,
-        FileIdentityRecord* outIdentity = nullptr) {
-        if (outIdentity) *outIdentity = {};
-        if (!factory || sourcePath.empty() || outputPath.empty()) return E_INVALIDARG;
-        fasticc::PngStructureInfo sourceStructure;
-        const auto sourceStructureStatus = fasticc::ReadValidatedPngStructure(
-            std::filesystem::path(sourcePath), sourceStructure, cancelled);
-        if (sourceStructureStatus != fasticc::PngStructureStatus::Ok) {
-            return PngStructureStatusToHresult(sourceStructureStatus);
-        }
-        if (sourceStructure.animated) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        const std::wstring stagingPath = outputPath + L".wicstage";
-        auto abandonCreatedFile = [](HANDLE& file) noexcept {
-            if (file == INVALID_HANDLE_VALUE) return;
-            FILE_DISPOSITION_INFO disposition{};
-            disposition.DeleteFile = TRUE;
-            SetFileInformationByHandle(
-                file, FileDispositionInfo, &disposition, sizeof(disposition));
-            CloseHandle(file);
-            file = INVALID_HANDLE_VALUE;
-        };
-
-        // Both the staging object and the final output are owned by their
-        // creator handles.  CREATE_NEW makes a pre-existing pathname a hard
-        // collision instead of something this worker may overwrite.
-        HANDLE stagingCreator = CreateFileW(
-            stagingPath.c_str(),
-            GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ, nullptr, CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (stagingCreator == INVALID_HANDLE_VALUE)
-            return HRESULT_FROM_WIN32(GetLastError());
-        const FileIdentityRecord stagingIdentity =
-            fasticc::QueryFileHandleIdentity(stagingCreator);
-        if (!stagingIdentity.valid || !stagingIdentity.hasStableFileId) {
-            abandonCreatedFile(stagingCreator);
-            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-        }
-
-        IWICBitmapDecoder* decoder = nullptr;
-        IWICBitmapFrameDecode* sourceFrame = nullptr;
-        IWICStream* stream = nullptr;
-        IStream* stagingFileStream = nullptr;
-        IWICBitmapEncoder* encoder = nullptr;
-        IWICBitmapFrameEncode* outputFrame = nullptr;
-        IPropertyBag2* properties = nullptr;
-        IWICPalette* palette = nullptr;
-
-        HRESULT hr = factory->CreateDecoderFromFilename(
-            sourcePath.c_str(), nullptr, GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad, &decoder);
-        if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &sourceFrame);
-        UINT width = 0u, height = 0u;
-        WICPixelFormatGUID sourceFormat{};
-        if (SUCCEEDED(hr)) hr = sourceFrame->GetSize(&width, &height);
-        if (SUCCEEDED(hr)) hr = sourceFrame->GetPixelFormat(&sourceFormat);
-        if (SUCCEEDED(hr) && (width == 0u || height == 0u)) hr = WINCODEC_ERR_BADIMAGE;
-        if (SUCCEEDED(hr) && cancelled && cancelled()) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-        if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-        if (SUCCEEDED(hr)) {
-            stagingFileStream = new (std::nothrow) fasticc::FileHandleStream(stagingCreator);
-            if (!stagingFileStream) hr = E_OUTOFMEMORY;
-        }
-        if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(stagingFileStream);
-        if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-        if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
-        if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&outputFrame, &properties);
-        if (SUCCEEDED(hr) && properties) {
-            PROPBAG2 interlaceOption{};
-            interlaceOption.pstrName = const_cast<LPOLESTR>(L"InterlaceOption");
-            VARIANT interlaceValue{};
-            VariantInit(&interlaceValue);
-            interlaceValue.vt = VT_BOOL;
-            interlaceValue.boolVal = sourceStructure.interlaced() ? VARIANT_TRUE : VARIANT_FALSE;
-            hr = properties->Write(1u, &interlaceOption, &interlaceValue);
-            VariantClear(&interlaceValue);
-            if (SUCCEEDED(hr)) {
-                PROPBAG2 filterOption{};
-                filterOption.pstrName = const_cast<LPOLESTR>(L"FilterOption");
-                VARIANT filterValue{};
-                VariantInit(&filterValue);
-                filterValue.vt = VT_UI1;
-                filterValue.bVal = static_cast<BYTE>(WICPngFilterAdaptive);
-                // Filter selection is an optimization only. If a system codec
-                // ignores/rejects it, keep the lossless encode functional.
-                properties->Write(1u, &filterOption, &filterValue);
-                VariantClear(&filterValue);
-            }
-        } else if (SUCCEEDED(hr) && sourceStructure.interlaced()) {
-            hr = WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        }
-        if (SUCCEEDED(hr)) hr = outputFrame->Initialize(properties);
-        if (SUCCEEDED(hr)) hr = outputFrame->SetSize(width, height);
-
-        WICPixelFormatGUID outputFormat = sourceFormat;
-        if (SUCCEEDED(hr)) hr = outputFrame->SetPixelFormat(&outputFormat);
-        if (SUCCEEDED(hr) && !IsEqualGUID(sourceFormat, outputFormat)) {
-            hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        }
-
-        // Palette is part of the native sample model for indexed PNG. Resolution
-        // is intentionally not written to the WIC staging file because all
-        // non-IDAT source chunks, including pHYs, are copied back unchanged.
-        if (SUCCEEDED(hr) && SUCCEEDED(factory->CreatePalette(&palette)) && palette) {
-            const HRESULT paletteHr = sourceFrame->CopyPalette(palette);
-            if (SUCCEEDED(paletteHr)) hr = outputFrame->SetPalette(palette);
-        }
-        if (SUCCEEDED(hr) && cancelled && cancelled()) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-
-        // Do not hand the decoder frame directly to the PNG encoder. Some Windows
-        // WIC codec combinations have crashed inside WriteSource on otherwise
-        // viewable PNGs. Copy the native sample rows explicitly instead. The PNG
-        // recompressor is also isolated in a child Qiewer process below, so a
-        // third-party/native codec fault can never terminate the viewer itself.
-        IWICComponentInfo* componentInfo = nullptr;
-        IWICPixelFormatInfo* pixelInfo = nullptr;
-        UINT bitsPerPixel = 0u;
-        if (SUCCEEDED(hr)) hr = factory->CreateComponentInfo(sourceFormat, &componentInfo);
-        if (SUCCEEDED(hr)) hr = componentInfo->QueryInterface(IID_PPV_ARGS(&pixelInfo));
-        if (SUCCEEDED(hr)) hr = pixelInfo->GetBitsPerPixel(&bitsPerPixel);
-        std::uint64_t stride64 = 0u;
-        if (SUCCEEDED(hr)) {
-            stride64 = (static_cast<std::uint64_t>(width) * bitsPerPixel + 7u) / 8u;
-            if (stride64 == 0u || stride64 > std::numeric_limits<UINT>::max()) hr = E_OUTOFMEMORY;
-        }
-        const UINT stride = SUCCEEDED(hr) ? static_cast<UINT>(stride64) : 0u;
-        constexpr UINT kEncodeRowsPerChunk = 16u;
-        std::vector<BYTE> nativeRows;
-        if (SUCCEEDED(hr)) {
-            const std::uint64_t maxBytes =
-                static_cast<std::uint64_t>(stride) * kEncodeRowsPerChunk;
-            if (maxBytes > std::numeric_limits<UINT>::max()) {
-                hr = E_OUTOFMEMORY;
-            } else {
-                try { nativeRows.resize(static_cast<std::size_t>(maxBytes)); }
-                catch (...) { hr = E_OUTOFMEMORY; }
-            }
-        }
-        for (UINT y = 0u; SUCCEEDED(hr) && y < height; y += kEncodeRowsPerChunk) {
-            if (cancelled && cancelled()) {
-                hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-                break;
-            }
-            const UINT rows = std::min<UINT>(kEncodeRowsPerChunk, height - y);
-            const UINT bytes = stride * rows;
-            WICRect rect{0, static_cast<INT>(y), static_cast<INT>(width), static_cast<INT>(rows)};
-            hr = sourceFrame->CopyPixels(&rect, stride, bytes, nativeRows.data());
-            if (SUCCEEDED(hr)) {
-                hr = outputFrame->WritePixels(rows, stride, bytes, nativeRows.data());
-            }
-        }
-        SafeRelease(pixelInfo);
-        SafeRelease(componentInfo);
-        if (SUCCEEDED(hr)) hr = outputFrame->Commit();
-        if (SUCCEEDED(hr)) hr = encoder->Commit();
-        if (SUCCEEDED(hr) && cancelled && cancelled()) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-
-        SafeRelease(palette);
-        SafeRelease(properties);
-        SafeRelease(outputFrame);
-        SafeRelease(encoder);
-        SafeRelease(stream);
-        SafeRelease(stagingFileStream);
-        SafeRelease(sourceFrame);
-        SafeRelease(decoder);
-
-        // Windows WIC can decode PNG color type 4 (grayscale + alpha), but its
-        // PNG encoder cannot preserve that native sample model on every Windows
-        // build. Converting it to BGRA would change IHDR and make several
-        // color-type-dependent ancillary chunks unsafe to copy. The source has
-        // already passed Qiewer's strict structure/CRC validation, so use an
-        // exact copy as the lossless no-savings result instead of rejecting a
-        // valid image or silently changing its pixels/metadata.
-        const bool grayAlphaFallback =
-            sourceStructure.ihdr[9] == 4u &&
-            (SUCCEEDED(hr) || hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
-        HANDLE outputCreator = INVALID_HANDLE_VALUE;
-        if (SUCCEEDED(hr) || grayAlphaFallback) {
-            outputCreator = CreateFileW(
-                outputPath.c_str(),
-                GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ, nullptr, CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-            if (outputCreator == INVALID_HANDLE_VALUE) {
-                hr = HRESULT_FROM_WIN32(GetLastError());
-            } else {
-                const FileIdentityRecord createdIdentity =
-                    fasticc::QueryFileHandleIdentity(outputCreator);
-                if (!createdIdentity.valid || !createdIdentity.hasStableFileId) {
-                    hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-                } else if (grayAlphaFallback) {
-                    std::ifstream source(std::filesystem::path(sourcePath), std::ios::binary);
-                    source.seekg(0, std::ios::end);
-                    const std::streamoff sourceSize = source.tellg();
-                    if (!source || sourceSize <= 0) {
-                        hr = HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
-                    } else {
-                        LARGE_INTEGER beginning{};
-                        const bool positioned =
-                            SetFilePointerEx(outputCreator, beginning, nullptr, FILE_BEGIN) &&
-                            SetEndOfFile(outputCreator);
-                        const bool copied = positioned && CopyFileRange(
-                            source, outputCreator, 0u,
-                            static_cast<std::uint64_t>(sourceSize), cancelled);
-                        if (!copied) {
-                            hr = (cancelled && cancelled())
-                                ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
-                        } else if (!FlushFileBuffers(outputCreator)) {
-                            hr = HRESULT_FROM_WIN32(GetLastError());
-                        } else {
-                            hr = S_OK;
-                        }
-                    }
-                } else {
-                    // WIC is used only as an IDAT compressor. Before
-                    // transplanting its compressed stream, prove that the
-                    // native pixel format/palette and samples are identical.
-                    // Then preserve the source PNG structure and every
-                    // non-IDAT chunk exactly, including chunks after IDAT.
-                    if (!VerifyPngNativePixelsExact(sourcePath, stagingPath, factory, cancelled, stagingCreator)) {
-                        hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-                    } else {
-                        hr = SplicePngIdatPreservingChunks(
-                            sourcePath, sourceStructure, stagingCreator, outputCreator, cancelled);
-                    }
-                }
-            }
-        }
-
-        if (SUCCEEDED(hr) && outputCreator != INVALID_HANDLE_VALUE) {
-            if (!FlushFileBuffers(outputCreator)) {
-                hr = HRESULT_FROM_WIN32(GetLastError());
-            } else {
-                const FileIdentityRecord committed =
-                    fasticc::QueryFileHandleIdentity(outputCreator);
-                if (!committed.valid || !committed.hasStableFileId || committed.fileSize == 0u) {
-                    hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-                } else if (outIdentity) {
-                    *outIdentity = committed;
-                }
-            }
-        }
-        if (outputCreator != INVALID_HANDLE_VALUE) {
-            if (FAILED(hr)) abandonCreatedFile(outputCreator);
-            else {
-                CloseHandle(outputCreator);
-                outputCreator = INVALID_HANDLE_VALUE;
-            }
-        }
-        // The WIC staging object is always owned and retired through its
-        // creator handle.  Never delete its pathname after that handle's
-        // identity has gone out of scope.
-        abandonCreatedFile(stagingCreator);
-        if (FAILED(hr) && outIdentity) *outIdentity = {};
-        return hr;
-    }
-
-    static bool VerifyPngNativePixelsExact(
-        const std::wstring& sourcePath,
-        const std::wstring& candidatePath,
-        IWICImagingFactory* factory,
-        const std::function<bool()>& cancelled,
-        HANDLE candidateOwnedHandle = INVALID_HANDLE_VALUE) {
-        if (!factory) return false;
-        IWICBitmapDecoder* sourceDecoder = nullptr;
-        IWICBitmapDecoder* candidateDecoder = nullptr;
-        IWICBitmapFrameDecode* sourceFrame = nullptr;
-        IWICBitmapFrameDecode* candidateFrame = nullptr;
-        IWICComponentInfo* componentInfo = nullptr;
-        IWICPixelFormatInfo* pixelInfo = nullptr;
-        IWICPalette* sourcePalette = nullptr;
-        IWICPalette* candidatePalette = nullptr;
-        bool exact = false;
-
-        HRESULT hr = factory->CreateDecoderFromFilename(
-            sourcePath.c_str(), nullptr, GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad, &sourceDecoder);
-        IStream* candidateStream = nullptr;
-        if (SUCCEEDED(hr) && candidateOwnedHandle != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER beginning{};
-            if (!SetFilePointerEx(candidateOwnedHandle, beginning, nullptr, FILE_BEGIN)) {
-                hr = HRESULT_FROM_WIN32(GetLastError());
-            } else {
-                candidateStream = new (std::nothrow) fasticc::FileHandleStream(candidateOwnedHandle);
-                hr = candidateStream ? factory->CreateDecoderFromStream(candidateStream, nullptr,
-                    WICDecodeMetadataCacheOnLoad, &candidateDecoder) : E_OUTOFMEMORY;
-            }
-        } else if (SUCCEEDED(hr)) {
-            hr = factory->CreateDecoderFromFilename(candidatePath.c_str(), nullptr, GENERIC_READ,
-                WICDecodeMetadataCacheOnLoad, &candidateDecoder);
-        }
-        if (SUCCEEDED(hr)) hr = sourceDecoder->GetFrame(0, &sourceFrame);
-        if (SUCCEEDED(hr)) hr = candidateDecoder->GetFrame(0, &candidateFrame);
-
-        UINT sourceWidth = 0u, sourceHeight = 0u, candidateWidth = 0u, candidateHeight = 0u;
-        WICPixelFormatGUID sourceFormat{}, candidateFormat{};
-        if (SUCCEEDED(hr)) hr = sourceFrame->GetSize(&sourceWidth, &sourceHeight);
-        if (SUCCEEDED(hr)) hr = candidateFrame->GetSize(&candidateWidth, &candidateHeight);
-        if (SUCCEEDED(hr)) hr = sourceFrame->GetPixelFormat(&sourceFormat);
-        if (SUCCEEDED(hr)) hr = candidateFrame->GetPixelFormat(&candidateFormat);
-        if (SUCCEEDED(hr) && (sourceWidth != candidateWidth || sourceHeight != candidateHeight ||
-                !IsEqualGUID(sourceFormat, candidateFormat))) hr = E_FAIL;
-
-        UINT bitsPerPixel = 0u;
-        if (SUCCEEDED(hr)) hr = factory->CreateComponentInfo(sourceFormat, &componentInfo);
-        if (SUCCEEDED(hr)) hr = componentInfo->QueryInterface(IID_PPV_ARGS(&pixelInfo));
-        if (SUCCEEDED(hr)) hr = pixelInfo->GetBitsPerPixel(&bitsPerPixel);
-        if (SUCCEEDED(hr) && bitsPerPixel == 0u) hr = E_FAIL;
-
-        std::uint64_t rowBytes64 = 0u;
-        if (SUCCEEDED(hr)) {
-            rowBytes64 = (static_cast<std::uint64_t>(sourceWidth) * bitsPerPixel + 7u) / 8u;
-            if (rowBytes64 == 0u || rowBytes64 > std::numeric_limits<UINT>::max()) hr = E_OUTOFMEMORY;
-        }
-        const UINT stride = SUCCEEDED(hr) ? static_cast<UINT>(rowBytes64) : 0u;
-        constexpr UINT kRowsPerChunk = 16u;
-        std::vector<BYTE> sourceRows;
-        std::vector<BYTE> candidateRows;
-        if (SUCCEEDED(hr)) {
-            const std::uint64_t bufferBytes = static_cast<std::uint64_t>(stride) * kRowsPerChunk;
-            if (bufferBytes > std::numeric_limits<UINT>::max()) hr = E_OUTOFMEMORY;
-            else {
-                try {
-                    sourceRows.resize(static_cast<std::size_t>(bufferBytes));
-                    candidateRows.resize(static_cast<std::size_t>(bufferBytes));
-                } catch (...) { hr = E_OUTOFMEMORY; }
-            }
-        }
-        for (UINT y = 0u; SUCCEEDED(hr) && y < sourceHeight; y += kRowsPerChunk) {
-            if (cancelled && cancelled()) { hr = HRESULT_FROM_WIN32(ERROR_CANCELLED); break; }
-            const UINT rows = std::min<UINT>(kRowsPerChunk, sourceHeight - y);
-            const UINT bytes = stride * rows;
-            WICRect rect{0, static_cast<INT>(y), static_cast<INT>(sourceWidth), static_cast<INT>(rows)};
-            hr = sourceFrame->CopyPixels(&rect, stride, bytes, sourceRows.data());
-            if (SUCCEEDED(hr)) hr = candidateFrame->CopyPixels(&rect, stride, bytes, candidateRows.data());
-            if (SUCCEEDED(hr) && std::memcmp(sourceRows.data(), candidateRows.data(), bytes) != 0) hr = E_FAIL;
-        }
-
-        // Palette entries are part of indexed PNG pixel semantics even though
-        // they are not returned by CopyPixels.
-        if (SUCCEEDED(hr) && SUCCEEDED(factory->CreatePalette(&sourcePalette)) && sourcePalette &&
-            SUCCEEDED(factory->CreatePalette(&candidatePalette)) && candidatePalette) {
-            const HRESULT sourcePaletteHr = sourceFrame->CopyPalette(sourcePalette);
-            const HRESULT candidatePaletteHr = candidateFrame->CopyPalette(candidatePalette);
-            if (SUCCEEDED(sourcePaletteHr) != SUCCEEDED(candidatePaletteHr)) {
-                hr = E_FAIL;
-            } else if (SUCCEEDED(sourcePaletteHr)) {
-                UINT sourceCount = 0u, candidateCount = 0u;
-                if (FAILED(sourcePalette->GetColorCount(&sourceCount)) ||
-                    FAILED(candidatePalette->GetColorCount(&candidateCount)) ||
-                    sourceCount != candidateCount) {
-                    hr = E_FAIL;
-                } else if (sourceCount > 0u) {
-                    std::vector<WICColor> sourceColors(sourceCount), candidateColors(candidateCount);
-                    UINT sourceActual = 0u, candidateActual = 0u;
-                    if (FAILED(sourcePalette->GetColors(sourceCount, sourceColors.data(), &sourceActual)) ||
-                        FAILED(candidatePalette->GetColors(candidateCount, candidateColors.data(), &candidateActual)) ||
-                        sourceActual != candidateActual || sourceActual != sourceCount ||
-                        std::memcmp(sourceColors.data(), candidateColors.data(),
-                            static_cast<std::size_t>(sourceCount) * sizeof(WICColor)) != 0) {
-                        hr = E_FAIL;
-                    }
-                }
-            }
-        }
-        exact = SUCCEEDED(hr);
-
-        SafeRelease(candidatePalette);
-        SafeRelease(sourcePalette);
-        SafeRelease(pixelInfo);
-        SafeRelease(componentInfo);
-        SafeRelease(candidateFrame);
-        SafeRelease(sourceFrame);
-        SafeRelease(candidateDecoder);
-        SafeRelease(candidateStream);
-        SafeRelease(sourceDecoder);
-        return exact;
-    }
-
     bool VerifyPngPixelsExact(
         const std::wstring& path,
         const DecodedImage& expected,
@@ -67286,6 +66759,35 @@ void RefreshUiFeedbackTicker() {
         const std::function<bool()>& cancelled,
         FileIdentityRecord* outIdentity = nullptr) {
         if (outIdentity) *outIdentity = {};
+        if (sourcePath.empty() || outputPath.empty()) return E_INVALIDARG;
+        if (cancelled && cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+        constexpr ULONGLONG kPngWorkerTimeoutMs = 120000u;
+        {
+            HRESULT workerHr = E_FAIL;
+            FileIdentityRecord mediaIdentity{};
+            const auto mediaStatus = fasticc::ipc::mediaworker::MediaWorkerClient::Shared().ReencodePngLossless(
+                sourcePath, outputPath, static_cast<int>(kPngWorkerTimeoutMs),
+                workerHr, &mediaIdentity, cancelled);
+            const bool fallbackToLegacy =
+                mediaStatus == fasticc::ipc::mediaworker::CallStatus::Disabled ||
+                (mediaStatus == fasticc::ipc::mediaworker::CallStatus::WorkerUnavailable &&
+                 !fasticc::ipc::mediaworker::MediaWorkerClient::WorkerExecutableAvailable());
+            if (!fallbackToLegacy) {
+                if (SUCCEEDED(workerHr) && mediaStatus == fasticc::ipc::mediaworker::CallStatus::Success) {
+                    if (outIdentity) *outIdentity = std::move(mediaIdentity);
+                    return workerHr;
+                }
+                if (mediaStatus == fasticc::ipc::mediaworker::CallStatus::Cancelled) {
+                    return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                }
+                if (mediaStatus == fasticc::ipc::mediaworker::CallStatus::Timeout) {
+                    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                }
+                return FAILED(workerHr) ? workerHr : E_FAIL;
+            }
+        }
+
         const std::wstring executable = CurrentExecutablePathForWorker();
         if (executable.empty()) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 
@@ -67341,7 +66843,6 @@ void RefreshUiFeedbackTicker() {
         }
 
         HRESULT result = E_FAIL;
-        constexpr ULONGLONG kPngWorkerTimeoutMs = 120000u;
         const ULONGLONG workerStartTick = GetTickCount64();
         for (;;) {
             const DWORD wait = WaitForSingleObject(launched.process, 40u);
@@ -71323,20 +70824,52 @@ void RefreshUiFeedbackTicker() {
             return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         }
 
-        qiewer::preview::HdrImageData source;
+        fasticc::ipc::model3d::Browse2DReply workerReply;
+        std::wstring workerError;
+        const std::uint64_t workerGen =
+            browse2dHdrGeneration_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const auto workerOutcome = maximumEdge == 0u
+            ? browse2dHdrClient_.DecodeBrowse2D(path, workerGen, workerReply, workerError, shouldCancel)
+            : browse2dHdrClient_.DecodeBrowse2DBounded(
+                path, workerGen, maximumEdge, workerReply, workerError, shouldCancel);
+        if (workerOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Cancelled ||
+            (shouldCancel && shouldCancel())) {
+            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
+
+        qiewer::preview::HdrImageData sourceStorage;
         int sourceWidth = 0;
         int sourceHeight = 0;
-        std::wstring label;
-        std::wstring error;
-        const bool loadOk = maximumEdge == 0u
-            ? qiewer::preview::LoadHdrImage(path, source, label, error, shouldCancel)
-            : qiewer::preview::LoadHdrImageBounded(
-                path, maximumEdge, source, sourceWidth, sourceHeight, label, error, shouldCancel);
-        const bool loadCancelled = shouldCancel && shouldCancel();
-
-        if (!loadOk || source.empty() || source.width <= 0 || source.height <= 0) {
-            return loadCancelled ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
+        if (workerOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Completed) {
+            if (workerReply.kind != fasticc::ipc::model3d::Browse2DPayloadKind::HdrHalfRgba ||
+                workerReply.width == 0u || workerReply.height == 0u ||
+                workerReply.hdrRgba16.empty()) {
+                return E_FAIL;
+            }
+            sourceStorage.width = static_cast<int>(workerReply.width);
+            sourceStorage.height = static_cast<int>(workerReply.height);
+            sourceStorage.rgba16 = std::move(workerReply.hdrRgba16);
+            sourceStorage.sourcePath = path;
+            sourceStorage.explicitEquirectangular = workerReply.explicitEquirectangular;
+            sourceStorage.suggestedEquirectangular = workerReply.suggestedEquirectangular;
+            sourceWidth = static_cast<int>(workerReply.sourceWidth);
+            sourceHeight = static_cast<int>(workerReply.sourceHeight);
+        } else if (workerOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::Disabled ||
+                   workerOutcome == fasticc::ipc::model3d::Browse2DTransportOutcome::WorkerExecutableMissing) {
+            std::wstring label;
+            std::wstring error;
+            const bool loadOk = maximumEdge == 0u
+                ? qiewer::preview::LoadHdrImage(path, sourceStorage, label, error, shouldCancel)
+                : qiewer::preview::LoadHdrImageBounded(
+                    path, maximumEdge, sourceStorage, sourceWidth, sourceHeight, label, error, shouldCancel);
+            const bool loadCancelled = shouldCancel && shouldCancel();
+            if (!loadOk || sourceStorage.empty() || sourceStorage.width <= 0 || sourceStorage.height <= 0) {
+                return loadCancelled ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
+            }
+        } else {
+            return E_FAIL;
         }
+        const qiewer::preview::HdrImageData& source = sourceStorage;
 
         const UINT width = static_cast<UINT>(source.width);
         const UINT height = static_cast<UINT>(source.height);
@@ -75791,6 +75324,8 @@ private:
     fasticc::ResourceBudgetOwnerId compareResourceBudgetOwner_ = 0u;
     fasticc::ResourceBudgetOwnerId advancedPreview2dResourceBudgetOwner_ = 0u;
     fasticc::AdvancedPreviewHost advancedPreviewHost_;
+    fasticc::ipc::model3d::ModelWorkerClient browse2dHdrClient_{true};
+    std::atomic<std::uint64_t> browse2dHdrGeneration_{0u};
     bool advancedPreviewBrowsePending_ = false;
     bool advancedPreviewActivationPending_ = false;
     bool advancedPreviewToolbarHeldHidden_ = false;
@@ -77106,7 +76641,7 @@ int ViewerApp::RunPngCompressionWorker(
             IID_PPV_ARGS(&factory));
         if (SUCCEEDED(hr) && factory) {
             try {
-                hr = ReencodePngNativeLossless(
+                hr = fasticc::ReencodePngNativeLossless(
                     sourcePath, outputPath, factory, {}, &outputIdentity);
             } catch (const std::bad_alloc&) {
                 hr = E_OUTOFMEMORY;

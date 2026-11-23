@@ -18,10 +18,16 @@ $incoming = Join-Path $run '.incoming'
 $switchScript = Join-Path $root 'installer\qiewer-dev-switch.ps1'
 
 $shellTransportName = 'QiewerShellDropHost.exe'
+$legacyOptionalRuntimeNames = @(
+    $shellTransportName,
+    'QiewerMediaWorker.exe',
+    'QiewerRestoreWorker.exe'
+)
 $runtimeNames = @(
     $shellTransportName,
-    'Qiewer.exe', 'QiewerAiPreviewHost.exe', 'QiewerModelPreviewHost.exe',
-    'QiewerModelWorker.exe', 'QiewerPdfWorker.exe', 'pdfium.dll', 'libraw.dll',
+    'Qiewer.exe', 'QiewerAiPreviewHost.exe', 'QiewerMediaWorker.exe',
+    'QiewerModelPreviewHost.exe', 'QiewerModelWorker.exe', 'QiewerPdfWorker.exe',
+    'QiewerRestoreWorker.exe', 'pdfium.dll', 'libraw.dll',
     'libzstd.dll', 'opencv_world4130.dll', 'restore_sdk.dll',
     'restore_runtime_manifest.txt',
     'haarcascades\haarcascade_frontalface_alt2.xml',
@@ -42,6 +48,18 @@ function Assert-NotRunning {
     foreach ($process in @(Get-Process -Name QiewerShellDropHost -ErrorAction SilentlyContinue)) {
         if ($process.Path -and $process.Path.Equals($transport, [StringComparison]::OrdinalIgnoreCase)) {
             throw "DEV Shell transport is active (PID $($process.Id)). Retry after its request finishes; no process was stopped."
+        }
+    }
+    foreach ($workerCheck in @(
+        @{ Proc = 'QiewerMediaWorker'; Exe = 'QiewerMediaWorker.exe' },
+        @{ Proc = 'QiewerRestoreWorker'; Exe = 'QiewerRestoreWorker.exe' }
+    )) {
+        $workerPath = Join-Path $run $workerCheck.Exe
+        foreach ($process in @(Get-Process -Name $workerCheck.Proc -ErrorAction SilentlyContinue)) {
+            try { $path = $process.Path } catch { $path = $null }
+            if ($path -and $path.Equals($workerPath, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Qiewer worker $($workerCheck.Exe) is running from fixed dev path (PID $($process.Id)). Close Qiewer and retry; no process was stopped."
+            }
         }
     }
     $target = Join-Path $run 'Qiewer.exe'
@@ -77,7 +95,7 @@ function Copy-Bundle([string]$From, [string]$To, [switch]$AllowLegacyTransport) 
             # Bundles created before the independent DEV transport retain their
             # exact old files. Missing transport is allowed only when backing up
             # or restoring such an old bundle, never for a new deployment.
-            if ($AllowLegacyTransport -and $name -eq $shellTransportName) { continue }
+            if ($AllowLegacyTransport -and ($legacyOptionalRuntimeNames -contains $name)) { continue }
             throw "Missing runtime file: $source"
         }
         $destination = Join-Path $To $name
@@ -94,7 +112,7 @@ function Copy-ActiveBundle([string]$To) {
     foreach ($name in $runtimeNames) {
         $source = Join-Path $run $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            if ($name -eq $shellTransportName) { continue }
+            if ($legacyOptionalRuntimeNames -contains $name) { continue }
             throw "Current bundle is incomplete: $source"
         }
     }

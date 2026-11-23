@@ -77,4 +77,24 @@ std::wstring ReadRawShootingMetadataIsolated(
     const std::wstring& sourcePath, const std::function<bool()>& shouldCancel = {});
 bool ClearRawPreviewCache();
 
+namespace raw_worker_ops {
+HRESULT DecodeRawPreviewInMemory(
+    const std::wstring& sourcePath,
+    bool allowShellFallback,
+    UINT requestedEdge,
+    std::vector<BYTE>& outBytes,
+    RawWorkerPreviewSource& outSource,
+    UINT& outContainerOrientation,
+    RawWorkerFailureKind& outFailureKind);
+HRESULT DecodeRawFullInMemory(
+    const std::wstring& sourcePath,
+    bool colorDraft,
+    std::vector<BYTE>& outBytes,
+    RawWorkerPreviewSource& outSource,
+    RawWorkerFailureKind& outFailureKind);
+bool ReadRawShootingMetadataInMemory(
+    const std::wstring& sourcePath,
+    std::vector<BYTE>& outBytes);
+}  // namespace raw_worker_ops
+
 }  // namespace fasticc

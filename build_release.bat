@@ -81,8 +81,10 @@ if not exist "dist\haarcascades\haarcascade_eye.xml" goto :failed
 if not exist "dist\QiewerThumbnail.dll" goto :failed
 if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
 if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
+if not exist "dist\QiewerMediaWorker.exe" goto :failed
 if not exist "dist\QiewerModelPreviewHost.exe" goto :failed
 if not exist "dist\QiewerModelWorker.exe" goto :failed
+if not exist "dist\QiewerRestoreWorker.exe" goto :failed
 
 echo.
 echo [PASS] Qiewer release includes formal Restore SDK authority runtime.
