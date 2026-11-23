@@ -6,6 +6,7 @@
 #include "../../src/auto_optimize.h"
 #include "../../src/save_policy.h"
 #include "../../src/image_scale.h"
+#include "../../src/image_scale_internal.h"
 #include "../../src/file_identity.h"
 #include "../../src/jpeg_fast_decoder.h"
 #include "../../src/preview_proxy.h"
@@ -1214,6 +1215,65 @@ void TestImageScale() {
     overflowDimensions.width = std::numeric_limits<std::uint32_t>::max();
     overflowDimensions.height = std::numeric_limits<std::uint32_t>::max();
     CHECK(!CanScaleImage(overflowDimensions, 2.0));
+
+    // Downscale anti-aliasing (0.25x): widened Lanczos3 filter suppresses Nyquist
+    // alternating checkerboard moire while keeping premultiplied alpha valid.
+    DecodedImage checker;
+    checker.width = 64u;
+    checker.height = 64u;
+    checker.sourceWidth = 64u;
+    checker.sourceHeight = 64u;
+    checker.srgbPixels.resize(64u * 64u * 4u);
+    for (UINT y = 0u; y < 64u; ++y) {
+        for (UINT x = 0u; x < 64u; ++x) {
+            const BYTE v = ((x ^ y) & 1u) ? 255u : 0u;
+            const std::size_t off = (static_cast<std::size_t>(y) * 64u + x) * 4u;
+            checker.srgbPixels[off + 0u] = v;
+            checker.srgbPixels[off + 1u] = v;
+            checker.srgbPixels[off + 2u] = v;
+            checker.srgbPixels[off + 3u] = 255u;
+        }
+    }
+    const auto downscaled = ScaleImage(checker, 0.25);
+    CHECK(downscaled);
+    CHECK(downscaled->width == 16u && downscaled->height == 16u);
+    for (UINT y = 2u; y + 2u < downscaled->height; ++y) {
+        for (UINT x = 2u; x + 2u < downscaled->width; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * downscaled->width + x) * 4u;
+            const int luma = static_cast<int>(downscaled->srgbPixels[off + 1u]);
+            // Antialiased checkerboard should settle cleanly near mid-gray (~127.5),
+            // never full-swing 0/255 moire aliasing.
+            CHECK(luma >= 96 && luma <= 160);
+        }
+    }
+
+    // Kernel-level parity between SSE2 and AVX2 horizontal & vertical resampling.
+    std::vector<BYTE> rowSrc(64u * 4u);
+    for (unsigned int x = 0u; x < 64u; ++x) {
+        rowSrc[x * 4u + 0u] = static_cast<BYTE>((x * 7u) & 255u);
+        rowSrc[x * 4u + 1u] = static_cast<BYTE>((x * 13u + 5u) & 255u);
+        rowSrc[x * 4u + 2u] = static_cast<BYTE>((x * 29u + 11u) & 255u);
+        rowSrc[x * 4u + 3u] = static_cast<BYTE>(128u + (x & 127u));
+    }
+    std::vector<std::uint32_t> rowStart{0u, 3u, 6u, 9u};
+    std::vector<int> tapIdx{0, 1, 2, 10, 11, 12, 20, 21, 22};
+    std::vector<float> tapW{0.25f, 0.5f, 0.25f, 0.2f, 0.6f, 0.2f, -0.05f, 1.1f, -0.05f};
+    std::vector<float> sseH(3u * 4u), avxH(3u * 4u);
+    detail::ResampleHorizontalRowSse2(rowSrc.data(), tapIdx.data(), tapW.data(), rowStart.data(), 3u, sseH.data());
+    detail::ResampleHorizontalRowAvx2(rowSrc.data(), tapIdx.data(), tapW.data(), rowStart.data(), 3u, avxH.data());
+    for (std::size_t i = 0u; i < sseH.size(); ++i) {
+        CHECK(std::abs(sseH[i] - avxH[i]) < 1.0e-3f);
+    }
+    std::vector<float> accumSse(3u * 4u), accumAvx(3u * 4u);
+    std::vector<std::uint32_t> vRowStart{0u, 2u};
+    std::vector<int> vTapIdx{0, 0};
+    std::vector<float> vTapW{0.4f, 0.6f};
+    std::vector<BYTE> sseOut(3u * 4u), avxOut(3u * 4u);
+    detail::ResampleVerticalRowSse2(sseH.data(), 3u, vTapIdx.data(), vTapW.data(), 0u, 2u, accumSse.data(), sseOut.data());
+    detail::ResampleVerticalRowAvx2(avxH.data(), 3u, vTapIdx.data(), vTapW.data(), 0u, 2u, accumAvx.data(), avxOut.data());
+    for (std::size_t i = 0u; i < sseOut.size(); ++i) {
+        CHECK(std::abs(static_cast<int>(sseOut[i]) - static_cast<int>(avxOut[i])) <= 1);
+    }
 }
 
 void TestThreadPoolPriority() {

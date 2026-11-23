@@ -1,6 +1,8 @@
 #include "raw_core/raw_core.h"
+#include "thread_pool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -112,16 +114,52 @@ float InterpolateChannel(const RawMetadata& meta,
     return count > 0 ? sum / static_cast<float>(count) : 0.0f;
 }
 
+constexpr std::size_t kEncodeLutSize = 16384u;
+
+const std::array<float, kEncodeLutSize>& SrgbEncodeLut() noexcept {
+    static const std::array<float, kEncodeLutSize> lut = [] {
+        std::array<float, kEncodeLutSize> table{};
+        for (std::size_t i = 0u; i < kEncodeLutSize; ++i) {
+            const float x = static_cast<float>(i) / static_cast<float>(kEncodeLutSize - 1u);
+            table[i] = x <= 0.0031308f
+                ? 12.92f * x
+                : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+        }
+        return table;
+    }();
+    return lut;
+}
+
+const std::array<float, kEncodeLutSize>& LegacyDisplayEncodeLut() noexcept {
+    static const std::array<float, kEncodeLutSize> lut = [] {
+        std::array<float, kEncodeLutSize> table{};
+        for (std::size_t i = 0u; i < kEncodeLutSize; ++i) {
+            const float x = static_cast<float>(i) / static_cast<float>(kEncodeLutSize - 1u);
+            table[i] = x < 0.018f
+                ? 4.5f * x
+                : 1.099f * std::pow(x, 0.45f) - 0.099f;
+        }
+        return table;
+    }();
+    return lut;
+}
+
+float SampleClampedLut(const std::array<float, kEncodeLutSize>& lut, float x) noexcept {
+    if (!std::isfinite(x) || x <= 0.0f) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    const float scaled = x * static_cast<float>(kEncodeLutSize - 1u);
+    const std::size_t idx = static_cast<std::size_t>(scaled);
+    const float frac = scaled - static_cast<float>(idx);
+    const std::size_t next = std::min(idx + 1u, kEncodeLutSize - 1u);
+    return lut[idx] + (lut[next] - lut[idx]) * frac;
+}
+
 float SrgbEncode(float linear) noexcept {
-    const float x = std::max(0.0f, FiniteOr(linear, 0.0f));
-    if (x <= 0.0031308f) return 12.92f * x;
-    return 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+    return SampleClampedLut(SrgbEncodeLut(), linear);
 }
 
 float LegacyDisplayEncode(float linear) noexcept {
-    const float x = std::max(0.0f, FiniteOr(linear, 0.0f));
-    if (x < 0.018f) return 4.5f * x;
-    return 1.099f * std::pow(x, 0.45f) - 0.099f;
+    return SampleClampedLut(LegacyDisplayEncodeLut(), linear);
 }
 
 float AutoBrightScale(std::uint32_t width,
@@ -130,28 +168,47 @@ float AutoBrightScale(std::uint32_t width,
                       std::size_t valueCount) noexcept {
     const std::size_t pixels = static_cast<std::size_t>(width) * height;
     if (pixels == 0u || !rgb || valueCount != pixels * 3u) return 1.0f;
+    const std::size_t rowsPerSlice = std::max<std::size_t>(
+        32u, (65536u + std::max<std::uint32_t>(width, 1u) - 1u) / std::max<std::uint32_t>(width, 1u));
+    const std::size_t sliceCount = (static_cast<std::size_t>(height) + rowsPerSlice - 1u) / rowsPerSlice;
+
+    std::vector<float> sliceMax(sliceCount, 0.0f);
+    fasticc::ParallelFor(0u, height, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        float localMax = 0.0f;
+        for (std::size_t pixel = firstRow * width; pixel < lastRow * width; ++pixel) {
+            const std::size_t base = pixel * 3u;
+            const float peak = std::max({
+                ClampNonNegative(rgb[base]),
+                ClampNonNegative(rgb[base + 1u]),
+                ClampNonNegative(rgb[base + 2u])});
+            localMax = std::max(localMax, peak);
+        }
+        sliceMax[firstRow / rowsPerSlice] = localMax;
+    });
     float maximum = 0.0f;
-    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-        const std::size_t base = pixel * 3u;
-        const float peak = std::max({
-            ClampNonNegative(rgb[base]),
-            ClampNonNegative(rgb[base + 1u]),
-            ClampNonNegative(rgb[base + 2u])});
-        maximum = std::max(maximum, peak);
-    }
+    for (float v : sliceMax) maximum = std::max(maximum, v);
     if (!(maximum > 1.0e-6f) || !std::isfinite(maximum)) return 1.0f;
+
+    std::vector<std::array<std::uint64_t, kAutoBrightHistogramBins>> sliceHists(sliceCount);
+    const float invMaximum = 1.0f / maximum;
+    fasticc::ParallelFor(0u, height, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        auto& hist = sliceHists[firstRow / rowsPerSlice];
+        for (std::size_t pixel = firstRow * width; pixel < lastRow * width; ++pixel) {
+            const std::size_t base = pixel * 3u;
+            const float peak = std::max({
+                ClampNonNegative(rgb[base]),
+                ClampNonNegative(rgb[base + 1u]),
+                ClampNonNegative(rgb[base + 2u])});
+            const float normalized = std::clamp(peak * invMaximum, 0.0f, 1.0f);
+            const std::size_t bin = std::min<std::size_t>(
+                static_cast<std::size_t>(normalized * static_cast<float>(kAutoBrightHistogramBins - 1u)),
+                kAutoBrightHistogramBins - 1u);
+            ++hist[bin];
+        }
+    });
     std::array<std::uint64_t, kAutoBrightHistogramBins> histogram{};
-    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-        const std::size_t base = pixel * 3u;
-        const float peak = std::max({
-            ClampNonNegative(rgb[base]),
-            ClampNonNegative(rgb[base + 1u]),
-            ClampNonNegative(rgb[base + 2u])});
-        const float normalized = std::clamp(peak / maximum, 0.0f, 1.0f);
-        const std::size_t bin = std::min<std::size_t>(
-            static_cast<std::size_t>(normalized * static_cast<float>(kAutoBrightHistogramBins - 1u)),
-            kAutoBrightHistogramBins - 1u);
-        ++histogram[bin];
+    for (const auto& s : sliceHists) {
+        for (std::size_t bin = 0u; bin < kAutoBrightHistogramBins; ++bin) histogram[bin] += s[bin];
     }
     const std::uint64_t clipCount = std::max<std::uint64_t>(
         1u, static_cast<std::uint64_t>(std::ceil(static_cast<double>(pixels) * kAutoBrightClipFraction)));
@@ -211,18 +268,37 @@ RawCoreStatus PrepareReference(const RawFrame& frame, RawPreparedFrame* prepared
 
     prepared->metadata = meta;
     prepared->sourceSampleBytes = frame.samples.size() * sizeof(std::uint16_t);
-    prepared->normalizedMosaic.assign(pixelCount, 0.0f);
-    for (std::uint32_t row = 0; row < meta.height; ++row) {
-        for (std::uint32_t col = 0; col < meta.width; ++col) {
-            const std::size_t index = PixelIndex(meta.width, row, col);
-            const int channel = CfaChannelAt(meta, row, col);
-            if (channel < 0 || channel > 3) {
+    for (std::uint32_t pr = 0u; pr < 2u; ++pr) {
+        for (std::uint32_t pc = 0u; pc < 2u; ++pc) {
+            const int ch = CfaChannelAt(meta, pr, pc);
+            if (ch < 0 || ch > 3) {
                 if (error) *error = "unsupported CFA channel mapping";
                 return RawCoreStatus::Unsupported;
             }
-            prepared->normalizedMosaic[index] = NormalizeSample(
-                frame.samples[index], ChannelBlack(meta, channel), meta.whiteLevel);
         }
+    }
+    prepared->normalizedMosaic.assign(pixelCount, 0.0f);
+    const std::size_t normRowsPerSlice = std::max<std::size_t>(
+        32u, (65536u + meta.width - 1u) / meta.width);
+    std::atomic_bool unsupportedChannel{false};
+    fasticc::ParallelFor(0u, meta.height, normRowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t row = firstRow; row < lastRow; ++row) {
+            const std::uint32_t r = static_cast<std::uint32_t>(row);
+            for (std::uint32_t col = 0u; col < meta.width; ++col) {
+                const int channel = CfaChannelAt(meta, r, col);
+                if (channel < 0 || channel > 3) {
+                    unsupportedChannel.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const std::size_t index = PixelIndex(meta.width, r, col);
+                prepared->normalizedMosaic[index] = NormalizeSample(
+                    frame.samples[index], ChannelBlack(meta, channel), meta.whiteLevel);
+            }
+        }
+    });
+    if (unsupportedChannel.load(std::memory_order_relaxed)) {
+        if (error) *error = "unsupported CFA channel mapping";
+        return RawCoreStatus::Unsupported;
     }
 
     // This stays intentionally sequential. PR06B does not change the frozen
@@ -280,23 +356,102 @@ RawCoreStatus ProcessPreparedReference(
     result->metrics = prepared.metrics;
     result->linearWorkingRgb.resize(pixelCount * 3u);
     const auto& wb = prepared.normalizedWhiteBalance;
-    for (std::uint32_t row = 0; row < meta.height; ++row) {
-        for (std::uint32_t col = 0; col < meta.width; ++col) {
-            const float r = InterpolateChannel(meta, prepared.normalizedMosaic, row, col, 0) * wb[0];
-            const float g = InterpolateChannel(meta, prepared.normalizedMosaic, row, col, 1) * ((wb[1] + wb[3]) * 0.5f);
-            const float b = InterpolateChannel(meta, prepared.normalizedMosaic, row, col, 2) * wb[2];
-            const std::array<float, 4> camera{{r, g, b, g}};
-            const std::size_t out = PixelIndex(meta.width, row, col) * 3u;
-            for (int dst = 0; dst < 3; ++dst) {
-                float value = 0.0f;
-                for (int src = 0; src < 4; ++src) {
-                    value += meta.cameraToWorking[static_cast<std::size_t>(dst * 4 + src)] *
-                        camera[static_cast<std::size_t>(src)];
+    const float gWb = (wb[1] + wb[3]) * 0.5f;
+    const std::size_t procRowsPerSlice = std::max<std::size_t>(
+        16u, (32768u + meta.width - 1u) / meta.width);
+
+    auto isGreen = [](int ch) noexcept { return ch == 1 || ch == 3; };
+    const int p00 = CfaChannelAt(meta, 0u, 0u);
+    const int p01 = CfaChannelAt(meta, 0u, 1u);
+    const int p10 = CfaChannelAt(meta, 1u, 0u);
+    const int p11 = CfaChannelAt(meta, 1u, 1u);
+    bool canonicalBayer2x2 = meta.width >= 3u && meta.height >= 3u &&
+        ((p00 == 0 && p11 == 2 && isGreen(p01) && isGreen(p10)) ||
+         (p00 == 2 && p11 == 0 && isGreen(p01) && isGreen(p10)) ||
+         (p01 == 0 && p10 == 2 && isGreen(p00) && isGreen(p11)) ||
+         (p01 == 2 && p10 == 0 && isGreen(p00) && isGreen(p11)));
+    if (canonicalBayer2x2) {
+        for (std::uint32_t r = 0u; r < 8u && canonicalBayer2x2; ++r) {
+            for (std::uint32_t c = 0u; c < 2u; ++c) {
+                if (CfaChannelAt(meta, r, c) != CfaChannelAt(meta, r & 1u, c)) {
+                    canonicalBayer2x2 = false;
+                    break;
                 }
-                result->linearWorkingRgb[out + static_cast<std::size_t>(dst)] = ClampNonNegative(value);
             }
         }
     }
+
+    const auto& mosaic = prepared.normalizedMosaic;
+    const auto writeRgb = [&](std::size_t outIdx, float camR, float camG, float camB) noexcept {
+        const float c2w0 = meta.cameraToWorking[0], c2w1 = meta.cameraToWorking[1],
+                    c2w2 = meta.cameraToWorking[2], c2w3 = meta.cameraToWorking[3];
+        const float c2w4 = meta.cameraToWorking[4], c2w5 = meta.cameraToWorking[5],
+                    c2w6 = meta.cameraToWorking[6], c2w7 = meta.cameraToWorking[7];
+        const float c2w8 = meta.cameraToWorking[8], c2w9 = meta.cameraToWorking[9],
+                    c2w10 = meta.cameraToWorking[10], c2w11 = meta.cameraToWorking[11];
+        result->linearWorkingRgb[outIdx + 0u] = ClampNonNegative(c2w0 * camR + (c2w1 + c2w3) * camG + c2w2 * camB);
+        result->linearWorkingRgb[outIdx + 1u] = ClampNonNegative(c2w4 * camR + (c2w5 + c2w7) * camG + c2w6 * camB);
+        result->linearWorkingRgb[outIdx + 2u] = ClampNonNegative(c2w8 * camR + (c2w9 + c2w11) * camG + c2w10 * camB);
+    };
+
+    fasticc::ParallelFor(0u, meta.height, procRowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t rowIdx = firstRow; rowIdx < lastRow; ++rowIdx) {
+            const std::uint32_t row = static_cast<std::uint32_t>(rowIdx);
+            if (canonicalBayer2x2 && row >= 1u && row + 1u < meta.height) {
+                // Border col 0
+                {
+                    const float r = InterpolateChannel(meta, mosaic, row, 0u, 0) * wb[0];
+                    const float g = InterpolateChannel(meta, mosaic, row, 0u, 1) * gWb;
+                    const float b = InterpolateChannel(meta, mosaic, row, 0u, 2) * wb[2];
+                    writeRgb(PixelIndex(meta.width, row, 0u) * 3u, r, g, b);
+                }
+                const int ph0 = CfaChannelAt(meta, row & 1u, 0u);
+                const int ph1 = CfaChannelAt(meta, row & 1u, 1u);
+                const bool redGreenRow = (ph0 == 0 || ph1 == 0);
+                const std::uint32_t stride = meta.width;
+                const float* rowPrev = mosaic.data() + (rowIdx - 1u) * stride;
+                const float* rowCurr = mosaic.data() + rowIdx * stride;
+                const float* rowNext = mosaic.data() + (rowIdx + 1u) * stride;
+                for (std::uint32_t col = 1u; col + 1u < meta.width; ++col) {
+                    const int ch = (col & 1u) == 0u ? ph0 : ph1;
+                    float r = 0.0f, g = 0.0f, b = 0.0f;
+                    if (ch == 0) {
+                        r = rowCurr[col];
+                        g = (rowPrev[col] + rowNext[col] + rowCurr[col - 1u] + rowCurr[col + 1u]) * 0.25f;
+                        b = (rowPrev[col - 1u] + rowPrev[col + 1u] + rowNext[col - 1u] + rowNext[col + 1u]) * 0.25f;
+                    } else if (ch == 2) {
+                        b = rowCurr[col];
+                        g = (rowPrev[col] + rowNext[col] + rowCurr[col - 1u] + rowCurr[col + 1u]) * 0.25f;
+                        r = (rowPrev[col - 1u] + rowPrev[col + 1u] + rowNext[col - 1u] + rowNext[col + 1u]) * 0.25f;
+                    } else if (redGreenRow) {
+                        g = rowCurr[col];
+                        r = (rowCurr[col - 1u] + rowCurr[col + 1u]) * 0.5f;
+                        b = (rowPrev[col] + rowNext[col]) * 0.5f;
+                    } else {
+                        g = rowCurr[col];
+                        b = (rowCurr[col - 1u] + rowCurr[col + 1u]) * 0.5f;
+                        r = (rowPrev[col] + rowNext[col]) * 0.5f;
+                    }
+                    writeRgb((rowIdx * stride + col) * 3u, r * wb[0], g * gWb, b * wb[2]);
+                }
+                // Border last col
+                const std::uint32_t lastCol = meta.width - 1u;
+                {
+                    const float r = InterpolateChannel(meta, mosaic, row, lastCol, 0) * wb[0];
+                    const float g = InterpolateChannel(meta, mosaic, row, lastCol, 1) * gWb;
+                    const float b = InterpolateChannel(meta, mosaic, row, lastCol, 2) * wb[2];
+                    writeRgb(PixelIndex(meta.width, row, lastCol) * 3u, r, g, b);
+                }
+            } else {
+                for (std::uint32_t col = 0u; col < meta.width; ++col) {
+                    const float r = InterpolateChannel(meta, mosaic, row, col, 0) * wb[0];
+                    const float g = InterpolateChannel(meta, mosaic, row, col, 1) * gWb;
+                    const float b = InterpolateChannel(meta, mosaic, row, col, 2) * wb[2];
+                    writeRgb(PixelIndex(meta.width, row, col) * 3u, r, g, b);
+                }
+            }
+        }
+    });
     result->metrics.workingBytes = prepared.sourceSampleBytes
         + prepared.normalizedMosaic.size() * sizeof(float)
         + result->linearWorkingRgb.size() * sizeof(float);
@@ -348,11 +503,18 @@ RawCoreStatus ProcessReference(const RawFrame& frame, RawCoreResult* result, std
 
 void EncodeLinearWorkingToSrgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8) {
     if (!rgb8) return;
-    rgb8->resize(result.linearWorkingRgb.size());
-    for (std::size_t i = 0; i < result.linearWorkingRgb.size(); ++i) {
-        const float encoded = std::clamp(SrgbEncode(result.linearWorkingRgb[i]), 0.0f, 1.0f);
-        (*rgb8)[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
-    }
+    const std::size_t count = result.linearWorkingRgb.size();
+    rgb8->resize(count);
+    (void)SrgbEncodeLut();
+    const std::size_t sliceItems = std::max<std::size_t>(65536u, (count + 15u) / 16u);
+    fasticc::ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+        const float* src = result.linearWorkingRgb.data();
+        std::uint8_t* dst = rgb8->data();
+        for (std::size_t i = begin; i < end; ++i) {
+            const float encoded = SrgbEncode(src[i]);
+            dst[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
+        }
+    });
 }
 
 void EncodeLinearWorkingToLegacyRgb8(
@@ -369,10 +531,15 @@ void EncodeLinearWorkingToLegacyRgb8(
     }
     const float scale = AutoBrightScale(width, height, rgb, valueCount);
     out->resize(valueCount);
-    for (std::size_t i = 0; i < valueCount; ++i) {
-        const float encoded = std::clamp(LegacyDisplayEncode(rgb[i] * scale), 0.0f, 1.0f);
-        (*out)[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
-    }
+    (void)LegacyDisplayEncodeLut();
+    const std::size_t sliceItems = std::max<std::size_t>(65536u, (valueCount + 15u) / 16u);
+    fasticc::ParallelFor(0u, valueCount, sliceItems, [&](std::size_t begin, std::size_t end) {
+        std::uint8_t* dst = out->data();
+        for (std::size_t i = begin; i < end; ++i) {
+            const float encoded = LegacyDisplayEncode(rgb[i] * scale);
+            dst[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
+        }
+    });
 }
 
 void EncodeLinearWorkingToLegacyRgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8) {

@@ -1,11 +1,18 @@
 #include "image_scale.h"
+#include "image_scale_internal.h"
 #include "thread_pool.h"
+
+#include <emmintrin.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+#include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -31,47 +38,94 @@ float Lanczos(float value) {
     return Sinc(value) * Sinc(value / static_cast<float>(kLanczosRadius));
 }
 
-struct Weight {
-    int index = 0;
-    float value = 0.0f;
+struct WeightTable {
+    unsigned int targetSize = 0u;
+    std::vector<std::uint32_t> rowStart;
+    std::vector<int> indices;
+    std::vector<float> weights;
 };
 
-using WeightList = std::array<Weight, kLanczosRadius * 2>;
-
-std::vector<WeightList> BuildWeights(
+WeightTable BuildWeights(
     unsigned int sourceSize,
     unsigned int targetSize,
     const std::function<bool()>& shouldCancel) {
-    std::vector<WeightList> table(targetSize);
-    if (sourceSize == 0 || targetSize == 0) return table;
+    WeightTable table;
+    if (sourceSize == 0u || targetSize == 0u) return table;
     const float scale = static_cast<float>(targetSize) / static_cast<float>(sourceSize);
-    for (unsigned int destination = 0; destination < targetSize; ++destination) {
+    const float filterScale = scale < 1.0f ? scale : 1.0f;
+    const float supportRadius = scale < 1.0f
+        ? std::min(64.0f, static_cast<float>(kLanczosRadius) / std::max(filterScale, 0.02f))
+        : static_cast<float>(kLanczosRadius);
+    const int radiusCeil = std::max(kLanczosRadius, static_cast<int>(std::ceil(supportRadius)));
+    const int tapsPerDest = radiusCeil * 2;
+
+    table.targetSize = targetSize;
+    table.rowStart.resize(static_cast<std::size_t>(targetSize) + 1u);
+    table.indices.reserve(static_cast<std::size_t>(targetSize) * static_cast<std::size_t>(tapsPerDest));
+    table.weights.reserve(static_cast<std::size_t>(targetSize) * static_cast<std::size_t>(tapsPerDest));
+
+    for (unsigned int destination = 0u; destination < targetSize; ++destination) {
         if ((destination & 1023u) == 0u && Cancelled(shouldCancel)) return {};
+        table.rowStart[destination] = static_cast<std::uint32_t>(table.indices.size());
         const float sourceCenter =
             (static_cast<float>(destination) + 0.5f) / scale - 0.5f;
-        const int first = static_cast<int>(std::floor(sourceCenter)) - kLanczosRadius + 1;
+        const int first = static_cast<int>(std::floor(sourceCenter)) - radiusCeil + 1;
+        const std::size_t tapBase = table.weights.size();
         float sum = 0.0f;
-        for (int tap = 0; tap < kLanczosRadius * 2; ++tap) {
+        for (int tap = 0; tap < tapsPerDest; ++tap) {
             const int rawIndex = first + tap;
             const int clampedIndex = std::clamp(rawIndex, 0, static_cast<int>(sourceSize) - 1);
-            const float value = Lanczos(sourceCenter - static_cast<float>(rawIndex));
-            table[destination][static_cast<std::size_t>(tap)] = {clampedIndex, value};
+            const float value = Lanczos((sourceCenter - static_cast<float>(rawIndex)) * filterScale);
+            table.indices.push_back(clampedIndex);
+            table.weights.push_back(value);
             sum += value;
         }
         if (std::abs(sum) < 1.0e-8f) {
-            table[destination][kLanczosRadius - 1] = {
-                std::clamp(static_cast<int>(std::lround(sourceCenter)),
-                    0, static_cast<int>(sourceSize) - 1),
-                1.0f};
+            const std::size_t mid = tapBase + static_cast<std::size_t>(radiusCeil - 1);
+            table.indices[mid] = std::clamp(
+                static_cast<int>(std::lround(sourceCenter)),
+                0,
+                static_cast<int>(sourceSize) - 1);
+            table.weights[mid] = 1.0f;
             sum = 1.0f;
         }
-        for (Weight& weight : table[destination]) weight.value /= sum;
+        const float invSum = 1.0f / sum;
+        for (std::size_t i = tapBase; i < table.weights.size(); ++i) {
+            table.weights[i] *= invSum;
+        }
     }
+    table.rowStart[targetSize] = static_cast<std::uint32_t>(table.indices.size());
     return table;
 }
 
 BYTE ClampByte(float value) {
     return static_cast<BYTE>(std::clamp(std::lround(value), 0l, 255l));
+}
+
+bool DetectAvx2FmaSupport() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+    int info0[4]{};
+    __cpuid(info0, 0);
+    if (info0[0] < 7) return false;
+    int info1[4]{};
+    __cpuid(info1, 1);
+    const bool hasOsxsave = (info1[2] & (1 << 27)) != 0;
+    const bool hasAvx = (info1[2] & (1 << 28)) != 0;
+    const bool hasFma = (info1[2] & (1 << 12)) != 0;
+    if (!hasOsxsave || !hasAvx || !hasFma) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ull) != 0x6ull) return false;
+    int info7[4]{};
+    __cpuidex(info7, 7, 0);
+    return (info7[1] & (1 << 5)) != 0;
+#else
+    return false;
+#endif
+}
+
+bool SupportsAvx2Fma() noexcept {
+    static const bool supported = DetectAvx2FmaSupport();
+    return supported;
 }
 
 const std::array<float, 256>& ReciprocalAlphaLut() {
@@ -102,84 +156,95 @@ bool Resample(
     unsigned int targetHeight,
     std::vector<BYTE>& output,
     const std::function<bool()>& shouldCancel) {
-    const std::size_t sourceBytes =
-        static_cast<std::size_t>(sourceWidth) * sourceHeight * 4u;
-    if (sourceWidth == 0 || sourceHeight == 0 || source.size() < sourceBytes) return false;
+    if (sourceWidth == 0u || sourceHeight == 0u || targetWidth == 0u || targetHeight == 0u) return false;
+    const std::uint64_t sourcePixels = static_cast<std::uint64_t>(sourceWidth) * sourceHeight;
+    const std::uint64_t horizPixels = static_cast<std::uint64_t>(targetWidth) * sourceHeight;
+    const std::uint64_t targetPixels = static_cast<std::uint64_t>(targetWidth) * targetHeight;
+    if (sourcePixels > std::numeric_limits<std::size_t>::max() / 4u ||
+        horizPixels > std::numeric_limits<std::size_t>::max() / (4u * sizeof(float)) ||
+        targetPixels > std::numeric_limits<std::size_t>::max() / 4u) {
+        return false;
+    }
+    const std::size_t sourceBytes = static_cast<std::size_t>(sourcePixels) * 4u;
+    if (source.size() < sourceBytes) return false;
 
-    const std::size_t horizontalBytes =
-        static_cast<std::size_t>(targetWidth) * sourceHeight * 4u;
-    const std::size_t targetBytes =
-        static_cast<std::size_t>(targetWidth) * targetHeight * 4u;
+    const std::size_t horizontalFloats = static_cast<std::size_t>(horizPixels) * 4u;
+    const std::size_t targetBytes = static_cast<std::size_t>(targetPixels) * 4u;
 
-    std::vector<BYTE> horizontal(horizontalBytes);
+    std::vector<float> horizontal(horizontalFloats);
     output.resize(targetBytes);
-    const auto horizontalWeights = BuildWeights(sourceWidth, targetWidth, shouldCancel);
-    if (horizontalWeights.size() != targetWidth) return false;
-    const auto verticalWeights = BuildWeights(sourceHeight, targetHeight, shouldCancel);
-    if (verticalWeights.size() != targetHeight) return false;
+    const WeightTable horizontalWeights = BuildWeights(sourceWidth, targetWidth, shouldCancel);
+    if (horizontalWeights.targetSize != targetWidth) return false;
+    const WeightTable verticalWeights = BuildWeights(sourceHeight, targetHeight, shouldCancel);
+    if (verticalWeights.targetSize != targetHeight) return false;
 
+    const bool useAvx2 = SupportsAvx2Fma();
     std::atomic_bool cancelled{false};
     const auto horizontalPass = [&](std::size_t firstRow, std::size_t lastRow) {
         for (std::size_t row = firstRow; row < lastRow; ++row) {
             if ((row & 15u) == 0u && Cancelled(shouldCancel)) {
-                cancelled.store(true);
+                cancelled.store(true, std::memory_order_relaxed);
                 return;
             }
-            const unsigned int y = static_cast<unsigned int>(row);
-            for (unsigned int x = 0; x < targetWidth; ++x) {
-                float channels[4]{};
-                for (const Weight& weight : horizontalWeights[x]) {
-                    const std::size_t offset =
-                        (static_cast<std::size_t>(y) * sourceWidth +
-                         static_cast<unsigned int>(weight.index)) * 4u;
-                    for (int channel = 0; channel < 4; ++channel) {
-                        channels[channel] +=
-                            static_cast<float>(source[offset + static_cast<std::size_t>(channel)]) *
-                            weight.value;
-                    }
-                }
-                const std::size_t destination =
-                    (static_cast<std::size_t>(y) * targetWidth + x) * 4u;
-                for (int channel = 0; channel < 4; ++channel) {
-                    horizontal[destination + static_cast<std::size_t>(channel)] = ClampByte(channels[channel]);
-                }
+            const BYTE* srcRow = source.data() + row * sourceWidth * 4u;
+            float* dstRow = horizontal.data() + row * targetWidth * 4u;
+            if (useAvx2) {
+                detail::ResampleHorizontalRowAvx2(
+                    srcRow,
+                    horizontalWeights.indices.data(),
+                    horizontalWeights.weights.data(),
+                    horizontalWeights.rowStart.data(),
+                    targetWidth,
+                    dstRow);
+            } else {
+                detail::ResampleHorizontalRowSse2(
+                    srcRow,
+                    horizontalWeights.indices.data(),
+                    horizontalWeights.weights.data(),
+                    horizontalWeights.rowStart.data(),
+                    targetWidth,
+                    dstRow);
             }
         }
     };
     fasticc::ParallelFor(0u, sourceHeight, 24u, horizontalPass, shouldCancel);
-    if (cancelled.load() || Cancelled(shouldCancel)) return false;
+    if (cancelled.load(std::memory_order_relaxed) || Cancelled(shouldCancel)) return false;
 
     const auto verticalPass = [&](std::size_t firstRow, std::size_t lastRow) {
+        std::vector<float> rowAccum(static_cast<std::size_t>(targetWidth) * 4u);
         for (std::size_t row = firstRow; row < lastRow; ++row) {
             if ((row & 15u) == 0u && Cancelled(shouldCancel)) {
-                cancelled.store(true);
+                cancelled.store(true, std::memory_order_relaxed);
                 return;
             }
-            const unsigned int y = static_cast<unsigned int>(row);
-            for (unsigned int x = 0; x < targetWidth; ++x) {
-                float channels[4]{};
-                for (const Weight& weight : verticalWeights[y]) {
-                    const std::size_t offset =
-                        (static_cast<std::size_t>(weight.index) * targetWidth + x) * 4u;
-                    for (int channel = 0; channel < 4; ++channel) {
-                        channels[channel] +=
-                            static_cast<float>(horizontal[offset + static_cast<std::size_t>(channel)]) *
-                            weight.value;
-                    }
-                }
-                const std::size_t destination =
-                    (static_cast<std::size_t>(y) * targetWidth + x) * 4u;
-                const BYTE alpha = ClampByte(channels[3]);
-                output[destination + 3u] = alpha;
-                for (int channel = 0; channel < 3; ++channel) {
-                    output[destination + static_cast<std::size_t>(channel)] =
-                        std::min(alpha, ClampByte(channels[channel]));
-                }
+            const std::uint32_t tapBegin = verticalWeights.rowStart[row];
+            const std::uint32_t tapEnd = verticalWeights.rowStart[row + 1u];
+            BYTE* outRow = output.data() + row * targetWidth * 4u;
+            if (useAvx2) {
+                detail::ResampleVerticalRowAvx2(
+                    horizontal.data(),
+                    targetWidth,
+                    verticalWeights.indices.data(),
+                    verticalWeights.weights.data(),
+                    tapBegin,
+                    tapEnd,
+                    rowAccum.data(),
+                    outRow);
+            } else {
+                detail::ResampleVerticalRowSse2(
+                    horizontal.data(),
+                    targetWidth,
+                    verticalWeights.indices.data(),
+                    verticalWeights.weights.data(),
+                    tapBegin,
+                    tapEnd,
+                    rowAccum.data(),
+                    outRow);
             }
         }
     };
     fasticc::ParallelFor(0u, targetHeight, 24u, verticalPass, shouldCancel);
-    return !cancelled.load() && !Cancelled(shouldCancel);
+    return !cancelled.load(std::memory_order_relaxed) && !Cancelled(shouldCancel);
 }
 
 bool ApplyLightDeringAndSharpen(
@@ -281,6 +346,80 @@ bool ScalePixels(
 }
 
 }  // namespace
+
+namespace detail {
+
+void ResampleHorizontalRowSse2(
+    const unsigned char* srcRow,
+    const int* tapIndices,
+    const float* tapWeights,
+    const std::uint32_t* rowStart,
+    unsigned int targetWidth,
+    float* dstRow) noexcept {
+    const __m128i zeroi = _mm_setzero_si128();
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 max255 = _mm_set1_ps(255.0f);
+    for (unsigned int x = 0u; x < targetWidth; ++x) {
+        const std::uint32_t begin = rowStart[x];
+        const std::uint32_t end = rowStart[x + 1u];
+        __m128 acc = _mm_setzero_ps();
+        for (std::uint32_t k = begin; k < end; ++k) {
+            std::uint32_t px = 0u;
+            std::memcpy(&px, srcRow + static_cast<std::size_t>(tapIndices[k]) * 4u, 4u);
+            const __m128i u8 = _mm_cvtsi32_si128(static_cast<int>(px));
+            const __m128i u16 = _mm_unpacklo_epi8(u8, zeroi);
+            const __m128i u32 = _mm_unpacklo_epi16(u16, zeroi);
+            const __m128 f = _mm_cvtepi32_ps(u32);
+            acc = _mm_add_ps(acc, _mm_mul_ps(f, _mm_set1_ps(tapWeights[k])));
+        }
+        acc = _mm_min_ps(max255, _mm_max_ps(zero, acc));
+        _mm_storeu_ps(dstRow + static_cast<std::size_t>(x) * 4u, acc);
+    }
+}
+
+void ResampleVerticalRowSse2(
+    const float* horizontal,
+    unsigned int targetWidth,
+    const int* tapIndices,
+    const float* tapWeights,
+    std::uint32_t tapBegin,
+    std::uint32_t tapEnd,
+    float* rowAccum,
+    unsigned char* outRow) noexcept {
+    const std::size_t floatCount = static_cast<std::size_t>(targetWidth) * 4u;
+    std::memset(rowAccum, 0, floatCount * sizeof(float));
+
+    const std::size_t strideFloats = floatCount;
+    for (std::uint32_t k = tapBegin; k < tapEnd; ++k) {
+        const __m128 vw = _mm_set1_ps(tapWeights[k]);
+        const float* src = horizontal + static_cast<std::size_t>(tapIndices[k]) * strideFloats;
+        for (std::size_t j = 0u; j + 4u <= floatCount; j += 4u) {
+            const __m128 s = _mm_loadu_ps(src + j);
+            const __m128 a = _mm_loadu_ps(rowAccum + j);
+            _mm_storeu_ps(rowAccum + j, _mm_add_ps(a, _mm_mul_ps(s, vw)));
+        }
+    }
+
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 max255 = _mm_set1_ps(255.0f);
+    for (unsigned int x = 0u; x < targetWidth; ++x) {
+        const std::size_t off = static_cast<std::size_t>(x) * 4u;
+        __m128 v = _mm_loadu_ps(rowAccum + off);
+        v = _mm_min_ps(max255, _mm_max_ps(zero, v));
+        alignas(16) int rounded[4]{};
+        _mm_store_si128(reinterpret_cast<__m128i*>(rounded), _mm_cvtps_epi32(v));
+        const unsigned char alpha = static_cast<unsigned char>(std::clamp(rounded[3], 0, 255));
+        const unsigned char b = static_cast<unsigned char>(std::min<int>(alpha, std::clamp(rounded[0], 0, 255)));
+        const unsigned char g = static_cast<unsigned char>(std::min<int>(alpha, std::clamp(rounded[1], 0, 255)));
+        const unsigned char r = static_cast<unsigned char>(std::min<int>(alpha, std::clamp(rounded[2], 0, 255)));
+        outRow[off + 0u] = b;
+        outRow[off + 1u] = g;
+        outRow[off + 2u] = r;
+        outRow[off + 3u] = alpha;
+    }
+}
+
+}  // namespace detail
 
 namespace {
 

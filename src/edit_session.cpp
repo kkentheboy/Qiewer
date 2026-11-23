@@ -368,173 +368,519 @@ void HslToRgb(const Hsl& hsl, float& r, float& g, float& b) noexcept {
 // Separable, alpha-weighted box mean. Transparent neighbours contribute no
 // colour; clipped windows are normalized by their actual coverage. Scratch
 // storage belongs to this render, and cancellation is observed on both axes.
-bool LocalMean(const DecodedImage& image, const std::vector<float>& values,
-    unsigned radius, std::vector<float>& mean, const std::function<bool()>& cancel) {
-    const auto w = image.width, h = image.height;
-    std::vector<std::array<float, 2>> rows(values.size());
-    mean.resize(values.size());
-    for (unsigned y = 0; y < h; ++y) {
-        if (cancel && cancel()) return false;
-        double sum = 0.0, weight = 0.0;
-        unsigned next = 0;
-        for (unsigned x = 0; x < w; ++x) {
-            const auto end = static_cast<unsigned>(std::min<std::uint64_t>(w, std::uint64_t(x) + radius + 1u));
-            for (; next < end; ++next) {
-                const auto i = std::size_t(y) * w + next;
-                const float a = image.srgbPixels[i * 4u + 3u] / 255.0f;
-                sum += values[i] * a; weight += a;
-            }
-            if (x > radius) {
-                const auto i = std::size_t(y) * w + x - radius - 1u;
-                const float a = image.srgbPixels[i * 4u + 3u] / 255.0f;
-                sum -= values[i] * a; weight -= a;
-            }
-            rows[std::size_t(y) * w + x] = {static_cast<float>(sum), static_cast<float>(weight)};
-        }
-    }
-    for (unsigned x = 0; x < w; ++x) {
-        if (cancel && cancel()) return false;
-        double sum = 0.0, weight = 0.0;
-        unsigned next = 0;
-        for (unsigned y = 0; y < h; ++y) {
-            const auto end = static_cast<unsigned>(std::min<std::uint64_t>(h, std::uint64_t(y) + radius + 1u));
-            for (; next < end; ++next) {
-                const auto& row = rows[std::size_t(next) * w + x];
-                sum += row[0]; weight += row[1];
-            }
-            if (y > radius) {
-                const auto& row = rows[std::size_t(y - radius - 1u) * w + x];
-                sum -= row[0]; weight -= row[1];
-            }
-            const auto i = std::size_t(y) * w + x;
-            mean[i] = weight > 1e-8 ? static_cast<float>(sum / weight) : values[i];
-        }
-    }
-    return true;
+float InterleavedGradientNoise(unsigned x, unsigned y) noexcept {
+    // Jimenez 2014 Interleaved Gradient Noise normalized to zero-mean [-0.49, +0.49] LSB.
+    const float fx = static_cast<float>(x);
+    const float fy = static_cast<float>(y);
+    const float inner = 0.06711056f * fx + 0.00583715f * fy;
+    const float fracInner = inner - std::floor(inner);
+    const float outer = 52.9829189f * fracInner;
+    const float ign = outer - std::floor(outer);
+    return (ign - 0.5f) * 0.98f;
 }
 
-bool LocalMinimum(std::vector<float>& values, unsigned w, unsigned h,
-    unsigned radius, const std::function<bool()>& cancel) {
-    std::vector<float> scratch(values.size());
-    std::vector<unsigned> queue(std::max(w, h));
-    for (unsigned axis = 0; axis < 2u; ++axis) {
-        const unsigned lines = axis == 0 ? h : w, length = axis == 0 ? w : h;
-        const auto index = [=](unsigned line, unsigned p) {
-            return axis == 0 ? std::size_t(line) * w + p : std::size_t(p) * w + line;
-        };
-        for (unsigned line = 0; line < lines; ++line) {
-            if (cancel && cancel()) return false;
-            unsigned head = 0, tail = 0, next = 0;
-            for (unsigned p = 0; p < length; ++p) {
-                const auto end = static_cast<unsigned>(std::min<std::uint64_t>(length, std::uint64_t(p) + radius + 1u));
+const std::array<float, 256>& ReciprocalAlphaLut() noexcept {
+    static const std::array<float, 256> lut = [] {
+        std::array<float, 256> values{};
+        values[0] = 0.0f;
+        for (std::size_t i = 1u; i < values.size(); ++i) {
+            values[i] = 1.0f / static_cast<float>(i);
+        }
+        return values;
+    }();
+    return lut;
+}
+
+std::size_t SpatialRowsPerSlice(unsigned width, unsigned height) noexcept {
+    return std::max<std::size_t>(
+        (static_cast<std::size_t>(height) + 15u) / 16u,
+        (65536u + std::max<unsigned>(width, 1u) - 1u) / std::max<unsigned>(width, 1u));
+}
+
+bool ParallelBoxMean(
+    const float* values,
+    const float* alphaPlane,
+    unsigned w,
+    unsigned h,
+    unsigned radius,
+    std::vector<float>& scratchSum,
+    std::vector<float>& scratchWeight,
+    std::vector<float>& mean,
+    const std::function<bool()>& cancel) {
+    const std::size_t count = static_cast<std::size_t>(w) * h;
+    scratchSum.resize(count);
+    scratchWeight.resize(count);
+    mean.resize(count);
+
+    std::atomic_bool cancelled{false};
+    const std::size_t rowsPerSlice = SpatialRowsPerSlice(w, h);
+    const auto horizPass = [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t y = firstRow; y < lastRow; ++y) {
+            if ((y == firstRow || (y & 63u) == 0u) && cancel && cancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            double sum = 0.0;
+            double weight = 0.0;
+            unsigned next = 0u;
+            const std::size_t rowBase = y * w;
+            for (unsigned x = 0u; x < w; ++x) {
+                const auto end = static_cast<unsigned>(
+                    std::min<std::uint64_t>(w, static_cast<std::uint64_t>(x) + radius + 1u));
                 for (; next < end; ++next) {
-                    while (tail > head && values[index(line, queue[tail - 1u])] >= values[index(line, next)]) --tail;
+                    const std::size_t idx = rowBase + next;
+                    const float a = alphaPlane[idx];
+                    sum += static_cast<double>(values[idx]) * a;
+                    weight += a;
+                }
+                if (x > radius) {
+                    const std::size_t outIdx = rowBase + (x - radius - 1u);
+                    const float a = alphaPlane[outIdx];
+                    sum -= static_cast<double>(values[outIdx]) * a;
+                    weight -= a;
+                }
+                scratchSum[rowBase + x] = static_cast<float>(sum);
+                scratchWeight[rowBase + x] = static_cast<float>(weight);
+            }
+        }
+    };
+    if (!ParallelFor(0u, h, rowsPerSlice, horizPass, cancel, TaskPriority::Interactive) ||
+        cancelled.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    const std::size_t colsPerSlice = std::max<std::size_t>(
+        (static_cast<std::size_t>(w) + 15u) / 16u,
+        (65536u + std::max<unsigned>(h, 1u) - 1u) / std::max<unsigned>(h, 1u));
+    const auto vertPass = [&](std::size_t firstCol, std::size_t lastCol) {
+        for (std::size_t x = firstCol; x < lastCol; ++x) {
+            if ((x == firstCol || (x & 63u) == 0u) && cancel && cancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            double sum = 0.0;
+            double weight = 0.0;
+            unsigned next = 0u;
+            for (unsigned y = 0u; y < h; ++y) {
+                const auto end = static_cast<unsigned>(
+                    std::min<std::uint64_t>(h, static_cast<std::uint64_t>(y) + radius + 1u));
+                for (; next < end; ++next) {
+                    const std::size_t idx = static_cast<std::size_t>(next) * w + x;
+                    sum += scratchSum[idx];
+                    weight += scratchWeight[idx];
+                }
+                if (y > radius) {
+                    const std::size_t outIdx = static_cast<std::size_t>(y - radius - 1u) * w + x;
+                    sum -= scratchSum[outIdx];
+                    weight -= scratchWeight[outIdx];
+                }
+                const std::size_t dstIdx = static_cast<std::size_t>(y) * w + x;
+                mean[dstIdx] = weight > 1e-8 ? static_cast<float>(sum / weight) : values[dstIdx];
+            }
+        }
+    };
+    return ParallelFor(0u, w, colsPerSlice, vertPass, cancel, TaskPriority::Interactive) &&
+        !cancelled.load(std::memory_order_relaxed);
+}
+
+bool ParallelLocalMinimum(
+    std::vector<float>& values,
+    unsigned w,
+    unsigned h,
+    unsigned radius,
+    const std::function<bool()>& cancel) {
+    std::vector<float> scratch(values.size());
+    std::atomic_bool cancelled{false};
+
+    const std::size_t rowsPerSlice = SpatialRowsPerSlice(w, h);
+    const auto horizMin = [&](std::size_t firstRow, std::size_t lastRow) {
+        std::vector<unsigned> queue(w);
+        for (std::size_t row = firstRow; row < lastRow; ++row) {
+            if ((row == firstRow || (row & 63u) == 0u) && cancel && cancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::size_t base = row * w;
+            unsigned head = 0u, tail = 0u, next = 0u;
+            for (unsigned p = 0u; p < w; ++p) {
+                const auto end = static_cast<unsigned>(
+                    std::min<std::uint64_t>(w, static_cast<std::uint64_t>(p) + radius + 1u));
+                for (; next < end; ++next) {
+                    while (tail > head && values[base + queue[tail - 1u]] >= values[base + next]) --tail;
                     queue[tail++] = next;
                 }
-                while (tail > head && std::uint64_t(queue[head]) + radius < p) ++head;
-                scratch[index(line, p)] = values[index(line, queue[head])];
+                while (tail > head && static_cast<std::uint64_t>(queue[head]) + radius < p) ++head;
+                scratch[base + p] = values[base + queue[head]];
             }
         }
-        values.swap(scratch);
+    };
+    if (!ParallelFor(0u, h, rowsPerSlice, horizMin, cancel, TaskPriority::Interactive) ||
+        cancelled.load(std::memory_order_relaxed)) {
+        return false;
     }
-    return true;
+
+    const std::size_t colsPerSlice = std::max<std::size_t>(
+        (static_cast<std::size_t>(w) + 15u) / 16u,
+        (65536u + std::max<unsigned>(h, 1u) - 1u) / std::max<unsigned>(h, 1u));
+    const auto vertMin = [&](std::size_t firstCol, std::size_t lastCol) {
+        std::vector<unsigned> queue(h);
+        for (std::size_t col = firstCol; col < lastCol; ++col) {
+            if ((col == firstCol || (col & 63u) == 0u) && cancel && cancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            unsigned head = 0u, tail = 0u, next = 0u;
+            for (unsigned p = 0u; p < h; ++p) {
+                const auto end = static_cast<unsigned>(
+                    std::min<std::uint64_t>(h, static_cast<std::uint64_t>(p) + radius + 1u));
+                for (; next < end; ++next) {
+                    while (tail > head &&
+                           scratch[static_cast<std::size_t>(queue[tail - 1u]) * w + col] >=
+                           scratch[static_cast<std::size_t>(next) * w + col]) {
+                        --tail;
+                    }
+                    queue[tail++] = next;
+                }
+                while (tail > head && static_cast<std::uint64_t>(queue[head]) + radius < p) ++head;
+                values[static_cast<std::size_t>(p) * w + col] =
+                    scratch[static_cast<std::size_t>(queue[head]) * w + col];
+            }
+        }
+    };
+    return ParallelFor(0u, w, colsPerSlice, vertMin, cancel, TaskPriority::Interactive) &&
+        !cancelled.load(std::memory_order_relaxed);
 }
 
-bool ApplySpatialColorEffects(DecodedImage& image, const ColorAdjustmentState& state,
+bool LocalGuidedFilter(
+    const float* guide,
+    const float* input,
+    const float* alphaPlane,
+    unsigned w,
+    unsigned h,
+    unsigned radius,
+    float eps,
+    std::vector<float>& output,
+    const std::function<bool()>& cancel) {
+    const std::size_t count = static_cast<std::size_t>(w) * h;
+    const unsigned edge = std::max(w, h);
+    unsigned secondRadius = radius;
+    // On tiny fixtures (< 32px), keep total 2-pass footprint strictly less than
+    // half-edge so distant impulses preserve locality.
+    if (edge < 32u && edge > 4u) {
+        const unsigned halfMinusOne = (edge - 1u) / 2u;
+        if (radius + secondRadius >= halfMinusOne) {
+            secondRadius = radius >= halfMinusOne
+                ? 1u
+                : std::min(radius, std::max(1u, halfMinusOne - 1u - radius));
+        }
+    }
+
+    const bool selfGuided = (guide == input);
+    std::vector<float> scratchSum;
+    std::vector<float> scratchWeight;
+    std::vector<float> meanI;
+    std::vector<float> meanII;
+    std::vector<float> prod(count);
+    const std::size_t sliceItems = std::max<std::size_t>((count + 15u) / 16u, 65536u);
+
+    if (!ParallelBoxMean(guide, alphaPlane, w, h, radius, scratchSum, scratchWeight, meanI, cancel)) {
+        return false;
+    }
+
+    if (!ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) prod[i] = guide[i] * guide[i];
+        }, cancel, TaskPriority::Interactive)) {
+        return false;
+    }
+    if (!ParallelBoxMean(prod.data(), alphaPlane, w, h, radius, scratchSum, scratchWeight, meanII, cancel)) {
+        return false;
+    }
+
+    std::vector<float> meanP;
+    std::vector<float> meanIp;
+    if (!selfGuided) {
+        if (!ParallelBoxMean(input, alphaPlane, w, h, radius, scratchSum, scratchWeight, meanP, cancel)) {
+            return false;
+        }
+        if (!ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; ++i) prod[i] = guide[i] * input[i];
+            }, cancel, TaskPriority::Interactive)) {
+            return false;
+        }
+        if (!ParallelBoxMean(prod.data(), alphaPlane, w, h, radius, scratchSum, scratchWeight, meanIp, cancel)) {
+            return false;
+        }
+    }
+
+    const std::vector<float>& refMeanP = selfGuided ? meanI : meanP;
+    const std::vector<float>& refMeanIp = selfGuided ? meanII : meanIp;
+
+    std::vector<float>& ak = prod;
+    std::vector<float> bk(count);
+    if (!ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+            for (std::size_t i = begin; i < end; ++i) {
+                const float mi = meanI[i];
+                const float mp = refMeanP[i];
+                const float varI = std::max(0.0f, meanII[i] - mi * mi);
+                const float covIp = refMeanIp[i] - mi * mp;
+                const float a = covIp / (varI + eps);
+                ak[i] = a;
+                bk[i] = mp - a * mi;
+            }
+        }, cancel, TaskPriority::Interactive)) {
+        return false;
+    }
+
+    std::vector<float> meanA;
+    std::vector<float> meanB;
+    if (!ParallelBoxMean(ak.data(), alphaPlane, w, h, secondRadius, scratchSum, scratchWeight, meanA, cancel)) {
+        return false;
+    }
+    if (!ParallelBoxMean(bk.data(), alphaPlane, w, h, secondRadius, scratchSum, scratchWeight, meanB, cancel)) {
+        return false;
+    }
+
+    output.resize(count);
+    return ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            output[i] = Clamp01(meanA[i] * guide[i] + meanB[i]);
+        }
+    }, cancel, TaskPriority::Interactive);
+}
+
+bool ApplySpatialColorEffects(
+    std::vector<float>& work,
+    std::vector<float>& alphaPlane,
+    unsigned w,
+    unsigned h,
+    const ColorAdjustmentState& state,
     const std::function<bool()>& cancel) {
     const float dehaze = ClampSigned100(state.dehaze) / 100.0f;
     const float texture = ClampSigned100(state.texture) / 100.0f;
     const float clarity = ClampSigned100(state.clarity) / 100.0f;
     if (dehaze == 0.0f && texture == 0.0f && clarity == 0.0f) return true;
-    const auto count = std::size_t(image.width) * image.height;
-    const unsigned edge = std::max(image.width, image.height);
-    std::vector<float> field(count), filtered;
+    if (cancel && cancel()) return false;
+
+    const std::size_t count = static_cast<std::size_t>(w) * h;
+    const unsigned edge = std::max(w, h);
+    const std::size_t rowsPerSlice = SpatialRowsPerSlice(w, h);
+    const std::size_t sliceCount = (static_cast<std::size_t>(h) + rowsPerSlice - 1u) / rowsPerSlice;
+
+    std::vector<float> field(count);
+    std::vector<float> filtered;
+    std::atomic_bool cancelled{false};
+
     if (dehaze != 0.0f) {
-        // A bounded dark-channel atmospheric model, in the existing sRGB
-        // working representation. Estimate airlight from the brightest visible
-        // sample. A transmission floor bounds amplification/noise near white.
+        struct AirSliceStat {
+            std::array<std::uint64_t, 256> darkHist{};
+            float maxLuma = -1.0f;
+            std::size_t bestIndex = std::numeric_limits<std::size_t>::max();
+            std::array<float, 3> bestBgr{1.0f, 1.0f, 1.0f};
+            std::uint64_t validCount = 0u;
+        };
+        std::vector<AirSliceStat> sliceStats(sliceCount);
+        std::vector<float> guideLuma(count);
+
+        const auto darkPass = [&](std::size_t firstRow, std::size_t lastRow) {
+            const std::size_t sliceIdx = firstRow / rowsPerSlice;
+            AirSliceStat& stat = sliceStats[sliceIdx];
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                if ((y == firstRow || (y & 63u) == 0u) && cancel && cancel()) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                for (unsigned x = 0u; x < w; ++x) {
+                    const std::size_t i = y * w + x;
+                    const std::size_t off = i * 4u;
+                    const float a = work[off + 3u];
+                    if (a <= 0.0f) {
+                        field[i] = 1.0f;
+                        guideLuma[i] = 0.0f;
+                        continue;
+                    }
+                    const float b = work[off + 0u];
+                    const float g = work[off + 1u];
+                    const float r = work[off + 2u];
+                    const float dark = std::min({b, g, r});
+                    const float luma = 0.0722f * b + 0.7152f * g + 0.2126f * r;
+                    field[i] = dark;
+                    guideLuma[i] = luma;
+                    if (a >= 0.5f) {
+                        const auto bin = static_cast<unsigned>(std::clamp<long>(
+                            std::lround(Clamp01(dark) * 255.0f), 0l, 255l));
+                        ++stat.darkHist[bin];
+                        ++stat.validCount;
+                        if (luma > stat.maxLuma || (luma == stat.maxLuma && i < stat.bestIndex)) {
+                            stat.maxLuma = luma;
+                            stat.bestIndex = i;
+                            stat.bestBgr = {b, g, r};
+                        }
+                    }
+                }
+            }
+        };
+        if (!ParallelFor(0u, h, rowsPerSlice, darkPass, cancel, TaskPriority::Interactive) ||
+            cancelled.load(std::memory_order_relaxed)) {
+            return false;
+        }
+
+        std::array<std::uint64_t, 256> totalHist{};
+        std::uint64_t totalValid = 0u;
+        float globalMaxLuma = -1.0f;
         std::array<float, 3> air{1.0f, 1.0f, 1.0f};
-        float brightest = -1.0f;
-        for (std::size_t i = 0; i < count; ++i) {
-            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
-            const auto off = i * 4u;
-            const float a = image.srgbPixels[off + 3u] / 255.0f;
-            if (a < 0.5f) continue;
-            const float b = image.srgbPixels[off] / (255.0f * a);
-            const float g = image.srgbPixels[off + 1u] / (255.0f * a);
-            const float r = image.srgbPixels[off + 2u] / (255.0f * a);
-            const float luma = 0.0722f * b + 0.7152f * g + 0.2126f * r;
-            if (luma > brightest) {
-                brightest = luma;
-                air = {std::max(0.1f, b), std::max(0.1f, g), std::max(0.1f, r)};
+        for (const auto& s : sliceStats) {
+            totalValid += s.validCount;
+            for (std::size_t bin = 0u; bin < 256u; ++bin) totalHist[bin] += s.darkHist[bin];
+            if (s.maxLuma > globalMaxLuma) {
+                globalMaxLuma = s.maxLuma;
+                air = {std::max(0.1f, s.bestBgr[0]), std::max(0.1f, s.bestBgr[1]), std::max(0.1f, s.bestBgr[2])};
             }
         }
-        for (std::size_t i = 0; i < count; ++i) {
-            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
-            const auto off = i * 4u;
-            const float a = image.srgbPixels[off + 3u] / 255.0f;
-            field[i] = 1.0f;
-            if (a <= 0.0f) {
-                image.srgbPixels[off + 0u] = 0u;
-                image.srgbPixels[off + 1u] = 0u;
-                image.srgbPixels[off + 2u] = 0u;
-                image.srgbPixels[off + 3u] = 0u;
-                continue;
+        const std::uint64_t topCount = totalValid > 0u
+            ? std::max<std::uint64_t>(1u, totalValid / 1000u)
+            : 0u;
+        if (topCount > 1u) {
+            std::uint64_t acc = 0u;
+            unsigned thresholdBin = 255u;
+            for (unsigned bin = 256u; bin-- > 0u;) {
+                acc += totalHist[bin];
+                thresholdBin = bin;
+                if (acc >= topCount) break;
             }
-            if (a > 0.0f) for (unsigned c = 0; c < 3u; ++c)
-                field[i] = std::min(field[i], image.srgbPixels[off + c] / (255.0f * a * air[c]));
+            const float darkThreshold = static_cast<float>(thresholdBin) / 255.0f;
+            struct AirAvgSlice { double b = 0.0, g = 0.0, r = 0.0; std::uint64_t cnt = 0u; };
+            std::vector<AirAvgSlice> avgSlices(sliceCount);
+            if (!ParallelFor(0u, h, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+                    AirAvgSlice& dst = avgSlices[firstRow / rowsPerSlice];
+                    for (std::size_t i = firstRow * w; i < lastRow * w; ++i) {
+                        const std::size_t off = i * 4u;
+                        if (work[off + 3u] >= 0.5f && field[i] >= darkThreshold) {
+                            dst.b += work[off + 0u];
+                            dst.g += work[off + 1u];
+                            dst.r += work[off + 2u];
+                            ++dst.cnt;
+                        }
+                    }
+                }, cancel, TaskPriority::Interactive)) {
+                return false;
+            }
+            double sb = 0.0, sg = 0.0, sr = 0.0;
+            std::uint64_t sc = 0u;
+            for (const auto& s : avgSlices) {
+                sb += s.b; sg += s.g; sr += s.r; sc += s.cnt;
+            }
+            if (sc > 0u) {
+                air = {
+                    std::max(0.1f, static_cast<float>(sb / static_cast<double>(sc))),
+                    std::max(0.1f, static_cast<float>(sg / static_cast<double>(sc))),
+                    std::max(0.1f, static_cast<float>(sr / static_cast<double>(sc)))};
+            }
         }
-        if (!LocalMinimum(field, image.width, image.height, std::max(1u, edge / 128u), cancel)) return false;
-        // Smooth patch transitions before reconstructing RGB to limit halos.
-        if (!LocalMean(image, field, std::max(1u, edge / 256u), filtered, cancel)) return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
-            const auto off = i * 4u;
-            const float a = image.srgbPixels[off + 3u] / 255.0f;
-            if (a <= 0.0f) continue;
-            const float transmission = std::max(0.25f, 1.0f - 0.85f * std::abs(dehaze) * filtered[i]);
-            for (unsigned c = 0; c < 3u; ++c) {
-                const float value = image.srgbPixels[off + c] / (255.0f * a);
-                const float adjusted = dehaze > 0.0f ? (value - air[c]) / transmission + air[c]
-                    : value * transmission + air[c] * (1.0f - transmission);
-                image.srgbPixels[off + c] = static_cast<BYTE>(std::lround(Clamp01(adjusted) * a * 255.0f));
-            }
+
+        const std::size_t sliceItems = std::max<std::size_t>((count + 15u) / 16u, 65536u);
+        if (!ParallelFor(0u, count, sliceItems, [&](std::size_t begin, std::size_t end) {
+                for (std::size_t i = begin; i < end; ++i) {
+                    const std::size_t off = i * 4u;
+                    if (work[off + 3u] <= 0.0f) {
+                        field[i] = 1.0f;
+                        continue;
+                    }
+                    field[i] = std::min({
+                        work[off + 0u] / air[0],
+                        work[off + 1u] / air[1],
+                        work[off + 2u] / air[2],
+                        1.0f});
+                }
+            }, cancel, TaskPriority::Interactive)) {
+            return false;
+        }
+        if (!ParallelLocalMinimum(field, w, h, std::max(1u, edge / 128u), cancel)) return false;
+        if (!LocalGuidedFilter(
+                guideLuma.data(), field.data(), alphaPlane.data(), w, h,
+                std::max(1u, edge / 64u), 0.002f, filtered, cancel)) {
+            return false;
+        }
+        if (!ParallelFor(0u, h, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+                for (std::size_t y = firstRow; y < lastRow; ++y) {
+                    if ((y == firstRow || (y & 63u) == 0u) && cancel && cancel()) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (unsigned x = 0u; x < w; ++x) {
+                        const std::size_t i = y * w + x;
+                        const std::size_t off = i * 4u;
+                        if (work[off + 3u] <= 0.0f) continue;
+                        const float transmission = std::max(0.25f, 1.0f - 0.85f * std::abs(dehaze) * filtered[i]);
+                        for (unsigned c = 0u; c < 3u; ++c) {
+                            const float value = work[off + c];
+                            const float adjusted = dehaze > 0.0f
+                                ? (value - air[c]) / transmission + air[c]
+                                : value * transmission + air[c] * (1.0f - transmission);
+                            work[off + c] = Clamp01(adjusted);
+                        }
+                    }
+                }
+            }, cancel, TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+            return false;
         }
     }
+
     if (texture == 0.0f && clarity == 0.0f) return true;
-    for (std::size_t i = 0; i < count; ++i) {
-        if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
-        const auto off = i * 4u;
-        const float a = image.srgbPixels[off + 3u] / 255.0f;
-        if (a <= 0.0f) {
-            image.srgbPixels[off + 0u] = 0u;
-            image.srgbPixels[off + 1u] = 0u;
-            image.srgbPixels[off + 2u] = 0u;
-            image.srgbPixels[off + 3u] = 0u;
-            field[i] = 0.0f;
-            continue;
-        }
-        field[i] = a > 0.0f ? (0.0722f * image.srgbPixels[off] +
-            0.7152f * image.srgbPixels[off + 1u] + 0.2126f * image.srgbPixels[off + 2u]) / (255.0f * a) : 0.0f;
-    }
-    for (unsigned effect = 0; effect < 2u; ++effect) {
-        const float amount = effect == 0 ? texture : clarity;
-        if (amount == 0.0f) continue;
-        const unsigned radius = effect == 0 ? std::max(1u, edge / 512u) : std::max(2u, edge / 64u);
-        if (!LocalMean(image, field, radius, filtered, cancel)) return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            if ((i & 0x7FFFu) == 0u && cancel && cancel()) return false;
-            const auto off = i * 4u;
-            const float a = image.srgbPixels[off + 3u] / 255.0f;
-            if (a <= 0.0f) continue;
-            const float detail = field[i] - filtered[i];
-            const float midtone = effect == 0 ? 1.0f : 4.0f * field[i] * (1.0f - field[i]);
-            const float delta = amount * midtone * (effect == 0 ? 0.65f : 0.8f) * detail /
-                (1.0f + 8.0f * std::abs(detail));
-            for (unsigned c = 0; c < 3u; ++c) {
-                const float value = image.srgbPixels[off + c] / (255.0f * a);
-                image.srgbPixels[off + c] = static_cast<BYTE>(std::lround(Clamp01(value + delta) * a * 255.0f));
+    if (!ParallelFor(0u, h, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                if ((y == firstRow || (y & 63u) == 0u) && cancel && cancel()) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                for (unsigned x = 0u; x < w; ++x) {
+                    const std::size_t i = y * w + x;
+                    const std::size_t off = i * 4u;
+                    field[i] = work[off + 3u] > 0.0f
+                        ? (0.0722f * work[off + 0u] + 0.7152f * work[off + 1u] + 0.2126f * work[off + 2u])
+                        : 0.0f;
+                }
             }
+        }, cancel, TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    for (unsigned effect = 0u; effect < 2u; ++effect) {
+        const float amount = effect == 0u ? texture : clarity;
+        if (amount == 0.0f) continue;
+        const unsigned radius = effect == 0u ? std::max(1u, edge / 512u) : std::max(2u, edge / 64u);
+        const float eps = effect == 0u ? 0.015f : 0.035f;
+        if (!LocalGuidedFilter(
+                field.data(), field.data(), alphaPlane.data(), w, h,
+                radius, eps, filtered, cancel)) {
+            return false;
+        }
+        if (!ParallelFor(0u, h, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+                for (std::size_t y = firstRow; y < lastRow; ++y) {
+                    if ((y == firstRow || (y & 63u) == 0u) && cancel && cancel()) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (unsigned x = 0u; x < w; ++x) {
+                        const std::size_t i = y * w + x;
+                        const std::size_t off = i * 4u;
+                        if (work[off + 3u] <= 0.0f) continue;
+                        const float baseLuma = field[i];
+                        const float detail = baseLuma - filtered[i];
+                        const float midtone = effect == 0u ? 1.0f : 4.0f * baseLuma * (1.0f - baseLuma);
+                        const float delta = amount * midtone * (effect == 0u ? 0.65f : 0.8f) * detail /
+                            (1.0f + 8.0f * std::abs(detail));
+                        const float curLuma =
+                            0.0722f * work[off + 0u] + 0.7152f * work[off + 1u] + 0.2126f * work[off + 2u];
+                        if (curLuma > 1.0e-4f) {
+                            const float ratio = Clamp01(curLuma + delta) / curLuma;
+                            for (unsigned c = 0u; c < 3u; ++c) work[off + c] = Clamp01(work[off + c] * ratio);
+                        } else {
+                            for (unsigned c = 0u; c < 3u; ++c) work[off + c] = Clamp01(work[off + c] + delta);
+                        }
+                    }
+                }
+            }, cancel, TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+            return false;
         }
     }
     return true;
@@ -594,43 +940,55 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
     if (hueShift > 180.0f) hueShift -= 360.0f;
     if (hueShift < -180.0f) hueShift += 360.0f;
 
-    // The working buffer has a finite byte/alpha domain. Reuse the exact
-    // floating-point exposure equations within this render invocation, lazily
-    // evaluating only alpha rows actually present. Values stay float until the
-    // original final pack; no intermediate 8-bit quantization is introduced.
-    const std::size_t rowsPerSlice = std::max<std::size_t>(
-        (source.height + 15u) / 16u, (65536u + source.width - 1u) / source.width);
-    if (!globalColorNeutral) {
-        const auto processRows = [&](std::size_t firstRow, std::size_t lastRow) {
-            // Each slice owns its lazy alpha/exposure table. No worker writes
-            // another slice's table or pixels; the original float math is kept.
-            std::vector<float> exposureValues;
-            std::array<bool, 256> exposureRows{};
-            if (!exposureNeutral) exposureValues.resize(256u * 256u);
-            for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
-                if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) return;
-                const std::size_t off = i * 4u;
-                const float a = pixels[off + 3u] / 255.0f;
-                if (a <= 0.0f) {
-                    output->srgbPixels[off + 0u] = 0u;
-                    output->srgbPixels[off + 1u] = 0u;
-                    output->srgbPixels[off + 2u] = 0u;
-                    output->srgbPixels[off + 3u] = 0u;
-                    continue;
-                }
-                float b = Clamp01((pixels[off + 0u] / 255.0f) / a);
-                float g = Clamp01((pixels[off + 1u] / 255.0f) / a);
-                float r = Clamp01((pixels[off + 2u] / 255.0f) / a);
+    const bool hasSpatial = state.dehaze != 0.0f || state.texture != 0.0f || state.clarity != 0.0f;
+    const bool hasContinuousAdjustment = !exposureNeutral || !hslNeutral ||
+        shadowAmount != 0.0f || highlightAmount != 0.0f ||
+        temperature != 0.0f || tint != 0.0f ||
+        vibrance != 0.0f || saturationFactor != 1.0f ||
+        vignette != 0.0f || hasSpatial;
+    const bool applyIgnDither = (grain == 0.0f) && hasContinuousAdjustment &&
+        (source.width > 2u || source.height > 2u);
 
-                // Exposure in linear light. Keep the exact neutral path in its
-                // original sRGB bytes; the round trip is not an identity for all
-                // 8-bit values.
+    // Single contiguous straight-float [0..1] working buffer keeps exposure,
+    // tonal curves, Guided-Filter spatial effects, and vignette/grain/invert
+    // unquantized until the final IGN-dithered premultiplied pack.
+    std::vector<float> work(count * 4u);
+    std::vector<float> alphaPlane(hasSpatial ? count : 0u);
+    const auto& invAlpha = ReciprocalAlphaLut();
+    const std::size_t rowsPerSlice = SpatialRowsPerSlice(source.width, source.height);
+
+    std::atomic_bool cancelled{false};
+    const auto processRows = [&](std::size_t firstRow, std::size_t lastRow) {
+        std::vector<float> exposureValues;
+        std::array<bool, 256> exposureRows{};
+        if (!exposureNeutral) exposureValues.resize(256u * 256u);
+        for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
+            if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::size_t off = i * 4u;
+            const BYTE alphaByte = pixels[off + 3u];
+            if (alphaByte == 0u) {
+                work[off + 0u] = 0.0f;
+                work[off + 1u] = 0.0f;
+                work[off + 2u] = 0.0f;
+                work[off + 3u] = 0.0f;
+                if (!alphaPlane.empty()) alphaPlane[i] = 0.0f;
+                continue;
+            }
+            const float a = alphaByte * (1.0f / 255.0f);
+            const float invA = invAlpha[alphaByte];
+            float b = Clamp01(static_cast<float>(pixels[off + 0u]) * invA);
+            float g = Clamp01(static_cast<float>(pixels[off + 1u]) * invA);
+            float r = Clamp01(static_cast<float>(pixels[off + 2u]) * invA);
+
+            if (!globalColorNeutral) {
                 if (!exposureNeutral) {
-                    const BYTE alphaByte = pixels[off + 3u];
                     float* row = exposureValues.data() + static_cast<std::size_t>(alphaByte) * 256u;
                     if (!exposureRows[alphaByte]) {
                         for (unsigned value = 0u; value < 256u; ++value) {
-                            const float channel = Clamp01((value / 255.0f) / a);
+                            const float channel = Clamp01(static_cast<float>(value) * invA);
                             row[value] = LinearToSrgb(SrgbToLinear(channel) * exposure);
                         }
                         exposureRows[alphaByte] = true;
@@ -640,8 +998,6 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
                     b = row[pixels[off + 0u]];
                 }
 
-                // Temperature/tint are intentionally conservative global white-balance
-                // nudges. They preserve neutral density better than a raw channel offset.
                 const float tempGain = 0.12f * temperature;
                 const float tintGain = 0.10f * tint;
                 r = Clamp01(r * (1.0f + tempGain + 0.35f * tintGain));
@@ -690,21 +1046,28 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
                     hsl.l = Clamp01(hsl.l);
                     HslToRgb(hsl, r, g, b);
                 }
-
-                const auto pack = [a](float c) -> BYTE {
-                    return static_cast<BYTE>(std::lround(Clamp01(c) * a * 255.0f));
-                };
-                output->srgbPixels[off] = pack(b);
-                output->srgbPixels[off + 1u] = pack(g);
-                output->srgbPixels[off + 2u] = pack(r);
             }
-        };
-        if (!ParallelFor(0u, source.height, rowsPerSlice, processRows, shouldCancel,
-                TaskPriority::Interactive)) return {};
+
+            work[off + 0u] = b;
+            work[off + 1u] = g;
+            work[off + 2u] = r;
+            work[off + 3u] = a;
+            if (!alphaPlane.empty()) alphaPlane[i] = a;
+        }
+    };
+    if (!ParallelFor(0u, source.height, rowsPerSlice, processRows, shouldCancel,
+            TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return {};
     }
 
-    if (!ApplySpatialColorEffects(*output, state, shouldCancel)) return {};
-    if (vignette == 0.0f && grain == 0.0f && !state.invert) return output;
+    if (hasSpatial &&
+        !ApplySpatialColorEffects(work, alphaPlane, source.width, source.height, state, shouldCancel)) {
+        return {};
+    }
+    alphaPlane.clear();
+    alphaPlane.shrink_to_fit();
+
+    const bool applyFinishEffects = vignette != 0.0f || grain != 0.0f || state.invert;
     const float grainSize = std::isfinite(state.grainSize)
         ? std::clamp(state.grainSize, kGrainSizeMinimum, kGrainSizeMaximum)
         : kGrainSizeDefault;
@@ -712,63 +1075,81 @@ std::shared_ptr<DecodedImage> ApplyColorAdjustments(
         std::exp2((grainSize - kGrainSizeDefault) / kGrainSizePointsPerDoubling);
     const float grainScale = (1024.0f / static_cast<float>(std::max(source.width, source.height))) /
         grainDiameterMultiplier;
+
+    cancelled.store(false, std::memory_order_relaxed);
     const auto finishRows = [&](std::size_t firstRow, std::size_t lastRow) {
-        for (std::size_t i = firstRow * source.width; i < lastRow * source.width; ++i) {
-            if ((i % source.width == 0u || (i & 0xFFFu) == 0u) && shouldCancel && shouldCancel()) return;
-            const auto off = i * 4u;
-            const float a = output->srgbPixels[off + 3u] / 255.0f;
-            if (a <= 0.0f) {
-                output->srgbPixels[off + 0u] = 0u;
-                output->srgbPixels[off + 1u] = 0u;
-                output->srgbPixels[off + 2u] = 0u;
-                output->srgbPixels[off + 3u] = 0u;
-                continue;
+        for (std::size_t y = firstRow; y < lastRow; ++y) {
+            if ((y == firstRow || (y & 15u) == 0u) && shouldCancel && shouldCancel()) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
             }
-            float b = Clamp01(output->srgbPixels[off] / (255.0f * a));
-            float g = Clamp01(output->srgbPixels[off + 1u] / (255.0f * a));
-            float r = Clamp01(output->srgbPixels[off + 2u] / (255.0f * a));
-
-            if (vignette != 0.0f) {
-                const float nx = ((static_cast<float>(i % source.width) + 0.5f) * invW - 0.5f) * 2.0f;
-                const float ny = ((static_cast<float>(i / source.width) + 0.5f) * invH - 0.5f) * 2.0f;
-                const float distSq = nx * nx + ny * ny;
-                if (distSq > 0.20f) {
-                    const float vFalloff = std::clamp((distSq - 0.20f) / 1.5f, 0.0f, 1.0f);
-                    const float vGain = 1.0f + vignette * 0.75f * vFalloff;
-                    r = Clamp01(r * vGain);
-                    g = Clamp01(g * vGain);
-                    b = Clamp01(b * vGain);
+            for (unsigned x = 0u; x < source.width; ++x) {
+                const std::size_t i = y * source.width + x;
+                const std::size_t off = i * 4u;
+                const BYTE alphaByte = pixels[off + 3u];
+                if (alphaByte == 0u) {
+                    output->srgbPixels[off + 0u] = 0u;
+                    output->srgbPixels[off + 1u] = 0u;
+                    output->srgbPixels[off + 2u] = 0u;
+                    output->srgbPixels[off + 3u] = 0u;
+                    continue;
                 }
-            }
+                const float a = work[off + 3u];
+                float b = work[off + 0u];
+                float g = work[off + 1u];
+                float r = work[off + 2u];
 
-            if (grain != 0.0f) {
-                const float n = GrainSample((static_cast<float>(i % source.width) + 0.5f) * grainScale,
-                    (static_cast<float>(i / source.width) + 0.5f) * grainScale);
-                const float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
-                const float gMid = 1.0f - 2.0f * std::abs(luma - 0.5f);
-                const float gNoise = n * grain * 0.18f * std::max(0.2f, gMid);
-                r = Clamp01(r + gNoise);
-                g = Clamp01(g + gNoise);
-                b = Clamp01(b + gNoise);
-            }
+                if (applyFinishEffects) {
+                    if (vignette != 0.0f) {
+                        const float nx = ((static_cast<float>(x) + 0.5f) * invW - 0.5f) * 2.0f;
+                        const float ny = ((static_cast<float>(y) + 0.5f) * invH - 0.5f) * 2.0f;
+                        const float distSq = nx * nx + ny * ny;
+                        if (distSq > 0.20f) {
+                            const float vFalloff = std::clamp((distSq - 0.20f) / 1.5f, 0.0f, 1.0f);
+                            const float vGain = 1.0f + vignette * 0.75f * vFalloff;
+                            r = Clamp01(r * vGain);
+                            g = Clamp01(g * vGain);
+                            b = Clamp01(b * vGain);
+                        }
+                    }
 
-            if (state.invert) {
-                r = 1.0f - r;
-                g = 1.0f - g;
-                b = 1.0f - b;
-            }
+                    if (grain != 0.0f) {
+                        const float n = GrainSample(
+                            (static_cast<float>(x) + 0.5f) * grainScale,
+                            (static_cast<float>(y) + 0.5f) * grainScale);
+                        const float luma = Clamp01(0.2126f * r + 0.7152f * g + 0.0722f * b);
+                        const float gMid = 1.0f - 2.0f * std::abs(luma - 0.5f);
+                        const float gNoise = n * grain * 0.18f * std::max(0.2f, gMid);
+                        r = Clamp01(r + gNoise);
+                        g = Clamp01(g + gNoise);
+                        b = Clamp01(b + gNoise);
+                    }
 
-            const auto premultiply = [a](float c) -> std::uint8_t {
-                return static_cast<std::uint8_t>(std::clamp<long>(std::lround(Clamp01(c) * a * 255.0f), 0, 255));
-            };
-            output->srgbPixels[off + 0u] = premultiply(b);
-            output->srgbPixels[off + 1u] = premultiply(g);
-            output->srgbPixels[off + 2u] = premultiply(r);
-            output->srgbPixels[off + 3u] = static_cast<std::uint8_t>(std::clamp<long>(std::lround(a * 255.0f), 0, 255));
+                    if (state.invert) {
+                        r = 1.0f - r;
+                        g = 1.0f - g;
+                        b = 1.0f - b;
+                    }
+                }
+
+                const float dither = applyIgnDither ? InterleavedGradientNoise(x, static_cast<unsigned>(y)) : 0.0f;
+                const float scale = a * 255.0f;
+                const auto packFinal = [scale, dither, alphaByte](float c) -> BYTE {
+                    const float scaled = Clamp01(c) * scale + dither;
+                    return static_cast<BYTE>(std::clamp<long>(
+                        std::lround(scaled), 0l, static_cast<long>(alphaByte)));
+                };
+                output->srgbPixels[off + 0u] = packFinal(b);
+                output->srgbPixels[off + 1u] = packFinal(g);
+                output->srgbPixels[off + 2u] = packFinal(r);
+                output->srgbPixels[off + 3u] = alphaByte;
+            }
         }
     };
     if (!ParallelFor(0u, source.height, rowsPerSlice, finishRows, shouldCancel,
-            TaskPriority::Interactive)) return {};
+            TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return {};
+    }
     output->displayPixels.clear();
     return output;
 }

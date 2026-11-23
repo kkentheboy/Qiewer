@@ -381,6 +381,7 @@ if(WIN32)
         src/pdf_text_search.cpp
         src/pdf_async_runtime.cpp
         src/image_scale.cpp
+        src/image_scale_avx2.cpp
         src/chroma_key.cpp
         src/thread_pool.cpp
         src/preview_proxy.cpp
@@ -1023,6 +1024,7 @@ endif()
 add_executable(QiewerRawCoreTests
     tools/tests/test_raw_core.cpp
     src/raw_core/raw_core.cpp
+    src/thread_pool.cpp
 )
 target_compile_features(QiewerRawCoreTests PRIVATE cxx_std_17)
 target_include_directories(QiewerRawCoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1041,6 +1043,7 @@ if(WIN32)
     add_executable(QiewerRawCudaDriverTests
         tools/tests/test_raw_cuda_driver.cpp
         src/raw_core/raw_core.cpp
+        src/thread_pool.cpp
     )
     target_compile_features(QiewerRawCudaDriverTests PRIVATE cxx_std_17)
     target_include_directories(QiewerRawCudaDriverTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1054,6 +1057,12 @@ if(WIN32)
     add_test(NAME QiewerRawCudaDriverTests COMMAND QiewerRawCudaDriverTests)
 endif()
 
+if(MSVC)
+    set_source_files_properties(src/image_scale_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+else()
+    set_source_files_properties(src/image_scale_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+endif()
+
 add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/file_identity.cpp
     src/path_utils.cpp
@@ -1064,6 +1073,7 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     ${QIEWER_RESTORE_ENGINE_SOURCE}
     src/save_policy.cpp
     src/image_scale.cpp
+    src/image_scale_avx2.cpp
     src/chroma_key.cpp
     src/thread_pool.cpp
     src/preview_proxy.cpp
@@ -1809,6 +1819,7 @@ add_executable(QiewerEditHistoryTests
     src/edit_recipe.cpp
     src/thread_pool.cpp
     src/image_scale.cpp
+    src/image_scale_avx2.cpp
     src/chroma_key.cpp
     src/preview_proxy.cpp
     src/performance_metrics.cpp

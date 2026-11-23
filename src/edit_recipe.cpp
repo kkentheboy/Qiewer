@@ -1,6 +1,9 @@
 #include "edit_recipe.h"
+#include "thread_pool.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -132,13 +135,27 @@ std::shared_ptr<DecodedImage> CropImage(
     float angle = std::fmod(operation.cropRotationDegrees, 360.0f);
     if (angle > 180.0f) angle -= 360.0f;
     if (angle < -180.0f) angle += 360.0f;
+    const std::size_t rowsPerSlice = std::max<std::size_t>(
+        16u, (65536u + std::max<std::uint32_t>(output->width, 1u) - 1u) /
+             std::max<std::uint32_t>(output->width, 1u));
     if (std::fabs(angle) <= 0.001f) {
         const std::size_t rowBytes = static_cast<std::size_t>(output->width) * 4u;
-        for (std::uint32_t y = 0; y < output->height; ++y) {
-            if ((y & 63u) == 0u && Cancelled(shouldCancel)) return nullptr;
-            const BYTE* src = pixels.data() + (static_cast<std::size_t>(top + y) * source.width + left) * 4u;
-            BYTE* dst = output->srgbPixels.data() + static_cast<std::size_t>(y) * rowBytes;
-            std::memcpy(dst, src, rowBytes);
+        std::atomic_bool cancelled{false};
+        const auto copyRows = [&](std::size_t firstRow, std::size_t lastRow) {
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                if ((y & 63u) == 0u && Cancelled(shouldCancel)) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const BYTE* src = pixels.data() +
+                    (static_cast<std::size_t>(top + y) * source.width + left) * 4u;
+                BYTE* dst = output->srgbPixels.data() + y * rowBytes;
+                std::memcpy(dst, src, rowBytes);
+            }
+        };
+        if (!fasticc::ParallelFor(0u, output->height, rowsPerSlice, copyRows, shouldCancel,
+                TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+            return nullptr;
         }
         output->displayPixels.clear();
         return output;
@@ -152,36 +169,71 @@ std::shared_ptr<DecodedImage> CropImage(
     const float centerY = (static_cast<float>(top) + static_cast<float>(bottom)) * 0.5f;
     const float halfWidth = static_cast<float>(output->width) * 0.5f;
     const float halfHeight = static_cast<float>(output->height) * 0.5f;
-    const auto sampleChannel = [&](float sx, float sy, int channel) -> BYTE {
-        sx = std::clamp(sx, 0.0f, static_cast<float>(source.width - 1u));
-        sy = std::clamp(sy, 0.0f, static_cast<float>(source.height - 1u));
-        const std::uint32_t x0 = static_cast<std::uint32_t>(std::floor(sx));
-        const std::uint32_t y0 = static_cast<std::uint32_t>(std::floor(sy));
-        const std::uint32_t x1 = std::min(source.width - 1u, x0 + 1u);
-        const std::uint32_t y1 = std::min(source.height - 1u, y0 + 1u);
-        const float fx = sx - static_cast<float>(x0);
-        const float fy = sy - static_cast<float>(y0);
-        const auto v = [&](std::uint32_t x, std::uint32_t y) -> float {
-            return static_cast<float>(pixels[(static_cast<std::size_t>(y) * source.width + x) * 4u + channel]);
-        };
-        const float topValue = v(x0, y0) + (v(x1, y0) - v(x0, y0)) * fx;
-        const float bottomValue = v(x0, y1) + (v(x1, y1) - v(x0, y1)) * fx;
-        return static_cast<BYTE>(std::clamp(std::lround(topValue + (bottomValue - topValue) * fy), 0l, 255l));
+    const auto catmullWeights = [](float t, std::array<float, 4>& w) noexcept {
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        w[0] = -0.5f * t + t2 - 0.5f * t3;
+        w[1] = 1.0f - 2.5f * t2 + 1.5f * t3;
+        w[2] = 0.5f * t + 2.0f * t2 - 1.5f * t3;
+        w[3] = -0.5f * t2 + 0.5f * t3;
     };
-    for (std::uint32_t y = 0; y < output->height; ++y) {
-        if ((y & 31u) == 0u && Cancelled(shouldCancel)) return nullptr;
-        for (std::uint32_t x = 0; x < output->width; ++x) {
-            const float localX = static_cast<float>(x) + 0.5f - halfWidth;
+
+    std::atomic_bool cancelled{false};
+    const int maxX = static_cast<int>(source.width) - 1;
+    const int maxY = static_cast<int>(source.height) - 1;
+    const auto sampleRows = [&](std::size_t firstRow, std::size_t lastRow) {
+        std::array<float, 4> wx{};
+        std::array<float, 4> wy{};
+        for (std::size_t row = firstRow; row < lastRow; ++row) {
+            if ((row & 31u) == 0u && Cancelled(shouldCancel)) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::uint32_t y = static_cast<std::uint32_t>(row);
             const float localY = static_cast<float>(y) + 0.5f - halfHeight;
-            const float sourceCenterX = centerX + localX * cosine - localY * sine;
-            const float sourceCenterY = centerY + localX * sine + localY * cosine;
-            const float sx = sourceCenterX - 0.5f;
-            const float sy = sourceCenterY - 0.5f;
-            const std::size_t dst = (static_cast<std::size_t>(y) * output->width + x) * 4u;
-            for (int channel = 0; channel < 4; ++channel) {
-                output->srgbPixels[dst + static_cast<std::size_t>(channel)] = sampleChannel(sx, sy, channel);
+            for (std::uint32_t x = 0u; x < output->width; ++x) {
+                const float localX = static_cast<float>(x) + 0.5f - halfWidth;
+                const float sx = std::clamp(
+                    centerX + localX * cosine - localY * sine - 0.5f,
+                    0.0f, static_cast<float>(maxX));
+                const float sy = std::clamp(
+                    centerY + localX * sine + localY * cosine - 0.5f,
+                    0.0f, static_cast<float>(maxY));
+                const int ix = static_cast<int>(std::floor(sx));
+                const int iy = static_cast<int>(std::floor(sy));
+                catmullWeights(sx - static_cast<float>(ix), wx);
+                catmullWeights(sy - static_cast<float>(iy), wy);
+
+                float accum[4]{};
+                for (int dy = -1; dy <= 2; ++dy) {
+                    const int syIdx = std::clamp(iy + dy, 0, maxY);
+                    const BYTE* srcRow = pixels.data() + static_cast<std::size_t>(syIdx) * source.width * 4u;
+                    const float wyVal = wy[static_cast<std::size_t>(dy + 1)];
+                    float rowChannels[4]{};
+                    for (int dx = -1; dx <= 2; ++dx) {
+                        const int sxIdx = std::clamp(ix + dx, 0, maxX);
+                        const BYTE* ptr = srcRow + static_cast<std::size_t>(sxIdx) * 4u;
+                        const float wxVal = wx[static_cast<std::size_t>(dx + 1)];
+                        rowChannels[0] += static_cast<float>(ptr[0]) * wxVal;
+                        rowChannels[1] += static_cast<float>(ptr[1]) * wxVal;
+                        rowChannels[2] += static_cast<float>(ptr[2]) * wxVal;
+                        rowChannels[3] += static_cast<float>(ptr[3]) * wxVal;
+                    }
+                    for (int c = 0; c < 4; ++c) accum[c] += rowChannels[c] * wyVal;
+                }
+                const std::size_t dst = (static_cast<std::size_t>(y) * output->width + x) * 4u;
+                const BYTE alpha = static_cast<BYTE>(std::clamp(std::lround(accum[3]), 0l, 255l));
+                output->srgbPixels[dst + 3u] = alpha;
+                for (int c = 0; c < 3; ++c) {
+                    output->srgbPixels[dst + static_cast<std::size_t>(c)] =
+                        static_cast<BYTE>(std::clamp(std::lround(accum[c]), 0l, static_cast<long>(alpha)));
+                }
             }
         }
+    };
+    if (!fasticc::ParallelFor(0u, output->height, rowsPerSlice, sampleRows, shouldCancel,
+            TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return nullptr;
     }
     output->displayPixels.clear();
     return output;
@@ -206,12 +258,28 @@ std::shared_ptr<DecodedImage> RotateImage(
         output->sourceWidth = source.sourceWidth ? source.sourceWidth : source.width;
         output->sourceHeight = source.sourceHeight ? source.sourceHeight : source.height;
         output->srgbPixels.resize(sourceBytes);
-        const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
-        for (std::size_t index = 0; index < count; ++index) {
-            if ((index & 65535u) == 0u && Cancelled(shouldCancel)) return nullptr;
-            const std::size_t src = index * 4u;
-            const std::size_t dst = (count - 1u - index) * 4u;
-            std::memcpy(output->srgbPixels.data() + dst, pixels.data() + src, 4u);
+        std::atomic_bool cancelled{false};
+        const std::size_t rowsPerSlice = std::max<std::size_t>(
+            16u, (65536u + source.width - 1u) / source.width);
+        const auto rotate180Rows = [&](std::size_t firstRow, std::size_t lastRow) {
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                if ((y & 63u) == 0u && Cancelled(shouldCancel)) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                const BYTE* srcRow = pixels.data() +
+                    (static_cast<std::size_t>(source.height - 1u) - y) * source.width * 4u;
+                BYTE* dstRow = output->srgbPixels.data() + y * source.width * 4u;
+                for (std::uint32_t x = 0u; x < source.width; ++x) {
+                    const std::size_t srcOff = static_cast<std::size_t>(source.width - 1u - x) * 4u;
+                    const std::size_t dstOff = static_cast<std::size_t>(x) * 4u;
+                    std::memcpy(dstRow + dstOff, srcRow + srcOff, 4u);
+                }
+            }
+        };
+        if (!fasticc::ParallelFor(0u, source.height, rowsPerSlice, rotate180Rows, shouldCancel,
+                TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+            return nullptr;
         }
         output->displayPixels.clear();
         return output;
@@ -225,22 +293,37 @@ std::shared_ptr<DecodedImage> RotateImage(
     output->sourceWidth = source.sourceWidth ? source.sourceWidth : source.width;
     output->sourceHeight = source.sourceHeight ? source.sourceHeight : source.height;
     output->srgbPixels.resize(sourceBytes);
-    for (std::uint32_t y = 0; y < output->height; ++y) {
-        if ((y & 63u) == 0u && Cancelled(shouldCancel)) return nullptr;
-        for (std::uint32_t x = 0; x < output->width; ++x) {
-            std::uint32_t sourceX = 0;
-            std::uint32_t sourceY = 0;
-            if (clockwise) {
-                sourceX = y;
-                sourceY = source.height - 1u - x;
-            } else {
-                sourceX = source.width - 1u - y;
-                sourceY = x;
+
+    constexpr std::uint32_t kTileEdge = 32u;
+    const std::uint32_t tileRows = (output->height + kTileEdge - 1u) / kTileEdge;
+    std::atomic_bool cancelled{false};
+    const auto rotateTiles = [&](std::size_t firstTileY, std::size_t lastTileY) {
+        for (std::size_t tileY = firstTileY; tileY < lastTileY; ++tileY) {
+            if (Cancelled(shouldCancel)) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
             }
-            const std::size_t src = (static_cast<std::size_t>(sourceY) * source.width + sourceX) * 4u;
-            const std::size_t dst = (static_cast<std::size_t>(y) * output->width + x) * 4u;
-            std::memcpy(output->srgbPixels.data() + dst, pixels.data() + src, 4u);
+            const std::uint32_t y0 = static_cast<std::uint32_t>(tileY) * kTileEdge;
+            const std::uint32_t y1 = std::min(output->height, y0 + kTileEdge);
+            for (std::uint32_t x0 = 0u; x0 < output->width; x0 += kTileEdge) {
+                const std::uint32_t x1 = std::min(output->width, x0 + kTileEdge);
+                for (std::uint32_t y = y0; y < y1; ++y) {
+                    BYTE* dstRow = output->srgbPixels.data() +
+                        static_cast<std::size_t>(y) * output->width * 4u;
+                    for (std::uint32_t x = x0; x < x1; ++x) {
+                        const std::uint32_t sourceX = clockwise ? y : (source.width - 1u - y);
+                        const std::uint32_t sourceY = clockwise ? (source.height - 1u - x) : x;
+                        const std::size_t src =
+                            (static_cast<std::size_t>(sourceY) * source.width + sourceX) * 4u;
+                        std::memcpy(dstRow + static_cast<std::size_t>(x) * 4u, pixels.data() + src, 4u);
+                    }
+                }
+            }
         }
+    };
+    if (!fasticc::ParallelFor(0u, tileRows, 1u, rotateTiles, shouldCancel,
+            TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return nullptr;
     }
     output->displayPixels.clear();
     return output;
@@ -262,15 +345,36 @@ std::shared_ptr<DecodedImage> FlipImage(
     output->sourceWidth = source.sourceWidth ? source.sourceWidth : source.width;
     output->sourceHeight = source.sourceHeight ? source.sourceHeight : source.height;
     output->srgbPixels.resize(expected);
-    for (std::uint32_t y = 0u; y < output->height; ++y) {
-        if ((y & 63u) == 0u && Cancelled(shouldCancel)) return nullptr;
-        const std::uint32_t sourceY = horizontal ? y : source.height - 1u - y;
-        for (std::uint32_t x = 0u; x < output->width; ++x) {
-            const std::uint32_t sourceX = horizontal ? source.width - 1u - x : x;
-            const std::size_t src = (static_cast<std::size_t>(sourceY) * source.width + sourceX) * 4u;
-            const std::size_t dst = (static_cast<std::size_t>(y) * output->width + x) * 4u;
-            std::memcpy(output->srgbPixels.data() + dst, pixels.data() + src, 4u);
+
+    std::atomic_bool cancelled{false};
+    const std::size_t rowBytes = static_cast<std::size_t>(source.width) * 4u;
+    const std::size_t rowsPerSlice = std::max<std::size_t>(
+        16u, (65536u + source.width - 1u) / source.width);
+    const auto flipRows = [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t y = firstRow; y < lastRow; ++y) {
+            if ((y & 63u) == 0u && Cancelled(shouldCancel)) {
+                cancelled.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const std::uint32_t sourceY = horizontal
+                ? static_cast<std::uint32_t>(y)
+                : source.height - 1u - static_cast<std::uint32_t>(y);
+            const BYTE* srcRow = pixels.data() + static_cast<std::size_t>(sourceY) * rowBytes;
+            BYTE* dstRow = output->srgbPixels.data() + y * rowBytes;
+            if (!horizontal) {
+                std::memcpy(dstRow, srcRow, rowBytes);
+            } else {
+                for (std::uint32_t x = 0u; x < output->width; ++x) {
+                    const std::size_t srcOff = static_cast<std::size_t>(source.width - 1u - x) * 4u;
+                    const std::size_t dstOff = static_cast<std::size_t>(x) * 4u;
+                    std::memcpy(dstRow + dstOff, srcRow + srcOff, 4u);
+                }
+            }
         }
+    };
+    if (!fasticc::ParallelFor(0u, output->height, rowsPerSlice, flipRows, shouldCancel,
+            TaskPriority::Interactive) || cancelled.load(std::memory_order_relaxed)) {
+        return nullptr;
     }
     output->displayPixels.clear();
     return output;

@@ -40,22 +40,45 @@ struct QuantBox {
     std::array<std::uint8_t, 4> maximum{};
 };
 
-std::uint8_t Unpremultiply(std::uint8_t component, std::uint8_t alpha) noexcept {
-    if (alpha == 0u) return 0u;
-    const unsigned int value =
-        (static_cast<unsigned int>(component) * 255u + alpha / 2u) / alpha;
-    return static_cast<std::uint8_t>(std::min(value, 255u));
+const std::array<std::uint8_t, 65536>& UnpremultiplyLut() noexcept {
+    static const std::array<std::uint8_t, 65536> lut = [] {
+        std::array<std::uint8_t, 65536> values{};
+        for (unsigned int alpha = 1u; alpha < 256u; ++alpha) {
+            const std::size_t rowOffset = static_cast<std::size_t>(alpha) * 256u;
+            const unsigned int halfAlpha = alpha / 2u;
+            for (unsigned int comp = 0u; comp < 256u; ++comp) {
+                const unsigned int val = (comp * 255u + halfAlpha) / alpha;
+                values[rowOffset + comp] = static_cast<std::uint8_t>(std::min(val, 255u));
+            }
+        }
+        return values;
+    }();
+    return lut;
 }
 
-std::uint32_t HistogramKeyFromPbgra(const std::uint8_t* pixel) noexcept {
-    const std::uint8_t alpha = pixel[3];
-    const std::uint8_t blue = Unpremultiply(pixel[0], alpha);
-    const std::uint8_t green = Unpremultiply(pixel[1], alpha);
-    const std::uint8_t red = Unpremultiply(pixel[2], alpha);
+std::uint8_t Unpremultiply(std::uint8_t component, std::uint8_t alpha) noexcept {
+    return UnpremultiplyLut()[(static_cast<std::size_t>(alpha) << 8u) | component];
+}
+
+std::uint32_t HistogramKey(
+    std::uint8_t red,
+    std::uint8_t green,
+    std::uint8_t blue,
+    std::uint8_t alpha) noexcept {
     return (static_cast<std::uint32_t>(red >> 3u)) |
         (static_cast<std::uint32_t>(green >> 3u) << 5u) |
         (static_cast<std::uint32_t>(blue >> 3u) << 10u) |
         (static_cast<std::uint32_t>(alpha >> 4u) << 15u);
+}
+
+std::uint32_t HistogramKeyFromPbgra(const std::uint8_t* pixel) noexcept {
+    const std::uint8_t alpha = pixel[3];
+    const auto& lut = UnpremultiplyLut();
+    const std::size_t alphaRow = static_cast<std::size_t>(alpha) << 8u;
+    const std::uint8_t blue = lut[alphaRow | pixel[0]];
+    const std::uint8_t green = lut[alphaRow | pixel[1]];
+    const std::uint8_t red = lut[alphaRow | pixel[2]];
+    return HistogramKey(red, green, blue, alpha);
 }
 
 QuantBox MeasureBox(const std::vector<QuantPoint>& points, std::size_t begin, std::size_t end) {
@@ -154,13 +177,15 @@ bool BuildPbgraQuantizationPlan(
         return false;
     }
 
+    const auto& unpremulLut = UnpremultiplyLut();
     for (std::size_t index = 0u; index < pixelCount; ++index) {
         const std::uint8_t* pixel = pbgra + index * 4u;
         const std::uint8_t alpha = pixel[3];
-        const std::uint8_t blue = Unpremultiply(pixel[0], alpha);
-        const std::uint8_t green = Unpremultiply(pixel[1], alpha);
-        const std::uint8_t red = Unpremultiply(pixel[2], alpha);
-        const std::uint32_t key = HistogramKeyFromPbgra(pixel);
+        const std::size_t alphaRow = static_cast<std::size_t>(alpha) << 8u;
+        const std::uint8_t blue = unpremulLut[alphaRow | pixel[0]];
+        const std::uint8_t green = unpremulLut[alphaRow | pixel[1]];
+        const std::uint8_t red = unpremulLut[alphaRow | pixel[2]];
+        const std::uint32_t key = HistogramKey(red, green, blue, alpha);
         HistogramBin& bin = histogram[key];
         if (bin.count == std::numeric_limits<std::uint32_t>::max()) return false;
         ++bin.count;

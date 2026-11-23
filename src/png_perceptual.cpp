@@ -1,11 +1,14 @@
 #include "png_perceptual.h"
+#include "thread_pool.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace fasticc {
 namespace {
@@ -40,10 +43,28 @@ int VisibleLuma(const PixelView& pixel) noexcept {
     return (18 * pixel.b + 183 * pixel.g + 55 * pixel.r + 128) >> 8;
 }
 
+const std::array<std::uint8_t, 65536>& PerceptualUnpremulLut() noexcept {
+    static const std::array<std::uint8_t, 65536> lut = [] {
+        std::array<std::uint8_t, 65536> values{};
+        for (int alpha = 1; alpha < 256; ++alpha) {
+            const std::size_t row = static_cast<std::size_t>(alpha) * 256u;
+            const int half = alpha / 2;
+            for (int value = 0; value < 256; ++value) {
+                values[row + static_cast<std::size_t>(value)] = static_cast<std::uint8_t>(
+                    std::clamp((value * 255 + half) / alpha, 0, 255));
+            }
+        }
+        return values;
+    }();
+    return lut;
+}
+
 int StraightFromPremultiplied(int value, int alpha) noexcept {
     if (alpha <= 0) return 0;
     if (alpha >= 255) return std::clamp(value, 0, 255);
-    return std::clamp((value * 255 + alpha / 2) / alpha, 0, 255);
+    return static_cast<int>(
+        PerceptualUnpremulLut()[(static_cast<std::size_t>(alpha) << 8u) |
+                                static_cast<std::size_t>(std::clamp(value, 0, 255))]);
 }
 
 BYTE Premultiply(int value, int alpha) noexcept {
@@ -71,6 +92,7 @@ int BaseStepForQuality(int quality) noexcept {
 
 int NeighborGradient(
     const std::vector<BYTE>& pixels,
+    const std::vector<std::uint8_t>& lumaPlane,
     UINT width,
     UINT height,
     UINT x,
@@ -81,10 +103,9 @@ int NeighborGradient(
     int gradient = 0;
     alphaGradient = 0;
     const auto consider = [&](UINT nx, UINT ny) {
-        const PixelView neighbor = ReadPixel(
-            pixels, static_cast<std::size_t>(ny) * width + nx);
-        gradient = std::max(gradient, std::abs(VisibleLuma(neighbor) - currentLuma));
-        alphaGradient = std::max(alphaGradient, std::abs(neighbor.a - currentAlpha));
+        const std::size_t nIdx = static_cast<std::size_t>(ny) * width + nx;
+        gradient = std::max(gradient, std::abs(static_cast<int>(lumaPlane[nIdx]) - currentLuma));
+        alphaGradient = std::max(alphaGradient, std::abs(static_cast<int>(pixels[nIdx * 4u + 3u]) - currentAlpha));
     };
     if (x > 0u) consider(x - 1u, y);
     if (x + 1u < width) consider(x + 1u, y);
@@ -220,83 +241,94 @@ bool ApplyPngPerceptualQuantization(
              3, 11,  1,  9,
             15,  7, 13,  5};
 
-        bool changed = false;
-        for (UINT y = 0u; y < source.height; ++y) {
-            for (UINT x = 0u; x < source.width; ++x) {
-                const std::size_t index = static_cast<std::size_t>(y) * source.width + x;
-                const std::size_t offset = index * 4u;
-                const PixelView pixel = ReadPixel(source.srgbPixels, index);
-                if (pixel.a == 0) {
-                    // Hidden RGB has no visual meaning. Decoded PBGRA is normally
-                    // already zero here, but explicitly canonicalize it in lossy mode.
-                    if (output.srgbPixels[offset + 0u] != 0u ||
-                        output.srgbPixels[offset + 1u] != 0u ||
-                        output.srgbPixels[offset + 2u] != 0u) changed = true;
-                    output.srgbPixels[offset + 0u] = 0u;
-                    output.srgbPixels[offset + 1u] = 0u;
-                    output.srgbPixels[offset + 2u] = 0u;
-                    output.srgbPixels[offset + 3u] = 0u;
-                    continue;
+        std::vector<std::uint8_t> lumaPlane(pixelCount);
+        const std::size_t rowsPerSlice = std::max<std::size_t>(
+            (static_cast<std::size_t>(source.height) + 15u) / 16u,
+            (65536u + std::max<UINT>(source.width, 1u) - 1u) / std::max<UINT>(source.width, 1u));
+        ParallelFor(0u, source.height, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                for (UINT x = 0u; x < source.width; ++x) {
+                    const std::size_t idx = y * source.width + x;
+                    lumaPlane[idx] = static_cast<std::uint8_t>(
+                        VisibleLuma(ReadPixel(source.srgbPixels, idx)));
                 }
-
-                const int straightR = StraightFromPremultiplied(pixel.r, pixel.a);
-                const int straightG = StraightFromPremultiplied(pixel.g, pixel.a);
-                const int straightB = StraightFromPremultiplied(pixel.b, pixel.a);
-                const int luma = VisibleLuma(pixel);
-                int alphaGradient = 0;
-                const int gradient = NeighborGradient(
-                    source.srgbPixels, source.width, source.height, x, y,
-                    luma, pixel.a, alphaGradient);
-
-                int channelStep = localStats.baseLumaStep;
-                // Smooth/flat regions stay on the base grid. High-frequency
-                // texture/noise may use a coarser *multiple* of the same grid,
-                // preserving a compact Truecolor alphabet without hard bit cuts.
-                if (gradient >= 40) {
-                    channelStep = std::min(64, channelStep * 2);
-                }
-                // Low-alpha RGB has weak visual influence, but changing-alpha
-                // neighborhoods are silhouette/hair/glow edges and stay protected.
-                if (pixel.a < 96 && alphaGradient < 12) {
-                    channelStep = std::min(64, localStats.baseLumaStep *
-                        (pixel.a < 32 ? 3 : 2));
-                }
-                if (alphaGradient >= 12) channelStep = localStats.baseLumaStep;
-
-                double dither = 0.0;
-                const bool smoothLocal = gradient >= 1 && gradient <= 5;
-                if (smoothLocal && alphaGradient <= 2 && localStats.smoothGradientRisk &&
-                    localStats.quality <= 70 && channelStep >= 6) {
-                    const int matrix = kBayer4x4[(y & 3u) * 4u + (x & 3u)];
-                    const double centered = (static_cast<double>(matrix) - 7.5) / 7.5;
-                    // Very weak, local and grid-preserving. It only selects a
-                    // neighboring lattice value where low-quality banding risk is
-                    // plausible; Q90 never receives dithering.
-                    dither = centered * static_cast<double>(channelStep) * 0.10;
-                }
-
-                const int quantR = std::clamp(static_cast<int>(std::lround(
-                    Quantize(straightR, channelStep, dither * 0.6))), 0, 255);
-                const int quantG = std::clamp(static_cast<int>(std::lround(
-                    Quantize(straightG, channelStep, dither))), 0, 255);
-                const int quantB = std::clamp(static_cast<int>(std::lround(
-                    Quantize(straightB, channelStep, dither * 0.6))), 0, 255);
-
-                const BYTE outB = Premultiply(quantB, pixel.a);
-                const BYTE outG = Premultiply(quantG, pixel.a);
-                const BYTE outR = Premultiply(quantR, pixel.a);
-                if (outB != output.srgbPixels[offset + 0u] ||
-                    outG != output.srgbPixels[offset + 1u] ||
-                    outR != output.srgbPixels[offset + 2u]) changed = true;
-                output.srgbPixels[offset + 0u] = outB;
-                output.srgbPixels[offset + 1u] = outG;
-                output.srgbPixels[offset + 2u] = outR;
-                // Alpha stays byte-exact at every lossy quality.
-                output.srgbPixels[offset + 3u] = static_cast<BYTE>(pixel.a);
             }
-        }
+        });
 
-        localStats.changed = changed;
+        const auto& unpremulLut = PerceptualUnpremulLut();
+        std::atomic_bool changed{false};
+        ParallelFor(0u, source.height, rowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+            bool localChanged = false;
+            for (std::size_t row = firstRow; row < lastRow; ++row) {
+                const UINT y = static_cast<UINT>(row);
+                for (UINT x = 0u; x < source.width; ++x) {
+                    const std::size_t index = row * source.width + x;
+                    const std::size_t offset = index * 4u;
+                    const PixelView pixel = ReadPixel(source.srgbPixels, index);
+                    if (pixel.a == 0) {
+                        if (output.srgbPixels[offset + 0u] != 0u ||
+                            output.srgbPixels[offset + 1u] != 0u ||
+                            output.srgbPixels[offset + 2u] != 0u) localChanged = true;
+                        output.srgbPixels[offset + 0u] = 0u;
+                        output.srgbPixels[offset + 1u] = 0u;
+                        output.srgbPixels[offset + 2u] = 0u;
+                        output.srgbPixels[offset + 3u] = 0u;
+                        continue;
+                    }
+
+                    const std::size_t alphaRow = static_cast<std::size_t>(pixel.a) << 8u;
+                    const int straightR = pixel.a >= 255 ? pixel.r : unpremulLut[alphaRow | pixel.r];
+                    const int straightG = pixel.a >= 255 ? pixel.g : unpremulLut[alphaRow | pixel.g];
+                    const int straightB = pixel.a >= 255 ? pixel.b : unpremulLut[alphaRow | pixel.b];
+                    const int luma = static_cast<int>(lumaPlane[index]);
+                    int alphaGradient = 0;
+                    const int gradient = NeighborGradient(
+                        source.srgbPixels, lumaPlane, source.width, source.height, x, y,
+                        luma, pixel.a, alphaGradient);
+
+                    int channelStep = localStats.baseLumaStep;
+                    if (gradient >= 40) {
+                        channelStep = std::min(64, channelStep * 2);
+                    }
+                    if (pixel.a < 96 && alphaGradient < 12) {
+                        channelStep = std::min(64, localStats.baseLumaStep *
+                            (pixel.a < 32 ? 3 : 2));
+                    }
+                    if (alphaGradient >= 12) channelStep = localStats.baseLumaStep;
+
+                    double dither = 0.0;
+                    const bool smoothLocal = gradient >= 1 && gradient <= 5;
+                    if (smoothLocal && alphaGradient <= 2 && localStats.smoothGradientRisk &&
+                        localStats.quality <= 70 && channelStep >= 6) {
+                        const int matrix = kBayer4x4[(y & 3u) * 4u + (x & 3u)];
+                        const double centered = (static_cast<double>(matrix) - 7.5) / 7.5;
+                        dither = centered * static_cast<double>(channelStep) * 0.10;
+                    }
+
+                    const int quantR = std::clamp(static_cast<int>(std::lround(
+                        Quantize(straightR, channelStep, dither * 0.6))), 0, 255);
+                    const int quantG = std::clamp(static_cast<int>(std::lround(
+                        Quantize(straightG, channelStep, dither))), 0, 255);
+                    const int quantB = std::clamp(static_cast<int>(std::lround(
+                        Quantize(straightB, channelStep, dither * 0.6))), 0, 255);
+
+                    const BYTE outB = Premultiply(quantB, pixel.a);
+                    const BYTE outG = Premultiply(quantG, pixel.a);
+                    const BYTE outR = Premultiply(quantR, pixel.a);
+                    if (outB != output.srgbPixels[offset + 0u] ||
+                        outG != output.srgbPixels[offset + 1u] ||
+                        outR != output.srgbPixels[offset + 2u]) localChanged = true;
+                    output.srgbPixels[offset + 0u] = outB;
+                    output.srgbPixels[offset + 1u] = outG;
+                    output.srgbPixels[offset + 2u] = outR;
+                    // Alpha stays byte-exact at every lossy quality.
+                    output.srgbPixels[offset + 3u] = static_cast<BYTE>(pixel.a);
+                }
+            }
+            if (localChanged) changed.store(true, std::memory_order_relaxed);
+        });
+
+        localStats.changed = changed.load(std::memory_order_relaxed);
         if (stats) *stats = localStats;
         return true;
     } catch (...) {

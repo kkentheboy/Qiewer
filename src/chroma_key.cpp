@@ -210,38 +210,43 @@ void SoftenMask(
     };
 
     // Build a compact signed-distance field around the binary key boundary.
-    for (std::uint32_t y = 0; y < height; ++y) {
-        for (std::uint32_t x = 0; x < width; ++x) {
-            const std::size_t index = static_cast<std::size_t>(y) * width + x;
-            if (localSelection && (*localSelection)[index] == 0u) continue;
-            const bool removed = isRemoved(index);
-            bool boundary = false;
-            for (int dy = -1; dy <= 1 && !boundary; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) continue;
-                    const int nx = static_cast<int>(x) + dx;
-                    const int ny = static_cast<int>(y) + dy;
-                    if (nx < 0 || ny < 0 || nx >= static_cast<int>(width) ||
-                        ny >= static_cast<int>(height)) continue;
-                    const std::size_t next = static_cast<std::size_t>(ny) * width +
-                        static_cast<std::uint32_t>(nx);
-                    if (localSelection && (*localSelection)[next] == 0u) {
-                        if (removed) boundary = true;
-                        continue;
-                    }
-                    if (isRemoved(next) != removed) {
-                        boundary = true;
-                        break;
+    const std::size_t softRowsPerSlice = std::max<std::size_t>(
+        16u, (65536u + std::max<std::uint32_t>(width, 1u) - 1u) / std::max<std::uint32_t>(width, 1u));
+    ParallelFor(0u, height, softRowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t row = firstRow; row < lastRow; ++row) {
+            const std::uint32_t y = static_cast<std::uint32_t>(row);
+            for (std::uint32_t x = 0u; x < width; ++x) {
+                const std::size_t index = row * width + x;
+                if (localSelection && (*localSelection)[index] == 0u) continue;
+                const bool removed = isRemoved(index);
+                bool boundary = false;
+                for (int dy = -1; dy <= 1 && !boundary; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nx = static_cast<int>(x) + dx;
+                        const int ny = static_cast<int>(y) + dy;
+                        if (nx < 0 || ny < 0 || nx >= static_cast<int>(width) ||
+                            ny >= static_cast<int>(height)) continue;
+                        const std::size_t next = static_cast<std::size_t>(ny) * width +
+                            static_cast<std::uint32_t>(nx);
+                        if (localSelection && (*localSelection)[next] == 0u) {
+                            if (removed) boundary = true;
+                            continue;
+                        }
+                        if (isRemoved(next) != removed) {
+                            boundary = true;
+                            break;
+                        }
                     }
                 }
-            }
-            if (boundary) {
-                const int radius = estimateBoundaryRadius(
-                    static_cast<int>(x), static_cast<int>(y));
-                boundaryField[index] = pack(0u, static_cast<std::uint8_t>(radius));
+                if (boundary) {
+                    const int radius = estimateBoundaryRadius(
+                        static_cast<int>(x), static_cast<int>(y));
+                    boundaryField[index] = pack(0u, static_cast<std::uint8_t>(radius));
+                }
             }
         }
-    }
+    });
 
     const auto relaxFrom = [&](std::uint8_t current, std::uint8_t neighbour) noexcept {
         std::uint8_t bestDistance = packedDistance(current);
@@ -287,27 +292,29 @@ void SoftenMask(
         }
     }
 
-    for (std::size_t index = 0; index < count; ++index) {
-        if (localSelection && (*localSelection)[index] == 0u) {
-            mask[index] = 0u;
-            continue;
+    ParallelFor(0u, height, softRowsPerSlice, [&](std::size_t firstRow, std::size_t lastRow) {
+        for (std::size_t index = firstRow * width; index < lastRow * width; ++index) {
+            if (localSelection && (*localSelection)[index] == 0u) {
+                mask[index] = 0u;
+                continue;
+            }
+            const unsigned original = mask[index];
+            const std::uint8_t distance = packedDistance(boundaryField[index]);
+            const int radius = adaptiveEdge
+                ? std::clamp<int>(packedRadius(boundaryField[index]), 1, maximumAdaptiveRadius)
+                : fixedRadius;
+            if (distance > static_cast<std::uint8_t>(radius)) continue;
+            const float signedDistance = (static_cast<float>(distance) + 0.5f) *
+                (isRemoved(index) ? 1.0f : -1.0f);
+            const float spatial = SmoothStep(
+                -static_cast<float>(radius), static_cast<float>(radius), signedDistance);
+            const unsigned spatialByte = static_cast<unsigned>(std::lround(spatial * 255.0f));
+            // Keep source colour-distance confidence dominant. The spatial term only
+            // smooths the transition instead of washing out an otherwise certain key.
+            const unsigned softened = (148u * original + 107u * spatialByte + 127u) / 255u;
+            mask[index] = static_cast<std::uint8_t>(std::min(255u, softened));
         }
-        const unsigned original = mask[index];
-        const std::uint8_t distance = packedDistance(boundaryField[index]);
-        const int radius = adaptiveEdge
-            ? std::clamp<int>(packedRadius(boundaryField[index]), 1, maximumAdaptiveRadius)
-            : fixedRadius;
-        if (distance > static_cast<std::uint8_t>(radius)) continue;
-        const float signedDistance = (static_cast<float>(distance) + 0.5f) *
-            (isRemoved(index) ? 1.0f : -1.0f);
-        const float spatial = SmoothStep(
-            -static_cast<float>(radius), static_cast<float>(radius), signedDistance);
-        const unsigned spatialByte = static_cast<unsigned>(std::lround(spatial * 255.0f));
-        // Keep source colour-distance confidence dominant. The spatial term only
-        // smooths the transition instead of washing out an otherwise certain key.
-        const unsigned softened = (148u * original + 107u * spatialByte + 127u) / 255u;
-        mask[index] = static_cast<std::uint8_t>(std::min(255u, softened));
-    }
+    });
 }
 
 RgbF Lerp(RgbF a, RgbF b, float t) {
@@ -675,6 +682,87 @@ std::shared_ptr<DecodedImage> ApplyChromaKey(
             sample.green / 255.0f,
             sample.blue / 255.0f};
 
+        // O(N) 2-pass Chamfer foreground propagation replaces per-edge-pixel
+        // neighborhood searches while feeding EstimateForeground the nearest
+        // confidently retained interior foreground color.
+        const std::uint16_t maxChamferDist = static_cast<std::uint16_t>(
+            (options.fastPreview ? 4 : (7 + edgeSearchRadius)) * 3);
+        std::vector<std::uint16_t> fgDist(count, 65535u);
+        std::vector<std::uint8_t> fgRgb(count * 3u, 0u);
+        cancelled.store(false);
+        ParallelFor(0u, source.height, 32u, [&](std::size_t firstRow, std::size_t lastRow) {
+            for (std::size_t y = firstRow; y < lastRow; ++y) {
+                if ((y & 31u) == 0u && shouldCancel && shouldCancel()) {
+                    cancelled.store(true);
+                    return;
+                }
+                for (std::uint32_t x = 0u; x < source.width; ++x) {
+                    const std::size_t idx = y * source.width + x;
+                    const std::size_t off = idx * 4u;
+                    const float sampleAlpha = pixels[off + 3u] / 255.0f;
+                    const float sampleRemoval = removal[idx] / 255.0f;
+                    if (sampleRemoval <= 0.22f && sampleAlpha >= 0.35f) {
+                        const RgbF straight = StraightRgbAt(pixels, off);
+                        fgDist[idx] = sampleRemoval <= 0.02f ? 0u : 4u;
+                        fgRgb[idx * 3u + 0u] = static_cast<std::uint8_t>(std::clamp<int>(
+                            static_cast<int>(std::lround(straight.r * 255.0f)), 0, 255));
+                        fgRgb[idx * 3u + 1u] = static_cast<std::uint8_t>(std::clamp<int>(
+                            static_cast<int>(std::lround(straight.g * 255.0f)), 0, 255));
+                        fgRgb[idx * 3u + 2u] = static_cast<std::uint8_t>(std::clamp<int>(
+                            static_cast<int>(std::lround(straight.b * 255.0f)), 0, 255));
+                    }
+                }
+            }
+        }, shouldCancel);
+        if (cancelled.load() || (shouldCancel && shouldCancel())) {
+            if (errorMessage) *errorMessage = L"抠像任务已取消。";
+            return {};
+        }
+
+        const auto relaxFg = [&](std::size_t dstIdx, std::size_t srcIdx, std::uint16_t stepCost) noexcept {
+            const std::uint16_t sd = fgDist[srcIdx];
+            if (sd >= maxChamferDist) return;
+            const std::uint16_t cand = static_cast<std::uint16_t>(sd + stepCost);
+            if (cand < fgDist[dstIdx]) {
+                fgDist[dstIdx] = cand;
+                fgRgb[dstIdx * 3u + 0u] = fgRgb[srcIdx * 3u + 0u];
+                fgRgb[dstIdx * 3u + 1u] = fgRgb[srcIdx * 3u + 1u];
+                fgRgb[dstIdx * 3u + 2u] = fgRgb[srcIdx * 3u + 2u];
+            }
+        };
+        for (std::uint32_t y = 0u; y < source.height; ++y) {
+            if ((y & 63u) == 0u && shouldCancel && shouldCancel()) {
+                if (errorMessage) *errorMessage = L"抠像任务已取消。";
+                return {};
+            }
+            for (std::uint32_t x = 0u; x < source.width; ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * source.width + x;
+                if (fgDist[idx] == 0u) continue;
+                if (x > 0u) relaxFg(idx, idx - 1u, 2u);
+                if (y > 0u) {
+                    relaxFg(idx, idx - source.width, 2u);
+                    if (x > 0u) relaxFg(idx, idx - source.width - 1u, 3u);
+                    if (x + 1u < source.width) relaxFg(idx, idx - source.width + 1u, 3u);
+                }
+            }
+        }
+        for (std::uint32_t y = source.height; y-- > 0u;) {
+            if ((y & 63u) == 0u && shouldCancel && shouldCancel()) {
+                if (errorMessage) *errorMessage = L"抠像任务已取消。";
+                return {};
+            }
+            for (std::uint32_t x = source.width; x-- > 0u;) {
+                const std::size_t idx = static_cast<std::size_t>(y) * source.width + x;
+                if (fgDist[idx] == 0u) continue;
+                if (x + 1u < source.width) relaxFg(idx, idx + 1u, 2u);
+                if (y + 1u < source.height) {
+                    relaxFg(idx, idx + source.width, 2u);
+                    if (x > 0u) relaxFg(idx, idx + source.width - 1u, 3u);
+                    if (x + 1u < source.width) relaxFg(idx, idx + source.width + 1u, 3u);
+                }
+            }
+        }
+
         cancelled.store(false);
         auto writeRows = [&](std::size_t firstRow, std::size_t lastRow) {
             for (std::size_t y = firstRow; y < lastRow; ++y) {
@@ -694,87 +782,13 @@ std::shared_ptr<DecodedImage> ApplyChromaKey(
 
                 RgbF rgb = StraightRgbAt(pixels, offset);
                 if (remove > 0.02f && keep < 0.985f) {
-                    const auto maskAt = [&](int px, int py) {
-                        px = std::clamp(px, 0, static_cast<int>(source.width) - 1);
-                        py = std::clamp(py, 0, static_cast<int>(source.height) - 1);
-                        return removal[static_cast<std::size_t>(py) * source.width +
-                            static_cast<std::size_t>(px)] / 255.0f;
-                    };
-                    const float gx = maskAt(static_cast<int>(x) + 1, static_cast<int>(y)) -
-                        maskAt(static_cast<int>(x) - 1, static_cast<int>(y));
-                    const float gy = maskAt(static_cast<int>(x), static_cast<int>(y) + 1) -
-                        maskAt(static_cast<int>(x), static_cast<int>(y) - 1);
-                    const float length = std::sqrt(gx * gx + gy * gy);
+                    const std::uint16_t dist = fgDist[index];
+                    const bool hasInterior = dist <= maxChamferDist;
                     RgbF interior{};
-                    float interiorWeight = 0.0f;
-                    const auto accumulateInterior = [&](int sx, int sy, float geometricWeight) {
-                        if (sx < 0 || sy < 0 || sx >= static_cast<int>(source.width) ||
-                            sy >= static_cast<int>(source.height)) return;
-                        const std::size_t sampleIndex = static_cast<std::size_t>(sy) * source.width +
-                            static_cast<std::size_t>(sx);
-                        const float sampleRemoval = removal[sampleIndex] / 255.0f;
-                        const std::size_t sampleOffset = sampleIndex * 4u;
-                        const float sampleAlpha = pixels[sampleOffset + 3u] / 255.0f;
-                        // Only sample pixels that are confidently retained.  This is
-                        // the colour that will be extended/tinted into the soft edge.
-                        if (sampleRemoval > 0.22f || sampleAlpha < 0.35f) return;
-                        const float weight = geometricWeight *
-                            (1.0f - sampleRemoval) * (0.35f + 0.65f * sampleAlpha);
-                        if (weight <= 1e-6f) return;
-                        const RgbF candidate = StraightRgbAt(pixels, sampleOffset);
-                        interior.r += candidate.r * weight;
-                        interior.g += candidate.g * weight;
-                        interior.b += candidate.b * weight;
-                        interiorWeight += weight;
-                    };
-
-                    if (length > 1e-5f) {
-                        const float inwardX = -gx / length;
-                        const float inwardY = -gy / length;
-                        const float tangentX = -inwardY;
-                        const float tangentY = inwardX;
-                        // Interactive preview uses a short fan so the visible edge
-                        // already has the correct foreground hue. Confirmation/save
-                        // uses the wider robust fan below.
-                        const int maxStep = options.fastPreview ? 4 : (7 + edgeSearchRadius);
-                        const int maxLateral = options.fastPreview ? 1 : 2;
-                        for (int step = 1; step <= maxStep; ++step) {
-                            for (int lateral = -maxLateral; lateral <= maxLateral; ++lateral) {
-                                const float lateralScale = static_cast<float>(lateral) * 0.75f;
-                                const int sx = static_cast<int>(std::lround(
-                                    static_cast<float>(x) + inwardX * step + tangentX * lateralScale));
-                                const int sy = static_cast<int>(std::lround(
-                                    static_cast<float>(y) + inwardY * step + tangentY * lateralScale));
-                                const float geometricWeight = 1.0f /
-                                    (0.75f + 0.38f * static_cast<float>(step) +
-                                     0.28f * static_cast<float>(std::abs(lateral)));
-                                accumulateInterior(sx, sy, geometricWeight);
-                            }
-                            if (interiorWeight > (options.fastPreview ? 1.5f : 3.0f) && step >= 2) break;
-                        }
-                    }
-                    // Very flat/noisy mattes can make the gradient direction
-                    // unreliable. Fall back to a retained-neighbour ring so thin
-                    // glyph corners still inherit the correct foreground hue.
-                    if (interiorWeight <= 1e-5f) {
-                        const int maxRadius = options.fastPreview ? 4 : (6 + edgeSearchRadius);
-                        for (int radius = 1; radius <= maxRadius && interiorWeight <= 1e-5f; ++radius) {
-                            for (int dy = -radius; dy <= radius; ++dy) {
-                                for (int dx = -radius; dx <= radius; ++dx) {
-                                    if (std::max(std::abs(dx), std::abs(dy)) != radius) continue;
-                                    const float distance = std::sqrt(static_cast<float>(dx * dx + dy * dy));
-                                    accumulateInterior(
-                                        static_cast<int>(x) + dx, static_cast<int>(y) + dy,
-                                        1.0f / (0.8f + distance));
-                                }
-                            }
-                        }
-                    }
-                    const bool hasInterior = interiorWeight > 1e-5f;
                     if (hasInterior) {
-                        interior.r /= interiorWeight;
-                        interior.g /= interiorWeight;
-                        interior.b /= interiorWeight;
+                        interior.r = fgRgb[index * 3u + 0u] / 255.0f;
+                        interior.g = fgRgb[index * 3u + 1u] / 255.0f;
+                        interior.b = fgRgb[index * 3u + 2u] / 255.0f;
                     }
                     rgb = EstimateForeground(rgb, background, interior, hasInterior, keep, remove);
                 }

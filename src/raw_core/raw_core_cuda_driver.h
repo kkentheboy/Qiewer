@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -66,6 +67,8 @@ struct DriverApi {
         unsigned int, CuStream, void**, void**) = nullptr;
     CuResult (WINAPI* ctxSynchronize)() = nullptr;
     CuResult (WINAPI* getErrorName)(CuResult, const char**) = nullptr;
+    CuResult (WINAPI* memAllocHost)(void**, std::size_t) = nullptr;
+    CuResult (WINAPI* memFreeHost)(void*) = nullptr;
 
     bool Load(std::string& error) {
         ready = false;
@@ -97,6 +100,15 @@ struct DriverApi {
         QIEWER_CUDA_LOAD(ctxSynchronize, "cuCtxSynchronize")
         QIEWER_CUDA_LOAD(getErrorName, "cuGetErrorName")
 #undef QIEWER_CUDA_LOAD
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4191)
+#endif
+        memAllocHost = reinterpret_cast<decltype(memAllocHost)>(GetProcAddress(library, "cuMemAllocHost_v2"));
+        memFreeHost = reinterpret_cast<decltype(memFreeHost)>(GetProcAddress(library, "cuMemFreeHost"));
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -190,13 +202,51 @@ struct Workspace {
     CuDevicePtr output = 0u;
     std::size_t mosaicCapacity = 0u;
     std::size_t outputCapacity = 0u;
+    void* pinnedMosaic = nullptr;
+    void* pinnedOutput = nullptr;
+    std::size_t pinnedMosaicCapacity = 0u;
+    std::size_t pinnedOutputCapacity = 0u;
 
     ~Workspace() {
         DriverApi& api = Api();
         if (!api.ready || !context) return;
         (void)api.ctxSetCurrent(context);
+        if (pinnedMosaic && api.memFreeHost) (void)api.memFreeHost(pinnedMosaic);
+        if (pinnedOutput && api.memFreeHost) (void)api.memFreeHost(pinnedOutput);
         if (mosaic) (void)api.memFree(mosaic);
         if (output) (void)api.memFree(output);
+    }
+
+    void* AcquirePinnedInput(DriverApi& api, std::size_t bytes) noexcept {
+        if (!api.memAllocHost || !api.memFreeHost || bytes == 0u) return nullptr;
+        if (pinnedMosaic && pinnedMosaicCapacity >= bytes) return pinnedMosaic;
+        if (pinnedMosaic) {
+            (void)api.memFreeHost(pinnedMosaic);
+            pinnedMosaic = nullptr;
+            pinnedMosaicCapacity = 0u;
+        }
+        if (api.memAllocHost(&pinnedMosaic, bytes) == kCudaSuccess && pinnedMosaic) {
+            pinnedMosaicCapacity = bytes;
+            return pinnedMosaic;
+        }
+        pinnedMosaic = nullptr;
+        return nullptr;
+    }
+
+    void* AcquirePinnedOutput(DriverApi& api, std::size_t bytes) noexcept {
+        if (!api.memAllocHost || !api.memFreeHost || bytes == 0u) return nullptr;
+        if (pinnedOutput && pinnedOutputCapacity >= bytes) return pinnedOutput;
+        if (pinnedOutput) {
+            (void)api.memFreeHost(pinnedOutput);
+            pinnedOutput = nullptr;
+            pinnedOutputCapacity = 0u;
+        }
+        if (api.memAllocHost(&pinnedOutput, bytes) == kCudaSuccess && pinnedOutput) {
+            pinnedOutputCapacity = bytes;
+            return pinnedOutput;
+        }
+        pinnedOutput = nullptr;
+        return nullptr;
     }
 
     std::size_t Bytes() const noexcept { return mosaicCapacity + outputCapacity; }
@@ -330,9 +380,14 @@ inline bool ProcessPrepared(
         }
         detail::Workspace& workspace = detail::ThreadWorkspace();
 
+        const void* uploadSrc = prepared.normalizedMosaic.data();
+        if (void* pinnedSrc = workspace.AcquirePinnedInput(api, mosaicBytes)) {
+            std::memcpy(pinnedSrc, uploadSrc, mosaicBytes);
+            uploadSrc = pinnedSrc;
+        }
         const auto uploadStart = std::chrono::steady_clock::now();
         if (!detail::Check(api, api.memcpyHtoD(
-                workspace.mosaic, prepared.normalizedMosaic.data(), mosaicBytes),
+                workspace.mosaic, uploadSrc, mosaicBytes),
                 "cuMemcpyHtoD", error)) {
             if (detail) *detail = error;
             if (metrics) *metrics = localMetrics;
@@ -373,14 +428,19 @@ inline bool ProcessPrepared(
         result->height = meta.height;
         result->metrics = prepared.metrics;
         result->linearWorkingRgb.resize(outputValues);
+        void* pinnedDst = workspace.AcquirePinnedOutput(api, outputBytes);
+        void* downloadDst = pinnedDst ? pinnedDst : result->linearWorkingRgb.data();
         const auto downloadStart = std::chrono::steady_clock::now();
         if (!detail::Check(api, api.memcpyDtoH(
-                result->linearWorkingRgb.data(), workspace.output, outputBytes),
+                downloadDst, workspace.output, outputBytes),
                 "cuMemcpyDtoH", error)) {
             *result = {};
             if (detail) *detail = error;
             if (metrics) *metrics = localMetrics;
             return false;
+        }
+        if (pinnedDst) {
+            std::memcpy(result->linearWorkingRgb.data(), pinnedDst, outputBytes);
         }
         localMetrics.downloadCount = 1u;
         localMetrics.downloadMicros = static_cast<std::uint64_t>(

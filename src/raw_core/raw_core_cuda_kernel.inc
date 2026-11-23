@@ -23,15 +23,17 @@ __device__ __forceinline__ int CfaChannelAt(const RawCudaParams& p, std::uint32_
     return static_cast<int>((p.cfaFilters >> shift) & 3u);
 }
 
-__device__ float InterpolateChannel(
+__device__ float InterpolateChannelShared(
     const RawCudaParams& p,
-    const float* mosaic,
+    const float (&smem)[20][20],
     std::uint32_t row,
     std::uint32_t col,
+    int lx,
+    int ly,
     int wantedChannel) {
     const int here = CfaChannelAt(p, row, col);
     if ((wantedChannel == 1 && (here == 1 || here == 3)) || here == wantedChannel) {
-        return mosaic[static_cast<std::size_t>(row) * p.width + col];
+        return smem[ly][lx];
     }
 
     float sum = 0.0f;
@@ -48,7 +50,7 @@ __device__ float InterpolateChannel(
                 ? (candidateChannel == 1 || candidateChannel == 3)
                 : (candidateChannel == wantedChannel);
             if (!channelMatches) continue;
-            sum += mosaic[static_cast<std::size_t>(rr) * p.width + static_cast<std::uint32_t>(cc)];
+            sum += smem[ly + dr][lx + dc];
             ++count;
         }
     }
@@ -65,7 +67,7 @@ __device__ float InterpolateChannel(
                 ? (candidateChannel == 1 || candidateChannel == 3)
                 : (candidateChannel == wantedChannel);
             if (!channelMatches) continue;
-            sum += mosaic[static_cast<std::size_t>(rr) * p.width + static_cast<std::uint32_t>(cc)];
+            sum += smem[ly + dr][lx + dc];
             ++count;
         }
     }
@@ -76,13 +78,33 @@ extern "C" __global__ void qiewer_raw_demosaic(
     const float* mosaic,
     float* output,
     RawCudaParams p) {
+    __shared__ float smem[20][20];
+
+    const int blockOriginX = static_cast<int>(blockIdx.x * 16u);
+    const int blockOriginY = static_cast<int>(blockIdx.y * 16u);
+    const unsigned int linearTid = threadIdx.y * 16u + threadIdx.x;
+    for (unsigned int idx = linearTid; idx < 400u; idx += 256u) {
+        const int sy = static_cast<int>(idx / 20u);
+        const int sx = static_cast<int>(idx % 20u);
+        const int gr = blockOriginY + sy - 2;
+        const int gc = blockOriginX + sx - 2;
+        float val = 0.0f;
+        if (gr >= 0 && gc >= 0 && gr < static_cast<int>(p.height) && gc < static_cast<int>(p.width)) {
+            val = mosaic[static_cast<std::size_t>(gr) * p.width + static_cast<std::size_t>(gc)];
+        }
+        smem[sy][sx] = val;
+    }
+    __syncthreads();
+
     const std::uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
     const std::uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
     if (row >= p.height || col >= p.width) return;
 
-    const float r = InterpolateChannel(p, mosaic, row, col, 0) * p.wb[0];
-    const float g = InterpolateChannel(p, mosaic, row, col, 1) * ((p.wb[1] + p.wb[3]) * 0.5f);
-    const float b = InterpolateChannel(p, mosaic, row, col, 2) * p.wb[2];
+    const int lx = static_cast<int>(threadIdx.x) + 2;
+    const int ly = static_cast<int>(threadIdx.y) + 2;
+    const float r = InterpolateChannelShared(p, smem, row, col, lx, ly, 0) * p.wb[0];
+    const float g = InterpolateChannelShared(p, smem, row, col, lx, ly, 1) * ((p.wb[1] + p.wb[3]) * 0.5f);
+    const float b = InterpolateChannelShared(p, smem, row, col, lx, ly, 2) * p.wb[2];
     const float camera[4] = {r, g, b, g};
     const std::size_t out = (static_cast<std::size_t>(row) * p.width + col) * 3u;
     for (int dst = 0; dst < 3; ++dst) {
