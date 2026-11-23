@@ -168,8 +168,12 @@ public:
         bool resized = false;
         if (currentBeforeRequest) {
             try {
+                const auto cancelResize = [this, expectedGen = request.generation, expectedSerial = request.serial]() {
+                    return expectedGen != currentGeneration_.load(std::memory_order_acquire) ||
+                           !externalActive_.load(std::memory_order_acquire);
+                };
                 resized = client_.ResizeModel(
-                    request.generation, request.width, request.height, reply, error);
+                    request.generation, request.width, request.height, reply, error, cancelResize);
             } catch (...) {
                 client_.ResetForNavigation();
                 resized = false;
@@ -221,13 +225,20 @@ public:
     }
 
     void OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
-        // AdvancedPreviewHost invalidates/cancels its worker before calling here.
-        // Killing this job is the hard isolation boundary: an old worker can
-        // finish internally but cannot mutate the next file's shared surface.
+        // Non-blocking warm navigation boundary: cancel any in-flight overlapped
+        // IPC immediately without contending for ioMutex_ on the UI thread, and
+        // when the worker is idle send ReleaseScene to reclaim scene buffers
+        // while keeping the D3D11 device & compiled shaders warm across switches.
         ClearResizeRequests();
-        client_.ResetForNavigation();
         ResetExternalState();
         currentGeneration_.store(generation, std::memory_order_release);
+        if (warmSceneLoads_.load(std::memory_order_acquire) >= kWarmWorkerRotationScenes) {
+            warmSceneLoads_.store(0u, std::memory_order_release);
+            client_.CancelPendingIo();
+            client_.ResetForNavigation();
+        } else {
+            client_.TryReleaseSceneWarmOrCancel(generation);
+        }
         legacy_.OnCurrentFileChanged(path, generation);
     }
 
@@ -299,9 +310,10 @@ public:
         const unsigned width = width_.load(std::memory_order_acquire);
         const unsigned height = height_.load(std::memory_order_acquire);
         if (deferModelGpuUpload) {
-            if (!client_.LoadModel(path, generation, width, height, true, nullptr, error)) return false;
+            if (!client_.LoadModel(path, generation, width, height, true, nullptr, error, cancelled)) return false;
+            warmSceneLoads_.fetch_add(1u, std::memory_order_relaxed);
             if (cancelled && cancelled()) {
-                client_.ResetForNavigation();
+                client_.TryReleaseSceneWarmOrCancel(generation);
                 error = L"模型加载已取消。";
                 return false;
             }
@@ -320,9 +332,10 @@ public:
         }
 
         SurfaceReply reply;
-        if (!client_.LoadModel(path, generation, width, height, false, &reply, error)) return false;
+        if (!client_.LoadModel(path, generation, width, height, false, &reply, error, cancelled)) return false;
+        warmSceneLoads_.fetch_add(1u, std::memory_order_relaxed);
         if (cancelled && cancelled()) {
-            client_.ResetForNavigation();
+            client_.TryReleaseSceneWarmOrCancel(generation);
             error = L"模型加载已取消。";
             return false;
         }
@@ -342,7 +355,7 @@ public:
             return false;
         }
         SurfaceReply reply;
-        if (!client_.ActivateStagedModel(prepared.generation, reply, error)) return false;
+        if (!client_.ActivateStagedModel(prepared.generation, reply, error, cancelled)) return false;
         const std::wstring sourcePath = prepared.sourcePath;
         const std::uint64_t generation = prepared.generation;
         const unsigned width = width_.load(std::memory_order_acquire);
@@ -350,7 +363,7 @@ public:
         // Bring the staged frame to the actual viewport before accepting
         // input. Otherwise the first gesture can race the resize pipe call.
         if ((reply.surface.width != width || reply.surface.height != height) &&
-            !client_.ResizeModel(generation, width, height, reply, error)) return false;
+            !client_.ResizeModel(generation, width, height, reply, error, cancelled)) return false;
         qiewer::preview::PreparedPreview imported;
         if (!ImportSurface(reply, sourcePath, generation, imported, error)) return false;
         prepared = std::move(imported);
@@ -367,7 +380,7 @@ public:
             return legacy_.PrepareEnvironmentFor(path, generation, out, error, cancelled);
         }
         if (cancelled && cancelled()) return false;
-        if (!client_.SetEnvironment(path, generation, false, error)) return false;
+        if (!client_.SetEnvironment(path, generation, false, error, cancelled)) return false;
         out = {};
         out.kind = qiewer::preview::PreparedPreviewKind::Environment;
         out.generation = generation;
@@ -390,7 +403,7 @@ public:
                 sourcePath, environmentPath, generation, out, error, cancelled);
         }
         if (cancelled && cancelled()) return false;
-        if (!client_.SetEnvironment(environmentPath, generation, true, error)) return false;
+        if (!client_.SetEnvironment(environmentPath, generation, true, error, cancelled)) return false;
         out = {};
         out.kind = qiewer::preview::PreparedPreviewKind::Environment;
         out.generation = generation;
@@ -521,8 +534,8 @@ public:
     void LeaveAdvanced() {
         if (externalActive_.load(std::memory_order_acquire)) {
             ClearResizeRequests();
-            client_.ResetForNavigation();
             ResetExternalState();
+            client_.TryReleaseSceneWarmOrCancel(CurrentGeneration());
         }
         legacy_.LeaveAdvanced();
     }
@@ -531,8 +544,8 @@ public:
 
     void ClearForNavigation() {
         ClearResizeRequests();
-        client_.ResetForNavigation();
         ResetExternalState();
+        client_.TryReleaseSceneWarmOrCancel(CurrentGeneration());
         legacy_.ClearForNavigation();
     }
 
@@ -839,9 +852,11 @@ private:
 
     static constexpr wchar_t kStagedMarker[] = L"3D Worker Staged";
     static constexpr wchar_t kEnvironmentMarker[] = L"3D Worker Environment";
+    static constexpr std::uint32_t kWarmWorkerRotationScenes = 200u;
 
     mutable qiewer::integration::QiewerPreviewBridge legacy_{};
     mutable ModelWorkerClient client_{};
+    mutable std::atomic<std::uint32_t> warmSceneLoads_{0u};
     mutable std::mutex externalMutex_;
     mutable Microsoft::WRL::ComPtr<IDXGIKeyedMutex> pendingKeyedMutex_;
     mutable Microsoft::WRL::ComPtr<IDXGIKeyedMutex> currentKeyedMutex_;

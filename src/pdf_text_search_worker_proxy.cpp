@@ -7,7 +7,7 @@ namespace {
 using fasticc::ipc::pdfworker::CallStatus;
 using fasticc::ipc::pdfworker::PdfWorkerClient;
 bool ShouldFallback(CallStatus status) noexcept {
-    return status == CallStatus::Disabled || status == CallStatus::TransportFailed;
+    return status == CallStatus::Disabled || status == CallStatus::WorkerUnavailable;
 }
 }
 

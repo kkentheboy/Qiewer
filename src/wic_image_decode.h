@@ -52,6 +52,15 @@ HRESULT CreateScaledSource(
     UINT targetWidth,
     UINT targetHeight,
     IWICBitmapSource** output);
+HRESULT CreateReadOnlyMemoryBitmapSource(
+    UINT width,
+    UINT height,
+    const WICPixelFormatGUID& pixelFormat,
+    UINT stride,
+    UINT bufferSize,
+    const BYTE* pixels,
+    IWICBitmapSource** output) noexcept;
+
 HRESULT CopyPixelsToVector(
     IWICBitmapSource* source,
     UINT width,

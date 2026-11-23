@@ -105,32 +105,34 @@ struct TempTree final {
 
 struct FakeClientChannel final {
     ModelWorkerClient client;
-    fasticc::ipc::UniqueWinHandle commandRead{};
-    fasticc::ipc::UniqueWinHandle responseWrite{};
+    fasticc::ipc::UniqueWinHandle peerPipe{};
 
     bool Start() {
-        HANDLE commandReadRaw = nullptr;
-        HANDLE commandWriteRaw = nullptr;
-        HANDLE responseReadRaw = nullptr;
-        HANDLE responseWriteRaw = nullptr;
-        if (!CreatePipe(&commandReadRaw, &commandWriteRaw, nullptr, 0u) ||
-            !CreatePipe(&responseReadRaw, &responseWriteRaw, nullptr, 0u)) {
-            if (commandReadRaw) CloseHandle(commandReadRaw);
-            if (commandWriteRaw) CloseHandle(commandWriteRaw);
-            if (responseReadRaw) CloseHandle(responseReadRaw);
-            if (responseWriteRaw) CloseHandle(responseWriteRaw);
+        const std::wstring pipeName = fasticc::ipc::pipe::MakeUniquePipeName(L"fake_model_test");
+        fasticc::ipc::UniqueWinHandle serverPipe;
+        if (!fasticc::ipc::pipe::CreateServerPipe(pipeName, serverPipe)) return false;
+
+        fasticc::ipc::UniqueWinHandle connectEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!connectEvent) return false;
+        OVERLAPPED connectOv{};
+        connectOv.hEvent = connectEvent.Get();
+        bool pending = false;
+        if (!fasticc::ipc::pipe::StartServerConnect(serverPipe.Get(), connectOv, pending)) return false;
+
+        fasticc::ipc::UniqueWinHandle clientEnd;
+        if (!fasticc::ipc::pipe::ConnectClientPipe(pipeName, clientEnd, 5000u)) {
+            if (pending) fasticc::ipc::pipe::CancelAndDrainOverlapped(serverPipe.Get(), connectOv);
+            return false;
+        }
+        if (pending &&
+            fasticc::ipc::pipe::WaitServerConnect(serverPipe.Get(), connectOv, 5000u) !=
+                fasticc::ipc::pipe::IoStatus::Ok) {
             return false;
         }
 
         wchar_t modulePath[32768]{};
         const DWORD count = GetModuleFileNameW(nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
-        if (count == 0u || count >= std::size(modulePath)) {
-            CloseHandle(commandReadRaw);
-            CloseHandle(commandWriteRaw);
-            CloseHandle(responseReadRaw);
-            CloseHandle(responseWriteRaw);
-            return false;
-        }
+        if (count == 0u || count >= std::size(modulePath)) return false;
         std::wstring commandLine = L"\"" + std::wstring(modulePath, count) + L"\" --qiewer-fake-worker";
         std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
         mutableCommand.push_back(L'\0');
@@ -140,38 +142,36 @@ struct FakeClientChannel final {
         const BOOL created = CreateProcessW(
             modulePath, mutableCommand.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
             nullptr, nullptr, &startup.StartupInfo, &processInfo);
-        if (!created) {
-            CloseHandle(commandReadRaw);
-            CloseHandle(commandWriteRaw);
-            CloseHandle(responseReadRaw);
-            CloseHandle(responseWriteRaw);
-            return false;
-        }
+        if (!created) return false;
         CloseHandle(processInfo.hThread);
-        commandRead.Reset(commandReadRaw);
-        responseWrite.Reset(responseWriteRaw);
-        client.commandWrite_.Reset(commandWriteRaw);
+        peerPipe = std::move(clientEnd);
+        client.pipe_ = std::move(serverPipe);
         client.process_.Reset(processInfo.hProcess);
-        client.responseRead_.Reset(responseReadRaw);
+        client.processId_ = processInfo.dwProcessId;
         return true;
     }
 
     bool WriteResponse(const void* data, std::size_t size) {
         if (size > std::numeric_limits<DWORD>::max()) return false;
-        const auto* cursor = static_cast<const std::byte*>(data);
-        DWORD remaining = static_cast<DWORD>(size);
-        while (remaining != 0u) {
-            DWORD written = 0u;
-            if (!WriteFile(responseWrite.Get(), cursor, remaining, &written, nullptr) || written == 0u) {
-                return false;
-            }
-            cursor += written;
-            remaining -= written;
-        }
-        return true;
+        return fasticc::ipc::pipe::WriteExactOverlapped(
+                   peerPipe.Get(), data, static_cast<DWORD>(size), 5000u) ==
+               fasticc::ipc::pipe::IoStatus::Ok;
     }
 
-    void CloseResponse() noexcept { responseWrite.Reset(); }
+    void CloseResponse() noexcept { peerPipe.Reset(); }
+
+    void CloseAfterReadingRequest() {
+        if (!peerPipe) return;
+        HANDLE raw = peerPipe.Release();
+        std::thread([raw]() {
+            fasticc::ipc::UniqueWinHandle pipe(raw);
+            std::byte sink[256]{};
+            // Drain at least one request header so the client's write succeeds
+            // before observing the truncated response EOF on the duplex pipe.
+            (void)fasticc::ipc::pipe::ReadExactOverlapped(
+                pipe.Get(), sink, sizeof(MessageHeader), 2000u);
+        }).detach();
+    }
 };
 
 std::vector<std::uint8_t> TextResponse(
@@ -284,11 +284,11 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             generation, 2u, L"wrong request");
         if (!Check(channel.WriteResponse(response.data(), response.size()),
                    "could not write mismatched fake response")) return false;
-        channel.CloseResponse();
         SurfaceReply surface;
         std::wstring error;
         if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
                    "mismatched request unexpectedly succeeded")) return false;
+        channel.CloseResponse();
         if (!Check(!channel.client.WorkerAlive(), "mismatched request left worker alive")) return false;
         error.clear();
         SurfaceReply recoveredSurface;
@@ -321,10 +321,10 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             generation, 1u, {});
         if (!Check(channel.WriteResponse(response.data(), response.size()),
                    "could not write malformed fake result")) return false;
-        channel.CloseResponse();
         std::wstring error;
         if (!Check(!channel.client.SetEnvironment(L"environment.hdr", generation, true, error),
                    "malformed result unexpectedly succeeded")) return false;
+        channel.CloseResponse();
         if (!Check(!channel.client.WorkerAlive(), "malformed result left worker alive")) return false;
         error.clear();
         SurfaceReply recoveredSurface;
@@ -355,12 +355,12 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
         const std::vector<std::uint8_t> response = MalformedSurfaceResponse(generation, 1u);
         if (!Check(channel.WriteResponse(response.data(), response.size()),
                    "could not write malformed fake surface")) return false;
-        channel.CloseResponse();
         std::cerr << "PHASE malformed written\n";
         SurfaceReply surface;
         std::wstring error;
         if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
                    "malformed surface unexpectedly succeeded")) return false;
+        channel.CloseResponse();
         std::cerr << "PHASE malformed rejected\n";
         if (!Check(!channel.client.WorkerAlive(), "malformed surface left worker alive")) return false;
         error.clear();
@@ -397,7 +397,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
         partial.generation = fasticc::GenerationTag(generation);
         if (!Check(channel.WriteResponse(&partial, sizeof(partial) / 2u),
                    "could not write truncated fake result")) return false;
-        channel.CloseResponse();
+        channel.CloseAfterReadingRequest();
         std::wstring error;
         if (!Check(!channel.client.SetEnvironment(L"environment.hdr", generation, true, error),
                    "truncated result unexpectedly succeeded")) return false;

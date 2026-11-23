@@ -103,6 +103,10 @@
       "tests": ["tools/test_thumbnail_badge_aspect_ratio_contract.py"]
     },
     {
+      "paths": ["tools/test_thumbnail_type_overlay_suppression_contract.py"],
+      "tests": ["tools/test_thumbnail_type_overlay_suppression_contract.py"]
+    },
+    {
       "paths": ["tools/test_running_image_panel_contract.py"],
       "tests": ["tools/test_running_image_panel_contract.py"]
     },

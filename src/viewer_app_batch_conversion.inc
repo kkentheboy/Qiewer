@@ -27,6 +27,37 @@
             }
         };
 
+        struct BatchComLease final {
+            static BatchComContext*& TlsContext() noexcept {
+                static thread_local BatchComContext* value = nullptr;
+                return value;
+            }
+            std::unique_ptr<BatchComContext> localOwned;
+            BatchComContext* active = nullptr;
+
+            BatchComLease() {
+                if (BatchComContext* current = TlsContext()) {
+                    active = current;
+                } else {
+                    localOwned = std::make_unique<BatchComContext>();
+                    active = localOwned.get();
+                }
+            }
+
+            BatchComContext& Get() noexcept { return *active; }
+        };
+
+        struct BatchComThreadScope final {
+            BatchComContext context;
+            BatchComContext* previous = nullptr;
+            BatchComThreadScope() : previous(BatchComLease::TlsContext()) {
+                BatchComLease::TlsContext() = &context;
+            }
+            ~BatchComThreadScope() noexcept {
+                BatchComLease::TlsContext() = previous;
+            }
+        };
+
         struct BatchStageGuard final {
             BatchStageGuard() = default;
             BatchStageGuard(const BatchStageGuard&) = delete;
@@ -124,6 +155,9 @@
         };
 
         fasticc::BatchConversionCallbacks callbacks;
+        callbacks.createWorkerThreadContext = []() -> std::shared_ptr<void> {
+            return std::make_shared<BatchComThreadScope>();
+        };
         callbacks.inspect = [formatError, createThumbnail](
                 const std::wstring& path,
                 const fasticc::BatchConversionCancellationProbe& shouldCancel) {
@@ -139,7 +173,8 @@
                         return preview;
                     }
 
-                    BatchComContext com;
+                    BatchComLease comLease;
+                    BatchComContext& com = comLease.Get();
                     if (!com.Ready()) {
                         preview.error = FAILED(com.com)
                             ? formatError(com.com, L"初始化图像组件失败：")
@@ -254,7 +289,8 @@
                         return result;
                     }
 
-                    BatchComContext com;
+                    BatchComLease comLease;
+                    BatchComContext& com = comLease.Get();
                     if (!com.Ready()) {
                         result.error = FAILED(com.com)
                             ? formatError(com.com, L"初始化图像组件失败：")
@@ -546,38 +582,146 @@
                                 return maximumBytes == 0u || stageGuard.identity.fileSize <= maximumBytes;
                             };
 
+                            // In-memory JPEG binary search when enforcing a max output byte limit on
+                            // normalized sRGB buffers: avoids creating/flushing/deleting ~7 temp files
+                            // per image, writing to disk and verifying exactly once with the winning buffer.
+                            const auto tryInMemoryJpegSearch = [&](bool& handled) -> bool {
+                                handled = false;
+                                if (!jpeg || nativeSource || maximumBytes == 0u || !working ||
+                                    working->srgbPixels.empty() || !fasticc::FastJpegDecoderAvailable()) {
+                                    return true;
+                                }
+                                // Matte premultiplied alpha onto white once if needed, matching EncodeImageToFile.
+                                DecodedImage matteCopy;
+                                const DecodedImage* encodeInput = working.get();
+                                if (HasMeaningfulAlpha(*working)) {
+                                    matteCopy = *working;
+                                    for (std::size_t off = 0u; off + 3u < matteCopy.srgbPixels.size(); off += 4u) {
+                                        const UINT a = matteCopy.srgbPixels[off + 3u];
+                                        if (a == 255u) continue;
+                                        const UINT bg = 255u - a;
+                                        for (std::size_t c = 0u; c < 3u; ++c) {
+                                            matteCopy.srgbPixels[off + c] = static_cast<BYTE>(
+                                                (std::min)(255u, static_cast<UINT>(matteCopy.srgbPixels[off + c]) + bg));
+                                        }
+                                        matteCopy.srgbPixels[off + 3u] = 255u;
+                                    }
+                                    encodeInput = &matteCopy;
+                                }
+                                fasticc::FastJpegEncodeOptions memOpts{};
+                                memOpts.progressive = false;
+                                memOpts.optimizeHuffman = true;
+                                memOpts.chroma444 = false;
+                                memOpts.densityDpi = computeEffectiveDpi(encodeInput->width);
+                                memOpts.metadataSource = unit.metadataSource;
+
+                                std::vector<BYTE> trialBytes;
+                                std::vector<BYTE> bestBytes;
+                                std::wstring memErr;
+
+                                memOpts.quality = maximumQuality;
+                                if (!fasticc::EncodeJpegFastMemory(*encodeInput, memOpts, trialBytes, shouldCancel, &memErr)) {
+                                    if (cancelled()) {
+                                        result.cancelled = true;
+                                        result.error = L"已取消。";
+                                        handled = true;
+                                        return false;
+                                    }
+                                    return true; // Fall back to existing WIC disk encoder.
+                                }
+                                handled = true;
+                                if (trialBytes.size() <= maximumBytes) {
+                                    bestBytes = std::move(trialBytes);
+                                } else {
+                                    int low = 1;
+                                    int high = maximumQuality - 1;
+                                    while (low <= high) {
+                                        if (cancelled()) {
+                                            result.cancelled = true;
+                                            result.error = L"已取消。";
+                                            return false;
+                                        }
+                                        const int mid = low + (high - low) / 2;
+                                        memOpts.quality = mid;
+                                        if (!fasticc::EncodeJpegFastMemory(*encodeInput, memOpts, trialBytes, shouldCancel, &memErr)) {
+                                            if (cancelled()) {
+                                                result.cancelled = true;
+                                                result.error = L"已取消。";
+                                                return false;
+                                            }
+                                            handled = false;
+                                            return true;
+                                        }
+                                        if (trialBytes.size() <= maximumBytes) {
+                                            bestBytes = std::move(trialBytes);
+                                            low = mid + 1;
+                                        } else {
+                                            high = mid - 1;
+                                        }
+                                    }
+                                }
+                                if (bestBytes.empty()) {
+                                    // Current dimensions could not fit even at quality 1; caller will downscale.
+                                    return true;
+                                }
+                                if (!beginCandidate()) return false;
+                                FileIdentityRecord encoded{};
+                                if (!fasticc::WriteJpegBytesToCreatedFile(stage, bestBytes, &encoded, &memErr)) {
+                                    result.error = memErr.empty() ? L"写入目标 JPEG 暂存文件失败。" : memErr;
+                                    discardCandidate();
+                                    return false;
+                                }
+                                stageGuard.Adopt(encoded);
+                                if (!encoded.valid || !encoded.hasStableFileId || encoded.fileSize == 0u) {
+                                    result.error = L"无法确认有效的编码暂存文件。";
+                                    if (!stageGuard.armed) result.error += L" 暂存路径已保留：" + stage;
+                                    else discardCandidate();
+                                    return false;
+                                }
+                                return true;
+                            };
+
                             constexpr int kMaxShrinkSteps = 16;
                             for (int step = 0; ; ++step) {
-                                if (!encodeCandidate(maximumQuality)) {
+                                bool usedInMemory = false;
+                                if (!tryInMemoryJpegSearch(usedInMemory)) {
                                     annotatePartialCommit();
                                     return false;
                                 }
-                                if (fits()) break;
-
-                                if (jpeg) {
-                                    int low = 1;
-                                    int high = maximumQuality - 1;
-                                    int bestQuality = 0;
-                                    int trialQuality = maximumQuality;
-                                    while (low <= high) {
-                                        trialQuality = low + (high - low) / 2;
-                                        if (!encodeCandidate(trialQuality)) {
-                                            annotatePartialCommit();
-                                            return false;
-                                        }
-                                        if (fits()) {
-                                            bestQuality = trialQuality;
-                                            low = trialQuality + 1;
-                                        } else {
-                                            high = trialQuality - 1;
-                                        }
+                                if (usedInMemory) {
+                                    if (stageGuard.armed && fits()) break;
+                                } else {
+                                    if (!encodeCandidate(maximumQuality)) {
+                                        annotatePartialCommit();
+                                        return false;
                                     }
-                                    if (bestQuality != 0) {
-                                        if (bestQuality != trialQuality && !encodeCandidate(bestQuality)) {
-                                            annotatePartialCommit();
-                                            return false;
+                                    if (fits()) break;
+
+                                    if (jpeg) {
+                                        int low = 1;
+                                        int high = maximumQuality - 1;
+                                        int bestQuality = 0;
+                                        int trialQuality = maximumQuality;
+                                        while (low <= high) {
+                                            trialQuality = low + (high - low) / 2;
+                                            if (!encodeCandidate(trialQuality)) {
+                                                annotatePartialCommit();
+                                                return false;
+                                            }
+                                            if (fits()) {
+                                                bestQuality = trialQuality;
+                                                low = trialQuality + 1;
+                                            } else {
+                                                high = trialQuality - 1;
+                                            }
                                         }
-                                        if (fits()) break;
+                                        if (bestQuality != 0) {
+                                            if (bestQuality != trialQuality && !encodeCandidate(bestQuality)) {
+                                                annotatePartialCommit();
+                                                return false;
+                                            }
+                                            if (fits()) break;
+                                        }
                                     }
                                 }
 

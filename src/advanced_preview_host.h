@@ -171,6 +171,9 @@ public:
     bool InteractiveContentActive() const { return bridge_.InteractiveContentActive(); }
     bool AdvancedActive() const { return bridge_.AdvancedActive(); }
     bool SurfaceReady() const noexcept { return surfaceReady_; }
+    bool ModelWorkerAvailable() const noexcept {
+        return fasticc::ipc::model3d::ModelWorkerClient::WorkerExecutableAvailable();
+    }
     bool HasEnvironment() const { return bridge_.HasEnvironment(); }
     bool SurfaceVisible() const noexcept;
     HWND SurfaceWindow() const noexcept { return surface_; }

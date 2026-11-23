@@ -3445,7 +3445,7 @@
                     // An inactive test window can suspend its animation ticker.
                     // Run the same feedback handler once the duration has elapsed.
                     if (animate && ThumbnailInputActive() && !NormalThumbnailBrowserTransitionAnimating()) {
-                        AdvanceUiFeedbackFrame(GetTickCount64());
+                        AdvanceUiFeedbackFrame(UiMotionNowMs());
                     }
                     Sleep(5u);
                 }
@@ -8674,7 +8674,8 @@
             const std::uint64_t aSessionRevision = editWorkspaceRuntime_.Session().Revision();
 
             // Hold worker admission and lock A against deletion/rename while keeping read access.
-            std::unique_lock<std::mutex> heavyHold(heavyOperationMutex_);
+            std::unique_lock<fasticc::CancellableMutex> heavyHold(
+                HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipeSave));
             HANDLE lockHandleA = CreateFileW(
                 failPath.c_str(),
                 GENERIC_READ,
@@ -8813,7 +8814,8 @@
 
             // P1-6: stale same-path session S1 completion cannot mutate active session S2.
             settings_.overwriteOriginal = false;
-            std::unique_lock<std::mutex> staleHold(heavyOperationMutex_);
+            std::unique_lock<fasticc::CancellableMutex> staleHold(
+                HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipeSave));
             const bool queuedS1 = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
             check(queuedS1 && recipeSave_.HasPending(), L"P1-6 queued S1 copy save while held");
             ResetEditSession();
@@ -8839,7 +8841,8 @@
                 !editWorkspaceRuntime_.Session().State().color.invert,
                 L"P1-6 stale S1 completion does not mark S2 clean or overwrite S2 state");
 
-            std::unique_lock<std::mutex> explicitSaveHold(heavyOperationMutex_);
+            std::unique_lock<fasticc::CancellableMutex> explicitSaveHold(
+                HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipeSave));
             const bool queuedExplicitSave = SaveCurrentEdits(fasticc::ViewerSaveRequest{false, {}});
             settings_.autoSaveEdits = false;
             gControlledFileSafetyDialogCapture = true;

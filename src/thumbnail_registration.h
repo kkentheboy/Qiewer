@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <string>
 
@@ -72,7 +73,9 @@ void RefreshThumbnailCache();
 bool RefreshOpenExplorerManagedThumbnails();
 bool RefreshOpenExplorerBadgeThumbnails();
 bool RefreshExplorerAssociationOverlays();
-bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell = true);
+bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(
+    bool refreshShell = true,
+    const std::atomic<bool>* shouldCancel = nullptr);
 bool RepairPsbPhotoshopProgramOverlay(bool restoreOnly, bool refreshShell = true);
 std::wstring ThumbnailProviderStatusText(const ThumbnailProviderStatus& status);
 std::wstring ThumbnailProviderDetailText(const ThumbnailProviderStatus& status);

@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <new>
 
 namespace fasticc {
 namespace {
@@ -295,6 +297,181 @@ HRESULT CreateScaledSource(
     }
     ReleaseCom(scaler);
     return hr;
+}
+
+namespace {
+
+UINT BytesPerPixelForWicFormat(const WICPixelFormatGUID& format) noexcept {
+    if (IsEqualGUID(format, GUID_WICPixelFormat32bppPBGRA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppBGR) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppRGBA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppPRGBA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppRGB) ||
+        IsEqualGUID(format, GUID_WICPixelFormat32bppCMYK)) {
+        return 4u;
+    }
+    if (IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) ||
+        IsEqualGUID(format, GUID_WICPixelFormat24bppRGB)) {
+        return 3u;
+    }
+    if (IsEqualGUID(format, GUID_WICPixelFormat8bppGray)) {
+        return 1u;
+    }
+    if (IsEqualGUID(format, GUID_WICPixelFormat16bppGray)) {
+        return 2u;
+    }
+    if (IsEqualGUID(format, GUID_WICPixelFormat48bppRGB) ||
+        IsEqualGUID(format, GUID_WICPixelFormat48bppBGR)) {
+        return 6u;
+    }
+    if (IsEqualGUID(format, GUID_WICPixelFormat64bppBGRA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat64bppPBGRA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat64bppRGBA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat64bppPRGBA) ||
+        IsEqualGUID(format, GUID_WICPixelFormat64bppCMYK)) {
+        return 8u;
+    }
+    return 0u;
+}
+
+// Execution-only zero-copy read-only IWICBitmapSource adapter over caller-owned
+// memory. Thread-safe for concurrent CopyPixels reads across disjoint rows.
+class ReadOnlyMemoryBitmapSource final : public IWICBitmapSource {
+public:
+    ReadOnlyMemoryBitmapSource(
+        UINT width,
+        UINT height,
+        const WICPixelFormatGUID& pixelFormat,
+        UINT stride,
+        UINT bytesPerPixel,
+        const BYTE* pixels) noexcept
+        : width_(width),
+          height_(height),
+          pixelFormat_(pixelFormat),
+          stride_(stride),
+          bytesPerPixel_(bytesPerPixel),
+          pixels_(pixels) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IWICBitmapSource)) {
+            *object = static_cast<IWICBitmapSource*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&refs_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&refs_));
+        if (remaining == 0u) delete this;
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSize(UINT* puiWidth, UINT* puiHeight) override {
+        if (!puiWidth || !puiHeight) return E_POINTER;
+        *puiWidth = width_;
+        *puiHeight = height_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPixelFormat(WICPixelFormatGUID* pPixelFormat) override {
+        if (!pPixelFormat) return E_POINTER;
+        *pPixelFormat = pixelFormat_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetResolution(double* pDpiX, double* pDpiY) override {
+        if (!pDpiX || !pDpiY) return E_POINTER;
+        *pDpiX = 96.0;
+        *pDpiY = 96.0;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE CopyPalette(IWICPalette*) override {
+        return WINCODEC_ERR_PALETTEUNAVAILABLE;
+    }
+
+    HRESULT STDMETHODCALLTYPE CopyPixels(
+        const WICRect* prc,
+        UINT cbStride,
+        UINT cbBufferSize,
+        BYTE* pbBuffer) override {
+        if (!pbBuffer) return E_INVALIDARG;
+        WICRect rect{0, 0, static_cast<INT>(width_), static_cast<INT>(height_)};
+        if (prc) rect = *prc;
+        if (rect.X < 0 || rect.Y < 0 || rect.Width < 0 || rect.Height < 0) return E_INVALIDARG;
+        if (rect.Width == 0 || rect.Height == 0) return S_OK;
+        const std::uint64_t xEnd = static_cast<std::uint64_t>(rect.X) + static_cast<std::uint64_t>(rect.Width);
+        const std::uint64_t yEnd = static_cast<std::uint64_t>(rect.Y) + static_cast<std::uint64_t>(rect.Height);
+        if (xEnd > width_ || yEnd > height_) return E_INVALIDARG;
+        const std::uint64_t rowCopyBytes64 =
+            static_cast<std::uint64_t>(rect.Width) * static_cast<std::uint64_t>(bytesPerPixel_);
+        if (rowCopyBytes64 > cbStride) return E_INVALIDARG;
+        const std::uint64_t requiredBytes64 =
+            static_cast<std::uint64_t>(rect.Height - 1) * static_cast<std::uint64_t>(cbStride) +
+            rowCopyBytes64;
+        if (requiredBytes64 > cbBufferSize) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+
+        const std::size_t rowCopyBytes = static_cast<std::size_t>(rowCopyBytes64);
+        const std::size_t xOffset = static_cast<std::size_t>(rect.X) * static_cast<std::size_t>(bytesPerPixel_);
+        if (rect.X == 0 && static_cast<UINT>(rect.Width) == width_ && cbStride == stride_) {
+            const BYTE* src = pixels_ + static_cast<std::size_t>(rect.Y) * static_cast<std::size_t>(stride_);
+            std::memcpy(pbBuffer, src, static_cast<std::size_t>(rect.Height) * static_cast<std::size_t>(stride_));
+            return S_OK;
+        }
+        for (INT y = 0; y < rect.Height; ++y) {
+            const BYTE* src = pixels_ +
+                static_cast<std::size_t>(rect.Y + y) * static_cast<std::size_t>(stride_) + xOffset;
+            BYTE* dst = pbBuffer + static_cast<std::size_t>(y) * static_cast<std::size_t>(cbStride);
+            std::memcpy(dst, src, rowCopyBytes);
+        }
+        return S_OK;
+    }
+
+private:
+    ~ReadOnlyMemoryBitmapSource() = default;
+
+    volatile LONG refs_ = 1;
+    UINT width_ = 0u;
+    UINT height_ = 0u;
+    WICPixelFormatGUID pixelFormat_{};
+    UINT stride_ = 0u;
+    UINT bytesPerPixel_ = 0u;
+    const BYTE* pixels_ = nullptr;
+};
+
+}  // namespace
+
+HRESULT CreateReadOnlyMemoryBitmapSource(
+    UINT width,
+    UINT height,
+    const WICPixelFormatGUID& pixelFormat,
+    UINT stride,
+    UINT bufferSize,
+    const BYTE* pixels,
+    IWICBitmapSource** output) noexcept {
+    if (!output) return E_POINTER;
+    *output = nullptr;
+    if (width == 0u || height == 0u || !pixels) return E_INVALIDARG;
+    const UINT bpp = BytesPerPixelForWicFormat(pixelFormat);
+    if (bpp == 0u) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    const std::uint64_t minStride = static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(bpp);
+    if (stride < minStride) return E_INVALIDARG;
+    const std::uint64_t requiredBytes =
+        static_cast<std::uint64_t>(height - 1u) * static_cast<std::uint64_t>(stride) + minStride;
+    if (requiredBytes > bufferSize) return E_INVALIDARG;
+    auto* source = new (std::nothrow) ReadOnlyMemoryBitmapSource(
+        width, height, pixelFormat, stride, bpp, pixels);
+    if (!source) return E_OUTOFMEMORY;
+    *output = source;
+    return S_OK;
 }
 
 HRESULT CopyPixelsToVector(

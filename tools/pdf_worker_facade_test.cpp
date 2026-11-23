@@ -1211,6 +1211,104 @@ bool TestPdfFallbackWaitingCancellation(const std::filesystem::path& path) {
     }
     return passed;
 }
+bool TestPdfWorkerCrashFailClosedAndUnavailableFallback(const std::filesystem::path& path) {
+    using fasticc::ipc::pdfworker::PdfWorkerClient;
+    PdfWorkerClient::Shared().Shutdown();
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironment worker(L"QIEWER_PDF_WORKER", nullptr);
+    if (!controlled.ok() || !worker.ok()) return false;
+
+    // 1. Worker crash during Open must fail closed and never fall back in-process.
+    {
+        ScopedEnvironment crashOpen(L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", L"open");
+        if (!crashOpen.ok()) return false;
+        std::wstring error;
+        auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+        if (session || error.empty()) return false;
+        if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return false;
+    }
+
+    // 2. Worker crash during RenderPreview must fail closed and allow later recovery.
+    {
+        PdfWorkerClient::Shared().Shutdown();
+        std::wstring error;
+        std::shared_ptr<fasticc::PdfDocumentSession> session;
+        {
+            ScopedEnvironment crashRender(L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", L"render");
+            if (!crashRender.ok()) return false;
+            session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+            if (!session || session->PageCount() == 0u) return false;
+            std::shared_ptr<fasticc::DecodedImage> image;
+            std::wstring renderError;
+            if (session->RenderPreview(0u, 192u, image, renderError, nullptr, true) || image) {
+                return false;
+            }
+            if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return false;
+        }
+        // After the poison condition clears, the same session can still recover on
+        // a freshly relaunched worker without having fallen back in-process.
+        std::shared_ptr<fasticc::DecodedImage> recoveredImage;
+        if (!session->RenderPreview(0u, 192u, recoveredImage, error, nullptr, true) || !recoveredImage) {
+            return false;
+        }
+        if (PdfWorkerClient::Shared().WorkerProcessIdForTest() == 0u) return false;
+    }
+
+    // 2b. Worker crash during PageDescriptor must fail closed.
+    {
+        PdfWorkerClient::Shared().Shutdown();
+        ScopedEnvironment crashDesc(L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", L"descriptor");
+        if (!crashDesc.ok()) return false;
+        std::wstring error;
+        auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+        if (!session || session->PageCount() == 0u) return false;
+        fasticc::PdfPageDescriptor descriptor{};
+        std::wstring descError;
+        if (session->PageDescriptor(0u, descriptor, descError, nullptr, true)) {
+            return false;
+        }
+        if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return false;
+    }
+
+    // 3. Worker crash during text extraction/search/hasText must fail closed.
+    {
+        PdfWorkerClient::Shared().Shutdown();
+        ScopedEnvironment crashText(L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", L"text");
+        if (!crashText.ok()) return false;
+        std::wstring error;
+        std::vector<std::wstring> pages;
+        if (fasticc::ExtractPdfTextPages(path.wstring(), pages, error, nullptr)) return false;
+        fasticc::PdfTextSearchReport report{};
+        if (fasticc::SearchPdfTextLayer(path.wstring(), L"Page", report, error, nullptr)) return false;
+        if (fasticc::CheckPdfHasTextLayer(path.wstring(), nullptr)) return false;
+    }
+
+    // 4. Missing worker executable before launch must still fall back in-process.
+    {
+        PdfWorkerClient::Shared().Shutdown();
+        ScopedEnvironment forceMissing(L"QIEWER_PDF_TEST_FORCE_WORKER_MISSING", L"1");
+        if (!forceMissing.ok()) return false;
+        std::wstring error;
+        auto fallbackSession = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+        if (!fallbackSession || fallbackSession->PageCount() == 0u) return false;
+        std::shared_ptr<fasticc::DecodedImage> fallbackImage;
+        if (!fallbackSession->RenderPreview(0u, 192u, fallbackImage, error, nullptr, true) ||
+            !fallbackImage) {
+            return false;
+        }
+        std::vector<std::wstring> fallbackPages;
+        if (!fasticc::ExtractPdfTextPages(path.wstring(), fallbackPages, error, nullptr) ||
+            fallbackPages.empty()) {
+            return false;
+        }
+        if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return false;
+    }
+
+    PdfWorkerClient::Shared().Shutdown();
+    std::wcout << L"PASS: PDF worker crash fails closed (no in-process poison fallback); missing worker falls back in-process\n";
+    return true;
+}
+
 }
 bool TestRealPdfPngExport(const std::filesystem::path& path, const std::filesystem::path& artifacts) {
     const auto run = artifacts / (L"real-export-" + std::to_wstring(GetCurrentProcessId()) +
@@ -1319,6 +1417,8 @@ int wmain(int argc, wchar_t** argv) {
         return Fail(L"PDF unadopted resource cancellation failed");
     if (!TestPdfFallbackWaitingCancellation(navigation))
         return Fail(L"PDF fallback waiting cancellation failed");
+    if (!TestPdfWorkerCrashFailClosedAndUnavailableFallback(fixture))
+        return Fail(L"PDF worker crash fail-closed / unavailable fallback failed");
     const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";
     if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||

@@ -1,4 +1,5 @@
 #include "scaled_raster_decode.h"
+#include "../wic_image_decode.h"
 
 #include <webp/decode.h>
 
@@ -307,19 +308,19 @@ HRESULT CreateWebpScaledSource(
     }
     if (IsCancelled(shouldCancel)) return CancelledResult();
 
-    IWICBitmap* bitmap = nullptr;
-    hr = factory->CreateBitmapFromMemory(
+    // Transfer storage to caller-owned backingPixels first, then wrap with a
+    // zero-copy read-only IWICBitmapSource instead of duplicating the image.
+    backingPixels.swap(decodedPixels);
+    IWICBitmapSource* source = nullptr;
+    hr = CreateReadOnlyMemoryBitmapSource(
         targetWidth, targetHeight, GUID_WICPixelFormat32bppPBGRA,
-        static_cast<UINT>(stride), static_cast<UINT>(bytes), decodedPixels.data(), &bitmap);
-    if (FAILED(hr) || !bitmap) {
-        ReleaseCom(bitmap);
+        static_cast<UINT>(stride), static_cast<UINT>(bytes), backingPixels.data(), &source);
+    if (FAILED(hr) || !source) {
+        ReleaseCom(source);
+        backingPixels.clear();
         return S_FALSE;
     }
-
-    // Transfer the storage only after WIC has accepted the source. The output
-    // bitmap is backed by this exact vector, whose lifetime is owned by caller.
-    backingPixels.swap(decodedPixels);
-    *output = bitmap;
+    *output = source;
     return S_OK;
 }
 

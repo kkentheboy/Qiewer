@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -343,7 +344,7 @@ public:
             return {nullptr, true};
         }
         if (!allowSequenceProxy && found->second->sequenceProxy) return {};
-        cacheLastUse_[path] = ++cacheUseCounter_;
+        TouchCpuPathLocked(path);
         return {found->second, false};
     }
 
@@ -386,7 +387,7 @@ public:
         consider(cpuCache_);
         const auto selected = playable ? playable : partial;
         if (!selected) return {};
-        cacheLastUse_[path] = ++cacheUseCounter_;
+        TouchCpuPathLocked(path);
         return {selected, identityFound->second};
     }
 
@@ -481,7 +482,7 @@ private:
             if (residentPlayableAnimation && incomingAnimation && !incomingPlayableAnimation) {
                 // A late FirstFrameOnly result may be larger, but it is still
                 // incomplete and must not downgrade a playable animation.
-                cacheLastUse_[path] = ++cacheUseCounter_;
+                TouchCpuPathLocked(path);
                 if (makeCurrent) currentCachePath_ = path;
                 return true;
             }
@@ -501,7 +502,7 @@ private:
                         image->width, image->height, image->maximumDecodedEdge)) {
                 // A late lower/equal proxy from an older queue demand must not
                 // overwrite the upgrade retained in the proxy slot.
-                cacheLastUse_[path] = ++cacheUseCounter_;
+                TouchCpuPathLocked(path);
                 if (makeCurrent) currentCachePath_ = path;
                 return true;
             }
@@ -517,7 +518,7 @@ private:
                 (resident->second->width > image->width || resident->second->height > image->height ||
                  (resident->second->maximumDecodedEdge > image->maximumDecodedEdge && image->maximumDecodedEdge != 0u))) {
                 // A late FastView or smaller proxy must not downgrade a resident Viewport Ready slot.
-                cacheLastUse_[path] = ++cacheUseCounter_;
+                TouchCpuPathLocked(path);
                 if (makeCurrent) currentCachePath_ = path;
                 return true;
             }
@@ -534,34 +535,30 @@ private:
                   image->maximumDecodedEdge != 0u))) {
                 // A late smaller RAW preview must not replace a larger
                 // same-source payload whose authority is still bound to it.
-                cacheLastUse_[path] = ++cacheUseCounter_;
+                TouchCpuPathLocked(path);
                 if (makeCurrent) currentCachePath_ = path;
                 return true;
             }
             // Retain the proxy even if a full-size version was cached: it's a
             // fast-browse/pressure fallback and must not be overwritten by Full.
-            cpuProxyCache_[path] = image;
+            SetCpuSlotLocked(cpuProxyCache_, path, image);
             if (existing == cpuCache_.end() || !existing->second ||
                 (incomingPlayableReplacesPartial && existing->second->animationSource &&
                  !existing->second->IsAnimated()) ||
                 ((existing->second->displayProxy || existing->second->sequenceProxy) &&
                  (existing->second->width <= image->width && existing->second->height <= image->height))) {
-                cpuCache_[path] = image;
+                SetCpuSlotLocked(cpuCache_, path, image);
             }
         } else {
             // Preserve an already-decoded proxy alongside Native instead of making
             // the two quality levels compete for the same slot.
             if (existing != cpuCache_.end() && existing->second &&
                 (existing->second->displayProxy || existing->second->sequenceProxy)) {
-                cpuProxyCache_[path] = existing->second;
+                SetCpuSlotLocked(cpuProxyCache_, path, existing->second);
             }
-            cpuCache_[path] = image;
+            SetCpuSlotLocked(cpuCache_, path, image);
         }
 
-        // A payload may be retained by both quality maps or by more than one
-        // logical alias.  Recompute the owner total by payload address so the
-        // same shared allocation is counted once within this cache owner.
-        cacheBytes_ = CalculateCpuBytesLocked();
         if (identity.valid) cacheIdentity_[path] = identity;
         else cacheIdentity_.erase(path);
         // Authority belongs to the actual RAW preview payload, not to the path
@@ -578,7 +575,7 @@ private:
             // a RAW authority attached to that path for a later lookup.
             rawPreviewAuthority_.erase(path);
         }
-        cacheLastUse_[path] = ++cacheUseCounter_;
+        TouchCpuPathLocked(path);
         if (makeCurrent) currentCachePath_ = path;
         return true;
     }
@@ -600,149 +597,82 @@ public:
         };
 
         // 1. Native eviction/downgrade: First drop Native while retaining the bounded proxy
-        // whenever one exists. This is the central two-level cache invariant.
-        while (cacheBytes_ > byteLimit) {
-            auto chooseNative = [&](bool allowProtected, bool oversizeOnly) {
-                auto selected = cpuCache_.end();
-                std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
-                std::size_t selectedBytes = 0u;
-                const std::size_t oversizeThreshold = byteLimit == 0u
-                    ? 0u : std::max<std::size_t>(1u, byteLimit / 4u);
-                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (!iterator->second || iterator->second->displayProxy || iterator->second->sequenceProxy) continue;
-                    if (isCurrentOrActive(iterator->first)) continue;
-                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
-                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
-                    if ((isNeighbour || isProtected) && !allowProtected) continue;
-                    const std::size_t bytes = ImageByteSize(iterator->second);
-                    if (oversizeOnly && bytes <= oversizeThreshold) continue;
-                    const auto use = cacheLastUse_.find(iterator->first);
-                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
-                    if (selected == cpuCache_.end() || useValue < selectedUse ||
-                        (useValue == selectedUse && bytes > selectedBytes)) {
-                        selected = iterator;
-                        selectedUse = useValue;
-                        selectedBytes = bytes;
+        // whenever one exists. Single-pass bucketed walk over lruOrder_ (oldest -> newest)
+        // preserves exact tier + LRU ordering with O(1) incremental byte updates.
+        if (cacheBytes_ > byteLimit) {
+            const std::size_t oversizeThreshold = byteLimit == 0u
+                ? 0u : std::max<std::size_t>(1u, byteLimit / 4u);
+            std::vector<LogicalPathKey> nativeBuckets[4];
+            for (const auto& path : lruOrder_) {
+                if (isCurrentOrActive(path)) continue;
+                const auto it = cpuCache_.find(path);
+                if (it == cpuCache_.end() || !it->second ||
+                    it->second->displayProxy || it->second->sequenceProxy) continue;
+                const bool isNeighbour = neighbourCachePaths_.find(path) != neighbourCachePaths_.end();
+                const bool isProtected = protectedCachePaths_.find(path) != protectedCachePaths_.end();
+                const bool isOversize = ImageByteSize(it->second) > oversizeThreshold;
+                const int bucketIndex = ((isNeighbour || isProtected) ? 2 : 0) + (isOversize ? 0 : 1);
+                nativeBuckets[bucketIndex].push_back(path);
+            }
+            for (int b = 0; b < 4 && cacheBytes_ > byteLimit; ++b) {
+                for (const auto& path : nativeBuckets[b]) {
+                    if (cacheBytes_ <= byteLimit) break;
+                    const auto native = cpuCache_.find(path);
+                    if (native == cpuCache_.end() || !native->second ||
+                        native->second->displayProxy || native->second->sequenceProxy) continue;
+                    if (diagEvicted) diagEvicted->push_back(L"native:" + path.DisplayPath());
+                    const auto proxy = cpuProxyCache_.find(path);
+                    if (proxy != cpuProxyCache_.end() && proxy->second) {
+                        SetCpuSlotLocked(cpuCache_, path, proxy->second);
+                    } else {
+                        EraseCpuSlotLocked(cpuCache_, path);
+                        cacheIdentity_.erase(path);
+                        cacheLastUse_.erase(path);
+                        RemoveLruPathLocked(path);
+                        rawPreviewAuthority_.erase(path);
                     }
                 }
-                return selected;
-            };
-
-            auto native = chooseNative(false, true);
-            if (native == cpuCache_.end()) native = chooseNative(false, false);
-            if (native == cpuCache_.end()) native = chooseNative(true, true);
-            if (native == cpuCache_.end()) native = chooseNative(true, false);
-            if (native == cpuCache_.end()) break;
-
-            const LogicalPathKey path = native->first;
-            if (diagEvicted) diagEvicted->push_back(L"native:" + path.DisplayPath());
-            const auto proxy = cpuProxyCache_.find(path);
-            if (proxy != cpuProxyCache_.end() && proxy->second) {
-                native->second = proxy->second;
-            } else {
-                cpuCache_.erase(native);
-                cacheIdentity_.erase(path);
-                cacheLastUse_.erase(path);
-                rawPreviewAuthority_.erase(path);
             }
-            cacheBytes_ = CalculateCpuBytesLocked();
         }
 
-        // 2. Whole-path/proxy eviction when bytes still exceed limit (fixes the all-proxy break gap).
+        // 2. Whole-path/proxy eviction when bytes still exceed limit.
         // Eviction order:
-        //   Tier 1: Unprotected, non-neighbour entries (ordinary LRU).
-        //   Tier 2: Protected distant/warm-window prefetch outside the current hot ring.
-        //   Tier 3: Non-current hot-ring neighbour (current policy: N+/-1 and N+/-2) Viewport Ready entries after
-        //           lower-value entries are exhausted.  Soft pressure may
-        //           release them under residual overage; Hard uses the same
-        //           ordering without treating neighbours as a floor.
+        //   Tier 0: Unprotected, non-neighbour entries (ordinary LRU).
+        //   Tier 1: Protected distant/warm-window prefetch outside the current hot ring.
+        //   Tier 2: Non-current hot-ring neighbour (current policy: N+/-1 and N+/-2).
         // Current presentation and current proxy floor are strictly immune.
-        // Both pressure modes use the same safe tier ordering here.  The
-        // caller still communicates whether reclaim was requested as Soft or
-        // Hard, while neither mode may bypass current/active floors.
         (void)pressureMode;
-        while (cacheBytes_ > byteLimit) {
-            auto chooseEntryToEvict = [&]() {
-                // Tier 1: Unprotected, non-neighbour
-                auto bestCandidate = cpuCache_.end();
-                std::uint64_t bestUse = (std::numeric_limits<std::uint64_t>::max)();
-                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (isCurrentOrActive(iterator->first)) continue;
-                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
-                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
-                    if (isNeighbour || isProtected) continue;
-                    const auto use = cacheLastUse_.find(iterator->first);
-                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
-                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
-                        bestCandidate = iterator;
-                        bestUse = useValue;
-                    }
-                }
-                if (bestCandidate != cpuCache_.end()) return bestCandidate;
-
-                // Tier 2: Protected distant/warm-window prefetch outside the hot ring
-                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (isCurrentOrActive(iterator->first)) continue;
-                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
-                    if (isNeighbour) continue;
-                    const auto use = cacheLastUse_.find(iterator->first);
-                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
-                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
-                        bestCandidate = iterator;
-                        bestUse = useValue;
-                    }
-                }
-                if (bestCandidate != cpuCache_.end()) return bestCandidate;
-
-                // Tier 3: Hot-ring neighbour Viewport Ready after lower-value
-                // entries.  Neighbours are a priority, not a permanent pin.
-                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (isCurrentOrActive(iterator->first)) continue;
-                    const auto use = cacheLastUse_.find(iterator->first);
-                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
-                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
-                        bestCandidate = iterator;
-                        bestUse = useValue;
-                    }
-                }
-                return bestCandidate;
-            };
-
-            auto candidate = chooseEntryToEvict();
-            if (candidate == cpuCache_.end()) {
-                // Only current presentation or immutable floor remains; stop and report residual overage.
-                break;
+        if (cacheBytes_ > byteLimit || cpuCache_.size() > itemLimit) {
+            std::vector<LogicalPathKey> tierPaths[3];
+            for (const auto& path : lruOrder_) {
+                if (isCurrentOrActive(path)) continue;
+                if (cpuCache_.find(path) == cpuCache_.end()) continue;
+                const bool isNeighbour = neighbourCachePaths_.find(path) != neighbourCachePaths_.end();
+                const bool isProtected = protectedCachePaths_.find(path) != protectedCachePaths_.end();
+                const int tier = isNeighbour ? 2 : (isProtected ? 1 : 0);
+                tierPaths[tier].push_back(path);
             }
-            if (diagEvicted) diagEvicted->push_back(L"bytes:" + candidate->first.DisplayPath());
-            EraseCpuPathLocked(candidate->first);
-        }
+            std::size_t tierCursor[3]{0u, 0u, 0u};
 
-        // 3. Item count pressure (path-count limit)
-        while (cpuCache_.size() > itemLimit) {
-            auto choosePath = [&](bool allowProtected, bool allowNeighbours) {
-                auto selected = cpuCache_.end();
-                std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
-                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (isCurrentOrActive(iterator->first)) continue;
-                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
-                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
-                    if (isNeighbour && !allowNeighbours) continue;
-                    if (isProtected && !allowProtected) continue;
-                    const auto use = cacheLastUse_.find(iterator->first);
-                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
-                    if (selected == cpuCache_.end() || useValue < selectedUse) {
-                        selected = iterator;
-                        selectedUse = useValue;
-                    }
+            // Byte-pressure eviction across tiers 0 -> 1 -> 2.
+            for (int t = 0; t < 3 && cacheBytes_ > byteLimit; ++t) {
+                while (cacheBytes_ > byteLimit && tierCursor[t] < tierPaths[t].size()) {
+                    const auto& path = tierPaths[t][tierCursor[t]++];
+                    if (cpuCache_.find(path) == cpuCache_.end()) continue;
+                    if (diagEvicted) diagEvicted->push_back(L"bytes:" + path.DisplayPath());
+                    EraseCpuPathLocked(path);
                 }
-                return selected;
-            };
-            auto selected = choosePath(false, false);
-            if (selected == cpuCache_.end()) selected = choosePath(true, false);
-            if (selected == cpuCache_.end()) selected = choosePath(true, true);
-            if (selected == cpuCache_.end()) break;
-            if (diagEvicted) diagEvicted->push_back(L"item:" + selected->first.DisplayPath());
-            EraseCpuPathLocked(selected->first);
+            }
+
+            // 3. Item count pressure across tiers 0 -> 1 -> 2.
+            for (int t = 0; t < 3 && cpuCache_.size() > itemLimit; ++t) {
+                while (cpuCache_.size() > itemLimit && tierCursor[t] < tierPaths[t].size()) {
+                    const auto& path = tierPaths[t][tierCursor[t]++];
+                    if (cpuCache_.find(path) == cpuCache_.end()) continue;
+                    if (diagEvicted) diagEvicted->push_back(L"item:" + path.DisplayPath());
+                    EraseCpuPathLocked(path);
+                }
+            }
         }
 
         TrimOutcome outcome;
@@ -956,12 +886,12 @@ public:
         }
         auto proxy = cpuProxyCache_.find(path);
         if (proxy != cpuProxyCache_.end() && proxy->second && proxy->second->displayProxy) {
-            cacheLastUse_[path] = ++cacheUseCounter_;
+            TouchCpuPathLocked(path);
             return {proxy->second, identityFound->second};
         }
         const auto found = cpuCache_.find(path);
         if (found == cpuCache_.end() || !found->second || !found->second->displayProxy) return {};
-        cacheLastUse_[path] = ++cacheUseCounter_;
+        TouchCpuPathLocked(path);
         return {found->second, identityFound->second};
     }
 
@@ -979,13 +909,13 @@ public:
             EraseCpuPathLocked(path);
             return {};
         }
-        cacheLastUse_[path] = ++cacheUseCounter_;
+        TouchCpuPathLocked(path);
         return {found->second, identityFound->second};
     }
 
     void RecalculateCpuBytes() {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        cacheBytes_ = CalculateCpuBytesLocked();
+        RebuildPayloadAccountingLocked();
     }
     std::size_t CpuNativeCountSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -1176,6 +1106,9 @@ public:
         cpuProxyCache_.clear();
         cacheIdentity_.clear();
         cacheLastUse_.clear();
+        lruOrder_.clear();
+        lruIndex_.clear();
+        payloadAccounting_.clear();
         rawPreviewAuthority_.clear();
         cacheBytes_ = 0u;
         activePresentationPath_.clear();
@@ -1908,11 +1841,7 @@ public:
     bool OwnsCpuPayload(const DecodedImage* payload) const noexcept {
         if (!payload) return false;
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        const auto owns = [payload](const auto& item) {
-            return item.second && item.second.get() == payload;
-        };
-        return std::any_of(cpuCache_.begin(), cpuCache_.end(), owns) ||
-            std::any_of(cpuProxyCache_.begin(), cpuProxyCache_.end(), owns);
+        return payloadAccounting_.find(payload) != payloadAccounting_.end();
     }
     std::atomic<bool>& SequenceBudgetMode() noexcept { return sequenceBudgetMode_; }
     const std::atomic<bool>& SequenceBudgetMode() const noexcept { return sequenceBudgetMode_; }
@@ -1950,30 +1879,96 @@ private:
         return found == pathInvalidationRevisions_.end() ? 0u : found->second;
     }
 
-    std::size_t CalculateCpuBytesLocked() const {
-        std::unordered_set<const DecodedImage*> seen;
-        std::size_t total = 0u;
-        const auto add = [&](const std::shared_ptr<DecodedImage>& image) {
-            if (image && seen.insert(image.get()).second) total += ImageByteSize(image);
-        };
-        for (const auto& item : cpuCache_) add(item.second);
-        for (const auto& item : cpuProxyCache_) add(item.second);
-        return total;
+    struct CpuPayloadAccounting {
+        std::uint32_t refCount = 0u;
+        std::size_t bytes = 0u;
+    };
+
+    void AccountPayloadInsertLocked(const std::shared_ptr<DecodedImage>& image) {
+        if (!image) return;
+        auto& entry = payloadAccounting_[image.get()];
+        if (entry.refCount == 0u) {
+            entry.bytes = ImageByteSize(image);
+            cacheBytes_ += entry.bytes;
+        }
+        ++entry.refCount;
+    }
+
+    void AccountPayloadRemoveLocked(const std::shared_ptr<DecodedImage>& image) {
+        if (!image) return;
+        const auto found = payloadAccounting_.find(image.get());
+        if (found == payloadAccounting_.end()) return;
+        if (found->second.refCount <= 1u) {
+            cacheBytes_ = cacheBytes_ >= found->second.bytes ? (cacheBytes_ - found->second.bytes) : 0u;
+            payloadAccounting_.erase(found);
+        } else {
+            --found->second.refCount;
+        }
+    }
+
+    void SetCpuSlotLocked(
+        std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>>& map,
+        const LogicalPathKey& path,
+        const std::shared_ptr<DecodedImage>& image) {
+        AccountPayloadInsertLocked(image);
+        auto& slot = map[path];
+        std::shared_ptr<DecodedImage> previous = std::move(slot);
+        slot = image;
+        AccountPayloadRemoveLocked(previous);
+    }
+
+    void EraseCpuSlotLocked(
+        std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>>& map,
+        const LogicalPathKey& path) {
+        const auto found = map.find(path);
+        if (found == map.end()) return;
+        std::shared_ptr<DecodedImage> previous = std::move(found->second);
+        map.erase(found);
+        AccountPayloadRemoveLocked(previous);
+    }
+
+    void TouchCpuPathLocked(const LogicalPathKey& path) {
+        cacheLastUse_[path] = ++cacheUseCounter_;
+        const auto it = lruIndex_.find(path);
+        if (it != lruIndex_.end()) {
+            lruOrder_.splice(lruOrder_.end(), lruOrder_, it->second);
+        } else {
+            lruOrder_.push_back(path);
+            lruIndex_[path] = std::prev(lruOrder_.end());
+        }
+    }
+
+    void RemoveLruPathLocked(const LogicalPathKey& path) {
+        const auto it = lruIndex_.find(path);
+        if (it != lruIndex_.end()) {
+            lruOrder_.erase(it->second);
+            lruIndex_.erase(it);
+        }
+    }
+
+    void RebuildPayloadAccountingLocked() {
+        payloadAccounting_.clear();
+        cacheBytes_ = 0u;
+        for (const auto& item : cpuCache_) AccountPayloadInsertLocked(item.second);
+        for (const auto& item : cpuProxyCache_) AccountPayloadInsertLocked(item.second);
     }
 
     void EraseCpuPathLocked(const LogicalPathKey& path) {
-        cpuProxyCache_.erase(path);
+        EraseCpuSlotLocked(cpuProxyCache_, path);
         cacheIdentity_.erase(path);
         cacheLastUse_.erase(path);
+        RemoveLruPathLocked(path);
         rawPreviewAuthority_.erase(path);
-        cpuCache_.erase(path);
-        cacheBytes_ = CalculateCpuBytesLocked();
+        EraseCpuSlotLocked(cpuCache_, path);
     }
 
     std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuCache_;
     std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuProxyCache_;
     std::unordered_map<LogicalPathKey, FileIdentityRecord> cacheIdentity_;
     std::unordered_map<LogicalPathKey, std::uint64_t> cacheLastUse_;
+    std::list<LogicalPathKey> lruOrder_;
+    std::unordered_map<LogicalPathKey, std::list<LogicalPathKey>::iterator> lruIndex_;
+    std::unordered_map<const DecodedImage*, CpuPayloadAccounting> payloadAccounting_;
     std::unordered_map<LogicalPathKey, RawPreviewAuthoritySlot> rawPreviewAuthority_;
     std::uint64_t cacheUseCounter_ = 0u;
     std::size_t cacheBytes_ = 0u;

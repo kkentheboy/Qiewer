@@ -68,7 +68,12 @@ assert 'QueueAssociationOverlayRefresh' in ISS
 assert '--shell-overlay-refresh-current-view' in ISS
 assert 'QueueCurrentViewBadgeThumbnailRefresh' in ISS
 assert 'if (changed && refreshShell) RefreshExplorerAssociationOverlays();' in CPP
-assert '(void)fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(true);' in MAIN
+assert 'fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(' in MAIN
+assert 'const HWND possibleExplorerSource = CaptureExplorerStartupSource();' in MAIN
+wwinmain = MAIN[MAIN.index('int WINAPI wWinMain('):]
+assert wwinmain.index('IsRawWorkerInvocation(') < wwinmain.index('CaptureExplorerStartupSource()')
+assert wwinmain.index('--qiewer-png-worker') < wwinmain.index('CaptureExplorerStartupSource()')
+assert 'SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(' not in wwinmain
 assert "--thumbnail-takeover-all --no-shell-refresh" in ISS
 assert 'Stop-Process' not in CPP
 assert 'thumbcache_*.db' not in CPP

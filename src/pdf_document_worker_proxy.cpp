@@ -22,18 +22,22 @@ namespace {
 using fasticc::ipc::pdfworker::CallStatus;
 using fasticc::ipc::pdfworker::PdfWorkerClient;
 
+// Only fall back to the in-process backend when the worker is explicitly
+// disabled or unavailable before launch. A TransportFailed result after launch
+// (worker crash, timeout, broken pipe, or protocol corruption) fails closed so
+// a malformed/poison PDF cannot crash the main Qiewer.exe process.
 bool ShouldFallback(CallStatus status) noexcept {
-    return status == CallStatus::Disabled || status == CallStatus::TransportFailed;
+    return status == CallStatus::Disabled || status == CallStatus::WorkerUnavailable;
 }
 
-// An export has an external side effect.  Once its worker request has been
+// An export has an external side effect. Once its worker request has been
 // admitted, TransportFailed means that publication may have happened without
-// a response reaching the host.  Re-running the same output through the
+// a response reaching the host. Re-running the same output through the
 // in-process backend would create a second submission with no proof that the
-// first one did not commit.  Only a worker that was disabled before admission
-// is safe to route through the fallback backend.
+// first one did not commit. Only a worker that was disabled or unavailable
+// before admission is safe to route through the fallback backend.
 bool ShouldFallbackExport(CallStatus status) noexcept {
-    return status == CallStatus::Disabled;
+    return status == CallStatus::Disabled || status == CallStatus::WorkerUnavailable;
 }
 
 // The fallback opener is deliberately kept behind the same opt-in controlled
@@ -341,45 +345,25 @@ bool PdfDocumentSession::RenderPreviewBatch(
             pageIndices, maximumEdge, out, descriptors, error, probe);
     }
 
-    out.reserve(pageIndices.size());
-    if (descriptors) descriptors->reserve(pageIndices.size());
     const std::uint32_t totalPages = impl_->GetPageCount();
+    std::vector<std::uint32_t> validPages;
+    validPages.reserve(pageIndices.size());
     for (const auto pageIndex : pageIndices) {
-        if (probe()) {
-            error = L"已取消";
-            return false;
-        }
-        if (pageIndex >= totalPages) continue;
-        PdfPageDescriptor descriptor{};
-        const CallStatus descStatus = PdfWorkerClient::Shared().PageDescriptor(
-            impl_->path, pageIndex, descriptor, error, probe, 0u);
-        if (descStatus != CallStatus::Success) {
-            if (ShouldFallback(descStatus)) {
-                out.clear();
-                if (descriptors) descriptors->clear();
-                auto fallback = impl_->EnsureFallback(error, probe);
-                return fallback && fallback->RenderPreviewBatch(
-                    pageIndices, maximumEdge, out, descriptors, error, probe);
-            }
-            return false;
-        }
-        std::shared_ptr<DecodedImage> image;
-        const CallStatus renderStatus = PdfWorkerClient::Shared().RenderPreview(
-            impl_->path, pageIndex, maximumEdge, image, error, probe, 0u);
-        if (renderStatus != CallStatus::Success) {
-            if (ShouldFallback(renderStatus)) {
-                out.clear();
-                if (descriptors) descriptors->clear();
-                auto fallback = impl_->EnsureFallback(error, probe);
-                return fallback && fallback->RenderPreviewBatch(
-                    pageIndices, maximumEdge, out, descriptors, error, probe);
-            }
-            return false;
-        }
-        if (descriptors) descriptors->emplace_back(pageIndex, descriptor);
-        out.emplace_back(pageIndex, std::move(image));
+        if (pageIndex < totalPages) validPages.push_back(pageIndex);
     }
-    return true;
+    if (validPages.empty()) return true;
+
+    const CallStatus batchStatus = PdfWorkerClient::Shared().RenderPreviewBatch(
+        impl_->path, validPages, maximumEdge, out, descriptors, error, probe, 0u);
+    if (batchStatus == CallStatus::Success) return true;
+    if (ShouldFallback(batchStatus)) {
+        out.clear();
+        if (descriptors) descriptors->clear();
+        auto fallback = impl_->EnsureFallback(error, probe);
+        return fallback && fallback->RenderPreviewBatch(
+            pageIndices, maximumEdge, out, descriptors, error, probe);
+    }
+    return false;
 }
 
 // Atomic adapter

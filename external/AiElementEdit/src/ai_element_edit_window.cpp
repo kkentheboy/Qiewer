@@ -3151,7 +3151,7 @@ void BeginAiExitAnimation(WorkspaceState& s) {
     s.bottomPanelRect = RECT{};
     s.inspectorSplit = {};
     s.exitAnimationStartRect = currentRect;
-    s.exitAnimationStartedAt = GetTickCount64();
+    s.exitAnimationStartedAt = editorshell::MonotonicMillisecondsNow();
     s.exitAnimationActive = true;
     SetFocus(s.hwnd);
     SetTimer(s.hwnd, kTimerExitAnimation, 16, nullptr);
@@ -3480,7 +3480,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_SHOWWINDOW:
             if (wParam && !s->closing && !s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
-                s->entryAnimationStartedAt=GetTickCount64(); SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
+                s->entryAnimationStartedAt=editorshell::MonotonicMillisecondsNow(); SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
             }
             break;
         case WM_TIMER:
@@ -3489,7 +3489,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     KillTimer(hwnd, kTimerExitAnimation);
                     return 0;
                 }
-                if (GetTickCount64() - s->exitAnimationStartedAt >= editorshell::kEntryAnimationDurationMs) {
+                if (editorshell::MonotonicMillisecondsNow() - s->exitAnimationStartedAt >= editorshell::kEntryAnimationDurationMs) {
                     KillTimer(hwnd, kTimerExitAnimation);
                     s->exitAnimationActive = false;
                     DestroyWindow(hwnd);
@@ -3512,7 +3512,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             if (s->closing) return 0;
             if (wParam==kTimerEntryAnimation) {
-                if (GetTickCount64()-s->entryAnimationStartedAt>=editorshell::kEntryAnimationDurationMs)
+                if (editorshell::MonotonicMillisecondsNow()-s->entryAnimationStartedAt>=editorshell::kEntryAnimationDurationMs)
                     KillTimer(hwnd,kTimerEntryAnimation);
                 InvalidateCanvasOnly(*s); return 0;
             }
@@ -3938,7 +3938,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 s->canvasError = result->error.empty() ? L"AI 元素解析失败" : result->error;
                 SetStatus(*s, s->canvasError); UpdateButtons(*s);
                 if (!s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
-                s->entryAnimationStartedAt=GetTickCount64();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
+                s->entryAnimationStartedAt=editorshell::MonotonicMillisecondsNow();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
             }
             InvalidateRect(hwnd, nullptr, FALSE); return 0;
             }
@@ -4041,7 +4041,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 if (s->preview.Empty()) s->canvasError = result->error;
             }
             if (!s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
-                s->entryAnimationStartedAt=GetTickCount64();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
+                s->entryAnimationStartedAt=editorshell::MonotonicMillisecondsNow();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
             }
             InvalidateCanvasOnly(*s); return 0;
         }

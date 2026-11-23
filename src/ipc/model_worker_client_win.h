@@ -1,6 +1,8 @@
 #pragma once
 
+#include "isolated_process_launch.h"
 #include "model_worker_protocol.h"
+#include "overlapped_pipe_win.h"
 #include "shared_surface_win.h"
 
 #ifdef _WIN32
@@ -9,9 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -31,11 +35,27 @@ struct SurfaceReply final {
 
 class ModelWorkerClient final {
 public:
-    ModelWorkerClient() = default;
+    static constexpr DWORD kConnectTimeoutMs = 10000u;
+    static constexpr DWORD kControlTimeoutMs = 15000u;
+    static constexpr DWORD kLoadTimeoutMs = 60000u;
+
+    ModelWorkerClient()
+        : cancelEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
     ~ModelWorkerClient() { Shutdown(); }
 
     ModelWorkerClient(const ModelWorkerClient&) = delete;
     ModelWorkerClient& operator=(const ModelWorkerClient&) = delete;
+
+    static bool WorkerExecutableAvailable() noexcept {
+        const std::wstring workerPath = WorkerExecutablePath();
+        return !workerPath.empty() && GetFileAttributesW(workerPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    // Lock-free wake for any blocked overlapped pipe operation. Safe to call on
+    // the UI thread during navigation without contending for ioMutex_.
+    void CancelPendingIo() noexcept {
+        if (cancelEvent_) SetEvent(cancelEvent_.Get());
+    }
 
     bool LoadModel(
         const std::wstring& path,
@@ -44,9 +64,19 @@ public:
         std::uint32_t height,
         bool stageOnly,
         SurfaceReply* surface,
-        std::wstring& error) {
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
         std::lock_guard<std::mutex> lock(ioMutex_);
-        if (!EnsureWorkerLocked(error)) return false;
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: model request cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: model request cancelled.";
+            return false;
+        }
+        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
         LoadModelPayload payload{};
         payload.width = width;
         payload.height = height;
@@ -57,14 +87,16 @@ public:
             return false;
         }
         const RequestId requestId = NextRequestIdLocked();
-        if (!SendPathMessageLocked(MessageType::LoadModel, generation, payload, path, requestId, error)) {
+        if (!SendPathMessageLocked(
+                MessageType::LoadModel, generation, payload, path, requestId,
+                kControlTimeoutMs, shouldCancel, error)) {
             AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
         const ResponseOutcome outcome = stageOnly
-            ? ReadResultLocked(generation, requestId, error)
-            : ReadSurfaceLocked(generation, requestId, surface, error);
+            ? ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error)
+            : ReadSurfaceLocked(generation, requestId, surface, kLoadTimeoutMs, shouldCancel, error);
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -81,25 +113,34 @@ public:
         std::uint32_t width,
         std::uint32_t height,
         SurfaceReply& surface,
-        std::wstring& error) {
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
         std::lock_guard<std::mutex> lock(ioMutex_);
         if (width == 0u || height == 0u ||
             width > kMaxSurfaceEdge || height > kMaxSurfaceEdge) {
             error = L"3D worker: invalid resize dimensions.";
             return false;
         }
-        if (!EnsureWorkerLocked(error)) return false;
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: resize cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
         ResizePayload payload{};
         payload.width = width;
         payload.height = height;
         const RequestId requestId = NextRequestIdLocked();
-        if (!SendHeaderLocked(MessageType::Resize, generation, sizeof(payload), requestId, error) ||
-            !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
+        if (!SendHeaderLocked(
+                MessageType::Resize, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
             AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
-        const ResponseOutcome outcome = ReadSurfaceLocked(generation, requestId, &surface, error);
+        const ResponseOutcome outcome =
+            ReadSurfaceLocked(generation, requestId, &surface, kControlTimeoutMs, shouldCancel, error);
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -107,16 +148,28 @@ public:
         return outcome == ResponseOutcome::Success;
     }
 
-    bool ActivateStagedModel(std::uint64_t generation, SurfaceReply& surface, std::wstring& error) {
+    bool ActivateStagedModel(
+        std::uint64_t generation,
+        SurfaceReply& surface,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
         std::lock_guard<std::mutex> lock(ioMutex_);
-        if (!EnsureWorkerLocked(error)) return false;
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: activation cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
         const RequestId requestId = NextRequestIdLocked();
-        if (!SendHeaderLocked(MessageType::ActivateStagedModel, generation, 0u, requestId, error)) {
+        if (!SendHeaderLocked(
+                MessageType::ActivateStagedModel, generation, 0u, requestId,
+                kControlTimeoutMs, shouldCancel, error)) {
             AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
-        const ResponseOutcome outcome = ReadSurfaceLocked(generation, requestId, &surface, error);
+        const ResponseOutcome outcome =
+            ReadSurfaceLocked(generation, requestId, &surface, kLoadTimeoutMs, shouldCancel, error);
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -128,9 +181,15 @@ public:
         const std::wstring& path,
         std::uint64_t generation,
         bool explicitPath,
-        std::wstring& error) {
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
         std::lock_guard<std::mutex> lock(ioMutex_);
-        if (!EnsureWorkerLocked(error)) return false;
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: environment request cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
         EnvironmentPayload payload{};
         payload.pathChars = static_cast<std::uint32_t>(path.size());
         payload.explicitPath = explicitPath ? 1u : 0u;
@@ -139,12 +198,15 @@ public:
             return false;
         }
         const RequestId requestId = NextRequestIdLocked();
-        if (!SendPathMessageLocked(MessageType::Environment, generation, payload, path, requestId, error)) {
+        if (!SendPathMessageLocked(
+                MessageType::Environment, generation, payload, path, requestId,
+                kControlTimeoutMs, shouldCancel, error)) {
             AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
-        const ResponseOutcome outcome = ReadResultLocked(generation, requestId, error);
+        const ResponseOutcome outcome =
+            ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error);
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -157,14 +219,16 @@ public:
         std::unique_lock<std::mutex> lock(ioMutex_, std::try_to_lock);
         if (busy) *busy = !lock.owns_lock();
         if (!lock.owns_lock() || !WorkerAliveLocked()) return false;
+        ResetCancelEventLocked();
         ControlPayload payload{};
         payload.command = command;
         payload.x = x;
         payload.y = y;
         std::wstring ignored;
         const RequestId requestId = NextRequestIdLocked();
-        const bool ok = SendHeaderLocked(MessageType::Control, generation, sizeof(payload), requestId, ignored) &&
-                        WriteExact(commandWrite_.Get(), &payload, sizeof(payload), ignored);
+        const bool ok =
+            SendHeaderLocked(MessageType::Control, generation, sizeof(payload), requestId, 2000u, {}, ignored) &&
+            WriteExactLocked(&payload, sizeof(payload), 2000u, {}, ignored);
         if (!ok) ResetWorkerLocked();
         return ok;
     }
@@ -172,22 +236,49 @@ public:
     void ReleaseScene(std::uint64_t generation) noexcept {
         std::unique_lock<std::mutex> lock(ioMutex_, std::try_to_lock);
         if (!lock.owns_lock() || !WorkerAliveLocked()) return;
+        ResetCancelEventLocked();
         std::wstring ignored;
-        if (!SendHeaderLocked(MessageType::ReleaseScene, generation, 0u, NextRequestIdLocked(), ignored)) {
+        if (!SendHeaderLocked(MessageType::ReleaseScene, generation, 0u, NextRequestIdLocked(), 1000u, {}, ignored)) {
             ResetWorkerLocked();
         }
     }
 
+    // Non-blocking warm navigation cleanup: if the transport is idle, sends
+    // ReleaseScene to reclaim scene buffers while keeping D3D11/shaders warm.
+    // If an I/O is currently in flight, signals cancelEvent_ so the worker
+    // thread aborts in milliseconds without blocking the UI thread.
+    bool TryReleaseSceneWarmOrCancel(std::uint64_t generation) noexcept {
+        std::unique_lock<std::mutex> lock(ioMutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            CancelPendingIo();
+            return false;
+        }
+        if (!WorkerAliveLocked()) {
+            ResetWorkerLocked();
+            return true;
+        }
+        ResetCancelEventLocked();
+        std::wstring ignored;
+        if (!SendHeaderLocked(MessageType::ReleaseScene, generation, 0u, NextRequestIdLocked(), 500u, {}, ignored)) {
+            ResetWorkerLocked();
+            return false;
+        }
+        return true;
+    }
+
     void ResetForNavigation() noexcept {
+        CancelPendingIo();
         std::lock_guard<std::mutex> lock(ioMutex_);
         ResetWorkerLocked();
     }
 
     void Shutdown() noexcept {
+        CancelPendingIo();
         std::lock_guard<std::mutex> lock(ioMutex_);
         if (WorkerAliveLocked()) {
+            ResetCancelEventLocked();
             std::wstring ignored;
-            SendHeaderLocked(MessageType::Shutdown, 0u, 0u, NextRequestIdLocked(), ignored);
+            SendHeaderLocked(MessageType::Shutdown, 0u, 0u, NextRequestIdLocked(), 500u, {}, ignored);
         }
         ResetWorkerLocked();
     }
@@ -219,6 +310,10 @@ private:
         return outcome == ResponseOutcome::TransportFailure;
     }
 
+    void ResetCancelEventLocked() noexcept {
+        if (cancelEvent_) ResetEvent(cancelEvent_.Get());
+    }
+
     template <typename FixedPayload>
     bool SendPathMessageLocked(
         MessageType type,
@@ -226,6 +321,8 @@ private:
         const FixedPayload& payload,
         const std::wstring& path,
         RequestId requestId,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
         std::wstring& error) {
         const std::uint64_t pathBytes64 = static_cast<std::uint64_t>(path.size()) * sizeof(wchar_t);
         const std::uint64_t payloadBytes64 = sizeof(FixedPayload) + pathBytes64;
@@ -234,15 +331,21 @@ private:
             return false;
         }
         const auto payloadBytes = static_cast<std::uint32_t>(payloadBytes64);
-        if (!SendHeaderLocked(type, generation, payloadBytes, requestId, error)) return false;
-        if (!WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) return false;
-        return path.empty() || WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(pathBytes64), error);
+        if (!SendHeaderLocked(type, generation, payloadBytes, requestId, timeoutMs, shouldCancel, error)) return false;
+        if (!WriteExactLocked(&payload, sizeof(payload), timeoutMs, shouldCancel, error)) return false;
+        return path.empty() ||
+               WriteExactLocked(path.data(), static_cast<DWORD>(pathBytes64), timeoutMs, shouldCancel, error);
     }
 
-    bool EnsureWorkerLocked(std::wstring& error) {
-        if (WorkerAliveLocked()) return true;
+    bool EnsureWorkerLocked(std::wstring& error, const std::function<bool()>& shouldCancel = {}) {
+        if (WorkerAliveLocked() && pipe_) return true;
         ResetWorkerLocked();
-        return LaunchLocked(error);
+        if (shouldCancel && shouldCancel()) {
+            error = L"3D worker: launch cancelled.";
+            return false;
+        }
+        ResetCancelEventLocked();
+        return LaunchLocked(error, shouldCancel);
     }
 
     bool WorkerAliveLocked() const noexcept {
@@ -251,7 +354,7 @@ private:
 
     void AppendWorkerExitDiagnosticLocked(std::wstring& error) const noexcept {
         if (!process_) return;
-        if (WaitForSingleObject(process_.Get(), 250u) != WAIT_OBJECT_0) return;
+        if (WaitForSingleObject(process_.Get(), 100u) != WAIT_OBJECT_0) return;
         DWORD exitCode = STILL_ACTIVE;
         if (!GetExitCodeProcess(process_.Get(), &exitCode) || exitCode == STILL_ACTIVE) return;
         try {
@@ -272,111 +375,84 @@ private:
         return buffer;
     }
 
-    bool LaunchLocked(std::wstring& error) {
+    bool LaunchLocked(std::wstring& error, const std::function<bool()>& shouldCancel = {}) {
         const std::wstring workerPath = WorkerExecutablePath();
         if (workerPath.empty() || GetFileAttributesW(workerPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
             error = L"3D worker executable is missing.";
             return false;
         }
 
-        SECURITY_ATTRIBUTES security{};
-        security.nLength = sizeof(security);
-        security.bInheritHandle = TRUE;
-        HANDLE commandReadRaw = nullptr;
-        HANDLE commandWriteRaw = nullptr;
-        HANDLE responseReadRaw = nullptr;
-        HANDLE responseWriteRaw = nullptr;
-        if (!CreatePipe(&commandReadRaw, &commandWriteRaw, &security, 0u) ||
-            !CreatePipe(&responseReadRaw, &responseWriteRaw, &security, 0u)) {
-            if (commandReadRaw) CloseHandle(commandReadRaw);
-            if (commandWriteRaw) CloseHandle(commandWriteRaw);
-            if (responseReadRaw) CloseHandle(responseReadRaw);
-            if (responseWriteRaw) CloseHandle(responseWriteRaw);
-            error = L"3D worker: failed to create control pipes.";
-            return false;
-        }
-        UniqueWinHandle commandRead(commandReadRaw);
-        UniqueWinHandle commandWrite(commandWriteRaw);
-        UniqueWinHandle responseRead(responseReadRaw);
-        UniqueWinHandle responseWrite(responseWriteRaw);
-        SetHandleInformation(commandWrite.Get(), HANDLE_FLAG_INHERIT, 0u);
-        SetHandleInformation(responseRead.Get(), HANDLE_FLAG_INHERIT, 0u);
-
-        UniqueWinHandle parentProcess(OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, GetCurrentProcessId()));
-        if (!parentProcess || !SetHandleInformation(parentProcess.Get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
-            error = L"3D worker: failed to create parent handle.";
+        const std::wstring pipeName = fasticc::ipc::pipe::MakeUniquePipeName(L"model");
+        UniqueWinHandle serverPipe;
+        DWORD pipeErr = ERROR_SUCCESS;
+        if (!fasticc::ipc::pipe::CreateServerPipe(pipeName, serverPipe, 65536u, &pipeErr)) {
+            error = L"3D worker: failed to create overlapped named pipe (" + std::to_wstring(pipeErr) + L").";
             return false;
         }
 
-        SIZE_T attributeBytes = 0u;
-        InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attributeBytes);
-        if (attributeBytes == 0u) {
-            error = L"3D worker: failed to size process attributes.";
+        UniqueWinHandle connectEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        if (!connectEvent) {
+            error = L"3D worker: failed to create pipe connect event.";
             return false;
         }
-        std::vector<std::byte> attributeStorage(attributeBytes);
-        auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-        if (!InitializeProcThreadAttributeList(attributes, 1u, 0u, &attributeBytes)) {
-            error = L"3D worker: failed to initialize process attributes.";
-            return false;
-        }
-        struct AttributeGuard final {
-            LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
-            ~AttributeGuard() { if (value) DeleteProcThreadAttributeList(value); }
-        } attributeGuard{attributes};
-        HANDLE inherited[] = {commandRead.Get(), responseWrite.Get(), parentProcess.Get()};
-        if (!UpdateProcThreadAttribute(
-                attributes, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inherited, sizeof(inherited), nullptr, nullptr)) {
-            error = L"3D worker: failed to restrict inherited handles.";
+        OVERLAPPED connectOv{};
+        connectOv.hEvent = connectEvent.Get();
+        bool connectPending = false;
+        if (!fasticc::ipc::pipe::StartServerConnect(serverPipe.Get(), connectOv, connectPending, &pipeErr)) {
+            error = L"3D worker: ConnectNamedPipe failed (" + std::to_wstring(pipeErr) + L").";
             return false;
         }
 
-        std::wstring commandLine = L"\"" + workerPath + L"\" --qiewer-model-worker " +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(commandRead.Get())) + L" " +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(responseWrite.Get())) + L" " +
-            std::to_wstring(reinterpret_cast<std::uintptr_t>(parentProcess.Get()));
-        std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
-        mutableCommand.push_back(L'\0');
+        // Protocol v1.3: zero inherited handles and no parent PROCESS_DUP_HANDLE
+        // given to the untrusted 3D worker.
+        fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+        launchOptions.applicationPath = workerPath.c_str();
+        launchOptions.commandLine = L"\"" + workerPath + L"\" --qiewer-model-worker --pipe \"" + pipeName + L"\"";
+        launchOptions.inheritedHandles = nullptr;
+        launchOptions.inheritedHandleCount = 0u;
+        launchOptions.priorityClass = NORMAL_PRIORITY_CLASS;
+        launchOptions.enableEcoQos = false;
+        launchOptions.jobLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        launchOptions.activeProcessLimit = 1u;
+        launchOptions.processMemoryLimitBytes = fasticc::ipc::kModelWorkerMemoryLimitBytes;
+        launchOptions.requireJobObject = true;
 
-        STARTUPINFOEXW startup{};
-        startup.StartupInfo.cb = sizeof(startup);
-        startup.lpAttributeList = attributes;
-        PROCESS_INFORMATION processInfo{};
-        const BOOL created = CreateProcessW(
-            workerPath.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-            nullptr, nullptr, &startup.StartupInfo, &processInfo);
-        if (!created) {
-            error = L"3D worker: CreateProcess failed.";
+        fasticc::ipc::BoundedProcessHandles launched{};
+        DWORD launchError = ERROR_SUCCESS;
+        if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched, &launchError)) {
+            if (connectPending) fasticc::ipc::pipe::CancelAndDrainOverlapped(serverPipe.Get(), connectOv);
+            error = L"3D worker: CreateProcess/Job launch failed (" + std::to_wstring(launchError) + L").";
             return false;
         }
-        UniqueWinHandle process(processInfo.hProcess);
-        UniqueWinHandle thread(processInfo.hThread);
+        UniqueWinHandle process(launched.process);
+        UniqueWinHandle thread(launched.thread);
+        UniqueWinHandle job(launched.job);
 
-        UniqueWinHandle job(CreateJobObjectW(nullptr, nullptr));
-        if (!job) {
-            TerminateProcess(process.Get(), 0xE001u);
-            error = L"3D worker: failed to create crash-cleanup job.";
-            return false;
-        }
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-            !AssignProcessToJobObject(job.Get(), process.Get())) {
-            TerminateProcess(process.Get(), 0xE002u);
-            error = L"3D worker: failed to bind crash-cleanup job.";
-            return false;
+        if (connectPending) {
+            DWORD waitErr = ERROR_SUCCESS;
+            const auto status = fasticc::ipc::pipe::WaitServerConnect(
+                serverPipe.Get(), connectOv, kConnectTimeoutMs,
+                process.Get(), cancelEvent_.Get(), shouldCancel, &waitErr);
+            if (status != fasticc::ipc::pipe::IoStatus::Ok) {
+                job.Reset();
+                if (WaitForSingleObject(process.Get(), 300u) == WAIT_TIMEOUT) {
+                    TerminateProcess(process.Get(), 0xE004u);
+                    WaitForSingleObject(process.Get(), 500u);
+                }
+                error = status == fasticc::ipc::pipe::IoStatus::Cancelled
+                    ? L"3D worker: launch cancelled."
+                    : (status == fasticc::ipc::pipe::IoStatus::Timeout
+                        ? L"3D worker: pipe connect timed out."
+                        : L"3D worker: pipe connect failed (" + std::to_wstring(waitErr) + L").");
+                return false;
+            }
         }
 
-        commandRead.Reset();
-        responseWrite.Reset();
-        parentProcess.Reset();
-        commandWrite_ = std::move(commandWrite);
-        responseRead_ = std::move(responseRead);
+        pipe_ = std::move(serverPipe);
         process_ = std::move(process);
         job_ = std::move(job);
-        processId_ = processInfo.dwProcessId;
+        processId_ = launched.processId;
         return true;
     }
 
@@ -391,6 +467,8 @@ private:
         std::uint64_t generation,
         std::uint32_t payloadSize,
         RequestId requestId,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
         std::wstring& error) {
         fasticc::ipc::MessageHeader header{};
         header.version = kModelProtocolVersion;
@@ -398,7 +476,7 @@ private:
         header.payloadSize = payloadSize;
         header.requestId = requestId;
         header.generation = fasticc::GenerationTag(generation);
-        return WriteExact(commandWrite_.Get(), &header, sizeof(header), error);
+        return WriteExactLocked(&header, sizeof(header), timeoutMs, shouldCancel, error);
     }
 
     static bool IsKnownStatus(Status status) noexcept {
@@ -423,9 +501,11 @@ private:
     ResponseOutcome ReadResultLocked(
         std::uint64_t generation,
         RequestId requestId,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
         std::wstring& error) {
         fasticc::ipc::MessageHeader header{};
-        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) {
+        if (!ReadExactLocked(&header, sizeof(header), timeoutMs, shouldCancel, error)) {
             return ResponseOutcome::TransportFailure;
         }
         const auto headerError = model3d::ValidateHeader(header);
@@ -444,7 +524,7 @@ private:
             return ResponseOutcome::ProtocolFailure;
         }
         ResultPayload result{};
-        if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) {
+        if (!ReadExactLocked(&result, sizeof(result), timeoutMs, shouldCancel, error)) {
             return ResponseOutcome::TransportFailure;
         }
         const std::uint64_t messageBytes64 = static_cast<std::uint64_t>(result.messageChars) * sizeof(wchar_t);
@@ -455,7 +535,7 @@ private:
         }
         std::wstring message(result.messageChars, L'\0');
         if (!message.empty() &&
-            !ReadExact(responseRead_.Get(), message.data(), static_cast<DWORD>(messageBytes64), error)) {
+            !ReadExactLocked(message.data(), static_cast<DWORD>(messageBytes64), timeoutMs, shouldCancel, error)) {
             return ResponseOutcome::TransportFailure;
         }
         if ((type == MessageType::Error && result.status == Status::Ok) ||
@@ -470,36 +550,19 @@ private:
         return ResponseOutcome::Success;
     }
 
-    static bool IsValidTransferredHandle(HANDLE transferred) noexcept {
-        DWORD flags = 0u;
-#ifdef _MSC_VER
-        // Invalid local handles can raise STATUS_INVALID_HANDLE under Windows
-        // diagnostics/debugging instead of returning ERROR_INVALID_HANDLE.
-        // Convert only that status into the existing protocol rejection; never
-        // adopt/close an unvalidated numeric payload or hide other exceptions.
-        __try {
-            return GetHandleInformation(transferred, &flags) != FALSE;
-        } __except (GetExceptionCode() == 0xC0000008u
-                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            SetLastError(ERROR_INVALID_HANDLE);
-            return false;
-        }
-#else
-        return GetHandleInformation(transferred, &flags) != FALSE;
-#endif
-    }
-
     ResponseOutcome ReadSurfaceLocked(
         std::uint64_t generation,
         RequestId requestId,
         SurfaceReply* surface,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
         std::wstring& error) {
         if (!surface) {
             error = L"3D worker: missing surface receiver.";
             return ResponseOutcome::ProtocolFailure;
         }
         fasticc::ipc::MessageHeader header{};
-        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) {
+        if (!ReadExactLocked(&header, sizeof(header), timeoutMs, shouldCancel, error)) {
             return ResponseOutcome::TransportFailure;
         }
         const auto headerError = model3d::ValidateHeader(header);
@@ -514,7 +577,7 @@ private:
                 return ResponseOutcome::ProtocolFailure;
             }
             ResultPayload result{};
-            if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) {
+            if (!ReadExactLocked(&result, sizeof(result), timeoutMs, shouldCancel, error)) {
                 return ResponseOutcome::TransportFailure;
             }
             const std::uint32_t textBytes = header.payloadSize - static_cast<std::uint32_t>(sizeof(result));
@@ -525,7 +588,7 @@ private:
                 return ResponseOutcome::ProtocolFailure;
             }
             std::wstring message(textBytes / sizeof(wchar_t), L'\0');
-            if (textBytes && !ReadExact(responseRead_.Get(), message.data(), textBytes, error)) {
+            if (textBytes && !ReadExactLocked(message.data(), textBytes, timeoutMs, shouldCancel, error)) {
                 return ResponseOutcome::TransportFailure;
             }
             error = message.empty() ? L"3D worker surface request failed." : std::move(message);
@@ -536,7 +599,7 @@ private:
             return ResponseOutcome::ProtocolFailure;
         }
         SurfaceReadyPayload payload{};
-        if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), error)) {
+        if (!ReadExactLocked(&payload, sizeof(payload), timeoutMs, shouldCancel, error)) {
             return ResponseOutcome::TransportFailure;
         }
         const auto validation = ValidateSurfacePayload(payload, header.payloadSize);
@@ -544,13 +607,24 @@ private:
             error = L"3D worker: invalid shared-surface descriptor.";
             return ResponseOutcome::ProtocolFailure;
         }
-        HANDLE transferred = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(payload.lease.handleValue));
-        if (transferred == nullptr || transferred == INVALID_HANDLE_VALUE) {
-            error = L"3D worker: invalid transferred surface handle.";
+        HANDLE workerHandle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(payload.lease.handleValue));
+        if (workerHandle == nullptr || workerHandle == INVALID_HANDLE_VALUE || !process_) {
+            error = L"3D worker: invalid worker surface handle.";
             return ResponseOutcome::ProtocolFailure;
         }
-        if (!IsValidTransferredHandle(transferred)) {
-            error = L"3D worker: transferred surface handle is not valid in this client process.";
+        if ((cancelEvent_ && WaitForSingleObject(cancelEvent_.Get(), 0u) == WAIT_OBJECT_0) ||
+            (shouldCancel && shouldCancel())) {
+            error = L"3D worker: surface adoption cancelled.";
+            return ResponseOutcome::TransportFailure;
+        }
+        // Protocol v1.3 pull model: host pulls the validated DXGI shared handle
+        // from the worker process instead of granting the child PROCESS_DUP_HANDLE.
+        HANDLE localHandle = nullptr;
+        if (!DuplicateHandle(
+                process_.Get(), workerHandle, GetCurrentProcess(), &localHandle,
+                0u, FALSE, DUPLICATE_SAME_ACCESS) || !localHandle) {
+            error = L"3D worker: failed to pull shared surface handle from worker (" +
+                    std::to_wstring(GetLastError()) + L").";
             return ResponseOutcome::ProtocolFailure;
         }
         surface->surface = payload.surface;
@@ -559,59 +633,81 @@ private:
         surface->quadCount = payload.quadCount;
         surface->ngonCount = payload.ngonCount;
         surface->sourceBytes = payload.sourceBytes;
-        surface->transferredHandle.Reset(transferred);
+        surface->transferredHandle.Reset(localHandle);
         return ResponseOutcome::Success;
     }
 
-    static bool WriteExact(HANDLE handle, const void* data, DWORD bytes, std::wstring& error) noexcept {
-        const auto* cursor = static_cast<const std::byte*>(data);
-        DWORD remaining = bytes;
-        while (remaining != 0u) {
-            DWORD written = 0u;
-            if (!WriteFile(handle, cursor, remaining, &written, nullptr) || written == 0u) {
-                const DWORD code = GetLastError();
-                error = L"3D worker pipe write failed (" + std::to_wstring(code) + L").";
-                return false;
-            }
-            cursor += written;
-            remaining -= written;
+    bool WriteExactLocked(
+        const void* data,
+        DWORD bytes,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
+        std::wstring& error) noexcept {
+        if (!pipe_) {
+            error = L"3D worker pipe is closed.";
+            return false;
         }
-        return true;
+        DWORD code = ERROR_SUCCESS;
+        const auto status = fasticc::ipc::pipe::WriteExactOverlapped(
+            pipe_.Get(), data, bytes, timeoutMs,
+            process_.Get(), cancelEvent_.Get(), shouldCancel, &code);
+        if (status == fasticc::ipc::pipe::IoStatus::Ok) return true;
+        if (status == fasticc::ipc::pipe::IoStatus::Cancelled) {
+            error = L"3D worker pipe write cancelled.";
+        } else if (status == fasticc::ipc::pipe::IoStatus::Timeout) {
+            error = L"3D worker pipe write timed out.";
+        } else if (status == fasticc::ipc::pipe::IoStatus::PeerExited) {
+            error = L"3D worker exited during pipe write.";
+        } else {
+            error = L"3D worker pipe write failed (" + std::to_wstring(code) + L").";
+        }
+        return false;
     }
 
-    static bool ReadExact(HANDLE handle, void* data, DWORD bytes, std::wstring& error) noexcept {
-        auto* cursor = static_cast<std::byte*>(data);
-        DWORD remaining = bytes;
-        while (remaining != 0u) {
-            DWORD read = 0u;
-            if (!ReadFile(handle, cursor, remaining, &read, nullptr) || read == 0u) {
-                const DWORD code = GetLastError();
-                error = L"3D worker pipe read failed (" + std::to_wstring(code) + L").";
-                return false;
-            }
-            cursor += read;
-            remaining -= read;
+    bool ReadExactLocked(
+        void* data,
+        DWORD bytes,
+        DWORD timeoutMs,
+        const std::function<bool()>& shouldCancel,
+        std::wstring& error) noexcept {
+        if (!pipe_) {
+            error = L"3D worker pipe is closed.";
+            return false;
         }
-        return true;
+        DWORD code = ERROR_SUCCESS;
+        const auto status = fasticc::ipc::pipe::ReadExactOverlapped(
+            pipe_.Get(), data, bytes, timeoutMs,
+            process_.Get(), cancelEvent_.Get(), shouldCancel, &code);
+        if (status == fasticc::ipc::pipe::IoStatus::Ok) return true;
+        if (status == fasticc::ipc::pipe::IoStatus::Cancelled) {
+            error = L"3D worker pipe read cancelled.";
+        } else if (status == fasticc::ipc::pipe::IoStatus::Timeout) {
+            error = L"3D worker pipe read timed out.";
+        } else if (status == fasticc::ipc::pipe::IoStatus::PeerExited) {
+            error = L"3D worker exited during pipe read.";
+        } else {
+            error = L"3D worker pipe read failed (" + std::to_wstring(code) + L").";
+        }
+        return false;
     }
 
     void ResetWorkerLocked() noexcept {
-        commandWrite_.Reset();
-        responseRead_.Reset();
+        if (cancelEvent_) SetEvent(cancelEvent_.Get());
+        pipe_.Reset();
         // Closing a kill-on-close job terminates a still-running child.  This is
         // also the host-crash cleanup path: Windows closes the parent's job handle.
         job_.Reset();
-        if (process_ && WaitForSingleObject(process_.Get(), 2000u) == WAIT_TIMEOUT) {
+        if (process_ && WaitForSingleObject(process_.Get(), 300u) == WAIT_TIMEOUT) {
             TerminateProcess(process_.Get(), 0xE003u);
-            WaitForSingleObject(process_.Get(), 2000u);
+            WaitForSingleObject(process_.Get(), 500u);
         }
         process_.Reset();
         processId_ = 0u;
     }
 
     mutable std::mutex ioMutex_;
-    UniqueWinHandle commandWrite_{};
-    UniqueWinHandle responseRead_{};
+    UniqueWinHandle cancelEvent_{};
+    UniqueWinHandle pipe_{};
     UniqueWinHandle process_{};
     UniqueWinHandle job_{};
     RequestId requestId_ = 0u;

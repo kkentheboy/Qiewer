@@ -19,6 +19,7 @@ enum class MessageType : std::uint16_t {
     Shutdown = 0x0208,
     CrashProbe = 0x0209,
     ReleaseResource = 0x020a,
+    RenderPreviewBatch = 0x020b,
     Result = 0x0280,
     OpenResult = 0x0281,
     DescriptorResult = 0x0282,
@@ -27,15 +28,18 @@ enum class MessageType : std::uint16_t {
     SearchResult = 0x0285,
     BoolResult = 0x0286,
     ExportResult = 0x0287,
+    BatchPageReady = 0x0288,
     Error = 0x028f,
 };
 
 // PDF transport has an independent wire revision.  Keep the shared process
 // contract version untouched: an older PDF worker must reject the first
-// request instead of interpreting a worker-local handle as a host handle.  The
-// export identity response is the 1.2 PDF-local revision (1.1 carried the
-// shared-resource reply changes).
-constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 2u);
+// request instead of misinterpreting ring-slot / batch payloads.
+// 1.1: pull-handle shared-resource replies
+// 1.2: export committed FileIdentityRecord reply
+// 1.3: overlapped named-pipe transport, pre-mapped shared-memory ring slots,
+//      multi-document LRU, and composite RenderPreviewBatch burst messages.
+constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 3u);
 constexpr ProtocolVersion kPdfProtocolVersion{kProtocolMajor, kPdfProtocolMinor};
 
 enum class Status : std::uint32_t {
@@ -58,6 +62,9 @@ constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSnippetChars = 1024u;
 constexpr std::uint32_t kMaxSnippetCount = 32u;
 constexpr std::uint32_t kMaxSearchGeometryMatches = 512u;
+constexpr std::uint32_t kPdfRingSlotCount = 4u;
+constexpr std::uint32_t kSurfaceFlagRingNewMapping = 1u << 0u;
+constexpr std::uint32_t kSurfaceFlagRingReused = 1u << 1u;
 constexpr std::uint64_t kDefaultRenderCacheQuota = 128ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaximumRenderCacheQuota = 512ull * 1024ull * 1024ull;
 
@@ -67,6 +74,12 @@ struct PagePayload final {
     std::uint32_t value = 0u;
     std::uint32_t pathChars = 0u;
     std::uint32_t reserved = 0u;
+};
+struct BatchRenderPayload final {
+    std::uint32_t maximumEdge = 0u;
+    std::uint32_t pageCount = 0u;
+    std::uint32_t pathChars = 0u;
+    std::uint32_t includeDescriptors = 0u;
 };
 struct ExportPayload final {
     std::uint32_t pageIndex = 0u;
@@ -85,6 +98,17 @@ struct SurfaceReadyPayload final {
     std::uint32_t height = 0u;
     std::uint32_t rowStrideBytes = 0u;
     std::uint32_t pixelLayout = 1u;
+    std::uint32_t ringSlotIndex = 0u;
+    std::uint32_t ringSlotGeneration = 0u;
+    std::uint32_t ringFlags = 0u;
+    std::uint32_t reserved = 0u;
+};
+struct BatchPageReadyPayload final {
+    SurfaceReadyPayload surface{};
+    std::uint32_t pageIndex = 0u;
+    std::uint32_t reserved = 0u;
+    float widthDip = 0.0f;
+    float heightDip = 0.0f;
 };
 struct BlobReadyPayload final {
     ResourceLease lease{};
@@ -137,6 +161,7 @@ constexpr std::uint32_t kExportIdentityKnownFlags =
 
 static_assert(std::is_trivially_copyable_v<PathPayload>);
 static_assert(std::is_trivially_copyable_v<PagePayload>);
+static_assert(std::is_trivially_copyable_v<BatchRenderPayload>);
 static_assert(std::is_trivially_copyable_v<ExportPayload>);
 static_assert(std::is_trivially_copyable_v<SearchPayload>);
 static_assert(std::is_trivially_copyable_v<CacheQuotaPayload>);
@@ -144,6 +169,7 @@ static_assert(std::is_trivially_copyable_v<ResultPayload>);
 static_assert(std::is_trivially_copyable_v<OpenResultPayload>);
 static_assert(std::is_trivially_copyable_v<DescriptorResultPayload>);
 static_assert(std::is_trivially_copyable_v<SurfaceReadyPayload>);
+static_assert(std::is_trivially_copyable_v<BatchPageReadyPayload>);
 static_assert(std::is_trivially_copyable_v<BlobReadyPayload>);
 static_assert(std::is_trivially_copyable_v<ResourceReleasePayload>);
 static_assert(std::is_trivially_copyable_v<SearchResultPayload>);
@@ -168,10 +194,11 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::RenderPng: case MessageType::ExtractTextPages: case MessageType::SearchText:
     case MessageType::HasText: case MessageType::SetCacheQuota: case MessageType::Shutdown:
     case MessageType::CrashProbe: case MessageType::ReleaseResource:
+    case MessageType::RenderPreviewBatch:
     case MessageType::Result: case MessageType::OpenResult:
     case MessageType::DescriptorResult: case MessageType::SurfaceReady: case MessageType::BlobReady:
     case MessageType::SearchResult: case MessageType::BoolResult:
-    case MessageType::ExportResult: case MessageType::Error:
+    case MessageType::ExportResult: case MessageType::BatchPageReady: case MessageType::Error:
         return true;
     default: return false;
     }

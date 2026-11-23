@@ -114,4 +114,17 @@ bool EncodeJpegFast(
     std::wstring* errorMessage = nullptr,
     FileIdentityRecord* outIdentity = nullptr);
 
+bool EncodeJpegFastMemory(
+    const DecodedImage& image,
+    const FastJpegEncodeOptions& options,
+    std::vector<BYTE>& encodedOut,
+    const std::function<bool()>& shouldCancel = {},
+    std::wstring* errorMessage = nullptr);
+
+bool WriteJpegBytesToCreatedFile(
+    const std::wstring& path,
+    const std::vector<BYTE>& encodedBytes,
+    FileIdentityRecord* outIdentity = nullptr,
+    std::wstring* errorMessage = nullptr);
+
 }  // namespace fasticc

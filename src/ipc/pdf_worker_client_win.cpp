@@ -1,4 +1,6 @@
 #include "pdf_worker_client_win.h"
+#include "isolated_process_launch.h"
+#include "overlapped_pipe_win.h"
 #include "../file_identity.h"
 #include "../diagnostics.h"
 
@@ -18,8 +20,9 @@
 namespace fasticc::ipc::pdfworker {
 namespace {
 
-constexpr DWORD kPollMilliseconds = 15u;
+constexpr DWORD kConnectTimeoutMilliseconds = 10000u;
 constexpr ULONGLONG kResponseTimeoutMilliseconds = 30000u;
+constexpr DWORD kMinTestTimeoutMilliseconds = 30u;
 constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
 
 std::int64_t PdfClientPhaseQueryPerformanceTicks() noexcept {
@@ -66,31 +69,24 @@ bool ControlledPdfTestHooksEnabled() noexcept {
     return length == 1u && value[0] == L'1';
 }
 
-ULONGLONG ResponseTimeoutMilliseconds() noexcept {
-    // This narrow test hook lets the facade test exercise the same timeout /
-    // reset path without waiting thirty seconds.  The production default is
-    // unchanged and values below two polling intervals are ignored.
-    if (!ControlledPdfTestHooksEnabled()) return kResponseTimeoutMilliseconds;
+DWORD ResponseTimeoutMilliseconds() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return static_cast<DWORD>(kResponseTimeoutMilliseconds);
     wchar_t value[16]{};
     const DWORD length = GetEnvironmentVariableW(
         L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", value, static_cast<DWORD>(std::size(value)));
-    if (length == 0u || length >= std::size(value)) return kResponseTimeoutMilliseconds;
+    if (length == 0u || length >= std::size(value)) return static_cast<DWORD>(kResponseTimeoutMilliseconds);
     wchar_t* end = nullptr;
     const unsigned long parsed = std::wcstoul(value, &end, 10);
-    if (end == value || *end != L'\0' || parsed < kPollMilliseconds * 2u ||
-        parsed > kResponseTimeoutMilliseconds) return kResponseTimeoutMilliseconds;
-    return static_cast<ULONGLONG>(parsed);
+    if (end == value || *end != L'\0' || parsed < kMinTestTimeoutMilliseconds ||
+        parsed > kResponseTimeoutMilliseconds) {
+        return static_cast<DWORD>(kResponseTimeoutMilliseconds);
+    }
+    return static_cast<DWORD>(parsed);
 }
 
 void PreservePdfExportTemporaryDiagnostic(
     const std::wstring& outputPath, const std::wstring& envelopePath,
     std::wstring& error, bool publicationUnknown) noexcept {
-    // A terminated worker does not provide the creator identity for either
-    // stage.  The request-derived names are useful diagnostics only; deleting
-    // by path could remove a later occupant after a process-id/request-id
-    // reuse or a pathname race.  The worker deletes the inner stage through
-    // its still-open creator handle on ordinary cancellation/error paths.  If
-    // the host had to terminate it, retain both unknown objects for diagnosis.
     try {
         if (!error.empty()) error += L"；";
         if (publicationUnknown) {
@@ -103,11 +99,17 @@ void PreservePdfExportTemporaryDiagnostic(
         error += L"；";
         error += envelopePath + kPdfWorkerExportInnerSuffix;
     } catch (...) {
-        // Diagnostics must never turn a transport failure into an exception.
     }
 }
 
 std::wstring WorkerPath() {
+    if (ControlledPdfTestHooksEnabled()) {
+        wchar_t missingHook[8]{};
+        const DWORD hookLength = GetEnvironmentVariableW(
+            L"QIEWER_PDF_TEST_FORCE_WORKER_MISSING", missingHook,
+            static_cast<DWORD>(std::size(missingHook)));
+        if (hookLength == 1u && missingHook[0] == L'1') return {};
+    }
     std::wstring buffer(32768u, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
     if (length == 0u || length >= buffer.size()) return {};
@@ -151,6 +153,11 @@ bool ReadSerializedStrings(
     return cursor == end;
 }
 
+std::function<bool()> MakeCancelFn(const PdfCancellationProbe& probe) {
+    if (!probe) return {};
+    return [probe]() { return probe(); };
+}
+
 } // namespace
 
 PdfWorkerClient& PdfWorkerClient::Shared() noexcept {
@@ -168,241 +175,219 @@ bool PdfWorkerClient::DisabledByEnvironment() const noexcept {
     return count > 0u && count < std::size(value) && value[0] == L'0' && value[1] == L'\0';
 }
 
-bool PdfWorkerClient::WorkerAliveLocked() const noexcept {
-    if (!process_) return false;
-    return WaitForSingleObject(process_.Get(), 0u) == WAIT_TIMEOUT;
+bool PdfWorkerClient::WorkerAliveLocked(const WorkerChannel& channel) const noexcept {
+    if (!channel.process_ || !channel.pipe_) return false;
+    return WaitForSingleObject(channel.process_.Get(), 0u) == WAIT_TIMEOUT;
 }
 
-void PdfWorkerClient::ResetWorkerLocked() noexcept {
-    commandWrite_.Reset();
-    responseRead_.Reset();
-    job_.Reset();
-    // Job teardown is asynchronous. Keep our child handle until its backend
-    // has actually exited, otherwise an immediate same-path open/replace can
-    // still see the old PDF stream locked after ReleaseSession returned.
-    if (process_) (void)WaitForSingleObject(process_.Get(), 1000u);
-    process_.Reset();
-    processId_ = 0u;
+void PdfWorkerClient::ResetWorkerLocked(WorkerChannel& channel) noexcept {
+    for (auto& slot : channel.ringSlots_) {
+        slot.generation = 0u;
+        slot.surface.Reset();
+    }
+    channel.pipe_.Reset();
+    channel.job_.Reset();
+    if (channel.process_) (void)WaitForSingleObject(channel.process_.Get(), 1000u);
+    channel.process_.Reset();
+    channel.processId_ = 0u;
 }
 
-void PdfWorkerClient::AppendWorkerExitDiagnosticLocked(std::wstring& error) const {
-    if (!process_) return;
+void PdfWorkerClient::ShutdownChannelLocked(WorkerChannel& channel) noexcept {
+    if (WorkerAliveLocked(channel) && channel.pipe_) {
+        std::wstring ignored;
+        const RequestId id = NextRequestIdLocked(channel);
+        if (SendHeaderLocked(channel, MessageType::Shutdown, 0u, 0u, id, ignored)) {
+            (void)ReadResultLocked(channel, id, 0u, {}, ignored);
+        }
+    }
+    ResetWorkerLocked(channel);
+}
+
+void PdfWorkerClient::AppendWorkerExitDiagnosticLocked(
+    const WorkerChannel& channel, std::wstring& error) const {
+    if (!channel.process_) return;
     DWORD code = STILL_ACTIVE;
-    if (GetExitCodeProcess(process_.Get(), &code) && code != STILL_ACTIVE) {
+    if (GetExitCodeProcess(channel.process_.Get(), &code) && code != STILL_ACTIVE) {
         error += L" (worker exit=" + std::to_wstring(code) + L")";
     }
 }
 
-bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
+bool PdfWorkerClient::LaunchWorkerLocked(
+    WorkerChannel& channel, std::wstring& error, const PdfCancellationProbe& probe) {
     const std::wstring workerPath = WorkerPath();
     if (workerPath.empty() || GetFileAttributesW(workerPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         error = L"PDF worker executable is unavailable.";
         return false;
     }
 
-    SECURITY_ATTRIBUTES security{};
-    security.nLength = sizeof(security);
-    security.bInheritHandle = TRUE;
-
-    HANDLE commandReadRaw = nullptr;
-    HANDLE commandWriteRaw = nullptr;
-    HANDLE responseReadRaw = nullptr;
-    HANDLE responseWriteRaw = nullptr;
-    if (!CreatePipe(&commandReadRaw, &commandWriteRaw, &security, 0u) ||
-        !CreatePipe(&responseReadRaw, &responseWriteRaw, &security, 0u)) {
-        if (commandReadRaw) CloseHandle(commandReadRaw);
-        if (commandWriteRaw) CloseHandle(commandWriteRaw);
-        if (responseReadRaw) CloseHandle(responseReadRaw);
-        if (responseWriteRaw) CloseHandle(responseWriteRaw);
-        error = L"PDF worker: failed to create control pipes.";
+    const std::wstring pipeName = fasticc::ipc::pipe::MakeUniquePipeName(channel.role);
+    UniqueWinHandle serverPipe;
+    DWORD pipeErr = ERROR_SUCCESS;
+    if (!fasticc::ipc::pipe::CreateServerPipe(pipeName, serverPipe, 65536u, &pipeErr)) {
+        error = L"PDF worker: failed to create overlapped named pipe (" + std::to_wstring(pipeErr) + L").";
         return false;
     }
 
-    UniqueWinHandle commandRead(commandReadRaw);
-    UniqueWinHandle commandWrite(commandWriteRaw);
-    UniqueWinHandle responseRead(responseReadRaw);
-    UniqueWinHandle responseWrite(responseWriteRaw);
-    SetHandleInformation(commandWrite.Get(), HANDLE_FLAG_INHERIT, 0u);
-    SetHandleInformation(responseRead.Get(), HANDLE_FLAG_INHERIT, 0u);
-
-    SIZE_T attributeBytes = 0u;
-    InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attributeBytes);
-    if (attributeBytes == 0u) {
-        error = L"PDF worker: failed to size process attributes.";
+    UniqueWinHandle connectEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!connectEvent) {
+        error = L"PDF worker: failed to create pipe connect event.";
         return false;
     }
-    std::vector<std::byte> storage(attributeBytes);
-    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    if (!InitializeProcThreadAttributeList(attributes, 1u, 0u, &attributeBytes)) {
-        error = L"PDF worker: failed to initialize process attributes.";
-        return false;
-    }
-    struct AttributeGuard final {
-        LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
-        ~AttributeGuard() { if (value) DeleteProcThreadAttributeList(value); }
-    } guard{attributes};
-
-    HANDLE inherited[] = {commandRead.Get(), responseWrite.Get()};
-    if (!UpdateProcThreadAttribute(
-            attributes, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited, sizeof(inherited), nullptr, nullptr)) {
-        error = L"PDF worker: failed to restrict inherited handles.";
+    OVERLAPPED connectOv{};
+    connectOv.hEvent = connectEvent.Get();
+    bool connectPending = false;
+    if (!fasticc::ipc::pipe::StartServerConnect(serverPipe.Get(), connectOv, connectPending, &pipeErr)) {
+        error = L"PDF worker: ConnectNamedPipe failed (" + std::to_wstring(pipeErr) + L").";
         return false;
     }
 
-    std::wstring commandLine = L"\"" + workerPath + L"\" --qiewer-pdf-worker " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(commandRead.Get())) + L" " +
-        std::to_wstring(reinterpret_cast<std::uintptr_t>(responseWrite.Get()));
-    std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
-    mutableCommand.push_back(L'\0');
+    fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+    launchOptions.applicationPath = workerPath.c_str();
+    launchOptions.commandLine = L"\"" + workerPath + L"\" --qiewer-pdf-worker --pipe \"" + pipeName + L"\"";
+    launchOptions.inheritedHandles = nullptr;
+    launchOptions.inheritedHandleCount = 0u;
+    launchOptions.priorityClass = NORMAL_PRIORITY_CLASS;
+    launchOptions.enableEcoQos = false;
+    launchOptions.jobLimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    launchOptions.activeProcessLimit = 1u;
+    launchOptions.processMemoryLimitBytes = fasticc::ipc::kPdfWorkerMemoryLimitBytes;
+    launchOptions.requireJobObject = true;
 
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.lpAttributeList = attributes;
-    PROCESS_INFORMATION processInfo{};
-    const BOOL created = CreateProcessW(
-        workerPath.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
-        nullptr, nullptr, &startup.StartupInfo, &processInfo);
-    if (!created) {
-        error = L"PDF worker: CreateProcess failed.";
+    fasticc::ipc::BoundedProcessHandles launched{};
+    DWORD launchError = ERROR_SUCCESS;
+    if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched, &launchError)) {
+        if (connectPending) fasticc::ipc::pipe::CancelAndDrainOverlapped(serverPipe.Get(), connectOv);
+        error = L"PDF worker: CreateProcess/Job launch failed (" + std::to_wstring(launchError) + L").";
         return false;
     }
-    UniqueWinHandle process(processInfo.hProcess);
-    UniqueWinHandle thread(processInfo.hThread);
+    UniqueWinHandle process(launched.process);
+    UniqueWinHandle thread(launched.thread);
+    UniqueWinHandle job(launched.job);
 
-    UniqueWinHandle job(CreateJobObjectW(nullptr, nullptr));
-    if (!job) {
-        TerminateProcess(process.Get(), 0xE101u);
-        error = L"PDF worker: failed to create cleanup job.";
-        return false;
-    }
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!SetInformationJobObject(job.Get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
-        !AssignProcessToJobObject(job.Get(), process.Get())) {
-        TerminateProcess(process.Get(), 0xE102u);
-        error = L"PDF worker: failed to bind cleanup job.";
-        return false;
+    if (connectPending) {
+        DWORD waitErr = ERROR_SUCCESS;
+        const auto status = fasticc::ipc::pipe::WaitServerConnect(
+            serverPipe.Get(), connectOv, kConnectTimeoutMilliseconds,
+            process.Get(), nullptr, MakeCancelFn(probe), &waitErr);
+        if (status != fasticc::ipc::pipe::IoStatus::Ok) {
+            job.Reset();
+            (void)WaitForSingleObject(process.Get(), 500u);
+            error = status == fasticc::ipc::pipe::IoStatus::Cancelled
+                ? L"已取消"
+                : L"PDF worker: pipe connect failed (" + std::to_wstring(waitErr) + L").";
+            return false;
+        }
     }
 
-    commandRead.Reset();
-    responseWrite.Reset();
-    commandWrite_ = std::move(commandWrite);
-    responseRead_ = std::move(responseRead);
-    process_ = std::move(process);
-    job_ = std::move(job);
-    processId_ = processInfo.dwProcessId;
+    channel.pipe_ = std::move(serverPipe);
+    channel.process_ = std::move(process);
+    channel.job_ = std::move(job);
+    channel.processId_ = launched.processId;
     return true;
 }
 
-bool PdfWorkerClient::EnsureWorkerLocked(
-    std::wstring& error, const PdfCancellationProbe& probe) {
+CallStatus PdfWorkerClient::EnsureWorkerLocked(
+    WorkerChannel& channel, std::wstring& error, const PdfCancellationProbe& probe) {
     if (probe && probe()) {
         error = L"已取消";
-        return false;
+        return CallStatus::Cancelled;
     }
     if (DisabledByEnvironment()) {
         error = L"PDF worker is disabled.";
-        return false;
+        return CallStatus::Disabled;
     }
-    if (WorkerAliveLocked()) return true;
-    ResetWorkerLocked();
-    if (!LaunchWorkerLocked(error)) return false;
+    if (WorkerAliveLocked(channel)) return CallStatus::Success;
+    ResetWorkerLocked(channel);
+    if (!LaunchWorkerLocked(channel, error, probe)) {
+        return error == L"已取消" ? CallStatus::Cancelled : CallStatus::WorkerUnavailable;
+    }
     if (probe && probe()) {
         error = L"已取消";
-        ResetWorkerLocked();
-        return false;
+        ResetWorkerLocked(channel);
+        return CallStatus::Cancelled;
     }
-    if (desiredCacheQuota_ == kDefaultRenderCacheQuota) return true;
+    const std::uint64_t quota = desiredCacheQuota_.load(std::memory_order_acquire);
+    if (quota == kDefaultRenderCacheQuota) return CallStatus::Success;
 
     CacheQuotaPayload payload{};
-    payload.bytes = desiredCacheQuota_;
-    const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::SetCacheQuota, 0u, sizeof(payload), id, error, probe) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
-        ReadResultLocked(id, 0u, probe, error) != CallStatus::Success) {
-        ResetWorkerLocked();
-        return false;
+    payload.bytes = quota;
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendHeaderLocked(channel, MessageType::SetCacheQuota, 0u, sizeof(payload), id, error, probe) ||
+        !WriteExact(channel, &payload, sizeof(payload), error, probe) ||
+        ReadResultLocked(channel, id, 0u, probe, error) != CallStatus::Success) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked(channel);
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
-    return true;
+    return CallStatus::Success;
 }
 
 bool PdfWorkerClient::WriteExact(
-    HANDLE handle, const void* data, DWORD bytes, std::wstring& error,
-    const PdfCancellationProbe& probe) const {
-    const auto* cursor = static_cast<const std::byte*>(data);
-    DWORD remaining = bytes;
-    while (remaining != 0u) {
-        if (probe && probe()) {
-            error = L"已取消";
-            return false;
-        }
-        DWORD written = 0u;
-        if (!WriteFile(handle, cursor, remaining, &written, nullptr) || written == 0u) {
-            const DWORD code = GetLastError();
-            error = IsBrokenPipeError(code) ? L"PDF worker pipe is broken." : L"PDF worker write failed.";
-            return false;
-        }
-        cursor += written;
-        remaining -= written;
+    WorkerChannel& channel, const void* data, DWORD bytes, std::wstring& error,
+    const PdfCancellationProbe& probe) {
+    if (!channel.pipe_) {
+        error = L"PDF worker pipe is broken.";
+        return false;
     }
-    return true;
+    DWORD code = ERROR_SUCCESS;
+    const auto status = fasticc::ipc::pipe::WriteExactOverlapped(
+        channel.pipe_.Get(), data, bytes, ResponseTimeoutMilliseconds(),
+        channel.process_.Get(), nullptr, MakeCancelFn(probe), &code);
+    if (status == fasticc::ipc::pipe::IoStatus::Ok) return true;
+    if (status == fasticc::ipc::pipe::IoStatus::Cancelled) {
+        error = L"已取消";
+    } else if (status == fasticc::ipc::pipe::IoStatus::Timeout) {
+        if (channel.process_) TerminateProcess(channel.process_.Get(), 0xE1F0u);
+        error = L"PDF worker response timed out.";
+        ResetWorkerLocked(channel);
+    } else if (status == fasticc::ipc::pipe::IoStatus::PeerExited) {
+        error = L"PDF worker exited before replying.";
+    } else {
+        error = IsBrokenPipeError(code) ? L"PDF worker pipe is broken." : L"PDF worker write failed.";
+    }
+    return false;
 }
 
 bool PdfWorkerClient::ReadExact(
-    HANDLE handle, void* data, DWORD bytes, const PdfCancellationProbe& probe, std::wstring& error) {
-    auto* cursor = static_cast<std::byte*>(data);
-    DWORD remaining = bytes;
-    const ULONGLONG deadline = GetTickCount64() + ResponseTimeoutMilliseconds();
-    while (remaining != 0u) {
-        if (probe && probe()) {
-            if (process_) TerminateProcess(process_.Get(), 0xE1CAu);
-            error = L"已取消";
-            ResetWorkerLocked();
-            return false;
-        }
-        DWORD available = 0u;
-        if (!PeekNamedPipe(handle, nullptr, 0u, nullptr, &available, nullptr)) {
-            const DWORD code = GetLastError();
-            error = IsBrokenPipeError(code) ? L"PDF worker pipe is broken." : L"PDF worker read failed.";
-            return false;
-        }
-        if (available == 0u) {
-            if (!WorkerAliveLocked()) {
-                error = L"PDF worker exited before replying.";
-                return false;
-            }
-            if (GetTickCount64() >= deadline) {
-                if (process_) TerminateProcess(process_.Get(), 0xE1F0u);
-                error = L"PDF worker response timed out.";
-                ResetWorkerLocked();
-                return false;
-            }
-            Sleep(kPollMilliseconds);
-            continue;
-        }
-        DWORD read = 0u;
-        const DWORD request = std::min(remaining, available);
-        if (!ReadFile(handle, cursor, request, &read, nullptr) || read == 0u) {
-            const DWORD code = GetLastError();
-            error = IsBrokenPipeError(code) ? L"PDF worker pipe is broken." : L"PDF worker read failed.";
-            return false;
-        }
-        cursor += read;
-        remaining -= read;
+    WorkerChannel& channel, void* data, DWORD bytes, const PdfCancellationProbe& probe, std::wstring& error) {
+    if (!channel.pipe_) {
+        error = L"PDF worker pipe is broken.";
+        return false;
     }
-    return true;
+    DWORD code = ERROR_SUCCESS;
+    const auto status = fasticc::ipc::pipe::ReadExactOverlapped(
+        channel.pipe_.Get(), data, bytes, ResponseTimeoutMilliseconds(),
+        channel.process_.Get(), nullptr, MakeCancelFn(probe), &code);
+    if (status == fasticc::ipc::pipe::IoStatus::Ok) return true;
+    if (status == fasticc::ipc::pipe::IoStatus::Cancelled) {
+        if (channel.process_) TerminateProcess(channel.process_.Get(), 0xE1CAu);
+        error = L"已取消";
+        ResetWorkerLocked(channel);
+        return false;
+    }
+    if (status == fasticc::ipc::pipe::IoStatus::Timeout) {
+        if (channel.process_) TerminateProcess(channel.process_.Get(), 0xE1F0u);
+        error = L"PDF worker response timed out.";
+        ResetWorkerLocked(channel);
+        return false;
+    }
+    if (status == fasticc::ipc::pipe::IoStatus::PeerExited) {
+        error = L"PDF worker exited before replying.";
+        return false;
+    }
+    error = IsBrokenPipeError(code) ? L"PDF worker pipe is broken." : L"PDF worker read failed.";
+    return false;
 }
 
-RequestId PdfWorkerClient::NextRequestIdLocked() noexcept {
-    ++requestId_;
-    if (requestId_ == 0u) ++requestId_;
-    return requestId_;
+RequestId PdfWorkerClient::NextRequestIdLocked(WorkerChannel& channel) noexcept {
+    ++channel.requestId_;
+    if (channel.requestId_ == 0u) ++channel.requestId_;
+    return channel.requestId_;
 }
 
 bool PdfWorkerClient::SendHeaderLocked(
-    MessageType type, std::uint64_t generation, std::uint32_t payloadSize,
+    WorkerChannel& channel, MessageType type, std::uint64_t generation, std::uint32_t payloadSize,
     RequestId requestId, std::wstring& error, const PdfCancellationProbe& probe) {
     fasticc::ipc::MessageHeader header{};
     header.version = kPdfProtocolVersion;
@@ -410,12 +395,12 @@ bool PdfWorkerClient::SendHeaderLocked(
     header.payloadSize = payloadSize;
     header.requestId = requestId;
     header.generation = fasticc::GenerationTag(generation);
-    return WriteExact(commandWrite_.Get(), &header, sizeof(header), error, probe);
+    return WriteExact(channel, &header, sizeof(header), error, probe);
 }
 
 template <typename Payload>
 bool PdfWorkerClient::SendPathLocked(
-    MessageType type, std::uint64_t generation, const Payload& payload,
+    WorkerChannel& channel, MessageType type, std::uint64_t generation, const Payload& payload,
     const std::wstring& path, RequestId requestId, std::wstring& error,
     const PdfCancellationProbe& probe) {
     const std::uint64_t pathBytes64 = static_cast<std::uint64_t>(path.size()) * sizeof(wchar_t);
@@ -424,17 +409,17 @@ bool PdfWorkerClient::SendPathLocked(
         error = L"PDF worker: invalid path payload.";
         return false;
     }
-    if (!SendHeaderLocked(type, generation, static_cast<std::uint32_t>(total64), requestId, error, probe) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe)) {
+    if (!SendHeaderLocked(channel, type, generation, static_cast<std::uint32_t>(total64), requestId, error, probe) ||
+        !WriteExact(channel, &payload, sizeof(payload), error, probe)) {
         return false;
     }
-    return WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(pathBytes64), error, probe);
+    return WriteExact(channel, path.data(), static_cast<DWORD>(pathBytes64), error, probe);
 }
 
 bool PdfWorkerClient::ReadHeader(
-    HANDLE handle, fasticc::ipc::MessageHeader& header, std::uint64_t generation,
+    WorkerChannel& channel, fasticc::ipc::MessageHeader& header, std::uint64_t generation,
     const PdfCancellationProbe& probe, std::wstring& error) {
-    if (!ReadExact(handle, &header, sizeof(header), probe, error)) return false;
+    if (!ReadExact(channel, &header, sizeof(header), probe, error)) return false;
     if (pdfworker::ValidateHeader(header) != ErrorCode::None || header.generation.Value() != generation) {
         error = L"PDF worker returned an invalid or stale envelope.";
         return false;
@@ -443,7 +428,7 @@ bool PdfWorkerClient::ReadHeader(
 }
 
 bool PdfWorkerClient::AdoptResourceLocked(
-    const fasticc::ipc::MessageHeader& header, const ResourceLease& lease,
+    WorkerChannel& channel, const fasticc::ipc::MessageHeader& header, const ResourceLease& lease,
     CpuSharedSurface& surface, std::wstring& error) {
     surface.Reset();
     if (header.resourceId == 0u || lease.resourceId != header.resourceId ||
@@ -454,7 +439,7 @@ bool PdfWorkerClient::AdoptResourceLocked(
         error = L"PDF worker returned an invalid resource lease.";
         return false;
     }
-    if (!process_) {
+    if (!channel.process_) {
         error = L"PDF worker process is unavailable for resource transfer.";
         return false;
     }
@@ -463,7 +448,7 @@ bool PdfWorkerClient::AdoptResourceLocked(
     HANDLE localRaw = nullptr;
     resourceTransferAttempts_.fetch_add(1u, std::memory_order_relaxed);
     if (!DuplicateHandle(
-            process_.Get(), source, GetCurrentProcess(), &localRaw,
+            channel.process_.Get(), source, GetCurrentProcess(), &localRaw,
             0u, FALSE, DUPLICATE_SAME_ACCESS) || localRaw == nullptr) {
         error = L"PDF worker resource handle could not be duplicated.";
         return false;
@@ -474,12 +459,101 @@ bool PdfWorkerClient::AdoptResourceLocked(
         error = L"PDF worker shared resource could not be opened.";
         return false;
     }
-    // OpenInherited moved the same handle value into the surface RAII owner.
     (void)local.Release();
     return true;
 }
 
-bool PdfWorkerClient::ReleaseResourceLocked(const ResourceLease& lease, std::wstring& error) {
+bool PdfWorkerClient::ReadSurfacePixelsLocked(
+    WorkerChannel& channel,
+    const fasticc::ipc::MessageHeader& header,
+    const SurfaceReadyPayload& result,
+    std::uint32_t pageIndex,
+    std::shared_ptr<DecodedImage>& out,
+    std::wstring& error) {
+    out.reset();
+    const std::uint64_t expectedStride = static_cast<std::uint64_t>(result.width) * 4u;
+    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(result.rowStrideBytes) * result.height;
+    if (result.width == 0u || result.height == 0u ||
+        expectedStride > std::numeric_limits<std::uint32_t>::max() ||
+        result.rowStrideBytes != static_cast<std::uint32_t>(expectedStride) ||
+        expectedBytes == 0u ||
+        result.ringSlotIndex >= kPdfRingSlotCount ||
+        result.ringSlotGeneration == 0u ||
+        result.lease.byteSize < expectedBytes ||
+        result.lease.handleType != HandleType::Win32FileMapping ||
+        result.lease.handleValue == 0u || result.lease.resourceId != header.resourceId ||
+        ValidateLease(result.lease) != ErrorCode::None) {
+        error = L"PDF worker returned an invalid shared surface descriptor.";
+        return false;
+    }
+
+    auto& slot = channel.ringSlots_[result.ringSlotIndex];
+    const bool needsMap =
+        ((result.ringFlags & kSurfaceFlagRingNewMapping) != 0u) ||
+        !slot.surface.IsValid() ||
+        slot.generation != result.ringSlotGeneration ||
+        slot.surface.ByteSize() < expectedBytes;
+
+    const bool trace = fasticc::VerboseDiagnosticsEnabled();
+    if (needsMap) {
+        const std::int64_t mappingStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+        CpuSharedSurface fresh;
+        if (!AdoptResourceLocked(channel, header, result.lease, fresh, error)) {
+            if (trace) {
+                const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, PdfClientPhaseQueryPerformanceTicks());
+                fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                    L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
+                    L" width=" + std::to_wstring(result.width) +
+                    L" height=" + std::to_wstring(result.height) +
+                    L" bytes=" + std::to_wstring(result.lease.byteSize) +
+                    L" mappingMs=" + std::to_wstring(mappingMs) + L" ok=0");
+            }
+            return false;
+        }
+        slot.surface = std::move(fresh);
+        slot.generation = result.ringSlotGeneration;
+        if (trace) {
+            const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, PdfClientPhaseQueryPerformanceTicks());
+            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+                L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
+                L" width=" + std::to_wstring(result.width) +
+                L" height=" + std::to_wstring(result.height) +
+                L" bytes=" + std::to_wstring(result.lease.byteSize) +
+                L" mappingMs=" + std::to_wstring(mappingMs) + L" ringNew=1 ok=1");
+        }
+    }
+
+    if (!slot.surface.IsValid() || slot.surface.ByteSize() < expectedBytes) {
+        error = L"PDF worker ring slot mapping is invalid.";
+        return false;
+    }
+
+    auto decoded = std::make_shared<DecodedImage>();
+    decoded->width = result.width;
+    decoded->height = result.height;
+    decoded->sourceWidth = result.width;
+    decoded->sourceHeight = result.height;
+    decoded->maximumDecodedEdge = std::max(result.width, result.height);
+    decoded->displayProxy = true;
+    const std::int64_t hostCopyStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    decoded->srgbPixels.resize(static_cast<std::size_t>(expectedBytes));
+    std::memcpy(decoded->srgbPixels.data(), slot.surface.Data(), decoded->srgbPixels.size());
+    const std::int64_t hostCopyDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
+    if (trace) {
+        const double hostCopyMs = PdfClientPhaseMilliseconds(hostCopyStarted, hostCopyDone);
+        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
+            L"phase=client_hostcopy pageZero=" + std::to_wstring(pageIndex) +
+            L" width=" + std::to_wstring(result.width) +
+            L" height=" + std::to_wstring(result.height) +
+            L" bytes=" + std::to_wstring(expectedBytes) +
+            L" hostCopyMs=" + std::to_wstring(hostCopyMs) + L" ok=1");
+    }
+    out = std::move(decoded);
+    return true;
+}
+
+bool PdfWorkerClient::ReleaseResourceLocked(
+    WorkerChannel& channel, const ResourceLease& lease, std::wstring& error) {
     if (lease.resourceId == 0u || lease.leaseId == 0u) return false;
     ResourceReleasePayload payload{};
     payload.resourceId = lease.resourceId;
@@ -489,24 +563,24 @@ bool PdfWorkerClient::ReleaseResourceLocked(const ResourceLease& lease, std::wst
     header.version = kPdfProtocolVersion;
     header.type = WireType(MessageType::ReleaseResource);
     header.payloadSize = sizeof(payload);
-    header.requestId = NextRequestIdLocked();
+    header.requestId = NextRequestIdLocked(channel);
     header.resourceId = lease.resourceId;
-    if (!WriteExact(commandWrite_.Get(), &header, sizeof(header), error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
+    if (!WriteExact(channel, &header, sizeof(header), error) ||
+        !WriteExact(channel, &payload, sizeof(payload), error)) {
         return false;
     }
-    return ReadResultLocked(header.requestId, 0u, {}, error) == CallStatus::Success;
+    return ReadResultLocked(channel, header.requestId, 0u, {}, error) == CallStatus::Success;
 }
 
 CallStatus PdfWorkerClient::ReadErrorLocked(
-    const fasticc::ipc::MessageHeader& header,
+    WorkerChannel& channel, const fasticc::ipc::MessageHeader& header,
     const PdfCancellationProbe& probe, std::wstring& error) {
     if (header.payloadSize < sizeof(ResultPayload)) {
         error = L"PDF worker returned a truncated error.";
         return CallStatus::TransportFailed;
     }
     ResultPayload payload{};
-    if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), probe, error)) {
+    if (!ReadExact(channel, &payload, sizeof(payload), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     const std::uint64_t messageBytes64 =
@@ -518,7 +592,7 @@ CallStatus PdfWorkerClient::ReadErrorLocked(
     }
     std::wstring message(payload.messageChars, L'\0');
     if (!message.empty() &&
-        !ReadExact(responseRead_.Get(), message.data(), static_cast<DWORD>(messageBytes64), probe, error)) {
+        !ReadExact(channel, message.data(), static_cast<DWORD>(messageBytes64), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     error = message.empty() ? L"PDF worker request failed." : std::move(message);
@@ -526,17 +600,17 @@ CallStatus PdfWorkerClient::ReadErrorLocked(
 }
 
 CallStatus PdfWorkerClient::ReadResultLocked(
-    RequestId requestId, std::uint64_t generation,
+    WorkerChannel& channel, RequestId requestId, std::uint64_t generation,
     const PdfCancellationProbe& probe, std::wstring& error) {
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != requestId) {
         error = L"PDF worker returned a mismatched request id.";
         return CallStatus::TransportFailed;
     }
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::Result || header.payloadSize != 0u) {
         error = L"PDF worker returned an unexpected result.";
         return CallStatus::TransportFailed;
@@ -545,26 +619,26 @@ CallStatus PdfWorkerClient::ReadResultLocked(
 }
 
 CallStatus PdfWorkerClient::ReadExportResultLocked(
-    RequestId requestId, std::uint64_t generation,
+    WorkerChannel& channel, RequestId requestId, std::uint64_t generation,
     const PdfCancellationProbe& probe, std::wstring& error,
     FileIdentityRecord& committedIdentity) {
     committedIdentity = {};
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != requestId) {
         error = L"PDF worker returned a mismatched request id.";
         return CallStatus::TransportFailed;
     }
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::ExportResult ||
         header.payloadSize != sizeof(ExportResultPayload)) {
         error = L"PDF worker returned an invalid export result payload.";
         return CallStatus::TransportFailed;
     }
     ExportResultPayload payload{};
-    if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), probe, error)) {
+    if (!ReadExact(channel, &payload, sizeof(payload), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (!DecodeExportIdentity(payload.committedIdentity, committedIdentity)) {
@@ -581,36 +655,36 @@ bool PdfWorkerClient::RetryableTransportFailureLocked(
 }
 
 CallStatus PdfWorkerClient::OpenLocked(
-    const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
-    const PdfCancellationProbe& probe, std::uint64_t generation) {
+    WorkerChannel& channel, const std::wstring& path, std::uint32_t& pageCount,
+    std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
-    const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::Open, generation, payload, path, id, error, probe)) {
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendPathLocked(channel, MessageType::Open, generation, payload, path, id, error, probe)) {
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::OpenResult || header.payloadSize != sizeof(OpenResultPayload)) {
         error = L"PDF worker returned an invalid open result.";
         return CallStatus::TransportFailed;
     }
     OpenResultPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (result.pageCount == 0u) {
@@ -622,38 +696,39 @@ CallStatus PdfWorkerClient::OpenLocked(
 }
 
 CallStatus PdfWorkerClient::PageDescriptorLocked(
-    const std::wstring& path, std::uint32_t pageIndex, PdfPageDescriptor& descriptor,
-    std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
+    WorkerChannel& channel, const std::wstring& path, std::uint32_t pageIndex,
+    PdfPageDescriptor& descriptor, std::wstring& error,
+    const PdfCancellationProbe& probe, std::uint64_t generation) {
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     PagePayload payload{};
     payload.pageIndex = pageIndex;
     payload.pathChars = static_cast<std::uint32_t>(path.size());
-    const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::PageDescriptor, generation, payload, path, id, error, probe)) {
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendPathLocked(channel, MessageType::PageDescriptor, generation, payload, path, id, error, probe)) {
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::DescriptorResult ||
         header.payloadSize != sizeof(DescriptorResultPayload)) {
         error = L"PDF worker returned an invalid page descriptor.";
         return CallStatus::TransportFailed;
     }
     DescriptorResultPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     descriptor.widthDip = result.widthDip;
@@ -662,27 +737,27 @@ CallStatus PdfWorkerClient::PageDescriptorLocked(
 }
 
 CallStatus PdfWorkerClient::RenderPreviewLocked(
-    const std::wstring& path, std::uint32_t pageIndex, std::uint32_t maximumEdge,
-    std::shared_ptr<DecodedImage>& image, std::wstring& error,
+    WorkerChannel& channel, const std::wstring& path, std::uint32_t pageIndex,
+    std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& image, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
     image.reset();
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     PagePayload payload{};
     payload.pageIndex = pageIndex;
     payload.value = maximumEdge;
     payload.pathChars = static_cast<std::uint32_t>(path.size());
-    const RequestId id = NextRequestIdLocked();
+    const RequestId id = NextRequestIdLocked(channel);
     const bool trace = fasticc::VerboseDiagnosticsEnabled();
     const std::int64_t requestStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
     const bool requestSent = SendPathLocked(
-        MessageType::RenderPreview, generation, payload, path, id, error, probe);
+        channel, MessageType::RenderPreview, generation, payload, path, id, error, probe);
     const std::int64_t requestDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
     if (!requestSent) {
         if (trace) {
@@ -693,11 +768,11 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
                 std::to_wstring(requestRoundtripMs) + L" ok=0");
         }
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    const bool headerRead = ReadHeader(responseRead_.Get(), header, generation, probe, error);
+    const bool headerRead = ReadHeader(channel, header, generation, probe, error);
     const std::int64_t headerDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
     if (!headerRead) {
         if (trace) {
@@ -710,14 +785,14 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::SurfaceReady ||
         header.payloadSize != sizeof(SurfaceReadyPayload)) {
         error = L"PDF worker returned an invalid surface.";
         return CallStatus::TransportFailed;
     }
     SurfaceReadyPayload result{};
-    const bool payloadRead = ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error);
+    const bool payloadRead = ReadExact(channel, &result, sizeof(result), probe, error);
     const std::int64_t responseDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
     if (!payloadRead) {
         if (trace) {
@@ -736,94 +811,124 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
             L" width=" + std::to_wstring(result.width) +
             L" height=" + std::to_wstring(result.height) +
             L" bytes=" + std::to_wstring(result.lease.byteSize) +
-            L" requestRoundtripMs=" +
-                std::to_wstring(requestRoundtripMs) + L" ok=1");
+            L" requestRoundtripMs=" + std::to_wstring(requestRoundtripMs) + L" ok=1");
     }
-    const std::uint64_t expectedStride = static_cast<std::uint64_t>(result.width) * 4u;
-    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(result.rowStrideBytes) * result.height;
-    if (result.width == 0u || result.height == 0u ||
-        expectedStride > std::numeric_limits<std::uint32_t>::max() ||
-        result.rowStrideBytes != static_cast<std::uint32_t>(expectedStride) ||
-        expectedBytes == 0u || result.lease.byteSize != expectedBytes ||
-        result.lease.handleType != HandleType::Win32FileMapping ||
-        result.lease.handleValue == 0u || result.lease.resourceId != header.resourceId ||
-        ValidateLease(result.lease) != ErrorCode::None) {
-        error = L"PDF worker returned an invalid shared surface descriptor.";
-        std::wstring releaseError;
-        if (ValidateLease(result.lease) == ErrorCode::None &&
-            result.lease.resourceId == header.resourceId &&
-            !ReleaseResourceLocked(result.lease, releaseError)) {
-            ResetWorkerLocked();
-        } else if (ValidateLease(result.lease) != ErrorCode::None ||
-                   result.lease.resourceId != header.resourceId) {
-            ResetWorkerLocked();
-        }
+    if (!ReadSurfacePixelsLocked(channel, header, result, pageIndex, image, error)) {
+        ResetWorkerLocked(channel);
         return CallStatus::TransportFailed;
     }
-    CpuSharedSurface shared;
-    const std::int64_t mappingStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
-    const bool resourceAdopted = AdoptResourceLocked(header, result.lease, shared, error);
-    const std::int64_t mappingDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
-    if (!resourceAdopted) {
-        if (trace) {
-            const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, mappingDone);
-            fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
-                L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
-                L" width=" + std::to_wstring(result.width) +
-                L" height=" + std::to_wstring(result.height) +
-                L" bytes=" + std::to_wstring(result.lease.byteSize) +
-                L" mappingMs=" + std::to_wstring(mappingMs) + L" ok=0");
-        }
-        std::wstring releaseError;
-        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
-        return CallStatus::TransportFailed;
-    }
-    if (trace) {
-        const double mappingMs = PdfClientPhaseMilliseconds(mappingStarted, mappingDone);
-        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
-            L"phase=client_mapping pageZero=" + std::to_wstring(pageIndex) +
-            L" width=" + std::to_wstring(result.width) +
-            L" height=" + std::to_wstring(result.height) +
-            L" bytes=" + std::to_wstring(result.lease.byteSize) +
-            L" mappingMs=" + std::to_wstring(mappingMs) + L" ok=1");
-    }
-    auto decoded = std::make_shared<DecodedImage>();
-    decoded->width = result.width;
-    decoded->height = result.height;
-    decoded->sourceWidth = result.width;
-    decoded->sourceHeight = result.height;
-    decoded->maximumDecodedEdge = std::max(result.width, result.height);
-    decoded->displayProxy = true;
-    const std::int64_t hostCopyStarted = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
-    decoded->srgbPixels.resize(static_cast<std::size_t>(result.lease.byteSize));
-    std::memcpy(decoded->srgbPixels.data(), shared.Data(), decoded->srgbPixels.size());
-    const std::int64_t hostCopyDone = trace ? PdfClientPhaseQueryPerformanceTicks() : 0;
-    if (trace) {
-        const double hostCopyMs = PdfClientPhaseMilliseconds(hostCopyStarted, hostCopyDone);
-        fasticc::AppendDiagnosticLogVerbose(L"PDF_PHASE",
-            L"phase=client_hostcopy pageZero=" + std::to_wstring(pageIndex) +
-            L" width=" + std::to_wstring(result.width) +
-            L" height=" + std::to_wstring(result.height) +
-            L" bytes=" + std::to_wstring(result.lease.byteSize) +
-            L" hostCopyMs=" + std::to_wstring(hostCopyMs) + L" ok=1");
-    }
-    std::wstring releaseError;
-    if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
-    image = std::move(decoded);
     return CallStatus::Success;
 }
 
-CallStatus PdfWorkerClient::RenderPngLocked(
-    const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
-    std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
-    std::uint64_t generation, FileIdentityRecord* committedIdentity) {
+CallStatus PdfWorkerClient::RenderPreviewBatchChunkLocked(
+    WorkerChannel& channel,
+    const std::wstring& path,
+    const std::uint32_t* pageIndices,
+    std::uint32_t pageCount,
+    std::uint32_t maximumEdge,
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
+    std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>* descriptors,
+    std::wstring& error,
+    const PdfCancellationProbe& probe,
+    std::uint64_t generation) {
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
+    }
+    const std::uint64_t pathBytes64 = static_cast<std::uint64_t>(path.size()) * sizeof(wchar_t);
+    const std::uint64_t indexBytes64 = static_cast<std::uint64_t>(pageCount) * sizeof(std::uint32_t);
+    const std::uint64_t total64 = sizeof(BatchRenderPayload) + pathBytes64 + indexBytes64;
+    if (path.empty() || path.size() > kMaxPathChars || pageCount == 0u ||
+        pageCount > kPdfRingSlotCount || total64 > kMaxControlPayloadBytes) {
+        error = L"PDF worker: invalid batch render payload.";
+        return CallStatus::OperationFailed;
+    }
+    BatchRenderPayload payload{};
+    payload.maximumEdge = maximumEdge;
+    payload.pageCount = pageCount;
+    payload.pathChars = static_cast<std::uint32_t>(path.size());
+    payload.includeDescriptors = descriptors ? 1u : 0u;
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendHeaderLocked(channel, MessageType::RenderPreviewBatch, generation,
+                          static_cast<std::uint32_t>(total64), id, error, probe) ||
+        !WriteExact(channel, &payload, sizeof(payload), error, probe) ||
+        !WriteExact(channel, path.data(), static_cast<DWORD>(pathBytes64), error, probe) ||
+        !WriteExact(channel, pageIndices, static_cast<DWORD>(indexBytes64), error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked(channel);
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>> chunkImages;
+    std::vector<std::pair<std::uint32_t, PdfPageDescriptor>> chunkDescriptors;
+    chunkImages.reserve(pageCount);
+    if (descriptors) chunkDescriptors.reserve(pageCount);
+
+    for (;;) {
+        fasticc::ipc::MessageHeader header{};
+        if (!ReadHeader(channel, header, generation, probe, error)) {
+            return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+        }
+        if (header.requestId != id) {
+            error = L"PDF worker returned mismatched batch request id.";
+            return CallStatus::TransportFailed;
+        }
+        const MessageType type = PdfType(header);
+        if (type == MessageType::Error) {
+            return ReadErrorLocked(channel, header, probe, error);
+        }
+        if (type == MessageType::Result && header.payloadSize == 0u) {
+            break;
+        }
+        if (type != MessageType::BatchPageReady || header.payloadSize != sizeof(BatchPageReadyPayload)) {
+            error = L"PDF worker returned an invalid batch page envelope.";
+            return CallStatus::TransportFailed;
+        }
+        BatchPageReadyPayload item{};
+        if (!ReadExact(channel, &item, sizeof(item), probe, error)) {
+            return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+        }
+        std::shared_ptr<DecodedImage> image;
+        if (!ReadSurfacePixelsLocked(channel, header, item.surface, item.pageIndex, image, error)) {
+            ResetWorkerLocked(channel);
+            return CallStatus::TransportFailed;
+        }
+        if (descriptors) {
+            PdfPageDescriptor desc{};
+            desc.widthDip = item.widthDip;
+            desc.heightDip = item.heightDip;
+            chunkDescriptors.emplace_back(item.pageIndex, desc);
+        }
+        chunkImages.emplace_back(item.pageIndex, std::move(image));
+    }
+
+    if (chunkImages.size() != pageCount) {
+        error = L"PDF worker returned incomplete batch result.";
+        return CallStatus::TransportFailed;
+    }
+    for (auto& entry : chunkImages) out.push_back(std::move(entry));
+    if (descriptors) {
+        for (auto& entry : chunkDescriptors) descriptors->push_back(std::move(entry));
+    }
+    return CallStatus::Success;
+}
+
+CallStatus PdfWorkerClient::RenderPngLocked(
+    WorkerChannel& channel, const std::wstring& path, std::uint32_t pageIndex,
+    const std::wstring& outputPath, std::uint32_t targetDpi, std::wstring& error,
+    const PdfCancellationProbe& probe, std::uint64_t generation,
+    FileIdentityRecord* committedIdentity) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     if (path.empty() || outputPath.empty() || path.size() > kMaxPathChars ||
         outputPath.size() > kMaxPathChars) {
@@ -838,46 +943,36 @@ CallStatus PdfWorkerClient::RenderPngLocked(
     const std::uint64_t bytes64 = sizeof(payload) +
         static_cast<std::uint64_t>(path.size() + outputPath.size()) * sizeof(wchar_t);
     if (bytes64 > kMaxControlPayloadBytes) return CallStatus::OperationFailed;
-    const RequestId id = NextRequestIdLocked();
+    const RequestId id = NextRequestIdLocked(channel);
     const std::wstring temporaryPath = outputPath + L".qiewer-pdf-worker-tmp-" +
-        std::to_wstring(processId_) + L"-" + std::to_wstring(id);
+        std::to_wstring(channel.processId_) + L"-" + std::to_wstring(id);
     if (temporaryPath.size() > kMaxPathChars) {
         error = L"PDF worker export temporary path is too long.";
         return CallStatus::OperationFailed;
     }
-    // Keep a cancellation observed before admission on the ordinary
-    // pre-admission path.  Once header/payload writes begin, the result may
-    // be publication-ambiguous and the send-failure branch records the final
-    // path for inspection.
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!SendHeaderLocked(MessageType::RenderPng, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
-        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
-        !WriteExact(commandWrite_.Get(), outputPath.data(), static_cast<DWORD>(outputPath.size() * sizeof(wchar_t)), error, probe)) {
+    if (!SendHeaderLocked(channel, MessageType::RenderPng, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
+        !WriteExact(channel, &payload, sizeof(payload), error, probe) ||
+        !WriteExact(channel, path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
+        !WriteExact(channel, outputPath.data(), static_cast<DWORD>(outputPath.size() * sizeof(wchar_t)), error, probe)) {
         const bool cancelled = error == L"已取消";
-        // A partial envelope leaves the worker's command stream unusable. Stop
-        // that worker before recording the possible stage paths; otherwise it
-        // can still create or rename a sibling after the request is reported.
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         PreservePdfExportTemporaryDiagnostic(outputPath, temporaryPath, error, true);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     FileIdentityRecord remoteIdentity{};
     const CallStatus status = ReadExportResultLocked(
-        id, generation, probe, error, remoteIdentity);
+        channel, id, generation, probe, error, remoteIdentity);
     if (status == CallStatus::Success && committedIdentity) {
         *committedIdentity = remoteIdentity;
     }
     if (status != CallStatus::Success) {
-        // ReadExact resets for cancellation/timeout; explicit reset here also
-        // covers a broken pipe. A normal backend operation error keeps the
-        // healthy worker/cache alive, while the unverified paths remain only
-        // as diagnostics.
-        if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed)
-            ResetWorkerLocked();
+        if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed) {
+            ResetWorkerLocked(channel);
+        }
         PreservePdfExportTemporaryDiagnostic(
             outputPath, temporaryPath, error,
             status == CallStatus::Cancelled || status == CallStatus::TransportFailed);
@@ -886,37 +981,37 @@ CallStatus PdfWorkerClient::RenderPngLocked(
 }
 
 CallStatus PdfWorkerClient::ExtractTextPagesLocked(
-    const std::wstring& path, std::vector<std::wstring>& pages, std::wstring& error,
-    const PdfCancellationProbe& probe, std::uint64_t generation) {
+    WorkerChannel& channel, const std::wstring& path, std::vector<std::wstring>& pages,
+    std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
     pages.clear();
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
-    const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::ExtractTextPages, generation, payload, path, id, error, probe)) {
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendPathLocked(channel, MessageType::ExtractTextPages, generation, payload, path, id, error, probe)) {
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::BlobReady || header.payloadSize != sizeof(BlobReadyPayload)) {
         error = L"PDF worker returned an invalid text blob.";
         return CallStatus::TransportFailed;
     }
     BlobReadyPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (result.lease.handleType != HandleType::Win32FileMapping ||
@@ -927,42 +1022,43 @@ CallStatus PdfWorkerClient::ExtractTextPagesLocked(
         std::wstring releaseError;
         if (ValidateLease(result.lease) == ErrorCode::None &&
             result.lease.resourceId == header.resourceId &&
-            !ReleaseResourceLocked(result.lease, releaseError)) {
-            ResetWorkerLocked();
+            !ReleaseResourceLocked(channel, result.lease, releaseError)) {
+            ResetWorkerLocked(channel);
         } else if (ValidateLease(result.lease) != ErrorCode::None ||
                    result.lease.resourceId != header.resourceId) {
-            ResetWorkerLocked();
+            ResetWorkerLocked(channel);
         }
         return CallStatus::TransportFailed;
     }
     CpuSharedSurface shared;
-    if (!AdoptResourceLocked(header, result.lease, shared, error)) {
+    if (!AdoptResourceLocked(channel, header, result.lease, shared, error)) {
         std::wstring releaseError;
-        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
+        if (!ReleaseResourceLocked(channel, result.lease, releaseError)) ResetWorkerLocked(channel);
         return CallStatus::TransportFailed;
     }
     if (!ReadSerializedStrings(shared.Data(), shared.ByteSize(), result.itemCount, pages)) {
         error = L"PDF worker text shared resource is malformed.";
         std::wstring releaseError;
-        if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
+        if (!ReleaseResourceLocked(channel, result.lease, releaseError)) ResetWorkerLocked(channel);
         return CallStatus::TransportFailed;
     }
     std::wstring releaseError;
-    if (!ReleaseResourceLocked(result.lease, releaseError)) ResetWorkerLocked();
+    if (!ReleaseResourceLocked(channel, result.lease, releaseError)) ResetWorkerLocked(channel);
     return CallStatus::Success;
 }
 
 CallStatus PdfWorkerClient::SearchTextLocked(
-    const std::wstring& path, const std::wstring& query, PdfTextSearchReport& report,
-    std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
+    WorkerChannel& channel, const std::wstring& path, const std::wstring& query,
+    PdfTextSearchReport& report, std::wstring& error,
+    const PdfCancellationProbe& probe, std::uint64_t generation) {
     report = {};
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     if (path.empty() || query.empty() || path.size() > kMaxPathChars || query.size() > kMaxQueryChars) {
         error = L"PDF worker search request is invalid.";
@@ -974,32 +1070,32 @@ CallStatus PdfWorkerClient::SearchTextLocked(
     const std::uint64_t bytes64 = sizeof(payload) +
         static_cast<std::uint64_t>(path.size() + query.size()) * sizeof(wchar_t);
     if (bytes64 > kMaxControlPayloadBytes) return CallStatus::OperationFailed;
-    const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::SearchText, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
-        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
-        !WriteExact(commandWrite_.Get(), query.data(), static_cast<DWORD>(query.size() * sizeof(wchar_t)), error, probe)) {
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendHeaderLocked(channel, MessageType::SearchText, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
+        !WriteExact(channel, &payload, sizeof(payload), error, probe) ||
+        !WriteExact(channel, path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
+        !WriteExact(channel, query.data(), static_cast<DWORD>(query.size() * sizeof(wchar_t)), error, probe)) {
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::SearchResult || header.payloadSize < sizeof(SearchResultPayload)) {
         error = L"PDF worker returned an invalid search result.";
         return CallStatus::TransportFailed;
     }
     SearchResultPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     const std::uint32_t remaining = header.payloadSize - sizeof(result);
     std::vector<std::byte> bytes(remaining);
-    if (remaining != 0u && !ReadExact(responseRead_.Get(), bytes.data(), remaining, probe, error)) {
+    if (remaining != 0u && !ReadExact(channel, bytes.data(), remaining, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (result.snippetCount > kMaxSnippetCount || result.geometryCount > kMaxSearchGeometryMatches) {
@@ -1037,53 +1133,56 @@ CallStatus PdfWorkerClient::SearchTextLocked(
 }
 
 CallStatus PdfWorkerClient::HasTextLocked(
-    const std::wstring& path, bool& hasText, std::wstring& error,
-    const PdfCancellationProbe& probe, std::uint64_t generation) {
+    WorkerChannel& channel, const std::wstring& path, bool& hasText,
+    std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
     hasText = false;
     if (probe && probe()) {
         error = L"已取消";
         return CallStatus::Cancelled;
     }
-    if (!EnsureWorkerLocked(error, probe)) {
-        if (error == L"已取消") return CallStatus::Cancelled;
-        return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
-    const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::HasText, generation, payload, path, id, error, probe)) {
+    const RequestId id = NextRequestIdLocked(channel);
+    if (!SendPathLocked(channel, MessageType::HasText, generation, payload, path, id, error, probe)) {
         const bool cancelled = error == L"已取消";
-        ResetWorkerLocked();
+        ResetWorkerLocked(channel);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
-    if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
+    if (!ReadHeader(channel, header, generation, probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     if (header.requestId != id) return CallStatus::TransportFailed;
-    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(header, probe, error);
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
     if (PdfType(header) != MessageType::BoolResult || header.payloadSize != sizeof(BoolResultPayload)) {
         error = L"PDF worker returned an invalid text-layer result.";
         return CallStatus::TransportFailed;
     }
     BoolResultPayload result{};
-    if (!ReadExact(responseRead_.Get(), &result, sizeof(result), probe, error)) {
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     hasText = result.value != 0u;
     return CallStatus::Success;
 }
 
-#define QIEWER_PDF_RETRY_CALL(expr) \
+#define QIEWER_PDF_RETRY_CALL(channel, expr) \
     do { \
         error.clear(); \
         CallStatus status = (expr); \
         if (status == CallStatus::TransportFailed) { \
-            AppendWorkerExitDiagnosticLocked(error); \
-            ResetWorkerLocked(); \
+            AppendWorkerExitDiagnosticLocked((channel), error); \
+            ResetWorkerLocked((channel)); \
             error.clear(); \
             status = (expr); \
-            if (status == CallStatus::TransportFailed) ResetWorkerLocked(); \
+            if (status == CallStatus::TransportFailed) { \
+                AppendWorkerExitDiagnosticLocked((channel), error); \
+                ResetWorkerLocked((channel)); \
+            } \
         } \
         return status; \
     } while (false)
@@ -1105,22 +1204,21 @@ CallStatus PdfWorkerClient::Open(
 CallStatus PdfWorkerClient::Open(
     const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation, std::uint64_t* sessionLease) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
     error.clear();
     if (sessionLease) *sessionLease = 0u;
-    // An obsolete queued open must not tear down a newer live session after
-    // it finally acquires the transport lock.
     if (probe && probe()) return CallStatus::Cancelled;
-    // A Host document open requests fresh metadata, including same-path return.
-    // Reset the execution-local single document instead of retaining its stream.
-    ResetWorkerLocked();
-    CallStatus status = OpenLocked(path, pageCount, error, probe, generation);
+    // Protocol v1.3: do NOT kill the warm foreground worker on Open!
+    // The worker maintains a 4-document LRU keyed by path + FileIdentityRecord
+    // so compare-mode dual PDFs stay cached while replaced files reopen cleanly.
+    CallStatus status = OpenLocked(foregroundChannel_, path, pageCount, error, probe, generation);
     if (RetryableTransportFailureLocked(status, error)) {
-        ResetWorkerLocked();
-        status = OpenLocked(path, pageCount, error, probe, generation);
+        ResetWorkerLocked(foregroundChannel_);
+        status = OpenLocked(foregroundChannel_, path, pageCount, error, probe, generation);
     }
     if (status == CallStatus::Success) {
         if (sessionLease) {
+            std::lock_guard<std::mutex> leaseLock(leaseMutex_);
             do {
                 ++sessionLeaseSerial_;
             } while (sessionLeaseSerial_ == 0u ||
@@ -1129,7 +1227,10 @@ CallStatus PdfWorkerClient::Open(
             *sessionLease = sessionLeaseSerial_;
         }
     } else if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed) {
-        ResetWorkerLocked();
+        if (status == CallStatus::TransportFailed) {
+            AppendWorkerExitDiagnosticLocked(foregroundChannel_, error);
+        }
+        ResetWorkerLocked(foregroundChannel_);
     }
     return status;
 }
@@ -1143,21 +1244,32 @@ CallStatus PdfWorkerClient::Open(
 }
 
 void PdfWorkerClient::ReleaseSession(std::uint64_t sessionLease) noexcept {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    // A late old wrapper retires only its own usage.  The worker transport is
-    // reclaimed after the last real host wrapper, so an older release cannot
-    // close a newer open or interrupt a still-live session.
-    if (sessionLease != 0u && activeSessionLeases_.erase(sessionLease) != 0u &&
-        activeSessionLeases_.empty()) {
-        ResetWorkerLocked();
+    if (sessionLease == 0u) return;
+    bool retireWorkers = false;
+    {
+        std::lock_guard<std::mutex> leaseLock(leaseMutex_);
+        if (activeSessionLeases_.erase(sessionLease) != 0u && activeSessionLeases_.empty()) {
+            retireWorkers = true;
+        }
+    }
+    if (retireWorkers) {
+        std::scoped_lock lock(foregroundChannel_.ioMutex_, backgroundChannel_.ioMutex_);
+        // Re-check under both locks in case a concurrent Open acquired a new lease.
+        std::lock_guard<std::mutex> leaseLock(leaseMutex_);
+        if (activeSessionLeases_.empty()) {
+            ResetWorkerLocked(foregroundChannel_);
+            ResetWorkerLocked(backgroundChannel_);
+        }
     }
 }
 
 CallStatus PdfWorkerClient::PageDescriptor(
     const std::wstring& path, std::uint32_t pageIndex, PdfPageDescriptor& descriptor,
     std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(PageDescriptorLocked(path, pageIndex, descriptor, error, probe, generation));
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        foregroundChannel_,
+        PageDescriptorLocked(foregroundChannel_, path, pageIndex, descriptor, error, probe, generation));
 }
 
 CallStatus PdfWorkerClient::PageDescriptor(
@@ -1172,8 +1284,10 @@ CallStatus PdfWorkerClient::RenderPreview(
     const std::wstring& path, std::uint32_t pageIndex, std::uint32_t maximumEdge,
     std::shared_ptr<DecodedImage>& image, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(RenderPreviewLocked(path, pageIndex, maximumEdge, image, error, probe, generation));
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        foregroundChannel_,
+        RenderPreviewLocked(foregroundChannel_, path, pageIndex, maximumEdge, image, error, probe, generation));
 }
 
 CallStatus PdfWorkerClient::RenderPreview(
@@ -1185,21 +1299,74 @@ CallStatus PdfWorkerClient::RenderPreview(
         PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), generation);
 }
 
+CallStatus PdfWorkerClient::RenderPreviewBatch(
+    const std::wstring& path,
+    const std::vector<std::uint32_t>& pageIndices,
+    std::uint32_t maximumEdge,
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
+    std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>* descriptors,
+    std::wstring& error,
+    const PdfCancellationProbe& probe,
+    std::uint64_t generation) {
+    out.clear();
+    if (descriptors) descriptors->clear();
+    error.clear();
+    if (pageIndices.empty()) return CallStatus::Success;
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+
+    // Batch thumbnails run on the dedicated background channel so foreground
+    // page flips and descriptors are never blocked by thumbnail walls.
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
+    out.reserve(pageIndices.size());
+    if (descriptors) descriptors->reserve(pageIndices.size());
+
+    std::size_t offset = 0u;
+    while (offset < pageIndices.size()) {
+        if (probe && probe()) {
+            error = L"已取消";
+            return CallStatus::Cancelled;
+        }
+        const std::uint32_t chunkCount = static_cast<std::uint32_t>(
+            std::min<std::size_t>(kPdfRingSlotCount, pageIndices.size() - offset));
+        CallStatus status = RenderPreviewBatchChunkLocked(
+            backgroundChannel_, path, pageIndices.data() + offset, chunkCount,
+            maximumEdge, out, descriptors, error, probe, generation);
+        if (status == CallStatus::TransportFailed) {
+            AppendWorkerExitDiagnosticLocked(backgroundChannel_, error);
+            ResetWorkerLocked(backgroundChannel_);
+            error.clear();
+            status = RenderPreviewBatchChunkLocked(
+                backgroundChannel_, path, pageIndices.data() + offset, chunkCount,
+                maximumEdge, out, descriptors, error, probe, generation);
+            if (status == CallStatus::TransportFailed) {
+                AppendWorkerExitDiagnosticLocked(backgroundChannel_, error);
+                ResetWorkerLocked(backgroundChannel_);
+            }
+        }
+        if (status != CallStatus::Success) return status;
+        offset += chunkCount;
+    }
+    return CallStatus::Success;
+}
+
 CallStatus PdfWorkerClient::RenderPng(
     const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
     std::uint64_t generation, FileIdentityRecord* committedIdentity) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    // A lost export response is publication-ambiguous.  Do not replay a file
-    // request automatically; the proxy treats TransportFailed as terminal for
-    // export and preserves any unknown worker stages for diagnosis.
+    // Export runs on backgroundChannel_ so multi-page PNG export never blocks
+    // interactive foreground browsing/page flips.
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
     error.clear();
     if (committedIdentity) *committedIdentity = {};
     const CallStatus status = RenderPngLocked(
-        path, pageIndex, outputPath, targetDpi, error, probe, generation, committedIdentity);
+        backgroundChannel_, path, pageIndex, outputPath, targetDpi,
+        error, probe, generation, committedIdentity);
     if (status == CallStatus::TransportFailed) {
-        AppendWorkerExitDiagnosticLocked(error);
-        ResetWorkerLocked();
+        AppendWorkerExitDiagnosticLocked(backgroundChannel_, error);
+        ResetWorkerLocked(backgroundChannel_);
     }
     return status;
 }
@@ -1218,8 +1385,10 @@ CallStatus PdfWorkerClient::RenderPng(
 CallStatus PdfWorkerClient::ExtractTextPages(
     const std::wstring& path, std::vector<std::wstring>& pages, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(ExtractTextPagesLocked(path, pages, error, probe, generation));
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        backgroundChannel_,
+        ExtractTextPagesLocked(backgroundChannel_, path, pages, error, probe, generation));
 }
 
 CallStatus PdfWorkerClient::ExtractTextPages(
@@ -1233,8 +1402,10 @@ CallStatus PdfWorkerClient::ExtractTextPages(
 CallStatus PdfWorkerClient::SearchText(
     const std::wstring& path, const std::wstring& query, PdfTextSearchReport& report,
     std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(SearchTextLocked(path, query, report, error, probe, generation));
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        backgroundChannel_,
+        SearchTextLocked(backgroundChannel_, path, query, report, error, probe, generation));
 }
 
 CallStatus PdfWorkerClient::SearchText(
@@ -1248,8 +1419,10 @@ CallStatus PdfWorkerClient::SearchText(
 CallStatus PdfWorkerClient::HasText(
     const std::wstring& path, bool& hasText, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(HasTextLocked(path, hasText, error, probe, generation));
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        backgroundChannel_,
+        HasTextLocked(backgroundChannel_, path, hasText, error, probe, generation));
 }
 
 CallStatus PdfWorkerClient::HasText(
@@ -1263,49 +1436,62 @@ CallStatus PdfWorkerClient::HasText(
 #undef QIEWER_PDF_RETRY_CALL
 
 bool PdfWorkerClient::SetCacheQuota(std::uint64_t bytes, std::wstring& error) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    const bool workerWasAlive = WorkerAliveLocked();
-    desiredCacheQuota_ = std::min(bytes, kMaximumRenderCacheQuota);
-    if (!EnsureWorkerLocked(error)) return false;
-    if (!workerWasAlive) return true;
+    const std::uint64_t clamped = std::min(bytes, kMaximumRenderCacheQuota);
+    desiredCacheQuota_.store(clamped, std::memory_order_release);
 
-    CacheQuotaPayload payload{};
-    payload.bytes = desiredCacheQuota_;
-    const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::SetCacheQuota, 0u, sizeof(payload), id, error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
-        ResetWorkerLocked();
-        return false;
-    }
-    const CallStatus status = ReadResultLocked(id, 0u, nullptr, error);
-    if (status != CallStatus::Success) {
-        ResetWorkerLocked();
-        return false;
-    }
-    return true;
+    const auto applyQuota = [&](WorkerChannel& channel, bool ensureLaunch) -> bool {
+        std::lock_guard<std::mutex> lock(channel.ioMutex_);
+        const bool wasAlive = WorkerAliveLocked(channel);
+        if (!wasAlive && !ensureLaunch) return true;
+        if (EnsureWorkerLocked(channel, error) != CallStatus::Success) return false;
+        if (!wasAlive) return true;
+        CacheQuotaPayload payload{};
+        payload.bytes = clamped;
+        const RequestId id = NextRequestIdLocked(channel);
+        if (!SendHeaderLocked(channel, MessageType::SetCacheQuota, 0u, sizeof(payload), id, error) ||
+            !WriteExact(channel, &payload, sizeof(payload), error)) {
+            ResetWorkerLocked(channel);
+            return false;
+        }
+        if (ReadResultLocked(channel, id, 0u, {}, error) != CallStatus::Success) {
+            ResetWorkerLocked(channel);
+            return false;
+        }
+        return true;
+    };
+
+    const bool fgOk = applyQuota(foregroundChannel_, true);
+    std::wstring bgIgnored;
+    (void)applyQuota(backgroundChannel_, false);
+    return fgOk;
 }
 
 bool PdfWorkerClient::CrashProbeForTest(std::wstring& error) {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    if (!EnsureWorkerLocked(error)) return false;
-    const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::CrashProbe, 0u, 0u, id, error)) {
-        ResetWorkerLocked();
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
+    if (EnsureWorkerLocked(foregroundChannel_, error) != CallStatus::Success) return false;
+    const RequestId id = NextRequestIdLocked(foregroundChannel_);
+    if (!SendHeaderLocked(foregroundChannel_, MessageType::CrashProbe, 0u, 0u, id, error)) {
+        ResetWorkerLocked(foregroundChannel_);
         return false;
     }
     fasticc::ipc::MessageHeader ignored{};
-    const bool unexpectedlyReplied = ReadHeader(responseRead_.Get(), ignored, 0u, nullptr, error);
+    const bool unexpectedlyReplied = ReadHeader(foregroundChannel_, ignored, 0u, {}, error);
     if (unexpectedlyReplied) {
         error = L"PDF worker crash probe unexpectedly replied.";
         return false;
     }
-    ResetWorkerLocked();
+    ResetWorkerLocked(foregroundChannel_);
     return true;
 }
 
 std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    return static_cast<std::uint32_t>(processId_);
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
+    return static_cast<std::uint32_t>(foregroundChannel_.processId_);
+}
+
+std::uint32_t PdfWorkerClient::BackgroundWorkerProcessIdForTest() const noexcept {
+    std::lock_guard<std::mutex> lock(backgroundChannel_.ioMutex_);
+    return static_cast<std::uint32_t>(backgroundChannel_.processId_);
 }
 
 std::uint64_t PdfWorkerClient::ResourceTransferAttemptsForTest() const noexcept {
@@ -1313,15 +1499,10 @@ std::uint64_t PdfWorkerClient::ResourceTransferAttemptsForTest() const noexcept 
 }
 
 void PdfWorkerClient::Shutdown() noexcept {
-    std::lock_guard<std::mutex> lock(ioMutex_);
-    if (WorkerAliveLocked() && commandWrite_) {
-        std::wstring ignored;
-        const RequestId id = NextRequestIdLocked();
-        if (SendHeaderLocked(MessageType::Shutdown, 0u, 0u, id, ignored)) {
-            (void)ReadResultLocked(id, 0u, nullptr, ignored);
-        }
-    }
-    ResetWorkerLocked();
+    std::scoped_lock lock(foregroundChannel_.ioMutex_, backgroundChannel_.ioMutex_);
+    ShutdownChannelLocked(foregroundChannel_);
+    ShutdownChannelLocked(backgroundChannel_);
+    std::lock_guard<std::mutex> leaseLock(leaseMutex_);
     activeSessionLeases_.clear();
 }
 
@@ -1336,6 +1517,7 @@ PdfWorkerClient& PdfWorkerClient::Shared() noexcept {
 }
 PdfWorkerClient::~PdfWorkerClient() = default;
 std::uint32_t PdfWorkerClient::WorkerProcessIdForTest() const noexcept { return 0u; }
+std::uint32_t PdfWorkerClient::BackgroundWorkerProcessIdForTest() const noexcept { return 0u; }
 std::uint64_t PdfWorkerClient::ResourceTransferAttemptsForTest() const noexcept { return 0u; }
 }
 #endif

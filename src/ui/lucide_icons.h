@@ -2,11 +2,17 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
 
 // Execution-only presentation adapter. Each caller owns its button geometry,
-// state, DPI and lifetime; SVG data is immutable and no drawing cache is added.
+// state, DPI and lifetime; SVG data is immutable. GlyphBitmapCache is a pure,
+// bounded UI-thread presentation cache (not a business or image cache).
 namespace qiewer::lucide {
 #include "../../third_party/lucide_icons/paths.inc"
 
@@ -120,4 +126,232 @@ inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color,
         else Stroke(target, rect, icon, color, strokeWidth);
     }
 }
+
+// Bounded UI-thread presentation cache storing 4x box-filtered premultiplied
+// 32bpp alpha DIBs for crisp native GDI compositing without GDI+ lock contention.
+// Owned by the presentation window; cleared on DPI/theme change and teardown.
+class GlyphBitmapCache {
+public:
+    static constexpr std::size_t kMaxEntries = 128u;
+    static constexpr int kMaxCachedExtent = 128;
+
+    GlyphBitmapCache() = default;
+    ~GlyphBitmapCache() noexcept { Clear(); }
+    GlyphBitmapCache(const GlyphBitmapCache&) = delete;
+    GlyphBitmapCache& operator=(const GlyphBitmapCache&) = delete;
+
+    void Clear() noexcept {
+        for (auto& entry : entries_) {
+            if (entry.bitmap) {
+                DeleteObject(entry.bitmap);
+                entry.bitmap = nullptr;
+            }
+        }
+        entries_.clear();
+        if (scratchBitmap_) {
+            DeleteObject(scratchBitmap_);
+            scratchBitmap_ = nullptr;
+            scratchBits_ = nullptr;
+            scratchWidth_ = 0;
+            scratchHeight_ = 0;
+        }
+        if (memDc_) {
+            DeleteDC(memDc_);
+            memDc_ = nullptr;
+        }
+        clock_ = 0u;
+    }
+
+    bool Draw(HDC target, const RECT& rect, Icon icon, COLORREF color,
+        float strokeWidth = kToolbarStrokeWidth) noexcept {
+        const int w = rect.right - rect.left;
+        const int h = rect.bottom - rect.top;
+        if (!target || w <= 0 || h <= 0 || w > kMaxCachedExtent || h > kMaxCachedExtent) {
+            return false;
+        }
+        const int strokeTenths = static_cast<int>(std::lround(strokeWidth * 10.0f));
+        const Key key{icon, w, h, color & 0x00FFFFFFu, strokeTenths};
+
+        if (!EnsureDc(target)) return false;
+
+        HBITMAP cached = FindLocked(key);
+        if (!cached) {
+            cached = RasterizeAndInsert(target, key, strokeWidth);
+            if (!cached) return false;
+        }
+
+        const HGDIOBJ oldBmp = SelectObject(memDc_, cached);
+        if (!oldBmp || oldBmp == HGDI_ERROR) return false;
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.BlendFlags = 0;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        const BOOL ok = GdiAlphaBlend(
+            target, rect.left, rect.top, w, h,
+            memDc_, 0, 0, w, h, blend);
+        SelectObject(memDc_, oldBmp);
+        return ok != FALSE;
+    }
+
+    std::size_t Size() const noexcept { return entries_.size(); }
+
+private:
+    struct Key {
+        Icon icon = Icon::FolderOpen;
+        int width = 0;
+        int height = 0;
+        COLORREF color = 0;
+        int strokeTenths = 0;
+
+        bool operator==(const Key& o) const noexcept {
+            return icon == o.icon && width == o.width && height == o.height &&
+                color == o.color && strokeTenths == o.strokeTenths;
+        }
+    };
+
+    struct Entry {
+        Key key{};
+        HBITMAP bitmap = nullptr;
+        std::uint64_t lastUsed = 0u;
+    };
+
+    bool EnsureDc(HDC target) noexcept {
+        if (memDc_) return true;
+        memDc_ = CreateCompatibleDC(target);
+        return memDc_ != nullptr;
+    }
+
+    bool EnsureScratch(HDC target, int sw, int sh) noexcept {
+        if (scratchBitmap_ && scratchBits_ && scratchWidth_ >= sw && scratchHeight_ >= sh) {
+            return true;
+        }
+        if (scratchBitmap_) {
+            DeleteObject(scratchBitmap_);
+            scratchBitmap_ = nullptr;
+            scratchBits_ = nullptr;
+            scratchWidth_ = 0;
+            scratchHeight_ = 0;
+        }
+        const int allocW = std::max(sw, scratchWidth_);
+        const int allocH = std::max(sh, scratchHeight_);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = allocW;
+        bmi.bmiHeader.biHeight = -allocH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(target, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits) {
+            if (dib) DeleteObject(dib);
+            return false;
+        }
+        scratchBitmap_ = dib;
+        scratchBits_ = static_cast<std::uint32_t*>(bits);
+        scratchWidth_ = allocW;
+        scratchHeight_ = allocH;
+        return true;
+    }
+
+    HBITMAP FindLocked(const Key& key) noexcept {
+        for (auto& entry : entries_) {
+            if (entry.key == key && entry.bitmap) {
+                entry.lastUsed = ++clock_;
+                return entry.bitmap;
+            }
+        }
+        return nullptr;
+    }
+
+    HBITMAP RasterizeAndInsert(HDC target, const Key& key, float strokeWidth) noexcept {
+        const int sw = key.width * 4;
+        const int sh = key.height * 4;
+        if (!EnsureScratch(target, sw, sh)) return nullptr;
+
+        // Clear only the used 4x region to black (0 coverage).
+        for (int row = 0; row < sh; ++row) {
+            std::memset(
+                scratchBits_ + static_cast<std::size_t>(row) * static_cast<std::size_t>(scratchWidth_),
+                0,
+                static_cast<std::size_t>(sw) * sizeof(std::uint32_t));
+        }
+
+        const HGDIOBJ oldBmp = SelectObject(memDc_, scratchBitmap_);
+        if (!oldBmp || oldBmp == HGDI_ERROR) return nullptr;
+        const RECT highRes{0, 0, sw, sh};
+        const bool stroked = Stroke(memDc_, highRes, key.icon, RGB(255, 255, 255), strokeWidth);
+        GdiFlush();
+        SelectObject(memDc_, oldBmp);
+        if (!stroked) return nullptr;
+
+        BITMAPINFO dstBmi{};
+        dstBmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        dstBmi.bmiHeader.biWidth = key.width;
+        dstBmi.bmiHeader.biHeight = -key.height;
+        dstBmi.bmiHeader.biPlanes = 1;
+        dstBmi.bmiHeader.biBitCount = 32;
+        dstBmi.bmiHeader.biCompression = BI_RGB;
+        void* dstRaw = nullptr;
+        HBITMAP dstBmp = CreateDIBSection(target, &dstBmi, DIB_RGB_COLORS, &dstRaw, nullptr, 0);
+        if (!dstBmp || !dstRaw) {
+            if (dstBmp) DeleteObject(dstBmp);
+            return nullptr;
+        }
+
+        const std::uint32_t cr = GetRValue(key.color);
+        const std::uint32_t cg = GetGValue(key.color);
+        const std::uint32_t cb = GetBValue(key.color);
+        auto* dstPixels = static_cast<std::uint32_t*>(dstRaw);
+        const std::size_t srcStride = static_cast<std::size_t>(scratchWidth_);
+
+        for (int y = 0; y < key.height; ++y) {
+            std::uint32_t* dstRow = dstPixels + static_cast<std::size_t>(y) * static_cast<std::size_t>(key.width);
+            const std::size_t syBase = static_cast<std::size_t>(y) * 4u;
+            for (int x = 0; x < key.width; ++x) {
+                const std::size_t sxBase = static_cast<std::size_t>(x) * 4u;
+                std::uint32_t sum = 0u;
+                for (std::size_t dy = 0u; dy < 4u; ++dy) {
+                    const std::uint32_t* srcRow = scratchBits_ + (syBase + dy) * srcStride + sxBase;
+                    sum += (srcRow[0] & 0xFFu) + (srcRow[1] & 0xFFu) +
+                           (srcRow[2] & 0xFFu) + (srcRow[3] & 0xFFu);
+                }
+                const std::uint32_t alpha = (sum + 8u) >> 4u;
+                if (alpha == 0u) {
+                    dstRow[x] = 0u;
+                } else if (alpha >= 255u) {
+                    dstRow[x] = 0xFF000000u | (cr << 16u) | (cg << 8u) | cb;
+                } else {
+                    const std::uint32_t pr = (cr * alpha + 127u) / 255u;
+                    const std::uint32_t pg = (cg * alpha + 127u) / 255u;
+                    const std::uint32_t pb = (cb * alpha + 127u) / 255u;
+                    dstRow[x] = (alpha << 24u) | (pr << 16u) | (pg << 8u) | pb;
+                }
+            }
+        }
+
+        if (entries_.size() >= kMaxEntries) {
+            auto victim = std::min_element(entries_.begin(), entries_.end(),
+                [](const Entry& a, const Entry& b) { return a.lastUsed < b.lastUsed; });
+            if (victim != entries_.end()) {
+                if (victim->bitmap) DeleteObject(victim->bitmap);
+                victim->key = key;
+                victim->bitmap = dstBmp;
+                victim->lastUsed = ++clock_;
+                return dstBmp;
+            }
+        }
+        entries_.push_back(Entry{key, dstBmp, ++clock_});
+        return dstBmp;
+    }
+
+    HDC memDc_ = nullptr;
+    HBITMAP scratchBitmap_ = nullptr;
+    std::uint32_t* scratchBits_ = nullptr;
+    int scratchWidth_ = 0;
+    int scratchHeight_ = 0;
+    std::uint64_t clock_ = 0u;
+    std::vector<Entry> entries_;
+};
 }

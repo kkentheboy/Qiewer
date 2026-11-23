@@ -1563,6 +1563,7 @@ add_test(NAME QiewerAsyncLifecycleTests COMMAND QiewerAsyncLifecycleTests)
 add_executable(QiewerBrowseNavigationStateTests
     tools/tests/test_browse_navigation_state.cpp
     src/browse_runtime.cpp
+    $<$<BOOL:${WIN32}>:src/ui_motion_runtime.cpp>
 )
 target_compile_features(QiewerBrowseNavigationStateTests PRIVATE cxx_std_17)
 target_include_directories(QiewerBrowseNavigationStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

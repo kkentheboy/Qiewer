@@ -2067,10 +2067,14 @@ ThumbnailProviderStatus QueryThumbnailProviderStatus(bool runProviderSelfCheck) 
     return status;
 }
 
-bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell) {
+bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(
+    bool refreshShell, const std::atomic<bool>* shouldCancel) {
     bool ok = true;
     bool changed = false;
     for (const wchar_t* extension : kAllSupportedThumbnailExtensions) {
+        if (shouldCancel && shouldCancel->load(std::memory_order_acquire)) {
+            return false;
+        }
         std::wstring observed;
         if (QueryTakeoverState(extension, ExpectedHandlerForExtension(extension), observed) !=
             ThumbnailTakeoverState::Owned) {
@@ -2082,6 +2086,9 @@ bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell) {
         bool extensionChanged = false;
         ok = SynchronizeShellTypeOverlayWithActualDefault(extension, &extensionChanged) && ok;
         changed = changed || extensionChanged;
+    }
+    if (shouldCancel && shouldCancel->load(std::memory_order_acquire)) {
+        return false;
     }
     if (changed && refreshShell) RefreshExplorerAssociationOverlays();
     return ok;

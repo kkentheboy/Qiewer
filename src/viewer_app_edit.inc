@@ -681,7 +681,7 @@
                 cy - trackHalf,
                 channel.right,
                 cy + trackHalf + 1};
-            qiewer::editorshell::PaintSmoothRoundRect(
+            app->roundRectSurfaceCache_.Paint(
                 dc, trackRect, static_cast<float>(trackHalf),
                 RGB(255, 255, 255), true, RGB(218, 222, 228), false, 0);
             const int rangeMin = static_cast<int>(SendMessageW(control, TBM_GETRANGEMIN, 0, 0));
@@ -697,7 +697,7 @@
             const int activeRight = std::clamp<int>(std::max(originX, cx), channel.left, channel.right);
             if (activeRight > activeLeft) {
                 const RECT activeTrack{activeLeft, cy - trackHalf, activeRight, cy + trackHalf + 1};
-                qiewer::editorshell::PaintSmoothRoundRect(
+                app->roundRectSurfaceCache_.Paint(
                     dc, activeTrack, static_cast<float>(trackHalf),
                     RGB(255, 255, 255), true,
                     enabled ? RGB(212, 162, 114) : RGB(202, 205, 210), false, 0);

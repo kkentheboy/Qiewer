@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -506,13 +507,39 @@ bool WriteRawCoreLegacyBitmap(
         if (file == INVALID_HANDLE_VALUE) return false;
         bool ok = true;
         auto writeExact = [&](const void* data, DWORD bytes) {
-            DWORD written = 0u;
-            return WriteFile(file, data, bytes, &written, nullptr) && written == bytes;
+            const auto* cursor = static_cast<const unsigned char*>(data);
+            DWORD remaining = bytes;
+            while (remaining != 0u) {
+                DWORD written = 0u;
+                if (!WriteFile(file, cursor, remaining, &written, nullptr) || written == 0u) return false;
+                cursor += written;
+                remaining -= written;
+            }
+            return true;
         };
-        ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
-        std::vector<unsigned char> row(stride, 0u);
+        constexpr std::size_t kBmpWriteChunkBytes = 2u * 1024u * 1024u;
+        const std::size_t headerBytes = sizeof(fileHeader) + sizeof(infoHeader);
+        const std::size_t chunkCapacity = std::max<std::size_t>(kBmpWriteChunkBytes, headerBytes + stride);
+        std::vector<unsigned char> chunk(chunkCapacity);
+        std::size_t chunkUsed = 0u;
+        auto flushChunk = [&]() {
+            if (chunkUsed == 0u) return true;
+            const bool flushed = writeExact(chunk.data(), static_cast<DWORD>(chunkUsed));
+            chunkUsed = 0u;
+            return flushed;
+        };
+        std::memcpy(chunk.data(), &fileHeader, sizeof(fileHeader));
+        std::memcpy(chunk.data() + sizeof(fileHeader), &infoHeader, sizeof(infoHeader));
+        chunkUsed = headerBytes;
+
+        const std::size_t pixelRowBytes = static_cast<std::size_t>(oriented.width) * 3u;
+        const std::size_t padBytes = stride - pixelRowBytes;
         for (std::uint32_t y = 0u; ok && y < oriented.height; ++y) {
-            std::fill(row.begin(), row.end(), 0u);
+            if (chunkUsed + stride > chunk.size()) {
+                ok = flushChunk();
+                if (!ok) break;
+            }
+            unsigned char* row = chunk.data() + chunkUsed;
             for (std::uint32_t x = 0u; x < oriented.width; ++x) {
                 const auto sourcePoint = qiewer::raw::MapOrientedRawPixelToSource(
                     x, y, dimensions.width, dimensions.height, orientation);
@@ -523,8 +550,10 @@ bool WriteRawCoreLegacyBitmap(
                 row[out + 1u] = rgb[in + 1u];
                 row[out + 2u] = rgb[in];
             }
-            ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
+            if (padBytes != 0u) std::memset(row + pixelRowBytes, 0, padBytes);
+            chunkUsed += stride;
         }
+        if (ok) ok = flushChunk();
         CloseHandle(file);
         if (!ok) DeleteFileW(outputPath.c_str());
         return ok;

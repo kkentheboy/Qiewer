@@ -67,13 +67,33 @@
         fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_MEASURE", line);
     }
 
+    fasticc::CancellableMutex& HeavyMutexForLane(fasticc::HeavyAdmissionLane lane) noexcept {
+        switch (lane) {
+            case fasticc::HeavyAdmissionLane::RecipePreview:
+            case fasticc::HeavyAdmissionLane::CompareDetail:
+            case fasticc::HeavyAdmissionLane::OcrRegional:
+                return heavyInteractiveMutex_;
+            case fasticc::HeavyAdmissionLane::RecipeSave:
+            case fasticc::HeavyAdmissionLane::Compression:
+            case fasticc::HeavyAdmissionLane::WebpPrepare:
+                return heavyDiskIoMutex_;
+        }
+        return heavyDiskIoMutex_;
+    }
+
+    void NotifyHeavyOperationCancel() noexcept {
+        heavyInteractiveMutex_.NotifyCancel();
+        heavyDiskIoMutex_.NotifyCancel();
+    }
+
     template <typename Cancelled>
-    std::unique_lock<std::mutex> AcquireHeavyOperation(
+    std::unique_lock<fasticc::CancellableMutex> AcquireHeavyOperation(
         fasticc::HeavyAdmissionLane lane, Cancelled&& cancelled) {
+        auto& laneMutex = HeavyMutexForLane(lane);
         auto observation = LoadControlledHeavyObservation(lane);
         if (!observation) {
             return fasticc::AcquireCancellableLock(
-                heavyOperationMutex_, std::forward<Cancelled>(cancelled));
+                laneMutex, std::forward<Cancelled>(cancelled));
         }
 
         const DWORD pid = GetCurrentProcessId();
@@ -81,10 +101,10 @@
         fasticc::AppendDiagnosticLog(L"HEAVY_ADMISSION_MEASURE",
             L"event=begin lane=" + std::wstring(ControlledHeavyLaneName(lane)) +
                 L" pid=" + std::to_wstring(pid) + L" tid=" + std::to_wstring(tid));
-        std::unique_lock<std::mutex> lock;
+        std::unique_lock<fasticc::CancellableMutex> lock;
         try {
             lock = fasticc::AcquireCancellableLockObserved(
-                heavyOperationMutex_, std::forward<Cancelled>(cancelled), observation);
+                laneMutex, std::forward<Cancelled>(cancelled), observation);
         } catch (...) {
             LogControlledHeavyObservation(L"end_exception", *observation);
             throw;
@@ -975,7 +995,8 @@
         admissionRecipe.Append(admissionCrop);
         editWorkspaceRuntime_.SetRecipeSourceImage(thumbnailImage);
         editWorkspaceRuntime_.ReplaceRecipe(admissionRecipe);
-        auto heavyHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        auto heavyHolder = fasticc::AcquireCancellableLock(
+            HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipePreview), []() { return false; });
         const auto admissionChecks = std::make_shared<std::atomic<unsigned>>(0u);
         QueueRecipePreviewUpgrade(thumbnailSource, imageLoad_.CurrentGeneration(), 256u, admissionChecks);
         const auto queuedPreviewGeneration = editWorkspaceRuntime_.CurrentRecipePreviewGeneration();
@@ -2347,7 +2368,8 @@
             try {
                 auxiliaryThreads_.emplace_back([this, holderReady]() {
                     auto holder = fasticc::AcquireCancellableLock(
-                        heavyOperationMutex_, [this]() { return shuttingDown_.load(std::memory_order_acquire); });
+                        HeavyMutexForLane(fasticc::HeavyAdmissionLane::WebpPrepare),
+                        [this]() { return shuttingDown_.load(std::memory_order_acquire); });
                     if (!holder.owns_lock()) return;
                     holderReady->store(true, std::memory_order_release);
                     while (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -2473,7 +2495,8 @@
         // the production mutex for 2500 ms. The stale recipe generation is then
         // retired while still waiting, before the mutex is released.
         auto previewWait = installObservation(fasticc::HeavyAdmissionLane::RecipePreview);
-        auto previewHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        auto previewHolder = fasticc::AcquireCancellableLock(
+            HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipePreview), []() { return false; });
         QueueRecipePreviewUpgrade(sourcePath, imageLoad_.CurrentGeneration(), 256u);
         const bool previewWaitEntered = waitFor([&]() { return observationEntered(previewWait); }, 3000u, false);
         if (previewWaitEntered) Sleep(2500u);
@@ -2496,7 +2519,8 @@
         // supersedes the waiting request, so no stale failure dialog or output
         // path is created when its terminal is delivered.
         auto recipeSaveObservation = installObservation(fasticc::HeavyAdmissionLane::RecipeSave);
-        auto recipeSaveHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        auto recipeSaveHolder = fasticc::AcquireCancellableLock(
+            HeavyMutexForLane(fasticc::HeavyAdmissionLane::RecipeSave), []() { return false; });
         fasticc::RecipeSaveSubmissionAuthority queuedRecipeSave{};
         const bool recipeSaveQueued = QueueRecipeSaveSnapshot(
             sourcePath, currentImage_, currentImage_, admissionRecipe, false,
@@ -2530,7 +2554,7 @@
                                                const wchar_t* label,
                                                const std::function<void()>& start) {
             auto observation = installObservation(lane);
-            auto holder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+            auto holder = fasticc::AcquireCancellableLock(HeavyMutexForLane(lane), []() { return false; });
             start();
             const bool entered = waitFor([&]() { return observationEntered(observation); }, 5000u, false);
             if (compression_.busy) CancelCompression();
@@ -2569,7 +2593,8 @@
         bool compareFinished = false;
         bool comparePaneReady = false;
         auto compareObservation = installObservation(fasticc::HeavyAdmissionLane::CompareDetail);
-        auto compareHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+        auto compareHolder = fasticc::AcquireCancellableLock(
+            HeavyMutexForLane(fasticc::HeavyAdmissionLane::CompareDetail), []() { return false; });
         const bool compareEntry = compareIdentity.valid &&
             EnterCompareWithPastedSource(FileImageLoadSource(compareSource), CompareLoadReason::Paste);
         if (compareEntry) {
@@ -2630,7 +2655,8 @@
             check(false, L"OcrRegional requires WindowsLocal OCR and project-local process TEMP");
         } else {
             auto ocrObservation = installObservation(fasticc::HeavyAdmissionLane::OcrRegional);
-            auto ocrHolder = fasticc::AcquireCancellableLock(heavyOperationMutex_, []() { return false; });
+            auto ocrHolder = fasticc::AcquireCancellableLock(
+                HeavyMutexForLane(fasticc::HeavyAdmissionLane::OcrRegional), []() { return false; });
             fasticc::RedactPoint p0{}; p0.u = 0.1f; p0.v = 0.1f;
             fasticc::RedactPoint p1{}; p1.u = 0.9f; p1.v = 0.1f;
             fasticc::RedactPoint p2{}; p2.u = 0.5f; p2.v = 0.9f;

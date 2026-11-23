@@ -1,6 +1,16 @@
 #include "thread_pool.h"
 
+#include <algorithm>
 #include <stdexcept>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#pragma comment(lib, "ole32.lib")
+#endif
 
 namespace fasticc {
 namespace {
@@ -11,7 +21,7 @@ thread_local const ThreadPool* gCurrentThreadPool = nullptr;
 std::size_t DefaultWorkerCount() {
     const unsigned int hardware = std::max(1u, std::thread::hardware_concurrency());
     if (hardware <= 2u) return 2u;
-    return std::max<std::size_t>(2u, std::min<std::size_t>(8u, hardware - 2u));
+    return std::clamp<std::size_t>(static_cast<std::size_t>(hardware - 2u), 2u, 16u);
 }
 
 }  // namespace
@@ -80,6 +90,19 @@ bool ThreadPool::IsCurrentWorker() const noexcept {
 }
 
 void ThreadPool::WorkerLoop() {
+#ifdef _WIN32
+    // Hold COM MTA for the entire lifetime of each pool worker thread so
+    // hot-path parallel ICC / WIC tasks avoid per-chunk CoInitializeEx churn.
+    struct ScopedWorkerComMta {
+        HRESULT hr = E_FAIL;
+        ScopedWorkerComMta() noexcept {
+            hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        }
+        ~ScopedWorkerComMta() noexcept {
+            if (SUCCEEDED(hr)) CoUninitialize();
+        }
+    } comMta;
+#endif
     struct ScopedWorkerRegistration {
         const ThreadPool* previous = nullptr;
         explicit ScopedWorkerRegistration(const ThreadPool* pool) noexcept

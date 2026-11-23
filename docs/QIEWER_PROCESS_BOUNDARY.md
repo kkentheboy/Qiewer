@@ -185,10 +185,14 @@ has meaningful color, while Full RAW remains the existing separate quality path.
 Isolated preview results carry typed `RawWorkerPreviewSource` provenance
 (`EmbeddedJpeg`, `LibRawDeveloped`, `WicRawDeveloped`, or `Unknown`) and
 validated companion `.meta` payload checksums (`FNV-1a` over payload bytes on
-disk cache entries while retaining `kCacheVersion = 8`); unverified entries
-remain `Unknown` (fail-closed) and only verified embedded or sensor-developed
-previews prepared for display receive `ValidatedEmbedded` / `ValidatedLibRaw`
-reuse authority (including low-resolution verified RAW first-frame handoff).
+persistent disk cache entries while retaining `kCacheVersion = 8`); unverified
+entries remain `Unknown` (fail-closed) and only verified embedded or
+sensor-developed previews prepared for display receive `ValidatedEmbedded` /
+`ValidatedLibRaw` reuse authority (including low-resolution verified RAW
+first-frame handoff). Transient one-shot full/draft worker invocations
+(`--raw-worker-full` / `--raw-worker-draft`) write buffered BMP chunks directly
+without generating persistent `.meta` files or re-reading output from disk, and
+their host cleanup removes any stray `.meta` alongside the temp BMP.
 
 ## 5. 3D / AdvancedPreview worker
 
@@ -207,8 +211,11 @@ foreground request. Shutdown and a newer queued request release obsolete payload
 Worker side:
 
 - `QiewerModelWorker.exe` executes heavy model/scene/render work;
-- model protocol supports load/stage/activate, environment, control, release and shutdown;
-- rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease`.
+- model protocol **1.3** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`;
+- model protocol supports load/stage/activate, environment, control, resize, release and shutdown;
+- rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease` using the **pull-handle model**: the worker retains its local DXGI shared handle and transmits only its numeric handle value; the host validates the complete response envelope/payload before pulling the handle via `DuplicateHandle(workerProcess, ...)` into local RAII ownership;
+- normal navigation (`OnCurrentFileChanged` / `LeaveAdvanced` / `ClearForNavigation`) signals `CancelPendingIo()` and sends non-blocking `ReleaseScene` when idle to keep the D3D11 device and compiled shaders warm across 3D switches (with a 200-scene bridge rotation cap and 45-second idle auto-exit when no scene is loaded); hard process reset is reserved for transport/protocol faults, timeout, crash, cancellation during an active I/O, or shutdown;
+- when `QiewerModelWorker.exe` is available, standalone/interactive 3D model browsing enters the warm worker directly instead of first cold-starting `QiewerModelPreviewHost.exe` (which remains the CPU fallback and Explorer thumbnail host).
 
 Model IPC 1.2 carries the source triangle, quad and n-gon counts and source file
 size beside the initial or resized surface lease. OBJ and FBX classify the
@@ -270,9 +277,13 @@ capture. The worker client checks it before launch, quota setup, payload writes
 and response reads. A request cancelled while waiting behind another call is
 retired before backend work starts. Cancellation observed while reading a
 response terminates and resets the worker; a timeout, broken pipe or crash takes
-the same reset path, and a later request may relaunch the worker. Disabled or
-transport-failed calls retain the existing in-process fallback; `Cancelled` is
-terminal for that request and is never silently rerouted as a new generation.
+the same reset path, and a later request may relaunch the worker. Only
+explicitly disabled (`Disabled`, `QIEWER_PDF_WORKER=0`) or pre-launch
+unavailable (`WorkerUnavailable`, e.g. missing `QiewerPdfWorker.exe` or blocked
+launch) calls retain the in-process fallback; a post-launch `TransportFailed`
+(worker crash, timeout, broken pipe, or protocol corruption) fails closed
+without rerouting the potentially malformed PDF into `Qiewer.exe`, and
+`Cancelled` remains terminal for that request without creating a new generation.
 
 For the in-process WinRT path, cancellation requests native cancellation and
 waits for terminal status and completion notification within the operation
@@ -385,13 +396,35 @@ For shared process results:
 
 On pipe break/worker exit:
 
-- current call fails as transport/operation failure;
+- current call fails closed as transport/operation failure without falling back into the host process;
 - client records/attaches exit diagnostics where implemented;
 - worker transport/process handles are reset;
 - partial resources are discarded;
 - the Host Session remains authoritative;
 - a later request may recreate the worker;
 - old results remain unable to commit because Host generation/path/page checks still apply.
+
+### Bounded child-process launch governance (`src/ipc/isolated_process_launch.h`)
+
+All isolated child-process launch sites (`QiewerPdfWorker`, `QiewerModelWorker`,
+`--qiewer-png-worker`, `--qiewer-thumbnail-self-check`, `QiewerAiPreviewHost`,
+and `QiewerModelPreviewHost`) share the execution-only
+`LaunchBoundedChildProcess` helper (which owns no Session, cache, or generation
+state):
+
+- children are created with `CREATE_SUSPENDED | CREATE_NO_WINDOW` and bound to
+  a Win32 Job Object before `ResumeThread` so parent crashes/timeouts tear down
+  the child tree immediately (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`);
+- Job Objects enforce `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`1` for leaf workers;
+  `2` for `--qiewer-thumbnail-self-check` to permit its single nested
+  `QiewerAiPreviewHost` self-test) and per-role `JOB_OBJECT_LIMIT_PROCESS_MEMORY`
+  ceilings (PNG worker 1.5 GiB, thumbnail self-check 512 MiB, PDF worker 2 GiB,
+  3D model worker 4 GiB, model preview host 768 MiB, AI preview host per
+  `AiPreviewProcessMemoryLimitBytes()`);
+- inherited handles are restricted via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`;
+- background/thumbnail helpers run at `BELOW_NORMAL_PRIORITY_CLASS` with
+  best-effort Windows EcoQoS (`ProcessPowerThrottling`), while interactive
+  foreground PDF/3D workers retain `NORMAL_PRIORITY_CLASS`.
 
 The same rule applies to export files: transport failure may hide a completed
 publication and does not authorize replay or pathname rollback. The request
@@ -405,8 +438,10 @@ Viewer shutdown first calls the existing PDF runtime's `CancelOperations`,
 setting its Open/Page/Gallery/Text/Photoshop/Export tokens without clearing state
 or releasing the session while producers can still access it. Closing UI async
 gates alone does not cancel these producer tokens. After callers have joined,
-the active backend session is
-released before the Viewer releases its UI COM/D3D lifetime. A proxy may retain
+the active backend session is released and `PdfWorkerClient::Shared().Shutdown()`
+is invoked explicitly before the Viewer releases its UI COM/D3D lifetime, so
+text-only/search invocations without a document session lease cannot leave
+`QiewerPdfWorker.exe` alive until static destruction. A proxy may retain
 an in-process fallback, so deferring backend destruction to Viewer member
 destruction is unsafe even when all request threads have returned.
 
@@ -466,21 +501,33 @@ An interrupted worker without confirmed output identity leaves unknown artifacts
 for diagnosis instead of path-based cleanup. This transport neither moves
 compression/session ownership nor creates a worker generation authority.
 
-The 3D client validates a transferred local handle before adoption. Windows
-`STATUS_INVALID_HANDLE` raised by that probe is translated into the existing
-protocol-failure/reset path; other exceptions are not swallowed. A malformed
-envelope or invalid numeric payload never grants permission to close that
-number as a client-owned resource. This does not establish ownership of a
-handle whose transfer message was never fully delivered.
+The 3D client uses protocol 1.3 pull-handle semantics: the untrusted worker receives
+no parent `PROCESS_DUP_HANDLE` handle and only sends its worker-local DXGI NT handle
+value. Only after validating the complete response envelope, request id, generation,
+and surface/lease descriptor does the host pull the handle via
+`DuplicateHandle(workerProcess, ...)` into local RAII ownership; any invalid value or
+failed pull retires and resets the worker without adopting an unvalidated handle.
 
-PDF replies use the PDF-specific wire revision 1.2, including the export identity
-response. Shared-resource ownership retains the 1.1 transfer semantics: the worker
-retains its source mapping under ResourceId/LeaseId; only after validating a full
-reply does the host duplicate the worker-local handle into local RAII ownership.
-Image and text consumers release the worker lease after use. Partial/rejected
-responses, duplicate failure, cancellation and failed release reset the transport;
-no unconsumed handle has already been deposited in the host. Shared process/model
-protocol versions remain unchanged and older PDF peers reject the new revision.
+PDF replies use the PDF-specific wire revision **1.3** over the shared execution-only
+Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, zero inherited handles,
+no 15 ms `PeekNamedPipe` polling sleep), retaining the 1.1 pull-handle and 1.2 export
+identity semantics while adding:
+- **dual-channel decoupling** (`foregroundChannel_` for `Open` / `PageDescriptor` /
+  interactive `RenderPreview`; `backgroundChannel_` for `RenderPreviewBatch`,
+  `ExtractTextPages`, `SearchText`, `HasText`, and `RenderPng` export) with independent
+  `ioMutex_` and worker processes so background thumbnails/search/export never block
+  foreground page flips;
+- **worker-side multi-document LRU** (capacity 4, indexed by canonical path key +
+  `FileIdentityRecord` freshness validation on `Open`) so `Open()` does not kill a warm
+  worker across multi-PDF switches while modified/replaced files reopen cleanly, plus a
+  30-second idle auto-exit timeout and final-lease retirement in `ReleaseSession()`;
+- **pre-mapped 4-slot shared-memory ring** (`kPdfRingSlotCount = 4`, grown on demand
+  and duplicated once per slot generation) eliminating per-page `CreateFileMappingW` /
+  `DuplicateHandle` / `ReleaseResource` churn on `RenderPreview` and `RenderPreviewBatch`;
+- **composite `RenderPreviewBatch` burst message** (chunks of up to 4 pages with
+  optional descriptors over the ring) reducing thumbnail-wall roundtrips by 12× while
+  preserving per-chunk cancellation and text `BlobReady` lease release semantics.
+Shared process versions remain unchanged and older PDF peers reject the new revision.
 
 AI's existing PDFium runtime adapter serializes library initialization, document,
 page/object, render/mutation and teardown calls across documents and threads.

@@ -1,7 +1,27 @@
 # Qiewer Data and Color Contract
 
-The model preview's neutral background dithers the display gradient before
-8-bit SDR output. The floating-point scRGB path uses the undithered gradient.
+The 3D/PBR preview renderer renders into an intermediate linear `R16G16B16A16_FLOAT`
+MSAA target (up to 4x hardware MSAA, automatically degrading to 2x/1x and forcing 1x
+on WARP) with matching MSAA `D32_FLOAT` depth (resolved on demand for `FocusAtScreen`),
+followed by a unified resolve and post-process pass:
+- on 8-bit SDR targets, scene-linear 3D/PBR/HDRI/EXR radiance passes through **AgX
+  Filmic Tone Mapping**, exact **IEC 61966-2-1 sRGB EOTF**, and screen-space IGN
+  8-bit dithering (covering models, PBR spheres, HDR/EXR previews, and neutral
+  gradients), while flat UI/neutral/PBR backgrounds and PBR debug channel views bypass
+  filmic roll-off so exact channel/background levels are preserved;
+- on floating-point `scRGB 16F` (`advancedColorOutput_`) displays, the post-process
+  pass bypasses `[0, 1]` SDR tone-map compression and preserves linear 3D specular and
+  HDR highlights up to `12.5` (~1000 nits) without SDR dithering;
+- environment lighting bakes GPU Split-Sum IBL resources on environment commit (one-time
+  256x256 `R16G16_FLOAT` BRDF LUT, 32x32x6 / 16x16x6 diffuse irradiance cubemap, and
+  128x128x6 / 64x64x6 5-mip GGX pre-filtered specular cubemap, released on
+  `ClearEnvironment()`) paired with roughness-attenuated `fresnelSchlickRoughness`;
+- directional key light renders an auto-fitted orthographic PCF soft shadow map
+  (2048x2048 hardware / 1024x1024 WARP, 9-tap PCF);
+- 2D and 360-degree HDR/EXR textures generate full mip chains (`buildMips = true`)
+  sampled with anisotropic filtering (`Sample` in 2D; wrap-safe continuous analytic
+  derivatives `SampleGrad` in 360-degree equirectangular mode to eliminate moire and
+  the 1px longitude seam).
 
 Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
 

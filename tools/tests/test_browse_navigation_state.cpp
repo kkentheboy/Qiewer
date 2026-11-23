@@ -1,4 +1,8 @@
 #include "browse_runtime.h"
+#ifdef _WIN32
+#include "ui_motion_runtime.h"
+#include <thread>
+#endif
 
 #include <cstdlib>
 #include <cmath>
@@ -379,6 +383,47 @@ int main() {
     Check(reverseSettledOffsets[0] == -1 && reverseSettledOffsets[1] == -2 &&
           reverseSettledOffsets[2] == 1 && reverseSettledOffsets[3] == 2,
         "direction reversal must immediately invert hot-neighbour priority");
+
+#ifdef _WIN32
+    // P1-5: QPC-backed UiMotionRuntime clock must stay strictly monotonic and
+    // smoothly advance across 4 ms (240Hz) and 7 ms (144Hz) steps without a
+    // 15.6 ms staircase plateau.
+    {
+        using fasticc::UiMotionRuntime;
+        const std::uint64_t t0Us = UiMotionRuntime::MonotonicMicrosecondsNow();
+        const std::uint64_t t0Ms = UiMotionRuntime::MonotonicMillisecondsNow();
+        const double t0Precise = UiMotionRuntime::MonotonicMillisecondsPreciseNow();
+        Check(t0Us >= 1u && t0Ms >= 1u && t0Precise > 0.0,
+            "QPC monotonic clock must never return zero sentinel");
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const std::uint64_t t1Us = UiMotionRuntime::MonotonicMicrosecondsNow();
+        const std::uint64_t t1Ms = UiMotionRuntime::MonotonicMillisecondsNow();
+        const double t1Precise = UiMotionRuntime::MonotonicMillisecondsPreciseNow();
+        Check(t1Us > t0Us && t1Ms >= t0Ms && t1Precise > t0Precise,
+            "QPC monotonic clock must advance across sub-15.6ms sleeps");
+
+        for (const std::uint64_t stepMs : {4u, 7u}) {
+            const std::uint64_t startMs = 100000u;
+            float previous = 0.0f;
+            for (std::uint64_t sample = 1u; sample <= 20u; ++sample) {
+                const float progress = UiMotionRuntime::Progress(
+                    startMs, 240u, startMs + sample * stepMs);
+                Check(progress > previous && progress <= 1.0f,
+                    "UiMotionRuntime::Progress must strictly advance on 4ms/7ms ticks");
+                previous = progress;
+            }
+            const std::uint64_t startUs = 100000000ull;
+            float previousUs = 0.0f;
+            for (std::uint64_t sample = 1u; sample <= 20u; ++sample) {
+                const float progress = UiMotionRuntime::ProgressUs(
+                    startUs, 240u, startUs + sample * stepMs * 1000ull);
+                Check(progress > previousUs && progress <= 1.0f,
+                    "UiMotionRuntime::ProgressUs must strictly advance on 4ms/7ms ticks");
+                previousUs = progress;
+            }
+        }
+    }
+#endif
 
     std::cout << "PASS: browse navigation state\n";
     return 0;

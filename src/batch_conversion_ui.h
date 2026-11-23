@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -76,13 +77,15 @@ using BatchConversionCancellationProbe = std::function<bool()>;
 
 struct BatchConversionCallbacks {
     // Callbacks must be self-contained and thread-safe.  They must not capture
-    // ViewerApp or touch HWND/UI state.  The UI invokes them serially from its
-    // worker and observes only the returned value on the window thread.
+    // ViewerApp or touch HWND/UI state.  The UI invokes them from its bounded
+    // worker pool and observes only the returned values on the window thread.
     std::function<BatchConversionPreview(
         const std::wstring&, const BatchConversionCancellationProbe&)> inspect;
     std::function<BatchConversionResult(
         const std::wstring&, const BatchConversionOptions&,
         const BatchConversionCancellationProbe&)> convert;
+    // Optional per-worker-thread RAII context (e.g. reused COM/WIC factory).
+    std::function<std::shared_ptr<void>()> createWorkerThreadContext;
 };
 
 // Shows an independent, resizable batch conversion window and runs its own

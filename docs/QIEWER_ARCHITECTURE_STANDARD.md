@@ -204,9 +204,10 @@ ImageCacheRuntime still owns ordinary CPU/GPU residency. Its opaque, noncopyable
 `ThumbnailSyncLease` retains the existing atomic synchronization domain for
 thumbnail trim, active-presentation protection and prefetch currentness. The
 public mutex accessor is removed; the lease exposes only those two predicates,
-without a mutex handle or generic callback API. Heavy execution admission uses the local
-`AcquireCancellableLock` RAII primitive; request/generation/terminal owners stay
-with their original lanes, and the existing 8 ms retry mechanism remains.
+without a mutex handle or generic callback API. Heavy execution admission uses the local `AcquireCancellableLock` RAII
+primitive over condition-variable-backed `CancellableMutex` lanes (interactive
+preview/compare/OCR decoupled from background disk-write/encode);
+request/generation/terminal owners stay with their original lanes.
 
 See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
@@ -465,10 +466,12 @@ changing its load generation.
 
 Batch format conversion is an independent job session in the existing compression
 UI area (`batch_conversion_ui.*`). Its dialog owns only its task rows, options,
-cancel flag and serial executor; it cannot mutate the viewer's browse, edit,
+cancel flag and bounded parallel executor (up to 4 workers with per-worker COM/WIC
+context reuse); it cannot mutate the viewer's browse, edit,
 history or generation authority. `viewer_app_batch_conversion.inc` is a
 ViewerApp implementation fragment containing self-contained execution callbacks
-over the established decoder, resize, encoder and FileCommitTransaction APIs.
+over the established decoder, resize, encoder (including in-memory JPEG quality
+bisection with single-write verification) and FileCommitTransaction APIs.
 The Shell adapter transports selection; a single quick-compress input keeps the
 existing direct path, while multiple inputs and the Tools menu open this dialog.
 

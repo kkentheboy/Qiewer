@@ -154,22 +154,58 @@ std::wstring NormalizeFilePath(const std::wstring& input) {
     return ToLower(std::move(path));
 }
 
+inline std::size_t FileNameOffset(const std::wstring& fullPath) noexcept {
+    const std::size_t sep = fullPath.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? 0u : (sep + 1u);
+}
+
 int CompareNaturalFileNames(const std::wstring& left, const std::wstring& right, bool withoutExtension) {
-    const std::filesystem::path leftPath(left);
-    const std::filesystem::path rightPath(right);
-    const std::wstring leftName = withoutExtension
-        ? leftPath.stem().wstring() : leftPath.filename().wstring();
-    const std::wstring rightName = withoutExtension
-        ? rightPath.stem().wstring() : rightPath.filename().wstring();
+    if (!withoutExtension) {
+        const wchar_t* leftName = left.c_str() + FileNameOffset(left);
+        const wchar_t* rightName = right.c_str() + FileNameOffset(right);
+        const int logical = StrCmpLogicalW(leftName, rightName);
+        if (logical != 0) return logical;
+        return _wcsicmp(left.c_str(), right.c_str());
+    }
+    const auto extractStem = [](const std::wstring& fullPath) -> std::wstring {
+        const std::size_t start = FileNameOffset(fullPath);
+        const std::size_t dot = fullPath.find_last_of(L'.');
+        const std::size_t end = (dot != std::wstring::npos && dot > start) ? dot : fullPath.size();
+        return fullPath.substr(start, end - start);
+    };
+    const std::wstring leftName = extractStem(left);
+    const std::wstring rightName = extractStem(right);
     const int logical = StrCmpLogicalW(leftName.c_str(), rightName.c_str());
     if (logical != 0) return logical;
     return _wcsicmp(left.c_str(), right.c_str());
 }
 
-void SortImagePathsNaturallyInternal(std::vector<std::wstring>& files) {
-    std::sort(files.begin(), files.end(), [](const std::wstring& left, const std::wstring& right) {
-        return CompareNaturalFileNames(left, right, false) < 0;
+void SortImagePathsNaturallyInternal(std::vector<std::wstring>& files, bool descending = false) {
+    if (files.size() <= 1u) return;
+    struct NaturalSortEntry {
+        std::size_t index = 0u;
+        const wchar_t* fileName = nullptr;
+        const wchar_t* fullPath = nullptr;
+    };
+    std::vector<NaturalSortEntry> entries;
+    entries.reserve(files.size());
+    for (std::size_t i = 0u; i < files.size(); ++i) {
+        entries.push_back(NaturalSortEntry{
+            i,
+            files[i].c_str() + FileNameOffset(files[i]),
+            files[i].c_str()});
+    }
+    std::sort(entries.begin(), entries.end(), [descending](const NaturalSortEntry& a, const NaturalSortEntry& b) {
+        int cmp = StrCmpLogicalW(a.fileName, b.fileName);
+        if (cmp == 0) cmp = _wcsicmp(a.fullPath, b.fullPath);
+        return descending ? (cmp > 0) : (cmp < 0);
     });
+    std::vector<std::wstring> sorted;
+    sorted.reserve(files.size());
+    for (const auto& entry : entries) {
+        sorted.push_back(std::move(files[entry.index]));
+    }
+    files = std::move(sorted);
 }
 
 // Reading the live Explorer item order is a cross-process COM walk over every
@@ -728,65 +764,62 @@ void SortImagePathsByMode(
     }
 
     if (sortMode == BrowseSortMode::NameDescending) {
-        std::sort(files.begin(), files.end(), [](const std::wstring& left, const std::wstring& right) {
-            return CompareNaturalFileNames(left, right, false) > 0;
-        });
+        SortImagePathsNaturallyInternal(files, true);
         return;
     }
 
     const auto casePolicy = fingerprints.empty() ? PathCasePolicy::Unknown : fingerprints.front().logicalPathKey.CasePolicy();
-    const auto sortKey = [&](const std::wstring& value) { return MakeLogicalPathKey(value, directory, casePolicy); };
     std::unordered_map<LogicalPathKey, const FolderFileFingerprint*> fpMap;
     fpMap.reserve(fingerprints.size());
     for (const auto& fp : fingerprints) {
         fpMap.emplace(fp.logicalPathKey, &fp);
     }
 
-    if (sortMode == BrowseSortMode::ModifiedTimeDescending) {
-        std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(sortKey(left));
-            auto itR = fpMap.find(sortKey(right));
-            const std::uint64_t modL = (itL != fpMap.end()) ? itL->second->modified : 0u;
-            const std::uint64_t modR = (itR != fpMap.end()) ? itR->second->modified : 0u;
-            if (modL != modR) return modL > modR;
-            return CompareNaturalFileNames(left, right, false) < 0;
+    const bool byModified =
+        sortMode == BrowseSortMode::ModifiedTimeDescending ||
+        sortMode == BrowseSortMode::ModifiedTimeAscending;
+    const bool bySize =
+        sortMode == BrowseSortMode::SizeDescending ||
+        sortMode == BrowseSortMode::SizeAscending;
+    if (byModified || bySize) {
+        const bool descending =
+            sortMode == BrowseSortMode::ModifiedTimeDescending ||
+            sortMode == BrowseSortMode::SizeDescending;
+        struct ModeSortEntry {
+            std::size_t index = 0u;
+            std::uint64_t primary = 0u;
+            const wchar_t* fileName = nullptr;
+            const wchar_t* fullPath = nullptr;
+        };
+        std::vector<ModeSortEntry> entries;
+        entries.reserve(files.size());
+        for (std::size_t i = 0u; i < files.size(); ++i) {
+            std::uint64_t primary = 0u;
+            const auto key = MakeLogicalPathKey(files[i], directory, casePolicy);
+            const auto it = fpMap.find(key);
+            if (it != fpMap.end() && it->second) {
+                primary = byModified ? it->second->modified : it->second->fileSize;
+            }
+            entries.push_back(ModeSortEntry{
+                i,
+                primary,
+                files[i].c_str() + FileNameOffset(files[i]),
+                files[i].c_str()});
+        }
+        std::sort(entries.begin(), entries.end(), [descending](const ModeSortEntry& a, const ModeSortEntry& b) {
+            if (a.primary != b.primary) {
+                return descending ? (a.primary > b.primary) : (a.primary < b.primary);
+            }
+            const int cmp = StrCmpLogicalW(a.fileName, b.fileName);
+            if (cmp != 0) return cmp < 0;
+            return _wcsicmp(a.fullPath, b.fullPath) < 0;
         });
-        return;
-    }
-
-    if (sortMode == BrowseSortMode::ModifiedTimeAscending) {
-        std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(sortKey(left));
-            auto itR = fpMap.find(sortKey(right));
-            const std::uint64_t modL = (itL != fpMap.end()) ? itL->second->modified : 0u;
-            const std::uint64_t modR = (itR != fpMap.end()) ? itR->second->modified : 0u;
-            if (modL != modR) return modL < modR;
-            return CompareNaturalFileNames(left, right, false) < 0;
-        });
-        return;
-    }
-
-    if (sortMode == BrowseSortMode::SizeDescending) {
-        std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(sortKey(left));
-            auto itR = fpMap.find(sortKey(right));
-            const std::uint64_t szL = (itL != fpMap.end()) ? itL->second->fileSize : 0u;
-            const std::uint64_t szR = (itR != fpMap.end()) ? itR->second->fileSize : 0u;
-            if (szL != szR) return szL > szR;
-            return CompareNaturalFileNames(left, right, false) < 0;
-        });
-        return;
-    }
-
-    if (sortMode == BrowseSortMode::SizeAscending) {
-        std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(sortKey(left));
-            auto itR = fpMap.find(sortKey(right));
-            const std::uint64_t szL = (itL != fpMap.end()) ? itL->second->fileSize : 0u;
-            const std::uint64_t szR = (itR != fpMap.end()) ? itR->second->fileSize : 0u;
-            if (szL != szR) return szL < szR;
-            return CompareNaturalFileNames(left, right, false) < 0;
-        });
+        std::vector<std::wstring> sorted;
+        sorted.reserve(files.size());
+        for (const auto& entry : entries) {
+            sorted.push_back(std::move(files[entry.index]));
+        }
+        files = std::move(sorted);
         return;
     }
 
@@ -1780,83 +1813,241 @@ FolderScanSnapshot ScanImageFolder(
     result.pathCasePolicy = casePolicy;
     result.capturedWorkingDirectory = capturedCwd;
     const auto stemKey = [&](const std::wstring& candidate) {
-        const std::filesystem::path value(candidate);
-        return MakeLogicalPathKey((value.parent_path() / value.stem()).wstring(), capturedCwd, casePolicy);
+        const std::size_t nameStart = FileNameOffset(candidate);
+        const std::size_t dot = candidate.find_last_of(L'.');
+        const std::size_t stemEnd = (dot != std::wstring::npos && dot > nameStart) ? dot : candidate.size();
+        return MakeLogicalPathKey(candidate.substr(0u, stemEnd), capturedCwd, casePolicy);
     };
-    const std::wstring pattern = (directory / L"*").wstring();
+    const std::wstring dirString = directory.wstring();
+    std::wstring dirPrefix = dirString;
+    if (!dirPrefix.empty() && dirPrefix.back() != L'\\' && dirPrefix.back() != L'/') {
+        dirPrefix.push_back(L'\\');
+    }
+    const std::wstring pattern = dirPrefix + L"*";
     std::vector<std::wstring> all;
     constexpr std::size_t kMaximumIndexedBrowseFiles = 100000u;
 
-    WIN32_FIND_DATAW data{};
-    HANDLE search = FindFirstFileExW(
-        pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
-        search = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
-    }
-    if (search == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        // An existing but image-empty directory is a successful scan. Every other
-        // failure must be distinguishable from "0 images" so Refresh can never
-        // erase the current browser state because of a transient filesystem error.
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) {
-            result.scanSucceeded = true;
-            result.directoryEnumerationComplete = true;
-        } else {
-            result.errorCode = static_cast<std::uint32_t>(error);
+    // Fast path: enumerate via GetFileInformationByHandleEx(FileIdBothDirectoryInfo)
+    // in 64 KiB batches so NTFS/ReFS directories supply 64-bit FileId, size,
+    // creation/write/change timestamps without a per-file CreateFileW open.
+    // Reparse points, zero FileIds, or filesystems that reject
+    // FileIdBothDirectoryInfo fall back cleanly to QueryFileIdentity / FindFirstFileExW.
+    bool enumeratedViaDirHandle = false;
+    HANDLE dirHandle = dirString.empty()
+        ? INVALID_HANDLE_VALUE
+        : CreateFileW(
+              dirString.c_str(),
+              FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+              nullptr,
+              OPEN_EXISTING,
+              FILE_FLAG_BACKUP_SEMANTICS,
+              nullptr);
+    if (dirHandle != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION dirInfo{};
+        const bool hasVolumeSerial =
+            GetFileInformationByHandle(dirHandle, &dirInfo) != FALSE &&
+            dirInfo.dwVolumeSerialNumber != 0u;
+        if (hasVolumeSerial) {
+            constexpr DWORD kDirInfoBufferBytes = 65536u;
+            std::vector<std::uint8_t> dirBuffer(kDirInfoBufferBytes);
+            bool firstBatch = true;
+            DWORD batchError = ERROR_SUCCESS;
+            for (;;) {
+                if (shouldCancel && shouldCancel()) {
+                    result.cancelled = true;
+                    result.scanSucceeded = false;
+                    CloseHandle(dirHandle);
+                    return result;
+                }
+                const BOOL ok = GetFileInformationByHandleEx(
+                    dirHandle,
+                    FileIdBothDirectoryInfo,
+                    dirBuffer.data(),
+                    kDirInfoBufferBytes);
+                if (!ok) {
+                    batchError = GetLastError();
+                    break;
+                }
+                if (firstBatch) {
+                    enumeratedViaDirHandle = true;
+                    result.scanSucceeded = true;
+                    firstBatch = false;
+                }
+                std::size_t offset = 0u;
+                bool hitLimit = false;
+                for (;;) {
+                    if (shouldCancel && shouldCancel()) {
+                        result.cancelled = true;
+                        result.scanSucceeded = false;
+                        CloseHandle(dirHandle);
+                        return result;
+                    }
+                    const auto* entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(
+                        dirBuffer.data() + offset);
+                    if ((entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                        const std::size_t nameChars = entry->FileNameLength / sizeof(wchar_t);
+                        const std::wstring_view fileName(entry->FileName, nameChars);
+                        const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
+                        const bool specialRouteCandidate = !acceptedByName &&
+                            qiewer::integration::MayIncludeInBrowseByExtension(fileName);
+                        if (acceptedByName || specialRouteCandidate) {
+                            std::wstring candidate;
+                            candidate.reserve(dirPrefix.size() + fileName.size());
+                            candidate.append(dirPrefix);
+                            candidate.append(fileName);
+                            if (!specialRouteCandidate ||
+                                qiewer::integration::ShouldIncludeInBrowse(candidate)) {
+                                if (all.size() >= kMaximumIndexedBrowseFiles) {
+                                    result.truncated = true;
+                                    hitLimit = true;
+                                    break;
+                                }
+                                all.push_back(candidate);
+                                FolderFileFingerprint fingerprint;
+                                fingerprint.path = candidate;
+                                fingerprint.logicalPathKey =
+                                    MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
+                                const std::uint64_t fileIndex =
+                                    static_cast<std::uint64_t>(entry->FileId.QuadPart);
+                                const bool isReparse =
+                                    (entry->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
+                                if (!isReparse && fileIndex != 0u) {
+                                    FileIdentityRecord id;
+                                    id.logicalPathKey = fingerprint.logicalPathKey;
+                                    id.fileSize = static_cast<std::uint64_t>(entry->EndOfFile.QuadPart);
+                                    id.lastWrite.dwLowDateTime = static_cast<DWORD>(entry->LastWriteTime.LowPart);
+                                    id.lastWrite.dwHighDateTime = static_cast<DWORD>(entry->LastWriteTime.HighPart);
+                                    id.creationTime.dwLowDateTime = static_cast<DWORD>(entry->CreationTime.LowPart);
+                                    id.creationTime.dwHighDateTime = static_cast<DWORD>(entry->CreationTime.HighPart);
+                                    id.volumeSerialNumber = dirInfo.dwVolumeSerialNumber;
+                                    id.fileIndex = fileIndex;
+                                    id.changeTime = entry->ChangeTime.QuadPart;
+                                    id.hasChangeTime = (entry->ChangeTime.QuadPart != 0);
+                                    id.hasStableFileId = true;
+                                    id.normalizedPath = id.logicalPathKey.empty()
+                                        ? candidate
+                                        : id.logicalPathKey.DisplayPath();
+                                    id.normalizedPathCanonical = false;
+                                    id.valid = true;
+                                    fingerprint.identity = std::move(id);
+                                } else {
+                                    fingerprint.identity = QueryFileIdentity(
+                                        candidate, FileIdentityQuerySite::Background, true,
+                                        &fingerprint.logicalPathKey);
+                                }
+                                fingerprint.source = fingerprint.identity.valid
+                                    ? FolderFingerprintSource::FullScan
+                                    : FolderFingerprintSource::Unverified;
+                                fingerprint.fileSize = static_cast<std::uint64_t>(entry->EndOfFile.QuadPart);
+                                fingerprint.modified = static_cast<std::uint64_t>(entry->LastWriteTime.QuadPart);
+                                fingerprint.created = static_cast<std::uint64_t>(entry->CreationTime.QuadPart);
+                                result.fingerprints.push_back(std::move(fingerprint));
+                            }
+                        }
+                    }
+                    if (entry->NextEntryOffset == 0u) break;
+                    offset += entry->NextEntryOffset;
+                    if (offset + offsetof(FILE_ID_BOTH_DIR_INFO, FileName) > kDirInfoBufferBytes) break;
+                }
+                if (hitLimit) {
+                    batchError = ERROR_NO_MORE_FILES;
+                    break;
+                }
+            }
+            if (batchError == ERROR_NO_MORE_FILES) {
+                enumeratedViaDirHandle = true;
+                result.scanSucceeded = true;
+                result.directoryEnumerationComplete = !result.truncated;
+            } else if (enumeratedViaDirHandle) {
+                CloseHandle(dirHandle);
+                result.scanSucceeded = false;
+                result.errorCode = static_cast<std::uint32_t>(batchError);
+                result.files.clear();
+                result.fingerprints.clear();
+                return result;
+            } else {
+                all.clear();
+                result.fingerprints.clear();
+                result.truncated = false;
+                result.scanSucceeded = false;
+            }
         }
-        return result;
+        CloseHandle(dirHandle);
     }
 
-    result.scanSucceeded = true;
-    do {
-        if (shouldCancel && shouldCancel()) {
-            result.cancelled = true;
-            result.scanSucceeded = false;
-            FindClose(search);
+    if (!enumeratedViaDirHandle) {
+        WIN32_FIND_DATAW data{};
+        HANDLE search = FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+            search = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+        }
+        if (search == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NO_MORE_FILES) {
+                result.scanSucceeded = true;
+                result.directoryEnumerationComplete = true;
+            } else {
+                result.errorCode = static_cast<std::uint32_t>(error);
+            }
             return result;
         }
-        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            continue;
-        }
-        const std::wstring_view fileName(data.cFileName);
-        const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
-        const bool specialRouteCandidate = !acceptedByName &&
-            qiewer::integration::MayIncludeInBrowseByExtension(fileName);
-        if (acceptedByName || specialRouteCandidate) {
-            std::wstring candidate = (directory / data.cFileName).wstring();
-            if (specialRouteCandidate && !qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
-            if (all.size() >= kMaximumIndexedBrowseFiles) {
-                result.truncated = true;
-                break;
+
+        result.scanSucceeded = true;
+        do {
+            if (shouldCancel && shouldCancel()) {
+                result.cancelled = true;
+                result.scanSucceeded = false;
+                FindClose(search);
+                return result;
             }
-            all.push_back(candidate);
-            FolderFileFingerprint fingerprint;
-            fingerprint.path = candidate;
-            fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
-            fingerprint.identity = QueryFileIdentity(
-                candidate, FileIdentityQuerySite::Background, true, &fingerprint.logicalPathKey);
-            fingerprint.source = fingerprint.identity.valid
-                ? FolderFingerprintSource::FullScan
-                : FolderFingerprintSource::Unverified;
-            fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
-                static_cast<std::uint64_t>(data.nFileSizeLow);
-            fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
-                static_cast<std::uint64_t>(data.ftLastWriteTime.dwLowDateTime);
-            fingerprint.created = (static_cast<std::uint64_t>(data.ftCreationTime.dwHighDateTime) << 32u) |
-                static_cast<std::uint64_t>(data.ftCreationTime.dwLowDateTime);
-            result.fingerprints.push_back(std::move(fingerprint));
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                continue;
+            }
+            const std::wstring_view fileName(data.cFileName);
+            const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
+            const bool specialRouteCandidate = !acceptedByName &&
+                qiewer::integration::MayIncludeInBrowseByExtension(fileName);
+            if (acceptedByName || specialRouteCandidate) {
+                std::wstring candidate;
+                candidate.reserve(dirPrefix.size() + fileName.size());
+                candidate.append(dirPrefix);
+                candidate.append(fileName);
+                if (specialRouteCandidate && !qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
+                if (all.size() >= kMaximumIndexedBrowseFiles) {
+                    result.truncated = true;
+                    break;
+                }
+                all.push_back(candidate);
+                FolderFileFingerprint fingerprint;
+                fingerprint.path = candidate;
+                fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
+                fingerprint.identity = QueryFileIdentity(
+                    candidate, FileIdentityQuerySite::Background, true, &fingerprint.logicalPathKey);
+                fingerprint.source = fingerprint.identity.valid
+                    ? FolderFingerprintSource::FullScan
+                    : FolderFingerprintSource::Unverified;
+                fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
+                    static_cast<std::uint64_t>(data.nFileSizeLow);
+                fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
+                    static_cast<std::uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+                fingerprint.created = (static_cast<std::uint64_t>(data.ftCreationTime.dwHighDateTime) << 32u) |
+                    static_cast<std::uint64_t>(data.ftCreationTime.dwLowDateTime);
+                result.fingerprints.push_back(std::move(fingerprint));
+            }
+        } while (FindNextFileW(search, &data));
+        const DWORD enumerationError = result.truncated ? ERROR_NO_MORE_FILES : GetLastError();
+        FindClose(search);
+        if (enumerationError != ERROR_NO_MORE_FILES) {
+            result.scanSucceeded = false;
+            result.errorCode = static_cast<std::uint32_t>(enumerationError);
+            result.files.clear();
+            result.fingerprints.clear();
+            return result;
         }
-    } while (FindNextFileW(search, &data));
-    const DWORD enumerationError = result.truncated ? ERROR_NO_MORE_FILES : GetLastError();
-    FindClose(search);
-    if (enumerationError != ERROR_NO_MORE_FILES) {
-        result.scanSucceeded = false;
-        result.errorCode = static_cast<std::uint32_t>(enumerationError);
-        result.files.clear();
-        result.fingerprints.clear();
-        return result;
+        result.directoryEnumerationComplete = !result.truncated;
     }
-    result.directoryEnumerationComplete = !result.truncated;
 
     if (shouldCancel && shouldCancel()) {
         result.cancelled = true;
@@ -1933,12 +2124,14 @@ FolderScanSnapshot ScanImageFolder(
         }
         result.files.push_back(candidate);
     }
-    if (includeCurrentIfMissing &&
-        std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
-            return MakeLogicalPathKey(item, capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
-        })) {
-        result.files.push_back(path.wstring());
-        result.currentPathInjected = true;
+    if (includeCurrentIfMissing) {
+        const auto currentKey = MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
+        if (std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
+                return MakeLogicalPathKey(item, capturedCwd, casePolicy) == currentKey;
+            })) {
+            result.files.push_back(path.wstring());
+            result.currentPathInjected = true;
+        }
     }
 
     if (shouldCancel && shouldCancel()) {

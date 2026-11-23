@@ -58,7 +58,7 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
-constexpr ProtocolVersion kModelProtocolVersion{1u, 2u};
+constexpr ProtocolVersion kModelProtocolVersion{1u, 3u};
 
 struct LoadModelPayload final {
     std::uint32_t width = 0u;

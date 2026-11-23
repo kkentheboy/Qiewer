@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -68,9 +69,86 @@ struct ControlledAdmissionObservation {
     std::atomic<bool> threadIdAvailable{false};
 };
 
-// Execution-only acquisition for a caller-owned mutex. The caller supplies
-// cancellation/currentness and remains responsible for request terminal,
-// mailbox, lease, and shutdown ownership after an empty result.
+// Lightweight condition-variable-backed mutex supporting microsecond-latency
+// wakeup on unlock or explicit cancellation, with a bounded fallback wait_for
+// for non-notifying cancellation predicates. Implements Lockable so it works
+// natively with std::unique_lock<CancellableMutex>.
+class CancellableMutex {
+public:
+    CancellableMutex() = default;
+    CancellableMutex(const CancellableMutex&) = delete;
+    CancellableMutex& operator=(const CancellableMutex&) = delete;
+
+    void lock() {
+        std::unique_lock<std::mutex> guard(mutex_);
+        cv_.wait(guard, [this]() { return !locked_; });
+        locked_ = true;
+    }
+
+    bool try_lock() {
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (locked_) return false;
+        locked_ = true;
+        return true;
+    }
+
+    void unlock() {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            locked_ = false;
+        }
+        cv_.notify_one();
+    }
+
+    // Wake all waiting contenders after an external cancellation flag changes.
+    void NotifyCancel() noexcept {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+        }
+        cv_.notify_all();
+    }
+
+    template <typename Cancelled>
+    bool AcquireRaw(
+        Cancelled&& cancelled,
+        std::chrono::milliseconds fallbackPollInterval = std::chrono::milliseconds(50)) {
+        if (cancelled()) return false;
+        std::unique_lock<std::mutex> guard(mutex_);
+        for (;;) {
+            if (!locked_) {
+                locked_ = true;
+                return true;
+            }
+            if (cancelled()) return false;
+            cv_.wait_for(guard, fallbackPollInterval);
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool locked_ = false;
+};
+
+// Execution-only acquisition for a caller-owned CancellableMutex. The caller
+// supplies cancellation/currentness and remains responsible for request
+// terminal, mailbox, lease, and shutdown ownership after an empty result.
+template <typename Cancelled>
+std::unique_lock<CancellableMutex> AcquireCancellableLock(
+    CancellableMutex& mutex,
+    Cancelled&& cancelled) {
+    if (!mutex.AcquireRaw(cancelled)) {
+        return {};
+    }
+    std::unique_lock<CancellableMutex> lock(mutex, std::adopt_lock);
+    if (cancelled()) {
+        lock.unlock();
+        return {};
+    }
+    return lock;
+}
+
+// Legacy overload for raw std::mutex callers (e.g. standalone unit tests).
 template <typename Cancelled>
 std::unique_lock<std::mutex> AcquireCancellableLock(
     std::mutex& mutex,
@@ -177,9 +255,9 @@ inline void FinishObservation(
 
 }  // namespace async_lifecycle_detail
 
-template <typename Cancelled>
-std::unique_lock<std::mutex> AcquireCancellableLockObserved(
-    std::mutex& mutex,
+template <typename MutexType, typename Cancelled>
+std::unique_lock<MutexType> AcquireCancellableLockObserved(
+    MutexType& mutex,
     Cancelled&& cancelled,
     std::shared_ptr<ControlledAdmissionObservation> observation) {
     if (!observation) {

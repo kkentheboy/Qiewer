@@ -1260,57 +1260,87 @@ void RunWorker(DialogState* state, std::uint64_t runId, WorkerMode mode,
     const BatchConversionCancellationProbe shouldCancel = [state]() {
         return state->cancelRequested.load(std::memory_order_acquire);
     };
-    for (const WorkerTask& task : tasks) {
-        // Cancellation retires work that has not started. A callback already
-        // submitted may still settle and publish its result; the next task is
-        // never started after this check.
-        if (shouldCancel()) break;
-        if (task.inspect) {
-            UiEvent started;
-            started.kind = UiEventKind::InspectStarted;
-            started.runId = runId;
-            started.rowId = task.rowId;
-            PushEvent(*state, std::move(started));
-            BatchConversionPreview preview;
+    std::atomic<std::size_t> nextIndex{0u};
+    const auto workerBody = [&]() {
+        std::shared_ptr<void> threadContext;
+        if (callbacks.createWorkerThreadContext) {
             try {
-                preview = callbacks.inspect
-                    ? callbacks.inspect(task.path, shouldCancel)
-                    : MakeInspectFailure(L"未提供图片检查回调。");
+                threadContext = callbacks.createWorkerThreadContext();
             } catch (...) {
-                preview = MakeInspectFailure(L"检查图片时发生异常。");
             }
-            UiEvent completed;
-            completed.kind = UiEventKind::InspectCompleted;
-            completed.cancelled = shouldCancel();
-            completed.runId = runId;
-            completed.rowId = task.rowId;
-            completed.preview = std::move(preview);
-            PushEvent(*state, std::move(completed));
-            if (shouldCancel()) break;
         }
-        if (task.convert) {
+        for (;;) {
             if (shouldCancel()) break;
-            UiEvent started;
-            started.kind = UiEventKind::ConvertStarted;
-            started.runId = runId;
-            started.rowId = task.rowId;
-            PushEvent(*state, std::move(started));
-            BatchConversionResult result;
-            try {
-                result = callbacks.convert
-                    ? callbacks.convert(task.path, options, shouldCancel)
-                    : MakeConvertFailure(L"未提供图片转换回调。");
-            } catch (...) {
-                result = MakeConvertFailure(L"转换图片时发生异常。");
+            const std::size_t idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= tasks.size()) break;
+            const WorkerTask& task = tasks[idx];
+            if (task.inspect) {
+                UiEvent started;
+                started.kind = UiEventKind::InspectStarted;
+                started.runId = runId;
+                started.rowId = task.rowId;
+                PushEvent(*state, std::move(started));
+                BatchConversionPreview preview;
+                try {
+                    preview = callbacks.inspect
+                        ? callbacks.inspect(task.path, shouldCancel)
+                        : MakeInspectFailure(L"未提供图片检查回调。");
+                } catch (...) {
+                    preview = MakeInspectFailure(L"检查图片时发生异常。");
+                }
+                UiEvent completed;
+                completed.kind = UiEventKind::InspectCompleted;
+                completed.cancelled = shouldCancel();
+                completed.runId = runId;
+                completed.rowId = task.rowId;
+                completed.preview = std::move(preview);
+                PushEvent(*state, std::move(completed));
+                if (shouldCancel()) break;
             }
-            UiEvent completed;
-            completed.kind = UiEventKind::ConvertCompleted;
-            completed.runId = runId;
-            completed.rowId = task.rowId;
-            completed.result = std::move(result);
-            PushEvent(*state, std::move(completed));
+            if (task.convert) {
+                if (shouldCancel()) break;
+                UiEvent started;
+                started.kind = UiEventKind::ConvertStarted;
+                started.runId = runId;
+                started.rowId = task.rowId;
+                PushEvent(*state, std::move(started));
+                BatchConversionResult result;
+                try {
+                    result = callbacks.convert
+                        ? callbacks.convert(task.path, options, shouldCancel)
+                        : MakeConvertFailure(L"未提供图片转换回调。");
+                } catch (...) {
+                    result = MakeConvertFailure(L"转换图片时发生异常。");
+                }
+                UiEvent completed;
+                completed.kind = UiEventKind::ConvertCompleted;
+                completed.runId = runId;
+                completed.rowId = task.rowId;
+                completed.result = std::move(result);
+                PushEvent(*state, std::move(completed));
+            }
+        }
+        threadContext.reset();
+    };
+
+    const std::size_t hwCores = std::max<std::size_t>(1u, std::thread::hardware_concurrency());
+    const std::size_t maxParallelWorkers = std::min<std::size_t>({tasks.size(), 4u, hwCores});
+    std::vector<std::thread> helpers;
+    if (maxParallelWorkers > 1u) {
+        helpers.reserve(maxParallelWorkers - 1u);
+        for (std::size_t w = 1u; w < maxParallelWorkers; ++w) {
+            try {
+                helpers.emplace_back(workerBody);
+            } catch (...) {
+                break;
+            }
         }
     }
+    workerBody();
+    for (auto& helper : helpers) {
+        if (helper.joinable()) helper.join();
+    }
+
     UiEvent finished;
     finished.kind = UiEventKind::WorkerFinished;
     finished.runId = runId;

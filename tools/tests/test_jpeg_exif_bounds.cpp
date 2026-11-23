@@ -349,6 +349,58 @@ void CheckLosslessRotateQuarterTurnsAndMetadata(
         corruptSource.wstring(), corruptOutput.wstring(), 1)));
 }
 
+void CheckStreamingMetadataAcrossChunkBoundaryAndBatchedDecode(
+    const std::filesystem::path& fixture,
+    const std::filesystem::path& root) {
+    // Build a valid JPEG whose APP13 + COM + EXIF headers span well past the
+    // 64 KiB streaming chunk size so ReadMetadataPrefix must read multiple chunks
+    // and still stop at SOS while preserving every metadata marker identically.
+    std::vector<BYTE> largeCom1(40000u, static_cast<BYTE>('A'));
+    std::vector<BYTE> largeCom2(35000u, static_cast<BYTE>('B'));
+    const std::vector<BYTE> markerSig = {'Q', 'I', 'E', 'W', 'E', 'R', '_', 'P', '1', '6'};
+    std::copy(markerSig.begin(), markerSig.end(), largeCom2.begin());
+
+    auto sourceBytes = AddExifApp1(
+        ReadBytes(fixture), MakeExifPayload(ByteOrder::Little, 8u, 1u, true));
+    sourceBytes = AddAppSegment(sourceBytes, 0xfeu, largeCom2);
+    sourceBytes = AddAppSegment(sourceBytes, 0xfeu, largeCom1);
+    const auto source = root / "streaming_metadata_large_header_source.jpg";
+    const auto output = root / "streaming_metadata_large_header_encoded.jpg";
+    WriteBytes(source, sourceBytes);
+
+    // Decode the fixture with orientation=6 (non-direct) and re-encode with
+    // streaming metadata preservation.
+    fasticc::FastJpegDecodeResult decoded{};
+    std::wstring error;
+    CHECK(fasticc::DecodeJpegFast(source.wstring(), 0u, {}, decoded, &error));
+    CHECK(decoded.usedLibjpeg && !decoded.bgraPixels.empty());
+    CHECK(decoded.orientation == 6u);
+    CHECK(decoded.width > 0u && decoded.height > 0u);
+
+    fasticc::DecodedImage reencodeInput;
+    reencodeInput.width = decoded.width;
+    reencodeInput.height = decoded.height;
+    reencodeInput.sourceWidth = decoded.width;
+    reencodeInput.sourceHeight = decoded.height;
+    reencodeInput.srgbPixels = decoded.bgraPixels;
+
+    fasticc::FastJpegEncodeOptions options;
+    options.metadataSource = source.wstring();
+    options.quality = 92;
+    CHECK(fasticc::EncodeJpegFast(output.wstring(), reencodeInput, options, {}, &error));
+    const auto encodedBytes = ReadBytes(output);
+    const auto orientation = FindOrientation(encodedBytes);
+    CHECK(orientation.has_value() && orientation.value() == 1u);
+    CHECK(ContainsMarkerPayload(encodedBytes, 0xfeu, markerSig));
+
+    // Also decode the orientation=1 output (direct path) via batched scanlines.
+    fasticc::FastJpegDecodeResult roundtrip{};
+    CHECK(fasticc::DecodeJpegFast(output.wstring(), 0u, {}, roundtrip, &error));
+    CHECK(roundtrip.usedLibjpeg && roundtrip.width == decoded.width &&
+        roundtrip.height == decoded.height &&
+        roundtrip.bgraPixels.size() == decoded.bgraPixels.size());
+}
+
 }  // namespace
 
 int main() {
@@ -391,6 +443,7 @@ int main() {
     }
 
     CheckLosslessRotateQuarterTurnsAndMetadata(fixture, root);
+    CheckStreamingMetadataAcrossChunkBoundaryAndBatchedDecode(fixture, root);
 
     std::cout << "[PASS] JPEG EXIF bounds and endian regression\n";
     return 0;

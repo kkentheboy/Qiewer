@@ -10,6 +10,7 @@
 #include "thread_pool.h"
 #include "edit_control_centering.h"
 #include "operation_gate.h"
+#include "ipc/isolated_process_launch.h"
 
 #include <commctrl.h>
 #include <richedit.h>
@@ -564,21 +565,31 @@ bool RunIsolatedThumbnailSelfCheck(std::atomic_bool& cancel, bool& timedOut) {
     timedOut = false;
     const std::wstring executable = ExecutablePath();
     if (executable.empty()) return false;
-    std::wstring command = L"\"" + executable + L"\" --qiewer-thumbnail-self-check";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
-            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+    fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+    launchOptions.applicationPath = executable.c_str();
+    launchOptions.commandLine = L"\"" + executable + L"\" --qiewer-thumbnail-self-check";
+    launchOptions.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+    launchOptions.enableEcoQos = true;
+    // Allow at most one nested QiewerAiPreviewHost.exe for the AI PDF self-check
+    // case while KILL_ON_JOB_CLOSE tears down the entire tree on cancel/parent exit.
+    launchOptions.jobLimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    launchOptions.activeProcessLimit = 2u;
+    launchOptions.processMemoryLimitBytes = fasticc::ipc::kThumbnailSelfCheckMemoryLimitBytes;
+    launchOptions.requireJobObject = true;
+
+    fasticc::ipc::BoundedProcessHandles launched{};
+    DWORD launchError = ERROR_SUCCESS;
+    if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched, &launchError)) {
         AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK",
-            L"CreateProcess failed error=" + std::to_wstring(GetLastError()));
+            L"LaunchBoundedChildProcess failed error=" + std::to_wstring(launchError));
         return false;
     }
-    CloseHandle(process.hThread);
+    CloseHandle(launched.thread);
     const ULONGLONG started = GetTickCount64();
     bool completed = false;
     while (!cancel.load(std::memory_order_acquire)) {
-        const DWORD wait = WaitForSingleObject(process.hProcess, 50u);
+        const DWORD wait = WaitForSingleObject(launched.process, 50u);
         if (wait == WAIT_OBJECT_0) {
             completed = true;
             break;
@@ -595,19 +606,23 @@ bool RunIsolatedThumbnailSelfCheck(std::atomic_bool& cancel, bool& timedOut) {
         }
     }
     if (!completed) {
-        // Cancellation is initiated from a background thread. Do not wait another
-        // full second for a helper we just terminated: Settings close must remain
-        // responsive even if the helper had pending I/O. Closing the process
-        // handle after TerminateProcess is sufficient here.
-        TerminateProcess(process.hProcess, timedOut ? ERROR_TIMEOUT : ERROR_CANCELLED);
+        // Cancellation is initiated from a background thread. Terminating the
+        // job object tears down both the self-check process and any nested AI
+        // preview host without stalling Settings close.
+        if (launched.job) {
+            TerminateJobObject(launched.job, timedOut ? ERROR_TIMEOUT : ERROR_CANCELLED);
+        } else {
+            TerminateProcess(launched.process, timedOut ? ERROR_TIMEOUT : ERROR_CANCELLED);
+        }
     }
     DWORD exitCode = ERROR_GEN_FAILURE;
-    if (completed && !GetExitCodeProcess(process.hProcess, &exitCode)) {
+    if (completed && !GetExitCodeProcess(launched.process, &exitCode)) {
         AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK",
             L"GetExitCodeProcess failed error=" + std::to_wstring(GetLastError()));
         completed = false;
     }
-    CloseHandle(process.hProcess);
+    if (launched.job) CloseHandle(launched.job);
+    CloseHandle(launched.process);
     return completed && exitCode == 0u;
 }
 

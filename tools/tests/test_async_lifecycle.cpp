@@ -1,4 +1,5 @@
 #include "async_lifecycle.h"
+#include "ipc/isolated_process_launch.h"
 #include "ipc/process_contract.h"
 #include "ipc/shared_surface_win.h"
 #include "resource_budget.h"
@@ -300,6 +301,99 @@ void TestCancellableLockExceptionRelease() {
         "exception must finish diagnostics without reporting a returned lock");
     Check(mutex.try_lock(), "exception after acquisition must release the RAII mutex lease");
     mutex.unlock();
+}
+
+void TestCancellableMutexCondVarWakeup() {
+    // 1. Unlock wakes contended waiter immediately without polling.
+    {
+        fasticc::CancellableMutex mutex;
+        std::unique_lock<fasticc::CancellableMutex> holder(mutex);
+        std::atomic<bool> entered{false};
+        std::atomic<bool> acquired{false};
+        auto obs = std::make_shared<fasticc::ControlledAdmissionObservation>(
+            fasticc::HeavyAdmissionLane::RecipePreview);
+        std::thread waiter([&]() {
+            auto lease = fasticc::AcquireCancellableLockObserved(mutex, [&]() {
+                entered.store(true, std::memory_order_release);
+                return false;
+            }, obs);
+            acquired.store(lease.owns_lock(), std::memory_order_release);
+        });
+        while (!entered.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto t0 = std::chrono::steady_clock::now();
+        holder.unlock();
+        waiter.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        Check(acquired.load(std::memory_order_acquire),
+            "CancellableMutex waiter must acquire upon unlock");
+        Check(elapsedMs < 40,
+            "CancellableMutex unlock wakeup must not sleep for fallback interval");
+        Check(mutex.try_lock(), "CancellableMutex RAII lease must release on scope exit");
+        mutex.unlock();
+    }
+
+    // 2. NotifyCancel wakes contended waiter immediately without waiting for unlock.
+    {
+        fasticc::CancellableMutex mutex;
+        std::unique_lock<fasticc::CancellableMutex> holder(mutex);
+        std::atomic<bool> cancelFlag{false};
+        std::atomic<bool> entered{false};
+        std::atomic<bool> acquired{true};
+        std::thread waiter([&]() {
+            auto lease = fasticc::AcquireCancellableLock(mutex, [&]() {
+                entered.store(true, std::memory_order_release);
+                return cancelFlag.load(std::memory_order_acquire);
+            });
+            acquired.store(lease.owns_lock(), std::memory_order_release);
+        });
+        while (!entered.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto t0 = std::chrono::steady_clock::now();
+        cancelFlag.store(true, std::memory_order_release);
+        mutex.NotifyCancel();
+        waiter.join();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        Check(!acquired.load(std::memory_order_acquire),
+            "CancellableMutex cancelled waiter must not acquire");
+        Check(elapsedMs < 40,
+            "CancellableMutex NotifyCancel must wake waiter promptly");
+        Check(holder.owns_lock(), "holder must retain CancellableMutex after waiter cancels");
+    }
+
+    // 3. Grant-boundary cancellation and predicate exception both release the mutex.
+    {
+        fasticc::CancellableMutex mutex;
+        unsigned calls = 0u;
+        auto lease = fasticc::AcquireCancellableLock(mutex, [&]() {
+            return ++calls == 2u;
+        });
+        Check(!lease.owns_lock() && calls == 2u,
+            "CancellableMutex grant-boundary cancel must release");
+        Check(mutex.try_lock(), "CancellableMutex must be unlocked after grant-boundary cancel");
+        mutex.unlock();
+
+        bool threw = false;
+        calls = 0u;
+        try {
+            auto exLease = fasticc::AcquireCancellableLock(mutex, [&]() -> bool {
+                if (++calls == 2u) throw std::runtime_error("boom");
+                return false;
+            });
+            (void)exLease;
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Check(threw, "CancellableMutex must propagate predicate exception");
+        Check(mutex.try_lock(), "CancellableMutex must release on predicate exception");
+        mutex.unlock();
+    }
 }
 
 void TestIpcWireContract() {
@@ -722,6 +816,100 @@ void TestDxgiSharedHandleProof() {
     Check(fasticc::ipc::RunDxgiSharedNtHandleProof(), "DXGI NT shared-handle proof failed");
 }
 
+int RunBoundedSleepChild() {
+    Sleep(30000u);
+    return 0;
+}
+
+int RunBoundedForkChild() {
+    wchar_t modulePath[32768]{};
+    const DWORD length = GetModuleFileNameW(
+        nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+    if (length == 0u || length >= std::size(modulePath)) return 10;
+    std::wstring command = L"\"";
+    command.append(modulePath, length);
+    command += L"\" --bounded-child-sleep";
+    std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+    mutableCommand.push_back(L'\0');
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(
+            modulePath, mutableCommand.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        TerminateProcess(process.hProcess, 1u);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return 1; // Unexpectedly allowed to spawn grandchild!
+    }
+    return GetLastError() == ERROR_NOT_ENOUGH_QUOTA ? 0 : 2;
+}
+
+void TestBoundedChildProcessLaunch() {
+    wchar_t modulePath[32768]{};
+    const DWORD length = GetModuleFileNameW(
+        nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+    Check(length > 0u && length < std::size(modulePath), "bounded launch self path query failed");
+    const std::wstring selfPath(modulePath, length);
+
+    // 1. KILL_ON_JOB_CLOSE must immediately terminate child when job handle closes.
+    {
+        fasticc::ipc::BoundedProcessLaunchOptions options{};
+        options.applicationPath = selfPath.c_str();
+        options.commandLine = L"\"" + selfPath + L"\" --bounded-child-sleep";
+        options.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        options.enableEcoQos = true;
+        options.jobLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        options.activeProcessLimit = 1u;
+        options.processMemoryLimitBytes = 256ull * 1024ull * 1024ull;
+        options.requireJobObject = true;
+
+        fasticc::ipc::BoundedProcessHandles launched{};
+        DWORD error = ERROR_SUCCESS;
+        Check(
+            fasticc::ipc::LaunchBoundedChildProcess(options, launched, &error),
+            "LaunchBoundedChildProcess failed for sleep child");
+        Check(launched.process != nullptr && launched.job != nullptr,
+            "bounded launch must return valid process and job handles");
+        Check(WaitForSingleObject(launched.process, 30u) == WAIT_TIMEOUT,
+            "bounded sleep child exited prematurely");
+        CloseHandle(launched.job);
+        Check(WaitForSingleObject(launched.process, 2000u) == WAIT_OBJECT_0,
+            "closing job handle must immediately terminate bounded child");
+        CloseHandle(launched.thread);
+        CloseHandle(launched.process);
+    }
+
+    // 2. ActiveProcessLimit=1 must prevent child from spawning a grandchild.
+    {
+        fasticc::ipc::BoundedProcessLaunchOptions options{};
+        options.applicationPath = selfPath.c_str();
+        options.commandLine = L"\"" + selfPath + L"\" --bounded-child-fork";
+        options.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        options.enableEcoQos = true;
+        options.jobLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        options.activeProcessLimit = 1u;
+        options.processMemoryLimitBytes = 256ull * 1024ull * 1024ull;
+        options.requireJobObject = true;
+
+        fasticc::ipc::BoundedProcessHandles launched{};
+        DWORD error = ERROR_SUCCESS;
+        Check(
+            fasticc::ipc::LaunchBoundedChildProcess(options, launched, &error),
+            "LaunchBoundedChildProcess failed for fork child");
+        Check(WaitForSingleObject(launched.process, 5000u) == WAIT_OBJECT_0,
+            "bounded fork child did not exit in time");
+        DWORD exitCode = 99u;
+        Check(GetExitCodeProcess(launched.process, &exitCode) && exitCode == 0u,
+            "ActiveProcessLimit=1 must reject grandchild spawn with ERROR_NOT_ENOUGH_QUOTA");
+        CloseHandle(launched.job);
+        CloseHandle(launched.thread);
+        CloseHandle(launched.process);
+    }
+}
+
 #endif  // _WIN32
 
 }  // namespace
@@ -737,6 +925,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--ipc-host-crash") == 0) {
         return RunHostCrashWorker(argc, argv);
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--bounded-child-sleep") == 0) {
+        return RunBoundedSleepChild();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bounded-child-fork") == 0) {
+        return RunBoundedForkChild();
+    }
 #else
     (void)argc;
     (void)argv;
@@ -750,6 +944,7 @@ int main(int argc, char** argv) {
     TestCancellableLockCancellationAtGrant();
     TestCancellableLockCompetitionAndShutdown();
     TestCancellableLockExceptionRelease();
+    TestCancellableMutexCondVarWakeup();
     TestIpcWireContract();
     TestResourceBudgetRegistrationProof();
 
@@ -758,6 +953,7 @@ int main(int argc, char** argv) {
     TestCpuCrossProcessAndCrashCleanup();
     TestHostCrashCleanup();
     TestDxgiSharedHandleProof();
+    TestBoundedChildProcessLaunch();
 #endif
 
     std::cout << "PASS: async lifecycle + PR11 IPC/shared-surface proof\n";

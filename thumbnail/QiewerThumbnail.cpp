@@ -1,5 +1,6 @@
 #include "../src/shell_integration/qiewer_shell_selection.h"
 #include <windows.h>
+#include "../src/ipc/isolated_process_launch.h"
 #include "../src/thumbnail_provider_versions.h"
 #include "../src/thumbnail_badge.h"
 #include "../src/thumbnail_badge_policy.h"
@@ -1855,47 +1856,45 @@ bool RunAiPreviewHost(const std::wstring& input, const std::wstring& output,
     if (host.empty() || GetFileAttributesW(host.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const UINT width = std::clamp(requestedWidth, 32u, kMaxOutputEdge);
     const UINT height = std::clamp(requestedHeight, 32u, kMaxOutputEdge);
-    std::wstring command = L"\"" + host + L"\" \"" + input + L"\" \"" + output +
+    const std::uint64_t memoryLimitBytes = AiPreviewProcessMemoryLimitBytes();
+    fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+    launchOptions.applicationPath = host.c_str();
+    launchOptions.commandLine = L"\"" + host + L"\" \"" + input + L"\" \"" + output +
         L"\" " + std::to_wstring(width) + L" " + std::to_wstring(height);
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!job) return false;
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+    launchOptions.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+    launchOptions.enableEcoQos = true;
+    launchOptions.unicodeEnvironment = true;
+    launchOptions.jobLimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
         JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-    limits.ProcessMemoryLimit = static_cast<SIZE_T>(AiPreviewProcessMemoryLimitBytes());
-    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
-        sizeof(limits)) || !CreateProcessW(host.c_str(), command.data(), nullptr, nullptr,
-        FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr,
-        &startup, &process)) {
-        CloseHandle(job);
+    launchOptions.activeProcessLimit = 1u;
+    launchOptions.processMemoryLimitBytes = memoryLimitBytes;
+    launchOptions.requireJobObject = true;
+
+    fasticc::ipc::BoundedProcessHandles launched{};
+    if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched)) {
         return false;
     }
-    bool ok = AssignProcessToJobObject(job, process.hProcess) != FALSE;
-    if (!ok) {
-        TerminateProcess(process.hProcess, ERROR_ACCESS_DENIED);
-        WaitForSingleObject(process.hProcess, 1000u);
-    }
-    const DWORD wait = ok ? WaitForSingleObject(process.hProcess, 8000u) : WAIT_FAILED;
+    const DWORD wait = WaitForSingleObject(launched.process, 8000u);
     DWORD exitCode = MAXDWORD;
-    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exitCode);
-    if (wait != WAIT_OBJECT_0 && process.hProcess) {
-        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
-        WaitForSingleObject(process.hProcess, 500u);
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(launched.process, &exitCode);
+    if (wait != WAIT_OBJECT_0 && launched.process) {
+        if (launched.job) TerminateJobObject(launched.job, ERROR_TIMEOUT);
+        else TerminateProcess(launched.process, ERROR_TIMEOUT);
+        WaitForSingleObject(launched.process, 500u);
     }
-    const std::uint64_t privateBytes = ProcessPrivateBytes(process.hProcess);
-    ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
+    const std::uint64_t privateBytes = ProcessPrivateBytes(launched.process);
+    const bool ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
     AppendAiDiagnostic(L"ai-host",
         L"admission=ok; queueWaitMs=" + std::to_wstring(admission.waitMs()) +
         L"; hostMs=" + std::to_wstring(GetTickCount64() - hostStarted) +
         L"; privateBytes=" + std::to_wstring(privateBytes) +
-        L"; memoryLimitBytes=" + std::to_wstring(limits.ProcessMemoryLimit) +
+        L"; memoryLimitBytes=" + std::to_wstring(memoryLimitBytes) +
         L"; timeout=" + std::to_wstring(wait == WAIT_TIMEOUT ? 1 : 0) +
         L"; outputBytes=" + std::to_wstring(FileSizeOrZero(output)));
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(job);
+    CloseHandle(launched.thread);
+    CloseHandle(launched.process);
+    if (launched.job) CloseHandle(launched.job);
     return ok;
 }
 
@@ -2307,43 +2306,44 @@ bool RunModelPreviewHost(const std::wstring& input, const std::wstring& output,
     const std::wstring host = CompanionExecutablePath(L"QiewerModelPreviewHost.exe");
     if (host.empty() || GetFileAttributesW(host.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const UINT edge = std::clamp(requestedEdge, 32u, std::min(kMaxOutputEdge, 1024u));
-    std::wstring command = L"\"" + host + L"\" \"" + input + L"\" \"" + output +
+    fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+    launchOptions.applicationPath = host.c_str();
+    launchOptions.commandLine = L"\"" + host + L"\" \"" + input + L"\" \"" + output +
         L"\" " + std::to_wstring(edge);
-    STARTUPINFOW startup{sizeof(startup)};
-    PROCESS_INFORMATION process{};
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!job) return false;
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+    launchOptions.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+    launchOptions.enableEcoQos = true;
+    launchOptions.unicodeEnvironment = true;
+    launchOptions.jobLimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
         JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    launchOptions.activeProcessLimit = 1u;
     // Explorer thumbnail providers must stay bounded even for adversarial/huge models.
-    limits.ProcessMemoryLimit = 768ull * 1024ull * 1024ull;
-    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
-        sizeof(limits)) || !CreateProcessW(host.c_str(), command.data(), nullptr, nullptr,
-        FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr,
-        &startup, &process)) {
-        CloseHandle(job);
+    launchOptions.processMemoryLimitBytes = fasticc::ipc::kModelPreviewHostMemoryLimitBytes;
+    launchOptions.requireJobObject = true;
+
+    fasticc::ipc::BoundedProcessHandles launched{};
+    if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched)) {
         return false;
     }
-    bool ok = AssignProcessToJobObject(job, process.hProcess) != FALSE;
-    const DWORD wait = ok ? WaitForSingleObject(process.hProcess, 5000u) : WAIT_FAILED;
+    const DWORD wait = WaitForSingleObject(launched.process, 5000u);
     DWORD exitCode = MAXDWORD;
-    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exitCode);
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(launched.process, &exitCode);
     if (wait != WAIT_OBJECT_0) {
-        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
-        WaitForSingleObject(process.hProcess, 500u);
+        if (launched.job) TerminateJobObject(launched.job, ERROR_TIMEOUT);
+        else TerminateProcess(launched.process, ERROR_TIMEOUT);
+        WaitForSingleObject(launched.process, 500u);
     }
-    const std::uint64_t privateBytes = ProcessPrivateBytes(process.hProcess);
-    ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
+    const std::uint64_t privateBytes = ProcessPrivateBytes(launched.process);
+    const bool ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
     AppendAiDiagnostic(L"model-host",
         L"admission=ok; queueWaitMs=" + std::to_wstring(admission.waitMs()) +
         L"; hostMs=" + std::to_wstring(GetTickCount64() - hostStarted) +
         L"; privateBytes=" + std::to_wstring(privateBytes) +
         L"; timeout=" + std::to_wstring(wait == WAIT_TIMEOUT ? 1 : 0) +
         L"; outputBytes=" + std::to_wstring(FileSizeOrZero(output)));
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    CloseHandle(job);
+    CloseHandle(launched.thread);
+    CloseHandle(launched.process);
+    if (launched.job) CloseHandle(launched.job);
     return ok;
 }
 

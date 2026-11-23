@@ -242,7 +242,7 @@
         if (!settings_.uiAnimations || !IsSplitMode() || splitPreparing_ || splitExporting_ ||
             !splitSourceImage_) return;
         splitBoundaryFeedback_ = boundary;
-        splitBoundaryFeedbackStartedAt_ = GetTickCount64();
+        splitBoundaryFeedbackStartedAt_ = UiMotionNowMs();
         RefreshUiFeedbackTicker();
     }
 
@@ -547,7 +547,7 @@
 
         const auto& boundaries = splitSession_.Boundaries();
         const ULONGLONG splitFeedbackNow = splitBoundaryFeedbackStartedAt_ != 0u
-            ? GetTickCount64() : 0u;
+            ? UiMotionNowMs() : 0u;
         for (std::size_t index = 0; index < boundaries.size(); ++index) {
             if (splitInteractionState_ == SplitInteractionState::DraggingBoundary &&
                 splitDragBoundaryIndex_ && *splitDragBoundaryIndex_ == index) continue;

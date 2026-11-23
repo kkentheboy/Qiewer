@@ -29,7 +29,7 @@ assert "Windows.Data.Pdf" not in proxy
 assert '#include "process_contract.h"' in protocol
 assert "header.requestId = requestId" in client
 assert "header.generation = fasticc::GenerationTag(generation)" in client
-assert "++requestId_" in client
+assert "++channel.requestId_" in client or "++requestId_" in client
 assert "++generation" not in client
 assert "GenerationTag generation_" not in client
 assert "CpuSharedSurface::Create" in worker

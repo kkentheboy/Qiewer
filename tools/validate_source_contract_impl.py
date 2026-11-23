@@ -344,7 +344,7 @@ def main() -> int:
         "StartThumbnailProviderCheck",
         "RunIsolatedThumbnailSelfCheck",
         "kThumbnailSelfCheckTimeoutMs",
-        "CREATE_NO_WINDOW",
+        "LaunchBoundedChildProcess",
         "TerminateProcess",
         "kSettingsThumbnailCheckCompleted",
         "QueryThumbnailProviderStatus(false)",
@@ -2296,9 +2296,20 @@ def main() -> int:
     if "RunIsolatedPngReencode" not in compression_4531:
         failures.append("4.5.31 PNG compression is not isolated from native WIC crashes")
     worker_4531 = extract_function(main_cpp, "static HRESULT RunIsolatedPngReencode(")
-    for token in ("CreateProcessW", "--qiewer-png-worker", "CREATE_NO_WINDOW", "TerminateProcess"):
+    for token in ("LaunchBoundedChildProcess", "--qiewer-png-worker", "TerminateProcess"):
         if token not in worker_4531:
             failures.append(f"4.5.31 PNG worker isolation missing: {token}")
+    isolated_launcher = read_text_if_present(ROOT / "src" / "ipc" / "isolated_process_launch.h")
+    require_tokens("isolated bounded child process launcher", isolated_launcher, (
+        "LaunchBoundedChildProcess",
+        "CreateProcessW",
+        "CREATE_NO_WINDOW",
+        "CREATE_SUSPENDED",
+        "JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE",
+        "JOB_OBJECT_LIMIT_ACTIVE_PROCESS",
+        "JOB_OBJECT_LIMIT_PROCESS_MEMORY",
+        "PROC_THREAD_ATTRIBUTE_HANDLE_LIST",
+    ), failures)
     png_reencode_4531 = extract_function(main_cpp, "static HRESULT ReencodePngNativeLossless(")
     if "WriteSource(" in png_reencode_4531 or "WritePixels(" not in png_reencode_4531:
         failures.append("4.5.31 PNG encoder still uses unsafe WIC WriteSource path")

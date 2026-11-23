@@ -718,8 +718,8 @@ bool DecodeOpenedJpeg(
     BYTE* unrotated = nullptr;
     if (directOutput) {
         try {
-            if (sourceIsCmyk) output.cmykPixels.assign(unrotatedBytes, 0u);
-            else output.bgraPixels.assign(unrotatedBytes, 255u);
+            if (sourceIsCmyk) output.cmykPixels.resize(unrotatedBytes);
+            else output.bgraPixels.resize(unrotatedBytes);
         } catch (...) {
             jpeg_abort_decompress(&info);
             return false;
@@ -731,7 +731,8 @@ bool DecodeOpenedJpeg(
             jpeg_abort_decompress(&info);
             return false;
         }
-        std::memset(unrotated, sourceIsCmyk ? 0 : 255, unrotatedBytes);
+        // Every pixel is overwritten by jpeg_read_scanlines below; on error or
+        // cancellation releaseUnrotated() discards the buffer before returning.
     }
     errors.scratch1 = directOutput ? nullptr : unrotated;
     if (trace) trace->allocationMs = JpegTraceMilliseconds(allocationStarted);
@@ -746,6 +747,7 @@ bool DecodeOpenedJpeg(
     };
 
     const std::size_t fourChannelStride = static_cast<std::size_t>(decodedWidth) * 4u;
+    constexpr UINT kJpegScanlineBatch = 16u;
     const auto decodeBodyStarted = JpegTraceClock::now();
     if (useProgressiveStreaming) {
         while (info.input_scan_number == 0 || !jpeg_input_complete(&info)) {
@@ -773,43 +775,51 @@ bool DecodeOpenedJpeg(
             if (!draftBuffer.empty()) {
                 bool draftFailed = false;
                 if (sourceIsCmyk) {
+                    JSAMPROW rows[kJpegScanlineBatch];
                     while (info.output_scanline < info.output_height) {
-                        if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                        if (shouldCancel && shouldCancel()) {
                             output.cancelled = true;
                             jpeg_finish_output(&info);
                             jpeg_abort_decompress(&info);
                             releaseUnrotated();
                             return false;
                         }
-                        const UINT y = info.output_scanline;
-                        JSAMPROW row = draftBuffer.data() + static_cast<std::size_t>(y) * fourChannelStride;
-                        if (jpeg_read_scanlines(&info, &row, 1u) != 1u) {
+                        const UINT startY = info.output_scanline;
+                        const UINT wanted = std::min<UINT>(kJpegScanlineBatch, info.output_height - startY);
+                        for (UINT i = 0u; i < wanted; ++i) {
+                            rows[i] = draftBuffer.data() + static_cast<std::size_t>(startY + i) * fourChannelStride;
+                        }
+                        const JDIMENSION got = jpeg_read_scanlines(&info, rows, wanted);
+                        if (got == 0u) {
                             draftFailed = true;
                             break;
                         }
                         if (adobeInvertedCmyk) {
-                            for (UINT x = 0u; x < decodedWidth; ++x) {
-                                BYTE* pixel = row + static_cast<std::size_t>(x) * 4u;
-                                pixel[0] = static_cast<BYTE>(255u - pixel[0]);
-                                pixel[1] = static_cast<BYTE>(255u - pixel[1]);
-                                pixel[2] = static_cast<BYTE>(255u - pixel[2]);
-                                pixel[3] = static_cast<BYTE>(255u - pixel[3]);
+                            for (JDIMENSION r = 0u; r < got; ++r) {
+                                BYTE* row = rows[r];
+                                for (std::size_t i = 0u; i < fourChannelStride; ++i) {
+                                    row[i] = static_cast<BYTE>(255u - row[i]);
+                                }
                             }
                         }
                     }
                 } else {
 #if defined(JCS_EXTENSIONS)
+                    JSAMPROW rows[kJpegScanlineBatch];
                     while (info.output_scanline < info.output_height) {
-                        if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                        if (shouldCancel && shouldCancel()) {
                             output.cancelled = true;
                             jpeg_finish_output(&info);
                             jpeg_abort_decompress(&info);
                             releaseUnrotated();
                             return false;
                         }
-                        JSAMPROW row = draftBuffer.data() +
-                            static_cast<std::size_t>(info.output_scanline) * fourChannelStride;
-                        if (jpeg_read_scanlines(&info, &row, 1u) != 1u) {
+                        const UINT startY = info.output_scanline;
+                        const UINT wanted = std::min<UINT>(kJpegScanlineBatch, info.output_height - startY);
+                        for (UINT i = 0u; i < wanted; ++i) {
+                            rows[i] = draftBuffer.data() + static_cast<std::size_t>(startY + i) * fourChannelStride;
+                        }
+                        if (jpeg_read_scanlines(&info, rows, wanted) == 0u) {
                             draftFailed = true;
                             break;
                         }
@@ -902,38 +912,46 @@ bool DecodeOpenedJpeg(
     }
 
     if (sourceIsCmyk) {
+        JSAMPROW rows[kJpegScanlineBatch];
         while (info.output_scanline < info.output_height) {
-            if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+            if (shouldCancel && shouldCancel()) {
                 output.cancelled = true;
                 jpeg_abort_decompress(&info);
                 releaseUnrotated();
                 return false;
             }
-            const UINT y = info.output_scanline;
-            JSAMPROW row = unrotated + static_cast<std::size_t>(y) * fourChannelStride;
-            if (jpeg_read_scanlines(&info, &row, 1u) != 1u) break;
+            const UINT startY = info.output_scanline;
+            const UINT wanted = std::min<UINT>(kJpegScanlineBatch, info.output_height - startY);
+            for (UINT i = 0u; i < wanted; ++i) {
+                rows[i] = unrotated + static_cast<std::size_t>(startY + i) * fourChannelStride;
+            }
+            const JDIMENSION got = jpeg_read_scanlines(&info, rows, wanted);
+            if (got == 0u) break;
             if (adobeInvertedCmyk) {
-                for (UINT x = 0u; x < decodedWidth; ++x) {
-                    BYTE* pixel = row + static_cast<std::size_t>(x) * 4u;
-                    pixel[0] = static_cast<BYTE>(255u - pixel[0]);
-                    pixel[1] = static_cast<BYTE>(255u - pixel[1]);
-                    pixel[2] = static_cast<BYTE>(255u - pixel[2]);
-                    pixel[3] = static_cast<BYTE>(255u - pixel[3]);
+                for (JDIMENSION r = 0u; r < got; ++r) {
+                    BYTE* row = rows[r];
+                    for (std::size_t i = 0u; i < fourChannelStride; ++i) {
+                        row[i] = static_cast<BYTE>(255u - row[i]);
+                    }
                 }
             }
         }
     } else {
 #if defined(JCS_EXTENSIONS)
+        JSAMPROW rows[kJpegScanlineBatch];
         while (info.output_scanline < info.output_height) {
-            if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+            if (shouldCancel && shouldCancel()) {
                 output.cancelled = true;
                 jpeg_abort_decompress(&info);
                 releaseUnrotated();
                 return false;
             }
-            JSAMPROW row = unrotated +
-                static_cast<std::size_t>(info.output_scanline) * fourChannelStride;
-            if (jpeg_read_scanlines(&info, &row, 1u) != 1u) break;
+            const UINT startY = info.output_scanline;
+            const UINT wanted = std::min<UINT>(kJpegScanlineBatch, info.output_height - startY);
+            for (UINT i = 0u; i < wanted; ++i) {
+                rows[i] = unrotated + static_cast<std::size_t>(startY + i) * fourChannelStride;
+            }
+            if (jpeg_read_scanlines(&info, rows, wanted) == 0u) break;
         }
 #else
         BYTE* rgb = static_cast<BYTE*>(std::malloc(static_cast<std::size_t>(decodedWidth) * 3u));
@@ -1046,11 +1064,64 @@ bool ReadMetadataPrefix(const std::wstring& path, std::vector<unsigned char>& by
     FILE* file = std::fopen(std::filesystem::path(path).string().c_str(), "rb");
 #endif
     if (!file) return false;
+    constexpr std::size_t kChunkBytes = 64u * 1024u;
     constexpr std::size_t kMaximumPrefix = 16u * 1024u * 1024u;
-    try { bytes.resize(kMaximumPrefix); } catch (...) { std::fclose(file); return false; }
-    const std::size_t count = std::fread(bytes.data(), 1u, bytes.size(), file);
+    bool eof = false;
+    const auto ensureAvailable = [&](std::size_t needed) -> bool {
+        if (needed > kMaximumPrefix) needed = kMaximumPrefix;
+        while (bytes.size() < needed && !eof && bytes.size() < kMaximumPrefix) {
+            const std::size_t oldSize = bytes.size();
+            const std::size_t toRead = std::min<std::size_t>(kChunkBytes, kMaximumPrefix - oldSize);
+            try {
+                bytes.resize(oldSize + toRead);
+            } catch (...) {
+                bytes.clear();
+                eof = true;
+                return false;
+            }
+            const std::size_t got = std::fread(bytes.data() + oldSize, 1u, toRead, file);
+            bytes.resize(oldSize + got);
+            if (got < toRead) eof = true;
+        }
+        return bytes.size() >= needed;
+    };
+
+    if (!ensureAvailable(4u) || bytes[0] != 0xffu || bytes[1] != 0xd8u) {
+        std::fclose(file);
+        bytes.clear();
+        return false;
+    }
+
+    // Stream JPEG headers in 64 KiB chunks and stop immediately at SOS (0xDA) or
+    // EOI (0xD9) instead of eagerly reading up to 16 MiB of compressed entropy data.
+    std::size_t pos = 2u;
+    while (pos < kMaximumPrefix) {
+        if (!ensureAvailable(pos + 2u)) break;
+        if (bytes[pos] != 0xffu) {
+            ++pos;
+            continue;
+        }
+        while (pos < kMaximumPrefix) {
+            if (!ensureAvailable(pos + 1u)) break;
+            if (bytes[pos] != 0xffu) break;
+            ++pos;
+        }
+        if (pos >= bytes.size()) break;
+        const unsigned char marker = bytes[pos++];
+        if (marker == 0xdau || marker == 0xd9u) {
+            bytes.resize(pos);
+            break;
+        }
+        if (marker == 0x01u || (marker >= 0xd0u && marker <= 0xd7u)) continue;
+        if (!ensureAvailable(pos + 2u)) break;
+        const std::size_t length =
+            (static_cast<std::size_t>(bytes[pos]) << 8u) | bytes[pos + 1u];
+        pos += 2u;
+        if (length < 2u || length - 2u > kMaximumPrefix - pos) break;
+        pos += length - 2u;
+        if (!ensureAvailable(pos)) break;
+    }
     std::fclose(file);
-    bytes.resize(count);
     return bytes.size() >= 4u;
 }
 
@@ -1446,6 +1517,34 @@ bool EncodeJpegFast(
     }
     unsigned char* rgbRow = static_cast<unsigned char*>(errors.scratch1);
 #endif
+#if defined(JCS_EXTENSIONS)
+    constexpr UINT kEncodeScanlineBatch = 16u;
+    const std::size_t bgraRowStride = static_cast<std::size_t>(image.width) * 4u;
+    JSAMPROW rows[kEncodeScanlineBatch];
+    while (info.next_scanline < info.image_height) {
+        if (shouldCancel && shouldCancel()) {
+            std::free(errors.scratch1);
+            errors.scratch1 = nullptr;
+            jpeg_abort_compress(&info);
+            jpeg_destroy_compress(&info);
+#ifdef _WIN32
+            AbandonCreatedJpegFile(output);
+#else
+            std::fclose(file);
+            std::remove(std::filesystem::path(path).string().c_str());
+#endif
+            if (errorMessage) *errorMessage = L"操作已取消";
+            return false;
+        }
+        const UINT startY = info.next_scanline;
+        const UINT wanted = std::min<UINT>(kEncodeScanlineBatch, info.image_height - startY);
+        for (UINT i = 0u; i < wanted; ++i) {
+            rows[i] = const_cast<JSAMPROW>(
+                image.srgbPixels.data() + static_cast<std::size_t>(startY + i) * bgraRowStride);
+        }
+        jpeg_write_scanlines(&info, rows, wanted);
+    }
+#else
     while (info.next_scanline < info.image_height) {
         if (shouldCancel && shouldCancel()) {
             std::free(errors.scratch1);
@@ -1463,18 +1562,15 @@ bool EncodeJpegFast(
         }
         const unsigned char* source = image.srgbPixels.data() +
             static_cast<std::size_t>(info.next_scanline) * image.width * 4u;
-#if defined(JCS_EXTENSIONS)
-        JSAMPROW row = const_cast<JSAMPROW>(source);
-#else
         for (UINT x = 0u; x < image.width; ++x) {
             rgbRow[static_cast<std::size_t>(x) * 3u + 0u] = source[static_cast<std::size_t>(x) * 4u + 2u];
             rgbRow[static_cast<std::size_t>(x) * 3u + 1u] = source[static_cast<std::size_t>(x) * 4u + 1u];
             rgbRow[static_cast<std::size_t>(x) * 3u + 2u] = source[static_cast<std::size_t>(x) * 4u + 0u];
         }
         JSAMPROW row = rgbRow;
-#endif
         jpeg_write_scanlines(&info, &row, 1u);
     }
+#endif
     std::free(errors.scratch1);
     errors.scratch1 = nullptr;
     jpeg_finish_compress(&info);
@@ -1487,6 +1583,198 @@ bool EncodeJpegFast(
 #else
     std::fclose(file);
 #endif
+    return true;
+#endif
+}
+
+bool EncodeJpegFastMemory(
+    const DecodedImage& image,
+    const FastJpegEncodeOptions& options,
+    std::vector<BYTE>& encodedOut,
+    const std::function<bool()>& shouldCancel,
+    std::wstring* errorMessage) {
+    encodedOut.clear();
+#if !defined(FASTICC_HAVE_LIBJPEG)
+    (void)image; (void)options; (void)shouldCancel;
+    if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
+    return false;
+#else
+    if (image.width == 0u || image.height == 0u ||
+        image.srgbPixels.size() < static_cast<std::size_t>(image.width) * image.height * 4u) {
+        if (errorMessage) *errorMessage = L"JPEG 编码输入无效";
+        return false;
+    }
+    const std::vector<JpegMarkerCopy> markers = CollectMetadataMarkers(options.metadataSource);
+    jpeg_compress_struct info{};
+    JpegErrorManager errors{};
+    info.err = jpeg_std_error(&errors.base);
+    errors.base.error_exit = JpegErrorExit;
+    unsigned char* memBuffer = nullptr;
+    unsigned long memSize = 0u;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4611)
+#endif
+    if (setjmp(errors.jump)) {
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        jpeg_destroy_compress(&info);
+        if (memBuffer) std::free(memBuffer);
+        encodedOut.clear();
+        if (errorMessage) *errorMessage = WidenAscii(errors.message);
+        return false;
+    }
+    jpeg_create_compress(&info);
+    jpeg_mem_dest(&info, &memBuffer, &memSize);
+    info.image_width = image.width;
+    info.image_height = image.height;
+#if defined(JCS_EXTENSIONS)
+    info.input_components = 4;
+    info.in_color_space = JCS_EXT_BGRX;
+#else
+    info.input_components = 3;
+    info.in_color_space = JCS_RGB;
+#endif
+    jpeg_set_defaults(&info);
+    if (options.densityDpi > 0u) {
+        info.density_unit = 1;
+        info.X_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
+        info.Y_density = static_cast<UINT16>(std::clamp(options.densityDpi, 1u, 65535u));
+    }
+    jpeg_set_quality(&info, std::clamp(options.quality, 1, 100), TRUE);
+    info.optimize_coding = options.optimizeHuffman ? TRUE : FALSE;
+    if (options.progressive) jpeg_simple_progression(&info);
+    if (options.chroma444 && info.num_components >= 3) {
+        info.comp_info[0].h_samp_factor = 1; info.comp_info[0].v_samp_factor = 1;
+        info.comp_info[1].h_samp_factor = 1; info.comp_info[1].v_samp_factor = 1;
+        info.comp_info[2].h_samp_factor = 1; info.comp_info[2].v_samp_factor = 1;
+    }
+    jpeg_start_compress(&info, TRUE);
+    for (const auto& marker : markers) {
+        if (!marker.bytes.empty()) {
+            jpeg_write_marker(&info, marker.marker,
+                marker.bytes.data(), static_cast<unsigned int>(marker.bytes.size()));
+        }
+    }
+#if !defined(JCS_EXTENSIONS)
+    const std::size_t rgbRowBytes = static_cast<std::size_t>(image.width) * 3u;
+    errors.scratch1 = std::malloc(rgbRowBytes);
+    if (!errors.scratch1) {
+        jpeg_destroy_compress(&info);
+        if (memBuffer) std::free(memBuffer);
+        if (errorMessage) *errorMessage = L"内存分配失败";
+        return false;
+    }
+    unsigned char* rgbRow = static_cast<unsigned char*>(errors.scratch1);
+#endif
+#if defined(JCS_EXTENSIONS)
+    constexpr UINT kEncodeScanlineBatch = 16u;
+    const std::size_t bgraRowStride = static_cast<std::size_t>(image.width) * 4u;
+    JSAMPROW rows[kEncodeScanlineBatch];
+    while (info.next_scanline < info.image_height) {
+        if (shouldCancel && shouldCancel()) {
+            std::free(errors.scratch1);
+            errors.scratch1 = nullptr;
+            jpeg_abort_compress(&info);
+            jpeg_destroy_compress(&info);
+            if (memBuffer) std::free(memBuffer);
+            if (errorMessage) *errorMessage = L"操作已取消";
+            return false;
+        }
+        const UINT startY = info.next_scanline;
+        const UINT wanted = std::min<UINT>(kEncodeScanlineBatch, info.image_height - startY);
+        for (UINT i = 0u; i < wanted; ++i) {
+            rows[i] = const_cast<JSAMPROW>(
+                image.srgbPixels.data() + static_cast<std::size_t>(startY + i) * bgraRowStride);
+        }
+        jpeg_write_scanlines(&info, rows, wanted);
+    }
+#else
+    while (info.next_scanline < info.image_height) {
+        if (shouldCancel && shouldCancel()) {
+            std::free(errors.scratch1);
+            errors.scratch1 = nullptr;
+            jpeg_abort_compress(&info);
+            jpeg_destroy_compress(&info);
+            if (memBuffer) std::free(memBuffer);
+            if (errorMessage) *errorMessage = L"操作已取消";
+            return false;
+        }
+        const unsigned char* source = image.srgbPixels.data() +
+            static_cast<std::size_t>(info.next_scanline) * image.width * 4u;
+        for (UINT x = 0u; x < image.width; ++x) {
+            rgbRow[static_cast<std::size_t>(x) * 3u + 0u] = source[static_cast<std::size_t>(x) * 4u + 2u];
+            rgbRow[static_cast<std::size_t>(x) * 3u + 1u] = source[static_cast<std::size_t>(x) * 4u + 1u];
+            rgbRow[static_cast<std::size_t>(x) * 3u + 2u] = source[static_cast<std::size_t>(x) * 4u + 0u];
+        }
+        JSAMPROW row = rgbRow;
+        jpeg_write_scanlines(&info, &row, 1u);
+    }
+#endif
+    std::free(errors.scratch1);
+    errors.scratch1 = nullptr;
+    jpeg_finish_compress(&info);
+    jpeg_destroy_compress(&info);
+    if (!memBuffer || memSize == 0u) {
+        if (memBuffer) std::free(memBuffer);
+        if (errorMessage) *errorMessage = L"JPEG 内存编码输出为空";
+        return false;
+    }
+    try {
+        encodedOut.assign(memBuffer, memBuffer + memSize);
+    } catch (...) {
+        std::free(memBuffer);
+        encodedOut.clear();
+        if (errorMessage) *errorMessage = L"内存分配失败";
+        return false;
+    }
+    std::free(memBuffer);
+    return true;
+#endif
+}
+
+bool WriteJpegBytesToCreatedFile(
+    const std::wstring& path,
+    const std::vector<BYTE>& encodedBytes,
+    FileIdentityRecord* outIdentity,
+    std::wstring* errorMessage) {
+    if (outIdentity) *outIdentity = {};
+    if (path.empty() || encodedBytes.empty()) {
+        if (errorMessage) *errorMessage = L"JPEG 写入参数无效";
+        return false;
+    }
+#ifdef _WIN32
+    CreatedJpegFile output{};
+    if (!CreateCreatedJpegFile(path, output)) {
+        if (errorMessage) *errorMessage = L"无法以唯一创建方式建立 JPEG 临时文件";
+        return false;
+    }
+    const std::size_t written = std::fwrite(
+        encodedBytes.data(), 1u, encodedBytes.size(), output.stream);
+    if (written != encodedBytes.size()) {
+        AbandonCreatedJpegFile(output);
+        if (errorMessage) *errorMessage = L"写入 JPEG 临时文件失败";
+        return false;
+    }
+    if (!CommitCreatedJpegFile(output, outIdentity)) {
+        if (errorMessage) *errorMessage = L"JPEG 输出对象身份或刷新状态无法确认";
+        return false;
+    }
+    return true;
+#else
+    FILE* file = std::fopen(std::filesystem::path(path).string().c_str(), "wb");
+    if (!file) {
+        if (errorMessage) *errorMessage = L"无法创建 JPEG 临时文件";
+        return false;
+    }
+    const std::size_t written = std::fwrite(encodedBytes.data(), 1u, encodedBytes.size(), file);
+    std::fclose(file);
+    if (written != encodedBytes.size()) {
+        std::remove(std::filesystem::path(path).string().c_str());
+        if (errorMessage) *errorMessage = L"写入 JPEG 临时文件失败";
+        return false;
+    }
     return true;
 #endif
 }

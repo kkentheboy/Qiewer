@@ -3,6 +3,7 @@
 #include <qiewer_preview/preview_session.h>
 
 #include "ipc/model_worker_protocol.h"
+#include "ipc/overlapped_pipe_win.h"
 #include "ipc/shared_surface_win.h"
 
 #include <algorithm>
@@ -196,9 +197,11 @@ bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, 
             nullptr, driver, nullptr, 0u, requested, count,
             D3D11_SDK_VERSION, &device_, &got, &ctx_);
     };
+    bool usedWarp = false;
     HRESULT hr = createDevice(D3D_DRIVER_TYPE_HARDWARE, levels, 2u);
     if (hr == E_INVALIDARG) hr = createDevice(D3D_DRIVER_TYPE_HARDWARE, level11Only, 1u);
     if (FAILED(hr)) {
+        usedWarp = true;
         hr = createDevice(D3D_DRIVER_TYPE_WARP, levels, 2u);
         if (hr == E_INVALIDARG) hr = createDevice(D3D_DRIVER_TYPE_WARP, level11Only, 1u);
     }
@@ -217,99 +220,7 @@ bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, 
     }
     swap_.Attach(headless);
 
-    auto addressMode = [](TextureWrap wrap) {
-        switch (wrap) {
-        case TextureWrap::Clamp: return D3D11_TEXTURE_ADDRESS_CLAMP;
-        case TextureWrap::Mirror: return D3D11_TEXTURE_ADDRESS_MIRROR;
-        default: return D3D11_TEXTURE_ADDRESS_WRAP;
-        }
-    };
-
-    D3D11_RASTERIZER_DESC raster{};
-    raster.FillMode = D3D11_FILL_SOLID;
-    raster.CullMode = D3D11_CULL_NONE;
-    raster.DepthClipEnable = TRUE;
-    if (FAILED(device_->CreateRasterizerState(&raster, &raster_))) {
-        error = L"创建双面 RasterizerState 失败。";
-        return false;
-    }
-    raster.CullMode = D3D11_CULL_BACK;
-    if (FAILED(device_->CreateRasterizerState(&raster, &rasterCull_))) {
-        error = L"创建背面剔除 RasterizerState 失败。";
-        return false;
-    }
-    raster.FillMode = D3D11_FILL_WIREFRAME;
-    raster.CullMode = D3D11_CULL_NONE;
-    if (FAILED(device_->CreateRasterizerState(&raster, &wireRaster_))) {
-        error = L"创建线框 RasterizerState 失败。";
-        return false;
-    }
-    raster.CullMode = D3D11_CULL_BACK;
-    if (FAILED(device_->CreateRasterizerState(&raster, &wireRasterCull_))) {
-        error = L"创建线框背面剔除 RasterizerState 失败。";
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC depthState{};
-    depthState.DepthEnable = TRUE;
-    depthState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
-    depthState.DepthFunc = D3D11_COMPARISON_LESS;
-    if (FAILED(device_->CreateDepthStencilState(&depthState, &depthWriteState_))) {
-        error = L"创建 DepthState 失败。";
-        return false;
-    }
-    depthState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-    if (FAILED(device_->CreateDepthStencilState(&depthState, &depthReadState_))) {
-        error = L"创建透明 DepthState 失败。";
-        return false;
-    }
-
-    D3D11_BLEND_DESC blend{};
-    blend.RenderTarget[0].BlendEnable = TRUE;
-    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-    blend.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-    blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-    blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-    blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device_->CreateBlendState(&blend, &alphaBlendState_))) {
-        error = L"创建透明 BlendState 失败。";
-        return false;
-    }
-
-    for (int filter = 0; filter < 2; ++filter) {
-        for (int wrapU = 0; wrapU < 3; ++wrapU) {
-            for (int wrapV = 0; wrapV < 3; ++wrapV) {
-                D3D11_SAMPLER_DESC sampler{};
-                sampler.Filter = filter == 0 ? D3D11_FILTER_ANISOTROPIC : D3D11_FILTER_MIN_MAG_MIP_POINT;
-                sampler.AddressU = addressMode(static_cast<TextureWrap>(wrapU));
-                sampler.AddressV = addressMode(static_cast<TextureWrap>(wrapV));
-                sampler.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-                sampler.MaxAnisotropy = filter == 0 ? 8u : 1u;
-                sampler.MaxLOD = D3D11_FLOAT32_MAX;
-                const std::size_t index = static_cast<std::size_t>(filter) * 9u +
-                    static_cast<std::size_t>(wrapU) * 3u + static_cast<std::size_t>(wrapV);
-                if (FAILED(device_->CreateSamplerState(&sampler, &materialSamplers_[index]))) {
-                    error = L"创建材质采样器失败。";
-                    return false;
-                }
-            }
-        }
-    }
-
-    D3D11_SAMPLER_DESC environmentSampler{};
-    environmentSampler.Filter = D3D11_FILTER_ANISOTROPIC;
-    environmentSampler.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
-    environmentSampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    environmentSampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    environmentSampler.MaxAnisotropy = 8u;
-    environmentSampler.MaxLOD = D3D11_FLOAT32_MAX;
-    if (FAILED(device_->CreateSamplerState(&environmentSampler, &environmentSampler_))) {
-        error = L"创建环境采样器失败。";
-        return false;
-    }
-
+    if (!InitializeCommonStates(usedWarp, error)) return false;
     if (!CreateShaders(error)) return false;
     width_ = width;
     height_ = height;
@@ -332,44 +243,25 @@ using fasticc::ipc::UniqueWinHandle;
 using namespace fasticc::ipc::model3d;
 
 constexpr unsigned kBootstrapSurfaceEdge = 64u;
+constexpr DWORD kWorkerIdleTimeoutMs = 45000u;
+constexpr DWORD kWorkerIoTimeoutMs = 30000u;
 
-bool ReadExact(HANDLE handle, void* data, DWORD bytes) noexcept {
-    auto* cursor = static_cast<std::byte*>(data);
-    DWORD remaining = bytes;
-    while (remaining != 0u) {
-        DWORD read = 0u;
-        if (!ReadFile(handle, cursor, remaining, &read, nullptr) || read == 0u) return false;
-        cursor += read;
-        remaining -= read;
-    }
-    return true;
+bool ReadExact(HANDLE pipe, void* data, DWORD bytes, DWORD timeoutMs = kWorkerIoTimeoutMs,
+               fasticc::ipc::pipe::IoStatus* outStatus = nullptr) noexcept {
+    const auto status = fasticc::ipc::pipe::ReadExactOverlapped(pipe, data, bytes, timeoutMs);
+    if (outStatus) *outStatus = status;
+    return status == fasticc::ipc::pipe::IoStatus::Ok;
 }
 
-bool WriteExact(HANDLE handle, const void* data, DWORD bytes) noexcept {
-    const auto* cursor = static_cast<const std::byte*>(data);
-    DWORD remaining = bytes;
-    while (remaining != 0u) {
-        DWORD written = 0u;
-        if (!WriteFile(handle, cursor, remaining, &written, nullptr) || written == 0u) return false;
-        cursor += written;
-        remaining -= written;
-    }
-    return true;
-}
-
-bool ParseHandle(const wchar_t* text, HANDLE& out) noexcept {
-    if (!text || !*text) return false;
-    wchar_t* end = nullptr;
-    const unsigned long long value = _wcstoui64(text, &end, 10);
-    if (!end || *end != L'\0' || value == 0u) return false;
-    out = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value));
-    return out != INVALID_HANDLE_VALUE;
+bool WriteExact(HANDLE pipe, const void* data, DWORD bytes, DWORD timeoutMs = kWorkerIoTimeoutMs) noexcept {
+    return fasticc::ipc::pipe::WriteExactOverlapped(pipe, data, bytes, timeoutMs) ==
+        fasticc::ipc::pipe::IoStatus::Ok;
 }
 
 class WorkerServer final {
 public:
-    WorkerServer(HANDLE commandRead, HANDLE responseWrite, HANDLE parentProcess)
-        : commandRead_(commandRead), responseWrite_(responseWrite), parentProcess_(parentProcess) {}
+    explicit WorkerServer(UniqueWinHandle pipe)
+        : pipe_(std::move(pipe)) {}
 
     bool Initialize(std::wstring& error) {
         return session_.InitializeOffscreen(kBootstrapSurfaceEdge, kBootstrapSurfaceEdge, error);
@@ -378,7 +270,12 @@ public:
     int Run() {
         for (;;) {
             MessageHeader header{};
-            if (!ReadExact(commandRead_, &header, sizeof(header))) return 0;
+            const bool idle = currentPath_.empty() && !staged_.has_value();
+            const DWORD headerTimeout = idle ? kWorkerIdleTimeoutMs : INFINITE;
+            fasticc::ipc::pipe::IoStatus readStatus = fasticc::ipc::pipe::IoStatus::Error;
+            if (!ReadExact(pipe_.Get(), &header, sizeof(header), headerTimeout, &readStatus)) {
+                return 0;
+            }
             const ErrorCode envelopeError = fasticc::ipc::model3d::ValidateHeader(header);
             if (envelopeError != ErrorCode::None) {
                 SendError(header, Status::InvalidMessage, L"3D worker: malformed protocol envelope.");
@@ -425,7 +322,7 @@ private:
             return SendError(header, Status::InvalidPayload, L"3D worker: truncated model request.");
         }
         LoadModelPayload payload{};
-        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
         if (ValidateLoadPayload(payload, header.payloadSize) != ErrorCode::None) {
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid model request.");
         }
@@ -497,7 +394,7 @@ private:
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid resize payload.");
         }
         ResizePayload payload{};
-        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
         if (ValidateResizePayload(payload, header.payloadSize) != ErrorCode::None) {
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid resize dimensions.");
         }
@@ -537,7 +434,7 @@ private:
             return SendError(header, Status::InvalidPayload, L"3D worker: truncated environment request.");
         }
         EnvironmentPayload payload{};
-        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
         if (ValidateEnvironmentPayload(payload, header.payloadSize) != ErrorCode::None) {
             return SendError(header, Status::InvalidPayload, L"3D worker: invalid environment request.");
         }
@@ -562,7 +459,7 @@ private:
     bool HandleControl(const MessageHeader& header) {
         if (header.payloadSize != sizeof(ControlPayload)) return false;
         ControlPayload payload{};
-        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
         if (ValidateControlPayload(payload, header.payloadSize) != ErrorCode::None) return false;
         if (currentPath_.empty() || header.generation.Value() != currentGeneration_) return true;
 
@@ -626,14 +523,14 @@ private:
     bool ReadPath(std::uint32_t chars, std::wstring& path) {
         if (chars == 0u || chars > kMaxPathChars) return false;
         path.assign(chars, L'\0');
-        return ReadExact(commandRead_, path.data(), chars * static_cast<DWORD>(sizeof(wchar_t)));
+        return ReadExact(pipe_.Get(), path.data(), chars * static_cast<DWORD>(sizeof(wchar_t)));
     }
 
     bool DiscardExact(std::uint32_t bytes) noexcept {
         std::array<std::byte, 4096u> scratch{};
         while (bytes != 0u) {
             const DWORD chunk = std::min<DWORD>(bytes, static_cast<DWORD>(scratch.size()));
-            if (!ReadExact(commandRead_, scratch.data(), chunk)) return false;
+            if (!ReadExact(pipe_.Get(), scratch.data(), chunk)) return false;
             bytes -= chunk;
         }
         return true;
@@ -676,20 +573,17 @@ private:
     }
 
     bool SendSurface(const MessageHeader& request) {
-        if (!sharedHandle_ || !parentProcess_ ||
+        if (!sharedHandle_ ||
             fasticc::ipc::ValidateSurfaceDescriptor(sharedDescriptor_) != ErrorCode::None) {
             return SendError(request, Status::SharedSurfaceFailed, L"3D worker: shared surface is invalid.");
         }
-        HANDLE parentHandle = nullptr;
-        if (!DuplicateHandle(
-                GetCurrentProcess(), sharedHandle_.Get(), parentProcess_, &parentHandle,
-                0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
-            return SendError(request, Status::HandleTransferFailed, L"3D worker: shared handle transfer failed.");
-        }
+        // Protocol v1.3 pull model: keep sharedHandle_ worker-owned and transmit
+        // only the local numeric handle value. The parent validates the complete
+        // reply before pulling via DuplicateHandle(workerProcess, ...).
         ++leaseId_;
         if (leaseId_ == 0u) ++leaseId_;
         lease_.leaseId = leaseId_;
-        lease_.handleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
+        lease_.handleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(sharedHandle_.Get()));
         SurfaceReadyPayload payload{};
         payload.surface = sharedDescriptor_;
         payload.lease = lease_;
@@ -705,21 +599,8 @@ private:
         response.requestId = request.requestId;
         response.generation = request.generation;
         response.resourceId = lease_.resourceId;
-        if (WriteExact(responseWrite_, &response, sizeof(response)) &&
-            WriteExact(responseWrite_, &payload, sizeof(payload))) {
-            return true;
-        }
-
-        // The duplicated handle lives in the parent process. If the response did
-        // not arrive, close that remote duplicate explicitly so a broken pipe
-        // cannot strand a resource lease in Qiewer.
-        HANDLE localDuplicate = nullptr;
-        if (DuplicateHandle(
-                parentProcess_, parentHandle, GetCurrentProcess(), &localDuplicate,
-                0u, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
-            if (localDuplicate) CloseHandle(localDuplicate);
-        }
-        return false;
+        return WriteExact(pipe_.Get(), &response, sizeof(response)) &&
+               WriteExact(pipe_.Get(), &payload, sizeof(payload));
     }
 
     bool SendResult(const MessageHeader& request, Status status, const std::wstring& message) {
@@ -747,19 +628,19 @@ private:
         response.requestId = request.requestId;
         response.generation = request.generation;
         response.resourceId = request.resourceId;
-        if (!WriteExact(responseWrite_, &response, sizeof(response)) ||
-            !WriteExact(responseWrite_, &payload, sizeof(payload))) {
+        if (!WriteExact(pipe_.Get(), &response, sizeof(response)) ||
+            !WriteExact(pipe_.Get(), &payload, sizeof(payload))) {
             return false;
         }
-        return messageBytes == 0u || WriteExact(responseWrite_, message.data(), messageBytes);
+        return messageBytes == 0u || WriteExact(pipe_.Get(), message.data(), messageBytes);
     }
 
     void ReleaseCommittedSurfaceOnly() noexcept {
-    // The worker reuses one D3D11 device/context across scene generations.
-    // Synchronously retire context bindings and complete pending GPU work
-    // before dropping shared-surface and scene references, ensuring the
-    // driver and DXGI runtime reclaim allocations without memory growth.
-    session_.RetireGpuPipeline();
+        // The worker reuses one D3D11 device/context across scene generations.
+        // Synchronously retire context bindings and complete pending GPU work
+        // before dropping shared-surface and scene references, ensuring the
+        // driver and DXGI runtime reclaim allocations without memory growth.
+        session_.RetireGpuPipeline();
         sharedHandle_.Reset();
         sharedMutex_.Reset();
         sharedTexture_.Reset();
@@ -783,9 +664,7 @@ private:
         HeapCompact(GetProcessHeap(), 0);
     }
 
-    HANDLE commandRead_ = nullptr;
-    HANDLE responseWrite_ = nullptr;
-    HANDLE parentProcess_ = nullptr;
+    UniqueWinHandle pipe_{};
     qiewer::preview::PreviewSession session_{};
     std::optional<qiewer::preview::PreparedPreview> staged_{};
     std::wstring stagedPath_;
@@ -806,16 +685,17 @@ private:
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5 || !argv[1] || std::wcscmp(argv[1], L"--qiewer-model-worker") != 0) return 2;
-    HANDLE commandRead = nullptr;
-    HANDLE responseWrite = nullptr;
-    HANDLE parentProcess = nullptr;
-    if (!ParseHandle(argv[2], commandRead) || !ParseHandle(argv[3], responseWrite) ||
-        !ParseHandle(argv[4], parentProcess)) {
+    if (argc != 4 || !argv[1] || !argv[2] || !argv[3] ||
+        std::wcscmp(argv[1], L"--qiewer-model-worker") != 0 ||
+        std::wcscmp(argv[2], L"--pipe") != 0 || !*argv[3]) {
+        return 2;
+    }
+    UniqueWinHandle pipe;
+    if (!fasticc::ipc::pipe::ConnectClientPipe(argv[3], pipe, 5000u)) {
         return 3;
     }
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    WorkerServer server(commandRead, responseWrite, parentProcess);
+    WorkerServer server(std::move(pipe));
     std::wstring error;
     const bool initialized = server.Initialize(error);
     const int result = initialized ? server.Run() : 4;

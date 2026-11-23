@@ -80,15 +80,19 @@ does not return a file-read lease, so later consumers still handle open/decode
 failure normally. Cache state remains rebuildable and is not recovery evidence.
 
 Toolbar glyph painting runs synchronously on the ViewerApp UI thread. It uses
-native GDI with a short-lived supersampled surface for antialiasing, so image
-workers using the existing GDI+ decoder fallback cannot serialize toolbar
-painting through GDI+. The temporary DC, bitmap, pen and brush remain local to
-the paint call and are released before it returns; this does not introduce a
-cache or change decoder, budget or shutdown ownership. Toolbar and common
-editor-rail glyphs use the checked-in Lucide SVGs compiled into immutable native
-path commands. The presentation adapter rounds coordinates after supersampling;
-the caller still owns DPI, button state and placement. SVG compilation is an
-offline development operation, never paint-time I/O or decoder work.
+native GDI with 4x supersampled premultiplied alpha DIBs, so image workers
+using the existing GDI+ decoder fallback cannot serialize toolbar painting
+through GDI+. ViewerApp owns bounded UI-thread presentation caches
+(`qiewer::lucide::GlyphBitmapCache`, `qiewer::editorshell::RoundRectSurfaceCache`,
+a single reusable owner-button scratch double buffer, and a fixed-capacity
+open-addressing D2D solid-brush table) cleared on DPI change and window
+teardown; these are pure UI presentation caches, not business, decode, or image
+caches, and do not change decoder, budget or shutdown ownership. Toolbar and
+common editor-rail glyphs use the checked-in Lucide SVGs compiled into
+immutable native path commands. The presentation adapter rounds coordinates
+after supersampling; the caller still owns DPI, button state and placement.
+SVG compilation is an offline development operation, never paint-time I/O or
+decoder work.
 
 Settings creates and lays out its native shell while the top-level window is
 hidden, then shows the initialized modal window and synchronously completes its
@@ -266,12 +270,16 @@ UI protection setters still use the same private mutex, so protection publicatio
 and thumbnail reclaim linearize together. Public `CacheMutex()` is removed from
 production and controlled-test callers; C2 does not migrate thumbnail residency.
 
-The seven ViewerApp heavy-operation consumers use `AcquireCancellableLock` over
-the same local mutex. It checks cancellation before attempts, during contention
-and immediately after grant; a cancelled grant releases its RAII lease. It keeps
-the existing bounded 8 ms polling and makes no FIFO or performance claim. Callers
-retain running cancellation, final currentness, submitted file-transaction
-responsibility, mailbox/terminal cleanup and shutdown join. Compression does not
+The ViewerApp heavy-operation consumers use `AcquireCancellableLock` over
+condition-variable-backed `fasticc::CancellableMutex` instances decoupled into
+an interactive lane (`RecipePreview`, `CompareDetail`, `OcrRegional`) and a
+disk-write/encode lane (`RecipeSave`, `Compression`, `WebpPrepare`), so
+background compression or saves cannot stall interactive preview or OCR. It
+checks cancellation before attempts, during contention (waking promptly on
+unlock or `NotifyCancel()`, with a bounded 50 ms fallback wait for non-notifying
+predicates), and immediately after grant; a cancelled grant releases its RAII
+lease. Callers retain running cancellation, final currentness, submitted
+file-transaction responsibility, mailbox/terminal cleanup and shutdown join. Compression does not
 initialize COM/WIC after failed admission. WebP external-editor preparation still
 decodes before admission; OCR uses its existing regional lane for full-source
 replay of either a region or a captured DocumentSession, including whole-image
@@ -613,8 +621,25 @@ restored recovery copies; only a fully verified restoration can consume them.
 PDF fallback initialization now runs outside its state mutex, while a
 per-session condition-variable gate serializes successful initialization.
 Same-thread recursive fallback initialization fails closed instead of
-deadlocking. Native concurrent and reentrant PDF tests remain required
+deadlocking. In-process PDF fallback is admitted only when the worker is
+explicitly disabled (`QIEWER_PDF_WORKER=0`) or unavailable before launch
+(`WorkerUnavailable`); post-launch worker crashes, timeouts, broken pipes, or
+protocol corruption (`TransportFailed`) fail closed without falling back into
+`Qiewer.exe`, and `ViewerApp` shutdown explicitly calls
+`PdfWorkerClient::Shared().Shutdown()` after PDF caller threads join and before
+COM/D3D teardown. Native concurrent and reentrant PDF tests remain required
 before T09 is considered fully verified.
+
+Startup worker/CLI dispatches in `wWinMain` execute before
+`CaptureExplorerStartupSource()`, so short-lived workers do not take a
+full-system `TH32CS_SNAPPROCESS` snapshot. `SynchronizeThumbnailProgramOverlaysWithWindowsDefaults`
+runs off-thread on `ViewerApp`'s existing `auxiliaryThreads_` after first paint
+(`kMessageDeferredStartup`) with cancellation checked against `shuttingDown_`
+and joined during `~ViewerApp()`. UI motion clocks (`UiMotionRuntime`,
+`AdvanceUiFeedbackFrame`, `AdvanceSmoothZoom`, and `EntryAnimatedRect`) sample
+`QueryPerformanceCounter`-backed monotonic timestamps to avoid 15.6 ms
+`GetTickCount64()` quantization on high-refresh-rate displays without changing
+animation ownership, cancellation, or animation-disabled semantics.
 
 Native recycle uses the approved original path under the user's 2026-10-25
 standard Windows behavior choice. Manual deletion reviews changed or unknown

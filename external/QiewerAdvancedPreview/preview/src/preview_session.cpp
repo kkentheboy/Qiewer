@@ -112,7 +112,7 @@ bool PreviewSession::PrepareFromCpu(const Browse2DCpuPayload& payload, std::uint
     out.formatLabel = payload.formatLabel;
 
     if (payload.kind == Browse2DCpuPayload::Kind::Hdr && payload.hdr) {
-        if (!renderer_.PrepareHdr(*payload.hdr, false, out.image, error)) return false;
+        if (!renderer_.PrepareHdr(*payload.hdr, true, out.image, error)) return false;
     } else if (payload.kind == Browse2DCpuPayload::Kind::Texture && payload.texture) {
         if (!renderer_.PrepareLdrImage(payload.texture, out.image, error)) return false;
     } else {
@@ -188,7 +188,7 @@ bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t gen
         if (!image.explicitEquirectangular && !image.suggestedEquirectangular) {
             image.suggestedEquirectangular = true;
         }
-        if (!renderer_.PrepareHdr(image, false, out.image, error)) return false;
+        if (!renderer_.PrepareHdr(image, true, out.image, error)) return false;
         out.kind = PreparedPreviewKind::AdvancedHdr360;
         out.force360 = true;
         return true;

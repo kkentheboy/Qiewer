@@ -63,6 +63,8 @@
 #include "file_scan.h"
 #include "folder_browse_runtime.h"
 #include "raw_worker.h"
+#include "ipc/isolated_process_launch.h"
+#include "ipc/pdf_worker_client_win.h"
 #include "raw_orientation.h"
 #include "thumbnail_registration.h"
 #include "thumbnail_badge_policy.h"
@@ -3774,12 +3776,12 @@ HRESULT ConvertSrgbPixelsForMonitor(
     // must not dilute D4 percentile evidence with near-zero samples.
     fasticc::ScopedPerformanceStage monitorTiming(fasticc::PerformanceStage::MonitorIcc);
     IWICColorContext* sourceContext = nullptr;
-    IWICBitmap* sourceBitmap = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
     hr = AcquireWorkerSrgbContext(factory, &sourceContext);
     const UINT stride = width * 4u;
-    if (SUCCEEDED(hr)) hr = factory->CreateBitmapFromMemory(width, height,
-        GUID_WICPixelFormat32bppPBGRA, stride, static_cast<UINT>(srgbPixels.size()),
-        const_cast<BYTE*>(srgbPixels.data()), &sourceBitmap);
+    if (SUCCEEDED(hr)) hr = fasticc::CreateReadOnlyMemoryBitmapSource(
+        width, height, GUID_WICPixelFormat32bppPBGRA, stride,
+        static_cast<UINT>(srgbPixels.size()), srgbPixels.data(), &sourceBitmap);
     if (SUCCEEDED(hr)) {
         // Monitor conversion used to serialize the whole viewport through one
         // WIC transform even though embedded-profile conversion already had a
@@ -3846,33 +3848,9 @@ HRESULT ConvertColorContextParallel(
         return hr;
     }
 
-    const std::size_t taskCount = std::min<std::size_t>(poolWorkers, 8u);
+    const std::size_t taskCount = std::min<std::size_t>(poolWorkers, 16u);
     const UINT chunkRows = (height + static_cast<UINT>(taskCount) - 1u) / static_cast<UINT>(taskCount);
     std::vector<IWICColorTransform*> transformers(taskCount, nullptr);
-    HRESULT createHr = S_OK;
-    for (std::size_t i = 0u; i < taskCount; ++i) {
-        createHr = factory->CreateColorTransformer(&transformers[i]);
-        if (SUCCEEDED(createHr)) {
-            createHr = transformers[i]->Initialize(sourceBitmap, sourceContext, destination, destinationFormat);
-        }
-        if (FAILED(createHr)) break;
-    }
-
-    if (FAILED(createHr)) {
-        for (auto* t : transformers) SafeRelease(t);
-        IWICColorTransform* transform = nullptr;
-        HRESULT hr = factory->CreateColorTransformer(&transform);
-        if (SUCCEEDED(hr)) {
-            hr = transform->Initialize(sourceBitmap, sourceContext, destination, destinationFormat);
-        }
-        if (SUCCEEDED(hr)) {
-            hr = CopyPixelsToVector(transform, width, height, output, shouldCancel);
-        }
-        SafeRelease(transform);
-        if (FAILED(hr)) output.clear();
-        return hr;
-    }
-
     struct ScopedTransformerRelease {
         std::vector<IWICColorTransform*>& transformers;
         ~ScopedTransformerRelease() {
@@ -3881,6 +3859,7 @@ HRESULT ConvertColorContextParallel(
     } transformerRelease{transformers};
 
     std::atomic<bool> cancelledOrFailed{false};
+    std::atomic<bool> initFailed{false};
     std::atomic<HRESULT> firstError{S_OK};
     try {
         fasticc::SubmitBatchAndJoin(
@@ -3893,13 +3872,28 @@ HRESULT ConvertColorContextParallel(
                 const UINT yStart = static_cast<UINT>(i * chunkRows);
                 const UINT yEnd = std::min<UINT>(height, static_cast<UINT>((i + 1u) * chunkRows));
                 if (yStart >= yEnd) return;
-                IWICColorTransform* tr = transformers[i];
+                if (cancelledOrFailed.load(std::memory_order_relaxed)) return;
+                if (shouldCancel && shouldCancel()) {
+                    cancelledOrFailed.store(true, std::memory_order_relaxed);
+                    firstError.store(HRESULT_FROM_WIN32(ERROR_CANCELLED), std::memory_order_relaxed);
+                    return;
+                }
                 ScopedIccCpuMeasurement cpuMeasurement;
-                struct ScopedComMta {
-                    HRESULT hr = E_FAIL;
-                    ScopedComMta() { hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED); }
-                    ~ScopedComMta() { if (SUCCEEDED(hr)) CoUninitialize(); }
-                } mta;
+                // Pool workers permanently hold COM MTA for their lifetime.
+                // Initialize each chunk's IWICColorTransform in parallel and retain
+                // it in transformers[i] until the entire batch drains.
+                IWICColorTransform* tr = nullptr;
+                HRESULT initHr = factory->CreateColorTransformer(&tr);
+                if (SUCCEEDED(initHr)) {
+                    initHr = tr->Initialize(sourceBitmap, sourceContext, destination, destinationFormat);
+                }
+                transformers[i] = tr;
+                if (FAILED(initHr) || !tr) {
+                    initFailed.store(true, std::memory_order_relaxed);
+                    cancelledOrFailed.store(true, std::memory_order_relaxed);
+                    firstError.store(FAILED(initHr) ? initHr : E_FAIL, std::memory_order_relaxed);
+                    return;
+                }
 
                 constexpr UINT kRowsPerChunk = 128u;
                 for (UINT y = yStart; y < yEnd; y += kRowsPerChunk) {
@@ -3927,6 +3921,22 @@ HRESULT ConvertColorContextParallel(
     } catch (...) {
         output.clear();
         throw;
+    }
+
+    if (initFailed.load(std::memory_order_relaxed) &&
+        firstError.load(std::memory_order_relaxed) != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        for (auto*& t : transformers) SafeRelease(t);
+        IWICColorTransform* transform = nullptr;
+        HRESULT hr = factory->CreateColorTransformer(&transform);
+        if (SUCCEEDED(hr)) {
+            hr = transform->Initialize(sourceBitmap, sourceContext, destination, destinationFormat);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = CopyPixelsToVector(transform, width, height, output, shouldCancel);
+        }
+        SafeRelease(transform);
+        if (FAILED(hr)) output.clear();
+        return hr;
     }
 
     if (cancelledOrFailed.load(std::memory_order_relaxed)) {
@@ -3958,13 +3968,13 @@ HRESULT ConvertIccBgraToDestination(
         return E_OUTOFMEMORY;
     }
     IWICColorContext* sourceContext = nullptr;
-    IWICBitmap* sourceBitmap = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
     HRESULT hr = CreateValidatedIccContextFromBytes(factory, iccProfile, &sourceContext);
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateBitmapFromMemory(
+        hr = fasticc::CreateReadOnlyMemoryBitmapSource(
             width, height, GUID_WICPixelFormat32bppBGRA,
             static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
-            const_cast<BYTE*>(sourcePixels.data()), &sourceBitmap);
+            sourcePixels.data(), &sourceBitmap);
     }
     if (SUCCEEDED(hr)) {
         hr = ConvertColorContextParallel(
@@ -3999,13 +4009,13 @@ HRESULT ConvertIccCmykToDestination(
     const std::uint64_t bytes64 = stride64 * height;
     if (stride64 > UINT_MAX || bytes64 > UINT_MAX) return E_OUTOFMEMORY;
     IWICColorContext* sourceContext = nullptr;
-    IWICBitmap* sourceBitmap = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
     HRESULT hr = CreateValidatedIccContextFromBytes(factory, iccProfile, &sourceContext);
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateBitmapFromMemory(
+        hr = fasticc::CreateReadOnlyMemoryBitmapSource(
             width, height, GUID_WICPixelFormat32bppCMYK,
             static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
-            const_cast<BYTE*>(conventionalCmyk.data()), &sourceBitmap);
+            conventionalCmyk.data(), &sourceBitmap);
     }
     if (SUCCEEDED(hr)) {
         hr = ConvertColorContextParallel(
@@ -4150,14 +4160,14 @@ HRESULT ConvertExifRgbBgraToSrgb(
 
     IWICColorContext* sourceContext = nullptr;
     IWICColorContext* destination = nullptr;
-    IWICBitmap* sourceBitmap = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
     HRESULT hr = AcquireWorkerExifRgbContext(factory, exifColorSpace, &sourceContext);
     if (SUCCEEDED(hr)) hr = AcquireWorkerSrgbContext(factory, &destination);
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateBitmapFromMemory(
+        hr = fasticc::CreateReadOnlyMemoryBitmapSource(
             width, height, GUID_WICPixelFormat32bppBGRA,
             static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
-            const_cast<BYTE*>(sourcePixels.data()), &sourceBitmap);
+            sourcePixels.data(), &sourceBitmap);
     }
     if (SUCCEEDED(hr)) {
         hr = ConvertColorContextParallel(
@@ -4249,11 +4259,11 @@ HRESULT ConvertEmbeddedIccGrayToSrgb(
     }
     IWICColorContext* sourceContext = nullptr;
     IWICColorContext* destination = nullptr;
-    IWICBitmap* sourceBitmap = nullptr;
+    IWICBitmapSource* sourceBitmap = nullptr;
     HRESULT hr = CreateValidatedIccContextFromBytes(factory, iccProfile, &sourceContext);
     if (SUCCEEDED(hr)) hr = AcquireWorkerSrgbContext(factory, &destination);
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateBitmapFromMemory(
+        hr = fasticc::CreateReadOnlyMemoryBitmapSource(
             width, height, GUID_WICPixelFormat8bppGray,
             width, static_cast<UINT>(pixelCount),
             grayPlane.data(), &sourceBitmap);
@@ -5131,22 +5141,50 @@ HRESULT DecodeWicDecoder(
                             image->ignoredBrokenIcc=true;
                             continue;
                         }
-                        IWICColorTransform* transform=nullptr;
-                        IWICBitmapSource* scaled=nullptr;
-                        HRESULT transformHr=factory->CreateColorTransformer(&transform);
-                        if (SUCCEEDED(transformHr)) {
-                            transformHr=transform->Initialize(
-                                oriented,clean,srgb,GUID_WICPixelFormat32bppPBGRA);
+                        // For static non-CMYK raster proxies, scale before ICC so color
+                        // management runs on viewport-sized pixels rather than full source.
+                        // Native/full, CMYK, and unsupported pixel formats retain
+                        // transform-then-scale.
+                        const bool scaleBeforeIcc = !wicCmykSource && maximumEdge > 0u &&
+                            (decodedWidth > width || decodedHeight > height);
+                        HRESULT transformHr = E_FAIL;
+                        if (scaleBeforeIcc) {
+                            IWICBitmapSource* preScaled = nullptr;
+                            IWICColorTransform* preTransform = nullptr;
+                            transformHr = fasticc::CreateScaledSource(factory, oriented, width, height, &preScaled);
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr = factory->CreateColorTransformer(&preTransform);
+                            }
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr = preTransform->Initialize(
+                                    preScaled, clean, srgb, GUID_WICPixelFormat32bppPBGRA);
+                            }
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr = fasticc::CopyPixelsToVector(
+                                    preTransform, width, height, image->srgbPixels, shouldCancel);
+                            }
+                            SafeRelease(preTransform);
+                            SafeRelease(preScaled);
                         }
-                        if (SUCCEEDED(transformHr)) {
-                            transformHr=fasticc::CreateScaledSource(factory,transform,width,height,&scaled);
+                        if (!scaleBeforeIcc ||
+                            (FAILED(transformHr) && transformHr != HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+                            IWICColorTransform* transform=nullptr;
+                            IWICBitmapSource* scaled=nullptr;
+                            transformHr=factory->CreateColorTransformer(&transform);
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr=transform->Initialize(
+                                    oriented,clean,srgb,GUID_WICPixelFormat32bppPBGRA);
+                            }
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr=fasticc::CreateScaledSource(factory,transform,width,height,&scaled);
+                            }
+                            if (SUCCEEDED(transformHr)) {
+                                transformHr=fasticc::CopyPixelsToVector(
+                                    scaled,width,height,image->srgbPixels,shouldCancel);
+                            }
+                            SafeRelease(scaled);
+                            SafeRelease(transform);
                         }
-                        if (SUCCEEDED(transformHr)) {
-                            transformHr=fasticc::CopyPixelsToVector(
-                                scaled,width,height,image->srgbPixels,shouldCancel);
-                        }
-                        SafeRelease(scaled);
-                        SafeRelease(transform);
                         if (SUCCEEDED(transformHr)) {
                             // Canonical 4.5.81 rule: valid embedded ICC is honored once
                             // into Qiewer's sRGB working raster. Every decoder then reaches
@@ -7984,6 +8022,40 @@ HRESULT DecodeImageFileLegacy(
             fastImage->sourceGeometryVerified =
                 fastJpeg.sourceWidth > 0u && fastJpeg.sourceHeight > 0u;
             fastImage->sourceCmyk = fastJpeg.cmyk;
+            UINT finalBound = maximumEdge;
+            if (finalBound > 0u && fastImage->sourceWidth > 0u &&
+                fastImage->sourceHeight > 0u && fitViewportWidth > 0u &&
+                fitViewportHeight > 0u) {
+                const UINT fitTargetEdge = fasticc::FitViewportAspectTargetEdge(
+                    fastImage->sourceWidth, fastImage->sourceHeight,
+                    fitViewportWidth, fitViewportHeight);
+                if (fitTargetEdge != 0u) finalBound = std::min(finalBound, fitTargetEdge);
+            }
+            // For non-CMYK JPEG proxies where the libjpeg IDCT rung is still larger
+            // than the Fit viewport bound, downsample before embedded ICC / EXIF
+            // AdobeRGB -> sRGB conversion so ICC runs only on viewport pixels.
+            bool preScaledBeforeIcc = false;
+            if (!fastJpeg.cmyk && finalBound > 0u &&
+                std::max(fastImage->width, fastImage->height) > finalBound) {
+                DecodedImage preScaleInput;
+                preScaleInput.width = fastImage->width;
+                preScaleInput.height = fastImage->height;
+                preScaleInput.sourceWidth = fastImage->sourceWidth;
+                preScaleInput.sourceHeight = fastImage->sourceHeight;
+                preScaleInput.srgbPixels = std::move(fastJpeg.bgraPixels);
+                auto bounded = fasticc::BuildPreviewProxy(
+                    preScaleInput, finalBound, shouldCancel, false);
+                ReleaseVectorStorage(preScaleInput.srgbPixels);
+                if (!bounded) {
+                    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                    return E_OUTOFMEMORY;
+                }
+                fastImage->width = bounded->width;
+                fastImage->height = bounded->height;
+                fastImage->maximumDecodedEdge = bounded->maximumDecodedEdge;
+                fastJpeg.bgraPixels = std::move(bounded->srgbPixels);
+                preScaledBeforeIcc = true;
+            }
             if (fastJpeg.cmyk) {
                 HRESULT cmykHr = E_FAIL;
                 bool embeddedProfileAccepted = false;
@@ -8056,16 +8128,7 @@ HRESULT DecodeImageFileLegacy(
             }
             ReleaseVectorStorage(fastJpeg.bgraPixels);
             ReleaseVectorStorage(fastJpeg.cmykPixels);
-            UINT finalBound = maximumEdge;
-            if (finalBound > 0u && fastImage->sourceWidth > 0u &&
-                fastImage->sourceHeight > 0u && fitViewportWidth > 0u &&
-                fitViewportHeight > 0u) {
-                const UINT fitTargetEdge = fasticc::FitViewportAspectTargetEdge(
-                    fastImage->sourceWidth, fastImage->sourceHeight,
-                    fitViewportWidth, fitViewportHeight);
-                if (fitTargetEdge != 0u) finalBound = std::min(finalBound, fitTargetEdge);
-            }
-            if (finalBound > 0u &&
+            if (!preScaledBeforeIcc && finalBound > 0u &&
                 std::max(fastImage->width, fastImage->height) > finalBound) {
                 auto bounded = fasticc::BuildPreviewProxy(
                     *fastImage, finalBound, shouldCancel, false);
@@ -8403,6 +8466,7 @@ public:
         KillTimer(hwnd_, kToolbarAutoHideIdleTimerId);
         shutdownPhase_.store(1u, std::memory_order_release); // cancel requested
         shuttingDown_.store(true);
+        NotifyHeavyOperationCancel();
         ShutdownOverlayLeaseManager();
         pdfRuntime_.CancelOperations();
         if (ControlledGuiValidationMode() && pdfRuntime_.DocumentActive()) {
@@ -8494,6 +8558,11 @@ public:
         auto shutdownPdfBackend = pdfRuntime_.TakeBackendSession();
         pdfRuntime_.ExitDocumentSession(false);
         shutdownPdfBackend.reset();
+        // Explicitly retire the shared PDF worker process before COM/D3D
+        // teardown so text-only/search requests that did not hold a document
+        // session lease never leave QiewerPdfWorker.exe alive until static
+        // destructor order.
+        fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
         restoreExecutionService_.Shutdown();
         // All Qiewer-owned callers that may wait on pool futures have stopped.
         // Shut the shared pool down while the shutdown watchdog is still active;
@@ -8625,6 +8694,7 @@ public:
         SafeRelease(temporaryGestureTrailGeometry_);
         SafeRelease(redactGestureTrailGeometry_);
         ClearCachedSolidBrushes();
+        ReleaseOwnerButtonPresentationCaches();
         pdfNeighborTextures_ = {};
         SafeRelease(renderTarget_);
         ReleaseCompareHudFilenameLayouts();
@@ -9315,7 +9385,7 @@ private:
     void AdvanceContextPopupFade(HWND popup) {
         if (!popup || contextPopupFadeStartedAt_ == 0u) return;
         constexpr int initialAlpha = 204;
-        const auto elapsed = std::min<ULONGLONG>(GetTickCount64() - contextPopupFadeStartedAt_,
+        const auto elapsed = std::min<ULONGLONG>(UiMotionNowMs() - contextPopupFadeStartedAt_,
             kContextPopupFadeDurationMs);
         const int alpha = settings_.uiAnimations
             ? initialAlpha + MulDiv(255 - initialAlpha, static_cast<int>(elapsed), kContextPopupFadeDurationMs)
@@ -9374,7 +9444,7 @@ private:
         } // system owns the region after a successful SetWindowRgn
         if (animate && SetWindowLongPtrW(contextPopupWindow_, GWL_EXSTYLE, popupStyle | WS_EX_LAYERED) != 0) {
             // A nonzero window alpha keeps the full rounded region clickable during entry.
-            contextPopupFadeStartedAt_ = GetTickCount64();
+            contextPopupFadeStartedAt_ = UiMotionNowMs();
             AdvanceContextPopupFade(contextPopupWindow_);
             if (contextPopupFadeStartedAt_ != 0u &&
                 SetTimer(contextPopupWindow_, kUiFeedbackTimerId, UiFeedbackTickIntervalMs(), nullptr) == 0u) {
@@ -10104,7 +10174,7 @@ private:
 
             case kMessageUiFeedbackTick:
                 if (uiFeedbackTicker_.Acknowledge(static_cast<std::uint64_t>(wParam))) {
-                    AdvanceUiFeedbackFrame(GetTickCount64());
+                    AdvanceUiFeedbackFrame(UiMotionNowMs());
                 }
                 return 0;
 
@@ -10495,6 +10565,7 @@ private:
                 }
                 RecreateToolbarFonts();
                 RecreateTimelineTextFormat();
+                ReleaseOwnerButtonPresentationCaches();
                 if (renderTarget_) renderTarget_->SetDpi(96.0f, 96.0f);
                 LayoutToolbarButtons();
                 if (ViewportThumbnailBrowserActive()) LayoutThumbnailSearchEdit();
@@ -10806,6 +10877,16 @@ private:
                     if (!controlledValidation) {
                         fasticc::RepairDevelopmentAssociationBinding();
                         RegisterQiewerCompareJumpListTask();
+                        if (!shuttingDown_.load(std::memory_order_acquire)) {
+                            // Keep per-extension TypeOverlay policy synchronized after
+                            // the first frame paints so cold startup never blocks on
+                            // scanning 64+ extension registry keys before window creation.
+                            auxiliaryThreads_.emplace_back([this]() {
+                                if (shuttingDown_.load(std::memory_order_acquire)) return;
+                                (void)fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(
+                                    true, &shuttingDown_);
+                            });
+                        }
                     }
                     if (!oleInitialized_) {
                         const HRESULT oleHr = OleInitialize(nullptr);
@@ -11401,7 +11482,7 @@ private:
                     return 0;
                 }
                 if (wParam == kUiFeedbackTimerId) {
-                    AdvanceUiFeedbackFrame(GetTickCount64());
+                    AdvanceUiFeedbackFrame(UiMotionNowMs());
                     return 0;
                 }
                 if (wParam == kModeGuidanceExpiryTimerId) {
@@ -11978,7 +12059,7 @@ private:
                 }
                 panX_ -= static_cast<float>(delta) * std::max(0.6f, dpiScale);
                 ClampPan(true);
-                UpdateOverscrollRearmAfterPan(GetTickCount64());
+                UpdateOverscrollRearmAfterPan(UiMotionNowMs());
                 InvalidateImageViewport();
                 if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
                 return 0;
@@ -12281,7 +12362,7 @@ private:
                             if (preview2D) {
                                 advancedPreviewHost_.Pan(dx, dy);
                             } else {
-                                const ULONGLONG now = GetTickCount64();
+                                const ULONGLONG now = UiMotionNowMs();
                                 UpdateOverscrollRuntime(dx, dy, now);
                                 panX_ += dx; panY_ += dy;
                                 ClampPan(true);
@@ -13758,7 +13839,7 @@ private:
         if (toolbarAutoHideAnimating_ && std::fabs(toolbarAutoHideTarget_ - target) < 0.0001f) return;
         toolbarAutoHideStartProgress_ = toolbarAutoHideProgress_;
         toolbarAutoHideTarget_ = target;
-        toolbarAutoHideStartedAt_ = GetTickCount64();
+        toolbarAutoHideStartedAt_ = UiMotionNowMs();
         const UINT fullDuration = hidden ? kToolbarAutoHideDurationMs : kToolbarAutoShowDurationMs;
         toolbarAutoHideDurationMs_ = std::max<UINT>(1u, static_cast<UINT>(std::lround(
             fullDuration * std::fabs(toolbarAutoHideTarget_ - toolbarAutoHideStartProgress_))));
@@ -13818,7 +13899,7 @@ private:
         }
 
         toolbarContentTransitionPhase_ = ToolbarContentTransitionPhase::Collapsing;
-        toolbarAutoHideStartedAt_ = GetTickCount64();
+        toolbarAutoHideStartedAt_ = UiMotionNowMs();
         toolbarAutoHideDurationMs_ = kToolbarContentCollapseDurationMs;
         CancelToolbarAutoHideIdleTimer();
         RefreshUiFeedbackTicker();
@@ -14007,7 +14088,7 @@ private:
 
     void AdvanceToolbarAutoHideAnimation() {
         if (!toolbarAutoHideAnimating_) return;
-        const ULONGLONG elapsed = GetTickCount64() - toolbarAutoHideStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - toolbarAutoHideStartedAt_;
         const float t = std::clamp(
             static_cast<float>(elapsed) / std::max(1.0f, static_cast<float>(toolbarAutoHideDurationMs_)),
             0.0f, 1.0f);
@@ -15132,7 +15213,7 @@ private:
 
     float UiFeedbackPulseProgress() const noexcept {
         if (!settings_.uiAnimations) return 1.0f;
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         const float phase = static_cast<float>(now % kUiFeedbackPulsePeriodMs) /
             static_cast<float>(kUiFeedbackPulsePeriodMs);
         constexpr float kTwoPi = 6.28318530717958647692f;
@@ -15146,7 +15227,7 @@ private:
 
     float CompareDropFeedbackOpacity() const noexcept {
         if (compareDropFeedbackPane_ < 0 || compareDropFeedbackStartedAt_ == 0u) return 0.0f;
-        const ULONGLONG elapsed = GetTickCount64() - compareDropFeedbackStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - compareDropFeedbackStartedAt_;
         const float t = std::clamp(
             static_cast<float>(elapsed) / static_cast<float>(kCompareDropFeedbackDurationMs),
             0.0f, 1.0f);
@@ -15157,7 +15238,7 @@ private:
     bool UiFeedbackNeedsTicks() const {
         if (PendingModelOrbitReady() || advancedPreviewHost_.ModelOrbitFramePending()) return true;
         if (pdfRuntime_.InactiveRecordCount() != 0u) return true;
-        if (SplitBoundaryFeedbackActive(GetTickCount64())) return true;
+        if (SplitBoundaryFeedbackActive(UiMotionNowMs())) return true;
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
@@ -15332,6 +15413,14 @@ void RefreshUiFeedbackTicker() {
         return fasticc::UiMotionRuntime::EaseOutCubic(t);
     }
 
+    static ULONGLONG UiMotionNowMs() noexcept {
+        return fasticc::UiMotionRuntime::MonotonicMillisecondsNow();
+    }
+
+    static double UiMotionNowPreciseMs() noexcept {
+        return fasticc::UiMotionRuntime::MonotonicMillisecondsPreciseNow();
+    }
+
     static D2D1_RECT_F LerpRect(const D2D1_RECT_F& from, const D2D1_RECT_F& to, float t) noexcept {
         t = std::clamp(t, 0.0f, 1.0f);
         return D2D1::RectF(
@@ -15364,7 +15453,7 @@ void RefreshUiFeedbackTicker() {
             !navigationProcessPersistentRibbon_) return 0.0f;
         const float burst = 0.62f + 0.28f * NavigationCadenceAcceleration();
         if (navigationHeldKey_ != 0 && navigationProcessPersistentReleasedAt_ == 0u) return burst;
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         const ULONGLONG releaseAge = navigationProcessPersistentReleasedAt_ != 0u &&
             now >= navigationProcessPersistentReleasedAt_
             ? now - navigationProcessPersistentReleasedAt_ : 0u;
@@ -15377,7 +15466,7 @@ void RefreshUiFeedbackTicker() {
 
     float NavigationMetadataBandOpacity() const noexcept {
         if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u) return 0.0f;
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         if (!navigationProcessPersistentRibbon_) {
             const ULONGLONG elapsed = now >= navigationProcessFeedbackStartedAt_
                 ? now - navigationProcessFeedbackStartedAt_ : 0u;
@@ -15398,7 +15487,7 @@ void RefreshUiFeedbackTicker() {
     float NavigationCounterOpacity() const noexcept {
         if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u) return 0.0f;
         if (navigationProcessBurst_ < 2 && !navigationState_.visualBurst) return 0.0f;
-        const ULONGLONG age = GetTickCount64() - navigationProcessFeedbackLastAt_;
+        const ULONGLONG age = UiMotionNowMs() - navigationProcessFeedbackLastAt_;
         if (age >= kNavigationCounterHoldMs) return 0.0f;
         if (age <= 260u) return 1.0f;
         return std::clamp(1.0f - static_cast<float>(age - 260u) /
@@ -15483,7 +15572,7 @@ void RefreshUiFeedbackTicker() {
         const int newDirection = direction < 0 ? -1 : 1;
         const int newBurst = burstOverride > 0
             ? burstOverride : std::max(1, navigationState_.burstCount);
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         const ULONGLONG previousFeedbackAt = navigationProcessFeedbackLastAt_;
         if (navigationProcessFeedbackActive_ && navigationProcessPersistentRibbon_ &&
             navigationProcessPersistentReleasedAt_ == 0u) {
@@ -15539,7 +15628,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         rotationVisualDirection_ = clockwise ? 1 : -1;
-        rotationVisualStartedAt_ = GetTickCount64();
+        rotationVisualStartedAt_ = UiMotionNowMs();
         rotationVisualActive_ = true;
         pendingRotationVisualDirection_ = 0;
         pendingRotationVisualPath_.clear();
@@ -15549,7 +15638,7 @@ void RefreshUiFeedbackTicker() {
 
     float RotationVisualAngle() const noexcept {
         if (!rotationVisualActive_ || rotationVisualStartedAt_ == 0u) return 0.0f;
-        const ULONGLONG elapsed = GetTickCount64() - rotationVisualStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - rotationVisualStartedAt_;
         const float t = EaseOutCubic(static_cast<float>(elapsed) /
             static_cast<float>(kRotationVisualDurationMs));
         const float start = rotationVisualDirection_ > 0 ? -90.0f : 90.0f;
@@ -15564,7 +15653,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         flipVisualHorizontal_ = horizontal;
-        flipVisualStartedAt_ = GetTickCount64();
+        flipVisualStartedAt_ = UiMotionNowMs();
         flipVisualActive_ = true;
         RefreshUiFeedbackTicker();
         InvalidateImagePresentation();
@@ -15572,7 +15661,7 @@ void RefreshUiFeedbackTicker() {
 
     float FlipVisualScale() const noexcept {
         if (!flipVisualActive_ || flipVisualStartedAt_ == 0u) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - flipVisualStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - flipVisualStartedAt_;
         const float t = EaseInOutCubic(std::clamp(
             static_cast<float>(elapsed) / static_cast<float>(kFlipVisualDurationMs), 0.0f, 1.0f));
         // The pixel buffer already contains the final flipped result. Start at -1
@@ -15594,7 +15683,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (startRect.right <= startRect.left || startRect.bottom <= startRect.top) return;
         normalRectVisualStart_ = startRect;
-        normalRectVisualStartedAt_ = GetTickCount64();
+        normalRectVisualStartedAt_ = UiMotionNowMs();
         normalRectVisualDurationMs_ = std::max<UINT>(1u, durationMs);
         normalRectVisualActive_ = true;
         RefreshUiFeedbackTicker();
@@ -15603,7 +15692,7 @@ void RefreshUiFeedbackTicker() {
 
     D2D1_RECT_F CurrentNormalRectVisual(const D2D1_RECT_F& finalRect) const noexcept {
         if (!normalRectVisualActive_ || normalRectVisualStartedAt_ == 0u) return finalRect;
-        const ULONGLONG elapsed = GetTickCount64() - normalRectVisualStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - normalRectVisualStartedAt_;
         const float t = EaseOutCubic(static_cast<float>(elapsed) /
             static_cast<float>(std::max<UINT>(1u, normalRectVisualDurationMs_)));
         return LerpRect(normalRectVisualStart_, finalRect, t);
@@ -15751,7 +15840,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (sourceRect.right <= sourceRect.left || sourceRect.bottom <= sourceRect.top) return;
         compareEnterVisualSourceRect_ = sourceRect;
-        compareEnterVisualStartedAt_ = GetTickCount64();
+        compareEnterVisualStartedAt_ = UiMotionNowMs();
         compareEnterVisualActive_ = true;
         RefreshUiFeedbackTicker();
         InvalidateVisibleComparePanes();
@@ -15765,7 +15854,7 @@ void RefreshUiFeedbackTicker() {
             InvalidateVisibleComparePanes();
             return;
         }
-        compressionResultRevealStartedAt_ = GetTickCount64();
+        compressionResultRevealStartedAt_ = UiMotionNowMs();
         compressionResultRevealActive_ = true;
         RefreshUiFeedbackTicker();
         InvalidateVisibleComparePanes();
@@ -15780,7 +15869,7 @@ void RefreshUiFeedbackTicker() {
 
     D2D1_RECT_F CompareEnterOriginalDestination(const D2D1_RECT_F& finalDestination) const noexcept {
         if (!compareEnterVisualActive_ || compareEnterVisualStartedAt_ == 0u) return finalDestination;
-        const ULONGLONG elapsed = GetTickCount64() - compareEnterVisualStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - compareEnterVisualStartedAt_;
         const float progress = EaseOutCubic(static_cast<float>(elapsed) /
             static_cast<float>(kCompareModeVisualDurationMs));
         return LerpRect(compareEnterVisualSourceRect_, finalDestination, std::clamp(progress, 0.0f, 1.0f));
@@ -15788,7 +15877,7 @@ void RefreshUiFeedbackTicker() {
 
     float CompareEnterVisualOpacity(CompareRole role) const noexcept {
         if (!compareEnterVisualActive_ || compareEnterVisualStartedAt_ == 0u || role == CompareRole::Original) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - compareEnterVisualStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - compareEnterVisualStartedAt_;
         const float p = EaseOutCubic(static_cast<float>(elapsed) /
             static_cast<float>(kCompareModeVisualDurationMs));
         return std::clamp(0.25f + 0.75f * p, 0.0f, 1.0f);
@@ -15800,7 +15889,7 @@ void RefreshUiFeedbackTicker() {
 
     float CompressionResultVisualOpacity() const noexcept {
         if (!compressionResultRevealActive_ || compressionResultRevealStartedAt_ == 0u) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - compressionResultRevealStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - compressionResultRevealStartedAt_;
         const float p = EaseOutCubic(static_cast<float>(elapsed) /
             static_cast<float>(kCompareModeVisualDurationMs));
         return std::clamp(0.15f + 0.85f * p, 0.0f, 1.0f);
@@ -15824,7 +15913,7 @@ void RefreshUiFeedbackTicker() {
     void BeginDeleteAcceptedPulse(const std::wstring& path) {
         if (path.empty()) return;
         deleteVisualState_ = DeleteVisualState::AcceptedPulse;
-        deleteVisualStartedAt_ = GetTickCount64();
+        deleteVisualStartedAt_ = UiMotionNowMs();
         deleteVisualPath_ = path;
         RefreshUiFeedbackTicker();
         // The image may extend below the reduced toolbar-safe viewport.
@@ -15850,7 +15939,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         deleteVisualState_ = DeleteVisualState::ExitAnimating;
-        deleteVisualStartedAt_ = GetTickCount64();
+        deleteVisualStartedAt_ = UiMotionNowMs();
         const D2D1_RECT_F source = deleteVisualSourceRect_;
         const float sourceW = std::max(1.0f, source.right - source.left);
         const float sourceH = std::max(1.0f, source.bottom - source.top);
@@ -15880,7 +15969,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     float DeleteBackgroundFlashIntensity() const noexcept {
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         if (deleteVisualState_ == DeleteVisualState::AcceptedPulse && deleteVisualStartedAt_ != 0u &&
             now >= deleteVisualStartedAt_) {
             const float p = std::clamp(
@@ -15916,7 +16005,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (deleteVisualState_ != DeleteVisualState::ExitAnimating || !deleteVisualBitmap_ ||
             deleteVisualMotion_.start == 0u) return;
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         const D2D1_RECT_F destination = deleteVisualMotion_.CurrentRect(now);
         const float opacity = deleteVisualMotion_.CurrentOpacity(now);
         (void)deleteVisualMotion_.CurrentScale(now);
@@ -16027,7 +16116,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (normalThumbnailRecursiveSearchPending_ && settings_.uiAnimations) {
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = UiMotionNowMs();
             if (normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ == 0u ||
                 now - normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ >=
                     kThumbnailRecursiveSearchAnimationFrameMs) {
@@ -16065,7 +16154,7 @@ void RefreshUiFeedbackTicker() {
         if (pdfSelectionTransitionActive_) InvalidateImageViewport();
         if (PdfScrollIndicatorAnimating()) InvalidatePdfScrollIndicator();
         if (temporaryGroupGapAnimationActive_) {
-            const ULONGLONG now = GetTickCount64();
+            const ULONGLONG now = UiMotionNowMs();
             if (temporaryGroupGapLastInvalidateAt_ == 0u ||
                 now - temporaryGroupGapLastInvalidateAt_ >= kTemporaryGroupGapMinimumFrameMs) {
                 temporaryGroupGapLastInvalidateAt_ = now;
@@ -16302,7 +16391,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (toastActive_) {
-            const ULONGLONG elapsed = GetTickCount64() - toastStartedAt_;
+            const ULONGLONG elapsed = feedbackNow - toastStartedAt_;
             if (elapsed >= toastDurationMs_ || toastText_.empty()) {
                 KillTimer(hwnd_, kToastTimerId);
                 ClearColorSamplerCopyFeedback();
@@ -16329,14 +16418,14 @@ void RefreshUiFeedbackTicker() {
             InvalidateCurrentImageInfoArea();
         }
         if (pdfScrollIndicatorActive_ && pdfScrollIndicatorStartedAt_ != 0u &&
-            GetTickCount64() - pdfScrollIndicatorStartedAt_ >= kPdfScrollIndicatorMoveMs) {
+            feedbackNow - pdfScrollIndicatorStartedAt_ >= kPdfScrollIndicatorMoveMs) {
             pdfScrollIndicatorStartPosition_ = pdfScrollIndicatorTargetPosition_;
             pdfScrollIndicatorStartedAt_ = 0u;
             InvalidatePdfScrollIndicator();
         }
         if (pdfScrollIndicatorActive_ && !pdfScrollIndicatorHovered_ && !pdfPageScrubbing_ &&
             pdfScrollIndicatorLastActivityAt_ != 0u &&
-            GetTickCount64() - pdfScrollIndicatorLastActivityAt_ >=
+            feedbackNow - pdfScrollIndicatorLastActivityAt_ >=
                 fasticc::kPdfScrollIndicatorHoldMs +
                     (settings_.uiAnimations ? fasticc::kPdfScrollIndicatorFadeMs : 0u)) {
             pdfScrollIndicatorLastActivityAt_ = 0u;
@@ -16368,7 +16457,7 @@ void RefreshUiFeedbackTicker() {
     void StartCompareDropFeedback(int pane) {
         if (!IsCompareVisualMode() || pane < 0 || pane >= ComparePaneCount()) return;
         compareDropFeedbackPane_ = pane;
-        compareDropFeedbackStartedAt_ = GetTickCount64();
+        compareDropFeedbackStartedAt_ = UiMotionNowMs();
         RefreshUiFeedbackTicker();
         const auto rects = ComparePaneRects();
         InvalidateTemporaryGroupAnimationRect(
@@ -17051,7 +17140,7 @@ void RefreshUiFeedbackTicker() {
 
     float TemporaryGroupAnimationProgress() const {
         if (!temporaryGroupAnimationActive_) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - temporaryGroupAnimationStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - temporaryGroupAnimationStartedAt_;
         const float t = std::clamp(
             static_cast<float>(elapsed) / static_cast<float>(temporaryGroupAnimationDurationMs_),
             0.0f, 1.0f);
@@ -17122,7 +17211,7 @@ void RefreshUiFeedbackTicker() {
         temporaryGroupAnimationPath_ = path;
         temporaryGroupAnimationFrom_ = from;
         temporaryGroupAnimationTo_ = to;
-        temporaryGroupAnimationStartedAt_ = GetTickCount64();
+        temporaryGroupAnimationStartedAt_ = UiMotionNowMs();
         temporaryGroupAnimationActive_ = true;
         const D2D1_RECT_F initialRect = CurrentTemporaryGroupAnimationRect();
         temporaryGroupAnimationLastRect_ = initialRect;
@@ -17135,7 +17224,7 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F currentRect = CurrentTemporaryGroupAnimationRect();
         InvalidateTemporaryGroupAnimationRect(temporaryGroupAnimationLastRect_, currentRect);
         temporaryGroupAnimationLastRect_ = currentRect;
-        if (GetTickCount64() - temporaryGroupAnimationStartedAt_ >= temporaryGroupAnimationDurationMs_) {
+        if (UiMotionNowMs() - temporaryGroupAnimationStartedAt_ >= temporaryGroupAnimationDurationMs_) {
             const D2D1_RECT_F target = temporaryGroupAnimationTo_;
             StopTemporaryGroupAnimation();
             InvalidateTemporaryGroupAnimationRect(currentRect, target);
@@ -18011,7 +18100,7 @@ void RefreshUiFeedbackTicker() {
     float RightLoopSelectionVeilOpacity() const noexcept {
         if (!rightLoopSelectionVeilActive_) return 0.0f;
         if (!rightLoopSelectionVeilFading_) return 0.50f;
-        const ULONGLONG elapsed = GetTickCount64() - rightLoopSelectionVeilFadeStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - rightLoopSelectionVeilFadeStartedAt_;
         const float t = std::clamp(static_cast<float>(elapsed) /
             static_cast<float>(kRightLoopSelectionVeilFadeDurationMs), 0.0f, 1.0f);
         const float remain = 1.0f - t;
@@ -18048,7 +18137,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!rightLoopSelectionVeilFading_) {
             rightLoopSelectionVeilFading_ = true;
-            rightLoopSelectionVeilFadeStartedAt_ = GetTickCount64();
+            rightLoopSelectionVeilFadeStartedAt_ = UiMotionNowMs();
         }
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
@@ -18056,7 +18145,7 @@ void RefreshUiFeedbackTicker() {
 
     void AdvanceRightLoopSelectionVeil() {
         if (!rightLoopSelectionVeilActive_ || !rightLoopSelectionVeilFading_) return;
-        if (GetTickCount64() - rightLoopSelectionVeilFadeStartedAt_ >=
+        if (UiMotionNowMs() - rightLoopSelectionVeilFadeStartedAt_ >=
             kRightLoopSelectionVeilFadeDurationMs) {
             ClearRightLoopSelectionVeil(true);
             return;
@@ -18485,7 +18574,7 @@ void RefreshUiFeedbackTicker() {
 
     float TemporaryGroupGapRawProgress() const noexcept {
         if (!temporaryGroupGapAnimationActive_ || temporaryGroupGapAnimationStartedAt_ == 0u) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - temporaryGroupGapAnimationStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - temporaryGroupGapAnimationStartedAt_;
         return std::clamp(static_cast<float>(elapsed) /
             static_cast<float>(kTemporaryGroupGapAnimationDurationMs), 0.0f, 1.0f);
     }
@@ -18568,7 +18657,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         temporaryGroupGapAnimationFrom_ = std::move(moving);
-        temporaryGroupGapAnimationStartedAt_ = GetTickCount64();
+        temporaryGroupGapAnimationStartedAt_ = UiMotionNowMs();
         temporaryGroupGapLastInvalidateAt_ = 0u;
         temporaryGroupGapAnimationActive_ = true;
         RefreshUiFeedbackTicker();
@@ -22251,6 +22340,7 @@ void RefreshUiFeedbackTicker() {
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         CloseOcrWorkspace();
         ocrController_.Cancel();
+        heavyInteractiveMutex_.NotifyCancel();
     }
 
     bool HandleThumbnailCommand(UINT id, UINT notification) {
@@ -23941,7 +24031,7 @@ void RefreshUiFeedbackTicker() {
 
     float EdgeComparePreviewProgress() const {
         if (!edgeComparePreviewAnimating_) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - edgeComparePreviewStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - edgeComparePreviewStartedAt_;
         const float t = std::clamp(
             static_cast<float>(elapsed) / static_cast<float>(kEdgeComparePreviewDurationMs),
             0.0f, 1.0f);
@@ -23964,7 +24054,7 @@ void RefreshUiFeedbackTicker() {
 
     float EdgeCompareCommitFadeOpacity() const {
         if (!edgeCompareCommitFadeActive_) return 1.0f;
-        const ULONGLONG elapsed = GetTickCount64() - edgeCompareCommitFadeStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - edgeCompareCommitFadeStartedAt_;
         const float t = std::clamp(
             static_cast<float>(elapsed) / static_cast<float>(kEdgeCompareCommitFadeDurationMs),
             0.0f, 1.0f);
@@ -23998,7 +24088,7 @@ void RefreshUiFeedbackTicker() {
         edgeComparePreviewFrom_ = current;
         edgeComparePreviewTo_ = zone == EdgeCompareDropZone::None
             ? EdgeCompareBrowseDestination() : EdgeCompareOriginalTargetRect(zone);
-        edgeComparePreviewStartedAt_ = GetTickCount64();
+        edgeComparePreviewStartedAt_ = UiMotionNowMs();
         edgeComparePreviewAnimating_ = true;
         StartEdgeCompareTicker();
         InvalidateImageViewportOnly();
@@ -24008,7 +24098,7 @@ void RefreshUiFeedbackTicker() {
         bool needsMore = false;
         if (edgeComparePreviewAnimating_) {
             InvalidateImageViewportOnly();
-            if (GetTickCount64() - edgeComparePreviewStartedAt_ >= kEdgeComparePreviewDurationMs) {
+            if (UiMotionNowMs() - edgeComparePreviewStartedAt_ >= kEdgeComparePreviewDurationMs) {
                 edgeComparePreviewAnimating_ = false;
                 edgeComparePreviewFrom_ = edgeComparePreviewTo_;
                 if (edgeComparePreviewZone_ == EdgeCompareDropZone::None) {
@@ -24020,7 +24110,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (edgeCompareCommitFadeActive_) {
             InvalidateVisibleComparePanes();
-            if (GetTickCount64() - edgeCompareCommitFadeStartedAt_ >= kEdgeCompareCommitFadeDurationMs) {
+            if (UiMotionNowMs() - edgeCompareCommitFadeStartedAt_ >= kEdgeCompareCommitFadeDurationMs) {
                 edgeCompareCommitFadeActive_ = false;
             } else {
                 needsMore = true;
@@ -24125,7 +24215,7 @@ void RefreshUiFeedbackTicker() {
 
     void BeginEdgeCompareIncomingFade(CompareRole role) {
         edgeCompareCommitFadeRole_ = role;
-        edgeCompareCommitFadeStartedAt_ = GetTickCount64();
+        edgeCompareCommitFadeStartedAt_ = UiMotionNowMs();
         edgeCompareCommitFadeActive_ = true;
         StartEdgeCompareTicker();
     }
@@ -24785,8 +24875,25 @@ void RefreshUiFeedbackTicker() {
         const RECT glyph{left, top, left + extent, top + extent};
         std::optional<fasticc::ScopedPerformanceStage> iconTiming;
         if (UiResourceProfilingEnabled()) iconTiming.emplace(fasticc::PerformanceStage::UiLucide);
-        qiewer::lucide::Draw(dc, glyph, icon, color);
+        if (!lucideGlyphCache_.Draw(dc, glyph, icon, color)) {
+            qiewer::lucide::Draw(dc, glyph, icon, color);
+        }
         return true;
+    }
+
+    void ReleaseOwnerButtonPresentationCaches() noexcept {
+        lucideGlyphCache_.Clear();
+        roundRectSurfaceCache_.Clear();
+        if (ownerButtonScratchBitmap_) {
+            DeleteObject(ownerButtonScratchBitmap_);
+            ownerButtonScratchBitmap_ = nullptr;
+            ownerButtonScratchWidth_ = 0;
+            ownerButtonScratchHeight_ = 0;
+        }
+        if (ownerButtonScratchDc_) {
+            DeleteDC(ownerButtonScratchDc_);
+            ownerButtonScratchDc_ = nullptr;
+        }
     }
 
     bool DrawOwnerButtonFrame(DRAWITEMSTRUCT* item) {
@@ -24795,6 +24902,44 @@ void RefreshUiFeedbackTicker() {
         const int width = rect.right - rect.left;
         const int height = rect.bottom - rect.top;
         if (width <= 0 || height <= 0) return false;
+
+        constexpr int kMaxReusableScratchWidth = 2048;
+        constexpr int kMaxReusableScratchHeight = 512;
+        if (width <= kMaxReusableScratchWidth && height <= kMaxReusableScratchHeight) {
+            if (!ownerButtonScratchDc_) {
+                ownerButtonScratchDc_ = CreateCompatibleDC(item->hDC);
+            }
+            if (ownerButtonScratchDc_ &&
+                (!ownerButtonScratchBitmap_ ||
+                 width > ownerButtonScratchWidth_ ||
+                 height > ownerButtonScratchHeight_)) {
+                const int newW = std::max(width, ownerButtonScratchWidth_);
+                const int newH = std::max(height, ownerButtonScratchHeight_);
+                HBITMAP grown = CreateCompatibleBitmap(item->hDC, newW, newH);
+                if (grown) {
+                    if (ownerButtonScratchBitmap_) DeleteObject(ownerButtonScratchBitmap_);
+                    ownerButtonScratchBitmap_ = grown;
+                    ownerButtonScratchWidth_ = newW;
+                    ownerButtonScratchHeight_ = newH;
+                }
+            }
+            if (ownerButtonScratchDc_ && ownerButtonScratchBitmap_ &&
+                width <= ownerButtonScratchWidth_ && height <= ownerButtonScratchHeight_) {
+                HGDIOBJ previous = SelectObject(ownerButtonScratchDc_, ownerButtonScratchBitmap_);
+                if (previous && previous != HGDI_ERROR &&
+                    BitBlt(ownerButtonScratchDc_, 0, 0, width, height, item->hDC, rect.left, rect.top, SRCCOPY)) {
+                    DRAWITEMSTRUCT frame = *item;
+                    frame.hDC = ownerButtonScratchDc_;
+                    frame.rcItem = RECT{0, 0, width, height};
+                    const bool painted = DrawOwnerButton(&frame);
+                    const bool copied = !painted ||
+                        BitBlt(item->hDC, rect.left, rect.top, width, height, ownerButtonScratchDc_, 0, 0, SRCCOPY);
+                    SelectObject(ownerButtonScratchDc_, previous);
+                    return copied ? painted : DrawOwnerButton(item);
+                }
+                if (previous && previous != HGDI_ERROR) SelectObject(ownerButtonScratchDc_, previous);
+            }
+        }
 
         HDC memory = CreateCompatibleDC(item->hDC);
         HBITMAP bitmap = memory ? CreateCompatibleBitmap(item->hDC, width, height) : nullptr;
@@ -25144,7 +25289,7 @@ void RefreshUiFeedbackTicker() {
                 ? UiF(5.0f)
                 : UiF(7.0f);
         if (drawSurface || drawBorder) {
-            qiewer::editorshell::PaintSmoothRoundRect(
+            roundRectSurfaceCache_.Paint(
                 item->hDC,
                 rect,
                 cornerRadiusPx,
@@ -25169,7 +25314,9 @@ void RefreshUiFeedbackTicker() {
             const int left = (rect.left + rect.right - extent) / 2;
             const int top = (rect.top + rect.bottom - extent) / 2;
             const RECT glyph{left, top, left + extent, top + extent};
-            qiewer::lucide::Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, text);
+            if (!lucideGlyphCache_.Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, text)) {
+                qiewer::lucide::Draw(item->hDC, glyph, qiewer::lucide::Icon::ChevronUp, text);
+            }
         } else if (id >= kEditorToolAutoOptimize && id <= kEditorToolAnnotation) {
             const qiewer::editorshell::ToolGlyph glyphs[] = {
                 qiewer::editorshell::ToolGlyph::Optimize, qiewer::editorshell::ToolGlyph::Color,
@@ -25219,7 +25366,7 @@ void RefreshUiFeedbackTicker() {
             COLORREF badgeBorder = pressed ? RGB(181, 115, 53) : (hovered ? RGB(225, 185, 145) : RGB(225, 228, 232));
             COLORREF badgeText = pressed ? RGB(255, 255, 255) : (hovered ? RGB(160, 90, 30) : RGB(30, 41, 59));
 
-            qiewer::editorshell::PaintSmoothRoundRect(
+            roundRectSurfaceCache_.Paint(
                 item->hDC,
                 valBadge,
                 UiF(3.5f),
@@ -25245,7 +25392,7 @@ void RefreshUiFeedbackTicker() {
             const float radiusPx = std::max(2.0f, UiF(3.5f));
             const COLORREF swatchBase = drawSurface ? background : baseColor;
             const auto fillRounded = [&](COLORREF color, bool withBorder = false, COLORREF borderCol = 0) {
-                qiewer::editorshell::PaintSmoothRoundRect(
+                roundRectSurfaceCache_.Paint(
                     item->hDC, swatch, radiusPx, swatchBase,
                     true, color, withBorder, borderCol, 1.0f);
             };
@@ -25389,32 +25536,58 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    static std::size_t HashSolidBrushColor(const D2D1_COLOR_F& color) noexcept {
+        // Normalize -0.0f to +0.0f so equal D2D1_COLOR_F values always hash identically.
+        const float channels[4] = {
+            color.r == 0.0f ? 0.0f : color.r,
+            color.g == 0.0f ? 0.0f : color.g,
+            color.b == 0.0f ? 0.0f : color.b,
+            color.a == 0.0f ? 0.0f : color.a
+        };
+        std::uint64_t lo = 0u;
+        std::uint64_t hi = 0u;
+        std::memcpy(&lo, channels, sizeof(lo));
+        std::memcpy(&hi, channels + 2, sizeof(hi));
+        std::uint64_t h = lo ^ (hi * 0x9E3779B97F4A7C15ull + 0xBF58476D1CE4E5B9ull);
+        h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        h = (h ^ (h >> 27u)) * 0x94D049BB133111EBull;
+        h ^= (h >> 31u);
+        return static_cast<std::size_t>(h);
+    }
+
     ID2D1SolidColorBrush* GetCachedSolidColorBrush(const D2D1_COLOR_F& color) {
         if (!renderTarget_) return nullptr;
         std::optional<fasticc::ScopedPerformanceStage> brushTiming;
         if (UiResourceProfilingEnabled()) brushTiming.emplace(fasticc::PerformanceStage::UiBrushAcquire);
-        for (auto& entry : solidBrushCache_) {
-            const D2D1_COLOR_F& cached = entry.first;
-            if (cached.r == color.r && cached.g == color.g &&
-                cached.b == color.b && cached.a == color.a && entry.second) {
+        constexpr std::size_t kMask = kSolidBrushHashCapacity - 1u;
+        std::size_t slotIndex = HashSolidBrushColor(color) & kMask;
+        for (std::size_t probe = 0u; probe < kSolidBrushHashCapacity; ++probe) {
+            auto& slot = solidBrushSlots_[slotIndex];
+            if (!slot.occupied) break;
+            if (slot.color.r == color.r && slot.color.g == color.g &&
+                slot.color.b == color.b && slot.color.a == color.a && slot.brush) {
                 // Animated callers may temporarily change brush opacity. Reset it
                 // whenever a cached brush is acquired so static UI never inherits
                 // a previous frame's opacity.
-                entry.second->SetOpacity(1.0f);
-                entry.second->AddRef();
-                return entry.second;
+                slot.brush->SetOpacity(1.0f);
+                slot.brush->AddRef();
+                return slot.brush;
             }
+            slotIndex = (slotIndex + 1u) & kMask;
         }
         ID2D1SolidColorBrush* brush = nullptr;
         if (FAILED(renderTarget_->CreateSolidColorBrush(color, &brush)) || !brush) return nullptr;
         // Keep this cache bounded. Dynamic user colours (for example the live
         // sampler) must never turn a convenience cache into an unbounded COM
         // resource store. Once full, return a normal caller-owned transient brush.
-        constexpr std::size_t kMaxSolidBrushCacheEntries = 256u;
-        if (solidBrushCache_.size() >= kMaxSolidBrushCacheEntries) {
+        if (solidBrushCount_ >= kMaxSolidBrushCacheEntries) {
             return brush;
         }
-        solidBrushCache_.push_back({color, brush});
+        auto& insertSlot = solidBrushSlots_[slotIndex];
+        insertSlot.color = color;
+        insertSlot.brush = brush;
+        insertSlot.occupied = true;
+        ++solidBrushCount_;
         brush->AddRef();
         return brush;
     }
@@ -25430,8 +25603,13 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ClearCachedSolidBrushes() {
-        for (auto& entry : solidBrushCache_) SafeRelease(entry.second);
-        solidBrushCache_.clear();
+        for (auto& slot : solidBrushSlots_) {
+            if (slot.occupied) {
+                SafeRelease(slot.brush);
+                slot.occupied = false;
+            }
+        }
+        solidBrushCount_ = 0u;
     }
 
     HRESULT EnsureRenderTarget() {
@@ -27847,11 +28025,11 @@ void RefreshUiFeedbackTicker() {
         if (pane >= 0 && pane < ComparePaneCount()) {
             const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
             const ULONGLONG started = compareThumbnailBrowserStates_[roleIndex].transitionStartedAt;
-            return started != 0u && GetTickCount64() - started < kThumbnailBrowserTransitionDurationMs;
+            return started != 0u && UiMotionNowMs() - started < kThumbnailBrowserTransitionDurationMs;
         }
         for (const auto& state : compareThumbnailBrowserStates_) {
             if (state.transitionStartedAt != 0u &&
-                GetTickCount64() - state.transitionStartedAt < kThumbnailBrowserTransitionDurationMs) return true;
+                UiMotionNowMs() - state.transitionStartedAt < kThumbnailBrowserTransitionDurationMs) return true;
         }
         return false;
     }
@@ -27957,7 +28135,7 @@ void RefreshUiFeedbackTicker() {
         } else {
             compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap = false;
         }
-        compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = GetTickCount64();
+        compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = UiMotionNowMs();
         if (closing) compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();
         compareThumbnailBrowserStates_[roleIndex].prefetchPending = !closing;
         if (!closing) QueueCompareEmptyPickerPrefetch(pane);
@@ -27976,7 +28154,7 @@ void RefreshUiFeedbackTicker() {
                 // Reverse from closing to opening immediately
                 compareThumbnailBrowserStates_[roleIndex].closing = false;
                 compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap = false;
-                compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = GetTickCount64();
+                compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = UiMotionNowMs();
                 RefreshUiFeedbackTicker();
                 UpdateToolbarState();
                 InvalidateComparePane(pane);
@@ -28011,7 +28189,7 @@ void RefreshUiFeedbackTicker() {
             compareThumbnailBrowserStates_[roleIndex].closing = true;
             compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap =
                 compareSession_.PaneBitmap()[storageIndex] != nullptr;
-            compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = GetTickCount64();
+            compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = UiMotionNowMs();
             compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();
             RefreshUiFeedbackTicker();
             UpdateToolbarState();
@@ -28128,7 +28306,7 @@ void RefreshUiFeedbackTicker() {
 
     bool NormalThumbnailBrowserTransitionAnimating() const noexcept {
         return normalThumbnailBrowserState_.transitionStartedAt != 0u &&
-            GetTickCount64() - normalThumbnailBrowserState_.transitionStartedAt <
+            UiMotionNowMs() - normalThumbnailBrowserState_.transitionStartedAt <
                 kThumbnailBrowserTransitionDurationMs;
     }
 
@@ -28291,7 +28469,7 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailBrowserState_.transitionUsesCommittedBitmap = false;
             SafeRelease(normalThumbnailBrowserState_.frozenTransitionBitmap);
         }
-        normalThumbnailBrowserState_.transitionStartedAt = GetTickCount64();
+        normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
         if (collapseAdvancedToolbar) {
             // The surface is ThumbnailBrowser now, so snapshot animation is safe:
             // there are no 3D toolbar controls that need to stay interactive while
@@ -28463,7 +28641,7 @@ void RefreshUiFeedbackTicker() {
     float ThumbnailSidebarVisibilityProgress() const noexcept {
         const float target = settings_.thumbnailSidebarExpanded ? 1.0f : 0.0f;
         if (!thumbnailSidebarAnimationActive_ || thumbnailSidebarAnimationStartedAt_ == 0u || !settings_.uiAnimations) return target;
-        const ULONGLONG elapsed = GetTickCount64() - thumbnailSidebarAnimationStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - thumbnailSidebarAnimationStartedAt_;
         const float t = std::clamp(static_cast<float>(elapsed) / static_cast<float>(kThumbnailSidebarTransitionDurationMs), 0.0f, 1.0f);
         return thumbnailSidebarAnimationFrom_ + (target - thumbnailSidebarAnimationFrom_) * EaseOutCubic(t);
     }
@@ -28474,7 +28652,7 @@ void RefreshUiFeedbackTicker() {
         settings_.thumbnailSidebarExpanded = expanded;
         if (settings_.uiAnimations) {
             thumbnailSidebarAnimationFrom_ = current;
-            thumbnailSidebarAnimationStartedAt_ = GetTickCount64();
+            thumbnailSidebarAnimationStartedAt_ = UiMotionNowMs();
             thumbnailSidebarAnimationActive_ = true;
         } else {
             thumbnailSidebarAnimationFrom_ = expanded ? 1.0f : 0.0f;
@@ -28818,7 +28996,7 @@ void RefreshUiFeedbackTicker() {
         if (settings_.uiAnimations && normalThumbnailRecursiveSearchStartedAt_ != 0u) {
             const float chipWidth = std::max(1.0f, chip.right - chip.left);
             const float bandWidth = std::max(UiF(32.0f), chipWidth * 0.34f);
-            const ULONGLONG elapsed = GetTickCount64() - normalThumbnailRecursiveSearchStartedAt_;
+            const ULONGLONG elapsed = UiMotionNowMs() - normalThumbnailRecursiveSearchStartedAt_;
             const float phase = std::fmod(static_cast<float>(elapsed),
                 static_cast<float>(kThumbnailRecursiveSearchBandPeriodMs)) /
                 static_cast<float>(kThumbnailRecursiveSearchBandPeriodMs);
@@ -29700,7 +29878,7 @@ void RefreshUiFeedbackTicker() {
 
     void CommitThumbnailSimilarityRerank() {
         normalThumbnailSimilarityRerankPending_ = false;
-        normalThumbnailSimilarityLastRerankAt_ = GetTickCount64();
+        normalThumbnailSimilarityLastRerankAt_ = UiMotionNowMs();
         InvalidateNormalThumbnailBrowserCandidateCache();
         QueueVisibleThumbnailSimilarityWork();
         if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -29715,7 +29893,7 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.AcknowledgeSimilarityNotification();
         if (!folderBrowse_.ThumbnailFilter().similarityEnabled ||
             normalThumbnailSimilarityGeneration_ != folderBrowse_.SimilarityGeneration()) return;
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         if ((normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing && normalThumbnailPointerDown_) ||
             (normalThumbnailSimilarityLastRerankAt_ != 0u &&
              now - normalThumbnailSimilarityLastRerankAt_ < kThumbnailSimilarityRerankIntervalMs)) {
@@ -32145,7 +32323,7 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailBrowserState_.frozenTransitionBitmap = selectedProxy;
             }
         }
-        normalThumbnailBrowserState_.transitionStartedAt = GetTickCount64();
+        normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
         normalThumbnailBrowserState_.hoverItem.reset();
         RefreshUiFeedbackTicker();
         UpdateToolbarState();
@@ -32767,7 +32945,7 @@ void RefreshUiFeedbackTicker() {
                     // Reverse from closing to opening immediately
                     normalThumbnailBrowserState_.closing = false;
                     normalThumbnailBrowserState_.transitionUsesCommittedBitmap = false;
-                    normalThumbnailBrowserState_.transitionStartedAt = GetTickCount64();
+                    normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
                     RefreshUiFeedbackTicker();
                     UpdateToolbarState();
                     InvalidateImageViewport();
@@ -32801,7 +32979,7 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailBrowserState_.closing = true;
                 CloseThumbnailPopupPanels(false);
                 HideThumbnailSearchEdit();
-                normalThumbnailBrowserState_.transitionStartedAt = GetTickCount64();
+                normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
                 normalThumbnailBrowserState_.hoverItem.reset();
                 RefreshUiFeedbackTicker();
                 UpdateToolbarState();
@@ -33767,7 +33945,7 @@ void RefreshUiFeedbackTicker() {
         } else compareThumbnailBrowserStates_[roleIndex].sourceRect = D2D1_RECT_F{};
         compareThumbnailBrowserStates_[roleIndex].visible = true;
         compareThumbnailBrowserStates_[roleIndex].closing = true;
-        compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = GetTickCount64();
+        compareThumbnailBrowserStates_[roleIndex].transitionStartedAt = UiMotionNowMs();
         compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();
         RefreshUiFeedbackTicker();
         UpdateToolbarState();
@@ -34459,7 +34637,7 @@ void RefreshUiFeedbackTicker() {
         if (!settings_.uiAnimations || !currentImageInfoExpansionAnimating_ ||
             currentImageInfoExpansionStartedAt_ == 0u) return target;
         const float t = std::clamp(
-            static_cast<float>(GetTickCount64() - currentImageInfoExpansionStartedAt_) /
+            static_cast<float>(UiMotionNowMs() - currentImageInfoExpansionStartedAt_) /
                 static_cast<float>(kImageInfoExpansionDurationMs),
             0.0f, 1.0f);
         return currentImageInfoExpansionFrom_ +
@@ -34499,7 +34677,7 @@ void RefreshUiFeedbackTicker() {
         currentImageInfoExpanded_ = !currentImageInfoExpanded_;
         currentImageInfoExpandedPath_ = CurrentImageInfoExpansionKey();
         currentImageInfoExpansionFrom_ = current;
-        currentImageInfoExpansionStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+        currentImageInfoExpansionStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
         currentImageInfoExpansionAnimating_ = settings_.uiAnimations;
         if (currentImageInfoExpanded_) StartShootingInfoRead();
         else CancelShootingInfoRead();
@@ -34546,7 +34724,7 @@ void RefreshUiFeedbackTicker() {
         const float boxHeight = std::max(1.0f, backgroundRect.bottom - backgroundRect.top);
         const float widthRatio = 0.26f + 0.30f * expansion;
         const float bandWidth = std::max(UiF(24.0f), boxWidth * widthRatio);
-        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG now = UiMotionNowMs();
         const ULONGLONG motionElapsed = now >= navigationProcessFeedbackStartedAt_
             ? now - navigationProcessFeedbackStartedAt_ : 0u;
         const float travelMs = NavigationMetadataBandTravelMs(navigationProcessPersistentRibbon_);
@@ -34638,7 +34816,7 @@ void RefreshUiFeedbackTicker() {
         if (normalThumbnailBrowserState_.visible) {
             if (!normalThumbnailBrowserState_.closing) {
                 if (normalThumbnailBrowserState_.transitionStartedAt != 0u) {
-                    const ULONGLONG elapsed = GetTickCount64() - normalThumbnailBrowserState_.transitionStartedAt;
+                    const ULONGLONG elapsed = UiMotionNowMs() - normalThumbnailBrowserState_.transitionStartedAt;
                     infoOpacity = elapsed < kThumbnailInfoFadeDurationMs
                         ? 1.0f - EaseOutCubic(static_cast<float>(elapsed) / static_cast<float>(kThumbnailInfoFadeDurationMs))
                         : 0.0f;
@@ -34647,7 +34825,7 @@ void RefreshUiFeedbackTicker() {
                 }
             } else {
                 if (normalThumbnailBrowserState_.transitionStartedAt != 0u) {
-                    const ULONGLONG elapsed = GetTickCount64() - normalThumbnailBrowserState_.transitionStartedAt;
+                    const ULONGLONG elapsed = UiMotionNowMs() - normalThumbnailBrowserState_.transitionStartedAt;
                     infoOpacity = elapsed < kThumbnailInfoFadeDurationMs
                         ? EaseOutCubic(static_cast<float>(elapsed) / static_cast<float>(kThumbnailInfoFadeDurationMs))
                         : 1.0f;
@@ -35120,7 +35298,7 @@ void RefreshUiFeedbackTicker() {
                     deleteVisualMotion_.start != 0u && displayBitmap == bitmap_ &&
                     workspaceMode_ == WorkspaceMode::Normal && !editInspectionPresentation &&
                     !IsChromaMode() && !IsCropMode() && !IsSplitMode() && !IsRedactMode()) {
-                    const float p = deleteVisualMotion_.Progress(GetTickCount64());
+                    const float p = deleteVisualMotion_.Progress(UiMotionNowMs());
                     const float incomingScale = 0.90f + 0.10f * p;
                     const float cx = (destination.left + destination.right) * 0.5f;
                     const float cy = (destination.top + destination.bottom) * 0.5f;
@@ -35839,7 +36017,7 @@ void RefreshUiFeedbackTicker() {
         toastText_ = text;
         KillTimer(hwnd_, kToastTimerId);
         if (!toastText_.empty()) {
-            toastStartedAt_ = GetTickCount64();
+            toastStartedAt_ = UiMotionNowMs();
             toastDurationMs_ = std::max<UINT>(420u, fasticc::ToastDurationMs(kind));
             toastActive_ = true;
             RefreshUiFeedbackTicker();
@@ -35899,7 +36077,7 @@ void RefreshUiFeedbackTicker() {
 
         // Toast lifetime is independent from motion. With UI animations disabled,
         // render the stable final card and let the expiry timer remove it.
-        const auto frame = fasticc::ToastFrame(GetTickCount64() - toastStartedAt_,
+        const auto frame = fasticc::ToastFrame(UiMotionNowMs() - toastStartedAt_,
             toastDurationMs_, settings_.uiAnimations);
         const float opacity = Style::backgroundAlpha * frame.opacity;
         bottom -= UiF(frame.slideDip);
@@ -35950,7 +36128,7 @@ void RefreshUiFeedbackTicker() {
         const float progress = ModeGuidancePopupProgress();
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimationFrom_ = progress;
-        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
         UpdateToolbarAutoHideFromCursor();
         RefreshUiFeedbackTicker();
@@ -35962,7 +36140,7 @@ void RefreshUiFeedbackTicker() {
         if (!settings_.uiAnimations || !modeGuidancePopupAnimating_ ||
             modeGuidancePopupAnimationStartedAt_ == 0u) return target;
         const float t = std::clamp(
-            static_cast<float>(GetTickCount64() - modeGuidancePopupAnimationStartedAt_) /
+            static_cast<float>(UiMotionNowMs() - modeGuidancePopupAnimationStartedAt_) /
                 static_cast<float>(kModeGuidancePopupDurationMs),
             0.0f, 1.0f);
         return modeGuidancePopupAnimationFrom_ +
@@ -36012,7 +36190,7 @@ void RefreshUiFeedbackTicker() {
             modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
             if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
             modeGuidancePopupAnimationFrom_ = current;
-            modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+            modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
             modeGuidancePopupAnimating_ = settings_.uiAnimations;
             UpdateToolbarAutoHideFromCursor();
             RefreshUiFeedbackTicker();
@@ -37554,7 +37732,7 @@ void RefreshUiFeedbackTicker() {
     bool ClearReleasedBrowseKeyHoldState(WPARAM key) {
         if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return false;
         if (navigationProcessPersistentRibbon_) {
-            const auto releasedAt = GetTickCount64();
+            const auto releasedAt = UiMotionNowMs();
             navigationRibbonPhase_ = fasticc::AdvanceNavigationRibbonPhase(
                 navigationRibbonPhase_, releasedAt, NavigationMetadataBandTravelMs(true));
             navigationProcessPersistentReleasedAt_ = releasedAt;
@@ -39834,7 +40012,7 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailRecursiveSearchActive_ = true;
         normalThumbnailRecursiveSearchPending_ = true;
         thumbnailRecursiveSearchScanGeneration_ = generation;
-        normalThumbnailRecursiveSearchStartedAt_ = GetTickCount64();
+        normalThumbnailRecursiveSearchStartedAt_ = UiMotionNowMs();
         normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
         InvalidateNormalThumbnailBrowserCandidateCache();
         RefreshUiFeedbackTicker();
@@ -43858,7 +44036,7 @@ void RefreshUiFeedbackTicker() {
 
     void AdvancePdfSelectionTransition() {
         if (!pdfSelectionTransitionActive_) return;
-        const ULONGLONG elapsed = GetTickCount64() - pdfSelectionTransitionStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - pdfSelectionTransitionStartedAt_;
         if (elapsed >= kThumbnailBrowserTransitionDurationMs) {
             const bool closing = pdfSelectionTransitionClosing_;
             pdfSelectionTransitionActive_ = false;
@@ -44099,7 +44277,7 @@ void RefreshUiFeedbackTicker() {
     float PdfScrollIndicatorPosition() const noexcept {
         if (!pdfScrollIndicatorActive_ || !settings_.uiAnimations ||
             pdfScrollIndicatorStartedAt_ == 0u || pdfPageScrubbing_) return pdfScrollIndicatorTargetPosition_;
-        const ULONGLONG elapsed = GetTickCount64() - pdfScrollIndicatorStartedAt_;
+        const ULONGLONG elapsed = UiMotionNowMs() - pdfScrollIndicatorStartedAt_;
         const float progress = EaseInOutCubic(std::clamp(static_cast<float>(elapsed) /
             static_cast<float>(std::max<UINT>(1u, kPdfScrollIndicatorMoveMs)), 0.0f, 1.0f));
         return pdfScrollIndicatorStartPosition_ +
@@ -44111,7 +44289,7 @@ void RefreshUiFeedbackTicker() {
         if (pdfPageScrubbing_ || pdfScrollIndicatorHovered_) return 1.0f;
         if (pdfScrollIndicatorLastActivityAt_ == 0u) return 0.0f;
         return fasticc::ComputePdfScrollIndicatorOpacity(
-            GetTickCount64() - pdfScrollIndicatorLastActivityAt_, false, settings_.uiAnimations);
+            UiMotionNowMs() - pdfScrollIndicatorLastActivityAt_, false, settings_.uiAnimations);
     }
 
     bool PdfScrollIndicatorNeedsTicks() const noexcept {
@@ -44127,7 +44305,7 @@ void RefreshUiFeedbackTicker() {
         // The idle hold still needs an expiry tick. Its pixels are static
         // until the fade starts, so do not repaint it on every tick.
         return pdfScrollIndicatorStartedAt_ != 0u ||
-            GetTickCount64() - pdfScrollIndicatorLastActivityAt_ > fasticc::kPdfScrollIndicatorHoldMs;
+            UiMotionNowMs() - pdfScrollIndicatorLastActivityAt_ > fasticc::kPdfScrollIndicatorHoldMs;
     }
 
     void UpdatePdfScrollIndicatorFromCursor() {
@@ -44155,7 +44333,7 @@ void RefreshUiFeedbackTicker() {
         pdfScrollIndicatorPointer_ = point;
         if (!moved && !hoverChanged) return;
         if (!pdfScrollIndicatorActive_) StartPdfScrollIndicator(PdfNavigationBasePage());
-        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        pdfScrollIndicatorLastActivityAt_ = UiMotionNowMs();
         InvalidatePdfScrollIndicator();
         RefreshUiFeedbackTicker();
     }
@@ -44183,10 +44361,10 @@ void RefreshUiFeedbackTicker() {
         pdfScrollIndicatorStartPosition_ = PdfScrollIndicatorPosition();
         pdfScrollIndicatorTargetPosition_ = next;
         pdfScrollIndicatorActive_ = true;
-        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        pdfScrollIndicatorLastActivityAt_ = UiMotionNowMs();
         pdfScrollIndicatorStartedAt_ = settings_.uiAnimations &&
             std::fabs(pdfScrollIndicatorStartPosition_ - next) > 0.0001f
-            ? GetTickCount64() : 0u;
+            ? UiMotionNowMs() : 0u;
         InvalidatePdfScrollIndicator();
         RefreshUiFeedbackTicker();
     }
@@ -44313,7 +44491,7 @@ void RefreshUiFeedbackTicker() {
         pdfPageScrubInitialPage_ = pdfRuntime_.PageIndex();
         pdfPageScrubTargetPage_ = pdfRuntime_.PageIndex();
         pdfScrollIndicatorActive_ = true;
-        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        pdfScrollIndicatorLastActivityAt_ = UiMotionNowMs();
         pdfScrollIndicatorStartedAt_ = 0u;
 
         SetCapture(hwnd_);
@@ -44341,7 +44519,7 @@ void RefreshUiFeedbackTicker() {
         pdfScrollIndicatorStartPosition_ = ratio;
         pdfScrollIndicatorTargetPosition_ = ratio;
         pdfScrollIndicatorStartedAt_ = 0u;
-        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        pdfScrollIndicatorLastActivityAt_ = UiMotionNowMs();
         pdfScrollIndicatorActive_ = true;
 
         const bool pageChanged = (targetPage != pdfPageScrubTargetPage_);
@@ -44383,7 +44561,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         UpdatePdfScrollIndicatorFromCursor();
-        pdfScrollIndicatorLastActivityAt_ = GetTickCount64();
+        pdfScrollIndicatorLastActivityAt_ = UiMotionNowMs();
         InvalidatePdfScrollIndicator();
         RefreshUiFeedbackTicker();
         UpdateToolbarState();
@@ -44593,7 +44771,7 @@ void RefreshUiFeedbackTicker() {
         PromotePdfThumbnailBitmaps(2u);
         pdfSelectionTransitionActive_ = settings_.uiAnimations;
         pdfSelectionTransitionClosing_ = false;
-        pdfSelectionTransitionStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+        pdfSelectionTransitionStartedAt_ = settings_.uiAnimations ? UiMotionNowMs() : 0u;
         LayoutToolbarButtons(); UpdateToolbarState(); InvalidateImageViewport();
         RefreshUiFeedbackTicker();
     }
@@ -44669,7 +44847,7 @@ void RefreshUiFeedbackTicker() {
         }
         pdfSelectionTransitionActive_ = true;
         pdfSelectionTransitionClosing_ = true;
-        pdfSelectionTransitionStartedAt_ = GetTickCount64();
+        pdfSelectionTransitionStartedAt_ = UiMotionNowMs();
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
     }
@@ -46191,6 +46369,17 @@ void RefreshUiFeedbackTicker() {
             ShowToast(error.empty() ? L"高级预览失败，已回退二维预览" : error + L"；已回退二维预览",
                 fasticc::UiToastKind::WarningOrError);
             DispatchDeferredAdvancedPreviewBrowse();
+        } else if (requestedMode == qiewer::preview::AdvancedPreviewMode::Model3D &&
+                   CurrentBrowseContentIsModel() && !currentImageMatchesSource_ &&
+                   !modelCpuFallbackAttempted_ && !path.empty() &&
+                   SamePath(path, CurrentSourcePath())) {
+            modelCpuFallbackAttempted_ = true;
+            modelStaticPreviewActive_ = true;
+            ShowToast(error.empty() ? L"实时 3D 不可用，已回退静态预览" : error + L"；已回退静态预览",
+                fasticc::UiToastKind::WarningOrError);
+            const UINT staticModelEdge = std::min<UINT>(1600u,
+                std::max<UINT>(900u, ForegroundPreviewEdge()));
+            QueueCurrentDecode(path, imageLoad_.CurrentGeneration(), staticModelEdge, false, true, false);
         } else {
             ShowToast(error.empty() ? L"无法完成高级预览，请重试" : error,
                 fasticc::UiToastKind::WarningOrError);
@@ -46944,9 +47133,27 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
 
-            // Explicit standalone model opening is preview-first. Decode only a bounded
-            // Shell/model preview for this model window while PreviewCore parses the
-            // current asset on its worker. No GPU model is committed until interaction.
+            // Explicit standalone model opening and interactive 3D browse: when
+            // QiewerModelWorker.exe is available, render the first GPU frame
+            // directly through the warm isolated worker so the model is parsed
+            // once instead of cold-starting QiewerModelPreviewHost.exe (CPU
+            // software rasterizer + temp BMP) and then parsing again on GPU.
+            // QiewerModelPreviewHost.exe remains the CPU fallback when the GPU
+            // worker is absent or fails asynchronously.
+            modelCpuFallbackAttempted_ = false;
+            if (advancedPreviewHost_.ModelWorkerAvailable()) {
+                currentImage_.reset();
+                currentImageMatchesSource_ = false;
+                ReleaseCurrentImagePresentation();
+                imageLoad_.SetForegroundActive(false);
+                if (ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false)) {
+                    UpdateTitle();
+                    UpdateToolbarState();
+                    InvalidateImageViewport();
+                    return;
+                }
+            }
+
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             UpdateTitle();
             UpdateToolbarState();
@@ -49566,7 +49773,7 @@ void RefreshUiFeedbackTicker() {
         const float dpiScale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
         panY_ += static_cast<float>(delta) * std::max(0.6f, dpiScale);
         ClampPan(true);
-        UpdateOverscrollRearmAfterPan(GetTickCount64());
+        UpdateOverscrollRearmAfterPan(UiMotionNowMs());
         InvalidateImageViewport();
         if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
         return true;
@@ -49631,7 +49838,7 @@ void RefreshUiFeedbackTicker() {
         panY_ = zoomAnchorScreen_.y - centerY -
             (zoomAnchorImage_.y - imageSize.cy * 0.5f) * actualZoom_;
         ClampPan(true);
-        UpdateOverscrollRearmAfterPan(GetTickCount64());
+        UpdateOverscrollRearmAfterPan(UiMotionNowMs());
     }
 
     void ApplyWheelZoomPanAndAnchor(const fasticc::RasterViewDimensions& imageSize) {
@@ -49666,7 +49873,7 @@ void RefreshUiFeedbackTicker() {
         panX_ = stepped.pan.x;
         panY_ = stepped.pan.y;
         zoomAnchorImage_ = D2D1::Point2F(stepped.anchorImage.x, stepped.anchorImage.y);
-        UpdateOverscrollRearmAfterPan(GetTickCount64());
+        UpdateOverscrollRearmAfterPan(UiMotionNowMs());
     }
 
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen, bool retainBrowseWheelAnchor = false,
@@ -49821,8 +50028,8 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (zoomEaseInOut_) {
-            const uint64_t nowMs = GetTickCount64();
-            const float elapsedMs = static_cast<float>(nowMs - zoomAnimStartTimeMs_);
+            const double nowMs = UiMotionNowPreciseMs();
+            const float elapsedMs = static_cast<float>(std::max(0.0, nowMs - zoomAnimStartTimeMs_));
             const float rawProgress = std::clamp(elapsedMs / std::max(1.0f, zoomAnimDurationMs_), 0.0f, 1.0f);
             const float t = EaseInOutCubic(rawProgress);
 
@@ -50061,7 +50268,7 @@ void RefreshUiFeedbackTicker() {
         if (overscrollState_ == OverscrollState::Arming) ResetOverscrollRuntime(false);
         else if (overscrollState_ == OverscrollState::Unlocked && PanWithinNormalBounds()) {
             overscrollState_ = OverscrollState::Rearming;
-            overscrollRearmStartedAt_ = GetTickCount64();
+            overscrollRearmStartedAt_ = UiMotionNowMs();
             RefreshUiFeedbackTicker();
         }
     }
@@ -50124,7 +50331,7 @@ void RefreshUiFeedbackTicker() {
         zoomAnimTargetPanX_ = targetPanX;
         zoomAnimTargetPanY_ = targetPanY;
         zoomAnimDurationMs_ = durationMs;
-        zoomAnimStartTimeMs_ = GetTickCount64();
+        zoomAnimStartTimeMs_ = UiMotionNowPreciseMs();
         zoomTarget_ = targetScale;
         zoomAnimating_ = true;
         zoomLastQpc_ = fasticc::QueryPerformanceTicks();
@@ -50264,7 +50471,7 @@ void RefreshUiFeedbackTicker() {
             zoomAnimTargetPanX_ = targetPanX;
             zoomAnimTargetPanY_ = targetPanY;
             zoomAnimDurationMs_ = 145.0f;
-            zoomAnimStartTimeMs_ = GetTickCount64();
+            zoomAnimStartTimeMs_ = UiMotionNowPreciseMs();
             zoomTarget_ = targetZoom;
         } else {
             imageLoad_.ClearRawActualSizeUpgrade();
@@ -50278,7 +50485,7 @@ void RefreshUiFeedbackTicker() {
             zoomAnimTargetPanX_ = 0.0f;
             zoomAnimTargetPanY_ = 0.0f;
             zoomAnimDurationMs_ = 145.0f;
-            zoomAnimStartTimeMs_ = GetTickCount64();
+            zoomAnimStartTimeMs_ = UiMotionNowPreciseMs();
             zoomTarget_ = fitScale;
         }
 
@@ -51271,7 +51478,7 @@ void RefreshUiFeedbackTicker() {
                     const POINT current{x, y};
                     const float dx = static_cast<float>(current.x - lastMouse_.x);
                     const float dy = static_cast<float>(current.y - lastMouse_.y);
-                    const ULONGLONG now = GetTickCount64();
+                    const ULONGLONG now = UiMotionNowMs();
                     UpdateOverscrollRuntime(dx, dy, now);
                     panX_ += dx; panY_ += dy;
                     lastMouse_ = current;
@@ -54671,7 +54878,7 @@ void RefreshUiFeedbackTicker() {
         if (!FullEditorVisible()) { LeaveEditWorkspaceNow(); return; }
         CancelEditWorkspacePreparation();
         const auto editorImageRect = CurrentNormalRectVisual(DestinationRect());
-        const ULONGLONG editTransitionStart = GetTickCount64();
+        const ULONGLONG editTransitionStart = UiMotionNowMs();
         editWorkspaceEnterVisualActive_ = false;
         editWorkspaceEnterVisualStartedAt_ = 0u;
         editWorkspaceExitVisualActive_ = settings_.uiAnimations;
@@ -60722,6 +60929,7 @@ void RefreshUiFeedbackTicker() {
         // atomic commit. Invalidate running work and drop queued work atomically in
         // the owner so pending-save accounting cannot retain cancelled queue entries.
         recipeSave_.CancelGenerationsAndDropQueued();
+        heavyDiskIoMutex_.NotifyCancel();
         if (recipeSave_.WorkerJoinable()) {
             CancelSynchronousIo(recipeSave_.WorkerNativeHandle());
         }
@@ -62431,6 +62639,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelCompareDetailUpgradeIo(std::optional<std::size_t> roleIndex = std::nullopt) {
+        heavyInteractiveMutex_.NotifyCancel();
         for (auto& entry : compareSession_.UpgradeThreads()) {
             if (roleIndex.has_value() && entry.roleIndex != *roleIndex) continue;
             if (entry.worker.joinable()) CancelSynchronousIo(entry.worker.native_handle());
@@ -62459,7 +62668,9 @@ void RefreshUiFeedbackTicker() {
     std::uint64_t AdvanceRecipePreviewGeneration() {
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::PreviewQuality,
             editWorkspaceRuntime_.CurrentRecipePreviewGeneration());
-        return editWorkspaceRuntime_.NextRecipePreviewGeneration();
+        const std::uint64_t next = editWorkspaceRuntime_.NextRecipePreviewGeneration();
+        heavyInteractiveMutex_.NotifyCancel();
+        return next;
     }
 
     void ReapAuxiliaryThreads() {
@@ -66341,63 +66552,33 @@ void RefreshUiFeedbackTicker() {
         resultMapping->magic = kPngWorkerResultMappingMagic;
         resultMapping->version = kPngWorkerResultMappingVersion;
 
-        std::wstring commandLine =
+        // Deliberately inherit only the result mapping. The child opens all
+        // input/output paths itself and receives no parent file or process
+        // handle that could become an accidental authority.
+        HANDLE inheritedHandles[] = {resultMappingHandle};
+        fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+        launchOptions.applicationPath = executable.c_str();
+        launchOptions.commandLine =
             QuoteWorkerArgument(executable) +
             L" --qiewer-png-worker " +
             QuoteWorkerArgument(sourcePath) + L" " +
             QuoteWorkerArgument(outputPath) + L" " +
             std::to_wstring(reinterpret_cast<std::uintptr_t>(resultMappingHandle));
-        std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
-        mutableCommand.push_back(L'\0');
+        launchOptions.inheritedHandles = inheritedHandles;
+        launchOptions.inheritedHandleCount = std::size(inheritedHandles);
+        launchOptions.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        launchOptions.enableEcoQos = true;
+        launchOptions.jobLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        launchOptions.activeProcessLimit = 1u;
+        launchOptions.processMemoryLimitBytes = fasticc::ipc::kPngWorkerMemoryLimitBytes;
+        launchOptions.requireJobObject = true;
 
-        SIZE_T attributeBytes = 0u;
-        InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attributeBytes);
-        if (attributeBytes == 0u) {
-            UnmapViewOfFile(resultMapping);
-            CloseHandle(resultMappingHandle);
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        std::vector<std::uint8_t> attributeStorage;
-        try {
-            attributeStorage.resize(attributeBytes);
-        } catch (...) {
-            UnmapViewOfFile(resultMapping);
-            CloseHandle(resultMappingHandle);
-            return E_OUTOFMEMORY;
-        }
-        auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
-        if (!InitializeProcThreadAttributeList(attributes, 1u, 0u, &attributeBytes)) {
-            const HRESULT attributeError = HRESULT_FROM_WIN32(GetLastError());
-            UnmapViewOfFile(resultMapping);
-            CloseHandle(resultMappingHandle);
-            return attributeError;
-        }
-        struct AttributeGuard final {
-            LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
-            ~AttributeGuard() { if (value) DeleteProcThreadAttributeList(value); }
-        } attributeGuard{attributes};
-        // Deliberately inherit only the result mapping.  The child opens all
-        // input/output paths itself and receives no parent file or process
-        // handle that could become an accidental authority.
-        HANDLE inheritedHandles[] = {resultMappingHandle};
-        if (!UpdateProcThreadAttribute(
-                attributes, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inheritedHandles, sizeof(inheritedHandles), nullptr, nullptr)) {
-            const HRESULT attributeError = HRESULT_FROM_WIN32(GetLastError());
-            UnmapViewOfFile(resultMapping);
-            CloseHandle(resultMappingHandle);
-            return attributeError;
-        }
-
-        STARTUPINFOEXW startup{};
-        startup.StartupInfo.cb = sizeof(startup);
-        startup.lpAttributeList = attributes;
-        PROCESS_INFORMATION process{};
-        if (!CreateProcessW(
-                executable.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                nullptr, nullptr, &startup.StartupInfo, &process)) {
-            const HRESULT processError = HRESULT_FROM_WIN32(GetLastError());
+        fasticc::ipc::BoundedProcessHandles launched{};
+        DWORD launchError = ERROR_SUCCESS;
+        if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched, &launchError)) {
+            const HRESULT processError = HRESULT_FROM_WIN32(
+                launchError != ERROR_SUCCESS ? launchError : ERROR_GEN_FAILURE);
             UnmapViewOfFile(resultMapping);
             CloseHandle(resultMappingHandle);
             return processError;
@@ -66407,10 +66588,10 @@ void RefreshUiFeedbackTicker() {
         constexpr ULONGLONG kPngWorkerTimeoutMs = 120000u;
         const ULONGLONG workerStartTick = GetTickCount64();
         for (;;) {
-            const DWORD wait = WaitForSingleObject(process.hProcess, 40u);
+            const DWORD wait = WaitForSingleObject(launched.process, 40u);
             if (wait == WAIT_OBJECT_0) {
                 DWORD exitCode = 0u;
-                if (GetExitCodeProcess(process.hProcess, &exitCode)) {
+                if (GetExitCodeProcess(launched.process, &exitCode)) {
                     result = static_cast<HRESULT>(exitCode);
                 } else {
                     result = HRESULT_FROM_WIN32(GetLastError());
@@ -66422,20 +66603,23 @@ void RefreshUiFeedbackTicker() {
                 break;
             }
             if (cancelled && cancelled()) {
-                TerminateProcess(process.hProcess, static_cast<UINT>(ERROR_CANCELLED));
-                WaitForSingleObject(process.hProcess, 1000u);
+                if (launched.job) TerminateJobObject(launched.job, static_cast<UINT>(ERROR_CANCELLED));
+                else TerminateProcess(launched.process, static_cast<UINT>(ERROR_CANCELLED));
+                WaitForSingleObject(launched.process, 1000u);
                 result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 break;
             }
             if (GetTickCount64() - workerStartTick >= kPngWorkerTimeoutMs) {
-                TerminateProcess(process.hProcess, static_cast<UINT>(ERROR_TIMEOUT));
-                WaitForSingleObject(process.hProcess, 1000u);
+                if (launched.job) TerminateJobObject(launched.job, static_cast<UINT>(ERROR_TIMEOUT));
+                else TerminateProcess(launched.process, static_cast<UINT>(ERROR_TIMEOUT));
+                WaitForSingleObject(launched.process, 1000u);
                 result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 break;
             }
         }
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+        CloseHandle(launched.thread);
+        CloseHandle(launched.process);
+        if (launched.job) CloseHandle(launched.job);
 
         if (SUCCEEDED(result)) {
             const bool mappingComplete =
@@ -67164,6 +67348,7 @@ void RefreshUiFeedbackTicker() {
 
     void CancelCompression() {
         ++compressionGeneration_;
+        heavyDiskIoMutex_.NotifyCancel();
         RetireCompressionPreviewUpload();
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
         if (!compressionPendingTemporaryPath_.empty()) {
@@ -67989,7 +68174,7 @@ void RefreshUiFeedbackTicker() {
                         }
                         auto heavyLock = SUCCEEDED(hr) && image
                             ? AcquireHeavyOperation(fasticc::HeavyAdmissionLane::WebpPrepare, cancelled)
-                            : std::unique_lock<std::mutex>{};
+                            : std::unique_lock<fasticc::CancellableMutex>{};
                         if (cancelled()) {
                             hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                         } else if (SUCCEEDED(hr) && image) {
@@ -70214,50 +70399,52 @@ void RefreshUiFeedbackTicker() {
         DeleteFileW(outputPath.c_str());
         const UINT edge = std::clamp<UINT>(requestedEdge, 512u, 1600u);
         const auto quote = [](const std::wstring& value) { return L"\"" + value + L"\""; };
-        std::wstring command = quote(host.wstring()) + L" " + quote(path) + L" " +
+        fasticc::ipc::BoundedProcessLaunchOptions launchOptions{};
+        launchOptions.applicationPath = host.c_str();
+        launchOptions.commandLine = quote(host.wstring()) + L" " + quote(path) + L" " +
             quote(outputPath.wstring()) + L" " + std::to_wstring(edge);
-        std::vector<wchar_t> mutableCommand(command.begin(), command.end());
-        mutableCommand.push_back(L'\0');
-        STARTUPINFOW startup{}; startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        if (!CreateProcessW(host.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process)) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        HANDLE job = CreateJobObjectW(nullptr, nullptr);
-        if (job) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-                JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-            limits.ProcessMemoryLimit = static_cast<SIZE_T>(768ull * 1024ull * 1024ull);
-            if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
-                AssignProcessToJobObject(job, process.hProcess);
+        launchOptions.priorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        launchOptions.enableEcoQos = true;
+        launchOptions.jobLimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        launchOptions.activeProcessLimit = 1u;
+        launchOptions.processMemoryLimitBytes = fasticc::ipc::kModelPreviewHostMemoryLimitBytes;
+        launchOptions.requireJobObject = true;
+
+        fasticc::ipc::BoundedProcessHandles launched{};
+        DWORD launchError = ERROR_SUCCESS;
+        if (!fasticc::ipc::LaunchBoundedChildProcess(launchOptions, launched, &launchError)) {
+            return HRESULT_FROM_WIN32(launchError != ERROR_SUCCESS ? launchError : ERROR_GEN_FAILURE);
         }
         HRESULT result = E_FAIL;
         const ULONGLONG started = GetTickCount64();
         for (;;) {
-            const DWORD wait = WaitForSingleObject(process.hProcess, 40u);
+            const DWORD wait = WaitForSingleObject(launched.process, 40u);
             if (wait == WAIT_OBJECT_0) {
                 DWORD code = 1u;
-                if (GetExitCodeProcess(process.hProcess, &code) && code == 0u) result = S_OK;
+                if (GetExitCodeProcess(launched.process, &code) && code == 0u) result = S_OK;
                 else result = HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
                 break;
             }
             if (wait == WAIT_FAILED) { result = HRESULT_FROM_WIN32(GetLastError()); break; }
             if (shouldCancel && shouldCancel()) {
-                TerminateProcess(process.hProcess, ERROR_CANCELLED);
-                WaitForSingleObject(process.hProcess, 800u);
+                if (launched.job) TerminateJobObject(launched.job, ERROR_CANCELLED);
+                else TerminateProcess(launched.process, ERROR_CANCELLED);
+                WaitForSingleObject(launched.process, 800u);
                 result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 break;
             }
             if (GetTickCount64() - started >= 6000u) {
-                TerminateProcess(process.hProcess, ERROR_TIMEOUT);
-                WaitForSingleObject(process.hProcess, 800u);
+                if (launched.job) TerminateJobObject(launched.job, ERROR_TIMEOUT);
+                else TerminateProcess(launched.process, ERROR_TIMEOUT);
+                WaitForSingleObject(launched.process, 800u);
                 result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
                 break;
             }
         }
-        CloseHandle(process.hThread); CloseHandle(process.hProcess); if (job) CloseHandle(job);
+        CloseHandle(launched.thread);
+        CloseHandle(launched.process);
+        if (launched.job) CloseHandle(launched.job);
         if (SUCCEEDED(result)) {
             result = DecodeImageFile(factory, outputPath.wstring(), monitorProfilePath, output,
                 0u, false, false, shouldCancel);
@@ -74441,7 +74628,22 @@ private:
     IDWriteTextFormat* editorInspectorHintFormat_ = nullptr;
     IDWriteTextFormat* imageInfoTextFormat_ = nullptr;
     ID2D1HwndRenderTarget* renderTarget_ = nullptr;
-    std::vector<std::pair<D2D1_COLOR_F, ID2D1SolidColorBrush*>> solidBrushCache_;
+    static constexpr std::size_t kMaxSolidBrushCacheEntries = 256u;
+    static constexpr std::size_t kSolidBrushHashCapacity = 512u;
+    struct SolidBrushSlot {
+        D2D1_COLOR_F color{};
+        ID2D1SolidColorBrush* brush = nullptr;
+        bool occupied = false;
+    };
+    std::array<SolidBrushSlot, kSolidBrushHashCapacity> solidBrushSlots_{};
+    std::size_t solidBrushCount_ = 0u;
+    // Pure UI-thread presentation caches (cleared on DPI change and teardown).
+    qiewer::lucide::GlyphBitmapCache lucideGlyphCache_{};
+    qiewer::editorshell::RoundRectSurfaceCache roundRectSurfaceCache_{};
+    HDC ownerButtonScratchDc_ = nullptr;
+    HBITMAP ownerButtonScratchBitmap_ = nullptr;
+    int ownerButtonScratchWidth_ = 0;
+    int ownerButtonScratchHeight_ = 0;
     ID2D1Bitmap* bitmap_ = nullptr;
     ID2D1Bitmap* editRegionBitmap_ = nullptr;
     std::shared_ptr<DecodedImage> editRegionImage_;
@@ -74754,7 +74956,7 @@ private:
     float zoomAnimTargetPanX_ = 0.0f;
     float zoomAnimTargetPanY_ = 0.0f;
     float zoomAnimDurationMs_ = 145.0f;
-    uint64_t zoomAnimStartTimeMs_ = 0u;
+    double zoomAnimStartTimeMs_ = 0.0;
     bool browseWheelZoomGroupActive_ = false;
     ULONGLONG browseWheelZoomGroupLastInputAt_ = 0u;
     struct {
@@ -74801,6 +75003,7 @@ private:
     bool advancedPreviewToolbarHeldHidden_ = false;
     qiewer::preview::AdvancedPreviewMode advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
     bool modelStaticPreviewActive_ = false;
+    bool modelCpuFallbackAttempted_ = false;
     bool modelRealtimeActivationPending_ = false;
     bool modelRealtimeRequestIssued_ = false;
     float pendingModelWheelDelta_ = 0.0f;
@@ -75637,7 +75840,10 @@ private:
     bool compareCurtainDragging_ = false;
     float compareCurtainPosition_ = 0.5f;
     std::vector<std::thread> auxiliaryThreads_;
-    std::mutex heavyOperationMutex_;
+    // Decoupled cancellable mutexes: interactive preview/compare/OCR lanes stay
+    // responsive while background disk-write encode/save lanes execute.
+    fasticc::CancellableMutex heavyInteractiveMutex_;
+    fasticc::CancellableMutex heavyDiskIoMutex_;
     // Null outside explicit controlled tests; these observations never grant work.
     std::array<std::shared_ptr<fasticc::ControlledAdmissionObservation>, 7> controlledHeavyObservations_{};
     bool compareDifferencePreviewActive_ = false;
@@ -76153,7 +76359,6 @@ HWND CaptureExplorerStartupSource() {
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    const HWND possibleExplorerSource = CaptureExplorerStartupSource();
     gProcessStartQpc = fasticc::QueryPerformanceTicks();
     // This is now memory-only on the normal path, so keep crash handling for
     // helper/worker invocations too without reintroducing startup disk I/O.
@@ -76338,15 +76543,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
     }
 
+    // Capture the possible Explorer parent only after ruling out helper/worker
+    // and forwarded-command invocations so short-lived workers never pay for
+    // a full-system TH32CS_SNAPPROCESS walk.
+    const HWND possibleExplorerSource = CaptureExplorerStartupSource();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    // Thumbnail takeover and default-program badges are separate Shell contracts.
-    // Keep the per-extension TypeOverlay policy synchronized at startup. In
-    // particular, restore legacy Qiewer-owned suppression for PSD/PSB/AI so
-    // Explorer can show the actual default-program logo. This is a cheap
-    // registry-only pass; Explorer is refreshed only when visible state changed.
-    if (!ControlledGuiValidationMode()) {
-        (void)fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(true);
-    }
     // Give Windows a stable taskbar identity after the product rename. The
     // executable and window icons both come from the embedded Qiewer.ico.
     SetCurrentProcessExplicitAppUserModelID(L"Qiewer.App");

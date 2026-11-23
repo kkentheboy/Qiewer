@@ -6092,7 +6092,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     KillTimer(hwnd, IDT_EDITOR_EXIT_ANIMATION);
                     return 0;
                 }
-                if (GetTickCount64() - g_exitAnimationStartedAt >=
+                if (qiewer::editorshell::MonotonicMillisecondsNow() - g_exitAnimationStartedAt >=
                     qiewer::editorshell::kEntryAnimationDurationMs) {
                     KillTimer(hwnd, IDT_EDITOR_EXIT_ANIMATION);
                     g_exitAnimationActive = false;
@@ -6103,7 +6103,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 return 0;
             }
             if (wParam==IDT_EDITOR_ENTRY_ANIMATION) {
-                if (GetTickCount64()-g_entryAnimationStartedAt>=qiewer::editorshell::kEntryAnimationDurationMs) KillTimer(hwnd,IDT_EDITOR_ENTRY_ANIMATION);
+                if (qiewer::editorshell::MonotonicMillisecondsNow()-g_entryAnimationStartedAt>=qiewer::editorshell::kEntryAnimationDurationMs) KillTimer(hwnd,IDT_EDITOR_ENTRY_ANIMATION);
                 InvalidateRect(hwnd,&g_canvasRect,FALSE);return 0;
             }
             if (wParam == IDT_IMAGE_DRAG_FRAME) {
@@ -8248,7 +8248,7 @@ void BeginPsdExitAnimation(HWND hwnd) {
     g_inspectorSplit = {};
 
     g_exitAnimationStartRect = currentPreviewRect;
-    g_exitAnimationStartedAt = GetTickCount64();
+    g_exitAnimationStartedAt = qiewer::editorshell::MonotonicMillisecondsNow();
     g_exitAnimationActive = true;
     SetFocus(g_imagePreview);
     SetTimer(g_imagePreview, IDT_EDITOR_EXIT_ANIMATION, 16, nullptr);
@@ -8276,7 +8276,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SHOWWINDOW:
             if (wParam && !g_closing && g_animateEntry && g_hostImageRectValid &&
                 !g_entryAnimationStartedAt && g_imagePreview) {
-                g_entryAnimationStartedAt=GetTickCount64();SetTimer(g_imagePreview,IDT_EDITOR_ENTRY_ANIMATION,16,nullptr);
+                g_entryAnimationStartedAt=qiewer::editorshell::MonotonicMillisecondsNow();SetTimer(g_imagePreview,IDT_EDITOR_ENTRY_ANIMATION,16,nullptr);
             }
             break;
         case WM_ERASEBKGND:
