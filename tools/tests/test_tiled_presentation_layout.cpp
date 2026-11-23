@@ -70,6 +70,19 @@ int main() {
         assert(covered == 9000ull * 9000ull);
     }
 
+    // Verify kTileGutter = 2u interior gutters and safe 1px remainder edge clamping.
+    {
+        const auto tiles = BuildTiledPresentationLayout(1025u, 1025u, 4096u, 1024u);
+        assert(tiles.size() == 4u);
+        assert(tiles[0].sourceOffsetX == 0u && tiles[0].sourceOffsetY == 0u);
+        assert(tiles[0].uploadWidth == 1024u + 1u); // only 1px remains to the right
+        assert(tiles[1].x == 1024u && tiles[1].width == 1u);
+        assert(tiles[1].sourceOffsetX == fasticc::kTileGutter);
+        assert(tiles[1].uploadWidth == 1u + fasticc::kTileGutter);
+        assert(tiles[3].sourceOffsetX == fasticc::kTileGutter);
+        assert(tiles[3].sourceOffsetY == fasticc::kTileGutter);
+    }
+
     assert(BuildTiledPresentationLayout(0u, 100u, 4096u).empty());
     assert(BuildTiledPresentationLayout(100u, 0u, 4096u).empty());
     assert(BuildTiledPresentationLayout(100u, 100u, 0u).empty());

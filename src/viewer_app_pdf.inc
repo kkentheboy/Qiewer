@@ -202,7 +202,7 @@
                 texture.image = image;
         }
         if (image && texture.bitmap) {
-            renderTarget_->DrawBitmap(texture.bitmap.Get(), destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            const D2D1_SIZE_U texSize = texture.bitmap->GetPixelSize(); D2D1_RECT_F aligned = destination; const D2D1_INTERPOLATION_MODE interp = ResolveD2dInterpolation(texSize.width, texSize.height, aligned, image->displayProxy, IsInteractivePresentation() || pdfRuntime_.ZoomScrubbing()); DrawBitmapScaled(texture.bitmap.Get(), aligned, 1.0f, interp);
         } else if (auto* paper = GetCachedSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.95f))) {
             renderTarget_->FillRectangle(destination, paper);
             SafeRelease(paper);
@@ -213,12 +213,12 @@
         const auto page = pdfRuntime_.PageIndex();
         if (PdfSpreadVisible()) {
             const auto rects = PdfSpreadRects();
-            renderTarget_->DrawBitmap(bitmap_, rects[0], 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            D2D1_RECT_F leftRect = rects[0]; const D2D1_SIZE_U srcSize = bitmap_->GetPixelSize(); const D2D1_INTERPOLATION_MODE interp = ResolveD2dInterpolation(srcSize.width, srcSize.height, leftRect, currentImage_->displayProxy, IsInteractivePresentation() || pdfRuntime_.ZoomScrubbing()); DrawBitmapScaled(bitmap_, leftRect, 1.0f, interp);
             DrawPdfNeighbor(page + 1u, rects[1], 1u);
             return;
         }
         const auto current = DestinationRect();
-        renderTarget_->DrawBitmap(bitmap_, current, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        D2D1_RECT_F currentRect = current; const D2D1_SIZE_U srcSize = bitmap_->GetPixelSize(); const D2D1_INTERPOLATION_MODE interp = ResolveD2dInterpolation(srcSize.width, srcSize.height, currentRect, currentImage_->displayProxy, IsInteractivePresentation() || pdfRuntime_.ZoomScrubbing()); DrawBitmapScaled(bitmap_, currentRect, 1.0f, interp);
         if (!PdfContinuousView()) return;
         if (page > 0u) DrawPdfNeighbor(page - 1u, PdfNeighborRect(page - 1u, current, false), 0u);
         if (page < pdfRuntime_.ReadingLastPage())

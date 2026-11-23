@@ -202,7 +202,7 @@
             (!currentImage_->srgbPixels.empty() || !currentImage_->displayPixels.empty());
         ReleaseCurrentImagePresentation();
         ClearGpuFrameCache();
-        SafeRelease(renderTarget_);
+        DiscardDeviceResources(true);
         ReloadBitmapsAfterDeviceLoss();
         const bool rebuilt = hadCurrentPixels && bitmap_ &&
             imageCache_.HasGpuFrame(LogicalCacheKey(currentPath));

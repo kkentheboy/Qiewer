@@ -6,9 +6,12 @@
 
 namespace fasticc {
 
-// A cooperative quality upload includes a one-pixel gutter on each interior
-// edge. Keep a single PBGRA tile below the existing 8 MiB quality-copy limit.
+// A cooperative quality upload includes a source gutter on each interior
+// edge so bilinear and 4x4 bicubic filtering across tile seams sample real
+// neighbouring pixels instead of transparent bitmap edges. Keep a single PBGRA
+// tile well below the existing 8 MiB cooperative quality-copy limit.
 inline constexpr std::uint32_t kCooperativeQualityTileEdge = 1024u;
+inline constexpr std::uint32_t kTileGutter = 2u;
 
 struct TiledPresentationTile {
     // Logical full-image rectangle represented by this tile.
@@ -17,8 +20,8 @@ struct TiledPresentationTile {
     std::uint32_t width = 0u;
     std::uint32_t height = 0u;
 
-    // Uploaded bitmap rectangle. A one-pixel gutter is retained where possible so
-    // linear filtering at tile boundaries samples neighbouring source pixels
+    // Uploaded bitmap rectangle. A source gutter is retained where possible so
+    // high-quality filtering at tile boundaries samples neighbouring source pixels
     // instead of transparent bitmap edges.
     std::uint32_t uploadX = 0u;
     std::uint32_t uploadY = 0u;
@@ -36,7 +39,9 @@ inline std::vector<TiledPresentationTile> BuildTiledPresentationLayout(
     std::vector<TiledPresentationTile> tiles;
     if (width == 0u || height == 0u || maximumDimension == 0u) return tiles;
 
-    const std::uint32_t gutter = maximumDimension >= 3u ? 1u : 0u;
+    const std::uint32_t gutter = maximumDimension >= kTileGutter * 2u + 1u
+        ? kTileGutter
+        : (maximumDimension >= 3u ? 1u : 0u);
     const std::uint32_t maximumCoreEdge = maximumDimension - gutter * 2u;
     const std::uint32_t edge = std::max<std::uint32_t>(
         1u, std::min(maximumCoreEdge, std::max<std::uint32_t>(1u, preferredTileEdge)));
@@ -45,10 +50,10 @@ inline std::vector<TiledPresentationTile> BuildTiledPresentationLayout(
         const std::uint32_t tileHeight = std::min(edge, height - y);
         for (std::uint32_t x = 0u; x < width;) {
             const std::uint32_t tileWidth = std::min(edge, width - x);
-            const std::uint32_t leftGutter = x > 0u ? gutter : 0u;
-            const std::uint32_t topGutter = y > 0u ? gutter : 0u;
-            const std::uint32_t rightGutter = x + tileWidth < width ? gutter : 0u;
-            const std::uint32_t bottomGutter = y + tileHeight < height ? gutter : 0u;
+            const std::uint32_t leftGutter = std::min(gutter, x);
+            const std::uint32_t topGutter = std::min(gutter, y);
+            const std::uint32_t rightGutter = std::min(gutter, width - (x + tileWidth));
+            const std::uint32_t bottomGutter = std::min(gutter, height - (y + tileHeight));
 
             TiledPresentationTile tile{};
             tile.x = x;

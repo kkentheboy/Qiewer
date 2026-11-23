@@ -444,6 +444,9 @@ if(WIN32)
         QiewerPsdQuickEdit
         QiewerAiElementEdit
         d2d1
+        d3d11
+        dxgi
+        dxguid
         dwrite
         windowscodecs
         gdiplus

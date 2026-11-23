@@ -9,6 +9,10 @@
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <d2d1.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
 #include <dwrite.h>
 #include <gdiplus.h>
 #include <shellapi.h>
@@ -8356,6 +8360,102 @@ std::wstring BuildUniqueEditedPath(
         (sourcePath.stem().wstring() + suffix + L"_" + CreateUniqueTempToken() + extension)).wstring();
 }
 
+namespace {
+
+bool EnvD2dPipelineRequestsLegacy() noexcept {
+    wchar_t value[32]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_D2D_PIPELINE", value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return false;
+    return _wcsicmp(value, L"legacy") == 0;
+}
+
+int EnvD2dHdrMode() noexcept {
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_D2D_HDR", value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return -1;
+    if (value[0] == L'0') return 0;
+    if (value[0] == L'1') return 1;
+    return -1;
+}
+
+float SrgbChannelToLinear(float c) noexcept {
+    if (c <= 0.0f) return 0.0f;
+    if (c <= 0.04045f) return c / 12.92f;
+    return std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+bool HostMonitorUsesAdvancedColorD2d(HWND hwnd) noexcept {
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!monitor) return false;
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return false;
+    for (UINT adapterIndex = 0u;; ++adapterIndex) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(adapterIndex, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (!adapter) continue;
+        for (UINT outputIndex = 0u;; ++outputIndex) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> output;
+            if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND) break;
+            if (!output) continue;
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
+            Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+            if (FAILED(output.As(&output6)) || !output6) return false;
+            DXGI_OUTPUT_DESC1 desc1{};
+            if (FAILED(output6->GetDesc1(&desc1))) return false;
+            return desc1.BitsPerColor >= 10u &&
+                (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                 desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        }
+    }
+    return false;
+}
+
+float QueryMonitorSdrWhiteScaleD2d(HWND hwnd) noexcept {
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!monitor) return 1.0f;
+    MONITORINFOEXW monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (!GetMonitorInfoW(monitor, &monitorInfo)) return 1.0f;
+
+    UINT32 pathCount = 0u;
+    UINT32 modeCount = 0u;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS ||
+        pathCount == 0u || modeCount == 0u) {
+        return 1.0f;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(),
+            &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return 1.0f;
+    }
+    for (UINT32 i = 0u; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME sourceName{};
+        sourceName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        sourceName.header.size = sizeof(sourceName);
+        sourceName.header.adapterId = paths[i].sourceInfo.adapterId;
+        sourceName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sourceName.header) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(sourceName.viewGdiDeviceName, monitorInfo.szDevice) != 0) continue;
+
+        DISPLAYCONFIG_SDR_WHITE_LEVEL whiteLevel{};
+        whiteLevel.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        whiteLevel.header.size = sizeof(whiteLevel);
+        whiteLevel.header.adapterId = paths[i].targetInfo.adapterId;
+        whiteLevel.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&whiteLevel.header) == ERROR_SUCCESS &&
+            whiteLevel.SDRWhiteLevel >= 1000u) {
+            return std::clamp(static_cast<float>(whiteLevel.SDRWhiteLevel) / 1000.0f, 1.0f, 12.5f);
+        }
+    }
+    return 1.0f;
+}
+
+}  // namespace
+
 class ViewerApp {
 public:
     static int RunQuickCompressionCommandLine(const std::wstring& sourcePath);
@@ -8671,32 +8771,17 @@ public:
         }
 
         CancelPendingForegroundPresentation();
-        ClearGpuFrameCache();
         ClearEditBrowseFrameSnapshot();
-        ClearDeleteVisualStateResources();
-        ReleaseCurrentImagePresentation();
-        SafeRelease(splitLensBitmap_);
-        for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) ReleaseComparePanePresentation(paneIndex);
-        for (auto*& paneBitmap : compareSession_.InteractiveProxyBitmap()) SafeRelease(paneBitmap);
-        for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
-        SafeRelease(editDifferenceBitmap_);
-        SafeRelease(editOriginalInspectBitmap_);
-        SafeRelease(chromaPreviewBitmap_);
-        SafeRelease(toolbarAnimationBitmap_);
-        SafeRelease(toolbarLiveResizeSnapshot_);
-        SafeRelease(toolbarLayer_);
-        SafeRelease(metadataHudLayer_);
-        SafeRelease(chromaCheckerBrush_);
-        SafeRelease(chromaCheckerBitmap_);
+        DiscardDeviceResources(true);
+        if (d2dCanvasHwnd_ && IsWindow(d2dCanvasHwnd_)) {
+            DestroyWindow(d2dCanvasHwnd_);
+            d2dCanvasHwnd_ = nullptr;
+        }
         SafeRelease(gestureRoundStroke_);
-        SafeRelease(processingLogoGradientBrush_);
         SafeRelease(processingLogoGeometry_);
         SafeRelease(temporaryGestureTrailGeometry_);
         SafeRelease(redactGestureTrailGeometry_);
-        ClearCachedSolidBrushes();
         ReleaseOwnerButtonPresentationCaches();
-        pdfNeighborTextures_ = {};
-        SafeRelease(renderTarget_);
         ReleaseCompareHudFilenameLayouts();
         ReleaseCropRotateCursors();
         SafeRelease(imageInfoTextFormat_);
@@ -8792,7 +8877,10 @@ public:
             return hr;
         }
 
-        hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_);
+        hr = D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            __uuidof(ID2D1Factory1),
+            reinterpret_cast<void**>(&d2dFactory_));
         if (FAILED(hr)) {
             return hr;
         }
@@ -10567,6 +10655,19 @@ private:
                 RecreateTimelineTextFormat();
                 ReleaseOwnerButtonPresentationCaches();
                 if (renderTarget_) renderTarget_->SetDpi(96.0f, 96.0f);
+                if (usingFlipModelPipeline_) {
+                    const bool monitorHdr = HostMonitorUsesAdvancedColorD2d(hwnd_);
+                    const float whiteScale = monitorHdr ? QueryMonitorSdrWhiteScaleD2d(hwnd_) : 1.0f;
+                    if (!monitorHdr) hdr16FLatchedOnMonitor_ = false;
+                    if (monitorHdr != swapChainIsHdr16F_ && (swapChainIsHdr16F_ || CurrentSwapChainShouldUseHdr16F())) {
+                        DiscardDeviceResources(false);
+                        PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
+                    } else if (swapChainIsHdr16F_ && std::fabs(whiteScale - monitorSdrWhiteScale_) > 0.01f) {
+                        monitorSdrWhiteScale_ = whiteScale;
+                        UpdateHdrWhiteLevelMatrix();
+                        ClearCachedSolidBrushes();
+                    }
+                }
                 LayoutToolbarButtons();
                 if (ViewportThumbnailBrowserActive()) LayoutThumbnailSearchEdit();
                 if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();
@@ -10620,7 +10721,8 @@ private:
                 // Layout/show is deferred until after WM_EXITSIZEMOVE returns.
                 const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
                 for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-                    if (child == psdQuickEditWindow_ || child == aiElementEditWindow_ || child == advancedSurface) continue;
+                    if (child == psdQuickEditWindow_ || child == aiElementEditWindow_ ||
+                        child == advancedSurface || child == d2dCanvasHwnd_) continue;
                     if (IsWindowVisible(child)) {
                         SetWindowPos(child, nullptr, 0, 0, 0, 0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
@@ -10648,11 +10750,7 @@ private:
                     const UINT width = LOWORD(lParam);
                     const UINT height = HIWORD(lParam);
                     if (renderTarget_ && width > 0u && height > 0u) {
-                        const D2D1_SIZE_U current = renderTarget_->GetPixelSize();
-                        if (current.width != width || current.height != height) {
-                            renderTarget_->Resize(D2D1::SizeU(width, height));
-                            SafeRelease(metadataHudLayer_);
-                        }
+                        ResizeRenderTarget(width, height);
                     }
                     if (PsdQuickEditActive()) {
                         RECT quickRc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
@@ -10718,8 +10816,7 @@ private:
                 const UINT width = LOWORD(lParam);
                 const UINT height = HIWORD(lParam);
                 if (renderTarget_ && width > 0u && height > 0u) {
-                    renderTarget_->Resize(D2D1::SizeU(width, height));
-                            SafeRelease(metadataHudLayer_);
+                    ResizeRenderTarget(width, height);
                 }
                 LayoutToolbarButtons();
                 if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();
@@ -10816,11 +10913,7 @@ private:
                     const UINT width = static_cast<UINT>(std::max<LONG>(0, client.right - client.left));
                     const UINT height = static_cast<UINT>(std::max<LONG>(0, client.bottom - client.top));
                     if (width > 0u && height > 0u) {
-                        const D2D1_SIZE_U current = renderTarget_->GetPixelSize();
-                        if (current.width != width || current.height != height) {
-                            renderTarget_->Resize(D2D1::SizeU(width, height));
-                            SafeRelease(metadataHudLayer_);
-                        }
+                        ResizeRenderTarget(width, height);
                     }
                 }
 
@@ -14437,8 +14530,8 @@ private:
                 const float cx=(imageRect.left+imageRect.right)*0.5f, cy=(imageRect.top+imageRect.bottom)*0.5f;
                 const auto destination = D2D1::RectF(cx-w*0.5f,cy-h*0.5f,cx+w*0.5f,cy+h*0.5f);
                 if (tiledSelf) DrawTiledD2dPresentation(normalTiledPresentation_, destination,
-                    1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                else renderTarget_->DrawBitmap(thumb, destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                else DrawBitmapScaled(thumb, destination, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
             if (!item.self && (item.dirty || item.busy || !item.eligible) && status) {
                 renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(card.right-UiF(9.0f),card.top+UiF(9.0f)),UiF(3.5f),UiF(3.5f)),status);
@@ -14940,7 +15033,11 @@ private:
         // pixels are free to render underneath the floating toolbar without moving
         // the toolbar or the fixed bottom-right file information HUD.
         const RECT viewport = ImagePresentationInvalidationRect();
-        InvalidateRect(hwnd_, &viewport, FALSE);
+        if (usingFlipModelPipeline_) {
+            RedrawWindow(hwnd_, &viewport, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
+        } else {
+            InvalidateRect(hwnd_, &viewport, FALSE);
+        }
     }
 
     void BeginImagePresentationEpoch(const wchar_t* reason) {
@@ -15046,7 +15143,13 @@ private:
             std::max<LONG>(client.left, client.right - Ui(500)),
             std::max<LONG>(client.top, client.bottom - Ui(230)),
             client.right, client.bottom};
-        if (!IsRectEmpty(&dirty)) InvalidateRect(hwnd_, &dirty, FALSE);
+        if (!IsRectEmpty(&dirty)) {
+            if (usingFlipModelPipeline_) {
+                RedrawWindow(hwnd_, &dirty, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
+            } else {
+                InvalidateRect(hwnd_, &dirty, FALSE);
+            }
+        }
     }
 
     void InvalidateImagePresentation() {
@@ -16010,9 +16113,10 @@ void RefreshUiFeedbackTicker() {
         const float opacity = deleteVisualMotion_.CurrentOpacity(now);
         (void)deleteVisualMotion_.CurrentScale(now);
         const auto size = deleteVisualBitmap_->GetPixelSize();
-        renderTarget_->DrawBitmap(deleteVisualBitmap_, destination, opacity,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            D2D1::RectF(0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height)));
+        const D2D1_RECT_F srcRect = D2D1::RectF(
+            0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height));
+        DrawBitmapScaled(deleteVisualBitmap_, destination, opacity,
+            D2D1_INTERPOLATION_MODE_LINEAR, &srcRect);
 
         auto* tintBrush = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.45f, 0.08f, 1.0f));
         if (tintBrush) {
@@ -17289,10 +17393,10 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(cardBorder);
         }
 
-        renderTarget_->DrawBitmap(
+        DrawBitmapScaled(
             temporaryGroupAnimationBitmap_,
             drawRect,
-            opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            opacity, D2D1_INTERPOLATION_MODE_LINEAR);
     }
 
     bool TemporaryGroupPathIsDisplayed(const std::wstring& path) const {
@@ -17597,12 +17701,12 @@ void RefreshUiFeedbackTicker() {
                 const float drawHeight = size.height * scale;
                 const float centerX = (cell.left + cell.right) * 0.5f;
                 const float centerY = (cell.top + cell.bottom) * 0.5f;
-                renderTarget_->DrawBitmap(
+                DrawBitmapScaled(
                     thumbnail,
                     D2D1::RectF(
                         centerX - drawWidth * 0.5f, centerY - drawHeight * 0.5f,
                         centerX + drawWidth * 0.5f, centerY + drawHeight * 0.5f),
-                    missing ? 0.58f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    missing ? 0.58f : 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
             if (missing) {
                 if (missingOverlayBrush && thumbnail) {
@@ -17726,7 +17830,7 @@ void RefreshUiFeedbackTicker() {
                         static_cast<float>(temporaryGroupPointer_.y) - size * 0.5f,
                         static_cast<float>(temporaryGroupPointer_.x) + size * 0.5f,
                         static_cast<float>(temporaryGroupPointer_.y) + size * 0.5f);
-                    renderTarget_->DrawBitmap(dragBitmap, ghost, 0.82f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    DrawBitmapScaled(dragBitmap, ghost, 0.82f, D2D1_INTERPOLATION_MODE_LINEAR);
                 }
             }
         }
@@ -18685,10 +18789,10 @@ void RefreshUiFeedbackTicker() {
         const float cy = (temporaryGroupGapDeletedRect_.top + temporaryGroupGapDeletedRect_.bottom) * 0.5f;
         const float halfW = (temporaryGroupGapDeletedRect_.right - temporaryGroupGapDeletedRect_.left) * 0.5f * scale;
         const float halfH = (temporaryGroupGapDeletedRect_.bottom - temporaryGroupGapDeletedRect_.top) * 0.5f * scale;
-        renderTarget_->DrawBitmap(
+        DrawBitmapScaled(
             temporaryGroupGapDeletedBitmap_,
             D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH),
-            opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            opacity, D2D1_INTERPOLATION_MODE_LINEAR);
     }
 
     void RemoveTemporaryGroupItem(std::size_t index) {
@@ -20087,6 +20191,7 @@ void RefreshUiFeedbackTicker() {
             // re-enter WM_SIZE and make a hidden toolbar flash back on screen.
             if (!hideForWindowMoveSize) UpdateToolbarMinimumWidth();
             SyncAdvancedPreviewToolbarOcclusion();
+            if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
             if (layoutChanged) InvalidateToolbarPanel();
         };
 
@@ -25555,6 +25660,15 @@ void RefreshUiFeedbackTicker() {
         return static_cast<std::size_t>(h);
     }
 
+    D2D1_COLOR_F MapColorForTarget(const D2D1_COLOR_F& srgb) const noexcept {
+        if (!swapChainIsHdr16F_) return srgb;
+        return D2D1::ColorF(
+            SrgbChannelToLinear(std::clamp(srgb.r, 0.0f, 1.0f)) * monitorSdrWhiteScale_,
+            SrgbChannelToLinear(std::clamp(srgb.g, 0.0f, 1.0f)) * monitorSdrWhiteScale_,
+            SrgbChannelToLinear(std::clamp(srgb.b, 0.0f, 1.0f)) * monitorSdrWhiteScale_,
+            srgb.a);
+    }
+
     ID2D1SolidColorBrush* GetCachedSolidColorBrush(const D2D1_COLOR_F& color) {
         if (!renderTarget_) return nullptr;
         std::optional<fasticc::ScopedPerformanceStage> brushTiming;
@@ -25576,7 +25690,7 @@ void RefreshUiFeedbackTicker() {
             slotIndex = (slotIndex + 1u) & kMask;
         }
         ID2D1SolidColorBrush* brush = nullptr;
-        if (FAILED(renderTarget_->CreateSolidColorBrush(color, &brush)) || !brush) return nullptr;
+        if (FAILED(renderTarget_->CreateSolidColorBrush(MapColorForTarget(color), &brush)) || !brush) return nullptr;
         // Keep this cache bounded. Dynamic user colours (for example the live
         // sampler) must never turn a convenience cache into an unbounded COM
         // resource store. Once full, return a normal caller-owned transient brush.
@@ -25612,6 +25726,482 @@ void RefreshUiFeedbackTicker() {
         solidBrushCount_ = 0u;
     }
 
+    static LRESULT CALLBACK D2dCanvasStaticWndProc(
+        HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        auto* app = reinterpret_cast<ViewerApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        switch (message) {
+            case WM_NCHITTEST:
+                return HTTRANSPARENT;
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                BeginPaint(hwnd, &ps);
+                EndPaint(hwnd, &ps);
+                if (app && !app->inPaint_ && app->usingFlipModelPipeline_ &&
+                    app->hwnd_ && !IsRectEmpty(&ps.rcPaint)) {
+                    RedrawWindow(app->hwnd_, &ps.rcPaint, nullptr,
+                        RDW_INVALIDATE | RDW_NOCHILDREN);
+                }
+                return 0;
+            }
+            case WM_NCDESTROY:
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (app && app->d2dCanvasHwnd_ == hwnd) {
+                    app->d2dCanvasHwnd_ = nullptr;
+                }
+                return 0;
+            default:
+                return DefWindowProcW(hwnd, message, wParam, lParam);
+        }
+    }
+
+    void SetMainWindowClipChildren(bool enable) noexcept {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        const LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+        const LONG_PTR updated = enable ? (style | WS_CLIPCHILDREN) : (style & ~WS_CLIPCHILDREN);
+        if (updated != style) SetWindowLongPtrW(hwnd_, GWL_STYLE, updated);
+    }
+
+    bool EnsureD2dCanvasWindow(UINT width, UINT height) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return false;
+        if (d2dCanvasHwnd_ && IsWindow(d2dCanvasHwnd_)) {
+            if (!IsWindowVisible(d2dCanvasHwnd_)) {
+                ShowWindow(d2dCanvasHwnd_, SW_SHOWNOACTIVATE);
+            }
+            return true;
+        }
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &ViewerApp::D2dCanvasStaticWndProc;
+        wc.hInstance = instance_;
+        wc.lpszClassName = L"QiewerD2dCanvas";
+        if (!GetClassInfoExW(instance_, wc.lpszClassName, &wc)) {
+            WNDCLASSEXW reg = wc;
+            if (!RegisterClassExW(&reg) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+                return false;
+            }
+        }
+        d2dCanvasHwnd_ = CreateWindowExW(
+            WS_EX_NOPARENTNOTIFY,
+            L"QiewerD2dCanvas",
+            L"",
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            0, 0, static_cast<int>(std::max(1u, width)), static_cast<int>(std::max(1u, height)),
+            hwnd_, nullptr, instance_, nullptr);
+        if (!d2dCanvasHwnd_) return false;
+        SetWindowLongPtrW(d2dCanvasHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        SetWindowPos(d2dCanvasHwnd_, HWND_BOTTOM, 0, 0,
+            static_cast<int>(std::max(1u, width)), static_cast<int>(std::max(1u, height)),
+            SWP_NOACTIVATE | SWP_NOREDRAW);
+        lastD2dCanvasSize_ = {};
+        lastD2dCanvasCutouts_.clear();
+        return true;
+    }
+
+    void EnsureD2dCanvasBottomZOrder() noexcept {
+        if (!usingFlipModelPipeline_ || !d2dCanvasHwnd_ || !IsWindow(d2dCanvasHwnd_)) return;
+        if (GetWindow(d2dCanvasHwnd_, GW_HWNDNEXT) != nullptr) {
+            SetWindowPos(d2dCanvasHwnd_, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+    }
+
+    void SyncD2dCanvasRegion() {
+        if (!usingFlipModelPipeline_ || !d2dCanvasHwnd_ || !IsWindow(d2dCanvasHwnd_) ||
+            !hwnd_ || !IsWindow(hwnd_)) {
+            return;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return;
+        const LONG clientW = std::max<LONG>(1, client.right - client.left);
+        const LONG clientH = std::max<LONG>(1, client.bottom - client.top);
+
+        const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
+        std::vector<RECT> cutouts;
+        for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (child == d2dCanvasHwnd_ || child == advancedSurface) continue;
+            if (!IsWindowVisible(child)) continue;
+            RECT childRc{};
+            if (!GetWindowRect(child, &childRc)) continue;
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&childRc), 2);
+            RECT clipped{};
+            const RECT bounds{0, 0, clientW, clientH};
+            if (IntersectRect(&clipped, &bounds, &childRc) &&
+                clipped.right > clipped.left && clipped.bottom > clipped.top) {
+                cutouts.push_back(clipped);
+            }
+        }
+
+        const bool sizeChanged =
+            lastD2dCanvasSize_.cx != clientW || lastD2dCanvasSize_.cy != clientH;
+        bool cutoutsChanged = sizeChanged || cutouts.size() != lastD2dCanvasCutouts_.size();
+        if (!cutoutsChanged) {
+            for (std::size_t i = 0u; i < cutouts.size(); ++i) {
+                if (!EqualRect(&cutouts[i], &lastD2dCanvasCutouts_[i])) {
+                    cutoutsChanged = true;
+                    break;
+                }
+            }
+        }
+
+        if (sizeChanged) {
+            SetWindowPos(d2dCanvasHwnd_, HWND_BOTTOM, 0, 0, clientW, clientH,
+                SWP_NOACTIVATE | SWP_NOREDRAW);
+        } else {
+            EnsureD2dCanvasBottomZOrder();
+        }
+
+        if (cutoutsChanged) {
+            HRGN visible = CreateRectRgn(0, 0, clientW, clientH);
+            if (visible) {
+                for (const RECT& rc : cutouts) {
+                    HRGN hole = CreateRectRgnIndirect(&rc);
+                    if (hole) {
+                        CombineRgn(visible, visible, hole, RGN_DIFF);
+                        DeleteObject(hole);
+                    }
+                }
+                if (SetWindowRgn(d2dCanvasHwnd_, visible, FALSE) == 0) {
+                    DeleteObject(visible);
+                } else {
+                    lastD2dCanvasSize_ = {clientW, clientH};
+                    lastD2dCanvasCutouts_ = std::move(cutouts);
+                }
+            }
+        }
+    }
+
+    bool CurrentSourcePrefersWideGamutOrHdr() const noexcept {
+        if (currentImage_ && currentImage_->usedEmbeddedIcc) return true;
+        const std::wstring path = CurrentSourcePath();
+        if (path.empty()) return false;
+        if (IsRawExtension(path)) return true;
+        return HasExtension(path, {
+            L".png", L".tif", L".tiff", L".exr", L".hdr", L".pic",
+            L".heic", L".heif", L".avif", L".psd", L".psb"});
+    }
+
+    bool CurrentSwapChainShouldUseHdr16F() noexcept {
+        const int envHdr = EnvD2dHdrMode();
+        if (envHdr == 0) return false;
+        if (!HostMonitorUsesAdvancedColorD2d(hwnd_)) {
+            hdr16FLatchedOnMonitor_ = false;
+            return false;
+        }
+        if (envHdr == 1) {
+            hdr16FLatchedOnMonitor_ = true;
+            return true;
+        }
+        if (hdr16FLatchedOnMonitor_ || CurrentSourcePrefersWideGamutOrHdr()) {
+            hdr16FLatchedOnMonitor_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    void UpdateHdrWhiteLevelMatrix() noexcept {
+        if (!hdrWhiteLevelEffect_) return;
+        const float s = monitorSdrWhiteScale_;
+        const D2D1_MATRIX_5X4_F scaleMatrix = D2D1::Matrix5x4F(
+            s, 0.0f, 0.0f, 0.0f,
+            0.0f, s, 0.0f, 0.0f,
+            0.0f, 0.0f, s, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, 0.0f, 0.0f);
+        hdrWhiteLevelEffect_->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, scaleMatrix);
+        hdrWhiteLevelEffect_->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED);
+        hdrWhiteLevelEffect_->SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, FALSE);
+    }
+
+    void EnsureHdrBitmapEffects() {
+        SafeRelease(hdrWhiteLevelEffect_);
+        SafeRelease(hdrColorManagementEffect_);
+        SafeRelease(hdrScRgbDestContext_);
+        SafeRelease(hdrSrgbSourceContext_);
+        if (!swapChainIsHdr16F_ || !d2dDeviceContext_) return;
+        if (FAILED(d2dDeviceContext_->CreateColorContext(
+                D2D1_COLOR_SPACE_SRGB, nullptr, 0u, &hdrSrgbSourceContext_)) ||
+            FAILED(d2dDeviceContext_->CreateColorContext(
+                D2D1_COLOR_SPACE_SCRGB, nullptr, 0u, &hdrScRgbDestContext_)) ||
+            FAILED(d2dDeviceContext_->CreateEffect(
+                CLSID_D2D1ColorManagement, &hdrColorManagementEffect_)) ||
+            FAILED(d2dDeviceContext_->CreateEffect(
+                CLSID_D2D1ColorMatrix, &hdrWhiteLevelEffect_))) {
+            SafeRelease(hdrWhiteLevelEffect_);
+            SafeRelease(hdrColorManagementEffect_);
+            SafeRelease(hdrScRgbDestContext_);
+            SafeRelease(hdrSrgbSourceContext_);
+            return;
+        }
+        hdrColorManagementEffect_->SetValue(
+            D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, hdrSrgbSourceContext_);
+        hdrColorManagementEffect_->SetValue(
+            D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, hdrScRgbDestContext_);
+        if (FAILED(hdrColorManagementEffect_->SetValue(
+                D2D1_COLORMANAGEMENT_PROP_QUALITY, D2D1_COLORMANAGEMENT_QUALITY_BEST))) {
+            hdrColorManagementEffect_->SetValue(
+                D2D1_COLORMANAGEMENT_PROP_QUALITY, D2D1_COLORMANAGEMENT_QUALITY_NORMAL);
+        }
+        hdrWhiteLevelEffect_->SetInputEffect(0u, hdrColorManagementEffect_);
+        UpdateHdrWhiteLevelMatrix();
+    }
+
+    HRESULT BindSwapChainBackBuffer() {
+        if (!d2dDeviceContext_ || !d2dSwapChain_) return E_FAIL;
+        SafeRelease(d2dTargetBitmap_);
+        d2dDeviceContext_->SetTarget(nullptr);
+
+        Microsoft::WRL::ComPtr<IDXGISurface> backBuffer;
+        HRESULT hr = d2dSwapChain_->GetBuffer(0u, IID_PPV_ARGS(&backBuffer));
+        if (FAILED(hr) || !backBuffer) return FAILED(hr) ? hr : E_FAIL;
+
+        const DXGI_FORMAT pixelFormat = swapChainIsHdr16F_
+            ? DXGI_FORMAT_R16G16B16A16_FLOAT
+            : DXGI_FORMAT_B8G8R8A8_UNORM;
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(pixelFormat, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        hr = d2dDeviceContext_->CreateBitmapFromDxgiSurface(
+            backBuffer.Get(), &props, &d2dTargetBitmap_);
+        if (FAILED(hr) || !d2dTargetBitmap_) {
+            SafeRelease(d2dTargetBitmap_);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        d2dDeviceContext_->SetTarget(d2dTargetBitmap_);
+        d2dDeviceContext_->SetDpi(96.0f, 96.0f);
+        return S_OK;
+    }
+
+    void ReleaseSwapChainObjectsOnly() noexcept {
+        if (d2dDeviceContext_) d2dDeviceContext_->SetTarget(nullptr);
+        SafeRelease(hdrWhiteLevelEffect_);
+        SafeRelease(hdrColorManagementEffect_);
+        SafeRelease(hdrScRgbDestContext_);
+        SafeRelease(hdrSrgbSourceContext_);
+        SafeRelease(d2dTargetBitmap_);
+        SafeRelease(d2dDeviceContext_);
+        SafeRelease(d2dDevice_);
+        if (d2dFrameLatencyWaitable_) {
+            CloseHandle(d2dFrameLatencyWaitable_);
+            d2dFrameLatencyWaitable_ = nullptr;
+        }
+        SafeRelease(d2dSwapChain_);
+        SafeRelease(d3dContext_);
+        SafeRelease(d3dDevice_);
+        SafeRelease(legacyHwndRenderTarget_);
+        SafeRelease(renderTarget_);
+        usingFlipModelPipeline_ = false;
+        swapChainIsHdr16F_ = false;
+        d2dSwapChainFlags_ = 0u;
+    }
+
+    void DiscardDeviceResources(bool forTeardown) {
+        if (compressionPreviewUpload_) {
+            if (forTeardown) RetireCompressionPreviewUpload();
+            else FailCompressionPreviewUpload();
+        }
+        cmykProofBitmap_.Reset();
+        pdfNeighborTextures_ = {};
+        for (auto& item : runningImagePanelWindows_) item.previewBitmap.reset();
+        if (!forTeardown) {
+            StopTemporaryGroupAnimation();
+            StopTemporaryGroupGapAnimation();
+            ResetTemporaryGroupPointerState(false);
+        }
+        ClearDeleteVisualStateResources();
+        ReleaseCurrentImagePresentation();
+        for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) {
+            ReleaseComparePanePresentation(paneIndex);
+        }
+        for (auto*& paneBitmap : compareSession_.InteractiveProxyBitmap()) SafeRelease(paneBitmap);
+        for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
+        SafeRelease(editDifferenceBitmap_);
+        SafeRelease(editOriginalInspectBitmap_);
+        SafeRelease(chromaPreviewBitmap_);
+        SafeRelease(splitLensBitmap_);
+        SafeRelease(toolbarAnimationBitmap_);
+        SafeRelease(toolbarLiveResizeSnapshot_);
+        SafeRelease(toolbarLayer_);
+        SafeRelease(metadataHudLayer_);
+        SafeRelease(chromaCheckerBrush_);
+        SafeRelease(chromaCheckerBitmap_);
+        SafeRelease(processingLogoGradientBrush_);
+        ClearThumbnailBitmaps();
+        for (ID2D1Bitmap* thumbnailBitmap : pdfRuntime_.TakeThumbnailBitmaps()) SafeRelease(thumbnailBitmap);
+        CancelPendingForegroundPresentation();
+        ClearGpuFrameCache();
+        ClearCachedSolidBrushes();
+        ReleaseSwapChainObjectsOnly();
+    }
+
+    HRESULT EnsureFlipModelSwapChain(UINT width, UINT height) {
+        if (!d2dFactory_ || !EnsureD2dCanvasWindow(width, height)) return E_FAIL;
+
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        const D3D_FEATURE_LEVEL level11Only[] = {D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL obtainedLevel = D3D_FEATURE_LEVEL_11_0;
+        const UINT d3dFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, d3dFlags,
+            levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+            &d3dDevice_, &obtainedLevel, &d3dContext_);
+        if (hr == E_INVALIDARG) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, d3dFlags,
+                level11Only, ARRAYSIZE(level11Only), D3D11_SDK_VERSION,
+                &d3dDevice_, &obtainedLevel, &d3dContext_);
+        }
+        if (FAILED(hr) || !d3dDevice_) {
+            SafeRelease(d3dContext_);
+            SafeRelease(d3dDevice_);
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, d3dFlags,
+                levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                &d3dDevice_, &obtainedLevel, &d3dContext_);
+            if (hr == E_INVALIDARG) {
+                hr = D3D11CreateDevice(
+                    nullptr, D3D_DRIVER_TYPE_WARP, nullptr, d3dFlags,
+                    level11Only, ARRAYSIZE(level11Only), D3D11_SDK_VERSION,
+                    &d3dDevice_, &obtainedLevel, &d3dContext_);
+            }
+        }
+        if (FAILED(hr) || !d3dDevice_) {
+            ReleaseSwapChainObjectsOnly();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+        Microsoft::WRL::ComPtr<IDXGIAdapter> dxgiAdapter;
+        Microsoft::WRL::ComPtr<IDXGIFactory2> dxgiFactory2;
+        hr = d3dDevice_->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+        if (SUCCEEDED(hr) && dxgiDevice) hr = dxgiDevice->GetAdapter(&dxgiAdapter);
+        if (SUCCEEDED(hr) && dxgiAdapter) hr = dxgiAdapter->GetParent(IID_PPV_ARGS(&dxgiFactory2));
+        if (FAILED(hr) || !dxgiFactory2) {
+            ReleaseSwapChainObjectsOnly();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        hr = d2dFactory_->CreateDevice(dxgiDevice.Get(), &d2dDevice_);
+        if (SUCCEEDED(hr) && d2dDevice_) {
+            hr = d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dDeviceContext_);
+        }
+        if (FAILED(hr) || !d2dDeviceContext_) {
+            ReleaseSwapChainObjectsOnly();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        const bool wantHdr16F = CurrentSwapChainShouldUseHdr16F();
+        monitorSdrWhiteScale_ = wantHdr16F ? QueryMonitorSdrWhiteScaleD2d(hwnd_) : 1.0f;
+
+        auto createSwapChain = [&](DXGI_FORMAT format, UINT flags) -> HRESULT {
+            SafeRelease(d2dSwapChain_);
+            DXGI_SWAP_CHAIN_DESC1 scDesc{};
+            scDesc.Width = std::max(1u, width);
+            scDesc.Height = std::max(1u, height);
+            scDesc.Format = format;
+            scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scDesc.BufferCount = 2u;
+            scDesc.SampleDesc.Count = 1u;
+            scDesc.SampleDesc.Quality = 0u;
+            scDesc.Scaling = DXGI_SCALING_STRETCH;
+            scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            scDesc.Flags = flags;
+            return dxgiFactory2->CreateSwapChainForHwnd(
+                d3dDevice_, d2dCanvasHwnd_, &scDesc, nullptr, nullptr, &d2dSwapChain_);
+        };
+
+        bool useHdr16F = wantHdr16F;
+        d2dSwapChainFlags_ = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = createSwapChain(
+            useHdr16F ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM,
+            d2dSwapChainFlags_);
+        if (FAILED(hr)) {
+            d2dSwapChainFlags_ = 0u;
+            hr = createSwapChain(
+                useHdr16F ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM,
+                0u);
+        }
+        if (FAILED(hr) && useHdr16F) {
+            useHdr16F = false;
+            monitorSdrWhiteScale_ = 1.0f;
+            d2dSwapChainFlags_ = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            hr = createSwapChain(DXGI_FORMAT_B8G8R8A8_UNORM, d2dSwapChainFlags_);
+            if (FAILED(hr)) {
+                d2dSwapChainFlags_ = 0u;
+                hr = createSwapChain(DXGI_FORMAT_B8G8R8A8_UNORM, 0u);
+            }
+        }
+        if (FAILED(hr) || !d2dSwapChain_) {
+            ReleaseSwapChainObjectsOnly();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        dxgiFactory2->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
+
+        if (useHdr16F) {
+            bool colorSpaceOk = false;
+            Microsoft::WRL::ComPtr<IDXGISwapChain3> swap3;
+            if (SUCCEEDED(d2dSwapChain_->QueryInterface(IID_PPV_ARGS(&swap3))) && swap3) {
+                UINT support = 0u;
+                if (SUCCEEDED(swap3->CheckColorSpaceSupport(
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &support)) &&
+                    (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u &&
+                    SUCCEEDED(swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+                    colorSpaceOk = true;
+                }
+            }
+            if (!colorSpaceOk) {
+                useHdr16F = false;
+                monitorSdrWhiteScale_ = 1.0f;
+                hr = createSwapChain(DXGI_FORMAT_B8G8R8A8_UNORM, d2dSwapChainFlags_);
+                if (FAILED(hr) || !d2dSwapChain_) {
+                    ReleaseSwapChainObjectsOnly();
+                    return FAILED(hr) ? hr : E_FAIL;
+                }
+            }
+        }
+        if (!useHdr16F) {
+            Microsoft::WRL::ComPtr<IDXGISwapChain3> swap3;
+            if (SUCCEEDED(d2dSwapChain_->QueryInterface(IID_PPV_ARGS(&swap3))) && swap3) {
+                UINT support = 0u;
+                if (SUCCEEDED(swap3->CheckColorSpaceSupport(
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &support)) &&
+                    (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0u) {
+                    swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                }
+            }
+        }
+
+        if ((d2dSwapChainFlags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u) {
+            Microsoft::WRL::ComPtr<IDXGISwapChain2> swap2;
+            if (SUCCEEDED(d2dSwapChain_->QueryInterface(IID_PPV_ARGS(&swap2))) && swap2) {
+                swap2->SetMaximumFrameLatency(2u);
+                d2dFrameLatencyWaitable_ = swap2->GetFrameLatencyWaitableObject();
+            }
+        }
+
+        swapChainIsHdr16F_ = useHdr16F;
+        hr = BindSwapChainBackBuffer();
+        if (FAILED(hr)) {
+            ReleaseSwapChainObjectsOnly();
+            return hr;
+        }
+        EnsureHdrBitmapEffects();
+        hr = d2dDeviceContext_->QueryInterface(IID_PPV_ARGS(&renderTarget_));
+        if (FAILED(hr) || !renderTarget_) {
+            ReleaseSwapChainObjectsOnly();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        usingFlipModelPipeline_ = true;
+        SetMainWindowClipChildren(false);
+        SyncD2dCanvasRegion();
+        return S_OK;
+    }
+
     HRESULT EnsureRenderTarget() {
         if (renderTarget_) {
             return S_OK;
@@ -25622,6 +26212,18 @@ void RefreshUiFeedbackTicker() {
         const UINT width = std::max<LONG>(1, client.right - client.left);
         const UINT height = std::max<LONG>(1, client.bottom - client.top);
 
+        if (!EnvD2dPipelineRequestsLegacy() && SUCCEEDED(EnsureFlipModelSwapChain(width, height))) {
+            return S_OK;
+        }
+
+        SetMainWindowClipChildren(true);
+        if (d2dCanvasHwnd_ && IsWindow(d2dCanvasHwnd_)) {
+            ShowWindow(d2dCanvasHwnd_, SW_HIDE);
+        }
+        usingFlipModelPipeline_ = false;
+        swapChainIsHdr16F_ = false;
+        monitorSdrWhiteScale_ = 1.0f;
+
         const HRESULT hr = d2dFactory_->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(
                 D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -25631,11 +26233,141 @@ void RefreshUiFeedbackTicker() {
                 D2D1_RENDER_TARGET_USAGE_NONE,
                 D2D1_FEATURE_LEVEL_DEFAULT),
             D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(width, height), D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS),
-            &renderTarget_);
-        if (SUCCEEDED(hr)) {
-            renderTarget_->SetDpi(96.0f, 96.0f);
+            &legacyHwndRenderTarget_);
+        if (SUCCEEDED(hr) && legacyHwndRenderTarget_) {
+            legacyHwndRenderTarget_->SetDpi(96.0f, 96.0f);
+            renderTarget_ = legacyHwndRenderTarget_;
+            renderTarget_->AddRef();
         }
         return hr;
+    }
+
+    void ResizeRenderTarget(UINT width, UINT height) {
+        if (!renderTarget_ || width == 0u || height == 0u) return;
+        const UINT safeW = std::max(1u, width);
+        const UINT safeH = std::max(1u, height);
+        if (usingFlipModelPipeline_ && d2dSwapChain_ && d2dDeviceContext_) {
+            const D2D1_SIZE_U current = d2dTargetBitmap_
+                ? d2dTargetBitmap_->GetPixelSize()
+                : D2D1::SizeU(0u, 0u);
+            if (current.width == safeW && current.height == safeH) {
+                SyncD2dCanvasRegion();
+                return;
+            }
+            d2dDeviceContext_->SetTarget(nullptr);
+            SafeRelease(d2dTargetBitmap_);
+            const HRESULT hr = d2dSwapChain_->ResizeBuffers(
+                0u, safeW, safeH, DXGI_FORMAT_UNKNOWN, d2dSwapChainFlags_);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                FAILED(hr) || FAILED(BindSwapChainBackBuffer())) {
+                DiscardDeviceResources(false);
+                PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
+                return;
+            }
+            SafeRelease(metadataHudLayer_);
+            SyncD2dCanvasRegion();
+            return;
+        }
+        if (legacyHwndRenderTarget_) {
+            const D2D1_SIZE_U current = legacyHwndRenderTarget_->GetPixelSize();
+            if (current.width != safeW || current.height != safeH) {
+                legacyHwndRenderTarget_->Resize(D2D1::SizeU(safeW, safeH));
+                SafeRelease(metadataHudLayer_);
+            }
+        }
+    }
+
+    bool IsInteractivePresentation() const noexcept {
+        return zoomAnimating_ || panning_ || compareSession_.Panning() ||
+            windowMoveSizeActive_ || liveWindowResizeActive_ ||
+            rotationVisualActive_ || flipVisualActive_ || normalRectVisualActive_;
+    }
+
+    D2D1_INTERPOLATION_MODE ResolveD2dInterpolation(
+        UINT srcW, UINT srcH, D2D1_RECT_F& destination,
+        bool isProxy, bool isInteractive, bool forceLinear = false) const noexcept {
+        if (forceLinear) return D2D1_INTERPOLATION_MODE_LINEAR;
+        const float destW = destination.right - destination.left;
+        const float destH = destination.bottom - destination.top;
+        if (!isProxy && srcW > 0u && srcH > 0u &&
+            std::fabs(destW - static_cast<float>(srcW)) < 0.5f &&
+            std::fabs(destH - static_cast<float>(srcH)) < 0.5f) {
+            destination.left = std::round(destination.left);
+            destination.top = std::round(destination.top);
+            destination.right = destination.left + static_cast<float>(srcW);
+            destination.bottom = destination.top + static_cast<float>(srcH);
+            return D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        }
+        const float scaleX = srcW > 0u ? destW / static_cast<float>(srcW) : 1.0f;
+        const float scaleY = srcH > 0u ? destH / static_cast<float>(srcH) : 1.0f;
+        const float scale = std::min(scaleX, scaleY);
+        if (!isProxy && (scale >= 3.0f || pixelSharpMode_)) {
+            return D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        }
+        if (!isInteractive && scale < 0.999f) {
+            return D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        }
+        return D2D1_INTERPOLATION_MODE_LINEAR;
+    }
+
+    void DrawBitmapScaled(
+        ID2D1Bitmap* bitmap,
+        const D2D1_RECT_F& destination,
+        float opacity = 1.0f,
+        D2D1_INTERPOLATION_MODE interpolation = D2D1_INTERPOLATION_MODE_LINEAR,
+        const D2D1_RECT_F* sourceRect = nullptr) {
+        if (!renderTarget_ || !bitmap || opacity <= 0.0f) return;
+        if (destination.right <= destination.left || destination.bottom <= destination.top) return;
+
+        if (d2dDeviceContext_ && usingFlipModelPipeline_) {
+            if (swapChainIsHdr16F_ && hdrColorManagementEffect_ && hdrWhiteLevelEffect_) {
+                const D2D1_SIZE_U px = bitmap->GetPixelSize();
+                const D2D1_RECT_F src = sourceRect
+                    ? *sourceRect
+                    : D2D1::RectF(0.0f, 0.0f, static_cast<float>(px.width), static_cast<float>(px.height));
+                const float srcW = src.right - src.left;
+                const float srcH = src.bottom - src.top;
+                if (srcW <= 0.0f || srcH <= 0.0f) return;
+                hdrColorManagementEffect_->SetInput(0u, bitmap);
+                Microsoft::WRL::ComPtr<ID2D1Image> outputImage;
+                hdrWhiteLevelEffect_->GetOutput(&outputImage);
+                if (outputImage) {
+                    D2D1_MATRIX_3X2_F savedTransform{};
+                    d2dDeviceContext_->GetTransform(&savedTransform);
+                    const float sx = (destination.right - destination.left) / srcW;
+                    const float sy = (destination.bottom - destination.top) / srcH;
+                    const D2D1_MATRIX_3X2_F drawTransform =
+                        D2D1::Matrix3x2F::Scale(sx, sy) *
+                        D2D1::Matrix3x2F::Translation(destination.left, destination.top);
+                    d2dDeviceContext_->SetTransform(drawTransform * savedTransform);
+                    const bool pushedLayer = opacity < 0.999f;
+                    if (pushedLayer) {
+                        d2dDeviceContext_->PushLayer(
+                            D2D1::LayerParameters1(
+                                D2D1::InfiniteRect(), nullptr,
+                                D2D1_ANTIALIAS_MODE_ALIASED,
+                                D2D1::IdentityMatrix(), opacity),
+                            nullptr);
+                    }
+                    d2dDeviceContext_->DrawImage(outputImage.Get(), nullptr, &src, interpolation);
+                    if (pushedLayer) {
+                        d2dDeviceContext_->PopLayer();
+                    }
+                    d2dDeviceContext_->SetTransform(savedTransform);
+                }
+                hdrColorManagementEffect_->SetInput(0u, nullptr);
+                return;
+            }
+            d2dDeviceContext_->DrawBitmap(
+                bitmap, &destination, opacity, interpolation, sourceRect, nullptr);
+            return;
+        }
+
+        const D2D1_BITMAP_INTERPOLATION_MODE legacyMode =
+            interpolation == D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        renderTarget_->DrawBitmap(bitmap, destination, opacity, legacyMode, sourceRect);
     }
 
     bool BuildBlackWhitePreviewPixels(
@@ -25830,7 +26562,11 @@ void RefreshUiFeedbackTicker() {
     void InvalidateImageViewportOnly() {
         if (!hwnd_) return;
         const RECT viewport = ImagePresentationInvalidationRect();
-        InvalidateRect(hwnd_, &viewport, FALSE);
+        if (usingFlipModelPipeline_) {
+            RedrawWindow(hwnd_, &viewport, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
+        } else {
+            InvalidateRect(hwnd_, &viewport, FALSE);
+        }
     }
 
     void StopGifAnimation(bool resetFrame = true) {
@@ -26529,7 +27265,7 @@ void RefreshUiFeedbackTicker() {
         const D2dTiledPresentation& presentation,
         const D2D1_RECT_F& destination,
         float opacity,
-        D2D1_BITMAP_INTERPOLATION_MODE interpolation) {
+        D2D1_INTERPOLATION_MODE interpolation) {
         if (!renderTarget_ || !presentation.Valid()) return;
         const float destinationWidth = destination.right - destination.left;
         const float destinationHeight = destination.bottom - destination.top;
@@ -26544,17 +27280,25 @@ void RefreshUiFeedbackTicker() {
                 destination.top + static_cast<float>(tile.y) * scaleY,
                 destination.left + static_cast<float>(tile.x + tile.width) * scaleX,
                 destination.top + static_cast<float>(tile.y + tile.height) * scaleY);
-            renderTarget_->DrawBitmap(
-                resource.bitmap,
-                tileDestination,
-                opacity,
-                interpolation,
-                D2D1::RectF(
-                    static_cast<float>(tile.sourceOffsetX),
-                    static_cast<float>(tile.sourceOffsetY),
-                    static_cast<float>(tile.sourceOffsetX + tile.width),
-                    static_cast<float>(tile.sourceOffsetY + tile.height)));
+            const D2D1_RECT_F tileSource = D2D1::RectF(
+                static_cast<float>(tile.sourceOffsetX),
+                static_cast<float>(tile.sourceOffsetY),
+                static_cast<float>(tile.sourceOffsetX + tile.width),
+                static_cast<float>(tile.sourceOffsetY + tile.height));
+            DrawBitmapScaled(resource.bitmap, tileDestination, opacity, interpolation, &tileSource);
         }
+    }
+
+    void DrawTiledD2dPresentation(
+        const D2dTiledPresentation& presentation,
+        const D2D1_RECT_F& destination,
+        float opacity,
+        D2D1_BITMAP_INTERPOLATION_MODE interpolation) {
+        DrawTiledD2dPresentation(
+            presentation, destination, opacity,
+            interpolation == D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                : D2D1_INTERPOLATION_MODE_LINEAR);
     }
 
     HRESULT CreateBitmapForImage(const DecodedImage& image, ID2D1Bitmap** output,
@@ -27030,11 +27774,14 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F destination = CompareRoleDestination(*image, canvas, role);
             auto* proof = CompareCmykProofBitmap(index);
             if (proof) {
-                renderTarget_->DrawBitmap(proof, destination);
+                DrawBitmapScaled(proof, destination, 1.0f,
+                    IsInteractivePresentation() ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if (compareTiledPresentation_[index].Matches(image.get())) {
-                DrawTiledD2dPresentation(compareTiledPresentation_[index], destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawTiledD2dPresentation(compareTiledPresentation_[index], destination, 1.0f,
+                    IsInteractivePresentation() ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else {
-                renderTarget_->DrawBitmap(bitmap, destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(bitmap, destination, 1.0f,
+                    IsInteractivePresentation() ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
             if (!proof && CompareDrawIntersectsPaint(destination, clip, paintRect))
                 comparePaintedRoles_ |= 1u << index;
@@ -28543,13 +29290,13 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F destination = LerpRect(startRect, large, progress);
         if (tiledCanvas) {
             DrawTiledD2dPresentation(normalTiledPresentation_, destination, progress,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                D2D1_INTERPOLATION_MODE_LINEAR);
             return;
         }
-        renderTarget_->DrawBitmap(transitionBitmap, destination, progress,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            D2D1::RectF(0.0f, 0.0f, static_cast<float>(sourceSize.width),
-                static_cast<float>(sourceSize.height)));
+        const D2D1_RECT_F transitionSrc = D2D1::RectF(
+            0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height));
+        DrawBitmapScaled(transitionBitmap, destination, progress,
+            D2D1_INTERPOLATION_MODE_LINEAR, &transitionSrc);
     }
 
     float MeasureSingleLineTextWidth(const std::wstring& text, IDWriteTextFormat* format = nullptr) const {
@@ -31581,7 +32328,7 @@ void RefreshUiFeedbackTicker() {
             if(ID2D1Bitmap* reference=ThumbnailBitmapForPath(infoPath)){
                 const D2D1_SIZE_U sz=reference->GetPixelSize(); const float aw=std::max(1.0f,imageBox.right-imageBox.left),ah=std::max(1.0f,imageBox.bottom-imageBox.top);
                 const float fit=std::min(aw/std::max<UINT>(1u,sz.width),ah/std::max<UINT>(1u,sz.height)); const float dw=sz.width*fit,dh=sz.height*fit,cx=(imageBox.left+imageBox.right)*0.5f,cy=(imageBox.top+imageBox.bottom)*0.5f;
-                renderTarget_->DrawBitmap(reference,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(reference,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
             const float infoLeft=imageBox.right+UiF(10);
             const float filenameBottom=std::max(card.top+UiF(67),card.bottom-UiF(50));
@@ -32024,10 +32771,10 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F destination = LerpRect(startRect, large, progress);
         const float opacity = progress;
         const D2D1_SIZE_U sourceSize = transitionBitmap->GetPixelSize();
-        renderTarget_->DrawBitmap(transitionBitmap, destination, opacity,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            D2D1::RectF(0.0f, 0.0f, static_cast<float>(sourceSize.width),
-                static_cast<float>(sourceSize.height)));
+        const D2D1_RECT_F transitionSrc = D2D1::RectF(
+            0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height));
+        DrawBitmapScaled(transitionBitmap, destination, opacity,
+            D2D1_INTERPOLATION_MODE_LINEAR, &transitionSrc);
     }
 
     static bool FormatBadgeLabelEquals(const std::wstring& formatLabel, const wchar_t* value) noexcept {
@@ -32602,8 +33349,8 @@ void RefreshUiFeedbackTicker() {
                 const float dh = size.height * scale;
                 const float cx = (imageRect.left + imageRect.right) * 0.5f;
                 const float cy = (imageRect.top + imageRect.bottom) * 0.5f;
-                renderTarget_->DrawBitmap(thumb, D2D1::RectF(cx-dw*0.5f, cy-dh*0.5f, cx+dw*0.5f, cy+dh*0.5f),
-                    progress, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(thumb, D2D1::RectF(cx-dw*0.5f, cy-dh*0.5f, cx+dw*0.5f, cy+dh*0.5f),
+                    progress, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if (ThumbnailPrefetchFailedForCurrentEpoch(path)) {
                 DrawThumbnailLoadFailurePlaceholder(imageRect, progress);
             }
@@ -33478,7 +34225,7 @@ void RefreshUiFeedbackTicker() {
             if(ID2D1Bitmap* reference=ThumbnailBitmapForPath(infoPath)){
                 const D2D1_SIZE_U sz=reference->GetPixelSize(); const float aw=std::max(1.0f,imageBox.right-imageBox.left),ah=std::max(1.0f,imageBox.bottom-imageBox.top);
                 const float fit=std::min(aw/std::max<UINT>(1u,sz.width),ah/std::max<UINT>(1u,sz.height)); const float dw=sz.width*fit,dh=sz.height*fit,cx=(imageBox.left+imageBox.right)*0.5f,cy=(imageBox.top+imageBox.bottom)*0.5f;
-                renderTarget_->DrawBitmap(reference,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(reference,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             }
             const float infoLeft=imageBox.right+UiF(8);
             const float filenameBottom=std::max(card.top+UiF(62),card.bottom-UiF(58));
@@ -33892,7 +34639,7 @@ void RefreshUiFeedbackTicker() {
             if(thumb){
                 const D2D1_SIZE_U size=thumb->GetPixelSize(); const float aw=std::max(1.0f,imageRect.right-imageRect.left),ah=std::max(1.0f,imageRect.bottom-imageRect.top);
                 const float scale=std::min(aw/std::max<UINT>(1u,size.width),ah/std::max<UINT>(1u,size.height)); const float dw=size.width*scale,dh=size.height*scale,cx=(imageRect.left+imageRect.right)*0.5f,cy=(imageRect.top+imageRect.bottom)*0.5f;
-                renderTarget_->DrawBitmap(thumb,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(thumb,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if(ThumbnailPrefetchFailedForCurrentEpoch(path)) DrawThumbnailLoadFailurePlaceholder(imageRect,progress);
             DrawThumbnailCellFormatBadge(imageRect,path,progress);
             DrawThumbnailCardLabel(cell,ThumbnailFilename(path),textBrush);
@@ -34192,15 +34939,13 @@ void RefreshUiFeedbackTicker() {
                     compareEnterVisualActive_) {
                     destination = CompareEnterOriginalDestination(destination);
                 }
-                const float scale = ComparePaneFitScale(pane) * compareSession_.ZoomFactor()[index];
-                D2D1_BITMAP_INTERPOLATION_MODE interpolation = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
-                if (!showDifference && !drawImage->displayProxy && std::fabs(scale - 1.0f) <= 0.001f) {
-                    destination.left = std::round(destination.left);
-                    destination.top = std::round(destination.top);
-                    destination.right = destination.left + static_cast<float>(drawImage->width);
-                    destination.bottom = destination.top + static_cast<float>(drawImage->height);
-                    interpolation = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-                }
+                const D2D1_SIZE_U drawSize = useTiledPresentation
+                    ? D2D1::SizeU(compareTiledPresentation_[index].width, compareTiledPresentation_[index].height)
+                    : drawBitmap->GetPixelSize();
+                const D2D1_INTERPOLATION_MODE interpolation = ResolveD2dInterpolation(
+                    drawSize.width, drawSize.height, destination,
+                    showDifference || drawImage->displayProxy,
+                    IsInteractivePresentation() || compareEnterVisualActive_);
                 // Pane replacement never moves or fades the photo. Directional
                 // browsing feedback is rendered only as the orange metadata band,
                 // matching normal single-image navigation.
@@ -34216,7 +34961,7 @@ void RefreshUiFeedbackTicker() {
                     DrawTiledD2dPresentation(
                         compareTiledPresentation_[index], destination, paneOpacity, interpolation);
                 } else {
-                    renderTarget_->DrawBitmap(drawBitmap, destination, paneOpacity, interpolation);
+                    DrawBitmapScaled(drawBitmap, destination, paneOpacity, interpolation);
                 }
                 if (!showDifference && !proofBitmap && paneOpacity > 0.0f &&
                     (workspaceMode_ == WorkspaceMode::Compare ||
@@ -34364,7 +35109,7 @@ void RefreshUiFeedbackTicker() {
             if (chromaBackgroundMode_ == ChromaBackgroundMode::White) color = D2D1::ColorF(1.0f, 1.0f, 1.0f);
             else if (chromaBackgroundMode_ == ChromaBackgroundMode::Green) color = D2D1::ColorF(0.0f, 1.0f, 0.0f);
             else if (chromaBackgroundMode_ == ChromaBackgroundMode::Red) color = D2D1::ColorF(1.0f, 0.0f, 0.0f);
-            renderTarget_->CreateSolidColorBrush(color, &brush);
+            renderTarget_->CreateSolidColorBrush(MapColorForTarget(color), &brush);
             if (brush) renderTarget_->FillRectangle(destination, brush);
             SafeRelease(brush);
         }
@@ -35147,6 +35892,11 @@ void RefreshUiFeedbackTicker() {
 
     void Paint() {
         fasticc::ScopedPerformanceStage paintTiming(fasticc::PerformanceStage::UiPaint);
+        inPaint_ = true;
+        struct InPaintScope {
+            bool& flag;
+            ~InPaintScope() noexcept { flag = false; }
+        } inPaintScope{inPaint_};
         comparePaintedRoles_ = 0u;
         thumbnailBitmapCreatesThisPaint_ = 0u;
         thumbnailBitmapUploadPaintActive_ = true;
@@ -35156,16 +35906,17 @@ void RefreshUiFeedbackTicker() {
         } thumbnailPaintScope{thumbnailBitmapUploadPaintActive_};
         // Promote the native update region too, before BeginPaint validates it;
         // extending only the D2D clip cannot repair displaced child footprints.
-        if (FullEditorVisible()) InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!usingFlipModelPipeline_ && FullEditorVisible()) InvalidateRect(hwnd_, nullptr, FALSE);
         PAINTSTRUCT paint{};
         BeginPaint(hwnd_, &paint);
         const bool fullPresentationPaint = forceFullPresentationPaint_;
         RECT effectivePaint = paint.rcPaint;
         // Full Editor mixes native moving fields/trackbars/scrollbars with the
-        // retained D2D parent. Child-only GDI updates can discard pixels outside
-        // the current update rectangle. Compose the complete editor parent on
-        // every paint, while Win32 continues to clip its live child HWNDs.
-        if (fullPresentationPaint || FullEditorVisible()) GetClientRect(hwnd_, &effectivePaint);
+        // retained D2D parent. Flip-Model SwapChain discards backbuffers on present,
+        // so compose the complete client in Flip-Model mode too.
+        if (fullPresentationPaint || FullEditorVisible() || usingFlipModelPipeline_) {
+            GetClientRect(hwnd_, &effectivePaint);
+        }
         const bool lightweightLiveResizePaint = windowMoveSizeActive_ && liveWindowResizeActive_;
         if (windowMoveSizeActive_ && !lightweightLiveResizePaint) {
             // Pure title-bar move: client geometry is unchanged, so DWM can carry
@@ -35176,6 +35927,13 @@ void RefreshUiFeedbackTicker() {
 
         HRESULT hr = EnsureRenderTarget();
         if (SUCCEEDED(hr)) {
+            if (usingFlipModelPipeline_) {
+                SyncD2dCanvasRegion();
+                if (d2dFrameLatencyWaitable_ && !lightweightLiveResizePaint &&
+                    IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+                    WaitForSingleObjectEx(d2dFrameLatencyWaitable_, 16u, FALSE);
+                }
+            }
             bool drewCurrentBitmap = false;
             renderTarget_->BeginDraw();
             renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -35283,16 +36041,17 @@ void RefreshUiFeedbackTicker() {
                 const D2D1_SIZE_U sourceSize = useTiledPresentation
                     ? D2D1::SizeU(normalTiledPresentation_.width, normalTiledPresentation_.height)
                     : displayBitmap->GetPixelSize();
-                D2D1_BITMAP_INTERPOLATION_MODE interpolation =
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
-                if (displayBitmap == bitmap_ && !IsChromaMode() && currentImage_ && !currentImage_->displayProxy &&
-                    !fitMode_ && std::fabs(actualZoom_ - 1.0f) <= 0.001f) {
-                    destination.left = std::round(destination.left);
-                    destination.top = std::round(destination.top);
-                    destination.right = destination.left + static_cast<float>(sourceSize.width);
-                    destination.bottom = destination.top + static_cast<float>(sourceSize.height);
-                    interpolation = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
-                }
+                const bool cropCanvasRotated = !editInspectionPresentation && IsCropMode() &&
+                    cropHasSelection_ && std::fabs(cropRotationDegrees_) > 0.001f;
+                const bool isProxyImage = displayBitmap == bitmap_
+                    ? (IsChromaMode() || !currentImage_ || currentImage_->displayProxy)
+                    : true;
+                const bool interactive = IsInteractivePresentation() ||
+                    edgeDropPreview ||
+                    (deleteVisualState_ == DeleteVisualState::ExitAnimating && deleteVisualMotion_.start != 0u);
+                const D2D1_INTERPOLATION_MODE interpolation = ResolveD2dInterpolation(
+                    sourceSize.width, sourceSize.height, destination,
+                    isProxyImage, interactive, cropCanvasRotated);
                 float drawOpacity = 1.0f;
                 if (deleteVisualState_ == DeleteVisualState::ExitAnimating && deleteVisualBitmap_ &&
                     deleteVisualMotion_.start != 0u && displayBitmap == bitmap_ &&
@@ -35313,10 +36072,7 @@ void RefreshUiFeedbackTicker() {
                     ? RotationVisualAngle() : 0.0f;
                 const bool flipAnimating = !IsChromaMode() && !IsCropMode() && !IsSplitMode() &&
                     flipVisualActive_;
-                const bool cropCanvasRotated = !editInspectionPresentation && IsCropMode() &&
-                    cropHasSelection_ && std::fabs(cropRotationDegrees_) > 0.001f;
                 if (cropCanvasRotated) {
-                    interpolation = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
                     const D2D1_RECT_F cropScreen = CropRectToScreen();
                     const D2D1_POINT_2F cropCenter = D2D1::Point2F(
                         (cropScreen.left + cropScreen.right) * 0.5f,
@@ -35347,8 +36103,11 @@ void RefreshUiFeedbackTicker() {
                     drewCurrentBitmap = displayBitmap == bitmap_ && drawOpacity > 0.0f;
                     if (useTiledPresentation) DrawTiledD2dPresentation(
                         normalTiledPresentation_, destination, drawOpacity, interpolation);
-                    else renderTarget_->DrawBitmap(displayBitmap, destination, drawOpacity, interpolation,
-                        D2D1::RectF(0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height)));
+                    else {
+                        const D2D1_RECT_F srcRect = D2D1::RectF(
+                            0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height));
+                        DrawBitmapScaled(displayBitmap, destination, drawOpacity, interpolation, &srcRect);
+                    }
                 };
                 if (drawRegion) {
                     const float sx = (destination.right - destination.left) / original->width;
@@ -35368,7 +36127,7 @@ void RefreshUiFeedbackTicker() {
                         drawBase();
                         renderTarget_->PopAxisAlignedClip();
                     }
-                    renderTarget_->DrawBitmap(editRegionBitmap_, region, drawOpacity, interpolation);
+                    DrawBitmapScaled(editRegionBitmap_, region, drawOpacity, interpolation);
                 } else drawBase();
                 if (cropCanvasRotated || std::fabs(rotationAngle) > 0.01f || flipAnimating) {
                     renderTarget_->SetTransform(previousTransform);
@@ -35389,7 +36148,7 @@ void RefreshUiFeedbackTicker() {
                     const float cx = static_cast<float>(canvas.left + canvas.right) * 0.5f;
                     const float cy = static_cast<float>(canvas.top + canvas.bottom) * 0.5f;
                     const D2D1_RECT_F destination = D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f);
-                    renderTarget_->DrawBitmap(thumb, destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    DrawBitmapScaled(thumb, destination, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 }
             }
             DrawDeleteFeedbackOverlay();
@@ -35443,6 +36202,16 @@ void RefreshUiFeedbackTicker() {
                     L" source=" + displayedSourceIdentityPath_);
             }
             hr = renderTarget_->EndDraw();
+            if (SUCCEEDED(hr) && usingFlipModelPipeline_ && d2dSwapChain_) {
+                EnsureD2dCanvasBottomZOrder();
+                DXGI_PRESENT_PARAMETERS presentParams{};
+                hr = d2dSwapChain_->Present1(lightweightLiveResizePaint ? 0u : 1u, 0u, &presentParams);
+                if (hr == DXGI_STATUS_OCCLUDED) {
+                    hr = S_OK;
+                } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                    hr = D2DERR_RECREATE_TARGET;
+                }
+            }
             if (SUCCEEDED(hr) && comparePaintedRoles_ && fasticc::VerboseDiagnosticsEnabled()) {
                 for (std::size_t index = 0; index < compareSession_.PaneImage().size(); ++index) {
                     if (!(comparePaintedRoles_ & (1u << index))) continue;
@@ -35639,34 +36408,10 @@ void RefreshUiFeedbackTicker() {
                     PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
             }
             if (hr == D2DERR_RECREATE_TARGET) {
-                if (compressionPreviewUpload_) FailCompressionPreviewUpload();
-                cmykProofBitmap_.Reset();
-                pdfNeighborTextures_ = {};
-                for (auto& item : runningImagePanelWindows_) item.previewBitmap.reset();
                 StopTemporaryGroupAnimation();
                 StopTemporaryGroupGapAnimation();
                 ResetTemporaryGroupPointerState(false);
-                ClearDeleteVisualStateResources();
-                ReleaseCurrentImagePresentation();
-                for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) ReleaseComparePanePresentation(paneIndex);
-                for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
-                SafeRelease(editDifferenceBitmap_);
-                SafeRelease(editOriginalInspectBitmap_);
-                SafeRelease(chromaPreviewBitmap_);
-                SafeRelease(splitLensBitmap_);
-                SafeRelease(toolbarAnimationBitmap_);
-                SafeRelease(toolbarLiveResizeSnapshot_);
-                SafeRelease(toolbarLayer_);
-                SafeRelease(metadataHudLayer_);
-                SafeRelease(chromaCheckerBrush_);
-                SafeRelease(chromaCheckerBitmap_);
-                SafeRelease(processingLogoGradientBrush_);
-                ClearThumbnailBitmaps();
-                for (ID2D1Bitmap* thumbnailBitmap : pdfRuntime_.TakeThumbnailBitmaps()) SafeRelease(thumbnailBitmap);
-                CancelPendingForegroundPresentation();
-                ClearGpuFrameCache();
-                ClearCachedSolidBrushes();
-                SafeRelease(renderTarget_);
+                DiscardDeviceResources(false);
                 PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
             }
         }
@@ -35974,17 +36719,17 @@ void RefreshUiFeedbackTicker() {
                 renderTarget_->PushLayer(
                     D2D1::LayerParameters(panel, roundedGeometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
                     toolbarLayer_);
-                renderTarget_->DrawBitmap(snapshot, panel, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(snapshot, panel, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 renderTarget_->PopLayer();
             } else {
                 renderTarget_->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                renderTarget_->DrawBitmap(snapshot, panel, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawBitmapScaled(snapshot, panel, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
                 renderTarget_->PopAxisAlignedClip();
             }
             SafeRelease(roundedGeometry);
         } else {
             renderTarget_->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            renderTarget_->DrawBitmap(snapshot, panel, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            DrawBitmapScaled(snapshot, panel, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
             renderTarget_->PopAxisAlignedClip();
         }
     }
@@ -36598,12 +37343,12 @@ void RefreshUiFeedbackTicker() {
         if (processingLogoGradientBrush_) return true;
         if (!renderTarget_) return false;
         const D2D1_GRADIENT_STOP stops[] = {
-            {0.0f, D2D1::ColorF(1.0f, 0.94f, 0.58f, 1.0f)},
-            {1.0f, D2D1::ColorF(1.0f, 0.38f, 0.02f, 1.0f)},
+            {0.0f, MapColorForTarget(D2D1::ColorF(1.0f, 0.94f, 0.58f, 1.0f))},
+            {1.0f, MapColorForTarget(D2D1::ColorF(1.0f, 0.38f, 0.02f, 1.0f))},
         };
         ID2D1GradientStopCollection* collection = nullptr;
         HRESULT hr = renderTarget_->CreateGradientStopCollection(
-            stops, ARRAYSIZE(stops), D2D1_GAMMA_2_2,
+            stops, ARRAYSIZE(stops), swapChainIsHdr16F_ ? D2D1_GAMMA_1_0 : D2D1_GAMMA_2_2,
             D2D1_EXTEND_MODE_CLAMP, &collection);
         if (SUCCEEDED(hr) && collection) {
             hr = renderTarget_->CreateLinearGradientBrush(
@@ -41529,6 +42274,15 @@ void RefreshUiFeedbackTicker() {
         FileIdentityRecord candidateIdentity = (knownIdentity && knownIdentity->valid)
             ? *knownIdentity : CachedFolderIdentity(displayedPath);
 
+        if (usingFlipModelPipeline_ && !swapChainIsHdr16F_ && EnvD2dHdrMode() != 0 &&
+            !hdr16FLatchedOnMonitor_ &&
+            (image->usedEmbeddedIcc || CurrentSourcePrefersWideGamutOrHdr()) &&
+            HostMonitorUsesAdvancedColorD2d(hwnd_)) {
+            hdr16FLatchedOnMonitor_ = true;
+            DiscardDeviceResources(false);
+            EnsureRenderTarget();
+        }
+
         // Keep the already-presented image/bitmap logically paired until a complete
         // replacement bitmap exists. Navigation changes currentIndex_ before decode
         // completes, so mutating currentImage_ first can otherwise create a false
@@ -44603,8 +45357,10 @@ void RefreshUiFeedbackTicker() {
             if (!thumbnail && item.pageIndex == pdfRuntime_.PageIndex() && bitmap_) thumbnail = bitmap_;
             if (thumbnail) {
                 const auto size = thumbnail->GetPixelSize();
-                renderTarget_->DrawBitmap(thumbnail, preview, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    D2D1::RectF(0, 0, static_cast<float>(size.width), static_cast<float>(size.height)));
+                const D2D1_RECT_F srcRect = D2D1::RectF(
+                    0.0f, 0.0f, static_cast<float>(size.width), static_cast<float>(size.height));
+                DrawBitmapScaled(thumbnail, preview, opacity,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &srcRect);
             }
             const bool selected = item.pageIndex < pdfRuntime_.PageSelection().size() && pdfRuntime_.PageSelection()[item.pageIndex];
             if (selected && selectedBrush) renderTarget_->DrawRectangle(preview, selectedBrush, UiF(3.0f));
@@ -51140,8 +51896,8 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* panel = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.88f));
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.64f, 0.08f, 0.92f));
         ID2D1SolidColorBrush* swatch = nullptr;
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(
-            reading.red / 255.0f, reading.green / 255.0f, reading.blue / 255.0f, 1.0f), &swatch);
+        renderTarget_->CreateSolidColorBrush(MapColorForTarget(D2D1::ColorF(
+            reading.red / 255.0f, reading.green / 255.0f, reading.blue / 255.0f, 1.0f)), &swatch);
         ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.96f));
         const auto rounded = D2D1::RoundedRect(box, UiF(compact ? 6.0f : 8.0f), UiF(compact ? 6.0f : 8.0f));
         if (panel) renderTarget_->FillRoundedRectangle(rounded, panel);
@@ -69355,6 +70111,7 @@ void RefreshUiFeedbackTicker() {
         RECT imageRect{};
         if (EmbeddedEditorImageRect(imageRect))
             qiewer::aiedit::SetHostImageRect(aiElementEditWindow_, imageRect);
+        if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
     }
 
     void EnterAiElementEdit() {
@@ -69547,6 +70304,7 @@ void RefreshUiFeedbackTicker() {
         RECT imageRect{};
         if (EmbeddedEditorImageRect(imageRect))
             qiewer::psdedit::SetHostImageRect(psdQuickEditWindow_, imageRect);
+        if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
     }
 
     void PreparePsdEditorEntryPreview(
@@ -70048,6 +70806,19 @@ void RefreshUiFeedbackTicker() {
         }
 
         currentMonitor_ = monitor;
+        if (usingFlipModelPipeline_) {
+            const bool monitorHdr = HostMonitorUsesAdvancedColorD2d(hwnd_);
+            const float whiteScale = monitorHdr ? QueryMonitorSdrWhiteScaleD2d(hwnd_) : 1.0f;
+            if (!monitorHdr) hdr16FLatchedOnMonitor_ = false;
+            if (monitorHdr != swapChainIsHdr16F_ && (swapChainIsHdr16F_ || CurrentSwapChainShouldUseHdr16F())) {
+                DiscardDeviceResources(false);
+                PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
+            } else if (swapChainIsHdr16F_ && std::fabs(whiteScale - monitorSdrWhiteScale_) > 0.01f) {
+                monitorSdrWhiteScale_ = whiteScale;
+                UpdateHdrWhiteLevelMatrix();
+                ClearCachedSolidBrushes();
+            }
+        }
         const bool restartForegroundLoad = imageLoad_.IsForegroundActive();
         const std::optional<ImageLoadSource> restartClipboardSource =
             clipboardPasteBusy_ ? normalClipboardPendingSource_ : std::optional<ImageLoadSource>{};
@@ -74608,7 +75379,7 @@ private:
     HWND hwnd_ = nullptr;
 
     IWICImagingFactory* wicFactory_ = nullptr;
-    ID2D1Factory* d2dFactory_ = nullptr;
+    ID2D1Factory1* d2dFactory_ = nullptr;
     ID2D1GeometryGroup* processingLogoGeometry_ = nullptr;
     ID2D1LinearGradientBrush* processingLogoGradientBrush_ = nullptr;
     ID2D1Layer* metadataHudLayer_ = nullptr;
@@ -74627,7 +75398,29 @@ private:
     IDWriteTextFormat* editorInspectorTitleFormat_ = nullptr;
     IDWriteTextFormat* editorInspectorHintFormat_ = nullptr;
     IDWriteTextFormat* imageInfoTextFormat_ = nullptr;
-    ID2D1HwndRenderTarget* renderTarget_ = nullptr;
+    ID2D1RenderTarget* renderTarget_ = nullptr;
+    HWND d2dCanvasHwnd_ = nullptr;
+    std::vector<RECT> lastD2dCanvasCutouts_;
+    SIZE lastD2dCanvasSize_{};
+    ID3D11Device* d3dDevice_ = nullptr;
+    ID3D11DeviceContext* d3dContext_ = nullptr;
+    ID2D1Device* d2dDevice_ = nullptr;
+    ID2D1DeviceContext* d2dDeviceContext_ = nullptr;
+    IDXGISwapChain1* d2dSwapChain_ = nullptr;
+    ID2D1Bitmap1* d2dTargetBitmap_ = nullptr;
+    HANDLE d2dFrameLatencyWaitable_ = nullptr;
+    UINT d2dSwapChainFlags_ = 0u;
+    ID2D1HwndRenderTarget* legacyHwndRenderTarget_ = nullptr;
+    ID2D1ColorContext* hdrSrgbSourceContext_ = nullptr;
+    ID2D1ColorContext* hdrScRgbDestContext_ = nullptr;
+    ID2D1Effect* hdrColorManagementEffect_ = nullptr;
+    ID2D1Effect* hdrWhiteLevelEffect_ = nullptr;
+    bool usingFlipModelPipeline_ = false;
+    bool swapChainIsHdr16F_ = false;
+    bool hdr16FLatchedOnMonitor_ = false;
+    bool inPaint_ = false;
+    bool pixelSharpMode_ = false;
+    float monitorSdrWhiteScale_ = 1.0f;
     static constexpr std::size_t kMaxSolidBrushCacheEntries = 256u;
     static constexpr std::size_t kSolidBrushHashCapacity = 512u;
     struct SolidBrushSlot {
