@@ -10,7 +10,11 @@ for token in ('enum class DeleteVisualState', 'AcceptedPulse', 'AwaitingDeleteRe
     assert token in m, token
 assert 'deleteVisualActive_' not in m
 assert 'void ClearDeleteVisualStateResources() noexcept' in m
-assert m.count('ClearDeleteVisualStateResources();') >= 3
+reset_block = m[m.index('void ResetDeleteVisualState()'):m.index('void BeginDeleteAcceptedPulse(')]
+assert 'ClearDeleteVisualStateResources();' in reset_block
+discard_block = m[m.index('void DiscardDeviceResources(bool forTeardown)'):m.index('HRESULT EnsureFlipModelSwapChain(')]
+assert 'ClearDeleteVisualStateResources();' in discard_block
+assert 'DiscardDeviceResources(true);' in m and m.count('DiscardDeviceResources(false);') >= 2
 f=m[m.index('bool DeletePhotoAsset('):m.index('void HandleDeletePhotoReady(')]
 assert f.index('ShowCenteredMessageBox') < f.index('BeginDeleteAcceptedPulse(displayPath);')
 assert f.index('auxiliaryThreads_.emplace_back') < f.index('BeginDeleteAcceptedPulse(displayPath);')
