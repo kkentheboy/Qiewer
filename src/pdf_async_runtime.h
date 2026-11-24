@@ -14,6 +14,7 @@ enum class PdfAsyncKind : std::uint8_t {
     FolderPreview = 0,
     OpenDocument,
     PagePreview,
+    PageRegion,
     ThumbnailBatch,
     PhotoshopSend,
     TextSearch,

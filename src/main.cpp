@@ -298,6 +298,7 @@ constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
 constexpr UINT_PTR kExplorerOrderNavigationGraceTimerId = 141;
+constexpr UINT_PTR kPdfRegionSettleTimerId = 142;
 constexpr UINT kExplorerOrderNavigationGraceMs = 150u;
 // Local ViewerApp transport maintenance only. This timer drains the existing
 // owner mailboxes (including PDF pages) while requests are active; it is not a
@@ -2039,6 +2040,11 @@ struct PdfAsyncResult {
     std::uint32_t pageIndex = 0u;
     std::uint32_t previewEdge = 0u;
     bool preserveView = false;
+    fasticc::PdfPageRegionSpec regionSpec{};
+    float normLeft = 0.0f;
+    float normTop = 0.0f;
+    float normRight = 0.0f;
+    float normBottom = 0.0f;
     fasticc::PdfDocumentDescriptor document;
     std::shared_ptr<fasticc::PdfDocumentSession> session;
     std::shared_ptr<DecodedImage> image;
@@ -11483,6 +11489,11 @@ private:
                 if (wParam == kZoomDetailDebounceTimerId) {
                     KillTimer(hwnd_, kZoomDetailDebounceTimerId);
                     RequestZoomDetailForTarget(debouncedZoomDetailTarget_);
+                    return 0;
+                }
+                if (wParam == kPdfRegionSettleTimerId) {
+                    KillTimer(hwnd_, kPdfRegionSettleTimerId);
+                    MaybeRequestPdfHighZoomRegion();
                     return 0;
                 }
                 if (wParam == kCompareTransferLeaseTimerId) {
@@ -27079,6 +27090,7 @@ void RefreshUiFeedbackTicker() {
         currentBitmapPayload_.reset();
         normalTiledPresentation_.Reset();
         SafeRelease(bitmap_);
+        ResetPdfRegionPresentation();
     }
 
     void ReleaseComparePanePresentation(std::size_t index) noexcept {
@@ -36133,7 +36145,13 @@ void RefreshUiFeedbackTicker() {
                         renderTarget_->PopAxisAlignedClip();
                     }
                     DrawBitmapScaled(editRegionBitmap_, region, drawOpacity, interpolation);
-                } else drawBase();
+                } else {
+                    drawBase();
+                    if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                        displayBitmap == bitmap_ && !editInspectionPresentation && !cropCanvasRotated) {
+                        DrawPdfRegionOverlay(destination);
+                    }
+                }
                 if (cropCanvasRotated || std::fabs(rotationAngle) > 0.01f || flipAnimating) {
                     renderTarget_->SetTransform(previousTransform);
                 }
@@ -44828,6 +44846,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelPdfAsyncOperations() {
+        ClearPdfRegionTile(true);
         pdfRuntime_.Async().CancelAll();
     }
 
@@ -45578,6 +45597,7 @@ void RefreshUiFeedbackTicker() {
             ExitPdfPageSelectionImmediate();
         }
         ClearPdfThumbnailCache();
+        ClearPdfRegionTile(true);
         pdfNeighborTextures_ = {};
         const auto identity = CachedFolderIdentity(pdfRuntime_.Document().path);
         // Retain only the identity bound to the actual opened page pixels.
@@ -46025,6 +46045,7 @@ void RefreshUiFeedbackTicker() {
             ocrOverlay_.FocusDocumentPage(pdfRuntime_.PageIndex(), false);
         }
         QueuePdfNavigationPrefetch(!preserveView && previewEdge ? previewEdge : PdfNavigationPreviewEdge());
+        if (preserveView) SchedulePdfRegionSettleCheck(40u);
         UpdateTitle(); UpdateToolbarState(); InvalidateImageViewport();
     }
 
@@ -46033,6 +46054,201 @@ void RefreshUiFeedbackTicker() {
         if (pdfRuntime_.QueuedPageRequest()) return pdfRuntime_.QueuedPageRequest()->pageIndex;
         if (pdfRuntime_.PendingPageIndex()) return *pdfRuntime_.PendingPageIndex();
         return pdfRuntime_.PageIndex();
+    }
+
+    void ClearPdfRegionTile(bool cancelInFlight = true) noexcept {
+        pdfRegionTile_ = {};
+        if (hwnd_) KillTimer(hwnd_, kPdfRegionSettleTimerId);
+        if (cancelInFlight) {
+            if (pdfRegionCancel_) pdfRegionCancel_->store(true, std::memory_order_relaxed);
+            pdfRegionCancel_.reset();
+            ++pdfRegionRequestGeneration_;
+            pdfRuntime_.Async().Cancel(fasticc::PdfAsyncKind::PageRegion);
+        }
+    }
+
+    void SchedulePdfRegionSettleCheck(UINT delayMs = 90u) noexcept {
+        if (!hwnd_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
+            pdfRuntime_.Spread() || pdfRuntime_.Fit()) {
+            return;
+        }
+        KillTimer(hwnd_, kPdfRegionSettleTimerId);
+        SetTimer(hwnd_, kPdfRegionSettleTimerId, delayMs, nullptr);
+    }
+
+    void DrawPdfRegionOverlay(const D2D1_RECT_F& pageRect) {
+        if (!renderTarget_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
+            pdfRuntime_.Spread() || pdfRuntime_.Fit()) {
+            return;
+        }
+        if (!pdfRegionTile_.bitmap ||
+            pdfRegionTile_.documentGeneration != pdfRuntime_.Generation() ||
+            pdfRegionTile_.pageIndex != pdfRuntime_.PageIndex()) {
+            return;
+        }
+        const float pageW = pageRect.right - pageRect.left;
+        const float pageH = pageRect.bottom - pageRect.top;
+        if (!(pageW > 1.0f && pageH > 1.0f)) return;
+        if (std::max(pageW, pageH) <= 4096.0f) return;
+        D2D1_RECT_F tileDest = D2D1::RectF(
+            pageRect.left + pdfRegionTile_.normLeft * pageW,
+            pageRect.top + pdfRegionTile_.normTop * pageH,
+            pageRect.left + pdfRegionTile_.normRight * pageW,
+            pageRect.top + pdfRegionTile_.normBottom * pageH);
+        if (!(tileDest.right > tileDest.left && tileDest.bottom > tileDest.top)) return;
+        const D2D1_SIZE_U tileSize = pdfRegionTile_.bitmap->GetPixelSize();
+        if (tileSize.width == 0u || tileSize.height == 0u) return;
+        const D2D1_INTERPOLATION_MODE interp = ResolveD2dInterpolation(
+            tileSize.width, tileSize.height, tileDest, false,
+            IsInteractivePresentation() || pdfRuntime_.ZoomScrubbing());
+        renderTarget_->PushAxisAlignedClip(pageRect, D2D1_ANTIALIAS_MODE_ALIASED);
+        DrawBitmapScaled(pdfRegionTile_.bitmap.Get(), tileDest, 1.0f, interp);
+        renderTarget_->PopAxisAlignedClip();
+    }
+
+    void MaybeRequestPdfHighZoomRegion() {
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
+            pdfRuntime_.Spread() || pdfRuntime_.Fit() || pdfRuntime_.PageBusy() ||
+            !currentImage_ || !bitmap_ || !pdfRuntime_.Session() ||
+            zoomAnimating_ || panning_ || pdfRuntime_.ZoomScrubbing()) {
+            return;
+        }
+        const D2D1_RECT_F destination = DestinationRect();
+        const float pageW = destination.right - destination.left;
+        const float pageH = destination.bottom - destination.top;
+        const float displayedEdge = std::max(pageW, pageH);
+        if (displayedEdge <= 4096.0f || !(pageW > 1.0f && pageH > 1.0f)) {
+            if (pdfRegionTile_.bitmap || pdfRegionCancel_) ClearPdfRegionTile(true);
+            return;
+        }
+        const RECT canvasRect = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+        const float visLeft = std::max(destination.left, static_cast<float>(canvasRect.left));
+        const float visTop = std::max(destination.top, static_cast<float>(canvasRect.top));
+        const float visRight = std::min(destination.right, static_cast<float>(canvasRect.right));
+        const float visBottom = std::min(destination.bottom, static_cast<float>(canvasRect.bottom));
+        if (!(visRight > visLeft && visBottom > visTop)) return;
+
+        const std::uint32_t pageIndex = pdfRuntime_.PageIndex();
+        const std::uint64_t generation = pdfRuntime_.Generation();
+        const float vNormL = std::clamp((visLeft - destination.left) / pageW, 0.0f, 1.0f);
+        const float vNormT = std::clamp((visTop - destination.top) / pageH, 0.0f, 1.0f);
+        const float vNormR = std::clamp((visRight - destination.left) / pageW, 0.0f, 1.0f);
+        const float vNormB = std::clamp((visBottom - destination.top) / pageH, 0.0f, 1.0f);
+
+        if (pdfRegionTile_.bitmap &&
+            pdfRegionTile_.documentGeneration == generation &&
+            pdfRegionTile_.pageIndex == pageIndex &&
+            pdfRegionTile_.image &&
+            pdfRegionTile_.normLeft <= vNormL + 0.0005f &&
+            pdfRegionTile_.normTop <= vNormT + 0.0005f &&
+            pdfRegionTile_.normRight >= vNormR - 0.0005f &&
+            pdfRegionTile_.normBottom >= vNormB - 0.0005f) {
+            const float tileNormW = std::max(1e-6f, pdfRegionTile_.normRight - pdfRegionTile_.normLeft);
+            const float tileNormH = std::max(1e-6f, pdfRegionTile_.normBottom - pdfRegionTile_.normTop);
+            const float tilePxPerPageX = static_cast<float>(pdfRegionTile_.image->width) / tileNormW;
+            const float tilePxPerPageY = static_cast<float>(pdfRegionTile_.image->height) / tileNormH;
+            if (tilePxPerPageX >= pageW * 0.85f && tilePxPerPageY >= pageH * 0.85f) {
+                return;
+            }
+        }
+
+        const float canvasW = static_cast<float>(std::max<LONG>(1, canvasRect.right - canvasRect.left));
+        const float canvasH = static_cast<float>(std::max<LONG>(1, canvasRect.bottom - canvasRect.top));
+        const float overscanPxX = std::max(canvasW * 0.15f, 32.0f);
+        const float overscanPxY = std::max(canvasH * 0.15f, 32.0f);
+        const float reqLeft = std::max(destination.left, visLeft - overscanPxX);
+        const float reqTop = std::max(destination.top, visTop - overscanPxY);
+        const float reqRight = std::min(destination.right, visRight + overscanPxX);
+        const float reqBottom = std::min(destination.bottom, visBottom + overscanPxY);
+        if (!(reqRight > reqLeft && reqBottom > reqTop)) return;
+
+        const float normLeft = std::clamp((reqLeft - destination.left) / pageW, 0.0f, 1.0f);
+        const float normTop = std::clamp((reqTop - destination.top) / pageH, 0.0f, 1.0f);
+        const float normRight = std::clamp((reqRight - destination.left) / pageW, 0.0f, 1.0f);
+        const float normBottom = std::clamp((reqBottom - destination.top) / pageH, 0.0f, 1.0f);
+        if (!(normRight - normLeft > 0.0001f && normBottom - normTop > 0.0001f)) return;
+
+        double targetW = std::max(64.0, std::ceil((reqRight - reqLeft) * 1.05));
+        double targetH = std::max(64.0, std::ceil((reqBottom - reqTop) * 1.05));
+        const double longest = std::max(targetW, targetH);
+        if (longest > 4096.0) {
+            const double scale = 4096.0 / longest;
+            targetW = std::max(1.0, std::floor(targetW * scale));
+            targetH = std::max(1.0, std::floor(targetH * scale));
+        }
+        const std::uint32_t outW = static_cast<std::uint32_t>(std::clamp(targetW, 1.0, 4096.0));
+        const std::uint32_t outH = static_cast<std::uint32_t>(std::clamp(targetH, 1.0, 4096.0));
+        if (!ArmOwnerCompletionTimer()) return;
+
+        if (pdfRegionCancel_) pdfRegionCancel_->store(true, std::memory_order_relaxed);
+        pdfRegionCancel_ = std::make_shared<std::atomic<bool>>(false);
+        const auto cancel = pdfRegionCancel_;
+        const std::uint64_t opGen = ++pdfRegionRequestGeneration_;
+        const auto session = pdfRuntime_.Session();
+        const auto openedIdentity = pdfRuntime_.DocumentIdentity();
+        const std::wstring path = pdfRuntime_.Document().path;
+        fasticc::PdfPageDescriptor pageDesc{};
+        if (pageIndex < pdfRuntime_.Document().pages.size()) {
+            pageDesc = pdfRuntime_.Document().pages[pageIndex];
+        }
+        const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
+            fasticc::PdfAsyncKind::PageRegion, path, opGen);
+        ReapAuxiliaryThreads();
+        try {
+            auxiliaryThreads_.emplace_back([this, generation, opGen, ticket, path, pageIndex,
+                    normLeft, normTop, normRight, normBottom, outW, outH, pageDesc,
+                    session, cancel, openedIdentity]() mutable {
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    auto result = std::make_unique<PdfAsyncResult>();
+                    result->kind = fasticc::PdfAsyncKind::PageRegion;
+                    result->generation = generation;
+                    result->ticket = ticket;
+                    result->operationGeneration = opGen;
+                    result->path = path;
+                    result->pageIndex = pageIndex;
+                    result->normLeft = normLeft;
+                    result->normTop = normTop;
+                    result->normRight = normRight;
+                    result->normBottom = normBottom;
+                    const auto identityBefore = QueryFileIdentity(
+                        path, fasticc::FileIdentityQuerySite::DecodeBefore);
+                    if (!identityBefore.valid ||
+                        (openedIdentity.valid && !SameFileIdentity(identityBefore, openedIdentity))) {
+                        return;
+                    }
+                    fasticc::PdfPageDescriptor desc = pageDesc;
+                    if (!desc.Valid() && session) {
+                        std::wstring err;
+                        session->PageDescriptor(pageIndex, desc, err, cancel.get(), true);
+                    }
+                    if (desc.Valid()) {
+                        result->regionSpec = fasticc::PdfPageRegionSpec{
+                            normLeft * desc.widthDip,
+                            normTop * desc.heightDip,
+                            (normRight - normLeft) * desc.widthDip,
+                            (normBottom - normTop) * desc.heightDip,
+                            outW,
+                            outH};
+                        if (session && result->regionSpec.Valid()) {
+                            session->RenderPreviewRegion(
+                                pageIndex, result->regionSpec, result->image, result->error, cancel.get(), true);
+                        }
+                    }
+                    const auto identityAfter = QueryFileIdentity(
+                        path, fasticc::FileIdentityQuerySite::DecodeAfter);
+                    if (!SameFileIdentity(identityBefore, identityAfter)) {
+                        return;
+                    }
+                    result->identity = identityAfter;
+                    if (cancel && cancel->load(std::memory_order_relaxed)) return;
+                    if (result->image && pdfRuntime_.Async().CanCommit(fasticc::PdfAsyncKind::PageRegion, ticket)) {
+                        PublishPdfOwnerResult(std::move(result));
+                    }
+                } catch (...) {}
+            });
+        } catch (...) {}
     }
 
     void MaybeUpgradePdfPreviewForZoom() {
@@ -46045,6 +46261,11 @@ void RefreshUiFeedbackTicker() {
             std::ceil(displayedEdge * 1.15f), 2200.0f, 4096.0f));
         if (wanted > pdfRuntime_.DisplayedPreviewEdge() + pdfRuntime_.DisplayedPreviewEdge() / 4u) {
             RequestPdfPage(pdfRuntime_.PageIndex(), wanted, true);
+        }
+        if (displayedEdge > 4096.0f) {
+            MaybeRequestPdfHighZoomRegion();
+        } else if (pdfRegionTile_.bitmap || pdfRegionCancel_) {
+            ClearPdfRegionTile(true);
         }
     }
 
@@ -46968,6 +47189,41 @@ void RefreshUiFeedbackTicker() {
                 }
                 UpdateToolbarState();
                 InvalidateImageViewport();
+                return;
+            }
+            case fasticc::PdfAsyncKind::PageRegion: {
+                if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() ||
+                    pdfRuntime_.Spread() || pdfRuntime_.Fit() ||
+                    result->generation != pdfRuntime_.Generation() ||
+                    result->operationGeneration != pdfRegionRequestGeneration_ ||
+                    result->pageIndex != pdfRuntime_.PageIndex() ||
+                    result->cancelled || !result->image) {
+                    return;
+                }
+                const auto currentSnapshot = CachedFolderIdentity(result->path);
+                const auto openedIdentity = pdfRuntime_.DocumentIdentity();
+                if ((result->identity.valid && openedIdentity.valid &&
+                        !SameFileIdentity(result->identity, openedIdentity)) ||
+                    (currentSnapshot.valid && openedIdentity.valid &&
+                        !SameFileIdentity(currentSnapshot, openedIdentity))) {
+                    return;
+                }
+                EnsureRenderTarget();
+                ID2D1Bitmap* tileBitmap = nullptr;
+                if (SUCCEEDED(CreateBitmapForImage(*result->image, &tileBitmap)) && tileBitmap) {
+                    pdfRegionTile_ = {};
+                    pdfRegionTile_.documentGeneration = result->generation;
+                    pdfRegionTile_.pageIndex = result->pageIndex;
+                    pdfRegionTile_.normLeft = result->normLeft;
+                    pdfRegionTile_.normTop = result->normTop;
+                    pdfRegionTile_.normRight = result->normRight;
+                    pdfRegionTile_.normBottom = result->normBottom;
+                    pdfRegionTile_.image = std::move(result->image);
+                    pdfRegionTile_.bitmap.Attach(tileBitmap);
+                    InvalidateImageViewport();
+                } else {
+                    SafeRelease(tileBitmap);
+                }
                 return;
             }
             case fasticc::PdfAsyncKind::PrefetchPage:
@@ -52431,6 +52687,9 @@ void RefreshUiFeedbackTicker() {
                 FinishOverscrollDirectGesture();
                 InvalidateImageViewport();
                 ResumeSpeculativePrefetchAfterViewportInteraction();
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && !pdfRuntime_.Fit()) {
+                    SchedulePdfRegionSettleCheck();
+                }
                 return true;
             }
             default:
@@ -54104,6 +54363,7 @@ void RefreshUiFeedbackTicker() {
         fitMode_ = true;
         actualZoom_ = zoomTarget_ = 1.0f;
         panX_ = panY_ = 0.0f;
+        ClearPdfRegionTile(true);
         pdfNeighborTextures_ = {};
         ResetOverscrollRuntime(false);
     }
@@ -75633,6 +75893,19 @@ private:
         Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
     };
     std::array<PdfNeighborTexture, 2> pdfNeighborTextures_{};
+    struct PdfRegionTileState {
+        std::uint64_t documentGeneration = 0u;
+        std::uint32_t pageIndex = 0u;
+        float normLeft = 0.0f;
+        float normTop = 0.0f;
+        float normRight = 0.0f;
+        float normBottom = 0.0f;
+        std::shared_ptr<DecodedImage> image;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    } pdfRegionTile_{};
+    std::uint64_t pdfRegionRequestGeneration_ = 0u;
+    std::shared_ptr<std::atomic<bool>> pdfRegionCancel_;
+    void ResetPdfRegionPresentation() noexcept { pdfRegionTile_ = {}; }
     HWND pdfSearchButton_ = nullptr;
     HWND pdfOcrButton_ = nullptr;
     HWND pdfExportButton_ = nullptr;

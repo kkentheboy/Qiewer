@@ -25,6 +25,8 @@ public:
     bool PageDescriptor(std::uint32_t, PdfPageDescriptor&, std::wstring&, const std::atomic<bool>* = nullptr, bool = false);
     bool RenderPreview(std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, bool = false);
     bool RenderPreview(std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const std::atomic<bool>* = nullptr, bool = false);
+    bool RenderPreviewRegion(std::uint32_t, const PdfPageRegionSpec&, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, bool = false);
+    bool RenderPreviewRegion(std::uint32_t, const PdfPageRegionSpec&, std::shared_ptr<DecodedImage>&, std::wstring&, const std::atomic<bool>* = nullptr, bool = false);
     bool RenderPreviewBatch(const std::vector<std::uint32_t>&, std::uint32_t,
         std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>&,
         std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>*, std::wstring&, const PdfCancellationProbe&);

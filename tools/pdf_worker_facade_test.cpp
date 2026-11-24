@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1341,6 +1342,121 @@ bool TestRealPdfPngExport(const std::filesystem::path& path, const std::filesyst
     return true;
 }
 
+namespace {
+
+bool TestPdfRegionRender(const std::filesystem::path& path) {
+    using fasticc::ipc::pdfworker::PdfWorkerClient;
+    PdfWorkerClient::Shared().Shutdown();
+
+    std::wstring error;
+    auto failStep = [&](const wchar_t* step) {
+        std::wcerr << L"FAIL: TestPdfRegionRender " << step;
+        if (!error.empty()) std::wcerr << L" (" << error << L")";
+        std::wcerr << L"\n";
+        return false;
+    };
+
+    // 1. In-process vs worker region parity on valid SourceRect, and prove SourceRect differs from full-page render.
+    std::shared_ptr<fasticc::DecodedImage> fullPage;
+    std::shared_ptr<fasticc::DecodedImage> fallbackRegion;
+    fasticc::PdfPageDescriptor desc{};
+    {
+        ScopedEnvironment workerOff(L"QIEWER_PDF_WORKER", L"0");
+        if (!workerOff.ok()) return failStep(L"step1 env");
+        auto inproc = fasticc::PdfDocumentSession::Open(path.wstring(), error, nullptr);
+        if (!inproc || !inproc->PageDescriptor(0u, desc, error, nullptr, true) || !desc.Valid()) return failStep(L"step1 inproc open/desc");
+        if (!inproc->RenderPreview(0u, 320u, fullPage, error, nullptr, true) || !fullPage) return failStep(L"step1 full preview");
+        const fasticc::PdfPageRegionSpec spec{
+            desc.widthDip * 0.1f, desc.heightDip * 0.1f,
+            desc.widthDip * 0.5f, desc.heightDip * 0.5f, 320u, 240u};
+        if (!inproc->RenderPreviewRegion(0u, spec, fallbackRegion, error, nullptr, true) || !fallbackRegion) {
+            return failStep(L"step1 inproc render");
+        }
+        if (fallbackRegion->width < 320u || fallbackRegion->height < 240u ||
+            fallbackRegion->width * 3u != fallbackRegion->height * 4u ||
+            fallbackRegion->srgbPixels.empty()) {
+            return failStep(L"step1 inproc dims");
+        }
+        if (fallbackRegion->width == fullPage->width && fallbackRegion->height == fullPage->height &&
+            fallbackRegion->srgbPixels == fullPage->srgbPixels) {
+            return failStep(L"step1 sourceRect had no effect");
+        }
+    }
+
+    auto remote = fasticc::PdfDocumentSession::Open(path.wstring(), error, nullptr);
+    if (!remote) return failStep(L"step1 remote open");
+    const fasticc::PdfPageRegionSpec spec{
+        desc.widthDip * 0.1f, desc.heightDip * 0.1f,
+        desc.widthDip * 0.5f, desc.heightDip * 0.5f, 320u, 240u};
+    std::shared_ptr<fasticc::DecodedImage> workerRegion;
+    if (!remote->RenderPreviewRegion(0u, spec, workerRegion, error, nullptr, true) || !workerRegion) return failStep(L"step1 remote render");
+    if (workerRegion->width != fallbackRegion->width ||
+        workerRegion->height != fallbackRegion->height ||
+        workerRegion->srgbPixels != fallbackRegion->srgbPixels) {
+        return failStep(L"step1 parity");
+    }
+
+    // 2. Partially out-of-bounds SourceRect clamps cleanly to page DIP bounds.
+    const fasticc::PdfPageRegionSpec clampedSpec{
+        -10.0f, -10.0f, desc.widthDip * 0.5f + 10.0f, desc.heightDip * 0.5f + 10.0f, 256u, 192u};
+    std::shared_ptr<fasticc::DecodedImage> clampedImage;
+    if (!remote->RenderPreviewRegion(0u, clampedSpec, clampedImage, error, nullptr, true) ||
+        !clampedImage || clampedImage->width < 256u || clampedImage->height < 192u ||
+        clampedImage->srgbPixels.empty()) {
+        return failStep(L"step2 clamp");
+    }
+
+    // 3. Reject completely out-of-bounds, non-positive, NaN, and >4096 region requests without crashing worker.
+    const DWORD pidBefore = PdfWorkerClient::Shared().WorkerProcessIdForTest();
+    if (pidBefore == 0u) return failStep(L"step3 pidBefore");
+    const fasticc::PdfPageRegionSpec badSpecs[] = {
+        {desc.widthDip + 20.0f, 0.0f, 40.0f, 40.0f, 128u, 128u},
+        {0.0f, 0.0f, 0.0f, 40.0f, 128u, 128u},
+        {std::numeric_limits<float>::quiet_NaN(), 0.0f, 40.0f, 40.0f, 128u, 128u},
+        {0.0f, 0.0f, desc.widthDip * 0.5f, desc.heightDip * 0.5f, 4097u, 256u},
+    };
+    for (const auto& bad : badSpecs) {
+        std::shared_ptr<fasticc::DecodedImage> rejected;
+        if (remote->RenderPreviewRegion(0u, bad, rejected, error, nullptr, true) || rejected) return failStep(L"step3 badSpec accepted");
+    }
+    if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != pidBefore) return failStep(L"step3 worker died");
+
+    // 4. Pre-cancelled probe returns false immediately.
+    std::atomic<bool> cancelled{true};
+    std::shared_ptr<fasticc::DecodedImage> cancelledImage;
+    if (remote->RenderPreviewRegion(0u, spec, cancelledImage, error, &cancelled, true) || cancelledImage) {
+        return failStep(L"step4 cancel");
+    }
+
+    // 5. Controlled crash during RenderPreviewRegion fails closed and recovers on subsequent call.
+    remote.reset();
+    PdfWorkerClient::Shared().Shutdown();
+    std::shared_ptr<fasticc::PdfDocumentSession> crashSession;
+    {
+        ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironment crashRegion(L"QIEWER_PDF_TEST_CRASH_ON_MESSAGE", L"render_region");
+        if (!controlled.ok() || !crashRegion.ok()) return failStep(L"step5 env");
+        crashSession = fasticc::PdfDocumentSession::Open(path.wstring(), error, nullptr);
+        if (!crashSession) return failStep(L"step5 open");
+        std::shared_ptr<fasticc::DecodedImage> crashedImage;
+        if (crashSession->RenderPreviewRegion(0u, spec, crashedImage, error, nullptr, true) || crashedImage) {
+            return failStep(L"step5 expected crash");
+        }
+        if (PdfWorkerClient::Shared().WorkerProcessIdForTest() != 0u) return failStep(L"step5 worker pid nonzero");
+    }
+    std::shared_ptr<fasticc::DecodedImage> recovered;
+    if (!crashSession->RenderPreviewRegion(0u, spec, recovered, error, nullptr, true) || !recovered ||
+        recovered->width != fallbackRegion->width || recovered->height != fallbackRegion->height ||
+        recovered->srgbPixels != fallbackRegion->srgbPixels) {
+        return failStep(L"step5 recovery");
+    }
+    crashSession.reset();
+    std::wcout << L"PASS: PDF SourceRect high-zoom region parity, clamping, validation, and worker recovery\n";
+    return true;
+}
+
+}  // namespace
+
 namespace fasticc {
 bool TestPdfNativeRetirement(const std::wstring& path, DWORD tailDelay = 150u);
 bool TestPdfNativeRetirementBeyondGrace(const std::wstring& path);
@@ -1362,6 +1478,10 @@ int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring(argv[1]) == L"--native-retirement-only") {
         return fasticc::TestPdfNativeRetirement(argc >= 3 ? argv[2] : fixture.wstring())
             ? 0 : Fail(L"PDF native completion-tail retirement failed");
+    }
+    if (argc >= 2 && std::wstring(argv[1]) == L"--region-only") {
+        return TestPdfRegionRender(argc >= 3 ? std::filesystem::path(argv[2]) : fixture)
+            ? 0 : Fail(L"PDF SourceRect region render test failed");
     }
     if (!SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", L"0")) return Fail(L"could not disable worker for fallback test");
     std::wstring error; auto fallback = fasticc::PdfDocumentSession::Open(fixture.wstring(), error, nullptr); std::shared_ptr<fasticc::DecodedImage> fallbackImage;
@@ -1419,6 +1539,8 @@ int wmain(int argc, wchar_t** argv) {
         return Fail(L"PDF fallback waiting cancellation failed");
     if (!TestPdfWorkerCrashFailClosedAndUnavailableFallback(fixture))
         return Fail(L"PDF worker crash fail-closed / unavailable fallback failed");
+    if (!TestPdfRegionRender(fixture))
+        return Fail(L"PDF SourceRect region render test failed");
     const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";
     if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||

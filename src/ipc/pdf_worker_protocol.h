@@ -20,6 +20,7 @@ enum class MessageType : std::uint16_t {
     CrashProbe = 0x0209,
     ReleaseResource = 0x020a,
     RenderPreviewBatch = 0x020b,
+    RenderPreviewRegion = 0x020c,
     Result = 0x0280,
     OpenResult = 0x0281,
     DescriptorResult = 0x0282,
@@ -39,7 +40,8 @@ enum class MessageType : std::uint16_t {
 // 1.2: export committed FileIdentityRecord reply
 // 1.3: overlapped named-pipe transport, pre-mapped shared-memory ring slots,
 //      multi-document LRU, and composite RenderPreviewBatch burst messages.
-constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 3u);
+// 1.4: high-zoom viewport SourceRect region rendering (RenderPreviewRegion).
+constexpr std::uint16_t kPdfProtocolMinor = static_cast<std::uint16_t>(kProtocolMinor + 4u);
 constexpr ProtocolVersion kPdfProtocolVersion{kProtocolMajor, kPdfProtocolMinor};
 
 enum class Status : std::uint32_t {
@@ -80,6 +82,16 @@ struct BatchRenderPayload final {
     std::uint32_t pageCount = 0u;
     std::uint32_t pathChars = 0u;
     std::uint32_t includeDescriptors = 0u;
+};
+struct RenderRegionPayload final {
+    std::uint32_t pageIndex = 0u;
+    std::uint32_t targetWidth = 0u;
+    std::uint32_t targetHeight = 0u;
+    std::uint32_t pathChars = 0u;
+    float sourceX = 0.0f;
+    float sourceY = 0.0f;
+    float sourceW = 0.0f;
+    float sourceH = 0.0f;
 };
 struct ExportPayload final {
     std::uint32_t pageIndex = 0u;
@@ -162,6 +174,8 @@ constexpr std::uint32_t kExportIdentityKnownFlags =
 static_assert(std::is_trivially_copyable_v<PathPayload>);
 static_assert(std::is_trivially_copyable_v<PagePayload>);
 static_assert(std::is_trivially_copyable_v<BatchRenderPayload>);
+static_assert(std::is_trivially_copyable_v<RenderRegionPayload>);
+static_assert(sizeof(RenderRegionPayload) == 32u);
 static_assert(std::is_trivially_copyable_v<ExportPayload>);
 static_assert(std::is_trivially_copyable_v<SearchPayload>);
 static_assert(std::is_trivially_copyable_v<CacheQuotaPayload>);
@@ -194,7 +208,7 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::RenderPng: case MessageType::ExtractTextPages: case MessageType::SearchText:
     case MessageType::HasText: case MessageType::SetCacheQuota: case MessageType::Shutdown:
     case MessageType::CrashProbe: case MessageType::ReleaseResource:
-    case MessageType::RenderPreviewBatch:
+    case MessageType::RenderPreviewBatch: case MessageType::RenderPreviewRegion:
     case MessageType::Result: case MessageType::OpenResult:
     case MessageType::DescriptorResult: case MessageType::SurfaceReady: case MessageType::BlobReady:
     case MessageType::SearchResult: case MessageType::BoolResult:

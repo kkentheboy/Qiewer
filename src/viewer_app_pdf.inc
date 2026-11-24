@@ -219,6 +219,7 @@
         }
         const auto current = DestinationRect();
         D2D1_RECT_F currentRect = current; const D2D1_SIZE_U srcSize = bitmap_->GetPixelSize(); const D2D1_INTERPOLATION_MODE interp = ResolveD2dInterpolation(srcSize.width, srcSize.height, currentRect, currentImage_->displayProxy, IsInteractivePresentation() || pdfRuntime_.ZoomScrubbing()); DrawBitmapScaled(bitmap_, currentRect, 1.0f, interp);
+        DrawPdfRegionOverlay(currentRect);
         if (!PdfContinuousView()) return;
         if (page > 0u) DrawPdfNeighbor(page - 1u, PdfNeighborRect(page - 1u, current, false), 0u);
         if (page < pdfRuntime_.ReadingLastPage())
@@ -258,6 +259,7 @@
             }
             panY_ += movement;
         }
+        SchedulePdfRegionSettleCheck();
         InvalidateImageViewport();
     }
 

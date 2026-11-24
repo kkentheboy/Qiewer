@@ -419,13 +419,15 @@ bool ReadPageDescriptor(const winrt::Windows::Data::Pdf::PdfDocument& document,
 bool RenderPageToMemory(const winrt::Windows::Data::Pdf::PdfDocument& document,
     std::uint32_t pageIndex, std::uint32_t width, std::uint32_t height,
     winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
-    std::wstring& error, const std::atomic<bool>* cancel, PdfNativeRetirement& retirement) {
+    std::wstring& error, const std::atomic<bool>* cancel, PdfNativeRetirement& retirement,
+    const winrt::Windows::Foundation::Rect* sourceRect = nullptr) {
     if (!document || pageIndex >= document.PageCount() || width == 0u || height == 0u) return false;
     const bool trace = PdfPhaseVerboseDiagnosticsEnabled();
     std::int64_t renderStarted = 0;
     try {
         auto page = document.GetPage(pageIndex);
         winrt::Windows::Data::Pdf::PdfPageRenderOptions options;
+        if (sourceRect) options.SourceRect(*sourceRect);
         options.DestinationWidth(width);
         options.DestinationHeight(height);
         renderStarted = trace ? PdfPhaseQueryPerformanceTicks() : 0;
@@ -924,6 +926,53 @@ bool PdfDocumentSession::RenderPreview(std::uint32_t pageIndex, std::uint32_t ma
     bool highPriority) {
     if (!cancel) return RenderPreview(pageIndex, maximumEdge, out, error, PdfCancellationProbe{}, highPriority);
     return RenderPreview(pageIndex, maximumEdge, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), highPriority);
+}
+
+bool PdfDocumentSession::RenderPreviewRegion(std::uint32_t pageIndex,
+    const PdfPageRegionSpec& region, std::shared_ptr<DecodedImage>& out,
+    std::wstring& error, const PdfCancellationProbe& probe, bool highPriority) {
+    out.reset();
+    error.clear();
+    if (!impl_ || pageIndex >= PageCount()) { error = L"PDF 页码无效"; return false; }
+    if (!region.Valid()) { error = L"PDF 局部渲染区域无效"; return false; }
+    return impl_->Invoke(probe, [this, pageIndex, region, &out, &error](const std::atomic<bool>* localCancel) {
+        PdfPageDescriptor descriptor{};
+        if (!ReadPageDescriptor(impl_->document, pageIndex, descriptor, error)) return false;
+        const float rightEdge = region.sourceX + region.sourceW;
+        const float bottomEdge = region.sourceY + region.sourceH;
+        if (!std::isfinite(rightEdge) || !std::isfinite(bottomEdge)) {
+            error = L"PDF 局部渲染区域无效";
+            return false;
+        }
+        const float clampedLeft = std::clamp(region.sourceX, 0.0f, descriptor.widthDip);
+        const float clampedTop = std::clamp(region.sourceY, 0.0f, descriptor.heightDip);
+        const float clampedRight = std::clamp(rightEdge, 0.0f, descriptor.widthDip);
+        const float clampedBottom = std::clamp(bottomEdge, 0.0f, descriptor.heightDip);
+        const float clampedW = clampedRight - clampedLeft;
+        const float clampedH = clampedBottom - clampedTop;
+        if (!(clampedW > 0.0f && clampedH > 0.0f)) {
+            error = L"PDF 局部渲染区域超出页面范围";
+            return false;
+        }
+        const winrt::Windows::Foundation::Rect sourceRect{
+            clampedLeft, clampedTop, clampedW, clampedH};
+        const std::uint32_t width = std::clamp(region.targetWidth, 1u, kPdfPreviewMaxEdge);
+        const std::uint32_t height = std::clamp(region.targetHeight, 1u, kPdfPreviewMaxEdge);
+        winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
+        if (!RenderPageToMemory(
+                impl_->document, pageIndex, width, height, rendered, error, localCancel, impl_->retirement, &sourceRect)) {
+            return false;
+        }
+        return DecodeRenderedPng(rendered, pageIndex, out, error);
+    }, highPriority);
+}
+
+bool PdfDocumentSession::RenderPreviewRegion(std::uint32_t pageIndex,
+    const PdfPageRegionSpec& region, std::shared_ptr<DecodedImage>& out,
+    std::wstring& error, const std::atomic<bool>* cancel, bool highPriority) {
+    if (!cancel) return RenderPreviewRegion(pageIndex, region, out, error, PdfCancellationProbe{}, highPriority);
+    return RenderPreviewRegion(pageIndex, region, out, error,
         PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), highPriority);
 }
 

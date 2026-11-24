@@ -3,6 +3,7 @@
 #include "image_types.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -19,6 +20,23 @@ struct PdfPageDescriptor {
     float heightDip = 0.0f;
 
     bool Valid() const noexcept { return widthDip > 0.0f && heightDip > 0.0f; }
+};
+
+struct PdfPageRegionSpec {
+    float sourceX = 0.0f;
+    float sourceY = 0.0f;
+    float sourceW = 0.0f;
+    float sourceH = 0.0f;
+    std::uint32_t targetWidth = 0u;
+    std::uint32_t targetHeight = 0u;
+
+    bool Valid() const noexcept {
+        return std::isfinite(sourceX) && std::isfinite(sourceY) &&
+            std::isfinite(sourceW) && std::isfinite(sourceH) &&
+            sourceW > 0.0f && sourceH > 0.0f &&
+            targetWidth > 0u && targetWidth <= 4096u &&
+            targetHeight > 0u && targetHeight <= 4096u;
+    }
 };
 
 struct PdfDocumentDescriptor {
@@ -87,6 +105,15 @@ public:
         const PdfCancellationProbe& probe,
         bool highPriority = false);
     bool RenderPreview(std::uint32_t pageIndex, std::uint32_t maximumEdge,
+        std::shared_ptr<DecodedImage>& out, std::wstring& error,
+        const std::atomic<bool>* cancel = nullptr,
+        bool highPriority = false);
+
+    bool RenderPreviewRegion(std::uint32_t pageIndex, const PdfPageRegionSpec& region,
+        std::shared_ptr<DecodedImage>& out, std::wstring& error,
+        const PdfCancellationProbe& probe,
+        bool highPriority = false);
+    bool RenderPreviewRegion(std::uint32_t pageIndex, const PdfPageRegionSpec& region,
         std::shared_ptr<DecodedImage>& out, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr,
         bool highPriority = false);

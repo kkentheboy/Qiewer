@@ -127,7 +127,10 @@ void MaybeCrashForControlledTest(MessageType type) noexcept {
     const bool hit =
         (mode == L"open" && type == MessageType::Open) ||
         (mode == L"render" &&
-            (type == MessageType::RenderPreview || type == MessageType::RenderPreviewBatch)) ||
+            (type == MessageType::RenderPreview ||
+             type == MessageType::RenderPreviewRegion ||
+             type == MessageType::RenderPreviewBatch)) ||
+        (mode == L"render_region" && type == MessageType::RenderPreviewRegion) ||
         (mode == L"descriptor" && type == MessageType::PageDescriptor) ||
         (mode == L"text" &&
             (type == MessageType::ExtractTextPages ||
@@ -218,6 +221,9 @@ public:
                 break;
             case MessageType::RenderPreview:
                 if (!HandleRenderPreview(header)) return 24;
+                break;
+            case MessageType::RenderPreviewRegion:
+                if (!HandleRenderPreviewRegion(header)) return 35;
                 break;
             case MessageType::RenderPreviewBatch:
                 if (!HandleRenderPreviewBatch(header)) return 34;
@@ -531,6 +537,44 @@ private:
         // Single-page RenderPreview is synchronous request-response, so reusing
         // slot 0 avoids allocating extra ring mappings on 1-page churn loops
         // while RenderPreviewBatch uses all 4 slots for 4-page bursts.
+        if (!PopulateRingSlot(0u, payload.pageIndex, image, surfacePayload)) {
+            return SendError(header, Status::SharedSurfaceFailed, L"PDF worker: shared surface allocation failed.");
+        }
+        MessageHeader response{};
+        response.version = kPdfProtocolVersion;
+        response.type = WireType(MessageType::SurfaceReady);
+        response.payloadSize = sizeof(surfacePayload);
+        response.requestId = header.requestId;
+        response.generation = header.generation;
+        response.resourceId = surfacePayload.lease.resourceId;
+        return WriteExact(pipe_.Get(), &response, sizeof(response)) &&
+               WriteExact(pipe_.Get(), &surfacePayload, sizeof(surfacePayload));
+    }
+
+    bool HandleRenderPreviewRegion(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(RenderRegionPayload)) return false;
+        RenderRegionPayload payload{};
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
+        const PdfPageRegionSpec region{
+            payload.sourceX, payload.sourceY, payload.sourceW, payload.sourceH,
+            payload.targetWidth, payload.targetHeight};
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None ||
+            !region.Valid()) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid region render request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::wstring error;
+        auto session = GetSession(path, false, error);
+        if (!session) return SendError(header, Status::OpenFailed, error);
+
+        if (const DWORD delay = TestRenderDelayMilliseconds(); delay != 0u) Sleep(delay);
+
+        std::shared_ptr<DecodedImage> image;
+        if (!session->RenderPreviewRegion(payload.pageIndex, region, image, error, nullptr, true) || !image) {
+            return SendError(header, Status::RenderFailed, error);
+        }
+        SurfaceReadyPayload surfacePayload{};
         if (!PopulateRingSlot(0u, payload.pageIndex, image, surfacePayload)) {
             return SendError(header, Status::SharedSurfaceFailed, L"PDF worker: shared surface allocation failed.");
         }

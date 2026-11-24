@@ -8,6 +8,7 @@
 #include <dwrite.h>
 #include <dwrite_1.h>
 #include <d2d1.h>
+#include <d2d1_1.h>
 #include <wrl/client.h>
 
 #include "../../../src/editor_shell_theme.h"
@@ -425,6 +426,12 @@ std::wstring g_imageStackApproxNote;
 // the decoded replacement on the GPU until the interaction settles.
 ComPtr<ID2D1Factory> g_previewD2dFactory;
 ComPtr<ID2D1HwndRenderTarget> g_previewD2dTarget;
+ComPtr<ID2D1DeviceContext> g_previewD2dContext;
+ComPtr<ID2D1SolidColorBrush> g_previewChromeFillBrush;
+ComPtr<ID2D1SolidColorBrush> g_previewChromeBorderBrush;
+ComPtr<ID2D1SolidColorBrush> g_previewHistoryTextBrush;
+ComPtr<ID2D1SolidColorBrush> g_previewHistoryEdgeBrush;
+ComPtr<ID2D1SolidColorBrush> g_previewHistorySelectedBrush;
 ComPtr<IDWriteTextFormat> g_previewHistoryTextFormat;
 ComPtr<ID2D1Bitmap> g_previewD2dExactBitmap;
 ComPtr<ID2D1Bitmap> g_previewD2dBackdropBitmap;
@@ -5022,6 +5029,12 @@ std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
 
 void ReleasePreviewD2DTarget() {
     g_previewHistoryTextFormat.Reset();
+    g_previewHistorySelectedBrush.Reset();
+    g_previewHistoryEdgeBrush.Reset();
+    g_previewHistoryTextBrush.Reset();
+    g_previewChromeBorderBrush.Reset();
+    g_previewChromeFillBrush.Reset();
+    g_previewD2dContext.Reset();
     g_previewD2dOutlineBrush.Reset();
     g_previewD2dExactBitmap.Reset();
     g_previewD2dBackdropBitmap.Reset();
@@ -5064,6 +5077,23 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
         // Layout and bitmap destinations are expressed in device pixels. Keep
         // Direct2D on the same coordinate system at every monitor DPI.
         g_previewD2dTarget->SetDpi(96.0f, 96.0f);
+        g_previewD2dContext.Reset();
+        g_previewD2dTarget.As(&g_previewD2dContext);
+        g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 1.0f),
+            g_previewChromeFillBrush.ReleaseAndGetAddressOf());
+        g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f, 0.92f),
+            g_previewChromeBorderBrush.ReleaseAndGetAddressOf());
+        g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(42.0f / 255.0f, 42.0f / 255.0f, 42.0f / 255.0f),
+            g_previewHistoryTextBrush.ReleaseAndGetAddressOf());
+        g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f),
+            g_previewHistoryEdgeBrush.ReleaseAndGetAddressOf());
+        g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(232.0f / 255.0f, 226.0f / 255.0f, 218.0f / 255.0f),
+            g_previewHistorySelectedBrush.ReleaseAndGetAddressOf());
 
         hr = g_previewD2dTarget->CreateSolidColorBrush(
             D2D1::ColorF(1.0f, 186.0f / 255.0f, 0.0f),
@@ -5642,10 +5672,13 @@ void DrawPsdHistoryD2D(HWND hwnd) {
             DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,fontSize,L"zh-cn",&g_previewHistoryTextFormat))) return;
         g_previewHistoryTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
-    ComPtr<ID2D1SolidColorBrush> text,edge,selected;
-    if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255),&text)) ||
-        FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(205.0f/255,205.0f/255,205.0f/255),&edge)) ||
-        FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(232.0f/255,226.0f/255,218.0f/255),&selected))) return;
+    ComPtr<ID2D1SolidColorBrush> text = g_previewHistoryTextBrush;
+    ComPtr<ID2D1SolidColorBrush> edge = g_previewHistoryEdgeBrush;
+    ComPtr<ID2D1SolidColorBrush> selected = g_previewHistorySelectedBrush;
+    if ((!text && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255),&text))) ||
+        (!edge && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(205.0f/255,205.0f/255,205.0f/255),&edge))) ||
+        (!selected && FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(232.0f/255,226.0f/255,218.0f/255),&selected)))) return;
+    text->SetColor(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255));
     const auto rect=[](const RECT& r) {return D2D1::RectF(static_cast<float>(r.left),static_cast<float>(r.top),
         static_cast<float>(r.right),static_cast<float>(r.bottom));};
     auto divider=rect(g_inspectorSplit.divider);
@@ -5673,12 +5706,12 @@ void DrawPsdHistoryD2D(HWND hwnd) {
 
 void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
     if (!g_previewD2dTarget) return;
-    ComPtr<ID2D1SolidColorBrush> fill;
-    ComPtr<ID2D1SolidColorBrush> border;
-    if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 1.0f), &fill)) ||
-        FAILED(g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f, 0.92f), &border))) return;
+    ComPtr<ID2D1SolidColorBrush> fill = g_previewChromeFillBrush;
+    ComPtr<ID2D1SolidColorBrush> border = g_previewChromeBorderBrush;
+    if ((!fill && FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 1.0f), &fill))) ||
+        (!border && FAILED(g_previewD2dTarget->CreateSolidColorBrush(
+            D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f, 0.92f), &border)))) return;
     RECT client{};
     GetClientRect(hwnd, &client);
     RECT canvas = g_canvasRect;
@@ -5745,6 +5778,37 @@ void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     DeleteObject(fill);
 }
 
+void DrawPreviewBitmapD2D(ID2D1Bitmap* bitmap, const D2D1_RECT_F& destRect,
+    float opacity = 1.0f, bool interactive = false) noexcept {
+    if (!bitmap || !g_previewD2dTarget) return;
+    D2D1_RECT_F aligned = destRect;
+    const float dstW = aligned.right - aligned.left;
+    const float dstH = aligned.bottom - aligned.top;
+    if (!(dstW > 0.0f && dstH > 0.0f)) return;
+    const D2D1_SIZE_U srcSize = bitmap->GetPixelSize();
+    const float scaleX = dstW / std::max(1.0f, static_cast<float>(srcSize.width));
+    const float scaleY = dstH / std::max(1.0f, static_cast<float>(srcSize.height));
+    const float scale = std::max(scaleX, scaleY);
+    if (std::fabs(scaleX - 1.0f) < 0.01f && std::fabs(scaleY - 1.0f) < 0.01f) {
+        aligned.left = std::floor(aligned.left + 0.5f);
+        aligned.top = std::floor(aligned.top + 0.5f);
+        aligned.right = aligned.left + static_cast<float>(srcSize.width);
+        aligned.bottom = aligned.top + static_cast<float>(srcSize.height);
+    }
+    if (g_previewD2dContext) {
+        const D2D1_INTERPOLATION_MODE interp = interactive
+            ? D2D1_INTERPOLATION_MODE_LINEAR
+            : (scale >= 3.0f ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                             : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        g_previewD2dContext->DrawBitmap(bitmap, &aligned, opacity, interp);
+    } else {
+        const D2D1_BITMAP_INTERPOLATION_MODE interp = (!interactive && scale >= 3.0f)
+            ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        g_previewD2dTarget->DrawBitmap(bitmap, &aligned, opacity, interp);
+    }
+}
+
 bool PaintImagePreviewCanvasD2D(HWND hwnd) {
     if (!EnsurePreviewD2DTarget(hwnd) || !g_previewD2dTarget) return false;
     const bool hasExact = EnsurePreviewExactBitmap();
@@ -5759,9 +5823,7 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
     g_previewD2dTarget->Clear(D2D1::ColorF(0.84f, 0.84f, 0.84f));
 
     if (useFast) {
-        g_previewD2dTarget->DrawBitmap(
-            g_previewD2dBackdropBitmap.Get(), PreviewRectF(dr), 1.0f,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        DrawPreviewBitmapD2D(g_previewD2dBackdropBitmap.Get(), PreviewRectF(dr), 1.0f, true);
 
         for (size_t index : g_previewFastSuppressedLayers) {
             if (!g_doc || index >= g_doc->imageLayerCount()) continue;
@@ -5770,16 +5832,15 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
             const auto clip = FastReplacementClipRect(ii, dr);
             const auto dest = FastReplacementDestRect(ii, *ii.sourceImage, dr);
             g_previewD2dTarget->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            g_previewD2dTarget->DrawBitmap(
+            DrawPreviewBitmapD2D(
                 g_previewD2dSourceBitmap.Get(), dest,
-                static_cast<FLOAT>(ii.opacity) / 255.0f,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                static_cast<FLOAT>(ii.opacity) / 255.0f, true);
             g_previewD2dTarget->PopAxisAlignedClip();
         }
     } else if (hasExact) {
-        g_previewD2dTarget->DrawBitmap(
+        DrawPreviewBitmapD2D(
             g_previewD2dExactBitmap.Get(), PreviewRectF(dr), 1.0f,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            g_previewFastInteraction || g_previewGpuLive);
     }
 
     if (g_doc && g_selectedImageLayer >= 0 && g_previewD2dOutlineBrush &&

@@ -57,6 +57,12 @@ public:
     CallStatus RenderPreview(const std::wstring& path, std::uint32_t pageIndex,
         std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& image, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus RenderPreviewRegion(const std::wstring& path, std::uint32_t pageIndex,
+        const PdfPageRegionSpec& region, std::shared_ptr<DecodedImage>& image, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+    CallStatus RenderPreviewRegion(const std::wstring& path, std::uint32_t pageIndex,
+        const PdfPageRegionSpec& region, std::shared_ptr<DecodedImage>& image, std::wstring& error,
+        const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     CallStatus RenderPreviewBatch(const std::wstring& path,
         const std::vector<std::uint32_t>& pageIndices, std::uint32_t maximumEdge,
         std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
@@ -116,6 +122,7 @@ private:
     CallStatus OpenLocked(WorkerChannel&, const std::wstring&, std::uint32_t&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus PageDescriptorLocked(WorkerChannel&, const std::wstring&, std::uint32_t, PdfPageDescriptor&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus RenderPreviewLocked(WorkerChannel&, const std::wstring&, std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus RenderPreviewRegionLocked(WorkerChannel&, const std::wstring&, std::uint32_t, const PdfPageRegionSpec&, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus RenderPreviewBatchChunkLocked(WorkerChannel&, const std::wstring&,
         const std::uint32_t* pageIndices, std::uint32_t pageCount, std::uint32_t maximumEdge,
         std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>&,

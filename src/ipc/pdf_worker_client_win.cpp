@@ -820,6 +820,62 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     return CallStatus::Success;
 }
 
+CallStatus PdfWorkerClient::RenderPreviewRegionLocked(
+    WorkerChannel& channel, const std::wstring& path, std::uint32_t pageIndex,
+    const PdfPageRegionSpec& region, std::shared_ptr<DecodedImage>& image, std::wstring& error,
+    const PdfCancellationProbe& probe, std::uint64_t generation) {
+    image.reset();
+    if (!region.Valid()) {
+        error = L"PDF 局部渲染区域无效";
+        return CallStatus::OperationFailed;
+    }
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (const CallStatus ensureStatus = EnsureWorkerLocked(channel, error, probe);
+        ensureStatus != CallStatus::Success) {
+        return ensureStatus;
+    }
+    RenderRegionPayload payload{};
+    payload.pageIndex = pageIndex;
+    payload.targetWidth = region.targetWidth;
+    payload.targetHeight = region.targetHeight;
+    payload.pathChars = static_cast<std::uint32_t>(path.size());
+    payload.sourceX = region.sourceX;
+    payload.sourceY = region.sourceY;
+    payload.sourceW = region.sourceW;
+    payload.sourceH = region.sourceH;
+    const RequestId id = NextRequestIdLocked(channel);
+    const bool requestSent = SendPathLocked(
+        channel, MessageType::RenderPreviewRegion, generation, payload, path, id, error, probe);
+    if (!requestSent) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked(channel);
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    fasticc::ipc::MessageHeader header{};
+    if (!ReadHeader(channel, header, generation, probe, error)) {
+        return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    if (header.requestId != id) return CallStatus::TransportFailed;
+    if (PdfType(header) == MessageType::Error) return ReadErrorLocked(channel, header, probe, error);
+    if (PdfType(header) != MessageType::SurfaceReady ||
+        header.payloadSize != sizeof(SurfaceReadyPayload)) {
+        error = L"PDF worker returned an invalid region surface.";
+        return CallStatus::TransportFailed;
+    }
+    SurfaceReadyPayload result{};
+    if (!ReadExact(channel, &result, sizeof(result), probe, error)) {
+        return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    if (!ReadSurfacePixelsLocked(channel, header, result, pageIndex, image, error)) {
+        ResetWorkerLocked(channel);
+        return CallStatus::TransportFailed;
+    }
+    return CallStatus::Success;
+}
+
 CallStatus PdfWorkerClient::RenderPreviewBatchChunkLocked(
     WorkerChannel& channel,
     const std::wstring& path,
@@ -1296,6 +1352,30 @@ CallStatus PdfWorkerClient::RenderPreview(
     const std::atomic<bool>* cancel, std::uint64_t generation) {
     if (!cancel) return RenderPreview(path, pageIndex, maximumEdge, image, error, PdfCancellationProbe{}, generation);
     return RenderPreview(path, pageIndex, maximumEdge, image, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), generation);
+}
+
+CallStatus PdfWorkerClient::RenderPreviewRegion(
+    const std::wstring& path, std::uint32_t pageIndex, const PdfPageRegionSpec& region,
+    std::shared_ptr<DecodedImage>& image, std::wstring& error,
+    const PdfCancellationProbe& probe, std::uint64_t generation) {
+    if (!region.Valid()) {
+        image.reset();
+        error = L"PDF 局部渲染区域无效";
+        return CallStatus::OperationFailed;
+    }
+    std::lock_guard<std::mutex> lock(foregroundChannel_.ioMutex_);
+    QIEWER_PDF_RETRY_CALL(
+        foregroundChannel_,
+        RenderPreviewRegionLocked(foregroundChannel_, path, pageIndex, region, image, error, probe, generation));
+}
+
+CallStatus PdfWorkerClient::RenderPreviewRegion(
+    const std::wstring& path, std::uint32_t pageIndex, const PdfPageRegionSpec& region,
+    std::shared_ptr<DecodedImage>& image, std::wstring& error,
+    const std::atomic<bool>* cancel, std::uint64_t generation) {
+    if (!cancel) return RenderPreviewRegion(path, pageIndex, region, image, error, PdfCancellationProbe{}, generation);
+    return RenderPreviewRegion(path, pageIndex, region, image, error,
         PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), generation);
 }
 

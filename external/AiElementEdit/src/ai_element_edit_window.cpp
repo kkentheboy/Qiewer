@@ -9,6 +9,8 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <d2d1_1.h>
+#include <wrl/client.h>
 
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/file_identity.h"
@@ -286,6 +288,18 @@ struct WorkspaceState {
     HGDIOBJ backbufferOldBitmap = nullptr;
     int backbufferWidth = 0;
     int backbufferHeight = 0;
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2dFactory;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> d2dTarget;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> d2dContext;
+    Microsoft::WRL::ComPtr<ID2D1GdiInteropRenderTarget> d2dGdiInterop;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> d2dPreviewBitmap;
+    bool d2dPreviewDirty = true;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> d2dDetailBitmap;
+    bool d2dDetailDirty = true;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> d2dCanvasBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> d2dSelectionBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> d2dTransformBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> d2dHandleFillBrush;
     double viewZoom = 1.0;
     int viewPanX = 0;
     int viewPanY = 0;
@@ -2362,6 +2376,259 @@ void ReleasePaintBackbuffer(WorkspaceState& s) noexcept {
     s.backbufferHeight = 0;
 }
 
+void ReleaseD2DResources(WorkspaceState& s) noexcept {
+    s.d2dHandleFillBrush.Reset();
+    s.d2dTransformBrush.Reset();
+    s.d2dSelectionBrush.Reset();
+    s.d2dCanvasBrush.Reset();
+    s.d2dDetailBitmap.Reset();
+    s.d2dPreviewBitmap.Reset();
+    s.d2dGdiInterop.Reset();
+    s.d2dContext.Reset();
+    s.d2dTarget.Reset();
+    s.d2dPreviewDirty = true;
+    s.d2dDetailDirty = true;
+}
+
+bool EnsureD2DTarget(WorkspaceState& s) noexcept {
+    if (!s.hwnd || !IsWindow(s.hwnd)) return false;
+    if (!s.d2dFactory) {
+        if (FAILED(D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                s.d2dFactory.ReleaseAndGetAddressOf()))) {
+            return false;
+        }
+    }
+    RECT rc{};
+    GetClientRect(s.hwnd, &rc);
+    const UINT width = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
+    const UINT height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
+    if (!s.d2dTarget) {
+        const auto hwndProps = D2D1::HwndRenderTargetProperties(
+            s.hwnd, D2D1::SizeU(width, height), D2D1_PRESENT_OPTIONS_NONE);
+        const auto pixelFmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+        HRESULT hr = s.d2dFactory->CreateHwndRenderTarget(
+            D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_HARDWARE, pixelFmt, 96.0f, 96.0f,
+                D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE),
+            hwndProps, s.d2dTarget.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) {
+            hr = s.d2dFactory->CreateHwndRenderTarget(
+                D2D1::RenderTargetProperties(
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT, pixelFmt, 96.0f, 96.0f,
+                    D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE),
+                hwndProps, s.d2dTarget.ReleaseAndGetAddressOf());
+        }
+        if (FAILED(hr) || !s.d2dTarget) return false;
+        s.d2dTarget->SetDpi(96.0f, 96.0f);
+        s.d2dContext.Reset();
+        s.d2dTarget.As(&s.d2dContext);
+        if (FAILED(s.d2dTarget.As(&s.d2dGdiInterop)) || !s.d2dGdiInterop) {
+            ReleaseD2DResources(s);
+            return false;
+        }
+        const COLORREF canvasRef = editorshell::kCanvasColor;
+        const auto d2dColor = [](COLORREF c) {
+            return D2D1::ColorF(static_cast<float>(c & 0xFFu) / 255.0f, static_cast<float>((c >> 8u) & 0xFFu) / 255.0f, static_cast<float>((c >> 16u) & 0xFFu) / 255.0f);
+        };
+        if (FAILED(s.d2dTarget->CreateSolidColorBrush(d2dColor(canvasRef), s.d2dCanvasBrush.ReleaseAndGetAddressOf())) ||
+            FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 145.0f / 255.0f, 42.0f / 255.0f), s.d2dSelectionBrush.ReleaseAndGetAddressOf())) ||
+            FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(47.0f / 255.0f, 111.0f / 255.0f, 235.0f / 255.0f), s.d2dTransformBrush.ReleaseAndGetAddressOf())) ||
+            FAILED(s.d2dTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f), s.d2dHandleFillBrush.ReleaseAndGetAddressOf()))) {
+            ReleaseD2DResources(s);
+            return false;
+        }
+        s.d2dPreviewDirty = true;
+        s.d2dDetailDirty = true;
+    } else {
+        const D2D1_SIZE_U current = s.d2dTarget->GetPixelSize();
+        if (current.width != width || current.height != height) {
+            if (FAILED(s.d2dTarget->Resize(D2D1::SizeU(width, height)))) {
+                ReleaseD2DResources(s);
+                return EnsureD2DTarget(s);
+            }
+        }
+    }
+    return true;
+}
+
+bool EnsureD2DAiBitmap(WorkspaceState& s, const AiBitmap& src,
+    Microsoft::WRL::ComPtr<ID2D1Bitmap>& out, bool& dirty) noexcept {
+    if (!s.d2dTarget || src.Empty() || src.width == 0u || src.height == 0u ||
+        src.bgra.size() != static_cast<std::size_t>(src.width) * src.height * 4u) {
+        out.Reset();
+        dirty = false;
+        return false;
+    }
+    if (!dirty && out) {
+        const D2D1_SIZE_U sz = out->GetPixelSize();
+        if (sz.width == src.width && sz.height == src.height) return true;
+    }
+    const auto props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+    const HRESULT hr = s.d2dTarget->CreateBitmap(
+        D2D1::SizeU(src.width, src.height), src.bgra.data(), src.width * 4u,
+        props, out.ReleaseAndGetAddressOf());
+    dirty = FAILED(hr);
+    return SUCCEEDED(hr);
+}
+
+void DrawAiBitmapD2D(WorkspaceState& s, ID2D1Bitmap* bmp, const RECT& dstRect, bool interactive) noexcept {
+    if (!bmp || dstRect.right <= dstRect.left || dstRect.bottom <= dstRect.top) return;
+    const D2D1_RECT_F destF = D2D1::RectF(
+        static_cast<float>(dstRect.left), static_cast<float>(dstRect.top),
+        static_cast<float>(dstRect.right), static_cast<float>(dstRect.bottom));
+    const D2D1_SIZE_U srcSize = bmp->GetPixelSize();
+    const float scale = std::max(
+        (destF.right - destF.left) / std::max(1.0f, static_cast<float>(srcSize.width)),
+        (destF.bottom - destF.top) / std::max(1.0f, static_cast<float>(srcSize.height)));
+    if (s.d2dContext) {
+        const D2D1_INTERPOLATION_MODE interp = interactive
+            ? D2D1_INTERPOLATION_MODE_LINEAR
+            : (scale >= 3.0f ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                             : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        s.d2dContext->DrawBitmap(bmp, &destF, 1.0f, interp);
+    } else if (s.d2dTarget) {
+        const D2D1_BITMAP_INTERPOLATION_MODE interp = (!interactive && scale >= 3.0f)
+            ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        s.d2dTarget->DrawBitmap(bmp, &destF, 1.0f, interp);
+    }
+}
+
+bool PaintWithD2D(WorkspaceState& s) {
+    if (!EnsureD2DTarget(s) || !s.d2dTarget || !s.d2dGdiInterop) return false;
+    RECT rc{};
+    GetClientRect(s.hwnd, &rc);
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return true;
+
+    RECT imageRect{};
+    const bool hasCanvas = s.canvasRect.right > s.canvasRect.left && s.canvasRect.bottom > s.canvasRect.top;
+    const COLORREF bg = editorshell::kCanvasColor;
+    const bool interactive = s.panning || s.transformDragKind != TransformDragKind::None ||
+        s.entryAnimationStartedAt != 0u || s.exitAnimationActive;
+
+    s.d2dTarget->BeginDraw();
+    s.d2dTarget->SetTransform(D2D1::Matrix3x2F::Identity());
+    s.d2dTarget->Clear(D2D1::ColorF(static_cast<float>(bg & 0xFFu) / 255.0f, static_cast<float>((bg >> 8u) & 0xFFu) / 255.0f, static_cast<float>((bg >> 16u) & 0xFFu) / 255.0f));
+
+    if (!s.preview.Empty() && hasCanvas) {
+        const D2D1_RECT_F canvasClip = D2D1::RectF(
+            static_cast<float>(s.canvasRect.left), static_cast<float>(s.canvasRect.top),
+            static_cast<float>(s.canvasRect.right), static_cast<float>(s.canvasRect.bottom));
+        s.d2dTarget->PushAxisAlignedClip(canvasClip, D2D1_ANTIALIAS_MODE_ALIASED);
+        imageRect = FitBitmapRect(s);
+        if (EnsureD2DAiBitmap(s, s.preview, s.d2dPreviewBitmap, s.d2dPreviewDirty)) {
+            DrawAiBitmapD2D(s, s.d2dPreviewBitmap.Get(), imageRect, interactive);
+        }
+        if (!s.detailPreview.Empty() && s.detailPagePixelWidth && s.detailPagePixelHeight &&
+            s.detailViewWidth && s.detailViewHeight) {
+            const double sx = static_cast<double>(imageRect.right - imageRect.left) / s.detailPagePixelWidth;
+            const double sy = static_cast<double>(imageRect.bottom - imageRect.top) / s.detailPagePixelHeight;
+            const RECT detailRect{
+                imageRect.left + static_cast<int>(std::lround(s.detailViewX * sx)),
+                imageRect.top + static_cast<int>(std::lround(s.detailViewY * sy)),
+                imageRect.left + static_cast<int>(std::lround((s.detailViewX + s.detailViewWidth) * sx)),
+                imageRect.top + static_cast<int>(std::lround((s.detailViewY + s.detailViewHeight) * sy))
+            };
+            if (EnsureD2DAiBitmap(s, s.detailPreview, s.d2dDetailBitmap, s.d2dDetailDirty)) {
+                DrawAiBitmapD2D(s, s.d2dDetailBitmap.Get(), detailRect, interactive);
+            }
+        }
+        const auto* page = CurrentPage(s);
+        if (page) {
+            const float selStroke = std::max(1.0f, static_cast<float>(UiPx(s.hwnd, 2)));
+            if (s.d2dSelectionBrush) {
+                for (const auto id : s.selection) {
+                    const auto* e = FindElement(s, id);
+                    if (!e || !e->bounds.Valid()) continue;
+                    const RECT box = PageBoundsToClientRect(s, e->bounds);
+                    s.d2dTarget->DrawRectangle(
+                        D2D1::RectF(static_cast<float>(box.left), static_cast<float>(box.top),
+                                    static_cast<float>(box.right), static_cast<float>(box.bottom)),
+                        s.d2dSelectionBrush.Get(), selStroke);
+                }
+            }
+            if (s.toolMode == ToolMode::Transform && s.supportsTransform && !s.selection.empty() &&
+                s.d2dTransformBrush && s.d2dHandleFillBrush) {
+                const AiRectF unionBounds = SelectionUnionBounds(s);
+                if (unionBounds.Valid()) {
+                    const RECT box = PageBoundsToClientRect(s, unionBounds);
+                    const float xformStroke = std::max(1.0f, static_cast<float>(UiPx(s.hwnd, 1)));
+                    s.d2dTarget->DrawRectangle(
+                        D2D1::RectF(static_cast<float>(box.left), static_cast<float>(box.top),
+                                    static_cast<float>(box.right), static_cast<float>(box.bottom)),
+                        s.d2dTransformBrush.Get(), xformStroke);
+                    const float radius = static_cast<float>(std::max(3, UiPx(s.hwnd, 4)));
+                    const auto drawHandle = [&](int hx, int hy) {
+                        const D2D1_RECT_F hr = D2D1::RectF(
+                            static_cast<float>(hx) - radius, static_cast<float>(hy) - radius,
+                            static_cast<float>(hx) + radius + 1.0f, static_cast<float>(hy) + radius + 1.0f);
+                        s.d2dTarget->FillRectangle(hr, s.d2dHandleFillBrush.Get());
+                        s.d2dTarget->DrawRectangle(hr, s.d2dTransformBrush.Get(), xformStroke);
+                    };
+                    drawHandle(box.left, box.top);
+                    drawHandle(box.right, box.top);
+                    drawHandle(box.left, box.bottom);
+                    drawHandle(box.right, box.bottom);
+                }
+            }
+        }
+        s.d2dTarget->PopAxisAlignedClip();
+    }
+
+    if (s.preview.Empty() || !s.exitAnimationActive) {
+        HDC interopDc = nullptr;
+        if (SUCCEEDED(s.d2dGdiInterop->GetDC(D2D1_DC_INITIALIZE_MODE_COPY, &interopDc)) && interopDc) {
+            if (s.preview.Empty()) {
+                SetBkMode(interopDc, TRANSPARENT);
+                SetTextColor(interopDc, RGB(82, 82, 82));
+                SelectObject(interopDc, UiFont(s));
+                RECT messageRect = s.canvasRect;
+                const bool openTimedOut = s.openWatchdogExpired &&
+                    s.openWatchdogExpired->load(std::memory_order_acquire);
+                if (!s.canvasError.empty() || openTimedOut) {
+                    const std::wstring reason = !s.canvasError.empty() ? s.canvasError :
+                        L"解析超过 8 秒，文件的 PDF 对象结构过于复杂或 PDFium 未能返回";
+                    const std::wstring text = L"无法显示 AI / PDF 编辑内容\n" + reason +
+                        L"\n\n请退出编辑后重试";
+                    const int inset = std::max(24, UiPx(s.hwnd, 80));
+                    InflateRect(&messageRect, -inset, -inset);
+                    DrawTextW(interopDc, text.c_str(), -1, &messageRect,
+                        DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+                } else {
+                    DrawLoadingLogoMark(s, interopDc, s.canvasRect);
+                }
+            }
+            if (!s.exitAnimationActive) {
+                editorshell::DrawDockedFrame(interopDc, rc, s.canvasRect);
+                const float scale = static_cast<float>(WorkspaceDpi(s.hwnd)) / 96.0f;
+                editorshell::DrawHistoryPane(interopDc, s.inspectorSplit, s.uiFont, s.historyCollapsed,
+                    static_cast<int>(s.history.size() + 1), static_cast<int>(s.historyCursor),
+                    s.historyScroll, scale,
+                    [&s](int i) -> std::wstring {
+                        if (i == 0) return L"原始状态";
+                        switch (s.history[static_cast<std::size_t>(i - 1)].kind) {
+                            case HistoryEntry::Kind::Visibility: return L"图层可见性";
+                            case HistoryEntry::Kind::Adjustment: return L"色彩调整";
+                            case HistoryEntry::Kind::FillColorBatch: return L"修改颜色";
+                            case HistoryEntry::Kind::Transform: return L"变换元素";
+                        }
+                        return L"编辑操作";
+                    });
+            }
+            s.d2dGdiInterop->ReleaseDC(nullptr);
+        }
+    }
+
+    const HRESULT endHr = s.d2dTarget->EndDraw();
+    if (endHr == D2DERR_RECREATE_TARGET) {
+        ReleaseD2DResources(s);
+        return false;
+    }
+    return SUCCEEDED(endHr);
+}
+
 bool EnsurePaintBackbuffer(WorkspaceState& s, HDC target, int width, int height) {
     if (width <= 0 || height <= 0) return false;
     if (s.backbufferDc && s.backbufferBitmap && s.backbufferWidth == width && s.backbufferHeight == height)
@@ -2531,6 +2798,7 @@ void Paint(WorkspaceState& s, HDC dc) {
             s.snapshot.pages.size(), static_cast<std::uint32_t>(std::max(width, 0)),
             static_cast<std::uint32_t>(std::max(height, 0)),
             CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
+    if (PaintWithD2D(s)) return;
     if (!EnsurePaintBackbuffer(s, dc, width, height)) {
         PaintToSurface(s, dc);
         return;
@@ -2913,7 +3181,7 @@ void ChangePage(WorkspaceState& s, int delta) {
     if (next < 0 || next >= static_cast<int>(s.snapshot.pages.size())) return;
     s.pageIndex = static_cast<std::uint32_t>(next);
     s.selection.clear(); s.selectionAnchorId = 0; s.viewZoom = 1.0; s.viewPanX = 0; s.viewPanY = 0;
-    s.detailPreview = {}; s.detailPagePixelWidth = s.detailPagePixelHeight = 0;
+    s.detailPreview = {}; s.d2dDetailDirty = true; s.detailPagePixelWidth = s.detailPagePixelHeight = 0;
     s.detailViewX = s.detailViewY = s.detailViewWidth = s.detailViewHeight = 0;
     ClearClusterSession(s);
     BuildTree(s); SyncAdjustmentControls(s); ChooseInitialView(s);
@@ -3947,8 +4215,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             s->canvasError.clear();
             if (!result->preview.Empty()) CompositePreviewOntoEditorBackground(result->preview);
             s->snapshot = std::move(result->snapshot); s->preview = std::move(result->preview);
+            s->d2dPreviewDirty = true;
             s->previewIsEmbeddedFallback = result->previewIsEmbeddedFallback;
             s->detailPreview = {};
+            s->d2dDetailDirty = true;
             s->detailPagePixelWidth = s->detailPagePixelHeight = 0;
             s->detailViewX = s->detailViewY = s->detailViewWidth = s->detailViewHeight = 0;
             RebuildElementIndex(*s);
@@ -4016,12 +4286,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     // At the initial fit it covers the complete workspace; later
                     // zoom renders can therefore layer detail over it normally.
                     s->preview = std::move(result->preview);
+                    s->d2dPreviewDirty = true;
                     s->detailPreview = {};
+                    s->d2dDetailDirty = true;
                     s->detailPagePixelWidth = s->detailPagePixelHeight = 0;
                     s->detailViewX = s->detailViewY = 0;
                     s->detailViewWidth = s->detailViewHeight = 0;
                 } else {
                     s->detailPreview = std::move(result->preview);
+                    s->d2dDetailDirty = true;
                     s->detailPagePixelWidth = result->pagePixelWidth;
                     s->detailPagePixelHeight = result->pagePixelHeight;
                     s->detailViewX = result->viewX;
@@ -4204,6 +4477,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, kTimerColorApply);
             KillTimer(hwnd, kTimerTreeFilter);
             KillTimer(hwnd, kTimerLogoLoading);
+            ReleaseD2DResources(*s);
             ReleasePaintBackbuffer(*s);
             if (s->transformDragKind != TransformDragKind::None) EndTransformDrag(*s,false);
             if (s->panning && GetCapture() == hwnd) ReleaseCapture();

@@ -326,6 +326,48 @@ bool PdfDocumentSession::RenderPreview(
 }
 
 // ---------------------------------------------------------------------------
+// RenderPreviewRegion — probe primary
+// ---------------------------------------------------------------------------
+bool PdfDocumentSession::RenderPreviewRegion(
+    std::uint32_t pageIndex, const PdfPageRegionSpec& region,
+    std::shared_ptr<DecodedImage>& out, std::wstring& error,
+    const PdfCancellationProbe& probe, bool highPriority) {
+    out.reset();
+    error.clear();
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
+        error = L"PDF 页码无效";
+        return false;
+    }
+    if (!region.Valid()) {
+        error = L"PDF 局部渲染区域无效";
+        return false;
+    }
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPreviewRegion(
+            pageIndex, region, out, error, probe, highPriority);
+    }
+
+    const CallStatus remote = PdfWorkerClient::Shared().RenderPreviewRegion(
+        impl_->path, pageIndex, region, out, error, probe, 0u);
+    if (remote == CallStatus::Success) return true;
+    if (!ShouldFallback(remote)) return false;
+
+    auto fallback = impl_->EnsureFallback(error, probe);
+    return fallback && fallback->RenderPreviewRegion(
+        pageIndex, region, out, error, probe, highPriority);
+}
+
+bool PdfDocumentSession::RenderPreviewRegion(
+    std::uint32_t pageIndex, const PdfPageRegionSpec& region,
+    std::shared_ptr<DecodedImage>& out, std::wstring& error,
+    const std::atomic<bool>* cancel, bool highPriority) {
+    if (!cancel) return RenderPreviewRegion(pageIndex, region, out, error, PdfCancellationProbe{}, highPriority);
+    return RenderPreviewRegion(pageIndex, region, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }),
+        highPriority);
+}
+
+// ---------------------------------------------------------------------------
 // RenderPreviewBatch — probe primary
 // ---------------------------------------------------------------------------
 bool PdfDocumentSession::RenderPreviewBatch(
