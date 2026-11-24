@@ -159,11 +159,14 @@ A Worker may own only execution-local state needed to service requests:
 
 A Worker does not own current page/file/zoom/selection/mode/tool/dirty state. It receives RequestId/generation as input and returns results tagged with them.
 
-## 4. RAW worker
+## 4. RAW, Media, and Restore workers
 
-Qiewer already had RAW process isolation. The RAW worker performs LibRaw open/unpack and the production RawCore path after unpack for supported classic Bayer data.
+Qiewer isolates heavy third-party media and restore libraries behind execution-only child processes:
 
-Current behavior:
+- **`QiewerMediaWorker.exe` (protocol 1.0, `src/ipc/media_worker_protocol.h`)**: handles LibRaw/RawCore RAW decode (including shooting metadata and bounded drafts) and PNG perceptual quantization over an overlapped named pipe and shared-memory surfaces (`CpuSharedSurface`). After LibRaw unpack, supported classic Bayer data in the Full profile uses production RawCore (with optional CUDA acceleration and mandatory frozen CPU fallback); unsupported/fault paths retain guarded legacy LibRaw fallback. Legacy one-shot `--raw-worker-*` / `--png-worker` modes remain supported as bounded rollback paths.
+- **`QiewerRestoreWorker.exe` (protocol 1.0, `src/ipc/restore_worker_protocol.h`)**: executes OpenCV-based restoration (`src/restore_engine.cpp`) out of process over an overlapped named pipe and shared memory; `ViewerApp` retains `RestoreExecutionService`, `RestoreArtifactCache`, generation, cancellation, and commit authority.
+
+Current RAW worker behavior:
 
 - RawCore produces scene/working-linear RGB;
 - supported Full-profile production RAW input uses RawCore; Draft retains bounded LibRaw half-size development;
@@ -210,8 +213,8 @@ foreground request. Shutdown and a newer queued request release obsolete payload
 
 Worker side:
 
-- `QiewerModelWorker.exe` executes heavy model/scene/render work;
-- model protocol **1.3** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`;
+- `QiewerModelWorker.exe` executes heavy model/scene/render work and 2D HDR/EXR/DDS decoding;
+- model protocol **1.4** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`; protocol 1.4 adds `--browse2d-only` 2D HDR/EXR/DDS decode isolation (draining/rejecting 3D scene requests in browse-only mode) routed through `ViewerApp::DecodePreviewCoreHdrRaster` and `ModelWorkerPreviewBridge`;
 - model protocol supports load/stage/activate, environment, control, resize, release and shutdown;
 - rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease` using the **pull-handle model**: the worker retains its local DXGI shared handle and transmits only its numeric handle value; the host validates the complete response envelope/payload before pulling the handle via `DuplicateHandle(workerProcess, ...)` into local RAII ownership;
 - normal navigation (`OnCurrentFileChanged` / `LeaveAdvanced` / `ClearForNavigation`) signals `CancelPendingIo()` and sends non-blocking `ReleaseScene` when idle to keep the D3D11 device and compiled shaders warm across 3D switches (with a 200-scene bridge rotation cap and 45-second idle auto-exit when no scene is loaded); hard process reset is reserved for transport/protocol faults, timeout, crash, cancellation during an active I/O, or shutdown;
@@ -485,6 +488,11 @@ A new worker proposal must specify:
 
 If the proposal also moves business authority, it is not a worker-only change and requires a separate architecture decision.
 
+### Phase 3 architecture evaluations (`3.2C` & multi-window worker pool)
+
+- **`3.2C` AI/PSD heavy mutation isolation evaluation**: `AiElementEdit` (PDFium vector edit/export) and `PsdQuickEdit` (TySh/layer edit/export) currently remain isolated behind their dedicated workspace sessions and worker threads in-process (upgraded in M3-4 to Direct2D 1.1 hardware presentation). Moving full interactive mutation graphs and undo history out of process would require serializing mutable PDFium/PSD document graphs and duplicating transaction/undo state; because existing single-file crash blast radius is already bounded to one `Qiewer.exe` window and no second writable authority is permitted, full out-of-process AI/PSD mutation is **evaluated and deferred**. Trigger criteria to revisit: reproducible production crashes in PDFium/PSD mutation on valid user files that cannot be mitigated via input validation or read-only preflight.
+- **Multi-window shared stateless worker pool evaluation**: Qiewer currently launches per-window child workers bound to each `Qiewer.exe` host Job Object. Sharing a per-user named-pipe stateless pool for `QiewerMediaWorker` / `QiewerRestoreWorker` across multiple open `Qiewer.exe` windows could amortize LibRaw/OpenCV DLL working sets across 3–4 concurrent windows, but introduces cross-window crash blast radius (one poison file killing a shared worker interrupts other windows), cross-process fair cancellation/priority contention, and complex reference-counted pool shutdown instead of deterministic Job Object teardown. Per-window worker isolation with idle auto-exit (30–45 s) is therefore **retained as the current architecture**, and cross-window worker pooling remains **evaluated and deferred** unless measured multi-window memory pressure justifies an explicit brokered lease design.
+
 
 ### Release preflight artifact scope
 
@@ -508,12 +516,17 @@ and surface/lease descriptor does the host pull the handle via
 `DuplicateHandle(workerProcess, ...)` into local RAII ownership; any invalid value or
 failed pull retires and resets the worker without adopting an unvalidated handle.
 
-PDF replies use the PDF-specific wire revision **1.3** over the shared execution-only
+PDF replies use the PDF-specific wire revision **1.4** over the shared execution-only
 Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, zero inherited handles,
-no 15 ms `PeekNamedPipe` polling sleep), retaining the 1.1 pull-handle and 1.2 export
-identity semantics while adding:
+no 15 ms `PeekNamedPipe` polling sleep), retaining the 1.1 pull-handle, 1.2 export
+identity, and 1.3 ring/batch semantics while adding:
+- **high-zoom viewport region rendering** (`RenderPreviewRegion = 0x020c` with `RenderRegionPayload`
+  over `foregroundChannel_`, reusing `SurfaceReady` and ring slot 0) backed by WinRT
+  `Windows.Data.Pdf` `PdfPageRenderOptions::SourceRect` (clamped strictly to page DIP bounds,
+  output capped at 4096×4096) so >4096 px zoomed views render crisp local regions on top of the
+  existing full-page base bitmap without replacing WinRT with PDFium;
 - **dual-channel decoupling** (`foregroundChannel_` for `Open` / `PageDescriptor` /
-  interactive `RenderPreview`; `backgroundChannel_` for `RenderPreviewBatch`,
+  interactive `RenderPreview` / `RenderPreviewRegion`; `backgroundChannel_` for `RenderPreviewBatch`,
   `ExtractTextPages`, `SearchText`, `HasText`, and `RenderPng` export) with independent
   `ioMutex_` and worker processes so background thumbnails/search/export never block
   foreground page flips;

@@ -919,6 +919,14 @@ Upon short-term return with matching verified `FileIdentityRecord`, the document
 for fresh structural metadata, but already-cached page rasters skip `RenderPreview`, allowing
 instant return without redundant decoding.
 
+High-zoom PDF viewport overlays (`PdfAsyncKind::PageRegion`) keep at most **one** active
+`ViewerApp`-owned presentation tile (never admitted into `PdfSessionRuntime`'s 32-entry
+full-page CPU LRU). Requests are debounced on zoom-end and pan/scroll settle only when the
+displayed page edge exceeds 4096 px (single-page / continuous non-spread views), carry the
+current document generation, page index, file identity, and cancellable region request
+generation, and are immediately cancelled and discarded on zoom-out <=4096 px, Fit reset,
+page change, document exit, or D2D device-resource loss.
+
 ### 6.4.1 PDF request and export cancellation
 
 The in-process PDF document executor retains native work independently of the
@@ -1168,7 +1176,7 @@ Worker process/thread responsibilities are deliberately narrow:
 
 Workers do not own current file, page, zoom, selection, tool, mode, document dirty state or session generation.
 
-For 3D, `AdvancedPreviewHost` remains path/generation/mode/presentation authority. For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority. RAW worker executes RawCore but does not become Viewer authority.
+For 3D and 2D HDR/EXR/DDS browse isolation, `AdvancedPreviewHost` / `ViewerApp` remain path/generation/mode/presentation authorities (`QiewerModelWorker.exe` v1.4 is execution-only). For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority (`QiewerPdfWorker.exe` v1.4 executes WinRT full-page and `SourceRect` region renders). `QiewerMediaWorker.exe` (RAW + PNG quantization) and `QiewerRestoreWorker.exe` (OpenCV restore) execute isolated compute over shared memory without owning Viewer/Edit generations, caches, or shutdown decisions.
 
 ## 7.1 Restore artifact memory and cache-miss boundary
 
