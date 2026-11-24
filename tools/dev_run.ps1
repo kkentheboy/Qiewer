@@ -253,6 +253,21 @@ if ($Mode -eq 'Verify') {
         (Get-FileHash -LiteralPath $fixedTransport -Algorithm SHA256).Hash) {
         throw 'Fixed DEV Shell transport differs from this build.'
     }
+    foreach ($workerExe in @(
+        'QiewerMediaWorker.exe',
+        'QiewerRestoreWorker.exe',
+        'QiewerPdfWorker.exe',
+        'QiewerModelWorker.exe'
+    )) {
+        $sourceWorker = Join-Path $runtimeBuild $workerExe
+        $fixedWorker = Join-Path $run $workerExe
+        if (-not (Test-Path -LiteralPath $sourceWorker -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $fixedWorker -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $sourceWorker -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $fixedWorker -Algorithm SHA256).Hash) {
+            throw "Fixed DEV worker differs from this build: $workerExe"
+        }
+    }
     Write-Output "Verified=$fixedExe"
     Write-Output "Source=$exe"
     Write-Output "SHA256=$sourceHash"

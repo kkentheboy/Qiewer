@@ -127,12 +127,6 @@ public:
             error = L"3D worker: model request cancelled.";
             return false;
         }
-        ResetCancelEventLocked();
-        if (shouldCancel && shouldCancel()) {
-            error = L"3D worker: model request cancelled.";
-            return false;
-        }
-        if (!EnsureWorkerLocked(error, shouldCancel)) return false;
         LoadModelPayload payload{};
         payload.width = width;
         payload.height = height;
@@ -142,22 +136,51 @@ public:
             error = L"3D worker: invalid model path.";
             return false;
         }
-        const RequestId requestId = NextRequestIdLocked();
-        if (!SendPathMessageLocked(
-                MessageType::LoadModel, generation, payload, path, requestId,
-                kControlTimeoutMs, shouldCancel, error)) {
-            AppendWorkerExitDiagnosticLocked(error);
-            ResetWorkerLocked();
+
+        // Allow at most one transparent relaunch if the previous idle worker exited cleanly (exit code 0).
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ResetCancelEventLocked();
+            if (shouldCancel && shouldCancel()) {
+                error = L"3D worker: model request cancelled.";
+                return false;
+            }
+            if (!EnsureWorkerLocked(error, shouldCancel)) return false;
+            const RequestId requestId = NextRequestIdLocked();
+            if (!SendPathMessageLocked(
+                    MessageType::LoadModel, generation, payload, path, requestId,
+                    kControlTimeoutMs, shouldCancel, error)) {
+                const bool cancelledNow = IsCancelledLocked(shouldCancel);
+                const bool cleanIdleExit = attempt == 0 && !cancelledNow && IsCleanIdleWorkerExitLocked();
+                if (!cleanIdleExit) AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+                if (cleanIdleExit) {
+                    error.clear();
+                    continue;
+                }
+                return false;
+            }
+            const ResponseOutcome outcome = stageOnly
+                ? ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error)
+                : ReadSurfaceLocked(generation, requestId, surface, kLoadTimeoutMs, shouldCancel, error);
+            if (outcome == ResponseOutcome::Success) return true;
+            if (outcome == ResponseOutcome::TransportFailure) {
+                const bool cancelledNow = IsCancelledLocked(shouldCancel);
+                const bool cleanIdleExit = attempt == 0 && !cancelledNow && IsCleanIdleWorkerExitLocked();
+                if (!cleanIdleExit) AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+                if (cleanIdleExit) {
+                    error.clear();
+                    continue;
+                }
+                return false;
+            }
+            if (NeedsWorkerReset(outcome)) {
+                if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+            }
             return false;
         }
-        const ResponseOutcome outcome = stageOnly
-            ? ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error)
-            : ReadSurfaceLocked(generation, requestId, surface, kLoadTimeoutMs, shouldCancel, error);
-        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
-            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
-            ResetWorkerLocked();
-        }
-        return outcome == ResponseOutcome::Success;
+        return false;
     }
 
     // Resize runs on the Host's existing coalescing worker, never on the UI thread.
@@ -406,6 +429,18 @@ private:
 
     bool WorkerAliveLocked() const noexcept {
         return process_ && WaitForSingleObject(process_.Get(), 0u) == WAIT_TIMEOUT;
+    }
+
+    bool IsCancelledLocked(const std::function<bool()>& shouldCancel) const noexcept {
+        return (cancelEvent_ && WaitForSingleObject(cancelEvent_.Get(), 0u) == WAIT_OBJECT_0) ||
+               (shouldCancel && shouldCancel());
+    }
+
+    bool IsCleanIdleWorkerExitLocked() const noexcept {
+        if (!process_) return false;
+        if (WaitForSingleObject(process_.Get(), 100u) != WAIT_OBJECT_0) return false;
+        DWORD exitCode = STILL_ACTIVE;
+        return GetExitCodeProcess(process_.Get(), &exitCode) && exitCode == 0u;
     }
 
     void AppendWorkerExitDiagnosticLocked(std::wstring& error) const noexcept {
@@ -785,38 +820,65 @@ private:
         }
 
         std::lock_guard<std::mutex> lock(ioMutex_);
-        if (!EnsureWorkerLocked(error, shouldCancel)) {
-            const bool cancelledNow = shouldCancel && shouldCancel();
-            ResetWorkerLocked();
-            return cancelledNow
-                ? Browse2DTransportOutcome::Cancelled
-                : Browse2DTransportOutcome::TransportFailed;
-        }
-        ResetCancelEventLocked();
-
         DecodeBrowse2DPayload req{};
         req.maximumEdge = maximumEdge;
         req.pathChars = static_cast<std::uint32_t>(path.size());
         req.bounded = bounded ? 1u : 0u;
-        const RequestId requestId = NextRequestIdLocked();
-        if (!SendPathMessageLocked(
-                MessageType::DecodeBrowse2D, generation, req, path, requestId,
-                kLoadTimeoutMs, shouldCancel, error)) {
-            const bool cancelledNow = shouldCancel && shouldCancel();
-            ResetWorkerLocked();
-            return cancelledNow
-                ? Browse2DTransportOutcome::Cancelled
-                : Browse2DTransportOutcome::TransportFailed;
-        }
 
+        // Allow at most one transparent relaunch if the previous idle worker exited cleanly (exit code 0).
         fasticc::ipc::MessageHeader header{};
-        if (!ReadExactLocked(&header, sizeof(header), kLoadTimeoutMs, shouldCancel, error)) {
-            const bool cancelledNow = shouldCancel && shouldCancel();
-            AppendWorkerExitDiagnosticLocked(error);
-            ResetWorkerLocked();
-            return cancelledNow
-                ? Browse2DTransportOutcome::Cancelled
-                : Browse2DTransportOutcome::TransportFailed;
+        RequestId requestId = 0u;
+        bool receivedHeader = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ResetCancelEventLocked();
+            if (shouldCancel && shouldCancel()) {
+                error = L"3D worker: 2D decode cancelled.";
+                return Browse2DTransportOutcome::Cancelled;
+            }
+            if (!EnsureWorkerLocked(error, shouldCancel)) {
+                const bool cancelledNow = IsCancelledLocked(shouldCancel);
+                ResetWorkerLocked();
+                return cancelledNow
+                    ? Browse2DTransportOutcome::Cancelled
+                    : Browse2DTransportOutcome::TransportFailed;
+            }
+            ResetCancelEventLocked();
+
+            requestId = NextRequestIdLocked();
+            if (!SendPathMessageLocked(
+                    MessageType::DecodeBrowse2D, generation, req, path, requestId,
+                    kLoadTimeoutMs, shouldCancel, error)) {
+                const bool cancelledNow = IsCancelledLocked(shouldCancel);
+                const bool cleanIdleExit = attempt == 0 && !cancelledNow && IsCleanIdleWorkerExitLocked();
+                if (!cleanIdleExit) AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+                if (cleanIdleExit) {
+                    error.clear();
+                    continue;
+                }
+                return cancelledNow
+                    ? Browse2DTransportOutcome::Cancelled
+                    : Browse2DTransportOutcome::TransportFailed;
+            }
+
+            if (!ReadExactLocked(&header, sizeof(header), kLoadTimeoutMs, shouldCancel, error)) {
+                const bool cancelledNow = IsCancelledLocked(shouldCancel);
+                const bool cleanIdleExit = attempt == 0 && !cancelledNow && IsCleanIdleWorkerExitLocked();
+                if (!cleanIdleExit) AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+                if (cleanIdleExit) {
+                    error.clear();
+                    continue;
+                }
+                return cancelledNow
+                    ? Browse2DTransportOutcome::Cancelled
+                    : Browse2DTransportOutcome::TransportFailed;
+            }
+            receivedHeader = true;
+            break;
+        }
+        if (!receivedHeader) {
+            return Browse2DTransportOutcome::TransportFailed;
         }
 
         const auto headerError = model3d::ValidateHeader(header);

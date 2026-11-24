@@ -401,6 +401,125 @@ void CheckStreamingMetadataAcrossChunkBoundaryAndBatchedDecode(
         roundtrip.bgraPixels.size() == decoded.bgraPixels.size());
 }
 
+std::vector<BYTE> MakeExifWithColorSpacePayload(
+    ByteOrder order,
+    std::uint16_t orientationValue,
+    std::uint16_t colorSpaceValue,
+    bool corruptExifPointer = false) {
+    std::vector<BYTE> payload{'E', 'x', 'i', 'f', 0u, 0u};
+    payload.push_back(IsLittle(order) ? 'I' : 'M');
+    payload.push_back(IsLittle(order) ? 'I' : 'M');
+    Append16(payload, 42u, order);
+    Append32(payload, 8u, order);  // IFD0 offset
+
+    // IFD0: 2 entries (Orientation 0x0112, ExifIFDPointer 0x8769) + next IFD (4 bytes)
+    // IFD0 starts at TIFF offset 8: 2 + 2*12 + 4 = 30 -> ExifIFD starts at TIFF offset 38.
+    const std::uint32_t exifIfdOffset = corruptExifPointer ? 0xffffffffu : 38u;
+    Append16(payload, 2u, order);
+    // Entry 0: Orientation (0x0112, SHORT=3, count=1)
+    Append16(payload, 0x0112u, order);
+    Append16(payload, 3u, order);
+    Append32(payload, 1u, order);
+    Append16(payload, orientationValue, order);
+    Append16(payload, 0u, order);
+    // Entry 1: ExifIFDPointer (0x8769, LONG=4, count=1)
+    Append16(payload, 0x8769u, order);
+    Append16(payload, 4u, order);
+    Append32(payload, 1u, order);
+    Append32(payload, exifIfdOffset, order);
+    // Next IFD offset = 0
+    Append32(payload, 0u, order);
+
+    if (!corruptExifPointer) {
+        // Exif SubIFD at TIFF offset 38: 1 entry (ColorSpace 0xA001, SHORT=3, count=1)
+        Append16(payload, 1u, order);
+        Append16(payload, 0xa001u, order);
+        Append16(payload, 3u, order);
+        Append32(payload, 1u, order);
+        Append16(payload, colorSpaceValue, order);
+        Append16(payload, 0u, order);
+        Append32(payload, 0u, order);
+    }
+    return payload;
+}
+
+std::optional<std::uint16_t> FindExifColorSpace(const std::vector<BYTE>& jpeg) {
+    static constexpr BYTE kExif[] = {'E', 'x', 'i', 'f', 0u, 0u};
+    for (std::size_t index = 0u; index + sizeof(kExif) + 8u <= jpeg.size(); ++index) {
+        if (std::memcmp(jpeg.data() + index, kExif, sizeof(kExif)) != 0) continue;
+        const std::size_t tiffStart = index + sizeof(kExif);
+        const bool little = jpeg[tiffStart] == 'I' && jpeg[tiffStart + 1u] == 'I';
+        const bool big = jpeg[tiffStart] == 'M' && jpeg[tiffStart + 1u] == 'M';
+        if (!little && !big) continue;
+        const ByteOrder order = little ? ByteOrder::Little : ByteOrder::Big;
+        if (Read16(jpeg.data() + tiffStart + 2u, order) != 42u) continue;
+        const std::size_t tiffBytes = jpeg.size() - tiffStart;
+        const std::size_t ifdOffset = static_cast<std::size_t>(Read32(jpeg.data() + tiffStart + 4u, order));
+        if (ifdOffset > tiffBytes || tiffBytes - ifdOffset < 2u) continue;
+        const std::size_t ifdStart = tiffStart + ifdOffset;
+        const std::uint16_t count = Read16(jpeg.data() + ifdStart, order);
+        if (static_cast<std::size_t>(count) * 12u > (tiffBytes - ifdOffset) - 2u) continue;
+        for (std::uint16_t i = 0u; i < count; ++i) {
+            const std::size_t entry = ifdStart + 2u + static_cast<std::size_t>(i) * 12u;
+            if (Read16(jpeg.data() + entry, order) != 0x8769u ||
+                Read16(jpeg.data() + entry + 2u, order) != 4u ||
+                Read32(jpeg.data() + entry + 4u, order) != 1u) {
+                continue;
+            }
+            const std::size_t exifOff = static_cast<std::size_t>(Read32(jpeg.data() + entry + 8u, order));
+            if (exifOff > tiffBytes || tiffBytes - exifOff < 2u) continue;
+            const std::size_t exifStart = tiffStart + exifOff;
+            const std::uint16_t exifCount = Read16(jpeg.data() + exifStart, order);
+            if (static_cast<std::size_t>(exifCount) * 12u > (tiffBytes - exifOff) - 2u) continue;
+            for (std::uint16_t j = 0u; j < exifCount; ++j) {
+                const std::size_t sub = exifStart + 2u + static_cast<std::size_t>(j) * 12u;
+                if (Read16(jpeg.data() + sub, order) == 0xa001u &&
+                    Read16(jpeg.data() + sub + 2u, order) == 3u &&
+                    Read32(jpeg.data() + sub + 4u, order) >= 1u) {
+                    return Read16(jpeg.data() + sub + 8u, order);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void CheckFastMemoryEncodeNormalizesExifColorSpace(
+    const std::filesystem::path& fixture,
+    const std::filesystem::path& root) {
+    const auto fixtureBytes = ReadBytes(fixture);
+    for (const ByteOrder order : {ByteOrder::Little, ByteOrder::Big}) {
+        const std::string suffix = IsLittle(order) ? "le" : "be";
+        const auto source = root / ("exif_colorspace2_" + suffix + ".jpg");
+        WriteBytes(source, AddExifApp1(
+            fixtureBytes, MakeExifWithColorSpacePayload(order, 6u, 2u, false)));
+
+        fasticc::FastJpegEncodeOptions options{};
+        options.quality = 90;
+        options.metadataSource = source.wstring();
+        std::vector<BYTE> encoded;
+        std::wstring error;
+        CHECK(fasticc::EncodeJpegFastMemory(MakeImage(), options, encoded, {}, &error));
+        CHECK(error.empty() && !encoded.empty());
+
+        const auto orientation = FindOrientation(encoded);
+        const auto colorSpace = FindExifColorSpace(encoded);
+        CHECK(orientation.has_value() && orientation.value() == 1u);
+        CHECK(colorSpace.has_value() && colorSpace.value() == 1u);
+
+        // Corrupt ExifIFDPointer must fail-safe without out-of-bounds access.
+        const auto corruptSource = root / ("exif_corrupt_subifd_" + suffix + ".jpg");
+        WriteBytes(corruptSource, AddExifApp1(
+            fixtureBytes, MakeExifWithColorSpacePayload(order, 6u, 2u, true)));
+        options.metadataSource = corruptSource.wstring();
+        encoded.clear();
+        CHECK(fasticc::EncodeJpegFastMemory(MakeImage(), options, encoded, {}, &error));
+        CHECK(error.empty() && !encoded.empty());
+        const auto corruptOrient = FindOrientation(encoded);
+        CHECK(corruptOrient.has_value() && corruptOrient.value() == 1u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -444,6 +563,7 @@ int main() {
 
     CheckLosslessRotateQuarterTurnsAndMetadata(fixture, root);
     CheckStreamingMetadataAcrossChunkBoundaryAndBatchedDecode(fixture, root);
+    CheckFastMemoryEncodeNormalizesExifColorSpace(fixture, root);
 
     std::cout << "[PASS] JPEG EXIF bounds and endian regression\n";
     return 0;

@@ -1148,9 +1148,30 @@ void NormalizeExifOrientation(std::vector<unsigned char>& payload) {
     const std::uint16_t count = Read16(ifd, little);
     const std::size_t entryBytes = static_cast<std::size_t>(count) * 12u;
     if (entryBytes > ifdRemaining - 2u) return;
+    std::uint32_t exifIfdOffset = 0u;
     for (std::uint16_t i = 0u; i < count; ++i) {
         unsigned char* entry = ifd + 2u + static_cast<std::size_t>(i) * 12u;
-        if (Read16(entry, little) == 0x0112u && Read16(entry + 2u, little) == 3u &&
+        const std::uint16_t tag = Read16(entry, little);
+        const std::uint16_t type = Read16(entry + 2u, little);
+        const std::uint32_t valueCount = Read32(entry + 4u, little);
+        if (tag == 0x0112u && type == 3u && valueCount >= 1u) {
+            Write16(entry + 8u, 1u, little);
+        } else if (tag == 0x8769u && type == 4u && valueCount == 1u) {
+            exifIfdOffset = Read32(entry + 8u, little);
+        }
+    }
+    if (exifIfdOffset == 0u) return;
+    const std::size_t exifOffsetSize = static_cast<std::size_t>(exifIfdOffset);
+    if (exifOffsetSize > tiffSize) return;
+    const std::size_t exifRemaining = tiffSize - exifOffsetSize;
+    if (exifRemaining < 2u) return;
+    unsigned char* exifIfd = tiff + exifOffsetSize;
+    const std::uint16_t exifCount = Read16(exifIfd, little);
+    const std::size_t exifEntryBytes = static_cast<std::size_t>(exifCount) * 12u;
+    if (exifEntryBytes > exifRemaining - 2u) return;
+    for (std::uint16_t i = 0u; i < exifCount; ++i) {
+        unsigned char* entry = exifIfd + 2u + static_cast<std::size_t>(i) * 12u;
+        if (Read16(entry, little) == 0xa001u && Read16(entry + 2u, little) == 3u &&
             Read32(entry + 4u, little) >= 1u) {
             Write16(entry + 8u, 1u, little);
             return;

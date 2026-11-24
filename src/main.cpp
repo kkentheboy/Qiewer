@@ -10596,6 +10596,19 @@ private:
                         return TRUE;
                     }
                 }
+                if (LOWORD(lParam) == HTCLIENT && ocrOverlay_.UsesSplitWorkspace()) {
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrSplitDivider) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
+                    POINT point{};
+                    GetCursorPos(&point);
+                    ScreenToClient(hwnd_, &point);
+                    if (OcrSplitDividerHit(point.x, point.y)) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                        return TRUE;
+                    }
+                }
                 if (LOWORD(lParam) == HTCLIENT && FullEditorVisible()) {
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::EditorHistoryDivider) {
                         SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
@@ -11963,6 +11976,10 @@ private:
                     }
                     // Captured scrubbing remains the sole page-input owner until release.
                     if (pdfPageScrubbing_ || pdfRuntime_.ZoomScrubbing()) return 0;
+                    if (ocrOverlay_.UsesSplitWorkspace()) {
+                        const RECT ocrViewport = ActiveImageViewportRect();
+                        if (!PtInRect(&ocrViewport, point)) return 0;
+                    }
                     UpdatePdfScrollIndicatorFromCursor();
                     StartPdfScrollIndicator(PdfNavigationBasePage());
                     const bool ctrlDown =
@@ -12057,6 +12074,13 @@ private:
                     ResetBrowseWheelZoomGroup();
                     return 0;
                 }
+                if (ocrOverlay_.UsesSplitWorkspace()) {
+                    const RECT ocrViewport = ActiveImageViewportRect();
+                    if (!PtInRect(&ocrViewport, point)) {
+                        ResetBrowseWheelZoomGroup();
+                        return 0;
+                    }
+                }
                 FinishTransientLayoutVisualsForInput();
                 const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                 const bool ctrlDown =
@@ -12069,7 +12093,7 @@ private:
                     return 0;
                 }
                 quickCropWheelRemainder_ = 0;
-                if (browseWheel && !ctrlDown && settings_.wheelBehavior == 1) {
+                if (browseWheel && !ocrOverlay_.UsesSplitWorkspace() && !ctrlDown && settings_.wheelBehavior == 1) {
                     ResetBrowseWheelZoomGroup();
                     normalWheelRemainder_ += wheelDelta;
                     int steps = 0;
@@ -12154,6 +12178,13 @@ private:
                 if (ToolbarPanelContainsPoint(point.x, point.y)) {
                     ResetBrowseWheelZoomGroup();
                     return 0;
+                }
+                if (ocrOverlay_.UsesSplitWorkspace()) {
+                    const RECT ocrViewport = ActiveImageViewportRect();
+                    if (!PtInRect(&ocrViewport, point)) {
+                        ResetBrowseWheelZoomGroup();
+                        return 0;
+                    }
                 }
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 ResetBrowseWheelZoomGroup();
@@ -12302,10 +12333,14 @@ private:
                     }
                 }
                 if (EditorChromeContainsPoint(x, y)) return 0;
+                if (ocrOverlay_.UsesSplitWorkspace() && OcrSplitDividerHit(x, y)) {
+                    ResetOcrSplitRatio();
+                    return 0;
+                }
                 if (pdfRuntime_.DocumentActive()) {
                     if (pdfRuntime_.PageSelectionActive() || PdfSelectionTopPanelContainsPoint(x, y) ||
                         ToolbarPanelContainsPoint(x, y) || PdfScrollIndicatorHitTest(x, y)) return 0;
-                    const RECT viewport = ImageViewportRect();
+                    const RECT viewport = ocrOverlay_.UsesSplitWorkspace() ? ActiveImageViewportRect() : ImageViewportRect();
                     if (x >= viewport.left && x < viewport.right && y >= viewport.top && y < viewport.bottom) {
                         if (pdfRuntime_.Fit()) ZoomPdfToActual(POINT{x, y});
                         else ResetPdfZoomToFit();
@@ -12412,6 +12447,10 @@ private:
                         InvalidateVisibleComparePanes();
                     }
                 } else {
+                    if (ocrOverlay_.UsesSplitWorkspace()) {
+                        const RECT ocrViewport = ActiveImageViewportRect();
+                        if (!PtInRect(&ocrViewport, POINT{x, y})) return 0;
+                    }
                     ToggleFitAndActual(x, y);
                 }
                 return 0;
@@ -12426,9 +12465,13 @@ private:
                 }
                 POINT point{info.ptsLocation.x, info.ptsLocation.y};
                 ScreenToClient(hwnd_, &point);
+                const RECT ocrGestureViewport = ocrOverlay_.UsesSplitWorkspace()
+                    ? ActiveImageViewportRect() : RECT{};
                 if (RunningImagePanelContainsPoint(point.x, point.y) ||
                     TemporaryGroupPanelContainsPoint(point.x, point.y) ||
-                    ToolbarPanelContainsPoint(point.x, point.y)) {
+                    ToolbarPanelContainsPoint(point.x, point.y) ||
+                    (ocrOverlay_.UsesSplitWorkspace() && !gesturePanActive_ &&
+                     !PtInRect(&ocrGestureViewport, point))) {
                     gestureZoomLastArgument_ = 0ull;
                     if (gesturePanActive_) {
                         gesturePanActive_ = false;
@@ -12694,6 +12737,10 @@ private:
                 if (rawJpegFormatButtonHovered_) {
                     rawJpegFormatButtonHovered_ = false;
                     InvalidateCurrentImageInfoArea();
+                }
+                if (ocrSplitDividerHovered_) {
+                    ocrSplitDividerHovered_ = false;
+                    InvalidateOcrSplitDividerArea();
                 }
                 UpdateToolbarAutoHideFromCursor();
                 ClearCrossWorkspaceHoverState();
@@ -21708,6 +21755,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CloseOcrWorkspace(bool animateLayout = true) {
+        if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrSplitDivider) {
+            CancelPointerInteraction();
+            EndPointerInteraction();
+        }
+        ocrSplitDividerHovered_ = false;
         const bool wasVisible = ocrOverlay_.IsVisible();
         const bool ownedSplit = ocrOverlay_.UsesSplitWorkspace();
         const D2D1_RECT_F splitStart = wasVisible && ownedSplit && bitmap_
@@ -36024,6 +36076,17 @@ void RefreshUiFeedbackTicker() {
             } else if (workspaceMode_ == WorkspaceMode::Normal && modelStaticPreviewActive_ && !bitmap_) {
                 DrawCurrentModelStaticPlaceholder();
             } else if (bitmap_) {
+                const bool clipToOcrImagePane = ocrOverlay_.UsesSplitWorkspace() && !normalRectVisualActive_;
+                if (clipToOcrImagePane) {
+                    const RECT ocrPane = OcrWorkspaceImageViewportRect();
+                    renderTarget_->PushAxisAlignedClip(
+                        D2D1::RectF(
+                            static_cast<float>(ocrPane.left),
+                            static_cast<float>(ocrPane.top),
+                            static_cast<float>(ocrPane.right),
+                            static_cast<float>(ocrPane.bottom)),
+                        D2D1_ANTIALIAS_MODE_ALIASED);
+                }
                 const bool edgeDropPreview = workspaceMode_ == WorkspaceMode::Normal &&
                     (edgeCompareDragTracking_ || edgeCompareGestureTracking_ || edgeComparePreviewAnimating_);
                 D2D1_RECT_F destination = edgeDropPreview
@@ -36158,6 +36221,7 @@ void RefreshUiFeedbackTicker() {
                 if (!editInspectionPresentation && IsCropMode()) DrawCropOverlay(destination);
                 if (!editInspectionPresentation && IsSplitMode()) DrawSplitOverlay(destination);
                 if (!editInspectionPresentation && IsRedactMode()) DrawRedactOverlay();
+                if (clipToOcrImagePane) renderTarget_->PopAxisAlignedClip();
             } else if (workspaceMode_ == WorkspaceMode::Normal && !files_.empty() && currentIndex_ < files_.size()) {
                 ID2D1Bitmap* thumb = ThumbnailBitmapForPath(files_[currentIndex_]);
                 if (thumb) {
@@ -36175,7 +36239,22 @@ void RefreshUiFeedbackTicker() {
                 }
             }
             DrawDeleteFeedbackOverlay();
-            if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) DrawPdfSearchHighlights();
+            if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
+                const bool clipHighlightsToOcrPane = ocrOverlay_.UsesSplitWorkspace() && !normalRectVisualActive_;
+                if (clipHighlightsToOcrPane) {
+                    const RECT ocrPane = OcrWorkspaceImageViewportRect();
+                    renderTarget_->PushAxisAlignedClip(
+                        D2D1::RectF(
+                            static_cast<float>(ocrPane.left),
+                            static_cast<float>(ocrPane.top),
+                            static_cast<float>(ocrPane.right),
+                            static_cast<float>(ocrPane.bottom)),
+                        D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                DrawPdfSearchHighlights();
+                if (clipHighlightsToOcrPane) renderTarget_->PopAxisAlignedClip();
+            }
+            if (ocrOverlay_.UsesSplitWorkspace()) DrawOcrSplitDivider();
             const bool previewGesture = !lightweightLiveResizePaint &&
                 (temporaryGroupRightTracking_ || edgeCompareDragTracking_ ||
                     (rightLoopSelectionVeilActive_ && CurrentHdrBrowse2D())) && CurrentStaticPreview2D();
@@ -46122,7 +46201,7 @@ void RefreshUiFeedbackTicker() {
             if (pdfRegionTile_.bitmap || pdfRegionCancel_) ClearPdfRegionTile(true);
             return;
         }
-        const RECT canvasRect = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+        const RECT canvasRect = ActiveImageViewportRect();
         const float visLeft = std::max(destination.left, static_cast<float>(canvasRect.left));
         const float visTop = std::max(destination.top, static_cast<float>(canvasRect.top));
         const float visRight = std::min(destination.right, static_cast<float>(canvasRect.right));
@@ -50599,17 +50678,56 @@ void RefreshUiFeedbackTicker() {
             static_cast<LONG>(rect.right), static_cast<LONG>(rect.bottom)};
     }
 
-    RECT OcrWorkspaceImageRect() const {
-        RECT canvas = ImageCanvasRect();
-        const LONG margin = MulDiv(16, static_cast<int>(currentDpi_), 96);
+    struct OcrSplitBounds {
+        LONG minSplit = 0;
+        LONG maxSplit = 0;
+    };
+
+    OcrSplitBounds OcrWorkspaceSplitBounds(const RECT& canvas) const {
         const LONG width = std::max<LONG>(1, canvas.right - canvas.left);
-        const LONG gutter = std::min<LONG>(MulDiv(16, static_cast<int>(currentDpi_), 96), width / 8);
-        const LONG split = canvas.left + width / 2;
-        canvas.left += margin;
-        canvas.top += margin;
-        canvas.bottom = std::max(canvas.top + 1, canvas.bottom - margin);
-        canvas.right = std::max(canvas.left + 1, split - gutter / 2);
+        const LONG minLeft = std::max<LONG>(MulDiv(260, static_cast<int>(currentDpi_), 96), width / 4);
+        const LONG minRight = std::max<LONG>(MulDiv(500, static_cast<int>(currentDpi_), 96),
+            static_cast<LONG>(std::lround(width * 0.30f)));
+        if (minLeft + minRight <= width) {
+            return {canvas.left + minLeft, canvas.right - minRight};
+        }
+        // Narrow window: keep the OCR result panel wide enough for readable text
+        // and its action controls, while reserving at least 30% for the image.
+        const LONG fallbackMin = std::min(canvas.right - 1,
+            canvas.left + std::max<LONG>(1, static_cast<LONG>(std::lround(width * 0.30f))));
+        const LONG preferredMax = std::min(canvas.left + width / 2, canvas.right - minRight);
+        const LONG fallbackMax = std::max(fallbackMin, std::min(canvas.right - 1, preferredMax));
+        return {fallbackMin, fallbackMax};
+    }
+
+    LONG OcrWorkspaceSplitX() const {
+        const RECT canvas = ImageCanvasRect();
+        const LONG width = std::max<LONG>(1, canvas.right - canvas.left);
+        const auto bounds = OcrWorkspaceSplitBounds(canvas);
+        const LONG desired = canvas.left + static_cast<LONG>(std::lround(
+            static_cast<float>(width) * std::clamp(ocrSplitRatio_, 0.1f, 0.9f)));
+        return std::clamp(desired, bounds.minSplit, bounds.maxSplit);
+    }
+
+    RECT OcrWorkspaceImageViewportRect() const {
+        RECT canvas = ImageCanvasRect();
+        const LONG split = OcrWorkspaceSplitX();
+        canvas.right = std::max(canvas.left + 1, split);
         return canvas;
+    }
+
+    RECT OcrWorkspaceImageRect() const {
+        RECT pane = OcrWorkspaceImageViewportRect();
+        const LONG margin = MulDiv(16, static_cast<int>(currentDpi_), 96);
+        const LONG paneW = std::max<LONG>(1, pane.right - pane.left);
+        const LONG paneH = std::max<LONG>(1, pane.bottom - pane.top);
+        const LONG insetX = std::min(margin, std::max<LONG>(0, (paneW - 1) / 2));
+        const LONG insetY = std::min(margin, std::max<LONG>(0, (paneH - 1) / 2));
+        pane.left += insetX;
+        pane.right = std::max(pane.left + 1, pane.right - insetX);
+        pane.top += insetY;
+        pane.bottom = std::max(pane.top + 1, pane.bottom - insetY);
+        return pane;
     }
 
     RECT OcrWorkspacePanelRect() const {
@@ -50617,7 +50735,7 @@ void RefreshUiFeedbackTicker() {
         const LONG margin = MulDiv(16, static_cast<int>(currentDpi_), 96);
         const LONG width = std::max<LONG>(1, canvas.right - canvas.left);
         const LONG gutter = std::min<LONG>(MulDiv(16, static_cast<int>(currentDpi_), 96), width / 8);
-        const LONG split = canvas.left + width / 2;
+        const LONG split = OcrWorkspaceSplitX();
         canvas.left = std::min(canvas.right - 1, split + gutter / 2);
         canvas.top += margin;
         canvas.bottom = std::max(canvas.top + 1, canvas.bottom - margin);
@@ -50625,8 +50743,107 @@ void RefreshUiFeedbackTicker() {
         return canvas;
     }
 
+    RECT ActiveImageViewportRect() const {
+        return ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageViewportRect() : ImageCanvasRect();
+    }
+
+    RECT ActiveImageFitRect() const {
+        return ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageFitViewportRect();
+    }
+
+    bool OcrSplitDividerHit(int x, int y) const {
+        if (!ocrOverlay_.UsesSplitWorkspace()) return false;
+        const RECT canvas = ImageCanvasRect();
+        if (y < canvas.top || y >= canvas.bottom) return false;
+        const auto bounds = OcrWorkspaceSplitBounds(canvas);
+        if (bounds.maxSplit <= bounds.minSplit) return false;
+        const float split = static_cast<float>(OcrWorkspaceSplitX());
+        return std::fabs(static_cast<float>(x) - split) <= UiF(7.0f);
+    }
+
+    void InvalidateOcrSplitDividerArea() {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        const RECT canvas = ImageCanvasRect();
+        const LONG split = OcrWorkspaceSplitX();
+        const LONG halfBand = std::max<LONG>(8, MulDiv(12, static_cast<int>(currentDpi_), 96));
+        RECT dirty{
+            std::max(canvas.left, split - halfBand),
+            canvas.top,
+            std::min(canvas.right, split + halfBand),
+            canvas.bottom
+        };
+        InvalidateRect(hwnd_, &dirty, FALSE);
+    }
+
+    void UpdateOcrSplitPosition(int x) {
+        if (!ocrOverlay_.UsesSplitWorkspace()) return;
+        const RECT canvas = ImageCanvasRect();
+        const LONG width = std::max<LONG>(1, canvas.right - canvas.left);
+        const LONG oldSplit = OcrWorkspaceSplitX();
+        const auto bounds = OcrWorkspaceSplitBounds(canvas);
+        const LONG clamped = std::clamp(static_cast<LONG>(x), bounds.minSplit, bounds.maxSplit);
+        ocrSplitRatio_ = std::clamp(
+            static_cast<float>(clamped - canvas.left) / static_cast<float>(width), 0.1f, 0.9f);
+        if (OcrWorkspaceSplitX() != oldSplit) {
+            if (zoomAnimating_) FinishSmoothZoomImmediately();
+            ClampPan();
+            ocrOverlay_.UpdatePosition(OcrWorkspacePanelRect());
+            InvalidateImagePresentation();
+        }
+    }
+
+    void ResetOcrSplitRatio() {
+        if (!ocrOverlay_.UsesSplitWorkspace()) return;
+        const LONG oldSplit = OcrWorkspaceSplitX();
+        ocrSplitRatio_ = 0.5f;
+        if (OcrWorkspaceSplitX() != oldSplit) {
+            if (zoomAnimating_) FinishSmoothZoomImmediately();
+            ClampPan();
+            ocrOverlay_.UpdatePosition(OcrWorkspacePanelRect());
+            InvalidateImagePresentation();
+        }
+    }
+
+    void DrawOcrSplitDivider() {
+        if (!renderTarget_ || !ocrOverlay_.UsesSplitWorkspace()) return;
+        const RECT canvas = ImageCanvasRect();
+        if (canvas.bottom <= canvas.top || canvas.right <= canvas.left) return;
+        const float splitX = static_cast<float>(OcrWorkspaceSplitX());
+        const bool dragging = pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrSplitDivider;
+        const bool active = dragging || ocrSplitDividerHovered_;
+        const auto bounds = OcrWorkspaceSplitBounds(canvas);
+        const bool resizable = bounds.maxSplit > bounds.minSplit;
+
+        if (ID2D1SolidColorBrush* lineBrush = GetCachedSolidColorBrush(
+                active ? D2D1::ColorF(0.20f, 0.20f, 0.20f, 0.45f)
+                       : D2D1::ColorF(0.20f, 0.20f, 0.20f, 0.22f))) {
+            renderTarget_->DrawLine(
+                D2D1::Point2F(splitX, static_cast<float>(canvas.top)),
+                D2D1::Point2F(splitX, static_cast<float>(canvas.bottom)),
+                lineBrush, std::max(1.0f, UiF(1.0f)));
+            SafeRelease(lineBrush);
+        }
+
+        if (resizable) {
+            const float centerY = (static_cast<float>(canvas.top) + static_cast<float>(canvas.bottom)) * 0.5f;
+            const float halfW = UiF(active ? 2.5f : 2.0f);
+            const float halfH = UiF(active ? 22.0f : 18.0f);
+            const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
+                D2D1::RectF(splitX - halfW, centerY - halfH, splitX + halfW, centerY + halfH),
+                halfW, halfW);
+            if (ID2D1SolidColorBrush* pillBrush = GetCachedSolidColorBrush(
+                    active ? D2D1::ColorF(0.84f, 0.57f, 0.31f, 0.92f)
+                           : D2D1::ColorF(0.45f, 0.47f, 0.50f, 0.52f))) {
+                renderTarget_->FillRoundedRectangle(pill, pillBrush);
+                SafeRelease(pillBrush);
+            }
+        }
+    }
+
     POINT ViewportCenterPoint() const {
-        const RECT viewport = fitMode_ ? ImageFitViewportRect() : ImageCanvasRect();
+        const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
+            ? ActiveImageViewportRect()
+            : (fitMode_ ? ImageFitViewportRect() : ImageCanvasRect());
         return POINT{
             (viewport.left + viewport.right) / 2,
             (viewport.top + viewport.bottom) / 2
@@ -50653,11 +50870,8 @@ void RefreshUiFeedbackTicker() {
     D2D1_RECT_F DestinationRect() const {
         const auto imageSize = ViewportImageSize();
         // Fit is deliberately toolbar-safe; every deliberate zoom/pan uses the real
-        // client canvas. Keeping the old safe viewport here was the reason crop and
-        // normal zoom still appeared clipped even after full-client invalidation.
-        const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
-            ? OcrWorkspaceImageRect()
-            : (fitMode_ ? ImageFitViewportRect() : ImageCanvasRect());
+        // active viewport (the left pane during OCR split, or full client canvas otherwise).
+        const RECT viewport = fitMode_ ? ActiveImageFitRect() : ActiveImageViewportRect();
         const float viewportWidth = static_cast<float>(viewport.right - viewport.left);
         const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
         const float scale = CurrentScale();
@@ -50672,9 +50886,7 @@ void RefreshUiFeedbackTicker() {
 
     D2D1_RECT_F DestinationRectForInspectionImage(UINT width, UINT height) const {
         if (width == 0u || height == 0u) return DestinationRect();
-        const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
-            ? OcrWorkspaceImageRect()
-            : (fitMode_ ? ImageFitViewportRect() : ImageCanvasRect());
+        const RECT viewport = fitMode_ ? ActiveImageFitRect() : ActiveImageViewportRect();
         const float viewportWidth = static_cast<float>(std::max<LONG>(1, viewport.right - viewport.left));
         const float viewportHeight = static_cast<float>(std::max<LONG>(1, viewport.bottom - viewport.top));
         const float scale = fitMode_
@@ -50781,7 +50993,7 @@ void RefreshUiFeedbackTicker() {
 
     bool TryScrollLongBrowseImage(int delta, POINT point) {
         if (!HasViewportImage() || fitMode_) return false;
-        const RECT viewport = ImageCanvasRect();
+        const RECT viewport = ActiveImageViewportRect();
         const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
         const float imageHeight = static_cast<float>(ViewportImageSize().cy) * actualZoom_;
         if (imageHeight <= viewportHeight + 1.0f) return false;
@@ -50847,7 +51059,7 @@ void RefreshUiFeedbackTicker() {
             ApplyWheelZoomPanAndAnchor(imageSize);
             return;
         }
-        const RECT viewport = ImageCanvasRect();
+        const RECT viewport = ActiveImageViewportRect();
         const float centerX = (viewport.left + viewport.right) * 0.5f;
         const float centerY = (viewport.top + viewport.bottom) * 0.5f;
         panX_ = zoomAnchorScreen_.x - centerX -
@@ -50865,7 +51077,7 @@ void RefreshUiFeedbackTicker() {
             ResetOverscrollRuntime(false);
             return;
         }
-        const RECT viewport = ImageCanvasRect();
+        const RECT viewport = ActiveImageViewportRect();
         const bool unlocked = overscrollState_ == OverscrollState::Unlocked ||
             overscrollState_ == OverscrollState::Rearming;
         constexpr float kUnlockedOverscrollViewportFraction = 0.50f;
@@ -50923,7 +51135,9 @@ void RefreshUiFeedbackTicker() {
         // retain the current/in-flight quality result, including RAW.
         PauseSpeculativePrefetchForViewportInteraction(jpegWheelZoom);
 
-        const RECT viewport = fitMode_ ? ImageFitViewportRect() : ImageCanvasRect();
+        const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
+            ? ActiveImageViewportRect()
+            : (fitMode_ ? ImageFitViewportRect() : ImageCanvasRect());
         anchorScreen.x = std::clamp(anchorScreen.x, viewport.left, viewport.right);
         anchorScreen.y = std::clamp(anchorScreen.y, viewport.top, viewport.bottom);
         const fasticc::PointF candidateAnchorScreen{
@@ -51143,7 +51357,7 @@ void RefreshUiFeedbackTicker() {
         const auto imageSize = ViewportImageSize();
         PanBounds bounds{};
         if (!HasViewportImage()) return bounds;
-        const RECT viewport = ImageCanvasRect();
+        const RECT viewport = ActiveImageViewportRect();
         const float viewportWidth = static_cast<float>(viewport.right - viewport.left);
         const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
         const float imageWidth = imageSize.cx * actualZoom_;
@@ -51155,7 +51369,7 @@ void RefreshUiFeedbackTicker() {
 
     PanBounds ComputeUnlockedPanBounds() const {
         PanBounds bounds = ComputeNormalPanBounds();
-        const RECT viewport = ImageCanvasRect();
+        const RECT viewport = ActiveImageViewportRect();
         // Preserve the existing unlocked bounds for canvas drag and other
         // non-wheel inputs. Ordinary raster wheel uses StepWheelZoomPanAndAnchor
         // instead, which independently centers each non-overflowing axis.
@@ -51173,7 +51387,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool OverscrollScaleEligible() const {
-        if (!HasViewportImage()) return false;
+        if (!HasViewportImage() || ocrOverlay_.UsesSplitWorkspace()) return false;
         return CurrentScale() > FitScale() + 0.0005f;
     }
 
@@ -51431,7 +51645,7 @@ void RefreshUiFeedbackTicker() {
         zoomEaseInOut_ = false;
 
         const float fitScale = FitScale();
-        const RECT canvas = ImageCanvasRect();
+        const RECT canvas = ActiveImageViewportRect();
         const float canvasCenterX = (canvas.left + canvas.right) * 0.5f;
         const float canvasCenterY = (canvas.top + canvas.bottom) * 0.5f;
 
@@ -51453,7 +51667,9 @@ void RefreshUiFeedbackTicker() {
                 imageLoad_.ClearRawActualSizeUpgrade();
             }
 
-            const RECT fitViewport = ImageFitViewportRect();
+            const RECT fitViewport = ocrOverlay_.UsesSplitWorkspace()
+                ? ActiveImageViewportRect()
+                : ImageFitViewportRect();
             const int clampedX = std::clamp(mouseX, static_cast<int>(fitViewport.left), static_cast<int>(fitViewport.right));
             const int clampedY = std::clamp(mouseY, static_cast<int>(fitViewport.top), static_cast<int>(fitViewport.bottom));
             const D2D1_POINT_2F anchorImage = ScreenToImagePointForZoom(
@@ -51522,7 +51738,9 @@ void RefreshUiFeedbackTicker() {
 
     void ToggleFitAndActual(int x = -1, int y = -1) {
         if (x < 0 || y < 0) {
-            const RECT viewport = ImageViewportRect();
+            const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
+            ? ActiveImageViewportRect()
+            : (fitMode_ ? ImageFitViewportRect() : ImageCanvasRect());
             x = (viewport.left + viewport.right) / 2;
             y = (viewport.top + viewport.bottom) / 2;
         }
@@ -52282,6 +52500,11 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::CompareCurtain:
                 compareCurtainDragging_ = false;
                 break;
+            case fasticc::PointerInteractionOwner::OcrSplitDivider:
+                ocrSplitDividerHovered_ = false;
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                InvalidateOcrSplitDividerArea();
+                break;
             case fasticc::PointerInteractionOwner::EditorHistoryDivider:
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW)); break;
             case fasticc::PointerInteractionOwner::EditorAnnotationMove:
@@ -52436,6 +52659,11 @@ void RefreshUiFeedbackTicker() {
             }
             case fasticc::PointerInteractionOwner::CompareCurtain: {
                 UpdateCompareCurtainPosition(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::OcrSplitDivider: {
+                UpdateOcrSplitPosition(x);
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                 return true;
             }
             case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
@@ -52610,6 +52838,14 @@ void RefreshUiFeedbackTicker() {
                 if (GetCapture() == hwnd_) ReleaseCapture();
                 return true;
             }
+            case fasticc::PointerInteractionOwner::OcrSplitDivider: {
+                UpdateOcrSplitPosition(x);
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                ocrSplitDividerHovered_ = OcrSplitDividerHit(x, y);
+                SetCursor(LoadCursorW(nullptr, ocrSplitDividerHovered_ ? IDC_SIZEWE : IDC_ARROW));
+                InvalidateOcrSplitDividerArea();
+                return true;
+            }
             case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
                 ConfirmEditorAnnotationMove();
                 return true;
@@ -52763,6 +52999,13 @@ void RefreshUiFeedbackTicker() {
         if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
             if (HandlePdfScrollIndicatorLeftButtonDown(x, y)) return;
         }
+        if (ocrOverlay_.UsesSplitWorkspace() && OcrSplitDividerHit(x, y)) {
+            ocrSplitDividerHovered_ = true;
+            UpdateOcrSplitPosition(x);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::OcrSplitDivider);
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return;
+        }
         if (!HasViewportImage()) {
             return;
         }
@@ -52854,6 +53097,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
+        if (ocrOverlay_.UsesSplitWorkspace()) {
+            const RECT ocrViewport = ActiveImageViewportRect();
+            if (!PtInRect(&ocrViewport, POINT{x, y})) return;
+        }
         const auto route = fasticc::RoutePointerDown(fasticc::PointerDownRouteInputs{
             false, false, false, true, false, false, fitMode_});
         if (route == fasticc::PointerDownRoute::Pan) {
@@ -52952,6 +53199,15 @@ void RefreshUiFeedbackTicker() {
             InvalidateCurrentImageInfoArea();
         }
         if (UpdateEditorHistoryHover(x, y)) {
+            return;
+        }
+        const bool ocrDividerHovered = OcrSplitDividerHit(x, y);
+        if (ocrDividerHovered != ocrSplitDividerHovered_) {
+            ocrSplitDividerHovered_ = ocrDividerHovered;
+            InvalidateOcrSplitDividerArea();
+        }
+        if (ocrDividerHovered) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
             return;
         }
         // Active drags are consumed by DispatchPointerInteractionMove before this
@@ -76552,6 +76808,8 @@ private:
     std::atomic<std::uint64_t> ocrGeneration_{0u};
     fasticc::ocr::OcrController ocrController_;
     fasticc::ocr::OcrOverlay ocrOverlay_;
+    float ocrSplitRatio_ = 0.5f;
+    bool ocrSplitDividerHovered_ = false;
     std::atomic<std::uint64_t> ocrImageGeneration_{0u};
     std::uint64_t ocrRequestId_ = 0u;
     bool ocrBusy_ = false;

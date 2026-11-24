@@ -191,7 +191,7 @@
     }
 
     void DrawPdfNeighbor(std::uint32_t page, D2D1_RECT_F destination, std::size_t slot) {
-        const RECT canvas = ImageCanvasRect();
+        const RECT canvas = ActiveImageViewportRect();
         if (destination.bottom <= canvas.top || destination.top >= canvas.bottom) return;
         const auto image = FindPdfPageCache(page);
         auto& texture = pdfNeighborTextures_[slot];
@@ -232,7 +232,7 @@
         const auto page = pdfRuntime_.PageIndex();
         const bool forward = wheelDelta < 0;
         const bool hasNeighbor = forward ? page < pdfRuntime_.ReadingLastPage() : page > 0u;
-        const RECT canvas = ImageCanvasRect();
+        const RECT canvas = ActiveImageViewportRect();
         const float centerY = (canvas.top + canvas.bottom) * 0.5f;
         const float height = static_cast<float>(canvas.bottom - canvas.top);
         if (height <= 0.0f) return;
@@ -281,7 +281,7 @@
             return;
         }
         const float scale = std::min(fit * placement.fitMultiplier, std::max(fit, 64.0f));
-        const RECT canvas = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+        const RECT canvas = ActiveImageViewportRect();
         fitMode_ = false;
         pdfRuntime_.SetFit(false);
         actualZoom_ = zoomTarget_ = scale;
@@ -344,7 +344,7 @@
             pdfRuntime_.ClearPagePlacement();
             pdfRuntime_.SetWheelRemainder(0);
             const auto imagePoint = ScreenToImagePointForZoom(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
-            const RECT canvas = ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspaceImageRect() : ImageCanvasRect();
+            const RECT canvas = ActiveImageViewportRect();
             const float x = cursor.x - (canvas.left + canvas.right) * 0.5f -
                 (imagePoint.x - currentImage_->width * 0.5f);
             const float y = cursor.y - (canvas.top + canvas.bottom) * 0.5f -

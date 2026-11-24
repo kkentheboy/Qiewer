@@ -613,7 +613,8 @@
                                 memOpts.optimizeHuffman = true;
                                 memOpts.chroma444 = false;
                                 memOpts.densityDpi = computeEffectiveDpi(encodeInput->width);
-                                memOpts.metadataSource = unit.metadataSource;
+                                memOpts.metadataSource = working->ignoredBrokenIcc
+                                    ? std::wstring{} : unit.metadataSource;
 
                                 std::vector<BYTE> trialBytes;
                                 std::vector<BYTE> bestBytes;

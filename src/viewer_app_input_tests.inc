@@ -1042,6 +1042,90 @@
                 SendMessageW(resultEdit, EM_GETSEL, reinterpret_cast<WPARAM>(&begin), reinterpret_cast<LPARAM>(&end));
                 check(begin == end && GetFocus() == searchEdit, L"OCR failed search clears old hit and keeps search focus");
             } else check(false, L"OCR native search Edit exists");
+
+            // OCR split left-pane viewport authority, panning within left bounds,
+            // and resizable divider clamping to guarantee readable right-panel width.
+            {
+                const bool savedFit = fitMode_;
+                const float savedZoom = actualZoom_;
+                const float savedTarget = zoomTarget_;
+                const float savedPanX = panX_;
+                const float savedPanY = panY_;
+                const float savedSplitRatio = ocrSplitRatio_;
+
+                ocrSplitRatio_ = 0.5f;
+                const RECT canvas = ImageCanvasRect();
+                const RECT leftViewport = OcrWorkspaceImageViewportRect();
+                const RECT leftFit = OcrWorkspaceImageRect();
+                const LONG viewCx = (leftViewport.left + leftViewport.right) / 2;
+                const LONG viewCy = (leftViewport.top + leftViewport.bottom) / 2;
+                const LONG fitCx = (leftFit.left + leftFit.right) / 2;
+                const LONG fitCy = (leftFit.top + leftFit.bottom) / 2;
+                check(std::abs(viewCx - fitCx) <= 1 && std::abs(viewCy - fitCy) <= 1 &&
+                    leftViewport.right <= OcrWorkspacePanelRect().left,
+                    L"OCR left viewport and fit rect share center without overlapping right panel");
+
+                if (HasViewportImage()) {
+                    const auto imgSize = ViewportImageSize();
+                    const float leftW = static_cast<float>(std::max<LONG>(1, leftViewport.right - leftViewport.left));
+                    const float canvasW = static_cast<float>(std::max<LONG>(1, canvas.right - canvas.left));
+                    // Scale image wider than left pane while still narrower than the full window.
+                    const float targetW = std::min(leftW * 1.35f, std::max(leftW * 1.15f, canvasW * 0.85f));
+                    fitMode_ = false;
+                    actualZoom_ = zoomTarget_ = targetW / std::max(1.0f, imgSize.cx);
+                    panX_ = 0.0f;
+                    panY_ = 0.0f;
+                    const PanBounds bounds = ComputeNormalPanBounds();
+                    check(bounds.maxX > 1.0f && !OverscrollScaleEligible(),
+                        L"OCR zoomed image wider than left pane unlocks left-pane pan bounds without overscroll");
+
+                    HandleLeftButtonDown(static_cast<int>(viewCx), static_cast<int>(viewCy));
+                    check(pointerInteractionOwner_ == fasticc::PointerInteractionOwner::ViewportPan,
+                        L"OCR left-pane drag starts viewport pan");
+                    DispatchPointerInteractionMove(static_cast<int>(viewCx) + 24, static_cast<int>(viewCy), MK_LBUTTON);
+                    DispatchPointerInteractionUp(static_cast<int>(viewCx) + 24, static_cast<int>(viewCy));
+                    check(panX_ > 1.0f && panX_ <= bounds.maxX + 0.5f,
+                        L"OCR left-pane drag pans image horizontally within left-pane bounds");
+
+                    const RECT panelRect = OcrWorkspacePanelRect();
+                    const int rightClickX = static_cast<int>((panelRect.left + panelRect.right) / 2);
+                    const int rightClickY = static_cast<int>((panelRect.top + panelRect.bottom) / 2);
+                    HandleLeftButtonDown(rightClickX, rightClickY);
+                    check(pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+                        L"OCR clicks outside left pane do not start image pan");
+                }
+
+                const auto splitBounds = OcrWorkspaceSplitBounds(canvas);
+                if (splitBounds.maxSplit > splitBounds.minSplit) {
+                    const int dividerX = static_cast<int>(OcrWorkspaceSplitX());
+                    const int dividerY = static_cast<int>((canvas.top + canvas.bottom) / 2);
+                    check(OcrSplitDividerHit(dividerX, dividerY), L"OCR split divider hit-tests at split line");
+                    HandleLeftButtonDown(dividerX, dividerY);
+                    check(pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrSplitDivider,
+                        L"OCR divider drag acquires OcrSplitDivider owner");
+                    DispatchPointerInteractionMove(static_cast<int>(canvas.right) - 4, dividerY, MK_LBUTTON);
+                    const LONG clampedRightSplit = OcrWorkspaceSplitX();
+                    check(clampedRightSplit == splitBounds.maxSplit,
+                        L"OCR divider clamps right drag to preserve minimum OCR result panel width");
+                    DispatchPointerInteractionMove(static_cast<int>(canvas.left) + 4, dividerY, MK_LBUTTON);
+                    const LONG clampedLeftSplit = OcrWorkspaceSplitX();
+                    check(clampedLeftSplit == splitBounds.minSplit,
+                        L"OCR divider clamps left drag to preserve minimum left image width");
+                    DispatchPointerInteractionUp(static_cast<int>(canvas.left) + 4, dividerY);
+                    check(pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+                        L"OCR divider drag releases owner on mouse up");
+                    ResetOcrSplitRatio();
+                    check(std::fabs(ocrSplitRatio_ - 0.5f) < 0.001f,
+                        L"OCR divider reset restores default 50/50 split ratio");
+                }
+
+                fitMode_ = savedFit;
+                actualZoom_ = savedZoom;
+                zoomTarget_ = savedTarget;
+                panX_ = savedPanX;
+                panY_ = savedPanY;
+                ocrSplitRatio_ = savedSplitRatio;
+            }
             ocrOverlay_.Close();
         }
         {

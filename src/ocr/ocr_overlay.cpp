@@ -772,6 +772,7 @@ void OcrOverlay::LayoutChildren() {
         }
     }
     UpdateCornerArtwork();
+    if (popup_ && IsWindow(popup_)) InvalidateRect(popup_, nullptr, FALSE);
 }
 
 void OcrOverlay::ClearCornerArtwork() noexcept {

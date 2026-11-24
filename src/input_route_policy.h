@@ -220,6 +220,7 @@ enum class PointerInteractionOwner : unsigned char {
     AdvancedPreviewLight,
     AdvancedPreviewPan,
     CompareCurtain,
+    OcrSplitDivider,
     EditorAnnotationMove,
     EditorHistoryDivider,
     RedactGesture,
