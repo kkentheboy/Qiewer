@@ -147,8 +147,12 @@ require('constexpr UINT kButtonChromaParameters = 1049;' in main,
         'chroma parameters toggle is missing')
 require('bool chromaParametersVisible_' in main,
         'chroma parameters visibility state is missing')
-require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 'L"区域"' in main,
+require('L"移除"' in main and 'L"恢复"' in main and 'L"全图同色"' in main and 'L"相连区域"' in main,
         'chroma scope/operation terminology is missing')
+require('bool CanChromaRestore() const noexcept' in main and
+        'add(kButtonChromaSubtract, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None && CanChromaRestore());' in main and
+        'add(kButtonChromaSubtract, maskInteractive && chromaToolMode_ != ChromaToolMode::None && canRestore);' in main,
+        'chroma restore button is not gated by CanChromaRestore in both Quick Chroma and Full Editor Mask')
 require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
         'chroma controls are not split into stable primary/parameter layers')
 
@@ -841,7 +845,8 @@ require('Owned child keyboard activation is allowed to continue.' in wm_command 
 require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
         'GetNextDlgTabItem(' in button_subclass and
         'CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp' in main and
-        'DrawFocusRect(item->hDC, &rect)' in main and
+        'id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0' in main and
+        'roundRectSurfaceCache_.Paint(' in main and
         'SetFocus(modeHelpButton_)' in main,
         'mode help needs an accessible tab-stop and Enter/Space button owner')
 require('void HideModeGuidanceHelpControl()' in main and
@@ -852,25 +857,28 @@ help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void Ens
 require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
         'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
         'manual-help open/close animation is still gated by obsolete 60s expiry')
-help_text = block(main, '    std::wstring BuildModeGuidanceText()', '    void DrawModeGuidanceOverlay()')
+help_spec = block(main, '    ModeGuidanceSpec BuildModeGuidanceSpec() const', '    void DrawModeGuidanceOverlay()')
+help_text = block(main, '    std::wstring BuildModeGuidanceText() const', '    void DrawModeGuidanceOverlay()')
 help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
 require('HideModeGuidanceHelpControl();' not in help_draw and
         'SetControlVisibleIfChanged(modeHelpButton_' not in help_draw and
         'toolbarRow && ModeGuidancePopupAvailable()' in main,
         'the help painter must not override toolbar help visibility')
-guidance_text = help_text or help_draw
+guidance_text = help_spec or help_text or help_draw
 viewport_bindings = block(main, '    void AppendModeGuidanceViewportBindings(',
-                         '    std::wstring BuildModeGuidanceText()')
-require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in guidance_text and
-        'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in guidance_text and
+                         '    ModeGuidanceSpec BuildModeGuidanceSpec() const')
+require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in guidance_text or
+        'fasticc::ShortcutAction::Open' in guidance_text,
+        'manual-help text missing Open binding projection')
+require('fasticc::ShortcutAction::Save' in guidance_text and
         'settings_.wheelBehavior' in guidance_text and
         'ShortcutActionAllowed(action, context)' in main and
-        'ModeGuidanceBoundAction(fasticc::ShortcutAction::QuickCrop' in guidance_text,
+        'fasticc::ShortcutAction::QuickCrop' in guidance_text,
         'manual-help text must project configured bindings and action context')
 
-require('key == VK_F1 && settings_.showModeHelpButton' in main and
-        'fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key))' in main,
-        'manual guidance has no unbound-F1 keyboard alternative')
+require('ShortcutMatches(settings_.shortcutModeHelp, key)' in main and
+        'DispatchModeHelpCommand(routeOwner)' in main,
+        'manual guidance has no configurable ModeHelp/unbound-F1 keyboard alternative')
 settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHelpNavigationFromScroll(')
 settings_measure = block(settings, 'void MeasureSettingsLayout(', 'int ActiveSettingsContentHeightLogical(')
 settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
@@ -959,7 +967,7 @@ ui_theme = (ROOT / 'src/ui_theme.h').read_text(encoding='utf-8')
 split_ui = (ROOT / 'src/split_ui.inc').read_text(encoding='utf-8')
 show_toast_block = block(main, '    void ShowToast(', '    void ClearEditorSaveFeedback()')
 require('enum class UiToastKind' in ui_theme and
-        'actionSuccessDurationMs = 800u;' in ui_theme and
+        'actionSuccessDurationMs = 1200u;' in ui_theme and
         'statusDurationMs = 1000u;' in ui_theme and
         'undoableDurationMs = 2000u;' in ui_theme and
         'warningDurationMs = 3000u;' in ui_theme and

@@ -18,8 +18,8 @@ def block(text, start, end):
     j = text.find(end, i + len(start))
     return text[i:] if j < 0 else text[i:j]
 
-# 019-01: accepted search debounce is 1 second; explicit commit stays shared.
-require("kThumbnailSearchDebounceMs = 1000u" in MAIN, "thumbnail search idle debounce must be 1 second")
+# 019-01: accepted search debounce is 250ms; explicit commit stays shared.
+require("kThumbnailSearchDebounceMs = 250u" in MAIN, "thumbnail search idle debounce must be 250ms")
 require("CommitThumbnailSearchQuery();" in block(MAIN, "void ArmThumbnailSearchDebounce()", "void CommitThumbnailSearchQuery()"),
         "debounce fallback must use shared commit authority")
 

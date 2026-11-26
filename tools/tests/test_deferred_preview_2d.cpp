@@ -262,6 +262,122 @@ static void TestRetainedCacheBudgetAndEviction() {
     std::cout << "PASS: TestRetainedCacheBudgetAndEviction\n";
 }
 
+static void TestSurfaceZOrderAboveBackdrop() {
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
+    constexpr wchar_t kOwnerClass[] = L"QiewerDeferredPreview2DTestOwner";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = instance;
+    wc.lpszClassName = kOwnerClass;
+    RegisterClassExW(&wc);
+
+    HWND owner = CreateWindowExW(
+        0u, kOwnerClass, L"", WS_OVERLAPPEDWINDOW,
+        0, 0, 320, 240, nullptr, nullptr, instance, nullptr);
+    assert(owner != nullptr);
+
+    HWND button = CreateWindowExW(
+        0u, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        8, 8, 64, 24, owner, nullptr, instance, nullptr);
+    HWND backdrop = CreateWindowExW(
+        0u, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+        0, 0, 320, 240, owner, nullptr, instance, nullptr);
+    assert(button != nullptr && backdrop != nullptr);
+    SetWindowPos(backdrop, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+
+    constexpr UINT kCompletionMsg = WM_APP + 42u;
+    AdvancedPreviewHost host;
+    host.Initialize(owner, instance, kCompletionMsg);
+    host.SetBackdropWindow(backdrop);
+
+    RECT viewport{0, 0, 320, 240};
+    std::wstring error;
+    assert(host.EnsureSurface(viewport, error));
+    HWND surface = host.SurfaceWindow();
+    assert(surface != nullptr);
+
+    // Resize must place surface directly above backdrop and below toolbar controls.
+    host.Resize(RECT{0, 0, 300, 220}, false);
+    assert(GetWindow(backdrop, GW_HWNDNEXT) == nullptr);
+    assert(GetWindow(backdrop, GW_HWNDPREV) == surface);
+    assert(GetWindow(surface, GW_HWNDPREV) == button);
+
+    // Commit a real HDR sample so SurfaceShouldBeVisible() becomes true and
+    // Zoom/Render exercise RefreshSurfaceVisibility() on the hot path.
+    std::filesystem::path samplePath;
+    const auto workingDirectory = std::filesystem::current_path();
+    for (const auto& root : {workingDirectory, workingDirectory / L"..", workingDirectory / L"../.."}) {
+        const auto candidate = root / L"tools/test_assets/pbr_fixture/Fixture_Environment.hdr";
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            samplePath = candidate;
+            break;
+        }
+    }
+    assert(!samplePath.empty());
+    const std::wstring sample = samplePath.wstring();
+    host.OnCurrentFileChanged(sample, 1u);
+    assert(host.RequestBrowse2D(sample, 1u, {}, 300u, 220u));
+
+    bool committed = false;
+    const ULONGLONG deadline = GetTickCount64() + 15000u;
+    while (!committed && GetTickCount64() < deadline) {
+        MSG msg{};
+        while (PeekMessageW(&msg, owner, kCompletionMsg, kCompletionMsg, PM_REMOVE)) {
+            if (msg.wParam == 2u && msg.lParam == 0) {
+                if (auto retained = host.TakeRetainedWorkCompletion()) {
+                    if (host.ApplyCompletion(*retained, 1u, sample)) committed = true;
+                }
+            } else if (msg.lParam != 0) {
+                std::unique_ptr<AdvancedPreviewHost::Completion> completion(
+                    reinterpret_cast<AdvancedPreviewHost::Completion*>(msg.lParam));
+                if (host.ApplyCompletion(*completion, 1u, sample)) committed = true;
+            }
+        }
+        if (!committed) Sleep(10u);
+    }
+    assert(committed);
+    assert((GetWindowLongPtrW(surface, GWL_STYLE) & WS_VISIBLE) != 0);
+    assert(GetWindow(backdrop, GW_HWNDNEXT) == nullptr);
+    assert(GetWindow(backdrop, GW_HWNDPREV) == surface);
+    assert(GetWindow(surface, GW_HWNDPREV) == button);
+
+    // Repeated Zoom/Render calls must never demote surface behind backdrop or
+    // invalidate backdrop.
+    ValidateRect(backdrop, nullptr);
+    for (int i = 0; i < 6; ++i) {
+        host.Zoom(i % 2 == 0 ? 120.0f : -120.0f);
+        assert(GetWindow(backdrop, GW_HWNDNEXT) == nullptr);
+        assert(GetWindow(backdrop, GW_HWNDPREV) == surface);
+        assert(GetWindow(surface, GW_HWNDPREV) == button);
+        assert(GetUpdateRect(backdrop, nullptr, FALSE) == FALSE);
+    }
+
+    // Even if backdrop is perturbed above surface, RefreshSurfaceVisibility
+    // must restore button > surface > backdrop without demoting surface below backdrop.
+    SetWindowPos(backdrop, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+    host.RefreshSurfaceVisibility();
+    assert(GetWindow(backdrop, GW_HWNDNEXT) == nullptr);
+    assert(GetWindow(backdrop, GW_HWNDPREV) == surface);
+    assert(GetWindow(surface, GW_HWNDPREV) == button);
+
+    // Legacy fallback (no visible Flip-Model backdrop) keeps surface at HWND_BOTTOM.
+    ShowWindow(backdrop, SW_HIDE);
+    host.SetBackdropWindow(nullptr);
+    SetWindowPos(surface, HWND_TOP, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+    host.RefreshSurfaceVisibility();
+    assert(GetWindow(surface, GW_HWNDNEXT) == nullptr);
+
+    host.Shutdown();
+    DestroyWindow(owner);
+    UnregisterClassW(kOwnerClass, instance);
+    std::cout << "PASS: TestSurfaceZOrderAboveBackdrop\n";
+}
+
 int main() {
     // SVG was admitted by folder image policy but rejected by the production
     // browse route. Restoring its Shell route must not create a sequence owner.
@@ -274,6 +390,7 @@ int main() {
     TestBrowse2DCpuPayloadBasics();
     TestLoaderMetricsAndDecodeBrowse2D();
     TestRetainedCacheBudgetAndEviction();
+    TestSurfaceZOrderAboveBackdrop();
     std::cout << "All DeferredPreview2D tests PASSED.\n";
     return 0;
 }

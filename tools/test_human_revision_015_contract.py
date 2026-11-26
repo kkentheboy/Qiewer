@@ -9,10 +9,10 @@ def require(text: str, token: str, label: str) -> None:
         raise AssertionError(f"missing {label}: {token}")
 
 
-# Search keeps draft/applied separation, but the accepted idle debounce is now 1 s.
+# Search keeps draft/applied separation, with snappy 250ms idle debounce (500ms recursive).
 # Enter/magnifier use the same commit authority immediately.
 require(MAIN, "kThumbnailSearchDebounceTimerId = 132", "thumbnail search debounce timer id")
-require(MAIN, "kThumbnailSearchDebounceMs = 1000u", "1 second search idle delay")
+require(MAIN, "kThumbnailSearchDebounceMs = 250u", "search idle delay")
 require(MAIN, "void ArmThumbnailSearchDebounce()", "search debounce arm helper")
 require(MAIN, "ArmThumbnailSearchDebounce();", "EN_CHANGE debounce arm")
 require(MAIN, "if (wParam == kThumbnailSearchDebounceTimerId)", "search debounce timer dispatch")

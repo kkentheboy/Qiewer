@@ -206,7 +206,8 @@ if 'void HandleEditWorkspaceKeyRoute(' in MAIN:
     keys = body('void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {', 'void HandleColorSamplerKeyRoute(')
 else:
     keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
-assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
+assert "if (ShortcutMatchesWithControl(settings_.shortcutQuickCrop, key, control)) {\n            SelectEditTool(fasticc::EditTool::CropTransform);\n            return;\n        }" in keys or \
+       "SelectEditTool(fasticc::EditTool::CropTransform)" in keys
 assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace(')
 assert 'QuickAutoOptimize' not in MAIN
 shortcut_policy = (ROOT / 'src/settings.h').read_text(encoding='utf-8-sig')

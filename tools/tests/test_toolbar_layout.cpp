@@ -226,7 +226,7 @@ void TestFixedInspectorHistoryResizeAndCollapse() {
         input.client={0,0,900*scale,600*scale};input.uiScale=scale;
         input.inspectorVisible=true;input.historyVisible=true;
         auto before=fasticc::BuildEditorShellLayout(input);
-        CHECK(std::fabs(before.historyHeader.bottom-before.historyHeader.top-32.0f*1.6f*scale)<=scale);
+        CHECK(std::fabs(before.historyHeader.bottom-before.historyHeader.top-38.0f*scale)<=scale);
         input.historyHeightDip=260;auto resized=fasticc::BuildEditorShellLayout(input);
         CHECK(resized.history.top<before.history.top);
         CHECK(NearlyEqual(resized.safeCanvas.bottom,input.client.bottom));
@@ -545,14 +545,14 @@ void TestToolbarPresentationSpec() {
 }
 
 void TestUiToastTiming() {
-    CHECK(fasticc::UiToastStyle::actionSuccessDurationMs == 800u);
+    CHECK(fasticc::UiToastStyle::actionSuccessDurationMs == 1200u);
     CHECK(fasticc::UiToastStyle::statusDurationMs == 1000u);
     CHECK(fasticc::UiToastStyle::undoableDurationMs == 2000u);
     CHECK(fasticc::UiToastStyle::warningDurationMs == 3000u);
     CHECK(fasticc::UiToastStyle::durationMs == 1000u);
     CHECK(fasticc::UiToastStyle::fadeInDurationMs == 80u);
     CHECK(fasticc::UiToastStyle::fadeOutDurationMs == 80u);
-    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::ActionSuccess) == 800u);
+    CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::ActionSuccess) == 1200u);
     CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::Status) == 1000u);
     CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::Undoable) == 2000u);
     CHECK(fasticc::ToastDurationMs(fasticc::UiToastKind::WarningOrError) == 3000u);

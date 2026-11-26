@@ -842,6 +842,22 @@ def capture_settings(settings: int, path: Path, expected_pid: int) -> bool:
     return True
 
 
+def select_ocr_engine(settings: int, ids: dict[str, int], index: int, process, deadline: float) -> None:
+    combo = direct_child_for_id(settings, ids["ocr_combo"])
+    send_message_timeout(combo, 0x014E, index, 0, 1200)  # CB_SETCURSEL
+    wparam = ((1 & 0xFFFF) << 16) | (ids["ocr_combo"] & 0xFFFF)  # CBN_SELCHANGE
+    user32.PostMessageW(settings, WM_COMMAND, wparam, combo)
+    secret_id = direct_child_for_id(settings, ids["ocr_secret_id"])
+    expected_visible = index == 1
+    wait_until(
+        lambda: bool(user32.IsWindowVisible(secret_id)) == expected_visible,
+        f"OCR SecretId visibility -> {expected_visible}",
+        timeout=3.0,
+        process=process,
+        deadline=deadline,
+    )
+
+
 def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, process,
                                 deadline: float) -> None:
     """Check all four painted edges using only the harness's empty OCR fixture."""
@@ -853,6 +869,14 @@ def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, 
     )
     for page, names in groups:
         post_settings_button(settings, ids[page], direct_child_for_id(settings, ids[page]), process, deadline)
+        if page == "editing_tab":
+            # Verify Windows Local (0) collapses credential fields and TencentCloud (1) expands them.
+            select_ocr_engine(settings, ids, 0, process, deadline)
+            secret_id = direct_child_for_id(settings, ids["ocr_secret_id"])
+            secret_key = direct_child_for_id(settings, ids["ocr_secret_key"])
+            if user32.IsWindowVisible(secret_id) or user32.IsWindowVisible(secret_key):
+                raise AssertionError("OCR credential fields should collapse when Windows Local OCR is selected")
+            select_ocr_engine(settings, ids, 1, process, deadline)
         for name in names:
             control = direct_child_for_id(settings, ids[name])
             scroll_control_into_view(settings, control, deadline)
@@ -879,6 +903,8 @@ def check_settings_field_frames(settings: int, ids: dict[str, int], case: Path, 
                 if not any(any(max(abs(pixel[i] - color[i]) for i in range(3)) <= 3
                                for color in colors) for pixel in pixels):
                     raise AssertionError(f"missing painted field border: {name}/{side}")
+        if page == "editing_tab":
+            select_ocr_engine(settings, ids, 0, process, deadline)
     print("[PASS] Settings fields retain all four border edges after production page switches and scrolling")
 
 
@@ -1192,6 +1218,24 @@ def check_shortcut_paint(settings: int, ids: dict[str, int], case: Path,
                user32.IsWindowVisible(control)]
     if not hotkeys:
         raise AssertionError("Shortcut page has no visible native Hotkey controls")
+    static_labels = [
+        (child, window_rect_in_parent(child, settings))
+        for child in enumerate_direct_children(settings)
+        if class_name(child).lower() == "static" and user32.IsWindowVisible(child) and window_text(child).strip()
+    ]
+    hotkey_columns = set()
+    for control in hotkeys:
+        hk_rect = window_rect_in_parent(control, settings)
+        hotkey_columns.add(hk_rect[0] // 20)
+        has_left_label = any(
+            lbl_rect[2] <= hk_rect[0] and
+            min(lbl_rect[3], hk_rect[3]) > max(lbl_rect[1], hk_rect[1])
+            for _, lbl_rect in static_labels
+        )
+        if not has_left_label:
+            raise AssertionError(f"Shortcut control missing left-hand label on same row: {hwnd_string(control)}")
+    if len(hotkey_columns) < 2:
+        raise AssertionError(f"Wide shortcuts page should lay out 2 columns, got X buckets={sorted(hotkey_columns)}")
     for control in hotkeys:
         # Hotkey text starts at its client left edge (a single I is only a
         # few pixels wide). Inspect the actual client, excluding only the
@@ -1720,14 +1764,27 @@ def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]
         if cls == "static" and not window_text(hwnd) and rect[1] == 0 and rect[3] <= content_top:
             continue  # opaque, fixed content-header backdrop
         considered += 1
+        effective_rect = rect
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        rgn_box = wintypes.RECT()
+        rgn_kind = gdi32.GetWindowRgnBox(hwnd, ctypes.byref(rgn_box))
+        if rgn_kind in (2, 3):  # SIMPLEREGION or COMPLEXREGION
+            effective_rect = (
+                rect[0] + rgn_box.left,
+                rect[1] + rgn_box.top,
+                rect[0] + rgn_box.right,
+                rect[1] + rgn_box.bottom,
+            )
+            if effective_rect[2] <= effective_rect[0] or effective_rect[3] <= effective_rect[1]:
+                continue
         fully_outside = (
-            rect[2] <= content_left
-            or rect[0] >= client[2]
-            or rect[3] <= content_top
-            or rect[1] >= footer_top
+            effective_rect[2] <= content_left
+            or effective_rect[0] >= client[2]
+            or effective_rect[3] <= content_top
+            or effective_rect[1] >= footer_top
         )
-        if fully_outside or rect[1] < content_top or rect[3] > footer_top:
-            violations.append((hwnd, cls, rect))
+        if fully_outside or effective_rect[1] < content_top or effective_rect[3] > footer_top:
+            violations.append((hwnd, cls, effective_rect))
     if violations:
         details = ", ".join(
             f"{hwnd_string(hwnd)}/{cls}={rect}" for hwnd, cls, rect in violations[:4]
@@ -2224,6 +2281,7 @@ def run(exe: Path, artifact_root: Path,
             # the active navigation button when LayoutSettingsControls hides it.
             editing_tab = direct_child_for_id(settings, ids["editing_tab"])
             post_settings_button(settings, ids["editing_tab"], editing_tab, process, deadline)
+            select_ocr_engine(settings, ids, 1, process, deadline)
             secret_key = direct_child_for_id(settings, ids["ocr_secret_key"])
             scroll_control_into_view(settings, secret_key, deadline)
             wait_until(lambda: bool(user32.IsWindowVisible(secret_key)), "visible OCR SecretKey",
@@ -2246,6 +2304,7 @@ def run(exe: Path, artifact_root: Path,
                 client = client_rect(settings)
                 if rect[1] < client[3] and rect[3] > 0:
                     raise AssertionError("OCR SecretKey remained visible after narrow scroll")
+            select_ocr_engine(settings, ids, 0, process, deadline)
             check_toolbar_delay_layout(settings, ids, process, deadline, "narrow 520px")
             check_files_system_layout(settings, ids, process, deadline, "narrow 520px",
                                       capture_path=case / "settings-files-narrow.png")

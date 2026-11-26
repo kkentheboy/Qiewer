@@ -256,10 +256,131 @@
         return fasticc::BuildEditorInspectorLayout(input);
     }
 
+    HWND ShowEditorInspectorHandoffCover(const RECT& area) {
+        if (!hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) ||
+            windowMinimized_ || ControlledGuiValidationMode()) {
+            return nullptr;
+        }
+        const int width = area.right - area.left;
+        const int height = area.bottom - area.top;
+        if (width <= 0 || height <= 0) return nullptr;
+
+        POINT screenPos{area.left, area.top};
+        if (!ClientToScreen(hwnd_, &screenPos)) return nullptr;
+
+        HDC srcDc = GetDCEx(hwnd_, nullptr, DCX_CACHE);
+        if (!srcDc) return nullptr;
+        HDC memDc = CreateCompatibleDC(srcDc);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = memDc ? CreateDIBSection(srcDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+        HGDIOBJ oldBmp = (memDc && dib) ? SelectObject(memDc, dib) : nullptr;
+        HWND cover = nullptr;
+        if (oldBmp && oldBmp != HGDI_ERROR && bits &&
+            BitBlt(memDc, 0, 0, width, height, srcDc, area.left, area.top, SRCCOPY)) {
+            GdiFlush();
+            auto* pixels = static_cast<std::uint32_t*>(bits);
+            const std::size_t count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+            for (std::size_t i = 0u; i < count; ++i) {
+                pixels[i] |= 0xFF000000u;
+            }
+            cover = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                L"STATIC", nullptr, WS_POPUP,
+                screenPos.x, screenPos.y, width, height,
+                hwnd_, nullptr, instance_, nullptr);
+            if (cover) {
+                POINT srcPt{};
+                SIZE sz{width, height};
+                BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                if (UpdateLayeredWindow(cover, nullptr, &screenPos, &sz, memDc, &srcPt, 0, &blend, ULW_ALPHA)) {
+                    ShowWindow(cover, SW_SHOWNOACTIVATE);
+                    DwmFlush();
+                } else {
+                    DestroyWindow(cover);
+                    cover = nullptr;
+                }
+            }
+        }
+        if (memDc) {
+            if (oldBmp && oldBmp != HGDI_ERROR) SelectObject(memDc, oldBmp);
+            DeleteDC(memDc);
+        }
+        if (dib) DeleteObject(dib);
+        ReleaseDC(hwnd_, srcDc);
+        return cover;
+    }
+
     bool editorLayoutRedrawBarrierActive_ = false;
+    bool editorImmediatePresentRequested_ = false;
     struct ScopedEditorLayoutRedraw {
-        explicit ScopedEditorLayoutRedraw(ViewerApp* = nullptr) noexcept {}
-        ~ScopedEditorLayoutRedraw() = default;
+        ViewerApp* app = nullptr;
+        bool active = false;
+        bool fullRedraw = false;
+        RECT initialDirty{};
+        HWND handoffCover = nullptr;
+        explicit ScopedEditorLayoutRedraw(ViewerApp* owner = nullptr, bool full = false, bool useCover = false) noexcept
+            : app(owner), fullRedraw(full) {
+            if (app && !app->editorLayoutRedrawBarrierActive_ && !app->inPaint_ &&
+                app->FullEditorVisible() && app->hwnd_ && IsWindow(app->hwnd_) &&
+                IsWindowVisible(app->hwnd_)) {
+                const auto shell = app->CurrentEditorShellLayout();
+                initialDirty = RECT{
+                    static_cast<LONG>(std::floor(std::min(shell.inspector.left, shell.history.left))),
+                    static_cast<LONG>(std::floor(shell.inspector.top)),
+                    static_cast<LONG>(std::ceil(std::max(shell.inspector.right, shell.history.right))),
+                    static_cast<LONG>(std::ceil(std::max(shell.inspector.bottom, shell.history.bottom)))};
+                if (useCover && !full) {
+                    handoffCover = app->ShowEditorInspectorHandoffCover(initialDirty);
+                }
+                app->editorLayoutRedrawBarrierActive_ = true;
+                active = true;
+            }
+        }
+        ~ScopedEditorLayoutRedraw() {
+            if (!active || !app) {
+                if (handoffCover && IsWindow(handoffCover)) DestroyWindow(handoffCover);
+                return;
+            }
+            app->editorLayoutRedrawBarrierActive_ = false;
+            if (!app->FullEditorVisible() || !app->hwnd_ || !IsWindow(app->hwnd_) ||
+                !IsWindowVisible(app->hwnd_) || app->inPaint_) {
+                if (handoffCover && IsWindow(handoffCover)) DestroyWindow(handoffCover);
+                return;
+            }
+            if (app->usingFlipModelPipeline_) app->SyncD2dCanvasRegion();
+            if (fullRedraw) {
+                RedrawWindow(app->hwnd_, nullptr, nullptr,
+                    RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+                if (handoffCover && IsWindow(handoffCover)) {
+                    GdiFlush();
+                    DwmFlush();
+                    DestroyWindow(handoffCover);
+                }
+                return;
+            }
+            const auto shell = app->CurrentEditorShellLayout();
+            const RECT postDirty{
+                static_cast<LONG>(std::floor(std::min(shell.inspector.left, shell.history.left))),
+                static_cast<LONG>(std::floor(shell.inspector.top)),
+                static_cast<LONG>(std::ceil(std::max(shell.inspector.right, shell.history.right))),
+                static_cast<LONG>(std::ceil(std::max(shell.inspector.bottom, shell.history.bottom)))};
+            RECT dirty{};
+            UnionRect(&dirty, &initialDirty, &postDirty);
+            RedrawWindow(app->hwnd_, &dirty, nullptr,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            if (handoffCover && IsWindow(handoffCover)) {
+                GdiFlush();
+                DwmFlush();
+                DestroyWindow(handoffCover);
+            }
+        }
     };
 
     void ScrollEditorInspector(float delta) {
@@ -346,7 +467,7 @@
         if (!FullEditorVisible()) return false;
         const auto shell = CurrentEditorShellLayout();
         if (IsPointInsideRect(EditorRect(shell.historyHeader),static_cast<float>(x),static_cast<float>(y))) {
-            ScopedEditorLayoutRedraw redraw(this);
+            ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
             editorHistoryVisible_=!editorHistoryVisible_;
             LayoutToolbarButtons();InvalidateRect(hwnd_,nullptr,FALSE);return true;
         }
@@ -407,6 +528,21 @@
             return fasticc::EditorCardId::None;
         const auto inspector = CurrentEditorInspectorLayout(shell);
         return fasticc::HitTestEditorCardHeader(inspector, x, y);
+    }
+
+    bool HitTestResettableEditorCardHeader(float x, float y) const {
+        if (!FullEditorVisible() || !editorInspectorVisible_ || editActiveTool_ == fasticc::EditTool::None)
+            return false;
+        const auto shell = CurrentEditorShellLayout();
+        if (!IsPointInsideRect(EditorRect(shell.inspectorViewport), x, y))
+            return false;
+        const auto inspector = CurrentEditorInspectorLayout(shell);
+        const auto id = fasticc::HitTestEditorCardHeader(inspector, x, y);
+        if (id == fasticc::EditorCardId::None) return false;
+        for (const auto& card : inspector.cards) {
+            if (card.id == id) return card.canReset;
+        }
+        return false;
     }
 
     HWND EditorControlForInspectorAction(fasticc::EditorInspectorActionId action) const noexcept {
@@ -540,6 +676,9 @@
         RefreshEditSessionPreview();
         UpdateEditorControlTexts();
         editorCardResetFeedback_ = card;
+        if (hwnd_ && IsWindow(hwnd_)) {
+            SetTimer(hwnd_, kEditorCardResetFeedbackTimerId, 1500u, nullptr);
+        }
         UpdateToolbarState();
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -663,6 +802,28 @@
         WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
         auto* app = reinterpret_cast<ViewerApp*>(data);
         if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_MOUSEMOVE) {
+            if (!GetPropW(control, L"QiewerSliderHover")) {
+                SetPropW(control, L"QiewerSliderHover", reinterpret_cast<HANDLE>(1));
+                TRACKMOUSEEVENT tracking{};
+                tracking.cbSize = sizeof(tracking);
+                tracking.dwFlags = TME_LEAVE;
+                tracking.hwndTrack = control;
+                TrackMouseEvent(&tracking);
+                InvalidateRect(control, nullptr, FALSE);
+            }
+        } else if (message == WM_MOUSELEAVE) {
+            RemovePropW(control, L"QiewerSliderHover");
+            InvalidateRect(control, nullptr, FALSE);
+        } else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP) {
+            InvalidateRect(control, nullptr, FALSE);
+        } else if (message == WM_LBUTTONDBLCLK) {
+            const auto kind = static_cast<EditorParameterKind>(id);
+            if (HWND labelControl = app->EditorControlForParameter(kind)) {
+                app->ResetEditorParameter(labelControl);
+            }
+            return 0;
+        }
         if (message == WM_PAINT) {
             PAINTSTRUCT paint{};
             HDC dc = BeginPaint(control, &paint);
@@ -673,7 +834,11 @@
             SendMessageW(control, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
             const int cy = (thumb.top + thumb.bottom) / 2;
             const int cx = (thumb.left + thumb.right) / 2;
-            const int radius = std::max(4, app->Ui(5));
+            const bool isHovered = GetPropW(control, L"QiewerSliderHover") != nullptr;
+            const bool isPressed = GetCapture() == control;
+            const int baseRadius = std::max(4, app->Ui(5));
+            const int radius = isPressed ? baseRadius + std::max(1, app->Ui(2))
+                : (isHovered ? baseRadius + std::max(1, app->Ui(1)) : baseRadius);
             const bool enabled = IsWindowEnabled(control) != FALSE;
             const int trackHalf = std::max(1, app->Ui(1));
             const RECT trackRect{
@@ -702,12 +867,21 @@
                     RGB(255, 255, 255), true,
                     enabled ? RGB(212, 162, 114) : RGB(202, 205, 210), false, 0);
             }
+            if (enabled && (isHovered || isPressed)) {
+                qiewer::editorshell::PaintSmoothCircle(
+                    dc,
+                    static_cast<float>(cx),
+                    static_cast<float>(cy),
+                    static_cast<float>(radius + std::max(2, app->Ui(3))),
+                    isPressed ? RGB(246, 224, 200) : RGB(250, 236, 220),
+                    false, 0, 0.0f);
+            }
             qiewer::editorshell::PaintSmoothCircle(
                 dc,
                 static_cast<float>(cx),
                 static_cast<float>(cy),
                 static_cast<float>(radius),
-                enabled ? RGB(181, 115, 53) : RGB(190, 190, 190),
+                enabled ? (isPressed ? RGB(164, 98, 38) : (isHovered ? RGB(196, 126, 62) : RGB(181, 115, 53))) : RGB(190, 190, 190),
                 true,
                 enabled ? RGB(154, 92, 38) : RGB(172, 172, 172),
                 1.0f);
@@ -717,7 +891,10 @@
         if ((message == WM_CAPTURECHANGED || message == WM_KILLFOCUS) &&
             app->editorParameterScrubKind_ == static_cast<EditorParameterKind>(id))
             app->EndEditorParameterScrub(false);
-        if (message == WM_NCDESTROY) RemoveWindowSubclass(control, EditorParameterSliderSubclassProc, id);
+        if (message == WM_NCDESTROY) {
+            RemovePropW(control, L"QiewerSliderHover");
+            RemoveWindowSubclass(control, EditorParameterSliderSubclassProc, id);
+        }
         return DefSubclassProc(control, message, wParam, lParam);
     }
 
@@ -798,7 +975,7 @@
         CancelPendingEditorParameterClick();
         auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
         if (widget.expanded) return;
-        ScopedEditorLayoutRedraw redraw(this);
+        ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
         widget.expanded = true;
         LayoutToolbarButtons();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -818,7 +995,7 @@
             return false;
         if (notification == BN_CLICKED && EditorParameterInputAllowed()) {
             CancelPendingEditorParameterClick();
-            ScopedEditorLayoutRedraw redraw(this);
+            ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
             const auto index = id - kEditorParameterCollapseBase;
             editorParameterWidgets_[index].expanded = false;
             LayoutToolbarButtons();

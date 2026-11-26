@@ -79,8 +79,8 @@ require("normalThumbnailRecursiveSearchSeen_.insert" in ready,
 require("normalThumbnailRecursiveSearchFiles_ = std::move(result->snapshot.files)" not in ready,
         "final recursive result must not replace the entire streamed list in one bulk commit")
 
-# Existing 019 semantics remain: 1 second debounce + short-lived memory cache.
-require("kThumbnailSearchDebounceMs = 1000u" in MAIN, "019 1-second search debounce regressed")
+# Existing 019 semantics remain: snappy debounce + short-lived memory cache.
+require("kThumbnailSearchDebounceMs = 250u" in MAIN, "019 search debounce regressed")
 for token in (
     "kThumbnailRecursiveSearchCacheMaxRoots = 3u",
     "kThumbnailRecursiveSearchCacheMaxBytes = 32u * 1024u * 1024u",

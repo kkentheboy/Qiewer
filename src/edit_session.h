@@ -390,6 +390,7 @@ private:
 using EditSession = DocumentSession;
 
 bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept;
+bool HasSessionMasks(const EditSessionState& state) noexcept;
 void ClearSessionMasks(EditSessionState& state);
 bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept;
 // These are deliberately separate semantic seams.  History deduplication and

@@ -205,9 +205,22 @@ constexpr float kInspectorSliderControlHeightDip = 24.0f;
 constexpr float kInspectorSliderCollapseWidthDip = 20.0f;
 constexpr float kInspectorSliderLabelWidthDip = 48.0f;
 constexpr float kInspectorSliderLabelHeightDip = 16.0f;
+constexpr float kInspectorInlineDetailsRowHeightDip = kInspectorSliderLabelHeightDip + kInspectorRowGapDip;
 constexpr float kInspectorInlineSliderDesiredWidthDip = 100.0f;
 constexpr float kInspectorInlineSliderMinimumWidthDip = 84.0f;
 constexpr float kInspectorInlineLabelMinimumWidthDip = 48.0f;
+
+bool ParameterUsesInlineSlider(EditTool tool, EditorCardId cardId,
+                             EditorParameterKind kind, float innerWidthDip) noexcept {
+    if (tool != EditTool::ColorAdjustment || cardId != EditorCardId::BasicLighting ||
+        kind < EditorParameterKind::Exposure || kind > EditorParameterKind::Shadows) {
+        return false;
+    }
+    const float inlineSliderMaximum = std::max(0.0f,
+        innerWidthDip - kInspectorValueWidthDip - kInspectorValueGapDip -
+        kInspectorValueGapDip - kInspectorInlineLabelMinimumWidthDip);
+    return inlineSliderMaximum >= kInspectorInlineSliderMinimumWidthDip;
+}
 
 enum class InspectorActionRowShape {
     Full,
@@ -344,14 +357,18 @@ const std::vector<InspectorRowDefinition>& InspectorTrailingRows(EditTool tool) 
 }
 
 float InspectorCardHeightDip(const InspectorCardDefinition& card,
-                             const EditorInspectorLayoutInput& input) noexcept {
+                             const EditorInspectorLayoutInput& input,
+                             float innerWidthDip) noexcept {
     const float rowHeight = NonNegative(input.rowHeightDip);
     float expandedHeight = 0.0f;
     for (const auto& row : card.rows) {
         if (row.parameter == EditorParameterKind::None) continue;
         const auto index = static_cast<std::size_t>(row.parameter);
-        if (index < input.expandedParameters.size() && input.expandedParameters[index])
-            expandedHeight += kInspectorSliderRowHeightDip;
+        if (index < input.expandedParameters.size() && input.expandedParameters[index]) {
+            expandedHeight += ParameterUsesInlineSlider(input.tool, card.id, row.parameter, innerWidthDip)
+                ? kInspectorInlineDetailsRowHeightDip
+                : kInspectorSliderRowHeightDip;
+        }
     }
     const float rowCount = static_cast<float>(card.rows.size());
     return kInspectorCardPaddingDip * 2.0f + kInspectorHeaderHeightDip + kInspectorHeaderGapDip +
@@ -361,10 +378,11 @@ float InspectorCardHeightDip(const InspectorCardDefinition& card,
 float InspectorContentHeightDip(const std::vector<InspectorCardDefinition>& cards,
                                 std::size_t cardCount,
                                 const std::vector<InspectorRowDefinition>& trailing,
-                                const EditorInspectorLayoutInput& input) noexcept {
+                                const EditorInspectorLayoutInput& input,
+                                float innerWidthDip) noexcept {
     float height = kInspectorContentTopInsetDip;
     for (std::size_t i = 0u; i < cardCount; ++i)
-        height += InspectorCardHeightDip(cards[i], input) + kInspectorCardGapDip;
+        height += InspectorCardHeightDip(cards[i], input, innerWidthDip) + kInspectorCardGapDip;
     const float rowHeight = NonNegative(input.rowHeightDip);
     for (std::size_t i = 0; i < trailing.size(); ++i) {
         height += rowHeight;
@@ -450,11 +468,25 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const float viewportBottom = std::max(rawTop, rawBottom);
     layout.viewport = ToolbarRectF{viewportLeft, viewportTop, viewportRight, viewportBottom};
 
+    const auto horizontal = InsetRange(viewportLeft, viewportRight, margin);
+    const auto vertical = InsetRange(viewportTop, viewportBottom, margin);
+    // Always reserve the 20-DIP right scrollbar slot from initial layout so
+    // cards stay anchored at [viewportLeft + 14, viewportRight - 20] and never
+    // reflow horizontally when a scrollbar appears in [right - 16, right - 4].
+    const float contentRight = std::max(
+        horizontal.first, viewportRight - Scale(kInspectorScrollbarReserveDip, uiScale));
+    const float contentWidth = std::max(0.0f, contentRight - horizontal.first);
+    const float horizontalPadding = std::min(Scale(8.0f, uiScale), contentWidth * 0.5f);
+    const float innerLeft = horizontal.first + horizontalPadding;
+    const float innerRight = std::max(innerLeft, contentRight - horizontalPadding);
+    const float innerWidth = innerRight - innerLeft;
+    const float innerWidthDip = innerWidth / uiScale;
+
     const auto& cards = InspectorCardDefinitions(input.tool);
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
         (!input.annotationBrushActive || input.annotationMoveMode) ? 2u : cards.size();
     const auto& trailingRows = InspectorTrailingRows(input.tool);
-    layout.contentHeightDip = InspectorContentHeightDip(cards, cardCount, trailingRows, input);
+    layout.contentHeightDip = InspectorContentHeightDip(cards, cardCount, trailingRows, input, innerWidthDip);
 
     std::size_t parameterCount = 0u;
     std::size_t actionCount = 0u;
@@ -470,8 +502,6 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     layout.parameters.reserve(parameterCount);
     layout.actions.reserve(actionCount);
 
-    const auto horizontal = InsetRange(viewportLeft, viewportRight, margin);
-    const auto vertical = InsetRange(viewportTop, viewportBottom, margin);
     const float contentHeight = Scale(NonNegative(layout.contentHeightDip), uiScale);
     const float contentViewportHeight = std::max(0.0f, vertical.second - vertical.first);
     layout.maximumScrollOffsetPx = std::max(0.0f, contentHeight - contentViewportHeight);
@@ -494,11 +524,6 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
         layout.scrollbar = ToolbarRectF{scrollbarLeft, scrollbarTop, scrollbarRight, scrollbarBottom};
     }
 
-    // Always reserve the 20-DIP right scrollbar slot from initial layout so
-    // cards stay anchored at [viewportLeft + 14, viewportRight - 20] and never
-    // reflow horizontally when a scrollbar appears in [right - 16, right - 4].
-    const float contentRight = std::max(
-        horizontal.first, viewportRight - Scale(kInspectorScrollbarReserveDip, uiScale));
     layout.content = ToolbarRectF{
         horizontal.first,
         vertical.first - layout.scrollOffsetPx,
@@ -514,11 +539,6 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     layout.clip = verticalClip(kInspectorScrollbarTopInsetDip, 2.0f);
     layout.controlClip = verticalClip(kInspectorScrollbarTopInsetDip, kInspectorScrollbarBottomInsetDip);
 
-    const float contentWidth = std::max(0.0f, layout.content.right - layout.content.left);
-    const float horizontalPadding = std::min(Scale(8.0f, uiScale), contentWidth * 0.5f);
-    const float innerLeft = layout.content.left + horizontalPadding;
-    const float innerRight = std::max(innerLeft, layout.content.right - horizontalPadding);
-    const float innerWidth = innerRight - innerLeft;
     const float valueWidth = std::min(Scale(kInspectorValueWidthDip, uiScale), innerWidth);
     const float valueGap = std::min(Scale(kInspectorValueGapDip, uiScale),
         std::max(0.0f, innerWidth - valueWidth));
@@ -528,7 +548,7 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     float cardTop = layout.content.top + contentTopInset;
     for (std::size_t cardIndex = 0u; cardIndex < cardCount; ++cardIndex) {
         const auto& card = cards[cardIndex];
-        const float cardHeightDip = InspectorCardHeightDip(card, input);
+        const float cardHeightDip = InspectorCardHeightDip(card, input, innerWidthDip);
         const float cardHeight = Scale(cardHeightDip, uiScale);
         const float cardWidth = std::max(0.0f, layout.content.right - layout.content.left);
         const float titleInset = std::min(Scale(kInspectorHeaderTextInsetDip, uiScale), cardWidth * 0.5f);
@@ -606,28 +626,23 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
 
                     if (expanded) {
                         const float detailsY = rowY + rowHeight + rowGap;
-                        const float sliderGroupHeight = std::max(0.0f,
-                            Scale(kInspectorSliderRowHeightDip, uiScale) - rowGap);
-                        const float labelsTop = detailsY + Scale(kInspectorSliderControlHeightDip, uiScale);
+                        const float detailsHeight = Scale(kInspectorSliderLabelHeightDip, uiScale);
                         const float labelWidth = std::min(Scale(kInspectorSliderLabelWidthDip, uiScale),
                             std::max(0.0f, (sliderRight - sliderLeft) * 0.5f));
                         const float collapseWidth = std::min(
                             Scale(kInspectorSliderCollapseWidthDip, uiScale), innerWidth);
                         parameter.collapse = ToolbarRectF{innerLeft, detailsY,
-                            innerLeft + collapseWidth,
-                            detailsY + Scale(kInspectorSliderControlHeightDip, uiScale)};
-                        parameter.minimum = ToolbarRectF{sliderLeft, labelsTop,
-                            sliderLeft + labelWidth,
-                            labelsTop + Scale(kInspectorSliderLabelHeightDip, uiScale)};
+                            innerLeft + collapseWidth, detailsY + detailsHeight};
+                        parameter.minimum = ToolbarRectF{sliderLeft, detailsY,
+                            sliderLeft + labelWidth, detailsY + detailsHeight};
                         parameter.maximum = ToolbarRectF{
-                            std::max(sliderLeft, sliderRight - labelWidth), labelsTop,
-                            sliderRight,
-                            labelsTop + Scale(kInspectorSliderLabelHeightDip, uiScale)};
+                            std::max(sliderLeft, sliderRight - labelWidth), detailsY,
+                            sliderRight, detailsY + detailsHeight};
                         parameter.expandedDetailsVisible = parameter.visible &&
-                            FitsVertical(layout.controlClip, detailsY, sliderGroupHeight);
+                            FitsVertical(layout.controlClip, detailsY, detailsHeight);
                     }
                     rowY += rowHeight + rowGap + (expanded
-                        ? Scale(kInspectorSliderRowHeightDip, uiScale) : 0.0f);
+                        ? Scale(kInspectorInlineDetailsRowHeightDip, uiScale) : 0.0f);
                 } else if (expanded) {
                     const float sliderY = rowY + rowHeight + rowGap;
                     const float collapseWidth = std::min(Scale(kInspectorSliderCollapseWidthDip, uiScale), innerWidth);

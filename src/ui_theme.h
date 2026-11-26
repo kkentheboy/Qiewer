@@ -13,7 +13,7 @@ enum class UiToastKind {
 
 // Shared, stateless presentation for Viewer overlays and Shell failure toasts.
 struct UiToastStyle {
-    static constexpr unsigned actionSuccessDurationMs = 800u;
+    static constexpr unsigned actionSuccessDurationMs = 1200u;
     static constexpr unsigned statusDurationMs = 1000u;
     static constexpr unsigned undoableDurationMs = 2000u;
     static constexpr unsigned warningDurationMs = 3000u;

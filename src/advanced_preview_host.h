@@ -63,6 +63,10 @@ public:
     ~AdvancedPreviewHost();
 
     void Initialize(HWND owner, HINSTANCE instance, UINT completionMessage);
+    // Register the host's bottom-most 2D Flip-Model backdrop child HWND (when
+    // active) so the 3D/PreviewCore child stays directly above it instead of
+    // dropping behind it on Resize/RefreshSurfaceVisibility.
+    void SetBackdropWindow(HWND backdrop) noexcept;
     // A process-level coordinator may replace the host-owned default later. The
     // bridge always unregisters from the previous coordinator before rebinding.
     void BindResourceBudget(ResourceBudgetCoordinator* coordinator) { bridge_.BindResourceBudget(coordinator); }
@@ -259,11 +263,13 @@ private:
     bool SameCurrent(const std::wstring& path, std::uint64_t generation) const;
     void ApplyParentOverlayOcclusion();
     void ResetAppliedParentOverlayOcclusion();
+    std::optional<HWND> ResolveSurfaceInsertAfter() const noexcept;
 
     HWND owner_ = nullptr;
     HINSTANCE instance_ = nullptr;
     UINT completionMessage_ = 0;
     HWND surface_ = nullptr;
+    HWND backdrop_ = nullptr;
     bool surfaceReady_ = false;
     bool initialized_ = false;
     // During DeferredPreview2D -> DeferredPreview2D navigation the child keeps

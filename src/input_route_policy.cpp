@@ -118,6 +118,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     }
     if (ctx.aiElementOrPsdQuickActive) return EscapeActionTarget::QuickEditWorkspace;
     if (ctx.editWorkspaceActive) {
+        if (ctx.editCropHasPendingSelection) return EscapeActionTarget::EditCropSelection;
         if (ctx.editQuickCropActive) return EscapeActionTarget::EditQuickCrop;
         if (ctx.editHasActiveTool) return EscapeActionTarget::EditTool;
         return EscapeActionTarget::EditWorkspace;
@@ -228,6 +229,7 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::SplitDrag: return "SplitDrag";
         case PointerInteractionOwner::ViewportPan: return "ViewportPan";
         case PointerInteractionOwner::BrowseSideButton: return "BrowseSideButton";
+        case PointerInteractionOwner::ThumbnailScrollbar: return "ThumbnailScrollbar";
     }
     return "Unknown";
 }

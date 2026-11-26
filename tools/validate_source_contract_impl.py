@@ -1860,7 +1860,7 @@ def main() -> int:
                 residues.append(path)
         if residues:
             failures.append("4.5.21 legacy product name remains outside migration: " + ", ".join(residues))
-    for token in ('L"连通限制"', 'L"预览："', 'L"撤销"', 'L"应用"', 'L"整图"', 'L"区域"', 'L"移除"',
+    for token in ('L"连通限制"', 'L"预览："', 'L"撤销"', 'L"应用"', 'L"全图同色"', 'L"相连区域"', 'L"移除"',
                   "kButtonChromaCancelSample", "kButtonChromaApplySample"):
         if token not in main_cpp:
             failures.append(f"4.5.21 chroma interaction wording/control missing: {token}")
@@ -2968,7 +2968,7 @@ def main() -> int:
     ), failures)
     require_tokens("Ctrl+Y black/white preview wiring", main_cpp, (
         "ToggleBlackWhitePreview()",
-        "if (control && key == 'Y')",
+        "ShortcutMatches(settings_.shortcutBlackWhitePreview, key)",
         "blackWhitePreview_",
         "BuildBlackWhitePreviewPixels",
         "黑白预览：开",

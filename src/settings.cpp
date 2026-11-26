@@ -93,8 +93,9 @@ constexpr UINT kIdSettingsTabShortcuts = 2086;
 constexpr UINT kIdSettingsTabHelp = 2039;
 constexpr UINT kIdShowModeHelpButton = 2087;
 constexpr UINT kIdRawJpegGroupBrowse = 2088;
-constexpr UINT kIdShortcutBase = 2200;
-constexpr UINT kIdShortcutReset = 2224;
+constexpr UINT kIdShortcutBase = 2300;
+constexpr UINT kIdShortcutReset = 2400;
+constexpr UINT kIdShortcutStatus = 2401;
 constexpr UINT kIdSettingsSearch = 2220;
 constexpr UINT kIdSettingsSearchClear = 2221;
 constexpr UINT kIdSettingsSearchCount = 2222;
@@ -153,58 +154,113 @@ constexpr std::array<const wchar_t*, kHelpNavCount> kHelpSectionHeadings = {
     L"浏览", L"编辑", L"裁剪", L"对比", L"OCR", L"压缩", L"选片篮", L"快捷键"
 };
 
-constexpr wchar_t kHelpText[] =
-    L"浏览\r\n"
-    L"• 默认 ← / → 上一张/下一张、↑ / ↓ 逆时针/顺时针旋转、0 适应、1 实际大小；可在“快捷键”修改；滚轮动作以“浏览”的鼠标滚轮设置为准；拖动画面可漫游。\r\n"
-    L"• GIF 默认在普通浏览模式按原始帧时间自动播放，也可手动进入序列帧模式；WebP、APNG 保留序列帧浏览。\r\n"
-    L"• Ctrl+V 粘贴图片时按场景提供“取消 / 进入对比 / 替换”，避免直接覆盖当前浏览内容。\r\n"
-    L"• 启用右键手势时，单图浏览中按住右键向右拖动；达到视口宽度 32% 后松开——进入双图对比。当前主图默认位于左侧，新加入图片位于右侧；未达到阈值或中途取消时图片自动回弹。\r\n\r\n"
+std::wstring FormatHelpKey(std::uint16_t binding) {
+    const std::wstring formatted = FormatShortcutBinding(binding);
+    return formatted.empty() ? L"未设置" : formatted;
+}
 
-    L"编辑\r\n"
-    L"怎么开始\r\n"
-    L"• 自动优化：拖动参数先快速预览，松手后完成处理；按住 Space 临时查看原图。\r\n"
-    L"• 批注打码：选框 / 套索 / 画笔均直接作用于图片；画笔大小可在工具栏调节；Enter——确认；Esc——退出。\r\n"
-    L"• 普通浏览时可按住右键围出区域并松开；首尾需接近，或轨迹自交形成真实闭合区域后才进入区域操作。\r\n"
-    L"• 快速打码——右键围出区域后选择“快速打码”，直接以套索马赛克填充圈内；打码模式下也可按住右键围出区域直接应用。\r\n"
-    L"• 取色操作：默认快捷键 I，可在“快捷键”修改；移动鼠标查看颜色，单击复制 HEX；Esc——退出。\r\n"
-    L"• 抠像：范围分为“整图 / 区域”，操作分为“移除 / 恢复”；单击图片只产生本次预览，点“应用”提交，点“撤销”取消本次。Ctrl+Z——撤销上一条已应用操作；Enter——应用 / 完成；Esc——撤销本次 / 退出。\r\n\r\n"
+std::wstring BuildSettingsHelpText(const AppSettings& settings) {
+    const std::wstring prev = FormatHelpKey(settings.shortcutPrevious);
+    const std::wstring next = FormatHelpKey(settings.shortcutNext);
+    const std::wstring first = FormatHelpKey(settings.shortcutFirstItem);
+    const std::wstring last = FormatHelpKey(settings.shortcutLastItem);
+    const std::wstring rotL = FormatHelpKey(settings.shortcutRotateLeft);
+    const std::wstring rotR = FormatHelpKey(settings.shortcutRotateRight);
+    const std::wstring fit = FormatHelpKey(settings.shortcutFit);
+    const std::wstring actual = FormatHelpKey(settings.shortcutActual);
+    const std::wstring zoomIn = FormatHelpKey(settings.shortcutZoomIn);
+    const std::wstring zoomOut = FormatHelpKey(settings.shortcutZoomOut);
+    const std::wstring fullscreen = FormatHelpKey(settings.shortcutFullscreen);
+    const std::wstring invert = FormatHelpKey(settings.shortcutInvert);
+    const std::wstring bw = FormatHelpKey(settings.shortcutBlackWhitePreview);
+    const std::wstring copy = FormatHelpKey(settings.shortcutCopy);
+    const std::wstring paste = FormatHelpKey(settings.shortcutPaste);
+    const std::wstring del = FormatHelpKey(settings.shortcutDelete);
+    const std::wstring reload = FormatHelpKey(settings.shortcutReload);
+    const std::wstring open = FormatHelpKey(settings.shortcutOpen);
+    const std::wstring save = FormatHelpKey(settings.shortcutSave);
+    const std::wstring undo = FormatHelpKey(settings.shortcutUndo);
+    const std::wstring redo = FormatHelpKey(settings.shortcutRedo);
+    const std::wstring sampler = FormatHelpKey(settings.shortcutColorSampler);
+    const std::wstring crop = FormatHelpKey(settings.shortcutQuickCrop);
+    const std::wstring thumb = FormatHelpKey(settings.shortcutThumbnail);
+    const std::wstring details = FormatHelpKey(settings.shortcutFileDetails);
+    const std::wstring rawJpg = FormatHelpKey(settings.shortcutSwitchRawJpeg);
+    const std::wstring help = FormatHelpKey(settings.shortcutModeHelp);
+    const std::wstring playPause = FormatHelpKey(settings.shortcutPlayPause);
+    const std::wstring framePrev = FormatHelpKey(settings.shortcutStepFramePrev);
+    const std::wstring frameNext = FormatHelpKey(settings.shortcutStepFrameNext);
+    const std::wstring diff = FormatHelpKey(settings.shortcutDifferencePreview);
+    const std::wstring cmpPrev = FormatHelpKey(settings.shortcutCompareGroupPrev);
+    const std::wstring cmpNext = FormatHelpKey(settings.shortcutCompareGroupNext);
+    const std::wstring editOrig = FormatHelpKey(settings.shortcutEditToggleOriginal);
+    const std::wstring pdfSearch = FormatHelpKey(settings.shortcutPdfSearch);
+    const std::wstring rollHold = FormatHelpKey(settings.shortcutModelRollHold);
+    const std::wstring rollReset = FormatHelpKey(settings.shortcutModelResetRoll);
 
-    L"裁剪\r\n"
-    L"• 浏览时按 C 进入快速裁剪，Ctrl + 滚轮切换裁剪比例。完整编辑的裁剪工具也可从菜单选比例。\r\n"
-    L"• 快速裁剪按原图像素裁切，不放大。锁定比例时，尺寸达到图像边界后会按比例限制。\r\n"
-    L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n"
-    L"• Enter——确认；快速裁剪中按 Esc——先清除当前裁剪框，再按一次退出。\r\n\r\n"
+    std::wstring text;
+    text += L"浏览\r\n";
+    text += L"• 当前切换与视图：" + prev + L" / " + next + L" 上一张/下一张、" + first + L" / " + last +
+        L" 首张/末张、" + rotL + L" / " + rotR + L" 向左/向右旋转、" + fit + L" 适应窗口、" + actual +
+        L" 实际大小、" + zoomIn + L" / " + zoomOut + L" 放大/缩小、" + fullscreen + L" 全屏。\r\n";
+    text += L"• 画面效果与常用操作：" + invert + L" 反相、" + bw + L" 黑白预览、" + undo + L" / " + redo +
+        L" 撤销/重做、" + thumb + L" 缩略图栏、" + details + L" 文件信息、" + rawJpg +
+        L" 切换 RAW/JPEG、" + reload + L" 重新加载、" + del + L" 删除、" + help + L" 打开操作帮助。\r\n";
+    text += L"• GIF 默认在普通浏览模式按原始帧时间自动播放（同样支持 APNG 等动态图像），可用 " + playPause + L" 播放/暂停、" +
+        framePrev + L" / " + frameNext + L" 步进帧；也可手动进入序列帧模式。\r\n";
+    text += L"• " + paste + L" 粘贴图片时按场景提供“取消 / 进入对比 / 替换”，避免直接覆盖当前浏览内容。\r\n";
+    text += L"• 启用右键手势时，在单图上按住右键向右拖动越过视口宽度 32% 并松开可进入双图对比，向上拖动可加入顶部选片篮，圈选闭合区域可快速打码或文字识别。\r\n\r\n";
 
-    L"对比\r\n"
-    L"怎么开始\r\n"
-    L"• 进入对比：保留当前图片；不会自动扫描或关联同目录的其他版本。\r\n"
-    L"• 任务栏右键 Qiewer 可把资源管理器中的图片追加到当前对比的空分栏；对比最多显示 4 个分栏。\r\n"
-    L"• Ctrl + ← / →——执行显式成组导航；只在按键时按当前分栏关系寻找对应图片，不建立或保存版本集合。\r\n"
-    L"• 普通单图浏览时，从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘——进入对应方向的双图对比。\r\n"
-    L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图；不再占用“添加文件”卡片，图片较多时在空分栏内滚轮浏览。\r\n"
-    L"• 拖当前分栏图片到另一分栏——交换；同步按钮——联动缩放与漫游。\r\n\r\n"
+    text += L"编辑\r\n";
+    text += L"怎么开始\r\n";
+    text += L"• 自动优化：拖动参数先快速预览，松手后完成处理；按住 Space 临时查看原图。\r\n";
+    text += L"• 完整编辑：支持 " + undo + L" / " + redo + L" 撤销与重做、" + save + L" 保存、" + crop +
+        L" 切换裁剪、" + editOrig + L" 切换对比原图、按住 " + diff + L" 查看差异热力图。\r\n";
+    text += L"• 批注打码：选框 / 套索 / 画笔均直接作用于图片；画笔滚轮调节大小；Enter——确认；Esc——退出。\r\n";
+    text += L"• 快速打码：普通浏览时按住右键围出闭合区域并选择“快速打码”，直接以套索马赛克填充圈内。\r\n";
+    text += L"• 取色操作：快捷键 " + sampler + L"，移动鼠标查看颜色，单击复制 HEX；Esc——退出。\r\n";
+    text += L"• 抠像：范围分为“全图同色 / 相连区域”，操作分为“移除 / 恢复”；单击图片只产生本次预览，点“应用”提交，Ctrl+Z——撤销上一条已应用操作；Enter——应用 / 完成；Esc——撤销本次 / 退出。\r\n\r\n";
 
-    L"OCR\r\n"
-    L"• 在“编辑与 OCR”中填写腾讯云 SecretId / SecretKey 后使用；OCR 只读取图片，不修改原文件。\r\n"
-    L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
+    text += L"裁剪\r\n";
+    text += L"• 浏览时按 " + crop + L" 进入快速裁剪，Ctrl + 滚轮切换裁剪比例。完整编辑的裁剪工具也可从菜单选比例。\r\n";
+    text += L"• 快速裁剪按原图像素裁切，不放大。锁定比例时，尺寸达到图像边界后会按比例限制。\r\n";
+    text += L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n";
+    text += L"• Enter——确认；快速裁剪中按 Esc——先清除当前裁剪框，再按一次退出。\r\n\r\n";
 
-    L"压缩与导出\r\n"
-    L"• 快速压缩——结果显示体积变化、输出尺寸和目标文件，确认按钮会说明如何处理原图。\r\n"
-    L"• 转换磁盘文件——支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。要导出未保存的编辑，请在编辑器中选择“保存副本”。\r\n"
-    L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n"
+    text += L"对比\r\n";
+    text += L"怎么开始\r\n";
+    text += L"• 进入对比：保留当前图片；最多显示 4 个分栏，可通过 ← / → 切换当前窗格单图，或 " + cmpPrev +
+        L" / " + cmpNext + L" 执行显式成组导航（仅按当前组临时切换，不建立或保存版本集合）。\r\n";
+    text += L"• 常用键位：按住 " + diff + L" 查看差异热力图；" + bw + L" 黑白预览；" + sampler +
+        L" 取色；" + copy + L" / " + paste + L" 复制与粘贴；" + fit + L" / " + actual + L" 适应与实际大小；" +
+        thumb + L" 缩略图；" + details + L" 文件信息；Esc——退出对比。\r\n";
+    text += L"• 普通单图浏览时，从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘——进入对应方向的双图对比；拖当前分栏图片到另一分栏——交换。\r\n";
+    text += L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图，图片较多时在空分栏内滚轮浏览。\r\n\r\n";
 
-    L"选片篮\r\n"
-    L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部选片篮；最多 12 张。\r\n"
-    L"• 拖动过程中画面中心偏下会显示“松开：…”提示，真正动作只在松开右键时提交。\r\n"
-    L"• 右键临时图片——取消固定；右侧按钮——清空、导出或收起；收起后点击顶部中央的小展开按钮——重新展开。\r\n"
-    L"• 选片篮只保存用户主动加入的图片。固定目录请用缩略图侧栏的「常用文件夹」。\r\n\r\n"
+    text += L"OCR\r\n";
+    text += L"• 默认使用“Windows 本地（默认）”离线识别引擎，识别计算在本机完成，无需任何云端配置，也不会把图像发送到网络。\r\n";
+    text += L"• 如需更高复杂场景精度，可在“编辑与 OCR”中将识别引擎切换为“腾讯云”，展开并填写 SecretId / SecretKey 后使用。\r\n";
+    text += L"• 右键围出区域后选择“文字识别”可只识别圈内区域；PDF 阅读模式支持 " + pdfSearch + L" 全文搜索与内容识别。\r\n\r\n";
 
-    L"快捷键\r\n"
-    L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张 / 旋转可在“快捷键”页直接录入修改。\r\n"
-    L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→、↑（逆时针旋转）、↓（顺时针旋转）。\r\n"
-    L"• 普通浏览优先执行当前自定义组合；C 未被其他绑定占用时才进入快速裁剪；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
-    L"• 普通浏览的快速裁剪使用未被自定义绑定占用的 C；确认保存或退出后返回浏览。\r\n"
-    L"• 对比：按住 D——黑白差异热力图，松开恢复；文件信息快捷键默认 H，可在设置中修改；缩略图侧栏由边缘箭头独立展开或收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+    text += L"压缩与导出\r\n";
+    text += L"• 快速压缩——结果显示体积变化、输出尺寸和目标文件，确认按钮会说明如何处理原图（压缩对比中按住 " + diff + L" 可查看差异热力图）。\r\n";
+    text += L"• 转换磁盘文件——支持 JPG、PNG、BMP、TIFF，可设置质量、最长边或体积上限。要导出未保存的编辑，请在编辑器中选择“保存副本”。\r\n";
+    text += L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n";
+
+    text += L"选片篮\r\n";
+    text += L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部选片篮；最多 12 张。\r\n";
+    text += L"• 拖动过程中画面中心偏下会显示“松开：…”提示，真正动作只在松开右键时提交。\r\n";
+    text += L"• 右键临时图片——取消固定；右侧按钮——清空、导出或收起；收起后点击顶部中央的小展开按钮——重新展开。\r\n";
+    text += L"• 选片篮只保存用户主动加入的图片。固定目录请用缩略图侧栏的「常用文件夹」。\r\n\r\n";
+
+    text += L"快捷键\r\n";
+    text += L"• 所有浏览、图像调整、面板、动图播放及模式专属快捷键均可在“快捷键”页直接点击录入修改；修改发生冲突时将实时提示替换、互换或取消。\r\n";
+    text += L"• 当前文件与编辑：" + open + L" 打开、" + save + L" 保存、" + copy + L" 复制、" + paste + L" 粘贴、" +
+        invert + L" 反相、" + bw + L" 黑白预览、" + undo + L" 撤销、" + redo + L" 重做、" + del + L" 删除、" + reload + L" 重载。\r\n";
+    text += L"• 当前 3D 视口：按住 " + rollHold + L" 拖动鼠标旋转镜头，" + rollReset + L" 重置旋转角，" + fit + L" 适应窗口，" + details + L" 文件信息。\r\n";
+    text += L"• 保留安全键：Esc、Enter、Tab、Alt+F4 以及模式内确认/退出类安全键始终保留，不可被普通快捷键覆盖。\r\n";
+    return text;
+}
 
 // Performance/storage tuning is a product runtime policy (runtime_tuning.h),
 // not a user preference. Legacy INI keys are simply ignored by this UI.
@@ -341,7 +397,18 @@ struct ControlPlacement {
     int y = 0;
     int width = 0;
     int height = 0;
-    int tab = 0;  // 0..3 content tabs, -1 footer, -2 header chrome, -4 backdrops
+    int tab = 0;  // 0..5 content tabs, -1 footer, -2 header chrome, -4 backdrops
+    bool collapsed = false;
+};
+
+struct CachedChildClip {
+    bool active = false;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int width = 0;
+    int height = 0;
 };
 
 struct SectionCard {
@@ -415,6 +482,7 @@ struct SettingsWindowState {
     std::shared_ptr<SettingsAsyncState> async = std::make_shared<SettingsAsyncState>();
     int scrollY = 0;
     int scrollX = 0; // right-content horizontal fallback for narrow work areas
+    int wheelRemainder = 0;
     int activeTab = 0;
     bool tabVisibilityInitialized = false;
     int creationTab = 0;
@@ -472,9 +540,32 @@ struct SettingsWindowState {
     HWND rawEditorPath = nullptr;
     HWND psdEditorPath = nullptr;
     HWND aiEditorPath = nullptr;
+    HWND ocrEngineLabel = nullptr;
     HWND ocrEngine = nullptr;
+    HWND ocrSecretIdLabel = nullptr;
     HWND ocrSecretId = nullptr;
+    HWND ocrSecretKeyLabel = nullptr;
     HWND ocrSecretKey = nullptr;
+    HWND ocrLocalHint = nullptr;
+    HWND wheelLabel = nullptr;
+    HWND qualityRangeHint = nullptr;
+    std::array<std::pair<HWND, HWND>, 3> qualityPairs{};
+    struct EditorRowControls {
+        HWND label = nullptr;
+        HWND path = nullptr;
+        HWND browse = nullptr;
+    };
+    std::array<EditorRowControls, 4> editorRows{};
+    HWND detectEditorsButton = nullptr;
+    HWND registerButton = nullptr;
+    HWND shortcutStatusLabel = nullptr;
+    HWND shortcutResetButton = nullptr;
+    HWND shortcutSafetyText = nullptr;
+    bool suppressShortcutChangeHandling = false;
+    std::size_t conflictHighlightFirst = (std::numeric_limits<std::size_t>::max)();
+    std::size_t conflictHighlightSecond = (std::numeric_limits<std::size_t>::max)();
+    std::array<HWND, kShortcutMembers.size()> shortcutRowLabels{};
+    std::unordered_map<HWND, CachedChildClip> clipCache;
     HWND autoFit = nullptr;
     HWND toolbarShowOnStartup = nullptr;
     HWND toolbarAutoHideEnabled = nullptr;
@@ -502,13 +593,59 @@ struct SettingsWindowState {
     std::array<HWND, kShortcutMembers.size()> shortcutControls{};
 };
 
+void ApplyHelpTextFormatting(SettingsWindowState& state);
+void CacheHelpSectionOffsets(SettingsWindowState& state);
+
+void RefreshSettingsHelpText(SettingsWindowState& state) {
+    if (!state.helpText || !IsWindow(state.helpText)) return;
+    const std::wstring text = BuildSettingsHelpText(state.edited);
+    SetWindowTextW(state.helpText, text.c_str());
+    CacheHelpSectionOffsets(state);
+    ApplyHelpTextFormatting(state);
+}
+
+void ClearShortcutConflictHighlight(SettingsWindowState& state) {
+    const std::size_t first = state.conflictHighlightFirst;
+    const std::size_t second = state.conflictHighlightSecond;
+    state.conflictHighlightFirst = (std::numeric_limits<std::size_t>::max)();
+    state.conflictHighlightSecond = (std::numeric_limits<std::size_t>::max)();
+    if (first < state.shortcutControls.size() && state.shortcutControls[first]) {
+        RedrawWindow(state.shortcutControls[first], nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+    if (second < state.shortcutControls.size() && state.shortcutControls[second]) {
+        RedrawWindow(state.shortcutControls[second], nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+}
+
+void SetShortcutStatusMessage(SettingsWindowState& state, const std::wstring& message) {
+    if (!state.shortcutStatusLabel || !IsWindow(state.shortcutStatusLabel)) return;
+    SetControlText(state.shortcutStatusLabel, message);
+    InvalidateRect(state.shortcutStatusLabel, nullptr, TRUE);
+}
+
+void SyncSingleShortcutControl(SettingsWindowState& state, std::size_t index) {
+    if (index >= state.shortcutControls.size()) return;
+    HWND control = state.shortcutControls[index];
+    if (!control) return;
+    const bool prevSuppress = state.suppressShortcutChangeHandling;
+    state.suppressShortcutChangeHandling = true;
+    SendMessageW(control, HKM_SETHOTKEY,
+        HotkeyControlWordFromBinding(state.edited.*kShortcutMembers[index]), 0);
+    state.suppressShortcutChangeHandling = prevSuppress;
+    RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+}
+
 void PopulateShortcutControls(SettingsWindowState& state) {
+    const bool prevSuppress = state.suppressShortcutChangeHandling;
+    state.suppressShortcutChangeHandling = true;
     for (std::size_t index = 0; index < state.shortcutControls.size(); ++index) {
         HWND control = state.shortcutControls[index];
         if (!control) continue;
         SendMessageW(control, HKM_SETHOTKEY,
             HotkeyControlWordFromBinding(state.edited.*kShortcutMembers[index]), 0);
     }
+    state.suppressShortcutChangeHandling = prevSuppress;
+    ClearShortcutConflictHighlight(state);
 }
 
 void ReadShortcutControls(SettingsWindowState& state) {
@@ -518,6 +655,152 @@ void ReadShortcutControls(SettingsWindowState& state) {
         const WORD hotkey = LOWORD(SendMessageW(control, HKM_GETHOTKEY, 0, 0));
         state.edited.*kShortcutMembers[index] = BindingFromHotkeyControlWord(hotkey);
     }
+}
+
+bool HandleShortcutControlInput(SettingsWindowState& state, std::size_t index, std::uint16_t candidate) {
+    if (index >= kShortcutDefinitions.size()) return false;
+    const std::uint16_t previousBinding = state.edited.*kShortcutMembers[index];
+    const auto& definition = kShortcutDefinitions[index];
+    if (candidate == 0u) {
+        if (!definition.optional) {
+            SyncSingleShortcutControl(state, index);
+            SetShortcutStatusMessage(state,
+                std::wstring(L"“") + definition.label + L"”为必填快捷键，不能清空。");
+            return false;
+        }
+        ClearShortcutConflictHighlight(state);
+        state.edited.*kShortcutMembers[index] = 0u;
+        SyncSingleShortcutControl(state, index);
+        SetShortcutStatusMessage(state,
+            std::wstring(L"已清空“") + definition.label + L"”的快捷键。");
+        RefreshSettingsHelpText(state);
+        return true;
+    }
+
+    if (ValidateShortcutBinding(candidate) != ShortcutBindingStatus::Valid) {
+        SyncSingleShortcutControl(state, index);
+        SetShortcutStatusMessage(state,
+            L"Esc、Enter、Tab、Alt+F4 为系统或模式安全保留键，无法分配。");
+        return false;
+    }
+    if (definition.requiresModifier && ShortcutModifiers(candidate) == 0u) {
+        SyncSingleShortcutControl(state, index);
+        SetShortcutStatusMessage(state,
+            std::wstring(L"“") + definition.label + L"”需要包含 Ctrl、Alt 或 Shift。");
+        return false;
+    }
+    if (candidate == previousBinding) {
+        ClearShortcutConflictHighlight(state);
+        SyncSingleShortcutControl(state, index);
+        return true;
+    }
+
+    const std::size_t conflictIdx = FindConflictingShortcutIndex(state.edited, index, candidate);
+    if (conflictIdx >= kShortcutDefinitions.size()) {
+        ClearShortcutConflictHighlight(state);
+        state.edited.*kShortcutMembers[index] = candidate;
+        SyncSingleShortcutControl(state, index);
+        SetShortcutStatusMessage(state,
+            std::wstring(L"已将“") + definition.label + L"”设为 " +
+            FormatShortcutBinding(candidate) + L"（已同步更新帮助说明）。");
+        RefreshSettingsHelpText(state);
+        return true;
+    }
+
+    // Immediate live conflict resolution.
+    state.conflictHighlightFirst = index;
+    state.conflictHighlightSecond = conflictIdx;
+    if (state.shortcutControls[index]) {
+        RedrawWindow(state.shortcutControls[index], nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+    if (state.shortcutControls[conflictIdx]) {
+        RedrawWindow(state.shortcutControls[conflictIdx], nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+    }
+
+    const auto& conflictDef = kShortcutDefinitions[conflictIdx];
+    const std::wstring keyLabel = FormatShortcutBinding(candidate);
+    SetShortcutStatusMessage(state,
+        keyLabel + L" 与同一模式下的“" + conflictDef.label + L"”冲突，请选择处理方式。");
+
+    // Check if swapping previousBinding onto conflictIdx is safe (no secondary conflict
+    // and conflictDef allows empty if previousBinding == 0).
+    const bool swapPossible =
+        (previousBinding != 0u || conflictDef.optional) &&
+        !(conflictDef.requiresModifier && ShortcutModifiers(previousBinding) == 0u) &&
+        (previousBinding == 0u || [&]() {
+            AppSettings probe = state.edited;
+            probe.*kShortcutMembers[index] = candidate;
+            probe.*kShortcutMembers[conflictIdx] = previousBinding;
+            return FindConflictingShortcutIndex(probe, conflictIdx, previousBinding) >= kShortcutDefinitions.size();
+        }());
+
+    constexpr int kResolveReplaceClear = 101;
+    constexpr int kResolveSwap = 102;
+    std::array<TASKDIALOG_BUTTON, 3> buttons{};
+    UINT buttonCount = 0u;
+    std::wstring replaceCaption = std::wstring(L"替换并清空“") + conflictDef.label + L"”";
+    std::wstring swapCaption = previousBinding != 0u
+        ? std::wstring(L"与“") + conflictDef.label + L"”互换（变为 " + FormatShortcutBinding(previousBinding) + L"）"
+        : std::wstring(L"与“") + conflictDef.label + L"”互换（原项将清空）";
+    std::wstring cancelCaption = L"取消本次修改";
+    if (swapPossible) {
+        buttons[buttonCount++] = TASKDIALOG_BUTTON{kResolveSwap, swapCaption.c_str()};
+    }
+    if (conflictDef.optional) {
+        buttons[buttonCount++] = TASKDIALOG_BUTTON{kResolveReplaceClear, replaceCaption.c_str()};
+    }
+    buttons[buttonCount++] = TASKDIALOG_BUTTON{IDCANCEL, cancelCaption.c_str()};
+
+    const std::wstring instruction = keyLabel + L" 已被“" + conflictDef.label + L"”使用";
+    std::wstring content = L"两个动作在同一操作模式下可能同时生效，无法绑定相同按键。";
+    if (!swapPossible && !conflictDef.optional) {
+        content += L"当前“" + std::wstring(definition.label) +
+            L"”尚未设置其他按键，且“" + conflictDef.label + L"”为必填项，请先为前者设置其他快捷键或取消本次修改。";
+    }
+
+    TASKDIALOGCONFIG config{};
+    config.cbSize = sizeof(config);
+    config.hwndParent = state.hwnd;
+    config.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.pszWindowTitle = L"快捷键冲突";
+    config.pszMainIcon = TD_WARNING_ICON;
+    config.pszMainInstruction = instruction.c_str();
+    config.pszContent = content.c_str();
+    config.pButtons = buttons.data();
+    config.cButtons = buttonCount;
+    config.nDefaultButton = IDCANCEL;
+
+    int pressed = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr))) {
+        pressed = IDCANCEL;
+    }
+
+    ClearShortcutConflictHighlight(state);
+    if (pressed == kResolveSwap && swapPossible) {
+        state.edited.*kShortcutMembers[index] = candidate;
+        state.edited.*kShortcutMembers[conflictIdx] = previousBinding;
+        SyncSingleShortcutControl(state, index);
+        SyncSingleShortcutControl(state, conflictIdx);
+        SetShortcutStatusMessage(state,
+            std::wstring(L"已互换“") + definition.label + L"”与“" + conflictDef.label + L"”的快捷键。");
+        RefreshSettingsHelpText(state);
+        return true;
+    }
+    if (pressed == kResolveReplaceClear && conflictDef.optional) {
+        state.edited.*kShortcutMembers[index] = candidate;
+        state.edited.*kShortcutMembers[conflictIdx] = 0u;
+        SyncSingleShortcutControl(state, index);
+        SyncSingleShortcutControl(state, conflictIdx);
+        SetShortcutStatusMessage(state,
+            std::wstring(L"已将“") + definition.label + L"”设为 " + keyLabel +
+            L"，并清空“" + conflictDef.label + L"”。");
+        RefreshSettingsHelpText(state);
+        return true;
+    }
+
+    SyncSingleShortcutControl(state, index);
+    SetShortcutStatusMessage(state, L"已保留原有快捷键。");
+    return false;
 }
 
 bool ValidateShortcutControls(SettingsWindowState& state) {
@@ -538,7 +821,7 @@ bool ValidateShortcutControls(SettingsWindowState& state) {
         break;
     case ShortcutValidationIssue::Reserved:
         message = std::wstring(L"“") + kShortcutLabels[index] +
-            L"”使用了保留按键。Esc、Enter、Alt+F4 由模式或 Windows 使用，新增动作也保留 R 和 Delete。";
+            L"”使用了保留按键。Esc、Enter、Tab、Alt+F4 由系统或模式保留。";
         title = L"快捷键冲突";
         break;
     case ShortcutValidationIssue::ModifierRequired:
@@ -546,8 +829,10 @@ bool ValidateShortcutControls(SettingsWindowState& state) {
         break;
     case ShortcutValidationIssue::Duplicate:
         if (validation.conflictingIndex < kShortcutLabels.size()) {
+            state.conflictHighlightFirst = validation.firstIndex;
+            state.conflictHighlightSecond = validation.conflictingIndex;
             message = std::wstring(L"“") + kShortcutLabels[validation.firstIndex] + L"”与“" +
-                kShortcutLabels[validation.conflictingIndex] + L"”使用了相同快捷键，请修改其中一个。";
+                kShortcutLabels[validation.conflictingIndex] + L"”在同一模式下使用了相同快捷键，请修改其中一个。";
         }
         title = L"快捷键冲突";
         break;
@@ -665,7 +950,8 @@ void RecreateSettingsFont(SettingsWindowState& state) {
 
 bool IsHelpSectionHeading(const std::wstring& line) {
     return std::any_of(kHelpSectionHeadings.begin(), kHelpSectionHeadings.end(), [&](const wchar_t* heading) {
-        return heading && line == heading;
+        return heading && (line == heading ||
+            (wcscmp(heading, L"压缩") == 0 && line == L"压缩与导出"));
     });
 }
 
@@ -735,7 +1021,7 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     const LONG textLength = static_cast<LONG>(richText.size());
     applyRange(0, textLength, 10, false, RGB(78, 74, 70), 0, 40, 0, 0, 260);
 
-    std::wstring source = kHelpText;
+    std::wstring source = BuildSettingsHelpText(state.edited);
     std::size_t sourceBegin = 0u;
     std::size_t searchFrom = 0u;
     while (sourceBegin <= source.size()) {
@@ -883,7 +1169,12 @@ bool IsSettingsEditorPathDisplayId(UINT id) {
         id == kIdPsdEditorPath || id == kIdAiEditorPath;
 }
 
+bool IsSettingsShortcutFieldId(UINT id) {
+    return id >= kIdShortcutBase && id < kIdShortcutBase + static_cast<UINT>(kShortcutDefinitions.size());
+}
+
 bool IsSettingsFieldBorderId(UINT id) {
+    if (IsSettingsShortcutFieldId(id)) return true;
     switch (id) {
     case kIdJpegQuality:
     case kIdQuickJpegQuality:
@@ -907,12 +1198,19 @@ void PaintSettingsFieldFrame(const SettingsWindowState& state, HWND hwnd) {
     HDC dc = GetWindowDC(hwnd);
     if (!dc) return;
 
+    const UINT id = static_cast<UINT>(GetDlgCtrlID(hwnd));
+    bool conflictHighlight = false;
+    if (IsSettingsShortcutFieldId(id)) {
+        const std::size_t idx = static_cast<std::size_t>(id - kIdShortcutBase);
+        conflictHighlight = (idx == state.conflictHighlightFirst || idx == state.conflictHighlightSecond);
+    }
     const bool enabled = IsWindowEnabled(hwnd) != FALSE;
     const bool focused = GetFocus() == hwnd;
     const COLORREF borderColor = !enabled
         ? RGB(228, 223, 218)
-        : (focused ? RGB(190, 125, 61) : RGB(211, 204, 196));
-    const int borderWidth = std::max(1, ScaleForSettings(state, focused ? 2 : 1));
+        : (conflictHighlight ? RGB(204, 72, 46)
+            : (focused ? RGB(190, 125, 61) : RGB(211, 204, 196)));
+    const int borderWidth = std::max(1, ScaleForSettings(state, (focused || conflictHighlight) ? 2 : 1));
     HPEN border = CreatePen(PS_SOLID, borderWidth, borderColor);
     if (border) {
         HGDIOBJ oldPen = SelectObject(dc, border);
@@ -991,6 +1289,78 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
         return result;
     }
+    case WM_MOUSEWHEEL: {
+        if (state && IsSettingsFieldBorderId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            wchar_t cls[32]{};
+            GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+            if (_wcsicmp(cls, L"ComboBox") == 0 && SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) == 0) {
+                return SendMessageW(state->hwnd, WM_MOUSEWHEEL, wParam, lParam);
+            }
+            if (_wcsicmp(cls, L"msctls_hotkey32") == 0) {
+                return SendMessageW(state->hwnd, WM_MOUSEWHEEL, wParam, lParam);
+            }
+        }
+        break;
+    }
+    case WM_GETDLGCODE: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            return DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS;
+        }
+        break;
+    }
+    case HKM_SETHOTKEY: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (state && !state->suppressShortcutChangeHandling &&
+            IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            const std::size_t idx = static_cast<std::size_t>(GetDlgCtrlID(hwnd) - kIdShortcutBase);
+            if (idx < kShortcutMembers.size()) {
+                state->edited.*kShortcutMembers[idx] = BindingFromHotkeyControlWord(static_cast<WORD>(wParam));
+            }
+        }
+        return result;
+    }
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            const std::size_t idx = static_cast<std::size_t>(GetDlgCtrlID(hwnd) - kIdShortcutBase);
+            const std::uint8_t vk = static_cast<std::uint8_t>(wParam & 0xffu);
+            if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                vk == VK_LWIN || vk == VK_RWIN || vk == VK_CAPITAL ||
+                vk == VK_NUMLOCK || vk == VK_SCROLL) {
+                break;
+            }
+            std::uint8_t mods = 0u;
+            if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) mods |= kShortcutModifierCtrl;
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) mods |= kShortcutModifierShift;
+            if ((GetKeyState(VK_MENU) & 0x8000) != 0) mods |= kShortcutModifierAlt;
+            if (vk == VK_F4 && mods == kShortcutModifierAlt) {
+                return SendMessageW(state->hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+            }
+            if (vk == VK_ESCAPE && mods == 0u) {
+                SyncSingleShortcutControl(*state, idx);
+                SetShortcutStatusMessage(*state, L"已取消快捷键录入。");
+                if (state->tabs[kSettingsShortcutTab]) SetFocus(state->tabs[kSettingsShortcutTab]);
+                return 0;
+            }
+            if (vk == VK_BACK && mods == 0u) {
+                HandleShortcutControlInput(*state, idx, 0u);
+                return 0;
+            }
+            const std::uint16_t candidate = MakeShortcutBinding(vk, mods);
+            HandleShortcutControlInput(*state, idx, candidate);
+            return 0;
+        }
+        break;
+    }
+    case WM_CHAR:
+    case WM_SYSCHAR: {
+        if (state && IsSettingsShortcutFieldId(static_cast<UINT>(GetDlgCtrlID(hwnd)))) {
+            return 0;
+        }
+        break;
+    }
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, SettingsFieldBorderSubclassProc, subclassId);
         break;
@@ -1001,10 +1371,15 @@ LRESULT CALLBACK SettingsFieldBorderSubclassProc(
 }
 
 void SetSettingsChildClip(HWND control, int x, int y, int width, int height,
-    const RECT& viewport, bool visible, bool redraw) {
+    const RECT& viewport, bool visible, bool redraw,
+    std::unordered_map<HWND, CachedChildClip>* clipCache = nullptr) {
     if (!control) return;
+    CachedChildClip* cached = clipCache ? &(*clipCache)[control] : nullptr;
     if (!visible) {
-        SetWindowRgn(control, nullptr, FALSE);
+        if (!cached || cached->active) {
+            SetWindowRgn(control, nullptr, FALSE);
+            if (cached) *cached = CachedChildClip{};
+        }
         return;
     }
     const int left = std::max<int>(0, viewport.left - x);
@@ -1012,17 +1387,31 @@ void SetSettingsChildClip(HWND control, int x, int y, int width, int height,
     const int right = std::min<int>(width, viewport.right - x);
     const int bottom = std::min<int>(height, viewport.bottom - y);
     if (right <= left || bottom <= top) {
-        SetWindowRgn(control, nullptr, FALSE);
+        if (!cached || cached->active) {
+            SetWindowRgn(control, nullptr, FALSE);
+            if (cached) *cached = CachedChildClip{};
+        }
         return;
     }
     if (left == 0 && top == 0 && right == width && bottom == height) {
-        SetWindowRgn(control, nullptr, redraw ? TRUE : FALSE);
+        if (!cached || cached->active) {
+            SetWindowRgn(control, nullptr, redraw ? TRUE : FALSE);
+            if (cached) *cached = CachedChildClip{};
+        }
+        return;
+    }
+    if (cached && cached->active &&
+        cached->left == left && cached->top == top &&
+        cached->right == right && cached->bottom == bottom &&
+        cached->width == width && cached->height == height) {
         return;
     }
     HRGN region = CreateRectRgn(left, top, right, bottom);
     if (!region) return;
     if (!SetWindowRgn(control, region, redraw ? TRUE : FALSE)) {
         DeleteObject(region);
+    } else if (cached) {
+        *cached = CachedChildClip{true, left, top, right, bottom, width, height};
     }
 }
 
@@ -1122,6 +1511,48 @@ void PaintSettingsVerticalScrollbar(SettingsWindowState& state, HDC dc) {
     DeleteObject(thumbBrush);
 }
 
+void RefreshSettingsDynamicTextLayout(SettingsWindowState& state);
+
+void SyncOcrCredentialLayout(SettingsWindowState& state, bool relayout = false) {
+    int engine = std::clamp(state.edited.ocrEngine, 0, 1);
+    if (state.ocrEngine && IsWindow(state.ocrEngine)) {
+        const LRESULT selected = SendMessageW(state.ocrEngine, CB_GETCURSEL, 0, 0);
+        if (selected != CB_ERR) engine = std::clamp(static_cast<int>(selected), 0, 1);
+    }
+    const bool showCloudCredentials = (engine == 1);
+    const auto setCollapsed = [&](HWND target, bool collapsed) {
+        if (!target) return;
+        for (ControlPlacement& placement : state.controls) {
+            if (placement.hwnd == target) {
+                placement.collapsed = collapsed;
+                break;
+            }
+        }
+    };
+    setCollapsed(state.ocrSecretIdLabel, !showCloudCredentials);
+    setCollapsed(state.ocrSecretId, !showCloudCredentials);
+    setCollapsed(state.ocrSecretKeyLabel, !showCloudCredentials);
+    setCollapsed(state.ocrSecretKey, !showCloudCredentials);
+    if (state.ocrSecretId) EnableWindow(state.ocrSecretId, showCloudCredentials ? TRUE : FALSE);
+    if (state.ocrSecretKey) EnableWindow(state.ocrSecretKey, showCloudCredentials ? TRUE : FALSE);
+
+    if (state.ocrLocalHint) {
+        for (ControlPlacement& placement : state.controls) {
+            if (placement.hwnd == state.ocrLocalHint) {
+                placement.y = showCloudCredentials ? 492 : 412;
+                break;
+            }
+        }
+    }
+    for (SectionCard& card : state.sectionCards) {
+        if (card.tab == kSettingsEditingOcrTab && card.title == L"OCR") {
+            card.height = showCloudCredentials ? 178 : 98;
+            break;
+        }
+    }
+    if (relayout) RefreshSettingsDynamicTextLayout(state);
+}
+
 // Layout reflow operates on descriptors, not HWND recreation or persistence state.
 void MeasureSettingsLayout(SettingsWindowState& state) {
     RECT client{};
@@ -1139,6 +1570,23 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
 
     const int left = state.navigationWidthLogical + 16;
     const int cardWidth = std::max(110, logicalWidth - left - 16);
+    const auto setMeasured = [&](HWND control, int x, int y, int width, int height) {
+        for (ControlPlacement& measured : state.measuredControls) {
+            if (measured.hwnd != control) continue;
+            measured.x = x;
+            measured.y = y;
+            measured.width = width;
+            measured.height = height;
+            break;
+        }
+    };
+    const auto isControlCollapsed = [&](HWND control) {
+        for (const ControlPlacement& placement : state.controls) {
+            if (placement.hwnd == control) return placement.collapsed;
+        }
+        return false;
+    };
+
     for (int tab = kSettingsGeneralTab; tab <= kSettingsHelpTab; ++tab) {
         int nextCardY = 12;
         for (std::size_t cardIndex = 0; cardIndex < state.sectionCards.size(); ++cardIndex) {
@@ -1153,10 +1601,10 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
             const int helpButtonGap = 6;
             const int helpButtonHeight = 28;
             const int helpInnerWidth = std::max(1, cardWidth - 24);
-            // Four columns fit comfortably at the normal 912-DIP dialog
-            // width.  At very small clients two columns still keep the topic
-            // strip compact without making Chinese labels unreadable; one
-            // column is the final fallback when the card itself is tiny.
+            // Four columns fit comfortably at the normal wide dialog width.
+            // At very small clients two columns still keep the topic strip
+            // compact without making Chinese labels unreadable; one column is
+            // the final fallback when the card itself is tiny.
             const int helpColumns = helpCard
                 ? std::clamp((helpInnerWidth + helpButtonGap) / (52 + helpButtonGap), 1, 4)
                 : 1;
@@ -1175,7 +1623,7 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                 : 0;
             for (std::size_t i = 0; i < state.controls.size(); ++i) {
                 const ControlPlacement& original = state.controls[i];
-                if (original.tab != tab || !original.hwnd ||
+                if (original.tab != tab || !original.hwnd || original.collapsed ||
                     original.y < originalCard.y ||
                     original.y >= originalCard.y + originalCard.height) continue;
                 ControlPlacement& item = state.measuredControls[i];
@@ -1203,14 +1651,111 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                     }
                 }
 
+                // Keep shortcut action label + hotkey control on one horizontal row
+                // (left description, right hotkey box) even in narrow viewports.
+                const auto shortcutLabelIt = std::find(
+                    state.shortcutRowLabels.begin(), state.shortcutRowLabels.end(), original.hwnd);
+                if (shortcutLabelIt != state.shortcutRowLabels.end()) {
+                    const std::size_t sIdx = static_cast<std::size_t>(
+                        std::distance(state.shortcutRowLabels.begin(), shortcutLabelIt));
+                    const int availableWidth = std::max(86, cardWidth - 24);
+                    if (availableWidth >= 200) {
+                        const int hotkeyWidth = std::clamp(availableWidth * 42 / 100, 96, 146);
+                        const int labelWidth = std::max(64, availableWidth - hotkeyWidth - 8);
+                        item.x = left + 12;
+                        item.y = cursor;
+                        item.width = labelWidth;
+                        item.height = 28;
+                        setMeasured(state.shortcutControls[sIdx],
+                            left + 12 + labelWidth + 8, cursor, hotkeyWidth, 28);
+                        cursor += 34;
+                        continue;
+                    }
+                }
+                if (std::find(state.shortcutControls.begin(), state.shortcutControls.end(),
+                        original.hwnd) != state.shortcutControls.end()) {
+                    if (cardWidth - 24 >= 200) continue;
+                }
+
+                // Keep quality label + input paired on one horizontal row when space permits.
+                const auto qualityIt = std::find_if(state.qualityPairs.begin(), state.qualityPairs.end(),
+                    [&](const auto& pair) { return pair.first == original.hwnd; });
+                if (qualityIt != state.qualityPairs.end()) {
+                    const int availableWidth = std::max(86, cardWidth - 24);
+                    if (availableWidth >= 200) {
+                        const int editWidth = 64;
+                        item.x = left + 12;
+                        item.y = cursor;
+                        item.width = availableWidth - editWidth - 8;
+                        item.height = 28;
+                        setMeasured(qualityIt->second, left + 12 + availableWidth - editWidth, cursor, editWidth, 28);
+                        cursor += 36;
+                        continue;
+                    }
+                }
+                if (std::any_of(state.qualityPairs.begin(), state.qualityPairs.end(),
+                        [&](const auto& pair) { return pair.second == original.hwnd; })) {
+                    if (cardWidth - 24 >= 200) continue;
+                }
+
+                // Keep editor row (type label + path + browse button) aligned when space permits.
+                const auto editorIt = std::find_if(state.editorRows.begin(), state.editorRows.end(),
+                    [&](const auto& row) { return row.label == original.hwnd; });
+                if (editorIt != state.editorRows.end()) {
+                    const int availableWidth = std::max(86, cardWidth - 24);
+                    if (availableWidth >= 280) {
+                        const int labelWidth = 82;
+                        const int buttonWidth = 76;
+                        const int pathWidth = std::max(40, availableWidth - labelWidth - buttonWidth - 12);
+                        item.x = left + 12;
+                        item.y = cursor;
+                        item.width = labelWidth;
+                        item.height = 27;
+                        setMeasured(editorIt->path, left + 12 + labelWidth + 6, cursor, pathWidth, 27);
+                        setMeasured(editorIt->browse, left + 12 + labelWidth + 6 + pathWidth + 6, cursor, buttonWidth, 27);
+                        cursor += 35;
+                        continue;
+                    }
+                }
+                if (std::any_of(state.editorRows.begin(), state.editorRows.end(),
+                        [&](const auto& row) { return row.path == original.hwnd || row.browse == original.hwnd; })) {
+                    if (cardWidth - 24 >= 280) continue;
+                }
+
+                // Keep combo/OCR label + field on one row when space permits.
+                const auto pairedField = [&]() -> HWND {
+                    if (original.hwnd == state.wheelLabel) return state.wheelBehavior;
+                    if (original.hwnd == state.ocrEngineLabel) return state.ocrEngine;
+                    if (original.hwnd == state.ocrSecretIdLabel && !isControlCollapsed(state.ocrSecretId)) return state.ocrSecretId;
+                    if (original.hwnd == state.ocrSecretKeyLabel && !isControlCollapsed(state.ocrSecretKey)) return state.ocrSecretKey;
+                    return nullptr;
+                }();
+                if (pairedField != nullptr) {
+                    const int availableWidth = std::max(86, cardWidth - 24);
+                    if (availableWidth >= 240) {
+                        const int labelWidth = 82;
+                        const int fieldWidth = availableWidth - labelWidth - 8;
+                        const bool isCombo = (pairedField == state.wheelBehavior || pairedField == state.ocrEngine);
+                        item.x = left + 12;
+                        item.y = cursor;
+                        item.width = labelWidth;
+                        item.height = 28;
+                        setMeasured(pairedField, left + 12 + labelWidth + 8, cursor, fieldWidth,
+                            isCombo ? (pairedField == state.wheelBehavior ? 160 : 100) : 29);
+                        cursor += 36;
+                        continue;
+                    }
+                }
+                if ((original.hwnd == state.wheelBehavior || original.hwnd == state.ocrEngine ||
+                        original.hwnd == state.ocrSecretId || original.hwnd == state.ocrSecretKey) &&
+                    cardWidth - 24 >= 240) {
+                    continue;
+                }
+
                 const bool delayLabel = original.hwnd == state.toolbarAutoHideSecondsLabel;
                 const bool delayField = original.hwnd == state.toolbarAutoHideSeconds;
                 const bool delayUnit = original.hwnd == state.toolbarAutoHideSecondsUnit;
                 if (delayLabel) {
-                    // Keep the delay caption, editable value, and unit as one
-                    // semantic row when the page reflows.  The previous generic
-                    // one-control-per-row pass left "0.25" and "秒" detached
-                    // from the setting that owns them.
                     constexpr int kDelayLabelWidth = 88;
                     constexpr int kDelayFieldWidth = 54;
                     constexpr int kDelayUnitWidth = 30;
@@ -1245,16 +1790,6 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                     item.width = labelWidth;
                     item.height = kDelayRowHeight;
 
-                    const auto setMeasured = [&](HWND control, int x, int y, int width, int height) {
-                        for (ControlPlacement& measured : state.measuredControls) {
-                            if (measured.hwnd != control) continue;
-                            measured.x = x;
-                            measured.y = y;
-                            measured.width = width;
-                            measured.height = height;
-                            break;
-                        }
-                    };
                     setMeasured(state.toolbarAutoHideSeconds,
                         groupLeft + (horizontalGroup
                             ? kDelayLabelWidth + kDelayLabelGap : 0),
@@ -1313,7 +1848,7 @@ int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
         if (card.tab == state.activeTab) bottom = std::max(bottom, card.y + card.height);
     }
     for (const ControlPlacement& placement : state.measuredControls) {
-        if (placement.tab == state.activeTab) {
+        if (placement.tab == state.activeTab && !placement.collapsed) {
             const bool combo = placement.hwnd == state.ocrEngine ||
                 placement.hwnd == state.wheelBehavior;
             bottom = std::max(bottom, placement.y + (combo ? 30 : placement.height));
@@ -1378,6 +1913,20 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     CloseSettingsComboDropdowns(state);
     const HWND focused = GetFocus();
 
+    struct PendingChildMove {
+        HWND hwnd = nullptr;
+        int x = 0;
+        int y = 0;
+        int width = 0;
+        int height = 0;
+        int paintedHeight = 0;
+        int tab = 0;
+        UINT flags = 0;
+        bool visible = true;
+    };
+    std::vector<PendingChildMove> moves;
+    moves.reserve(state.measuredControls.size());
+
     for (const ControlPlacement& placement : state.measuredControls) {
         if (!placement.hwnd) continue;
         // During scrolling the fixed shell and inactive pages are unchanged.
@@ -1391,19 +1940,21 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         const int tab = placement.tab;
 
         if (tab == -4) {
+            int bx = 0, by = 0, bw = 1, bh = 1;
             if (placement.hwnd == state.headerBackdrop) {
-                SetWindowPos(placement.hwnd, nullptr, 0, 0,
-                    ScaleForSettings(state, state.navigationWidthLogical), footerTopPx, moveFlags);
+                bw = ScaleForSettings(state, state.navigationWidthLogical);
+                bh = footerTopPx;
             } else if (placement.hwnd == state.contentHeaderBackdrop) {
-                SetWindowPos(placement.hwnd, nullptr,
-                    contentViewport.left, 0,
-                    std::max<int>(1, clientWidthPx - contentViewport.left),
-                    std::max(1, topContentPx), moveFlags);
+                bx = contentViewport.left;
+                bw = std::max<int>(1, clientWidthPx - contentViewport.left);
+                bh = std::max(1, topContentPx);
             } else {
-                SetWindowPos(placement.hwnd, nullptr, 0, footerTopPx, clientWidthPx,
-                    std::max(1, clientHeightPx - footerTopPx), moveFlags);
+                by = footerTopPx;
+                bw = clientWidthPx;
+                bh = std::max(1, clientHeightPx - footerTopPx);
             }
             SetWindowRgn(placement.hwnd, nullptr, redrawChildren ? TRUE : FALSE);
+            moves.push_back(PendingChildMove{placement.hwnd, bx, by, bw, bh, bh, tab, moveFlags, true});
             continue;
         }
 
@@ -1433,9 +1984,6 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
                     logicalY = searchResultsTop;
                     logicalHeight = std::max(1, footerTopLogical - logicalY - 10);
                 }
-                // On very short clients the fixed footer wins over the
-                // optional search projection.  Keep the edit and clear
-                // button focus-safe, and hide only controls that cannot fit.
                 const bool fits = logicalY + logicalHeight <= footerTopLogical - 4 && logicalHeight > 0;
                 if (!fits && SettingsControlHasFocus(placement.hwnd, focused)) {
                     retireHiddenFocus = true;
@@ -1466,6 +2014,24 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             if (placement.hwnd == state.helpText && !state.narrowLayout) {
                 logicalWidth += extraX;
                 logicalHeight += extraY;
+            } else if (!state.narrowLayout && tab == kSettingsShortcutTab) {
+                if (placement.hwnd == state.shortcutResetButton) {
+                    logicalX += extraX;
+                } else if (placement.width >= 400) {
+                    logicalWidth += extraX;
+                } else if (extraX > 0) {
+                    const int halfExtra = extraX / 2;
+                    if (placement.x >= 530) {
+                        logicalX += halfExtra;
+                    }
+                    if (placement.width >= 150) {
+                        logicalWidth += halfExtra;
+                    } else if (placement.x >= 530 && placement.width < 150) {
+                        logicalX += halfExtra;
+                    } else if (placement.x < 530 && placement.width < 150) {
+                        logicalX += halfExtra;
+                    }
+                }
             } else if (placement.width >= 400 && placement.hwnd != state.helpText) {
                 logicalWidth += extraX;
             }
@@ -1477,11 +2043,6 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         int heightPx = ScaleForSettings(state, logicalHeight);
         if (tab >= 0) yPx -= state.scrollY;
 
-        // A native child cannot be painted safely by merely intersecting its
-        // rectangle with the parent viewport: a one-pixel fragment of an EDIT
-        // or RichEdit still looks like a stale field at the fixed header. Keep
-        // the help body usable in very short windows by shrinking it to the
-        // remaining viewport; every other child waits until it fits wholly.
         if (tab >= 0 && placement.hwnd == state.helpText &&
             yPx >= contentViewport.top && yPx < contentViewport.bottom) {
             heightPx = std::max<int>(1, std::min<int>(heightPx, contentViewport.bottom - yPx));
@@ -1489,11 +2050,6 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
         int paintedHeightPx = heightPx;
         if (placement.hwnd == state.ocrEngine || placement.hwnd == state.wheelBehavior) {
-            // The requested height sizes the popup list, while Win32 reports
-            // only the collapsed field in the combo's actual window rectangle.
-            // Preserve that popup sizing and use the field for viewport checks.
-            SetWindowPos(placement.hwnd, nullptr, xPx, yPx, widthPx, heightPx,
-                moveFlags | SWP_NOREDRAW);
             paintedHeightPx = ScaleForSettings(state, 30);
             RECT field{};
             if (GetWindowRect(placement.hwnd, &field)) {
@@ -1502,7 +2058,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         }
 
         UINT flags = moveFlags;
-        bool visible = true;
+        bool visible = !placement.collapsed;
         if (tab == -2 && (placement.hwnd == state.searchEdit ||
                           placement.hwnd == state.searchCount ||
                           placement.hwnd == state.searchClear ||
@@ -1515,34 +2071,48 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             if (!visible && SettingsControlHasFocus(placement.hwnd, focused)) retireHiddenFocus = true;
             flags |= visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         }
-        bool verticalFullyVisible = true;
-        bool horizontalIntersection = true;
         if (tab >= 0) {
             const bool inActiveTab = tab == state.activeTab;
-            horizontalIntersection = xPx + widthPx > contentViewport.left &&
+            const bool horizontalIntersection = xPx + widthPx > contentViewport.left &&
                 xPx < contentViewport.right;
             const bool verticalIntersection = yPx + paintedHeightPx > contentViewport.top &&
                 yPx < contentViewport.bottom;
-            verticalFullyVisible = verticalIntersection &&
-                yPx >= contentViewport.top && yPx + paintedHeightPx <= contentViewport.bottom;
-            if (SettingsControlHasFocus(placement.hwnd, focused) &&
-                (!inActiveTab || !verticalFullyVisible || !horizontalIntersection)) {
+            visible = !placement.collapsed && inActiveTab && horizontalIntersection && verticalIntersection;
+            if (SettingsControlHasFocus(placement.hwnd, focused) && !visible) {
                 retireHiddenFocus = true;
             }
-            // A child must be wholly contained vertically so its native top
-            // edge cannot leak into the fixed header.  Horizontal overflow
-            // remains usable: SetSettingsChildClip below trims the HWND to
-            // the content viewport while the horizontal scroll range moves
-            // the control into view.
-            visible = inActiveTab && horizontalIntersection && verticalFullyVisible;
             flags |= visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         }
-        SetWindowPos(placement.hwnd, nullptr, xPx, yPx, widthPx, heightPx, flags);
+
+        // Apply clip regions to visible/clipped children before moving/showing so
+        // no unclipped frame flashes over the fixed header or footer.
         if (tab >= 0) {
             SetSettingsChildClip(placement.hwnd, xPx, yPx, widthPx, paintedHeightPx,
-                contentViewport, visible, redrawChildren);
+                contentViewport, visible, redrawChildren, &state.clipCache);
         } else {
             SetWindowRgn(placement.hwnd, nullptr, redrawChildren ? TRUE : FALSE);
+        }
+        moves.push_back(PendingChildMove{
+            placement.hwnd, xPx, yPx, widthPx, heightPx, paintedHeightPx, tab, flags, visible});
+    }
+
+    HDWP batch = moves.empty() ? nullptr : BeginDeferWindowPos(static_cast<int>(moves.size()));
+    bool batchFailed = (batch == nullptr);
+    if (batch) {
+        for (const PendingChildMove& m : moves) {
+            HDWP next = DeferWindowPos(batch, m.hwnd, nullptr, m.x, m.y, m.width, m.height, m.flags);
+            if (!next) {
+                batchFailed = true;
+                batch = nullptr;
+                break;
+            }
+            batch = next;
+        }
+        if (batch && !EndDeferWindowPos(batch)) batchFailed = true;
+    }
+    if (batchFailed) {
+        for (const PendingChildMove& m : moves) {
+            SetWindowPos(m.hwnd, nullptr, m.x, m.y, m.width, m.height, m.flags);
         }
     }
 
@@ -1625,6 +2195,7 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
     }
     state.activeTab = nextTab;
     state.scrollX = 0;
+    state.wheelRemainder = 0;
     state.tabVisibilityInitialized = true;
     for (const ControlPlacement& placement : state.controls) {
         if (!placement.hwnd) continue;
@@ -1826,6 +2397,9 @@ HWND AddControl(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                 SWP_FRAMECHANGED);
             RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
+        } else if (id == kIdWheelBehavior) {
+            SetWindowSubclass(control, SettingsFieldBorderSubclassProc,
+                kSettingsFieldBorderSubclassId, reinterpret_cast<DWORD_PTR>(&state));
         }
         if (className && wcscmp(className, L"BUTTON") == 0 &&
             (resolvedStyle & BS_TYPEMASK) == BS_OWNERDRAW) {
@@ -1951,6 +2525,11 @@ void SetSettingsTooltip(SettingsWindowState& state, HWND control, const std::wst
 }
 
 void FocusOcrControl(SettingsWindowState& state) {
+    if (state.ocrEngine && state.edited.ocrEngine != 1) {
+        state.edited.ocrEngine = 1;
+        SendMessageW(state.ocrEngine, CB_SETCURSEL, 1, 0);
+        SyncOcrCredentialLayout(state, true);
+    }
     HWND target = state.ocrFocus == OcrConfigFocus::SecretKey
         ? state.ocrSecretKey : state.ocrSecretId;
     if (!target) return;
@@ -2128,6 +2707,14 @@ void UpdateSettingsSearchResults(SettingsWindowState& state) {
     }
     for (std::size_t index = 0; index < state.searchEntries.size(); ++index) {
         const SettingsSearchEntry& entry = state.searchEntries[index];
+        bool collapsed = false;
+        for (const ControlPlacement& placement : state.controls) {
+            if (placement.hwnd == entry.target) {
+                collapsed = placement.collapsed;
+                break;
+            }
+        }
+        if (collapsed) continue;
         if (entry.indexedText.find(query) == std::wstring::npos) continue;
         const std::wstring display = SettingsSearchResultLabel(entry);
         const LRESULT row = SendMessageW(state.searchResults, LB_ADDSTRING, 0,
@@ -2150,6 +2737,9 @@ void FocusSettingsSearchResult(SettingsWindowState& state, std::size_t matchInde
     const std::size_t entryIndex = state.searchMatches[matchIndex];
     if (entryIndex >= state.searchEntries.size()) return;
     const SettingsSearchEntry& entry = state.searchEntries[entryIndex];
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.hwnd == entry.target && placement.collapsed) return;
+    }
     SetSettingsTab(state, entry.tab);
     const auto placement = std::find_if(state.measuredControls.begin(), state.measuredControls.end(),
         [&](const ControlPlacement& item) { return item.hwnd == entry.target; });
@@ -2488,10 +3078,10 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     SetControlText(state.ocrSecretId, state.edited.ocrSecretId);
     SetControlText(state.ocrSecretKey, state.edited.ocrSecretKey);
     state.suppressOcrSecretEditTracking = false;
-    EnableWindow(state.ocrSecretId, state.edited.ocrEngine == 1 ? TRUE : FALSE);
-    EnableWindow(state.ocrSecretKey, state.edited.ocrEngine == 1 ? TRUE : FALSE);
+    SyncOcrCredentialLayout(state, false);
     RefreshEditorDisplayControls(state);
     PopulateShortcutControls(state);
+    RefreshSettingsHelpText(state);
 
     const auto setCheck = [](HWND control, bool checked) {
         SetSettingsSwitchChecked(control, checked);
@@ -2686,10 +3276,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"切图时记住缩放模式", 536, 40, 300, kIdRememberZoomMode);
 
             AddSectionCard(*state, L"工具栏", 184, 90, 696, 102, kSettingsViewingTab);
+            state->showModeHelpButton = AddSwitchControl(
+                *state, L"显示操作帮助按钮", 200, 118, 300, kIdShowModeHelpButton);
             state->toolbarShowOnStartup = AddSwitchControl(
-                *state, L"启动时显示工具栏", 200, 118, 300, kIdToolbarShowOnStartup);
+                *state, L"启动时显示工具栏", 200, 152, 300, kIdToolbarShowOnStartup);
             state->toolbarAutoHideEnabled = AddSwitchControl(
-                *state, L"自动收回工具栏", 536, 118, 198, kIdToolbarAutoHideEnabled);
+                *state, L"自动收回工具栏", 536, 118, 300, kIdToolbarAutoHideEnabled);
             state->toolbarAutoHideSecondsLabel = AddControl(
                 *state, L"STATIC", L"收回延时", SS_LEFT | SS_CENTERIMAGE, 0,
                 536, 152, 88, 28, 0);
@@ -2699,8 +3291,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->toolbarAutoHideSecondsUnit = AddControl(
                 *state, L"STATIC", L"秒", SS_CENTER | SS_CENTERIMAGE, 0,
                 690, 152, 30, 28, 0);
-            state->showModeHelpButton = AddSwitchControl(
-                *state, L"显示操作帮助按钮", 200, 152, 300, kIdShowModeHelpButton);
 
             AddSectionCard(*state, L"交互与对比", 184, 204, 696, 142, kSettingsViewingTab);
             state->rightMouseGestures = AddSwitchControl(
@@ -2709,7 +3299,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"显示手势结果提示", 536, 232, 300, kIdShowGestureResultHint);
             state->compareDefaultSync = AddSwitchControl(
                 *state, L"对比默认同步缩放与移动", 200, 266, 300, kIdCompareDefaultSync);
-            AddControl(*state, L"STATIC", L"鼠标滚轮", SS_LEFT | SS_CENTERIMAGE,
+            state->wheelLabel = AddControl(*state, L"STATIC", L"鼠标滚轮", SS_LEFT | SS_CENTERIMAGE,
                 0, 200, 302, 96, 28, 0);
             state->wheelBehavior = AddControl(*state, WC_COMBOBOXW, L"",
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
@@ -2730,143 +3320,188 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Section 2: 编辑与 OCR (EditingOcr)
             state->creationTab = kSettingsEditingOcrTab;
-            AddSectionCard(*state, L"保存与压缩质量", 184, 12, 696, 78, kSettingsEditingOcrTab);
-            AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
+            AddSectionCard(*state, L"保存与压缩质量", 184, 12, 696, 94, kSettingsEditingOcrTab);
+            HWND jpegLabel = AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
                 0, 200, 40, 100, 28, 0);
             state->jpegQuality = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
                 310, 40, 60, 28, kIdJpegQuality);
-            AddControl(*state, L"STATIC", L"JPG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
+            HWND quickJpegLabel = AddControl(*state, L"STATIC", L"JPG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 394, 40, 104, 28, 0);
             state->quickJpegQuality = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
                 506, 40, 60, 28, kIdQuickJpegQuality);
-            AddControl(*state, L"STATIC", L"PNG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
+            HWND quickPngLabel = AddControl(*state, L"STATIC", L"PNG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
                 0, 594, 40, 104, 28, 0);
             state->quickPngQuality = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
                 706, 40, 60, 28, kIdQuickPngQuality);
+            state->qualityPairs = {{
+                {jpegLabel, state->jpegQuality},
+                {quickJpegLabel, state->quickJpegQuality},
+                {quickPngLabel, state->quickPngQuality},
+            }};
+            state->qualityRangeHint = AddControl(*state, L"STATIC",
+                L"有效范围：JPEG 保存 60–100，JPG / PNG 快速压缩 1–100。",
+                SS_LEFT | SS_CENTERIMAGE, 0, 200, 74, 650, 22, 0);
 
-            AddSectionCard(*state, L"外部编辑", 184, 102, 696, 218, kSettingsEditingOcrTab);
+            AddSectionCard(*state, L"外部编辑", 184, 118, 696, 218, kSettingsEditingOcrTab);
             state->autoRefreshExternalChanges = AddSwitchControl(
-                *state, L"外部修改后自动刷新", 200, 130, 300, kIdAutoRefreshExternalChanges);
-            AddLabel(*state, L"静态图片", 200, 166, 86);
+                *state, L"外部修改后自动刷新", 200, 146, 300, kIdAutoRefreshExternalChanges);
+            HWND staticLabel = AddControl(*state, L"STATIC", L"静态图片", SS_LEFT | SS_CENTERIMAGE, 0, 200, 182, 86, 27, 0);
             state->staticEditorPath = AddControl(*state, L"STATIC", L"未设置",
                 SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
-                290, 164, 486, 27, kIdStaticEditorPath);
-            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 782, 164, 86, 27, kIdBrowseStaticEditor);
-            AddLabel(*state, L"RAW", 200, 198, 86);
+                290, 180, 486, 27, kIdStaticEditorPath);
+            HWND staticBrowse = AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 782, 180, 86, 27, kIdBrowseStaticEditor);
+            HWND rawLabel = AddControl(*state, L"STATIC", L"RAW", SS_LEFT | SS_CENTERIMAGE, 0, 200, 214, 86, 27, 0);
             state->rawEditorPath = AddControl(*state, L"STATIC", L"未设置",
                 SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
-                290, 196, 486, 27, kIdRawEditorPath);
-            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 782, 196, 86, 27, kIdBrowseRawEditor);
-            AddLabel(*state, L"PSD / PSB", 200, 230, 86);
+                290, 212, 486, 27, kIdRawEditorPath);
+            HWND rawBrowse = AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 782, 212, 86, 27, kIdBrowseRawEditor);
+            HWND psdLabel = AddControl(*state, L"STATIC", L"PSD / PSB", SS_LEFT | SS_CENTERIMAGE, 0, 200, 246, 86, 27, 0);
             state->psdEditorPath = AddControl(*state, L"STATIC", L"未设置",
                 SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
-                290, 228, 486, 27, kIdPsdEditorPath);
-            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 782, 228, 86, 27, kIdBrowsePsdEditor);
-            AddLabel(*state, L"AI", 200, 262, 86);
+                290, 244, 486, 27, kIdPsdEditorPath);
+            HWND psdBrowse = AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 782, 244, 86, 27, kIdBrowsePsdEditor);
+            HWND aiLabel = AddControl(*state, L"STATIC", L"AI", SS_LEFT | SS_CENTERIMAGE, 0, 200, 278, 86, 27, 0);
             state->aiEditorPath = AddControl(*state, L"STATIC", L"未设置",
                 SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
-                290, 260, 486, 27, kIdAiEditorPath);
-            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 782, 260, 86, 27, kIdBrowseAiEditor);
+                290, 276, 486, 27, kIdAiEditorPath);
+            HWND aiBrowse = AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 782, 276, 86, 27, kIdBrowseAiEditor);
+            state->editorRows = {{
+                {staticLabel, state->staticEditorPath, staticBrowse},
+                {rawLabel, state->rawEditorPath, rawBrowse},
+                {psdLabel, state->psdEditorPath, psdBrowse},
+                {aiLabel, state->aiEditorPath, aiBrowse},
+            }};
             HWND detectEditors = AddControl(*state, L"BUTTON", L"重新检测 Adobe 编辑器",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 652, 292, 216, 25, kIdDetectEditors);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 652, 308, 216, 25, kIdDetectEditors);
+            state->detectEditorsButton = detectEditors;
 
-            AddSectionCard(*state, L"OCR", 184, 332, 696, 170, kSettingsEditingOcrTab);
-            AddControl(*state, L"STATIC", L"识别引擎", SS_LEFT | SS_CENTERIMAGE,
-                0, 204, 360, 90, 28, 0);
+            AddSectionCard(*state, L"OCR", 184, 348, 696, 178, kSettingsEditingOcrTab);
+            state->ocrEngineLabel = AddControl(*state, L"STATIC", L"识别引擎", SS_LEFT | SS_CENTERIMAGE,
+                0, 204, 376, 90, 28, 0);
             state->ocrEngine = AddControl(*state, WC_COMBOBOXW, L"",
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
-                304, 360, 260, 100, kIdOcrEngine);
+                304, 376, 260, 100, kIdOcrEngine);
             SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows 本地（默认）"));
             SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"腾讯云"));
-            AddControl(*state, L"STATIC", L"SecretId", SS_LEFT | SS_CENTERIMAGE,
-                0, 204, 402, 90, 28, 0);
+            state->ocrSecretIdLabel = AddControl(*state, L"STATIC", L"SecretId", SS_LEFT | SS_CENTERIMAGE,
+                0, 204, 418, 90, 28, 0);
             state->ocrSecretId = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
-                304, 400, 564, 29, kIdOcrSecretId);
-            AddControl(*state, L"STATIC", L"SecretKey", SS_LEFT | SS_CENTERIMAGE,
-                0, 204, 444, 90, 28, 0);
+                304, 416, 564, 29, kIdOcrSecretId);
+            state->ocrSecretKeyLabel = AddControl(*state, L"STATIC", L"SecretKey", SS_LEFT | SS_CENTERIMAGE,
+                0, 204, 460, 90, 28, 0);
             state->ocrSecretKey = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, WS_EX_STATICEDGE,
-                304, 442, 564, 29, kIdOcrSecretKey);
-            AddControl(*state, L"STATIC", L"Windows 本地模式的识别计算在本机完成，不需要把图像发送到腾讯云。",
-                SS_LEFT, 0, 204, 476, 650, 20, 0);
+                304, 458, 564, 29, kIdOcrSecretKey);
+            state->ocrLocalHint = AddControl(*state, L"STATIC",
+                L"Windows 本地模式的识别计算在本机完成，不需要把图像发送到腾讯云；切换为“腾讯云”后可配置密钥。",
+                SS_LEFT, 0, 204, 492, 650, 22, 0);
 
             // Section 3: 文件与系统 (FilesSystem)
             state->creationTab = kSettingsFilesSystemTab;
-            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 98, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 70, kSettingsFilesSystemTab);
             state->preferRaster = AddSwitchControl(
-                *state, L"RAW 有同名成片时优先显示成片", 200, 38, 330, kIdPreferRaster);
+                *state, L"RAW 有同名成片时优先显示成片", 200, 40, 300, kIdPreferRaster);
             state->rawJpegGroupBrowse = AddSwitchControl(
-                *state, L"RAW + JPG 成组浏览", 200, 72, 330, kIdRawJpegGroupBrowse);
+                *state, L"RAW + JPG 成组浏览", 536, 40, 300, kIdRawJpegGroupBrowse);
 
-            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 122, 696, 96, kSettingsFilesSystemTab);
-            constexpr int kAssociationGroupY = 150;
-            constexpr int kAssociationGroupGap = 6;
-            constexpr std::array<int, 5> kAssociationGroupWidths{124, 124, 88, 132, 104};
-            int associationX = 200;
+            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 94, 696, 134, kSettingsFilesSystemTab);
+            constexpr std::array<int, 3> kAssociationColX{200, 444, 688};
             for (std::size_t index = 0; index < state->associationGroupChecks.size(); ++index) {
-                const int groupWidth = kAssociationGroupWidths[index];
+                const int col = static_cast<int>(index % 3u);
+                const int row = static_cast<int>(index / 3u);
                 state->associationGroupChecks[index] = AddSwitchControl(
-                    *state, AssociationGroupLabel(static_cast<AssociationGroup>(index)).data(), associationX,
-                    kAssociationGroupY, groupWidth,
+                    *state, AssociationGroupLabel(static_cast<AssociationGroup>(index)).data(),
+                    kAssociationColX[col], 122 + row * 36, 180,
                     kIdAssociationGroupBase + static_cast<UINT>(index));
-                associationX += groupWidth + kAssociationGroupGap;
             }
             HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 724, 182, 144, 26, kIdRegister);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 688, 158, 180, 30, kIdRegister);
+            state->registerButton = registerButton;
 
-            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 230, 696, 150, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 240, 696, 150, kSettingsFilesSystemTab);
             AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
-                200, 254, 668);
+                200, 264, 668);
             state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
-                SS_LEFT | SS_CENTERIMAGE, 0, 200, 279, 668, 24, kIdThumbnailStatus);
+                SS_LEFT | SS_CENTERIMAGE, 0, 200, 289, 668, 24, kIdThumbnailStatus);
             state->thumbnailDetail = AddControl(*state, L"STATIC", L"",
-                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 304, 668, 24, 0);
+                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 314, 668, 24, 0);
             AddControl(*state, L"BUTTON", L"重新接管全部缩略图", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 337, 184, 28, kIdThumbnailRepair);
+                0, 200, 347, 184, 28, kIdThumbnailRepair);
             AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 396, 337, 126, 28, kIdThumbnailRefresh);
+                0, 396, 347, 126, 28, kIdThumbnailRefresh);
 
-            AddSectionCard(*state, L"系统", 184, 392, 696, 84, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"系统", 184, 402, 696, 84, kSettingsFilesSystemTab);
             AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 420, 126, 28, kIdUnregister);
+                0, 200, 430, 126, 28, kIdUnregister);
             AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 338, 420, 142, 28, kIdDefaultApps);
+                0, 338, 430, 142, 28, kIdDefaultApps);
             HWND clearCache = AddControl(*state, L"BUTTON", L"清空浏览缓存",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 420, 138, 28, kIdClearCache);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 430, 138, 28, kIdClearCache);
 
-            // Section 4: 快捷键 (Shortcuts)
+            // Section 4: 快捷键 (Shortcuts) — 分组卡片 + 双列「左功能、右快捷键框」
             state->creationTab = kSettingsShortcutTab;
-            constexpr std::array<int, 3> shortcutColumns{200, 420, 640};
-            constexpr int shortcutRowCount = static_cast<int>(
-                (kShortcutMembers.size() + shortcutColumns.size() - 1u) / shortcutColumns.size());
-            constexpr int shortcutCardHeight = 50 + shortcutRowCount * 48;
-            AddSectionCard(*state, L"快捷键 — 点击输入新的组合", 184, 12, 696, shortcutCardHeight, kSettingsShortcutTab);
-            for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
-                const auto column = index % shortcutColumns.size();
-                const int rowY = 42 + static_cast<int>(index / shortcutColumns.size()) * 48;
-                AddControl(*state, L"STATIC", kShortcutLabels[index],
-                    SS_LEFT | SS_CENTERIMAGE, 0, shortcutColumns[column], rowY, 72, 28, 0);
-                state->shortcutControls[index] = AddControl(*state, HOTKEY_CLASSW, L"",
-                    WS_TABSTOP, 0, shortcutColumns[column] + 76, rowY, 110, 28,
-                    kIdShortcutBase + static_cast<UINT>(index));
+            struct ShortcutCardSpec {
+                ShortcutGroup group;
+                const wchar_t* title;
+                bool hasHeaderBar;
+            };
+            constexpr std::array<ShortcutCardSpec, 4> kShortcutCards = {{
+                {ShortcutGroup::FileAndEdit, L"快捷键 · 文件与编辑", true},
+                {ShortcutGroup::ViewAndNav, L"快捷键 · 浏览与缩放", false},
+                {ShortcutGroup::PanelsAndTools, L"快捷键 · 面板、工具与播放", false},
+                {ShortcutGroup::ModeSpecific, L"快捷键 · 模式专属", false},
+            }};
+            int nextShortcutCardY = 12;
+            for (const auto& cardSpec : kShortcutCards) {
+                std::vector<std::size_t> groupIndices;
+                for (std::size_t index = 0; index < kShortcutDefinitions.size(); ++index) {
+                    if (kShortcutDefinitions[index].group == cardSpec.group) {
+                        groupIndices.push_back(index);
+                    }
+                }
+                const int rows = static_cast<int>((groupIndices.size() + 1u) / 2u);
+                const int headerExtra = cardSpec.hasHeaderBar ? 38 : 0;
+                const int cardHeight = 42 + headerExtra + rows * 36 + 6;
+                AddSectionCard(*state, cardSpec.title, 184, nextShortcutCardY, 696, cardHeight, kSettingsShortcutTab);
+                if (cardSpec.hasHeaderBar) {
+                    state->shortcutStatusLabel = AddControl(*state, L"STATIC",
+                        L"点击右侧框并按下新组合即可修改；Backspace 清空可选项，Esc 取消录入。",
+                        SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0,
+                        200, nextShortcutCardY + 38, 506, 28, kIdShortcutStatus);
+                    state->shortcutResetButton = AddControl(*state, L"BUTTON", L"恢复默认快捷键",
+                        WS_TABSTOP | BS_PUSHBUTTON, 0,
+                        720, nextShortcutCardY + 38, 148, 28, kIdShortcutReset);
+                }
+                const int gridTop = nextShortcutCardY + 38 + headerExtra;
+                for (std::size_t pos = 0; pos < groupIndices.size(); ++pos) {
+                    const std::size_t idx = groupIndices[pos];
+                    const int col = static_cast<int>(pos % 2u);
+                    const int row = static_cast<int>(pos / 2u);
+                    const int cellX = (col == 0) ? 200 : 544;
+                    const int rowY = gridTop + row * 36;
+                    state->shortcutRowLabels[idx] = AddControl(*state, L"STATIC", kShortcutLabels[idx],
+                        SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, cellX, rowY, 174, 28, 0);
+                    state->shortcutControls[idx] = AddControl(*state, HOTKEY_CLASSW, L"",
+                        WS_TABSTOP, 0, cellX + 178, rowY, 146, 28,
+                        kIdShortcutBase + static_cast<UINT>(idx));
+                }
+                nextShortcutCardY += cardHeight + 12;
             }
 
-            constexpr int safetyCardY = shortcutCardHeight + 24;
-            AddSectionCard(*state, L"模式内安全键", 184, safetyCardY, 696, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"← / → 默认切图，↑ / ↓ 默认逆时针 / 顺时针旋转，均可在上方自定义。Esc、Enter、Alt+F4 保留。3D 视口：按住 R 移动鼠标旋转镜头，Alt+R 重置旋转角度。",
-                200, safetyCardY + 26, 668);
-            AddLabel(*state, L"对比：按住 D 显示差异热力图，Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
-                200, safetyCardY + 58, 668);
-            AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, safetyCardY + 98, 146, 30, kIdShortcutReset);
+            AddSectionCard(*state, L"固定安全键与手势说明", 184, nextShortcutCardY, 696, 118, kSettingsShortcutTab);
+            state->shortcutSafetyText = AddControl(*state, L"STATIC",
+                L"• 保留键：Esc（取消/退出）、Enter（确认）、Tab（切换焦点）、Alt+F4（关闭窗口）始终保留，不可覆盖。\n"
+                L"• 辅助键：裁剪旋转按住 Shift 吸附 15°；裁剪框外 Ctrl+滚轮 切换比例；自动优化按住 Space 临时查看原图。\n"
+                L"• 鼠标：右键手势支持水平拖进入对比、画圈快速打码与竖直拖调对比度；3D 视口左键旋转、中键平移、Ctrl+滚轮调焦。",
+                SS_LEFT, 0, 200, nextShortcutCardY + 34, 668, 74, 0);
 
             // Section 5: 帮助 (Help)
             state->creationTab = kSettingsHelpTab;
@@ -2880,7 +3515,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
             static HMODULE richEditModule = LoadLibraryW(L"Msftedit.dll");
             const wchar_t* helpClass = richEditModule ? L"RICHEDIT50W" : L"EDIT";
-            state->helpText = AddControl(*state, helpClass, kHelpText,
+            const std::wstring initialHelpText = BuildSettingsHelpText(state->edited);
+            state->helpText = AddControl(*state, helpClass, initialHelpText.c_str(),
                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | WS_VSCROLL,
                 WS_EX_STATICEDGE, 348, 40, 520, 474, 0);
             CacheHelpSectionOffsets(*state);
@@ -3360,11 +3996,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
             if (id == kIdOcrEngine && HIWORD(wParam) == CBN_SELCHANGE) {
                 const LRESULT selected = SendMessageW(sourceControl, CB_GETCURSEL, 0, 0);
-                const int engine = selected == CB_ERR
+                state->edited.ocrEngine = selected == CB_ERR
                     ? 0
                     : std::clamp(static_cast<int>(selected), 0, 1);
-                EnableWindow(state->ocrSecretId, engine == 1 ? TRUE : FALSE);
-                EnableWindow(state->ocrSecretKey, engine == 1 ? TRUE : FALSE);
+                SyncOcrCredentialLayout(*state, true);
                 return 0;
             }
             if (id == kIdToolbarAutoHideEnabled && HIWORD(wParam) == BN_CLICKED) {
@@ -3402,6 +4037,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     state->edited.*kShortcutMembers[index] = defaults.*kShortcutMembers[index];
                 }
                 PopulateShortcutControls(*state);
+                SetShortcutStatusMessage(*state, L"已恢复全部默认快捷键（保存后生效）。");
+                RefreshSettingsHelpText(*state);
                 return 0;
             }
             if (id == kIdSave) {
@@ -3476,8 +4113,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
         case WM_MOUSEWHEEL: {
             const int delta = static_cast<short>(HIWORD(wParam));
-            const int step = ScaleForSettings(*state, 48);
-            ScrollSettingsTo(*state, state->scrollY - (delta * step) / WHEEL_DELTA);
+            const int step = ScaleForSettings(*state, 76);
+            state->wheelRemainder += delta * step;
+            const int pixels = state->wheelRemainder / WHEEL_DELTA;
+            state->wheelRemainder %= WHEEL_DELTA;
+            if (pixels != 0) {
+                ScrollSettingsTo(*state, state->scrollY - pixels);
+            }
             return 0;
         }
 
@@ -3558,7 +4200,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 control == state->footerBackdrop) {
                 return reinterpret_cast<LRESULT>(state->background);
             }
-            if (control && !IsWindowEnabled(control)) {
+            if (control == state->shortcutStatusLabel) {
+                SetTextColor(dc, state->conflictHighlightFirst < kShortcutDefinitions.size()
+                    ? RGB(194, 68, 44) : RGB(122, 108, 95));
+            } else if (control && !IsWindowEnabled(control)) {
                 SetTextColor(dc, RGB(170, 165, 159));
             }
             return reinterpret_cast<LRESULT>(
@@ -3722,8 +4367,18 @@ SettingsDialogResult ShowSettingsDialog(
         ? kSettingsEditingOcrTab
         : SettingsSectionTabIndex(initialSection);
 
+    const UINT ownerDpi = owner ? std::max<UINT>(96u, GetDpiForWindow(owner)) : 96u;
+    const DWORD windowStyle = WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN;
+    const DWORD windowExStyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT | WS_EX_COMPOSITED;
     const int desiredWidth = Scale(owner, 912);
     const int desiredHeight = Scale(owner, 700);
+    const int scrollReserve = GetSystemMetricsForDpi(SM_CXVSCROLL, ownerDpi);
+    RECT desiredRect{0, 0, desiredWidth + scrollReserve, desiredHeight};
+    if (!AdjustWindowRectExForDpi(&desiredRect, windowStyle, FALSE, windowExStyle, ownerDpi)) {
+        AdjustWindowRectEx(&desiredRect, windowStyle, FALSE, windowExStyle);
+    }
+    const int outerDesiredWidth = desiredRect.right - desiredRect.left;
+    const int outerDesiredHeight = desiredRect.bottom - desiredRect.top;
     RECT ownerRect{};
     GetWindowRect(owner, &ownerRect);
     MONITORINFO monitor{};
@@ -3737,8 +4392,8 @@ SettingsDialogResult ShowSettingsDialog(
     const int workBottom = static_cast<int>(monitor.rcWork.bottom);
     const int workWidth = std::max(320, (workRight - workLeft) - margin * 2);
     const int workHeight = std::max(320, (workBottom - workTop) - margin * 2);
-    const int width = std::min(desiredWidth, workWidth);
-    const int height = std::min(desiredHeight, workHeight);
+    const int width = std::min(outerDesiredWidth, workWidth);
+    const int height = std::min(outerDesiredHeight, workHeight);
     const int ownerLeft = static_cast<int>(ownerRect.left);
     const int ownerTop = static_cast<int>(ownerRect.top);
     const int ownerWidth = static_cast<int>(ownerRect.right - ownerRect.left);
@@ -3752,10 +4407,10 @@ SettingsDialogResult ShowSettingsDialog(
     HWND hwnd = CreateWindowExW(
         // Present the native parent/child hierarchy as one buffered frame;
         // otherwise DWM can observe erased tabs/cards between child paints.
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT | WS_EX_COMPOSITED,
+        windowExStyle,
         kSettingsClassName,
         L"Qiewer 设置",
-        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
+        windowStyle,
         x,
         y,
         width,

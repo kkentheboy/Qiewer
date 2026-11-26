@@ -515,7 +515,9 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
         // An upgrade must keep the user's previously saved combination when a
         // newly introduced action would otherwise take the same default key.
         for (std::size_t existing = 0u; existing < kShortcutDefinitions.size(); ++existing) {
-            if (!storedShortcuts[existing] || ShortcutBindingAt(settings, existing) != binding) continue;
+            if (!storedShortcuts[existing] ||
+                (definition.scopeMask & kShortcutDefinitions[existing].scopeMask) == 0u ||
+                ShortcutBindingAt(settings, existing) != binding) continue;
             binding = 0u;
             break;
         }

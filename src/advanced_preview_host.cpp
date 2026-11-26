@@ -474,6 +474,10 @@ void AdvancedPreviewHost::Initialize(HWND owner, HINSTANCE instance, UINT comple
     });
 }
 
+void AdvancedPreviewHost::SetBackdropWindow(HWND backdrop) noexcept {
+    backdrop_ = backdrop;
+}
+
 void AdvancedPreviewHost::RequestStop() noexcept {
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
     stop_.store(true, std::memory_order_release);
@@ -516,6 +520,7 @@ void AdvancedPreviewHost::Shutdown() noexcept {
     }
     if (surface_ && IsWindow(surface_)) DestroyWindow(surface_);
     surface_ = nullptr;
+    backdrop_ = nullptr;
     surfaceReady_ = false;
     parentOverlayRequested_.clear();
     parentOverlayApplied_.clear();
@@ -1579,8 +1584,11 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
     const bool gpuResize = allowGpuResize &&
         !bridge_.ViewportSizeMatches(static_cast<unsigned>(width), static_cast<unsigned>(height));
-    SetWindowPos(surface_, HWND_BOTTOM, viewport.left, viewport.top, width, height,
-                 SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    const auto insertAfter = ResolveSurfaceInsertAfter();
+    UINT moveFlags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (!insertAfter.has_value()) moveFlags |= SWP_NOZORDER;
+    SetWindowPos(surface_, insertAfter.value_or(nullptr), viewport.left, viewport.top, width, height,
+                 moveFlags);
 
     // A window region is expressed in the child window's local coordinates and
     // is not automatically rebuilt when SetWindowPos changes the surface size.
@@ -1735,6 +1743,30 @@ void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int 
     SetParentOverlayOcclusions({ParentOverlayOcclusion{*parentRect, std::max(0, cornerRadiusPx)}});
 }
 
+std::optional<HWND> AdvancedPreviewHost::ResolveSurfaceInsertAfter() const noexcept {
+    if (!surface_ || !IsWindow(surface_)) return std::nullopt;
+    const bool backdropShown = backdrop_ && IsWindow(backdrop_) &&
+        GetParent(backdrop_) == owner_ &&
+        (GetWindowLongPtrW(backdrop_, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (backdropShown) {
+        // Keep the parent's Flip-Model D2D backdrop at the very bottom of
+        // child Z-order so surface_ stays immediately above it and below all
+        // toolbar/native controls. Never move surface_ to HWND_BOTTOM while
+        // backdrop_ is shown, because doing so places backdrop_ on top of
+        // the 3D swap chain and triggers a visible 1-frame flash during zoom.
+        if (GetWindow(backdrop_, GW_HWNDNEXT) != nullptr) {
+            SetWindowPos(backdrop_, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                         SWP_NOOWNERZORDER | SWP_NOREDRAW);
+        }
+        HWND aboveBackdrop = GetWindow(backdrop_, GW_HWNDPREV);
+        if (aboveBackdrop == surface_) return std::nullopt;
+        return aboveBackdrop ? aboveBackdrop : HWND_TOP;
+    }
+    if (GetWindow(surface_, GW_HWNDNEXT) == nullptr) return std::nullopt;
+    return HWND_BOTTOM;
+}
+
 void AdvancedPreviewHost::RefreshSurfaceVisibility() {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     if (!bridge_.SurfaceShouldBeVisible()) {
@@ -1746,13 +1778,20 @@ void AdvancedPreviewHost::RefreshSurfaceVisibility() {
         return;
     }
 
-    // Keep surface at the bottom of child z-order (SetWindowPos(surface_, HWND_TOP superseded by HWND_BOTTOM) so floating toolbar buttons stay above it.
-    // SWP_SHOWWINDOW closes that state without changing focus or stealing activation.
-    SetWindowPos(surface_, HWND_BOTTOM, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
-    // Ensure the child has completed its show/paint transition before DXGI presents.
-    // WM_PAINT only validates the region; it never paints over the swap-chain.
-    UpdateWindow(surface_);
+    // Keep surface below toolbar/native child controls and directly above the
+    // Flip-Model D2D backdrop child (when present). Avoid redundant SetWindowPos
+    // calls when the surface is already shown in the exact desired Z-order slot.
+    const bool wasShown = (GetWindowLongPtrW(surface_, GWL_STYLE) & WS_VISIBLE) != 0;
+    const auto insertAfter = ResolveSurfaceInsertAfter();
+    if (!wasShown || insertAfter.has_value()) {
+        UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if (!wasShown) flags |= SWP_SHOWWINDOW;
+        if (!insertAfter.has_value()) flags |= SWP_NOZORDER;
+        SetWindowPos(surface_, insertAfter.value_or(nullptr), 0, 0, 0, 0, flags);
+        // Ensure the child has completed its show/paint transition before DXGI presents.
+        // WM_PAINT only validates the region; it never paints over the swap-chain.
+        if (!wasShown) UpdateWindow(surface_);
+    }
 }
 
 void AdvancedPreviewHost::HideSurface() {

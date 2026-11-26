@@ -221,8 +221,8 @@
       "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
     },
     {
-      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py"],
-      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py"]
+      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"],
+      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"]
     },
     {
       "paths": ["tools/test_split_mode_contract.py"],

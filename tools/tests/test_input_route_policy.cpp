@@ -183,6 +183,13 @@ void TestResolveEscapeAction() {
     ctx.pdfActive = false;
 
     ctx.editWorkspaceActive = true;
+    ctx.editCropHasPendingSelection = true;
+    ctx.editQuickCropActive = true;
+    ctx.editHasActiveTool = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditCropSelection);
+    ctx.editQuickCropActive = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditCropSelection);
+    ctx.editCropHasPendingSelection = false;
     ctx.editQuickCropActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditQuickCrop);
     ctx.editQuickCropActive = false;
@@ -358,6 +365,8 @@ void TestPointerInteractionOwner() {
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ViewportPan)) == "ViewportPan");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ComparePan)) == "ComparePan");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::PdfPageScrub)) == "PdfPageScrub");
+    CHECK(fasticc::IsPointerInteractionActive(Owner::ThumbnailScrollbar));
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ThumbnailScrollbar)) == "ThumbnailScrollbar");
 }
 
 }  // namespace

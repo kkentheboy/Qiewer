@@ -525,21 +525,23 @@ public:
         case qiewer::preview::PreviewCommand::Open:
             return legacy_.Execute(command);
         case qiewer::preview::PreviewCommand::Fit:
-            client_.TryControl(ControlCommand::Fit, CurrentGeneration());
+            if (client_.TryControl(ControlCommand::Fit, CurrentGeneration())) NoteExternalFrameRequested(false);
             effect.redraw = true;
             return effect;
         case qiewer::preview::PreviewCommand::Reset:
             effect.redraw = client_.TryControl(ControlCommand::Reset, CurrentGeneration());
             if (effect.redraw) {
+                NoteExternalFrameRequested(false);
                 std::lock_guard<std::mutex> lock(externalMutex_);
                 currentModelInfo_.focalLengthMm = qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
             }
             return effect;
         case qiewer::preview::PreviewCommand::ToggleEnvironment:
             effect.redraw = client_.TryControl(ControlCommand::ToggleEnvironment, CurrentGeneration());
+            if (effect.redraw) NoteExternalFrameRequested(false);
             return effect;
         case qiewer::preview::PreviewCommand::ToggleWireframe:
-            client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration());
+            if (client_.TryControl(ControlCommand::ToggleWireframe, CurrentGeneration())) NoteExternalFrameRequested(false);
             effect.redraw = true;
             return effect;
         case qiewer::preview::PreviewCommand::ToggleSmoothShading:
@@ -549,7 +551,7 @@ public:
             if (effect.redraw) {
                 std::lock_guard<std::mutex> lock(externalMutex_);
                 currentModelInfo_.smoothShading = !currentModelInfo_.smoothShading;
-                orbitFrameRequestedAt_ = GetTickCount64();
+                NoteExternalFrameRequested(true);
             }
             return effect;
         default:
@@ -599,19 +601,19 @@ public:
     qiewer::preview::AdvancedPreviewMode ActiveMode() const { return legacy_.ActiveMode(); }
 
     void Orbit(float dx, float dy) {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy);
-        else legacy_.Orbit(dx, dy);
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy)) NoteExternalFrameRequested(false);
+        } else legacy_.Orbit(dx, dy);
     }
     void Roll(float dx) {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::Roll, CurrentGeneration(), dx, 0.0f);
-        else legacy_.Roll(dx);
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::Roll, CurrentGeneration(), dx, 0.0f)) NoteExternalFrameRequested(false);
+        } else legacy_.Roll(dx);
     }
     void ResetRoll() {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::ResetRoll, CurrentGeneration());
-        else legacy_.ResetRoll();
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::ResetRoll, CurrentGeneration())) NoteExternalFrameRequested(false);
+        } else legacy_.ResetRoll();
     }
     bool SubmitModelOrbit(float dx, float dy) {
         if (!externalActive_.load(std::memory_order_acquire)) {
@@ -624,7 +626,7 @@ public:
         if (!client_.TryControl(ControlCommand::Orbit, CurrentGeneration(), dx, dy, &busy)) {
             return !busy; // Busy keeps the motion pending; a dead transport retires it.
         }
-        orbitFrameRequestedAt_ = GetTickCount64();
+        NoteExternalFrameRequested(true);
         return true;
     }
     bool SubmitModelRoll(float dx) {
@@ -638,7 +640,7 @@ public:
         if (!client_.TryControl(ControlCommand::Roll, CurrentGeneration(), dx, 0.0f, &busy)) {
             return !busy;
         }
-        orbitFrameRequestedAt_ = GetTickCount64();
+        NoteExternalFrameRequested(true);
         return true;
     }
     bool ModelOrbitFramePending() const noexcept {
@@ -649,27 +651,30 @@ public:
         RenderExternalFrame(0u);
         // Stop ticking for an unresponsive worker. Navigation and resize
         // retain their existing transport recovery paths.
-        if (orbitFrameRequestedAt_ != 0u && GetTickCount64() - orbitFrameRequestedAt_ >= 1000u)
-            orbitFrameRequestedAt_ = 0u;
+        if (orbitFrameRequestedAt_ != 0u && GetTickCount64() - orbitFrameRequestedAt_ >= 1000u) {
+            orbitFrameRequestedAt_.store(0u, std::memory_order_release);
+            pendingExternalFrames_.store(0u, std::memory_order_release);
+        }
     }
     void OrbitLight(float dx, float dy) {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::OrbitLight, CurrentGeneration(), dx, dy);
-        else legacy_.OrbitLight(dx, dy);
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::OrbitLight, CurrentGeneration(), dx, dy)) NoteExternalFrameRequested(false);
+        } else legacy_.OrbitLight(dx, dy);
     }
     void Pan(float dx, float dy) {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::Pan, CurrentGeneration(), dx, dy);
-        else legacy_.Pan(dx, dy);
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::Pan, CurrentGeneration(), dx, dy)) NoteExternalFrameRequested(false);
+        } else legacy_.Pan(dx, dy);
     }
     void Zoom(float delta) {
-        if (externalActive_.load(std::memory_order_acquire))
-            client_.TryControl(ControlCommand::Zoom, CurrentGeneration(), delta, 0.0f);
-        else legacy_.Zoom(delta);
+        if (externalActive_.load(std::memory_order_acquire)) {
+            if (client_.TryControl(ControlCommand::Zoom, CurrentGeneration(), delta, 0.0f)) NoteExternalFrameRequested(false);
+        } else legacy_.Zoom(delta);
     }
     void AdjustFocalLength(float delta) {
         if (externalActive_.load(std::memory_order_acquire)) {
             if (client_.TryControl(ControlCommand::AdjustFocalLength, CurrentGeneration(), delta)) {
+                NoteExternalFrameRequested(false);
                 std::lock_guard<std::mutex> lock(externalMutex_);
                 auto& focalLength = currentModelInfo_.focalLengthMm;
                 focalLength = qiewer::preview::D3D11PreviewRenderer::AdjustedModelFocalLength(focalLength, delta);
@@ -710,9 +715,11 @@ public:
         };
         const unsigned remoteX = mapCoordinate(x, displayWidth, remoteWidth);
         const unsigned remoteY = mapCoordinate(y, displayHeight, remoteHeight);
-        return client_.TryControl(
+        const bool ok = client_.TryControl(
             ControlCommand::Focus, generation,
             static_cast<float>(remoteX), static_cast<float>(remoteY));
+        if (ok) NoteExternalFrameRequested(false);
+        return ok;
     }
 
     void Render(bool waitForWorker = true) {
@@ -728,6 +735,11 @@ public:
     const qiewer::preview::PreviewProbeResult& CurrentProbe() const { return legacy_.CurrentProbe(); }
 
 private:
+    void NoteExternalFrameRequested(bool armTickerNow) const noexcept {
+        pendingExternalFrames_.fetch_add(1u, std::memory_order_acq_rel);
+        if (armTickerNow) orbitFrameRequestedAt_.store(GetTickCount64(), std::memory_order_release);
+    }
+
     void RenderExternalFrame(DWORD waitMs) {
         AdoptReadyResize();
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed;
@@ -736,13 +748,29 @@ private:
             keyed = currentKeyedMutex_;
         }
         if (!keyed) return;
-        // The ViewerApp ticker retries an orbit's unfinished frame. Other
-        // commands retain the existing bounded wait for their first frame.
+        // The ViewerApp ticker retries an unfinished worker frame. Synchronous
+        // commands retain the bounded wait and arm the ticker only if the worker
+        // has not released the shared texture yet.
         const HRESULT acquired = keyed->AcquireSync(1u, waitMs);
-        if (acquired != S_OK) return;
+        if (acquired != S_OK) {
+            if (pendingExternalFrames_.load(std::memory_order_acquire) != 0u &&
+                orbitFrameRequestedAt_.load(std::memory_order_acquire) == 0u) {
+                orbitFrameRequestedAt_.store(GetTickCount64(), std::memory_order_release);
+            }
+            return;
+        }
         legacy_.DrawExternalFrame();
         const HRESULT released = keyed->ReleaseSync(0u);
-        orbitFrameRequestedAt_ = 0u;
+        std::uint32_t remaining = pendingExternalFrames_.load(std::memory_order_acquire);
+        while (remaining != 0u &&
+               !pendingExternalFrames_.compare_exchange_weak(
+                   remaining, remaining - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+        if (remaining <= 1u) {
+            orbitFrameRequestedAt_.store(0u, std::memory_order_release);
+        } else {
+            orbitFrameRequestedAt_.store(GetTickCount64(), std::memory_order_release);
+        }
         if (SUCCEEDED(released)) legacy_.PresentExternalFrame();
     }
 
@@ -773,7 +801,8 @@ private:
 
     void ResetExternalState() const {
         ClearResizeRequests();
-        orbitFrameRequestedAt_ = 0u;
+        orbitFrameRequestedAt_.store(0u, std::memory_order_release);
+        pendingExternalFrames_.store(0u, std::memory_order_release);
         externalActive_.store(false, std::memory_order_release);
         hasWorkerEnvironment_.store(false, std::memory_order_release);
         externalSurfaceBytes_.store(0u, std::memory_order_release);
@@ -941,6 +970,7 @@ private:
     mutable ResourceId pendingResourceId_ = 0u;
     mutable ResourceId currentResourceId_ = 0u;
     mutable std::atomic<ULONGLONG> orbitFrameRequestedAt_{0u};
+    mutable std::atomic<std::uint32_t> pendingExternalFrames_{0u};
     mutable std::size_t pendingSurfaceBytes_ = 0u;
     mutable ModelInfo pendingModelInfo_{};
     mutable ModelInfo currentModelInfo_{};

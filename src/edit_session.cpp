@@ -1458,6 +1458,11 @@ bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noe
         AnnotationStateEqual(a.annotation, b.annotation);
 }
 
+bool HasSessionMasks(const EditSessionState& state) noexcept {
+    if (!state.mask.IsIdentity()) return true;
+    return state.renderBaseState && HasSessionMasks(*state.renderBaseState);
+}
+
 void ClearSessionMasks(EditSessionState& state) {
     state.mask = {};
     if (state.renderBaseState) {

@@ -11,8 +11,9 @@ def section(start: str, end: str) -> str:
     return MAIN[first:MAIN.index(end, first)]
 
 
-key_d = section("if (!control && key == 'D'", '// Ignore WM_KEYDOWN auto-repeat')
-assert "IsCompareVisualMode()" in key_d, 'D must be available in compression comparison'
+key_d = section('if (IsCompareVisualMode() && ShortcutMatches(settings_.shortcutDifferencePreview, key))',
+                '// Ignore WM_KEYDOWN auto-repeat')
+assert "IsCompareVisualMode()" in key_d, 'DifferencePreview must be available in compression comparison'
 
 heatmap = section('bool BeginCompareDifferencePreview()', 'void RefreshCompareInspectionStateAfterMutation')
 assert '!IsCompareVisualMode()' in heatmap, 'heatmap generation must accept compression comparison'
@@ -86,14 +87,14 @@ cancel = section('void CancelCompression()', 'void ConfirmCompression()')
 assert 'ExitCompressionCompareTransition();' in cancel, \
     'cancellation must clear staged compression transition animation state'
 
-guidance = section('std::wstring BuildModeGuidanceText() const', 'void DrawModeGuidanceOverlay()')
+guidance = section('ModeGuidanceSpec BuildModeGuidanceSpec() const', 'void DrawModeGuidanceOverlay()')
 compression_start = guidance.index('} else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {')
 compression_end = guidance.index('} else if (IsCompareVisualMode())', compression_start)
 compression_hint = guidance[compression_start:compression_end]
-assert 'title = L"压缩对比";' in compression_hint and \
-       'hint = L"键盘：按住 D 查看差异热力图";' in compression_hint, \
-    'compression hint must retain only D'
-assert 'I — 同步取色' not in compression_hint, \
+assert 'spec.title = L"压缩对比";' in compression_hint and \
+       'fasticc::ShortcutAction::DifferencePreview' in compression_hint, \
+    'compression hint must retain DifferencePreview only'
+assert 'ColorSampler' not in compression_hint and '同步取色' not in compression_hint, \
     'compression hint must not offer compare-only sampler guidance'
 
 pan = section('void HandleLeftButtonDown', 'void HandleMouseMove')

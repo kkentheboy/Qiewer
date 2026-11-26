@@ -14,30 +14,30 @@ This file distinguishes three states:
 |---|---|---|
 | Processed Diffuse output | Core implemented | `Result::diffuse`, request `Map::Diffuse` |
 | Seamless Enable | Core implemented | `Params::seamlessEnabled` |
-| Seamless Blend 5..40% | Core implemented | `seamlessBlendPercent`; source crop/crossfade/rescale behavior preserved |
-| Delight Enable | Core implemented | `delightEnabled` |
+| Seamless Blend 5..40% | Core implemented/upgraded | `seamlessBlendPercent`; 2-pass DP min-error seam cut + multiband Laplacian pyramid blend in linear float (zero stretching, toroidal wrap propagated to derived maps) |
+| Delight Enable | Core implemented/upgraded | `delightEnabled`; linear-space log-domain edge-adaptive Gaussian Retinex |
 | Delight Blur Radius | Core implemented | `delightRadius` |
 | Remove Shadows | Core implemented | `delightShadowStrength` |
 | Remove Highlights | Core implemented | `delightHighlightStrength` |
-| Delight Sharpen | Core implemented | `delightSharpen` |
-| Height Contrast | Core implemented | `heightContrast` |
+| Delight Sharpen | Core implemented/upgraded | `delightSharpen`; chromaticity-preserving linear-luminance Gaussian unsharp mask |
+| Height Contrast | Core implemented | `heightContrast` (32-bit float intermediate, 8-bit output) |
 | Height Brightness | Core implemented | normalized `heightBrightness`; Qiewer UI maps source -100..100 bytes to `value / 255` |
 | Height Invert | Core implemented | `heightInvert` |
 | Normal Strength | Core implemented | `normalStrength` |
-| Normal Sobel | Core implemented | `NormalFilter::Sobel` |
-| Normal Simple | Core implemented | `NormalFilter::Simple`; source UI option was dead, now real |
-| Normal Sharpen | Core implemented | `normalSharpen` |
+| Normal Sobel | Core implemented/upgraded | `NormalFilter::Sobel`; 4-octave multi-scale Gaussian pyramid + rotationally isotropic Scharr gradients in 32-bit float |
+| Normal Simple | Core implemented | `NormalFilter::Simple`; crisp float central-difference gradient |
+| Normal Sharpen | Core implemented/upgraded | `normalSharpen`; float unsharp micro-detail enhancement |
 | Invert R/X | Core implemented | `invertNormalX` |
 | Invert G/Y | Core implemented | `invertNormalY` |
-| Roughness Level -100..100 | Core implemented | UI maps to `roughnessBias = level / 255` |
+| Roughness Level -100..100 | Core implemented/upgraded | UI maps to `roughnessBias = level / 255`; fused with multi-scale local microfacet standard deviation |
 | Roughness Invert | Core implemented | `roughnessInvertLuma` |
 | Metallic scalar material value | Renderer-state implemented | `PreviewState::scalarMetallic` |
-| Metallic map Enable | Core implemented | `inferMetallic` |
+| Metallic map Enable | Core implemented/upgraded | `inferMetallic`; chroma-aware float metallic score + smoothstep transition |
 | Metallic Threshold | Core implemented | `metallicThreshold` |
 | Metallic Smoothness/Transition | Core implemented | `metallicTransition` |
-| AO Radius | Core implemented | `aoRadius`; actually affects output |
+| AO Radius | Core implemented/upgraded | `aoRadius`; 8-direction mipmapped Heightfield HBAO + Gaussian cavity in 32-bit float |
 | AO Power | Core implemented | `aoPower`; actually affects output |
-| AO Strength | Core implemented/improved | `aoStrength` |
+| AO Strength | Core implemented/upgraded | `aoStrength`; drives HBAO + cavity occlusion strength |
 | Reset all | Core implemented | `DefaultParams()` |
 | Regenerate | Core implemented | call `Generate()` again with current params |
 

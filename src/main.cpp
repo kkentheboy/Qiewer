@@ -305,7 +305,8 @@ constexpr UINT kExplorerOrderNavigationGraceMs = 150u;
 // scheduler or a second request owner.
 constexpr UINT_PTR kOwnerCompletionTimerId = 137;
 constexpr UINT kOwnerCompletionTimerMs = 100u;
-constexpr UINT kThumbnailSearchDebounceMs = 1000u;
+constexpr UINT kThumbnailSearchDebounceMs = 250u;
+constexpr UINT kThumbnailRecursiveSearchDebounceMs = 500u;
 constexpr UINT kTooltipHoverDelayMs = 500u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxRoots = 3u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxBytes = 32u * 1024u * 1024u;
@@ -321,6 +322,7 @@ constexpr UINT kEmbeddedThumbnailFitStableCommitMs = 170u;
 constexpr UINT kWheelInteractionLeewayMs = 400u;
 constexpr UINT kJpegWheelStableCommitMs = 200u;
 constexpr UINT_PTR kEditorParameterClickTimerId = 138;
+constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
@@ -8784,6 +8786,7 @@ public:
         CancelPendingForegroundPresentation();
         ClearEditBrowseFrameSnapshot();
         DiscardDeviceResources(true);
+        advancedPreviewHost_.SetBackdropWindow(nullptr);
         if (d2dCanvasHwnd_ && IsWindow(d2dCanvasHwnd_)) {
             DestroyWindow(d2dCanvasHwnd_);
             d2dCanvasHwnd_ = nullptr;
@@ -9712,7 +9715,7 @@ private:
                 if (message == WM_MOUSEMOVE && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->UpdateEditorParameterScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->EndEditorParameterScrub(true, true); return 0; }
                 if (message == WM_CAPTURECHANGED && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->EndEditorParameterScrub(false); return 0; }
-                if (message == WM_LBUTTONDBLCLK) { app->ResetEditorParameter(hwnd); return 0; }
+                if (message == WM_LBUTTONDBLCLK) { app->ResetEditorParameterImpl(hwnd, true); return 0; }
                 if (message == WM_MOUSEWHEEL) {
                     app->lastWheelInteractionTime_ = GetTickCount64();
                     app->MarkFullResolutionViewInteraction();
@@ -9725,12 +9728,32 @@ private:
                 if (message == WM_MOUSEMOVE && app->chromaToleranceScrubbing_) { app->UpdateChromaToleranceScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->chromaToleranceScrubbing_) { app->EndChromaToleranceScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->chromaToleranceScrubbing_) app->EndChromaToleranceScrub(false);
+                if (message == WM_LBUTTONDBLCLK && app->IsChromaMode() && !app->chromaBusy_) {
+                    app->SetChromaToleranceValue(30);
+                    return 0;
+                }
+                if (message == WM_MOUSEWHEEL && app->IsChromaMode() && !app->chromaBusy_) {
+                    const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                    app->SetChromaToleranceValue(app->chromaTolerance_ + (delta > 0 ? 2 : -2));
+                    return 0;
+                }
             }
             if (hwnd == app->chromaConnectivityScrubButton_) {
                 if (message == WM_LBUTTONDOWN) { app->BeginChromaConnectivityScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_MOUSEMOVE && app->chromaConnectivityScrubbing_) { app->UpdateChromaConnectivityScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->chromaConnectivityScrubbing_) { app->EndChromaConnectivityScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->chromaConnectivityScrubbing_) app->EndChromaConnectivityScrub(false);
+                if (message == WM_LBUTTONDBLCLK && app->IsChromaMode() && !app->chromaBusy_ &&
+                    app->chromaToolMode_ == ChromaToolMode::Local) {
+                    app->SetChromaConnectivityValue(50);
+                    return 0;
+                }
+                if (message == WM_MOUSEWHEEL && app->IsChromaMode() && !app->chromaBusy_ &&
+                    app->chromaToolMode_ == ChromaToolMode::Local) {
+                    const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                    app->SetChromaConnectivityValue(app->chromaConnectivityStrictness_ + (delta > 0 ? 2 : -2));
+                    return 0;
+                }
             }
             if (hwnd == app->redactBrushSizeButton_) {
                 if (message == WM_LBUTTONDOWN) { app->BeginRedactBrushSizeScrub(GET_X_LPARAM(lParam)); return 0; }
@@ -10572,6 +10595,39 @@ private:
                     }
                     return TRUE;
                 }
+                if (LOWORD(lParam) == HTCLIENT && FullEditorVisible()) {
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::EditorHistoryDivider) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                        return TRUE;
+                    }
+                    POINT point{};
+                    GetCursorPos(&point);
+                    ScreenToClient(hwnd_, &point);
+                    const auto shell = CurrentEditorShellLayout();
+                    if (IsPointInsideRect(EditorRect(shell.historyDivider), static_cast<float>(point.x), static_cast<float>(point.y))) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+                        return TRUE;
+                    }
+                    if (IsPointInsideRect(EditorRect(shell.historyHeader), static_cast<float>(point.x), static_cast<float>(point.y))) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                    const D2D1_RECT_F panel = EditorHistoryPanelRect();
+                    if (editorHistoryVisible_ && IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                    if (IsPointInsideRect(EditorRect(shell.inspectorViewport),
+                            static_cast<float>(point.x), static_cast<float>(point.y)) &&
+                        HitTestResettableEditorCardHeader(static_cast<float>(point.x), static_cast<float>(point.y))) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                    if (EditorChromeContainsPoint(point.x, point.y) || reinterpret_cast<HWND>(wParam) != hwnd_) {
+                        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                        return TRUE;
+                    }
+                }
                 if (IsCropMode() && LOWORD(lParam) == HTCLIENT) {
                     POINT point{};
                     GetCursorPos(&point);
@@ -10581,6 +10637,11 @@ private:
                 }
                 if (IsChromaMode() && chromaToolMode_ != ChromaToolMode::None && LOWORD(lParam) == HTCLIENT) {
                     SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+                    return TRUE;
+                }
+                if (IsRedactMode() && LOWORD(lParam) == HTCLIENT) {
+                    SetCursor(LoadCursorW(nullptr,
+                        editorAnnotationMoveActive_ ? IDC_SIZEALL : (editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS)));
                     return TRUE;
                 }
                 if (chromaBusy_ && LOWORD(lParam) == HTCLIENT) {
@@ -10606,36 +10667,6 @@ private:
                     ScreenToClient(hwnd_, &point);
                     if (OcrSplitDividerHit(point.x, point.y)) {
                         SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-                        return TRUE;
-                    }
-                }
-                if (LOWORD(lParam) == HTCLIENT && FullEditorVisible()) {
-                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::EditorHistoryDivider) {
-                        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
-                        return TRUE;
-                    }
-                    POINT point{};
-                    GetCursorPos(&point);
-                    ScreenToClient(hwnd_, &point);
-                    const auto shell = CurrentEditorShellLayout();
-                    if (IsPointInsideRect(EditorRect(shell.historyDivider), static_cast<float>(point.x), static_cast<float>(point.y))) {
-                        SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
-                        return TRUE;
-                    }
-                    if (IsPointInsideRect(EditorRect(shell.historyHeader), static_cast<float>(point.x), static_cast<float>(point.y))) {
-                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                        return TRUE;
-                    }
-                    const D2D1_RECT_F panel = EditorHistoryPanelRect();
-                    if (editorHistoryVisible_ && IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) {
-                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                        return TRUE;
-                    }
-                    if (IsPointInsideRect(EditorRect(shell.inspectorViewport),
-                            static_cast<float>(point.x), static_cast<float>(point.y)) &&
-                        HitTestEditorCardHeader(static_cast<float>(point.x), static_cast<float>(point.y)) !=
-                            fasticc::EditorCardId::None) {
-                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
                 }
@@ -11213,6 +11244,7 @@ private:
             case WM_KILLFOCUS:
                 quickCropWheelRemainder_ = 0;
                 fileDetailsToggleKeyDown_ = false;
+                fileDetailsActiveKey_ = 0;
                 ResetModelViewRollHold();
                 if (IsSplitMode()) {
                     ClearSplitHoverFeedback(false);
@@ -11236,6 +11268,7 @@ private:
                     ClearSplitBoundaryFeedback();
                     ClearPdfScrollIndicatorInteraction();
                     fileDetailsToggleKeyDown_ = false;
+                    fileDetailsActiveKey_ = 0;
                     ResetModelViewRollHold();
                     CloseModeGuidancePopup();
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
@@ -11283,9 +11316,12 @@ private:
                     // WM_KEYUP can be lost when Alt-Tab/mouse activation moves focus
                     // away while I is held. Never leave the sampler toggle latched.
                     colorSamplerToggleKeyDown_ = false;
-                    HandleKeyUp('D');
+                    colorSamplerActiveKey_ = 0;
+                    ReleaseDifferencePreviewHold();
                     fileDetailsToggleKeyDown_ = false;
+                    fileDetailsActiveKey_ = 0;
                     editOriginalToggleKeyDown_ = false;
+                    editOriginalActiveKey_ = 0;
                     navigationState_.fast = false;
                     navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
@@ -11538,6 +11574,14 @@ private:
                 }
                 if (wParam == kEditorParameterClickTimerId) {
                     CommitPendingEditorParameterClick();
+                    return 0;
+                }
+                if (wParam == kEditorCardResetFeedbackTimerId) {
+                    KillTimer(hwnd_, kEditorCardResetFeedbackTimerId);
+                    if (editorCardResetFeedback_ != fasticc::EditorCardId::None) {
+                        editorCardResetFeedback_ = fasticc::EditorCardId::None;
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
                     return 0;
                 }
                 if (wParam == kEditorParameterPreviewTimerId) {
@@ -11903,16 +11947,19 @@ private:
             }
 
             case WM_SYSKEYDOWN: {
-                const bool controlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-                const bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
-                if (wParam == 'R' && altDown && !controlDown && ModelViewRollViewportActive()) {
+                lastSysKeyDownHandled_ = false;
+                if (wParam != VK_F4 &&
+                    ShortcutMatches(settings_.shortcutModelResetRoll, wParam) &&
+                    ModelViewRollViewportActive()) {
                     const auto routeOwner = fasticc::ResolveKeyRoute(
-                        BuildCurrentKeyRouteContext(), static_cast<unsigned int>(wParam), false);
+                        BuildCurrentKeyRouteContext(), static_cast<unsigned int>(wParam),
+                        (GetKeyState(VK_CONTROL) & 0x8000) != 0);
                     if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D ||
                         (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel())) {
                         const bool repeat =
                             (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
                         if (!repeat) ResetModelViewRoll();
+                        lastSysKeyDownHandled_ = true;
                         return 0;
                     }
                 }
@@ -11925,23 +11972,26 @@ private:
                     diagLastKeyDownQpc_ = fasticc::QueryPerformanceTicks();
                     HandleKey(wParam);
                     navigationKeyAutoRepeat_ = false;
+                    lastSysKeyDownHandled_ = true;
                     return 0;
                 }
                 break;
             }
 
             case WM_SYSCHAR:
-                if ((wParam == L'r' || wParam == L'R') && ModelViewRollViewportActive()) {
+                if (lastSysKeyDownHandled_) {
+                    lastSysKeyDownHandled_ = false;
+                    return 0;
+                }
+                if ((wParam == L'r' || wParam == L'R') && ModelViewRollViewportActive() &&
+                    fasticc::ShortcutVirtualKey(settings_.shortcutModelResetRoll) == 'R') {
                     return 0;
                 }
                 break;
 
             case WM_SYSKEYUP:
-                if (wParam != VK_F4 &&
-                    (fasticc::ShortcutVirtualKey(settings_.shortcutColorSampler) == static_cast<std::uint8_t>(wParam & 0xffu) ||
-                     fasticc::ShortcutVirtualKey(settings_.shortcutFileDetails) == static_cast<std::uint8_t>(wParam & 0xffu) ||
-                     fasticc::ShortcutVirtualKey(settings_.shortcutPrevious) == static_cast<std::uint8_t>(wParam & 0xffu) ||
-                     fasticc::ShortcutVirtualKey(settings_.shortcutNext) == static_cast<std::uint8_t>(wParam & 0xffu))) {
+                lastSysKeyDownHandled_ = false;
+                if (wParam != VK_F4 && ShortcutVirtualKeyMatchesAnyLatchOrNavigation(wParam)) {
                     HandleKeyUp(wParam);
                     return 0;
                 }
@@ -12041,6 +12091,7 @@ private:
                             InvalidateCurrentImageInfoArea();
                         }
                         else advancedPreviewHost_.Zoom(delta);
+                        if (advancedPreviewHost_.ModelOrbitFramePending()) RefreshUiFeedbackTicker();
                     }
                     return 0;
                 }
@@ -12300,6 +12351,18 @@ private:
                 if (normalThumbnailBrowserState_.visible) {
                     const int x = GET_X_LPARAM(lParam);
                     const int y = GET_Y_LPARAM(lParam);
+                    if (!normalThumbnailBrowserState_.closing) {
+                        const auto chrome = BuildNormalThumbnailBrowserChromeLayout();
+                        if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                            IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
+                            HandleNormalThumbnailBrowserClick(x, y);
+                            return 0;
+                        }
+                        if (y < static_cast<int>(chrome.topBar.bottom)) {
+                            HandleNormalThumbnailBrowserClick(x, y);
+                            return 0;
+                        }
+                    }
                     if (const auto item = NormalThumbnailBrowserItemAtPoint(x, y)) OpenNormalThumbnailBrowserItem(*item);
                     return 0;
                 }
@@ -12308,6 +12371,19 @@ private:
                     const int y = GET_Y_LPARAM(lParam);
                     const int pane = ComparePaneAtPoint(x, y);
                     if (pane >= 0 && ComparePaneShowsThumbnailBrowser(pane)) {
+                        const auto chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
+                        if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                            thumbnailChromeActiveComparePane_ == pane &&
+                            IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
+                            std::wstring ignoredPath;
+                            HitCompareEmptyPicker(pane, x, y, ignoredPath);
+                            return 0;
+                        }
+                        if (y < static_cast<int>(chrome.topBar.bottom)) {
+                            std::wstring ignoredPath;
+                            HitCompareEmptyPicker(pane, x, y, ignoredPath);
+                            return 0;
+                        }
                         if (const auto item = CompareThumbnailBrowserItemAtPoint(pane, x, y)) {
                             if (const auto path = OpenCompareThumbnailBrowserItem(pane, *item)) {
                                 StartCompareLoad(*path, pane, CompareLoadReason::Thumbnail);
@@ -13105,8 +13181,8 @@ private:
         chromaFinishButton_ = CreateOwnerButton(L"完成", kButtonChromaFinish, 50);
         chromaCancelSampleButton_ = CreateOwnerButton(L"撤销", kButtonChromaCancelSample, 56);
         chromaApplySampleButton_ = CreateOwnerButton(L"应用", kButtonChromaApplySample, 56);
-        chromaGlobalButton_ = CreateOwnerButton(L"整图", kButtonChromaGlobal, 50);
-        chromaLocalButton_ = CreateOwnerButton(L"区域", kButtonChromaLocal, 50);
+        chromaGlobalButton_ = CreateOwnerButton(L"全图同色", kButtonChromaGlobal, 74);
+        chromaLocalButton_ = CreateOwnerButton(L"相连区域", kButtonChromaLocal, 74);
         chromaAddButton_ = CreateOwnerButton(L"移除", kButtonChromaAdd, 48);
         chromaSubtractButton_ = CreateOwnerButton(L"恢复", kButtonChromaSubtract, 48);
         chromaParametersButton_ = CreateOwnerButton(L"参数", kButtonChromaParameters, 52);
@@ -13140,13 +13216,13 @@ private:
         AddToolbarTooltip(chromaParametersButton_, L"展开或收起抠像参数");
         AddToolbarTooltip(chromaCancelSampleButton_, L"撤销本次预览，不退出抠像模式");
         AddToolbarTooltip(chromaApplySampleButton_, L"应用当前预览，不退出抠像模式");
-        AddToolbarTooltip(chromaGlobalButton_, L"整图范围：处理整张图片中容差范围内的相似颜色");
-        AddToolbarTooltip(chromaLocalButton_, L"区域范围：只处理与点击位置连续相连的相似颜色");
+        AddToolbarTooltip(chromaGlobalButton_, L"全图同色：处理整张图片中容差范围内的相似颜色");
+        AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：把新的抠像区域加入当前结果");
-        AddToolbarTooltip(chromaSubtractButton_, L"恢复：从当前抠像结果中恢复对应区域");
+        AddToolbarTooltip(chromaSubtractButton_, L"恢复：从当前抠像结果中恢复已移除区域");
         AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：按住标题左右拖动可调整数值");
         AddToolbarTooltip(chromaConnectivityScrubButton_,
-            L"连通限制：区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+            L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundButton_, L"预览背景：透明、黑、白、绿或红；只影响查看");
     }
@@ -13208,12 +13284,12 @@ private:
         AddToolbarTooltip(chromaParametersButton_, L"展开或收起抠像参数");
         AddToolbarTooltip(chromaCancelSampleButton_, L"撤销本次预览，不退出抠像模式");
         AddToolbarTooltip(chromaApplySampleButton_, L"应用当前预览，不退出抠像模式");
-        AddToolbarTooltip(chromaGlobalButton_, L"整图范围：处理整张图片中容差范围内的相似颜色");
-        AddToolbarTooltip(chromaLocalButton_, L"区域范围：只处理与点击位置连续相连的相似颜色");
+        AddToolbarTooltip(chromaGlobalButton_, L"全图同色：处理整张图片中容差范围内的相似颜色");
+        AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：连续点击会把新的抠像区域加入当前结果");
-        AddToolbarTooltip(chromaSubtractButton_, L"恢复：连续点击可把对应区域恢复到当前抠像结果");
+        AddToolbarTooltip(chromaSubtractButton_, L"恢复：连续点击可把已移除区域恢复到当前抠像结果");
         AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：按住标题左右拖动可调整数值");
-        AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制：区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+        AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
         AddToolbarTooltip(chromaBackgroundButton_, L"预览背景：透明、黑、白、绿或红；只影响查看");
     }
@@ -13835,17 +13911,37 @@ private:
 
         if (layeredFrame) {
             // Layered windows use premultiplied alpha. Keep the panel opaque
-            // and leave the rounded corners clear over the canvas.
+            // and anti-alias the rounded corners so the handoff frame matches
+            // DrawSharedPanelChrome pixel-for-pixel without a corner flash.
             const float radius = std::min(UiF(static_cast<float>(kToolbarPanelRadius)),
                 0.5f * static_cast<float>(std::min(width, height)));
             auto* pixels = static_cast<std::uint32_t*>(bits);
             for (int y = 0; y < height; ++y) {
-                const float edgeDistance = static_cast<float>(std::min(y, height - 1 - y)) + 0.5f;
-                const float dy = std::max(0.0f, radius - edgeDistance);
-                const int inset = static_cast<int>(std::lround(radius - std::sqrt(radius * radius - dy * dy)));
+                const float cy = static_cast<float>(y) + 0.5f;
+                const float dy = cy < radius ? (radius - cy)
+                    : (cy > static_cast<float>(height) - radius ? (cy - (static_cast<float>(height) - radius)) : 0.0f);
                 for (int x = 0; x < width; ++x) {
+                    const float cx = static_cast<float>(x) + 0.5f;
+                    const float dx = cx < radius ? (radius - cx)
+                        : (cx > static_cast<float>(width) - radius ? (cx - (static_cast<float>(width) - radius)) : 0.0f);
                     auto& pixel = pixels[static_cast<std::size_t>(y) * width + x];
-                    pixel = x < inset || x >= width - inset ? 0u : (pixel | 0xff000000u);
+                    if (dx <= 0.0f || dy <= 0.0f) {
+                        pixel |= 0xff000000u;
+                        continue;
+                    }
+                    const float dist = std::sqrt(dx * dx + dy * dy);
+                    const float coverage = std::clamp(radius + 0.5f - dist, 0.0f, 1.0f);
+                    if (coverage <= 0.0f) {
+                        pixel = 0u;
+                    } else if (coverage >= 1.0f) {
+                        pixel |= 0xff000000u;
+                    } else {
+                        const std::uint32_t a = static_cast<std::uint32_t>(std::lround(coverage * 255.0f));
+                        const std::uint32_t b = ((pixel & 0xffu) * a + 127u) / 255u;
+                        const std::uint32_t g = (((pixel >> 8u) & 0xffu) * a + 127u) / 255u;
+                        const std::uint32_t r = (((pixel >> 16u) & 0xffu) * a + 127u) / 255u;
+                        pixel = (a << 24u) | (r << 16u) | (g << 8u) | b;
+                    }
                 }
             }
             SelectObject(memDc, oldBmp);
@@ -13915,14 +14011,24 @@ private:
 
         // Auto-hide animation always uses a complete base-position toolbar image.
         const float savedProgress = toolbarAutoHideProgress_;
+        if (savedProgress > 0.001f) {
+            for (const auto& control : toolbarAnimationControls_) {
+                SetControlVisibleIfChanged(control.hwnd, false);
+            }
+        }
         toolbarAutoHideProgress_ = 0.0f;
         std::vector<HWND> controls;
         {
             struct ProjectionScope {
                 std::vector<HWND>*& output;
-                ~ProjectionScope() { output = nullptr; }
-            } projection{toolbarSnapshotControls_};
+                bool& hideBeforeMove;
+                ~ProjectionScope() {
+                    output = nullptr;
+                    hideBeforeMove = false;
+                }
+            } projection{toolbarSnapshotControls_, toolbarSnapshotHideBeforeMove_};
             toolbarSnapshotControls_ = &controls;
+            toolbarSnapshotHideBeforeMove_ = savedProgress > 0.001f;
             LayoutToolbarButtons();
         }
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
@@ -14018,6 +14124,7 @@ private:
             }
         }
         toolbarAutoHideAnimating_ = true;
+        InvalidateToolbarPanel();
         RefreshUiFeedbackTicker();
     }
 
@@ -14070,7 +14177,8 @@ private:
             SetToolbarAutoHideTarget(false);
             return;
         }
-        if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None) {
+        if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None ||
+            editWorkspaceExitVisualActive_) {
             CancelToolbarAutoHideIdleTimer();
             return;
         }
@@ -14264,6 +14372,14 @@ private:
             const bool contentExpandComplete =
                 toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::Expanding;
             toolbarAutoHideProgress_ = toolbarAutoHideTarget_;
+            // When finishing an upward reveal, land the animated snapshot at
+            // progress=0 on the Flip-Model swapchain BEFORE the native handoff
+            // popup appears so the previous frame never peeks out beneath it.
+            if (!contentCollapseComplete && toolbarAutoHideTarget_ < 0.5f &&
+                toolbarAnimationBitmap_ && hwnd_ && IsWindowVisible(hwnd_) && !windowMinimized_) {
+                InvalidateToolbarPanel();
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW);
+            }
             toolbarAutoHideAnimating_ = false;
             ReleaseToolbarAnimationSnapshot();
 
@@ -14285,18 +14401,20 @@ private:
                 toolbarContentCollapseGeometryLocked_ = false;
             }
             LayoutToolbarButtons();
-            for (const auto& control : toolbarAnimationControls_) {
-                if (control.hwnd && IsWindow(control.hwnd) && IsWindowVisible(control.hwnd)) {
-                    RedrawWindow(control.hwnd, nullptr, nullptr,
-                        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+            if (!toolbarLastLayoutUsedHandoff_) {
+                for (const auto& control : toolbarAnimationControls_) {
+                    if (control.hwnd && IsWindow(control.hwnd) && IsWindowVisible(control.hwnd)) {
+                        RedrawWindow(control.hwnd, nullptr, nullptr,
+                            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+                    }
                 }
             }
             toolbarAnimationControls_.clear();
-            // Final-state repaint is intentionally explicit. The toolbar uses a
-            // D2D snapshot while its child HWNDs are hidden; without one clean
-            // presentation pass the last anti-aliased strip can occasionally stay
-            // retained at the old panel position.
-            InvalidateImagePresentation();
+            // Final-state repaint is intentionally explicit when the handoff
+            // cover did not already present the settled frame.
+            if (!toolbarLastLayoutUsedHandoff_) {
+                InvalidateImagePresentation();
+            }
         }
     }
 
@@ -16517,13 +16635,22 @@ void RefreshUiFeedbackTicker() {
             const bool railFinished = editWorkspaceExitVisualStartedAt_ != 0u &&
                 feedbackNow - editWorkspaceExitVisualStartedAt_ >= kEditWorkspaceExitVisualDurationMs;
             if (railFinished) {
+                // Settle the bottom toolbar as fully hidden BEFORE the logical
+                // workspace switches. Under auto-hide, do not force an unrequested
+                // pop-up/retract cycle on exit; only reveal when auto-hide is off.
+                SetToolbarAutoHideStateImmediate(true, false);
                 editWorkspaceExitVisualActive_ = false;
                 editWorkspaceExitVisualStartedAt_ = 0u;
                 LeaveEditWorkspaceNow();
-                // At the rail boundary switch the bottom control set atomically;
-                // do not wait for the old 400 ms toolbar animation to finish.
-                SetToolbarAutoHideStateImmediate(true, false);
-                SetToolbarAutoHideTarget(false, true);
+                if (!settings_.toolbarAutoHideEnabled) {
+                    SetToolbarAutoHideTarget(false, true);
+                } else {
+                    POINT cursor{};
+                    if (GetCursorPos(&cursor) && ScreenToClient(hwnd_, &cursor) &&
+                        ToolbarRevealZoneContainsPoint(cursor.x, cursor.y)) {
+                        toolbarRevealBlockedUntilZoneExit_ = true;
+                    }
+                }
             }
         }
         if (normalThumbnailBrowserState_.visible && normalThumbnailBrowserState_.closing &&
@@ -18046,8 +18173,17 @@ void RefreshUiFeedbackTicker() {
     void DrawQuickCropModeHint() {
         if (!renderTarget_ || !timelineTextFormat_ || !QuickCropModeHintVisible()) return;
 
+        std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectSelectionName();
+        if (currentImage_) {
+            const D2D1_RECT_F norm = NormalizeRect(cropHasSelection_ ? cropRectImage_
+                : D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height)));
+            const long wPx = std::max(1L, static_cast<long>(std::lround(norm.right - norm.left)));
+            const long hPx = std::max(1L, static_cast<long>(std::lround(norm.bottom - norm.top)));
+            label += L" · " + std::to_wstring(wPx) + L" × " + std::to_wstring(hPx) + L" px";
+        }
         const RECT viewport = OverlaySafeViewportRect();
-        const float width = UiF(240.0f);
+        const float maxW = std::max(UiF(180.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
+        const float width = std::clamp(MeasureSingleLineTextWidth(label) + UiF(28.0f), UiF(220.0f), maxW);
         const float height = UiF(30.0f);
         const float centerX = (static_cast<float>(viewport.left) +
             static_cast<float>(viewport.right)) * 0.5f;
@@ -18070,7 +18206,6 @@ void RefreshUiFeedbackTicker() {
             const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            const std::wstring label = std::wstring(L"快速裁切中 · ") + CropAspectSelectionName();
             renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
                 timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             timelineTextFormat_->SetTextAlignment(oldAlignment);
@@ -20134,21 +20269,29 @@ void RefreshUiFeedbackTicker() {
             if (found == desiredVisibility.end()) desiredVisibility.emplace_back(control, visible);
             else found->second = visible;
         };
-        std::vector<std::pair<HWND, RECT>> rowPlacements;
-        auto place = [&layoutChanged, &rowPlacements, rowY, buttonSize](HWND control, int x, int y, int width, int height) {
-            layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
-            if (control && y >= rowY && y + height <= rowY + buttonSize)
-                rowPlacements.emplace_back(control, RECT{x, y, x + width, y + height});
-        };
         const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
+        const bool toolbarRow = toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit &&
+            toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickOverlay &&
+            toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickEdit &&
+            toolbarSpec.mode != fasticc::ToolbarLayoutMode::Ocr && !isAdvancedSurface;
+        const bool hideBeforeSnapshotMove = toolbarSnapshotHideBeforeMove_;
+        std::vector<std::pair<HWND, RECT>> rowPlacements;
+        auto place = [&layoutChanged, &rowPlacements, rowY, buttonSize, hideBeforeSnapshotMove, toolbarRow](
+                HWND control, int x, int y, int width, int height) {
+            if (toolbarRow && control && y >= rowY && y + height <= rowY + buttonSize) {
+                // Defer the HWND move until finishLayout() computes the final
+                // centered shift so visible toolbar buttons never jump twice.
+                rowPlacements.emplace_back(control, RECT{x, y, x + width, y + height});
+                return;
+            }
+            if (hideBeforeSnapshotMove) SetControlVisibleIfChanged(control, false);
+            layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
+        };
         auto finishLayout = [this, &layoutChanged, &desiredVisibility, &rowPlacements,
-                &toolbarSpec, isAdvancedSurface, panel, rowY, buttonSize, gap, &show, snapshotControls]() {
+                &toolbarSpec, isAdvancedSurface, toolbarRow, panel, rowY, buttonSize, gap, &show,
+                snapshotControls, hideBeforeSnapshotMove]() {
             // Center the actual visible row, including its help utility. Do not
             // count retired/inert slots or an independently anchored help icon.
-            const bool toolbarRow = toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit &&
-                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickOverlay &&
-                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickEdit &&
-                toolbarSpec.mode != fasticc::ToolbarLayoutMode::Ocr && !isAdvancedSurface;
             const bool helpVisible = toolbarRow && ModeGuidancePopupAvailable() &&
                 !BuildModeGuidanceText().empty();
             if (toolbarRow) {
@@ -20163,25 +20306,31 @@ void RefreshUiFeedbackTicker() {
                     left = std::min(left, static_cast<int>(rect.left));
                     right = std::max(right, static_cast<int>(rect.right));
                 }
-                if (left <= right) {
-                    const int contentLeft = left - (helpVisible ? buttonSize + gap : 0);
-                    const int centeredLeft = static_cast<int>(std::lround(
-                        (panel.left + panel.right - (right - contentLeft)) * 0.5f));
-                    const int shift = centeredLeft - contentLeft;
-                    for (const auto& [control, rect] : rowPlacements)
-                        layoutChanged = MoveControlIfChanged(control, rect.left + shift, rect.top,
-                            rect.right - rect.left, rect.bottom - rect.top) || layoutChanged;
-                    if (helpVisible && modeHelpButton_)
-                        layoutChanged = MoveControlIfChanged(modeHelpButton_, centeredLeft, rowY,
-                            buttonSize, buttonSize) || layoutChanged;
+                const int contentLeft = left <= right ? (left - (helpVisible ? buttonSize + gap : 0)) : 0;
+                const int centeredLeft = left <= right
+                    ? static_cast<int>(std::lround((panel.left + panel.right - (right - contentLeft)) * 0.5f))
+                    : 0;
+                const int shift = left <= right ? (centeredLeft - contentLeft) : 0;
+                for (const auto& [control, rect] : rowPlacements) {
+                    if (hideBeforeSnapshotMove) SetControlVisibleIfChanged(control, false);
+                    layoutChanged = MoveControlIfChanged(control, rect.left + shift, rect.top,
+                        rect.right - rect.left, rect.bottom - rect.top) || layoutChanged;
+                }
+                if (left <= right && helpVisible && modeHelpButton_) {
+                    if (hideBeforeSnapshotMove) SetControlVisibleIfChanged(modeHelpButton_, false);
+                    layoutChanged = MoveControlIfChanged(modeHelpButton_, centeredLeft, rowY,
+                        buttonSize, buttonSize) || layoutChanged;
                 }
                 show(modeHelpButton_, helpVisible && left <= right);
             } else if (toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit) {
                 show(modeHelpButton_, false);
             }
+            const bool floating = toolbarRow || isAdvancedSurface;
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
+            const bool hiddenByFloatingAutoHide = !snapshotControls && floating && toolbarSpec.hidden && !snapshotAnimating;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
             auto computeFinalVisible = [&](HWND control, bool layoutVisible) {
+                if (hiddenByFloatingAutoHide) return false;
                 bool specVisible = true;
                 const int controlId = GetDlgCtrlID(control);
                 if (controlId > 0) {
@@ -20219,7 +20368,6 @@ void RefreshUiFeedbackTicker() {
             for (const auto& [control, layoutVisible] : desiredVisibility) {
                 if (computeFinalVisible(control, layoutVisible)) incoming.push_back(control);
             }
-            const bool floating = toolbarRow || isAdvancedSurface;
             const bool wantsFloatingToolbar = floating && !toolbarSpec.hidden &&
                 !snapshotAnimating && !hideForWindowMoveSize && !incoming.empty();
             const bool revealing = (wantsFloatingToolbar && !toolbarNativeRevealed_) ||
@@ -20230,21 +20378,28 @@ void RefreshUiFeedbackTicker() {
                 !windowMinimized_;
             toolbarNativeHandoffActive_ = immediateFrame;
             const HWND handoff = immediateFrame ? ShowToolbarHandoffFrame(panel, incoming) : nullptr;
+            toolbarLastLayoutUsedHandoff_ = handoff != nullptr;
             for (HWND control : incoming) {
                 layoutChanged = SetControlVisibleIfChanged(control, true) || layoutChanged;
             }
             toolbarNativeRevealed_ = wantsFloatingToolbar && IsWindowVisible(hwnd_);
-            if (revealing && !snapshotAnimating && !thumbnailBitmapUploadPaintActive_ && IsWindowVisible(hwnd_)) {
+            if (handoff) {
+                SyncAdvancedPreviewToolbarOcclusion();
+                if (usingFlipModelPipeline_) SyncD2dCanvasRegion();
+            }
+            if (revealing && !snapshotAnimating && !thumbnailBitmapUploadPaintActive_ &&
+                !editorLayoutRedrawBarrierActive_ && IsWindowVisible(hwnd_)) {
                 for (HWND control : incoming) {
                     RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
                 }
             }
             if (handoff) {
-                SyncAdvancedPreviewToolbarOcclusion();
                 InvalidateToolbarPanel();
                 RedrawWindow(hwnd_, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
                 // Keep the complete visual above the child HWNDs until their
-                // first paint and the parent panel are both in the compositor.
+                // first paint and the parent Flip-Model swapchain presentation
+                // (up to 2 queued frames) have both settled in DWM.
+                if (usingFlipModelPipeline_) DwmFlush();
                 DwmFlush();
                 DestroyWindow(handoff);
             }
@@ -20635,7 +20790,9 @@ void RefreshUiFeedbackTicker() {
             // Stable primary row: the controls do not jump when a sample becomes pending.
             for (HWND control : {chromaExitButton_, chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_,
                     chromaCancelSampleButton_, chromaApplySampleButton_, chromaParametersButton_, chromaFinishButton_}) show(control, true);
-            const int widths[] = {Ui(50), Ui(52), Ui(52), Ui(48), Ui(48), Ui(56), Ui(56), Ui(52), Ui(52)};
+            const int globalW = std::max(Ui(74), MeasureControlButtonTextWidth(L"全图同色") + Ui(14));
+            const int localW = std::max(Ui(74), MeasureControlButtonTextWidth(L"相连区域") + Ui(14));
+            const int widths[] = {Ui(50), globalW, localW, Ui(48), Ui(48), Ui(56), Ui(56), Ui(52), Ui(52)};
             int rowWidth = 0;
             for (int width : widths) rowWidth += width;
             rowWidth += gap * 5 + groupGap * 3;
@@ -21162,7 +21319,13 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorCropCancel, interactive);
                     add(kEditorCropConfirm, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::Mask) {
-                    add(kEditorMaskReset, interactive);
+                    const bool maskInteractive = interactive && !chromaBusy_;
+                    const bool canRestore = CanChromaRestore();
+                    add(kButtonChromaGlobal, maskInteractive);
+                    add(kButtonChromaLocal, maskInteractive);
+                    add(kButtonChromaAdd, maskInteractive && chromaToolMode_ != ChromaToolMode::None);
+                    add(kButtonChromaSubtract, maskInteractive && chromaToolMode_ != ChromaToolMode::None && canRestore);
+                    add(kEditorMaskReset, maskInteractive && canRestore);
                 } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
                     add(kEditorAnnotationMove, interactive, editorAnnotationMoveMode_);
                     add(kEditorAnnotationDeleteLast,
@@ -21262,7 +21425,7 @@ void RefreshUiFeedbackTicker() {
                 add(kButtonChromaGlobal, !chromaBusy_);
                 add(kButtonChromaLocal, !chromaBusy_);
                 add(kButtonChromaAdd, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
-                add(kButtonChromaSubtract, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
+                add(kButtonChromaSubtract, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None && CanChromaRestore());
                 add(kButtonChromaCancelSample, HasPendingChromaAction());
                 add(kButtonChromaApplySample,
                     !chromaBusy_ && HasPendingChromaAction() && chromaPendingPreview_);
@@ -21371,6 +21534,7 @@ void RefreshUiFeedbackTicker() {
                 std::fabs(toolbarAutoHideTarget_ - target) < 0.0001f) return;
             SetToolbarAutoHideStateImmediate(hidden, false);
         };
+        NormalizeChromaCombineMode();
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         if (hwnd_ && IsWindow(hwnd_)) {
             NavigationUiTrace hostTrace(L"ToolbarHostProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
@@ -21425,62 +21589,63 @@ void RefreshUiFeedbackTicker() {
             !isAdvancedContent && !IsCompareVisualMode();
         const bool startupToolbarReady = startupToolbarPreferencePending_ &&
             ToolbarCursorAutoHideEligible();
-        {
-        NavigationUiTrace visibilityTrace(L"ToolbarVisibilityProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
-        if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None) {
-            CancelToolbarAutoHideIdleTimer();
-        } else if (startupToolbarWaitingForFirstImage) {
-            // Preserve the selected startup state through WM_SIZE / layout passes
-            // while the first requested image is still decoding. In particular,
-            // the visible-start preference must not be replaced by a hidden blank
-            // window just before its first image arrives.
-            const bool startToolbarHidden = settings_.toolbarAutoHideEnabled &&
-                !settings_.toolbarShowOnStartup;
-            SetToolbarAutoHideStateImmediate(startToolbarHidden, false);
-        } else if (startupToolbarReady) {
-            // The first real browsing canvas inherits the already-final startup
-            // state. Startup is initialization, not an interaction, so neither
-            // preference is animated.
-            startupToolbarPreferencePending_ = false;
-            const bool startToolbarHidden = settings_.toolbarAutoHideEnabled &&
-                !settings_.toolbarShowOnStartup;
-            if (startToolbarHidden) {
-                SetToolbarAutoHideStateImmediate(true, false);
-                toolbarHoldHiddenAfterContentTypeChange_ = true;
-            } else {
-                SetToolbarAutoHideStateImmediate(false, false);
+        auto projectToolbarVisibility = [&]() {
+            NavigationUiTrace visibilityTrace(L"ToolbarVisibilityProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
+            if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None ||
+                editWorkspaceExitVisualActive_) {
+                CancelToolbarAutoHideIdleTimer();
+            } else if (startupToolbarWaitingForFirstImage) {
+                // Preserve the selected startup state through WM_SIZE / layout passes
+                // while the first requested image is still decoding. In particular,
+                // the visible-start preference must not be replaced by a hidden blank
+                // window just before its first image arrives.
+                const bool startToolbarHidden = settings_.toolbarAutoHideEnabled &&
+                    !settings_.toolbarShowOnStartup;
+                SetToolbarAutoHideStateImmediate(startToolbarHidden, false);
+            } else if (startupToolbarReady) {
+                // The first real browsing canvas inherits the already-final startup
+                // state. Startup is initialization, not an interaction, so neither
+                // preference is animated.
+                startupToolbarPreferencePending_ = false;
+                const bool startToolbarHidden = settings_.toolbarAutoHideEnabled &&
+                    !settings_.toolbarShowOnStartup;
+                if (startToolbarHidden) {
+                    SetToolbarAutoHideStateImmediate(true, false);
+                    toolbarHoldHiddenAfterContentTypeChange_ = true;
+                } else {
+                    SetToolbarAutoHideStateImmediate(false, false);
+                    toolbarHoldHiddenAfterContentTypeChange_ = false;
+                    ScheduleToolbarAutoHideAfterIdle(false);
+                }
+            } else if (pinnedAdvanced && advancedPreviewToolbarHeldHidden_) {
+                CancelToolbarAutoHideIdleTimer();
+                ensureImmediateVisibility(true);
+            } else if (advancedPreviewHost_.AdvancedActive() && normalThumbnailBrowserState_.visible) {
+                // F-thumbnail is an explicit modal takeover, not passive auto-hide.
+                // Keep the 3D toolbar retracted for the whole thumbnail transaction
+                // even when the user's global toolbar auto-hide preference is off.
+                CancelToolbarAutoHideIdleTimer();
+                SetToolbarAutoHideTarget(true, true);
+            } else if (pinnedAdvanced) {
+                CancelToolbarAutoHideIdleTimer();
                 toolbarHoldHiddenAfterContentTypeChange_ = false;
+                ensureImmediateVisibility(false);
+            } else if (toolbarHoldHiddenAfterContentTypeChange_) {
+                CancelToolbarAutoHideIdleTimer();
+                ensureImmediateVisibility(true);
+            } else if (!settings_.toolbarAutoHideEnabled) {
+                CancelToolbarAutoHideIdleTimer();
+                SetToolbarAutoHideTarget(false, true);
+            } else if (toolbarExternalDeactivated_) {
+                CancelToolbarAutoHideIdleTimer();
+                SetToolbarAutoHideTarget(true, true);
+            } else if (!ToolbarCursorAutoHideEligible()) {
+                CancelToolbarAutoHideIdleTimer();
+                SetToolbarAutoHideTarget(false);
+            } else {
                 ScheduleToolbarAutoHideAfterIdle(false);
             }
-        } else if (pinnedAdvanced && advancedPreviewToolbarHeldHidden_) {
-            CancelToolbarAutoHideIdleTimer();
-            ensureImmediateVisibility(true);
-        } else if (advancedPreviewHost_.AdvancedActive() && normalThumbnailBrowserState_.visible) {
-            // F-thumbnail is an explicit modal takeover, not passive auto-hide.
-            // Keep the 3D toolbar retracted for the whole thumbnail transaction
-            // even when the user's global toolbar auto-hide preference is off.
-            CancelToolbarAutoHideIdleTimer();
-            SetToolbarAutoHideTarget(true, true);
-        } else if (pinnedAdvanced) {
-            CancelToolbarAutoHideIdleTimer();
-            toolbarHoldHiddenAfterContentTypeChange_ = false;
-            ensureImmediateVisibility(false);
-        } else if (toolbarHoldHiddenAfterContentTypeChange_) {
-            CancelToolbarAutoHideIdleTimer();
-            ensureImmediateVisibility(true);
-        } else if (!settings_.toolbarAutoHideEnabled) {
-            CancelToolbarAutoHideIdleTimer();
-            SetToolbarAutoHideTarget(false, true);
-        } else if (toolbarExternalDeactivated_) {
-            CancelToolbarAutoHideIdleTimer();
-            SetToolbarAutoHideTarget(true, true);
-        } else if (!ToolbarCursorAutoHideEligible()) {
-            CancelToolbarAutoHideIdleTimer();
-            SetToolbarAutoHideTarget(false);
-        } else {
-            ScheduleToolbarAutoHideAfterIdle(false);
-        }
-        }
+        };
         const bool hasSequence = sequenceSession_.Frames().size() > 1;
         const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();
@@ -21490,6 +21655,7 @@ void RefreshUiFeedbackTicker() {
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
             ApplyToolbarPresentationSpecState(toolbarSpec);
+            projectToolbarVisibility();
             return;
         }
 
@@ -21605,6 +21771,7 @@ void RefreshUiFeedbackTicker() {
             NavigationUiTrace stateTrace(L"ToolbarControlProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
             ApplyToolbarPresentationSpecState(toolbarSpec);
         }
+        projectToolbarVisibility();
         {
             NavigationUiTrace tooltipTrace(L"ToolbarTooltipProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
             RefreshContextTooltips();
@@ -25170,7 +25337,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonRedactExit || id == kButtonRedactConfirm || id == kButtonRedactFill || id == kButtonRedactRect ||
             id == kButtonRedactLasso || id == kButtonRedactBrush || id == kButtonRedactBrushSize ||
             (id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown) ||
-            (id >= kEditorColorVibrance && id <= kEditorEffectsGrainSize) ||
+            (id >= kEditorColorVibrance && id <= kEditorCropFlipVertical) ||
             (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) ||
             (id >= kPdfPreviousPage && id <= kPdfSpread);
         if (!known) return false;
@@ -25292,9 +25459,17 @@ void RefreshUiFeedbackTicker() {
         bool drawBorder = false;
 
         if (!enabled) {
-            // Disabled actions should recede without becoming muddy against
-            // the light toolbar surface.
-            text = RGB(190, 190, 190);
+            if (isInspectorAction || isInspectorChoice || isInspectorScrub || isInspectorHeaderAction) {
+                drawSurface = true;
+                drawBorder = true;
+                background = RGB(248, 250, 252);
+                border = RGB(230, 234, 238);
+                text = RGB(172, 178, 186);
+            } else {
+                // Disabled actions should recede without becoming muddy against
+                // the light toolbar surface.
+                text = RGB(190, 190, 190);
+            }
         } else if (isInspectorScrub) {
             const auto paramKind = EditorParameterForControl(item->hwndItem);
             const bool paramExpanded = paramKind != EditorParameterKind::None &&
@@ -25515,11 +25690,25 @@ void RefreshUiFeedbackTicker() {
             qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyph);
         } else if (const auto kind = EditorParameterForControl(item->hwndItem);
             FullEditorVisible() && kind != EditorParameterKind::None) {
+            const bool paramExpanded = editorParameterWidgets_[static_cast<std::size_t>(kind)].expanded;
+            const bool hasExpandChevron = editActiveTool_ == fasticc::EditTool::ColorAdjustment &&
+                kind > EditorParameterKind::Shadows;
             RECT label = rect;
             label.left += Ui(10);
-            label.right -= Ui(6);
+            label.right -= hasExpandChevron ? Ui(20) : Ui(6);
             DrawTextW(item->hDC, EditorParameterLabel(kind), -1, &label,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if (hasExpandChevron) {
+                const int extent = std::min<int>({Ui(12), rect.right - rect.left, rect.bottom - rect.top});
+                const int glyphLeft = rect.right - extent - Ui(5);
+                const int glyphTop = (rect.top + rect.bottom - extent) / 2;
+                const RECT glyph{glyphLeft, glyphTop, glyphLeft + extent, glyphTop + extent};
+                const COLORREF chevColor = paramExpanded ? RGB(181, 115, 53) : RGB(148, 163, 184);
+                const auto icon = paramExpanded ? qiewer::lucide::Icon::ChevronUp : qiewer::lucide::Icon::ChevronDown;
+                if (!lucideGlyphCache_.Draw(item->hDC, glyph, icon, chevColor)) {
+                    qiewer::lucide::Draw(item->hDC, glyph, icon, chevColor);
+                }
+            }
         } else if (FullEditorVisible() &&
             (id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub)) {
             const std::wstring captionText(caption);
@@ -25535,9 +25724,9 @@ void RefreshUiFeedbackTicker() {
             valBadge.top = rect.top + Ui(4);
             valBadge.bottom = rect.bottom - Ui(4);
 
-            COLORREF badgeBg = pressed ? RGB(181, 115, 53) : (hovered ? RGB(246, 236, 222) : RGB(241, 244, 247));
-            COLORREF badgeBorder = pressed ? RGB(181, 115, 53) : (hovered ? RGB(225, 185, 145) : RGB(225, 228, 232));
-            COLORREF badgeText = pressed ? RGB(255, 255, 255) : (hovered ? RGB(160, 90, 30) : RGB(30, 41, 59));
+            COLORREF badgeBg = !enabled ? RGB(244, 246, 248) : (pressed ? RGB(181, 115, 53) : (hovered ? RGB(246, 236, 222) : RGB(241, 244, 247)));
+            COLORREF badgeBorder = !enabled ? RGB(232, 235, 238) : (pressed ? RGB(181, 115, 53) : (hovered ? RGB(225, 185, 145) : RGB(225, 228, 232)));
+            COLORREF badgeText = !enabled ? RGB(172, 178, 186) : (pressed ? RGB(255, 255, 255) : (hovered ? RGB(160, 90, 30) : RGB(30, 41, 59)));
 
             roundRectSurfaceCache_.Paint(
                 item->hDC,
@@ -25578,9 +25767,14 @@ void RefreshUiFeedbackTicker() {
             } else if (redactEffect_ == fasticc::RedactEffectKind::SolidWhite) {
                 fillRounded(RGB(250, 250, 250), true, RGB(184, 184, 184));
             } else if (redactEffect_ == fasticc::RedactEffectKind::Mosaic) {
+                const int clipRadius = std::max(4, static_cast<int>(std::lround(radiusPx * 2.0f)));
+                HRGN clipRgn = CreateRoundRectRgn(swatch.left, swatch.top, swatch.right + 1, swatch.bottom + 1,
+                    clipRadius, clipRadius);
+                const int savedDc = SaveDC(item->hDC);
+                if (clipRgn) SelectClipRgn(item->hDC, clipRgn);
                 const int cell = std::max(2, Ui(5));
-                HBRUSH a = CreateSolidBrush(RGB(30, 30, 30));
-                HBRUSH b = CreateSolidBrush(RGB(112, 112, 112));
+                HBRUSH a = CreateSolidBrush(RGB(42, 42, 42));
+                HBRUSH b = CreateSolidBrush(RGB(124, 124, 124));
                 for (int yy = swatch.top; yy < swatch.bottom; yy += cell) {
                     for (int xx = swatch.left; xx < swatch.right; xx += cell) {
                         RECT r{
@@ -25594,6 +25788,11 @@ void RefreshUiFeedbackTicker() {
                 }
                 DeleteObject(b);
                 DeleteObject(a);
+                RestoreDC(item->hDC, savedDc);
+                if (clipRgn) DeleteObject(clipRgn);
+                roundRectSurfaceCache_.Paint(
+                    item->hDC, swatch, radiusPx, swatchBase,
+                    false, 0, true, RGB(190, 196, 202), 1.0f);
             } else {
                 // Blur is represented by a soft neutral swatch instead of another text label.
                 fillRounded(RGB(200, 204, 207));
@@ -25704,8 +25903,13 @@ void RefreshUiFeedbackTicker() {
                 std::max(1.0f, UiF(1.0f)));
         }
         if (previousFont) SelectObject(item->hDC, previousFont);
-        if (id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0)
-            DrawFocusRect(item->hDC, &rect);
+        if (id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0) {
+            RECT focusRect = rect;
+            InflateRect(&focusRect, -Ui(1), -Ui(1));
+            roundRectSurfaceCache_.Paint(
+                item->hDC, focusRect, UiF(6.0f), drawSurface ? background : baseColor,
+                false, 0, true, RGB(196, 130, 68), std::max(1.0f, UiF(1.2f)));
+        }
         return true;
     }
 
@@ -25817,6 +26021,7 @@ void RefreshUiFeedbackTicker() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if (app && app->d2dCanvasHwnd_ == hwnd) {
                     app->d2dCanvasHwnd_ = nullptr;
+                    app->advancedPreviewHost_.SetBackdropWindow(nullptr);
                 }
                 return 0;
             default:
@@ -25837,6 +26042,7 @@ void RefreshUiFeedbackTicker() {
             if (!IsWindowVisible(d2dCanvasHwnd_)) {
                 ShowWindow(d2dCanvasHwnd_, SW_SHOWNOACTIVATE);
             }
+            advancedPreviewHost_.SetBackdropWindow(d2dCanvasHwnd_);
             return true;
         }
         WNDCLASSEXW wc{};
@@ -25862,6 +26068,7 @@ void RefreshUiFeedbackTicker() {
         SetWindowPos(d2dCanvasHwnd_, HWND_BOTTOM, 0, 0,
             static_cast<int>(std::max(1u, width)), static_cast<int>(std::max(1u, height)),
             SWP_NOACTIVATE | SWP_NOREDRAW);
+        advancedPreviewHost_.SetBackdropWindow(d2dCanvasHwnd_);
         lastD2dCanvasSize_ = {};
         lastD2dCanvasCutouts_.clear();
         return true;
@@ -25875,6 +26082,18 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    static RECT EditorShellPixelRect(const fasticc::ToolbarRectF& r, LONG clientW, LONG clientH) noexcept {
+        RECT out{
+            std::clamp<LONG>(static_cast<LONG>(std::lround(r.left)), 0, clientW),
+            std::clamp<LONG>(static_cast<LONG>(std::lround(r.top)), 0, clientH),
+            std::clamp<LONG>(static_cast<LONG>(std::lround(r.right)), 0, clientW),
+            std::clamp<LONG>(static_cast<LONG>(std::lround(r.bottom)), 0, clientH)
+        };
+        if (out.right < out.left) out.right = out.left;
+        if (out.bottom < out.top) out.bottom = out.top;
+        return out;
+    }
+
     void SyncD2dCanvasRegion() {
         if (!usingFlipModelPipeline_ || !d2dCanvasHwnd_ || !IsWindow(d2dCanvasHwnd_) ||
             !hwnd_ || !IsWindow(hwnd_)) {
@@ -25886,7 +26105,31 @@ void RefreshUiFeedbackTicker() {
         const LONG clientH = std::max<LONG>(1, client.bottom - client.top);
 
         const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
+        const RECT bounds{0, 0, clientW, clientH};
         std::vector<RECT> cutouts;
+        const bool gdiEditorChrome = FullEditorVisible() && editWorkspacePresentationReady_ &&
+            !toolbarSuppressedForLiveWindowResize_;
+        RECT dockRects[3]{};
+        int dockCount = 0;
+        if (gdiEditorChrome) {
+            const auto shell = CurrentEditorShellLayout();
+            for (const auto& dock : {shell.rail, shell.inspector, shell.bottom}) {
+                const RECT rc = EditorShellPixelRect(dock, clientW, clientH);
+                if (rc.right > rc.left && rc.bottom > rc.top) {
+                    dockRects[dockCount++] = rc;
+                    cutouts.push_back(rc);
+                }
+            }
+        }
+        auto coveredByDock = [&](const RECT& rc) noexcept {
+            for (int i = 0; i < dockCount; ++i) {
+                if (rc.left >= dockRects[i].left && rc.top >= dockRects[i].top &&
+                    rc.right <= dockRects[i].right && rc.bottom <= dockRects[i].bottom) {
+                    return true;
+                }
+            }
+            return false;
+        };
         for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
             if (child == d2dCanvasHwnd_ || child == advancedSurface) continue;
             if (!IsWindowVisible(child)) continue;
@@ -25894,9 +26137,9 @@ void RefreshUiFeedbackTicker() {
             if (!GetWindowRect(child, &childRc)) continue;
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&childRc), 2);
             RECT clipped{};
-            const RECT bounds{0, 0, clientW, clientH};
             if (IntersectRect(&clipped, &bounds, &childRc) &&
-                clipped.right > clipped.left && clipped.bottom > clipped.top) {
+                clipped.right > clipped.left && clipped.bottom > clipped.top &&
+                !coveredByDock(clipped)) {
                 cutouts.push_back(clipped);
             }
         }
@@ -26092,6 +26335,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(toolbarAnimationBitmap_);
         SafeRelease(toolbarLiveResizeSnapshot_);
         SafeRelease(toolbarLayer_);
+        ReleaseEditorChromeDcResources();
         SafeRelease(metadataHudLayer_);
         SafeRelease(chromaCheckerBrush_);
         SafeRelease(chromaCheckerBitmap_);
@@ -26285,6 +26529,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         SetMainWindowClipChildren(true);
+        advancedPreviewHost_.SetBackdropWindow(nullptr);
         if (d2dCanvasHwnd_ && IsWindow(d2dCanvasHwnd_)) {
             ShowWindow(d2dCanvasHwnd_, SW_HIDE);
         }
@@ -28740,15 +28985,35 @@ void RefreshUiFeedbackTicker() {
         ArmTrackedTooltip(path);
     }
 
+    bool ThumbnailGridScrollbarHitTest(
+        const D2D1_RECT_F& side,
+        const CompareEmptyPickerLayout& layout,
+        int x,
+        int y) const noexcept {
+        if (layout.totalRows <= layout.visibleRows) return false;
+        const float width = UiF(6.0f);
+        const float hitWidth = UiF(18.0f);
+        const float rightInset = UiF(5.0f);
+        const float verticalInset = UiF(8.0f);
+        const float top = std::max(side.top + verticalInset, layout.content.top);
+        const float bottom = std::min(side.bottom - verticalInset, layout.content.bottom);
+        const float trackHeight = std::max(UiF(24.0f), bottom - top);
+        const float x2 = side.right - rightInset;
+        const float hitLeft = x2 - std::max(width, hitWidth);
+        return static_cast<float>(x) >= hitLeft && static_cast<float>(x) <= x2 &&
+            static_cast<float>(y) >= top && static_cast<float>(y) <= top + trackHeight;
+    }
+
     bool SetThumbnailGridScrollFromPoint(
         const D2D1_RECT_F& side,
         const CompareEmptyPickerLayout& layout,
         int x,
         int y,
-        int& scrollRow) {
+        int& scrollRow,
+        bool requireHit = true) {
         if (layout.totalRows <= layout.visibleRows) return false;
         const int maxScroll = std::max(1, layout.totalRows - layout.visibleRows);
-        const float width = UiF(4.0f);
+        const float width = UiF(6.0f);
         const float hitWidth = UiF(18.0f);
         const float rightInset = UiF(5.0f);
         const float verticalInset = UiF(8.0f);
@@ -28762,8 +29027,8 @@ void RefreshUiFeedbackTicker() {
         const float travel = std::max(0.0f, trackHeight - thumbHeight);
         const float x2 = side.right - rightInset;
         const float hitLeft = x2 - std::max(width, hitWidth);
-        if (static_cast<float>(x) < hitLeft || static_cast<float>(x) > x2 ||
-            static_cast<float>(y) < top || static_cast<float>(y) > top + trackHeight) {
+        if (requireHit && (static_cast<float>(x) < hitLeft || static_cast<float>(x) > x2 ||
+            static_cast<float>(y) < top || static_cast<float>(y) > top + trackHeight)) {
             return false;
         }
         const float centered = static_cast<float>(y) - top - thumbHeight * 0.5f;
@@ -28778,10 +29043,11 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F& side,
         const CompareEmptyPickerLayout& layout,
         int scrollRow,
-        float opacity = 1.0f) {
+        float opacity = 1.0f,
+        bool activeOrHovered = false) {
         if (!renderTarget_ || layout.totalRows <= layout.visibleRows) return;
         const int maxScroll = std::max(1, layout.totalRows - layout.visibleRows);
-        const float width = UiF(4.0f);
+        const float width = UiF(activeOrHovered ? 6.0f : 4.0f);
         const float rightInset = UiF(5.0f);
         const float verticalInset = UiF(8.0f);
         const float top = std::max(side.top + verticalInset, layout.content.top);
@@ -28799,9 +29065,9 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F thumb = D2D1::RectF(
             track.left, top + travel * ratio, track.right, top + travel * ratio + thumbHeight);
         ID2D1SolidColorBrush* trackBrush = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.50f, 0.50f, 0.50f, 0.20f * opacity));
+            D2D1::ColorF(0.50f, 0.50f, 0.50f, (activeOrHovered ? 0.28f : 0.18f) * opacity));
         ID2D1SolidColorBrush* thumbBrush = GetCachedSolidColorBrush(
-            D2D1::ColorF(0.34f, 0.34f, 0.34f, 0.62f * opacity));
+            D2D1::ColorF(0.32f, 0.32f, 0.32f, (activeOrHovered ? 0.80f : 0.58f) * opacity));
         if (trackBrush) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(track, width * 0.5f, width * 0.5f), trackBrush);
         if (thumbBrush) renderTarget_->FillRoundedRectangle(
@@ -29219,6 +29485,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(normalThumbnailBrowserState_.frozenTransitionBitmap);
         normalThumbnailBrowserState_.transitionInitialPathGeneration = 0u;
         normalThumbnailBrowserState_.hoverItem.reset();
+        normalThumbnailFocusedItem_.reset();
         normalThumbnailBrowserState_.selectedPath.clear();
         normalThumbnailBrowserState_.prefetchPending = false;
         CloseThumbnailPopupPanels(false);
@@ -29322,8 +29589,16 @@ void RefreshUiFeedbackTicker() {
         const float progress = holdFinalFrame
             ? 1.0f
             : std::clamp(NormalThumbnailBrowserTransitionProgress(), 0.0f, 1.0f);
+        if (normalThumbnailBrowserState_.closing && !holdFinalFrame) {
+            ID2D1SolidColorBrush* fadeBackdrop = GetCachedSolidColorBrush(
+                D2D1::ColorF(0.91f, 0.91f, 0.91f, 0.96f * (1.0f - progress)));
+            if (fadeBackdrop) renderTarget_->FillRectangle(viewport, fadeBackdrop);
+            SafeRelease(fadeBackdrop);
+        }
         const bool committedSelected = normalThumbnailBrowserState_.transitionUsesCommittedBitmap &&
             normalThumbnailBrowserState_.closing && NormalThumbnailBrowserHasSelectedPresentation();
+        const bool selectedMatchesCurrent = normalThumbnailBrowserState_.selectedPath.empty() ||
+            SamePath(normalThumbnailBrowserState_.selectedPath, CurrentSourcePath());
         ID2D1Bitmap* transitionBitmap = committedSelected
             ? bitmap_
             : (normalThumbnailBrowserState_.frozenTransitionBitmap
@@ -29332,12 +29607,23 @@ void RefreshUiFeedbackTicker() {
                     ? CleanThumbnailTransitionProxyForPath(normalThumbnailBrowserState_.selectedPath) : bitmap_));
         // A Shell tile can contain an irreversible baked format label. It is
         // valid in the grid, but cannot become a magnified full-canvas frame.
-        // Keep the prior complete image until the clean target decoder commits.
-        if (!transitionBitmap) transitionBitmap = bitmap_;
+        // Never animate an unrelated prior image out of a newly clicked card's rect.
+        if (!transitionBitmap && (!normalThumbnailBrowserState_.closing || selectedMatchesCurrent)) {
+            transitionBitmap = bitmap_;
+        }
         if (!transitionBitmap) {
-            ID2D1SolidColorBrush* waiting = GetCachedSolidColorBrush(D2D1::ColorF(0.93f, 0.93f, 0.93f, 1.0f));
-            if (waiting) renderTarget_->FillRectangle(viewport, waiting);
-            SafeRelease(waiting);
+            if (normalThumbnailBrowserState_.closing && !holdFinalFrame &&
+                normalThumbnailBrowserState_.sourceRect.right > normalThumbnailBrowserState_.sourceRect.left &&
+                normalThumbnailBrowserState_.sourceRect.bottom > normalThumbnailBrowserState_.sourceRect.top) {
+                const D2D1_RECT_F ghost = LerpRect(normalThumbnailBrowserState_.sourceRect, viewport, progress);
+                ID2D1SolidColorBrush* placeholder = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.94f, 0.94f, 1.0f));
+                if (placeholder) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ghost, UiF(6.0f), UiF(6.0f)), placeholder);
+                SafeRelease(placeholder);
+            } else {
+                ID2D1SolidColorBrush* waiting = GetCachedSolidColorBrush(D2D1::ColorF(0.93f, 0.93f, 0.93f, 1.0f));
+                if (waiting) renderTarget_->FillRectangle(viewport, waiting);
+                SafeRelease(waiting);
+            }
             return;
         }
         const bool tiledCanvas = transitionBitmap == bitmap_ && normalTiledPresentation_.Matches(currentImage_.get());
@@ -29357,14 +29643,15 @@ void RefreshUiFeedbackTicker() {
                 centerY + (large.bottom - large.top) * smallScale * 0.5f);
         }
         const D2D1_RECT_F destination = LerpRect(startRect, large, progress);
+        const float imageOpacity = (normalThumbnailBrowserState_.closing || holdFinalFrame) ? 1.0f : progress;
         if (tiledCanvas) {
-            DrawTiledD2dPresentation(normalTiledPresentation_, destination, progress,
+            DrawTiledD2dPresentation(normalTiledPresentation_, destination, imageOpacity,
                 D2D1_INTERPOLATION_MODE_LINEAR);
             return;
         }
         const D2D1_RECT_F transitionSrc = D2D1::RectF(
             0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height));
-        DrawBitmapScaled(transitionBitmap, destination, progress,
+        DrawBitmapScaled(transitionBitmap, destination, imageOpacity,
             D2D1_INTERPOLATION_MODE_LINEAR, &transitionSrc);
     }
 
@@ -29488,6 +29775,178 @@ void RefreshUiFeedbackTicker() {
         }
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
+    }
+
+    struct ThumbnailFilterChipSlot {
+        UINT command = 0u;
+        const wchar_t* label = nullptr;
+        D2D1_RECT_F rect{};
+        bool available = true;
+        bool dividerBefore = false;
+        float dividerX = 0.0f;
+        float dividerTop = 0.0f;
+        float dividerBottom = 0.0f;
+    };
+
+    struct ThumbnailFilterGroupHeading {
+        const wchar_t* label = nullptr;
+        D2D1_RECT_F rect{};
+    };
+
+    struct ThumbnailFilterPopupLayout {
+        D2D1_RECT_F scrollArea{};
+        D2D1_RECT_F timeModeModifiedRect{};
+        D2D1_RECT_F timeModeCreatedRect{};
+        std::vector<ThumbnailFilterGroupHeading> headings;
+        std::vector<ThumbnailFilterChipSlot> chips;
+        float contentHeight = 0.0f;
+        float panelBottom = 0.0f;
+        float maxScroll = 0.0f;
+        float scrollOffset = 0.0f;
+    };
+
+    std::uint32_t ThumbnailPresentTypeMask() const {
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        if (sourceFiles.empty()) return 0u;
+        std::uint32_t mask = 0u;
+        for (const auto& path : sourceFiles) {
+            const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
+            if (fasticc::IsJpegFamilyExtension(ext)) mask |= fasticc::kThumbnailTypeMaskJpg;
+            else if (ext == L".png") mask |= fasticc::kThumbnailTypeMaskPng;
+            else if (ext == L".webp") mask |= fasticc::kThumbnailTypeMaskWebp;
+            else if (ext == L".gif" || ext == L".apng") mask |= fasticc::kThumbnailTypeMaskGif;
+            else if (ext == L".tif" || ext == L".tiff") mask |= fasticc::kThumbnailTypeMaskTiff;
+            else if (fasticc::IsPsdExtension(ext)) mask |= fasticc::kThumbnailTypeMaskPsd;
+            else if (IsRawExtension(path)) mask |= fasticc::kThumbnailTypeMaskRaw;
+            else if (ext == L".hdr" || ext == L".exr" || ext == L".pic") mask |= fasticc::kThumbnailTypeMaskHdr;
+            else if (ext == L".ai" || ext == L".svg") mask |= fasticc::kThumbnailTypeMaskVec;
+            if (mask == 0x1FFu) break;
+        }
+        return mask;
+    }
+
+    bool ThumbnailFilterTimeUsesCreated() const noexcept {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        if (f.createdWithinDays > 0 && f.modifiedWithinDays == 0) return true;
+        if (f.modifiedWithinDays > 0 && f.createdWithinDays == 0) return false;
+        return thumbnailFilterTimeUseCreated_;
+    }
+
+    ThumbnailFilterPopupLayout BuildThumbnailFilterPopupLayout(
+        float left, float top, float right, float maxBottom, float customBarHeight, float scrollOffset) const {
+        ThumbnailFilterPopupLayout out{};
+        const float padX = UiF(14.0f);
+        const float padTop = UiF(12.0f);
+        const float labelW = UiF(56.0f);
+        const float chipH = UiF(26.0f);
+        const float chipGap = UiF(6.0f);
+        const float lineGap = UiF(5.0f);
+        const float rowGap = UiF(8.0f);
+        const float chipsLeft = left + padX + labelW;
+        const float chipsRight = std::max(chipsLeft + UiF(40.0f), right - padX);
+        const std::uint32_t presentMask = ThumbnailPresentTypeMask();
+
+        float y = top + padTop;
+        auto addChipFlow = [&](const wchar_t* heading,
+            std::initializer_list<std::tuple<UINT, const wchar_t*, std::uint32_t, bool>> items,
+            float startX = -1.0f) {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                heading, D2D1::RectF(left + padX, y, chipsLeft - UiF(6.0f), y + chipH)});
+            float x = startX >= 0.0f ? startX : chipsLeft;
+            for (const auto& [cmd, label, typeBit, divBefore] : items) {
+                const float chipW = std::min(
+                    chipsRight - chipsLeft,
+                    std::max(UiF(42.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(20.0f)));
+                float divX = 0.0f;
+                bool drawDiv = false;
+                if (divBefore) {
+                    const float divExtra = UiF(11.0f);
+                    if (x > chipsLeft && x + divExtra + chipW <= chipsRight) {
+                        divX = x + UiF(2.5f);
+                        drawDiv = true;
+                        x += divExtra;
+                    } else if (x > chipsLeft) {
+                        x = chipsLeft;
+                        y += chipH + lineGap;
+                    }
+                } else if (x > chipsLeft && x + chipW > chipsRight) {
+                    x = chipsLeft;
+                    y += chipH + lineGap;
+                }
+                const bool avail = typeBit == 0u || presentMask == 0u || (presentMask & typeBit) != 0u;
+                out.chips.push_back(ThumbnailFilterChipSlot{
+                    cmd, label, D2D1::RectF(x, y, std::min(chipsRight, x + chipW), y + chipH),
+                    avail, drawDiv, divX, y + UiF(4.0f), y + chipH - UiF(4.0f)});
+                x += chipW + chipGap;
+            }
+            y += chipH + rowGap;
+        };
+
+        addChipFlow(L"格式", {
+            {ThumbnailFilterTypeJpg, L"JPG", fasticc::kThumbnailTypeMaskJpg, false},
+            {ThumbnailFilterTypePng, L"PNG", fasticc::kThumbnailTypeMaskPng, false},
+            {ThumbnailFilterTypeWebp, L"WEBP", fasticc::kThumbnailTypeMaskWebp, false},
+            {ThumbnailFilterTypeGif, L"GIF", fasticc::kThumbnailTypeMaskGif, false},
+            {ThumbnailFilterTypeTiff, L"TIFF", fasticc::kThumbnailTypeMaskTiff, false},
+            {ThumbnailFilterTypePsd, L"PSD", fasticc::kThumbnailTypeMaskPsd, false},
+            {ThumbnailFilterTypeRaw, L"RAW", fasticc::kThumbnailTypeMaskRaw, false},
+            {ThumbnailFilterTypeHdr, L"HDR", fasticc::kThumbnailTypeMaskHdr, false},
+            {ThumbnailFilterTypeVec, L"矢量", fasticc::kThumbnailTypeMaskVec, false}
+        });
+
+        const bool useCreated = ThumbnailFilterTimeUsesCreated();
+        const float toggleHalfW = UiF(38.0f);
+        out.timeModeModifiedRect = D2D1::RectF(chipsLeft, y, chipsLeft + toggleHalfW, y + chipH);
+        out.timeModeCreatedRect = D2D1::RectF(chipsLeft + toggleHalfW, y, chipsLeft + toggleHalfW * 2.0f, y + chipH);
+        const float timeChipsStartX = out.timeModeCreatedRect.right + UiF(10.0f);
+        addChipFlow(L"时间", {
+            {useCreated ? ThumbnailFilterCreated7 : ThumbnailFilterModified7, L"7天", 0u, false},
+            {useCreated ? ThumbnailFilterCreated30 : ThumbnailFilterModified30, L"30天", 0u, false},
+            {useCreated ? ThumbnailFilterCreated365 : ThumbnailFilterModified365, L"1年", 0u, false}
+        }, timeChipsStartX);
+
+        addChipFlow(L"大小", {
+            {ThumbnailFilterSizeSmall, L"<1MB", 0u, false},
+            {ThumbnailFilterSizeMedium, L"1–10MB", 0u, false},
+            {ThumbnailFilterSizeLarge, L">10MB", 0u, false}
+        });
+
+        addChipFlow(L"分辨率", {
+            {ThumbnailFilterHeight1080, L"≥1080p", 0u, false},
+            {ThumbnailFilterWidth3840, L"≥4K", 0u, false},
+            {ThumbnailFilterPixelsSmall, L"<2MP", 0u, false},
+            {ThumbnailFilterPixelsMedium, L"2–12MP", 0u, false},
+            {ThumbnailFilterPixelsLarge, L">12MP", 0u, false}
+        });
+
+        addChipFlow(L"构图", {
+            {ThumbnailFilterOrientLandscape, L"横向", 0u, false},
+            {ThumbnailFilterOrientPortrait, L"纵向", 0u, false},
+            {ThumbnailFilterOrientSquare, L"方形", 0u, false},
+            {ThumbnailFilterRatio11, L"1:1", 0u, true},
+            {ThumbnailFilterRatio43, L"4:3", 0u, false},
+            {ThumbnailFilterRatio32, L"3:2", 0u, false},
+            {ThumbnailFilterRatio169, L"16:9", 0u, false}
+        });
+
+        out.contentHeight = (y - rowGap) - (top + padTop) + padTop * 2.0f;
+        const float desiredBottom = top + out.contentHeight + customBarHeight;
+        out.panelBottom = std::max(top + customBarHeight + UiF(40.0f), std::min(maxBottom, desiredBottom));
+        out.scrollArea = D2D1::RectF(left + UiF(1.0f), top + UiF(4.0f),
+            right - UiF(1.0f), std::max(top + UiF(4.0f), out.panelBottom - customBarHeight - UiF(2.0f)));
+        const float visibleH = std::max(0.0f, out.scrollArea.bottom - out.scrollArea.top);
+        out.maxScroll = std::max(0.0f, out.contentHeight - visibleH - UiF(4.0f));
+        out.scrollOffset = std::clamp(scrollOffset, 0.0f, out.maxScroll);
+        if (out.scrollOffset > 0.0f) {
+            for (auto& h : out.headings) { h.rect.top -= out.scrollOffset; h.rect.bottom -= out.scrollOffset; }
+            for (auto& c : out.chips) {
+                c.rect.top -= out.scrollOffset; c.rect.bottom -= out.scrollOffset;
+                c.dividerTop -= out.scrollOffset; c.dividerBottom -= out.scrollOffset;
+            }
+            out.timeModeModifiedRect.top -= out.scrollOffset; out.timeModeModifiedRect.bottom -= out.scrollOffset;
+            out.timeModeCreatedRect.top -= out.scrollOffset; out.timeModeCreatedRect.bottom -= out.scrollOffset;
+        }
+        return out;
     }
 
     float ThumbnailBrowserContentBottom(const D2D1_RECT_F& canvas) const {
@@ -29671,16 +30130,21 @@ void RefreshUiFeedbackTicker() {
 
         if (normalThumbnailFilterExpanded_) {
             const float width = std::min(UiF(690.0f), std::max(UiF(560.0f), layout.canvas.right - layout.filterButton.left - UiF(14.0f)));
-            layout.popupPanel = D2D1::RectF(layout.filterButton.left, layout.topBar.bottom + UiF(6.0f),
-                std::min(layout.canvas.right - UiF(12.0f), layout.filterButton.left + width),
-                std::min(layout.canvas.bottom - UiF(12.0f), layout.topBar.bottom + UiF(406.0f)));
-            const float customTop = layout.popupPanel.bottom - UiF(48.0f);
-            layout.customFilterApplyButton = D2D1::RectF(layout.popupPanel.right - UiF(76.0f), customTop + UiF(7.0f),
-                layout.popupPanel.right - UiF(12.0f), customTop + UiF(37.0f));
-            layout.customFilterResetButton = D2D1::RectF(layout.customFilterApplyButton.left - UiF(72.0f), customTop + UiF(7.0f),
-                layout.customFilterApplyButton.left - UiF(8.0f), customTop + UiF(37.0f));
-            layout.customFilterField = D2D1::RectF(layout.popupPanel.left + UiF(90.0f), customTop + UiF(7.0f),
-                layout.customFilterResetButton.left - UiF(8.0f), customTop + UiF(37.0f));
+            const float left = std::max(layout.canvas.left + UiF(12.0f),
+                std::min(layout.filterButton.left, layout.canvas.right - UiF(12.0f) - width));
+            const float top = layout.topBar.bottom + UiF(6.0f);
+            const float right = std::min(layout.canvas.right - UiF(12.0f), left + width);
+            const float maxBottom = layout.canvas.bottom - UiF(12.0f);
+            const float customBarHeight = UiF(46.0f);
+            const auto popup = BuildThumbnailFilterPopupLayout(left, top, right, maxBottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+            layout.popupPanel = D2D1::RectF(left, top, right, popup.panelBottom);
+            const float customTop = layout.popupPanel.bottom - customBarHeight;
+            layout.customFilterApplyButton = D2D1::RectF(layout.popupPanel.right - UiF(72.0f), customTop + UiF(8.0f),
+                layout.popupPanel.right - UiF(12.0f), customTop + UiF(36.0f));
+            layout.customFilterResetButton = D2D1::RectF(layout.customFilterApplyButton.left - UiF(68.0f), customTop + UiF(8.0f),
+                layout.customFilterApplyButton.left - UiF(6.0f), customTop + UiF(36.0f));
+            layout.customFilterField = D2D1::RectF(layout.popupPanel.left + UiF(70.0f), customTop + UiF(8.0f),
+                layout.customFilterResetButton.left - UiF(8.0f), customTop + UiF(36.0f));
         } else if (normalThumbnailSortExpanded_) {
             const float width = std::min(UiF(220.0f), std::max(UiF(176.0f), layout.canvas.right - layout.sortButton.left - UiF(14.0f)));
             layout.popupPanel = D2D1::RectF(layout.sortButton.left, layout.topBar.bottom + UiF(6.0f),
@@ -29693,6 +30157,14 @@ void RefreshUiFeedbackTicker() {
         return BuildNormalThumbnailBrowserChromeLayout().grid;
     }
 
+    void UpdateThumbnailSearchCueBanner() {
+        if (!thumbnailSearchEdit_ || !IsWindow(thumbnailSearchEdit_)) return;
+        const wchar_t* cue = thumbnailSearchIncludeSubfoldersDraft_
+            ? L"搜索当前文件夹及子目录"
+            : L"搜索当前文件夹";
+        SendMessageW(thumbnailSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+    }
+
     void EnsureThumbnailSearchEdit() {
         if (thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) return;
         thumbnailSearchEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -29701,7 +30173,8 @@ void RefreshUiFeedbackTicker() {
             SendMessageW(thumbnailSearchEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
             fasticc::MakeEditControlVerticallyCentered(thumbnailSearchEdit_);
             SendMessageW(thumbnailSearchEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(8), Ui(8)));
-            SendMessageW(thumbnailSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索当前文件夹"));
+            SendMessageW(thumbnailSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
+                thumbnailSearchIncludeSubfoldersDraft_ ? L"搜索当前文件夹及子目录" : L"搜索当前文件夹"));
             SendMessageW(thumbnailSearchEdit_, EM_SETREADONLY, FALSE, 0);
             EnableWindow(thumbnailSearchEdit_, TRUE);
             SetPropW(thumbnailSearchEdit_, L"QiewerOwner", this);
@@ -29721,7 +30194,10 @@ void RefreshUiFeedbackTicker() {
         CancelThumbnailSearchDebounce();
         if (!hwnd_ || !ViewportThumbnailBrowserActive() || !thumbnailSearchEdit_ || !IsWindow(thumbnailSearchEdit_)) return;
         thumbnailSearchDebounceArmed_ = true;
-        if (SetTimer(hwnd_, kThumbnailSearchDebounceTimerId, kThumbnailSearchDebounceMs, nullptr) == 0u) {
+        const UINT debounceMs = thumbnailSearchIncludeSubfoldersDraft_
+            ? kThumbnailRecursiveSearchDebounceMs
+            : kThumbnailSearchDebounceMs;
+        if (SetTimer(hwnd_, kThumbnailSearchDebounceTimerId, debounceMs, nullptr) == 0u) {
             thumbnailSearchDebounceArmed_ = false;
             CommitThumbnailSearchQuery();
         }
@@ -29772,6 +30248,7 @@ void RefreshUiFeedbackTicker() {
     void ToggleThumbnailSearchSubfolders() {
         thumbnailSearchIncludeSubfoldersDraft_ = !thumbnailSearchIncludeSubfoldersDraft_;
         CancelThumbnailSearchDebounce();
+        UpdateThumbnailSearchCueBanner();
         if (!thumbnailSearchDraftQuery_.empty() || ThumbnailSearchApplied()) {
             CommitThumbnailSearchQuery();
         } else {
@@ -29784,10 +30261,81 @@ void RefreshUiFeedbackTicker() {
         return !folderBrowse_.ThumbnailFilter().filenameQuery.empty();
     }
 
+    void DrawThumbnailDimensionProbeStatus(const D2D1_RECT_F& grid, float opacity) {
+        if (!thumbnailDimensionProbeInFlight_ || !ThumbnailSortOrFilterNeedsDimensions() ||
+            !renderTarget_ || grid.right <= grid.left || grid.bottom <= grid.top) return;
+        const float width = std::min(UiF(172.0f), std::max(UiF(128.0f), grid.right - grid.left - UiF(20.0f)));
+        const float topOffset = normalThumbnailRecursiveSearchPending_ ? UiF(41.0f) : UiF(9.0f);
+        const D2D1_RECT_F chip = D2D1::RectF(grid.right - width - UiF(10.0f), grid.top + topOffset,
+            grid.right - UiF(10.0f), grid.top + topOffset + UiF(26.0f));
+        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(D2D1::ColorF(0.985f, 0.985f, 0.985f, 0.94f * opacity));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.45f, 0.45f, 0.45f, 0.24f * opacity));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(0.24f, 0.24f, 0.24f, 0.92f * opacity));
+        if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chip, UiF(13.0f), UiF(13.0f)), fill);
+        if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chip, UiF(13.0f), UiF(13.0f)), border, UiF(1.0f));
+        DrawThumbnailText(L"正在读取图片尺寸…", chip, text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        SafeRelease(text); SafeRelease(border); SafeRelease(fill);
+    }
+
     bool ThumbnailSearchNoResultsReady(std::size_t totalItems) const noexcept {
         if (!ThumbnailSearchApplied() || totalItems != 0u || normalThumbnailRecursiveSearchPending_) return false;
         if (thumbnailSearchIncludeSubfoldersApplied_ && !normalThumbnailRecursiveSearchActive_) return false;
         return true;
+    }
+
+    bool ThumbnailEmptyFilterOrSearchActive() const noexcept {
+        return !ThumbnailDirectoryLoading() && !normalThumbnailRecursiveSearchPending_ &&
+            (ThumbnailActiveFilterCount() > 0 || !thumbnailCustomFilterExpression_.empty() || ThumbnailSearchApplied());
+    }
+
+    D2D1_RECT_F ThumbnailEmptyStateClearButtonRect(const D2D1_RECT_F& side) const {
+        if (side.right <= side.left || side.bottom <= side.top) return D2D1::RectF();
+        const float cx = (side.left + side.right) * 0.5f;
+        const float cy = (side.top + side.bottom) * 0.5f + UiF(24.0f);
+        const float w = std::min(UiF(112.0f), std::max(UiF(80.0f), side.right - side.left - UiF(24.0f)));
+        const float h = UiF(30.0f);
+        return D2D1::RectF(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
+    }
+
+    void DrawThumbnailEmptyStateClearButton(const D2D1_RECT_F& side, float progress) {
+        if (!renderTarget_) return;
+        const D2D1_RECT_F rect = ThumbnailEmptyStateClearButtonRect(side);
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+        const bool hovered = ThumbnailChromeHovered(rect);
+        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(hovered
+            ? D2D1::ColorF(0.955f, 0.875f, 0.785f, 0.98f * progress)
+            : D2D1::ColorF(0.965f, 0.90f, 0.82f, 0.96f * progress));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(
+            D2D1::ColorF(0.75f, 0.47f, 0.20f, (hovered ? 0.64f : 0.45f) * progress));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
+            D2D1::ColorF(0.70f, 0.42f, 0.16f, 0.98f * progress));
+        if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f)), fill);
+        if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f)), border, UiF(1.0f));
+        if (text) DrawThumbnailText(L"清除筛选", rect, text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        SafeRelease(text); SafeRelease(border); SafeRelease(fill);
+    }
+
+    void ClearThumbnailEmptyStateFilters() {
+        const bool hadSearch = ThumbnailSearchApplied() || !thumbnailSearchDraftQuery_.empty();
+        if (hadSearch) {
+            StopThumbnailRecursiveSearch();
+            EnsureThumbnailSearchEdit();
+            thumbnailSearchDraftQuery_.clear();
+            if (thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) {
+                SetWindowTextW(thumbnailSearchEdit_, L"");
+            }
+            CancelThumbnailSearchDebounce();
+            folderBrowse_.ThumbnailFilter().filenameQuery.clear();
+            normalThumbnailRecursiveSearchActive_ = false;
+            normalThumbnailRecursiveSearchPending_ = false;
+            normalThumbnailRecursiveSearchFiles_.clear();
+            normalThumbnailRecursiveSearchSeen_.clear();
+            normalThumbnailRecursiveSearchDiscoveredCount_ = 0u;
+            normalThumbnailRecursiveSearchStartedAt_ = 0u;
+            normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
+        }
+        ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+        RefreshThumbnailSearchVisuals();
     }
 
     bool ThumbnailDirectoryLoading() const {
@@ -29944,7 +30492,7 @@ void RefreshUiFeedbackTicker() {
                 RefreshThumbnailSearchVisuals();
                 break;
             case fasticc::ThumbnailEscapeAction::CloseWall:
-                if (thumbnailCustomFilterExpression_.empty() && ThumbnailActiveFilterCount() > 0) {
+                if (ThumbnailActiveFilterCount() > 0 || !thumbnailCustomFilterExpression_.empty()) {
                     ApplyThumbnailFilterCommand(ThumbnailFilterReset);
                     RefreshThumbnailSearchVisuals();
                 } else CloseThumbnailInputOwner();
@@ -30032,29 +30580,155 @@ void RefreshUiFeedbackTicker() {
     bool HandleThumbnailKey(WPARAM key) {
         if (!ThumbnailInputActive()) return false;
         if (key == VK_ESCAPE) { HandleThumbnailSearchEscape(); return true; }
-        const auto binding = CurrentShortcutBinding(key);
-        const auto action = fasticc::ResolveConfiguredShortcut(settings_, binding);
-        // A user binding always outranks fixed wall aliases. If the configured
-        // action is unsafe for Thumbnail, consume it rather than falling through
-        // to destructive Delete or another legacy alias on the same key.
-        if (action != fasticc::ShortcutAction::None) {
-            if (fasticc::ShortcutActionAllowed(action, fasticc::ShortcutContext::Thumbnail)) {
-                ExecuteShortcutAction(action, key);
+        const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const HWND focus = GetFocus();
+        const bool editFocused = (focus && (focus == thumbnailSearchEdit_ || focus == thumbnailCustomFilterEdit_));
+        if (ctrlDown && (key == 'F' || key == 'f')) {
+            EnsureThumbnailSearchEdit();
+            LayoutThumbnailSearchEdit();
+            if (thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) {
+                SetFocus(thumbnailSearchEdit_);
+                SendMessageW(thumbnailSearchEdit_, EM_SETSEL, 0, -1);
             }
+            InvalidateImageViewport();
             return true;
         }
-        const auto fallback = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Thumbnail);
-        if (fallback == fasticc::ShortcutAction::Delete) {
-            if (workspaceMode_ == WorkspaceMode::Normal) {
-                const auto target = ThumbnailInputDeleteTarget();
-                if (target && CurrentOperationGate().CanDelete().allowed) {
-                    pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
-                        target->path, ThumbnailCommittedDirectory(), target->neighbor, normalThumbnailCandidateRevision_};
-                    if (!DeletePhotoAsset(target->path, true, -1, CompareRole::Original, true)) pendingThumbnailDeletePresentation_.reset();
-                } else if (target) {
-                    ShowToast(OperationGateReason(CurrentOperationGate().CanDelete().block));
+        if (!editFocused && workspaceMode_ == WorkspaceMode::Normal &&
+            normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing &&
+            !normalThumbnailFilterExpanded_ && !normalThumbnailSortExpanded_) {
+            const auto& folders = ThumbnailBrowserChildFolders();
+            const auto& candidates = NormalThumbnailBrowserCandidateIndices();
+            const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+            const std::size_t totalItems = folders.size() + candidates.size();
+            if (ctrlDown && (key == 'A' || key == 'a')) {
+                normalThumbnailSelection_.clear();
+                normalThumbnailSelection_.reserve(candidates.size());
+                for (const std::size_t idx : candidates) {
+                    if (idx < sourceFiles.size()) normalThumbnailSelection_.push_back(sourceFiles[idx]);
                 }
+                if (!candidates.empty()) {
+                    normalThumbnailSelectionAnchor_ = 0u;
+                    normalThumbnailFocusedItem_ = folders.size();
+                } else {
+                    normalThumbnailSelectionAnchor_.reset();
+                }
+                InvalidateImageViewport();
+                return true;
             }
+            if (key == VK_RETURN) {
+                if (normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ < totalItems) {
+                    OpenNormalThumbnailBrowserItem(*normalThumbnailFocusedItem_);
+                    return true;
+                }
+                if (!normalThumbnailSelection_.empty()) {
+                    for (std::size_t i = 0; i < candidates.size(); ++i) {
+                        if (candidates[i] < sourceFiles.size() &&
+                            SamePath(sourceFiles[candidates[i]], normalThumbnailSelection_.front())) {
+                            OpenNormalThumbnailBrowserItem(folders.size() + i);
+                            return true;
+                        }
+                    }
+                }
+                return true;
+            }
+            if ((key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN ||
+                 key == VK_HOME || key == VK_END || key == VK_PRIOR || key == VK_NEXT) && totalItems > 0u) {
+                const CompareEmptyPickerLayout layout = BuildNormalThumbnailBrowserLayout(
+                    NormalThumbnailBrowserGridRect(), totalItems);
+                const std::size_t cols = static_cast<std::size_t>(std::max(1, layout.columns));
+                const std::size_t pageStep = static_cast<std::size_t>(std::max(1, layout.visibleRows)) * cols;
+                std::size_t cur = 0u;
+                bool hadAnchor = false;
+                if (normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ < totalItems) {
+                    cur = *normalThumbnailFocusedItem_;
+                    hadAnchor = true;
+                } else if (normalThumbnailSelectionAnchor_ &&
+                           folders.size() + *normalThumbnailSelectionAnchor_ < totalItems) {
+                    cur = folders.size() + *normalThumbnailSelectionAnchor_;
+                    hadAnchor = true;
+                } else if (!CurrentSourcePath().empty()) {
+                    for (std::size_t i = 0; i < candidates.size(); ++i) {
+                        if (candidates[i] < sourceFiles.size() && SamePath(sourceFiles[candidates[i]], CurrentSourcePath())) {
+                            cur = folders.size() + i;
+                            hadAnchor = true;
+                            break;
+                        }
+                    }
+                }
+                std::size_t next = cur;
+                if (!hadAnchor && (key == VK_LEFT || key == VK_UP)) {
+                    next = 0u;
+                } else {
+                    switch (key) {
+                        case VK_LEFT: next = cur > 0u ? cur - 1u : 0u; break;
+                        case VK_RIGHT: next = std::min(totalItems - 1u, cur + 1u); break;
+                        case VK_UP: next = cur >= cols ? cur - cols : cur; break;
+                        case VK_DOWN: next = std::min(totalItems - 1u, cur + cols); break;
+                        case VK_HOME: next = 0u; break;
+                        case VK_END: next = totalItems - 1u; break;
+                        case VK_PRIOR: next = cur >= pageStep ? cur - pageStep : 0u; break;
+                        case VK_NEXT: next = std::min(totalItems - 1u, cur + pageStep); break;
+                        default: break;
+                    }
+                }
+                normalThumbnailFocusedItem_ = next;
+                ClearThumbnailFilenameTooltip();
+                if (next < folders.size()) {
+                    if (!shiftDown) {
+                        normalThumbnailSelection_.clear();
+                        normalThumbnailSelectionAnchor_.reset();
+                    }
+                } else if (shiftDown) {
+                    ExtendNormalThumbnailSelection(next);
+                } else {
+                    SetNormalThumbnailSingleSelection(next);
+                }
+                const int targetRow = static_cast<int>(next / cols);
+                const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
+                int scrollRow = std::clamp(normalThumbnailBrowserState_.scrollRow, 0, maxScroll);
+                if (targetRow < scrollRow) scrollRow = targetRow;
+                else if (targetRow >= scrollRow + std::max(1, layout.visibleRows)) {
+                    scrollRow = std::clamp(targetRow - std::max(1, layout.visibleRows) + 1, 0, maxScroll);
+                }
+                if (scrollRow != normalThumbnailBrowserState_.scrollRow) {
+                    normalThumbnailBrowserState_.scrollRow = scrollRow;
+                    normalThumbnailBrowserState_.hoverItem.reset();
+                    normalThumbnailBrowserState_.prefetchPending = true;
+                    QueueNormalThumbnailBrowserPrefetch();
+                }
+                InvalidateImageViewport();
+                return true;
+            }
+        }
+        const auto binding = CurrentShortcutBinding(key);
+        // Check Normal scope first so unvalidated duplicate-key fixtures or
+        // hand-edited INIs (e.g. shortcutCopy = VK_DELETE while shortcutDelete
+        // remains default) consume the ambiguous key fail-closed instead of
+        // falling through to destructive Delete in Thumbnail scope.
+        const auto normalAction = fasticc::ResolveConfiguredShortcut(
+            settings_, binding, fasticc::ShortcutContext::Normal);
+        if (normalAction != fasticc::ShortcutAction::None &&
+            !fasticc::ShortcutActionAllowed(normalAction, fasticc::ShortcutContext::Thumbnail)) {
+            return true;
+        }
+        if (binding != 0u) {
+            const auto normalScope = fasticc::ShortcutContextScopeMask(fasticc::ShortcutContext::Normal);
+            const auto thumbScope = fasticc::ShortcutContextScopeMask(fasticc::ShortcutContext::Thumbnail);
+            int normalMatches = 0;
+            bool hasDisallowedMatch = false;
+            for (const auto& def : fasticc::kShortcutDefinitions) {
+                if ((def.scopeMask & normalScope) == 0u) continue;
+                if (settings_.*def.member != binding) continue;
+                ++normalMatches;
+                if ((def.scopeMask & thumbScope) == 0u) hasDisallowedMatch = true;
+            }
+            if (normalMatches > 1 && hasDisallowedMatch) return true;
+        }
+        const auto action = fasticc::ResolveConfiguredShortcut(
+            settings_, binding, fasticc::ShortcutContext::Thumbnail);
+        if (action != fasticc::ShortcutAction::None) {
+            ExecuteShortcutAction(action, key);
             return true;
         }
         return true; // Unlisted browse/edit keys cannot fall through a wall.
@@ -30110,6 +30784,7 @@ void RefreshUiFeedbackTicker() {
             SetWindowSubclass(thumbnailCustomFilterEdit_, ThumbnailCustomFilterEditSubclassProc,
                 kThumbnailCustomFilterEdit, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(thumbnailCustomFilterEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
+            fasticc::MakeEditControlVerticallyCentered(thumbnailCustomFilterEdit_);
             SendMessageW(thumbnailCustomFilterEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(8), Ui(8)));
             SendMessageW(thumbnailCustomFilterEdit_, EM_SETCUEBANNER, TRUE,
                 reinterpret_cast<LPARAM>(L"例如：宽>=2560 高>=1440 大小>=5MB 修改<=14天"));
@@ -30135,6 +30810,33 @@ void RefreshUiFeedbackTicker() {
         return end && end != text.c_str() && std::isfinite(value) && value >= 0.0;
     }
 
+    static constexpr std::uint32_t kCustomFilterOwnedType = 1u << 0;
+    static constexpr std::uint32_t kCustomFilterOwnedCreated = 1u << 1;
+    static constexpr std::uint32_t kCustomFilterOwnedModified = 1u << 2;
+    static constexpr std::uint32_t kCustomFilterOwnedBytes = 1u << 3;
+    static constexpr std::uint32_t kCustomFilterOwnedWidth = 1u << 4;
+    static constexpr std::uint32_t kCustomFilterOwnedHeight = 1u << 5;
+    static constexpr std::uint32_t kCustomFilterOwnedPixels = 1u << 6;
+    static constexpr std::uint32_t kCustomFilterOwnedOrientation = 1u << 7;
+    static constexpr std::uint32_t kCustomFilterOwnedAspect = 1u << 8;
+
+    void ClearCustomOwnedFilterFields() noexcept {
+        auto& filter = folderBrowse_.ThumbnailFilter();
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedType) {
+            filter.extension.clear();
+            filter.typeMask = 0u;
+        }
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedCreated) filter.createdWithinDays = 0;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedModified) filter.modifiedWithinDays = 0;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedBytes) filter.minimumBytes = filter.maximumBytes = 0u;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedWidth) filter.minimumWidth = filter.maximumWidth = 0u;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedHeight) filter.minimumHeight = filter.maximumHeight = 0u;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedPixels) filter.minimumPixels = filter.maximumPixels = 0u;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedOrientation) filter.orientation = fasticc::ThumbnailOrientationFilter::Any;
+        if (thumbnailCustomOwnedMask_ & kCustomFilterOwnedAspect) filter.aspectClass = 0;
+        thumbnailCustomOwnedMask_ = 0u;
+    }
+
     bool ApplyThumbnailCustomFilterExpression(std::wstring expression) {
         const std::wstring rawExpression = expression;
         ReplaceAllText(expression, L"≥", L">=");
@@ -30142,17 +30844,8 @@ void RefreshUiFeedbackTicker() {
         for (wchar_t& ch : expression) {
             if (ch == L'；' || ch == L';') ch = L' ';
         }
-        auto& filter = folderBrowse_.ThumbnailFilter();
-        filter.extension.clear();
-        filter.typeMask = 0u;
-        filter.createdWithinDays = 0;
-        filter.modifiedWithinDays = 0;
-        filter.minimumBytes = filter.maximumBytes = 0u;
-        filter.minimumWidth = filter.maximumWidth = 0u;
-        filter.minimumHeight = filter.maximumHeight = 0u;
-        filter.minimumPixels = filter.maximumPixels = 0u;
-        filter.orientation = fasticc::ThumbnailOrientationFilter::Any;
-        filter.aspectClass = 0;
+        fasticc::ThumbnailFilterState parsed{};
+        std::uint32_t newOwnedMask = 0u;
 
         bool recognized = false;
         std::vector<std::wstring> unrecognized;
@@ -30160,29 +30853,34 @@ void RefreshUiFeedbackTicker() {
         std::wstring rawToken;
         auto processToken = [&](const std::wstring& token) {
             if (token.empty()) return;
-            auto parseIntegerRule = [&](const wchar_t* prefix, std::uint32_t& target) {
+            auto parseIntegerRule = [&](const wchar_t* prefix, std::uint32_t& target, std::uint32_t ownedBit) {
                 const std::wstring pfx(prefix);
                 if (token.rfind(pfx, 0u) != 0u) return false;
-                double parsed = 0.0;
-                if (!ParseThumbnailCustomScalar(token.substr(pfx.size()), parsed)) return false;
-                target = static_cast<std::uint32_t>(std::clamp(parsed, 0.0, 1000000.0));
+                double parsedScalar = 0.0;
+                if (!ParseThumbnailCustomScalar(token.substr(pfx.size()), parsedScalar)) return false;
+                target = static_cast<std::uint32_t>(std::clamp(parsedScalar, 0.0, 1000000.0));
+                newOwnedMask |= ownedBit;
                 return true;
             };
-            if (parseIntegerRule(L"宽>=", filter.minimumWidth) || parseIntegerRule(L"宽<=", filter.maximumWidth) ||
-                parseIntegerRule(L"高>=", filter.minimumHeight) || parseIntegerRule(L"高<=", filter.maximumHeight)) {
+            if (parseIntegerRule(L"宽>=", parsed.minimumWidth, kCustomFilterOwnedWidth) ||
+                parseIntegerRule(L"宽<=", parsed.maximumWidth, kCustomFilterOwnedWidth) ||
+                parseIntegerRule(L"高>=", parsed.minimumHeight, kCustomFilterOwnedHeight) ||
+                parseIntegerRule(L"高<=", parsed.maximumHeight, kCustomFilterOwnedHeight)) {
                 recognized = true; return;
             }
-            auto parseDays = [&](const wchar_t* prefix, int& target) {
+            auto parseDays = [&](const wchar_t* prefix, int& target, std::uint32_t ownedBit) {
                 const std::wstring pfx(prefix);
                 if (token.rfind(pfx, 0u) != 0u) return false;
                 std::wstring value = token.substr(pfx.size());
                 ReplaceAllText(value, L"天", L""); ReplaceAllText(value, L"d", L""); ReplaceAllText(value, L"D", L"");
-                double parsed = 0.0;
-                if (!ParseThumbnailCustomScalar(value, parsed)) return false;
-                target = static_cast<int>(std::clamp(parsed, 0.0, 36500.0));
+                double parsedScalar = 0.0;
+                if (!ParseThumbnailCustomScalar(value, parsedScalar)) return false;
+                target = static_cast<int>(std::clamp(parsedScalar, 0.0, 36500.0));
+                newOwnedMask |= ownedBit;
                 return true;
             };
-            if (parseDays(L"创建<=", filter.createdWithinDays) || parseDays(L"修改<=", filter.modifiedWithinDays)) {
+            if (parseDays(L"创建<=", parsed.createdWithinDays, kCustomFilterOwnedCreated) ||
+                parseDays(L"修改<=", parsed.modifiedWithinDays, kCustomFilterOwnedModified)) {
                 recognized = true; return;
             }
             auto stripUnit = [](std::wstring& value, const wchar_t* unit) {
@@ -30203,9 +30901,10 @@ void RefreshUiFeedbackTicker() {
                 else if (stripUnit(value, L"MB") || stripUnit(value, L"M")) scale = 1024.0 * 1024.0;
                 else if (stripUnit(value, L"KB") || stripUnit(value, L"K")) scale = 1024.0;
                 else if (stripUnit(value, L"B")) scale = 1.0;
-                double parsed = 0.0;
-                if (!ParseThumbnailCustomScalar(value, parsed)) return false;
-                target = static_cast<std::uint64_t>(std::clamp(parsed * scale, 0.0, 9.0e18));
+                double parsedScalar = 0.0;
+                if (!ParseThumbnailCustomScalar(value, parsedScalar)) return false;
+                target = static_cast<std::uint64_t>(std::clamp(parsedScalar * scale, 0.0, 9.0e18));
+                newOwnedMask |= kCustomFilterOwnedBytes;
                 return true;
             };
             auto parsePixelsRule = [&](const wchar_t* prefix, std::uint64_t& target) {
@@ -30215,15 +30914,16 @@ void RefreshUiFeedbackTicker() {
                 double scale = 1000000.0;
                 if (stripUnit(value, L"MP") || stripUnit(value, L"M")) scale = 1000000.0;
                 else if (stripUnit(value, L"KP") || stripUnit(value, L"K")) scale = 1000.0;
-                double parsed = 0.0;
-                if (!ParseThumbnailCustomScalar(value, parsed)) return false;
-                target = static_cast<std::uint64_t>(std::clamp(parsed * scale, 0.0, 9.0e18));
+                double parsedScalar = 0.0;
+                if (!ParseThumbnailCustomScalar(value, parsedScalar)) return false;
+                target = static_cast<std::uint64_t>(std::clamp(parsedScalar * scale, 0.0, 9.0e18));
+                newOwnedMask |= kCustomFilterOwnedPixels;
                 return true;
             };
-            if (parseBytesRule(L"大小>=", filter.minimumBytes) ||
-                parseBytesRule(L"大小<=", filter.maximumBytes) ||
-                parsePixelsRule(L"像素>=", filter.minimumPixels) ||
-                parsePixelsRule(L"像素<=", filter.maximumPixels)) {
+            if (parseBytesRule(L"大小>=", parsed.minimumBytes) ||
+                parseBytesRule(L"大小<=", parsed.maximumBytes) ||
+                parsePixelsRule(L"像素>=", parsed.minimumPixels) ||
+                parsePixelsRule(L"像素<=", parsed.maximumPixels)) {
                 recognized = true; return;
             }
             if (token.rfind(L"类型=", 0u) == 0u || token.rfind(L"格式=", 0u) == 0u) {
@@ -30234,36 +30934,40 @@ void RefreshUiFeedbackTicker() {
                 bool anyMatched = false;
                 while (typeStream >> item) {
                     const std::wstring lower = ToLower(item);
-                    if (lower == L"jpg" || lower == L"jpeg" || lower == L"jfif") { filter.typeMask |= fasticc::kThumbnailTypeMaskJpg; anyMatched = true; }
-                    else if (lower == L"png") { filter.typeMask |= fasticc::kThumbnailTypeMaskPng; anyMatched = true; }
-                    else if (lower == L"webp") { filter.typeMask |= fasticc::kThumbnailTypeMaskWebp; anyMatched = true; }
-                    else if (lower == L"gif" || lower == L"apng") { filter.typeMask |= fasticc::kThumbnailTypeMaskGif; anyMatched = true; }
-                    else if (lower == L"tif" || lower == L"tiff") { filter.typeMask |= fasticc::kThumbnailTypeMaskTiff; anyMatched = true; }
-                    else if (lower == L"psd" || lower == L"psb") { filter.typeMask |= fasticc::kThumbnailTypeMaskPsd; anyMatched = true; }
-                    else if (lower == L"raw") { filter.typeMask |= fasticc::kThumbnailTypeMaskRaw; anyMatched = true; }
-                    else if (lower == L"hdr" || lower == L"exr" || lower == L"pic") { filter.typeMask |= fasticc::kThumbnailTypeMaskHdr; anyMatched = true; }
-                    else if (lower == L"ai" || lower == L"svg" || lower == L"vec" || lower == L"矢量") { filter.typeMask |= fasticc::kThumbnailTypeMaskVec; anyMatched = true; }
+                    if (lower == L"jpg" || lower == L"jpeg" || lower == L"jfif") { parsed.typeMask |= fasticc::kThumbnailTypeMaskJpg; anyMatched = true; }
+                    else if (lower == L"png") { parsed.typeMask |= fasticc::kThumbnailTypeMaskPng; anyMatched = true; }
+                    else if (lower == L"webp") { parsed.typeMask |= fasticc::kThumbnailTypeMaskWebp; anyMatched = true; }
+                    else if (lower == L"gif" || lower == L"apng") { parsed.typeMask |= fasticc::kThumbnailTypeMaskGif; anyMatched = true; }
+                    else if (lower == L"tif" || lower == L"tiff") { parsed.typeMask |= fasticc::kThumbnailTypeMaskTiff; anyMatched = true; }
+                    else if (lower == L"psd" || lower == L"psb") { parsed.typeMask |= fasticc::kThumbnailTypeMaskPsd; anyMatched = true; }
+                    else if (lower == L"raw") { parsed.typeMask |= fasticc::kThumbnailTypeMaskRaw; anyMatched = true; }
+                    else if (lower == L"hdr" || lower == L"exr" || lower == L"pic") { parsed.typeMask |= fasticc::kThumbnailTypeMaskHdr; anyMatched = true; }
+                    else if (lower == L"ai" || lower == L"svg" || lower == L"vec" || lower == L"矢量") { parsed.typeMask |= fasticc::kThumbnailTypeMaskVec; anyMatched = true; }
                     else { unrecognized.push_back(item); }
                 }
-                if (anyMatched) recognized = true;
-                else if (unrecognized.empty()) unrecognized.push_back(token);
+                if (anyMatched) {
+                    recognized = true;
+                    newOwnedMask |= kCustomFilterOwnedType;
+                } else if (unrecognized.empty()) unrecognized.push_back(token);
                 return;
             }
             if (token.rfind(L"方向=", 0u) == 0u) {
                 const std::wstring value = token.substr(3u);
-                if (value == L"横" || value == L"横向") filter.orientation = fasticc::ThumbnailOrientationFilter::Landscape;
-                else if (value == L"纵" || value == L"纵向") filter.orientation = fasticc::ThumbnailOrientationFilter::Portrait;
-                else if (value == L"方" || value == L"方形") filter.orientation = fasticc::ThumbnailOrientationFilter::Square;
+                if (value == L"横" || value == L"横向") parsed.orientation = fasticc::ThumbnailOrientationFilter::Landscape;
+                else if (value == L"纵" || value == L"纵向") parsed.orientation = fasticc::ThumbnailOrientationFilter::Portrait;
+                else if (value == L"方" || value == L"方形") parsed.orientation = fasticc::ThumbnailOrientationFilter::Square;
                 else { unrecognized.push_back(token); return; }
+                newOwnedMask |= kCustomFilterOwnedOrientation;
                 recognized = true; return;
             }
             if (token.rfind(L"比例=", 0u) == 0u) {
                 const std::wstring value = token.substr(3u);
-                if (value == L"1:1") filter.aspectClass = 1;
-                else if (value == L"4:3") filter.aspectClass = 2;
-                else if (value == L"3:2") filter.aspectClass = 3;
-                else if (value == L"16:9") filter.aspectClass = 4;
+                if (value == L"1:1") parsed.aspectClass = 1;
+                else if (value == L"4:3") parsed.aspectClass = 2;
+                else if (value == L"3:2") parsed.aspectClass = 3;
+                else if (value == L"16:9") parsed.aspectClass = 4;
                 else { unrecognized.push_back(token); return; }
+                newOwnedMask |= kCustomFilterOwnedAspect;
                 recognized = true; return;
             }
             unrecognized.push_back(token);
@@ -30288,6 +30992,57 @@ void RefreshUiFeedbackTicker() {
         if (!unrecognized.empty()) {
             ShowToast(L"未识别自定义筛选词：「" + unrecognized.front() + L"」", fasticc::UiToastKind::WarningOrError);
         }
+        ClearCustomOwnedFilterFields();
+        auto& filter = folderBrowse_.ThumbnailFilter();
+        if (newOwnedMask & kCustomFilterOwnedType) {
+            filter.extension.clear();
+            filter.typeMask = filter.typeMask != 0u && (filter.typeMask & parsed.typeMask) != 0u
+                ? (filter.typeMask & parsed.typeMask)
+                : parsed.typeMask;
+        }
+        if (newOwnedMask & kCustomFilterOwnedCreated) {
+            filter.createdWithinDays = parsed.createdWithinDays;
+            thumbnailFilterTimeUseCreated_ = true;
+        }
+        if (newOwnedMask & kCustomFilterOwnedModified) {
+            filter.modifiedWithinDays = parsed.modifiedWithinDays;
+            thumbnailFilterTimeUseCreated_ = false;
+        }
+        if (newOwnedMask & kCustomFilterOwnedBytes) {
+            if (parsed.minimumBytes) filter.minimumBytes = std::max(filter.minimumBytes, parsed.minimumBytes);
+            if (parsed.maximumBytes) {
+                filter.maximumBytes = filter.maximumBytes
+                    ? std::min(filter.maximumBytes, parsed.maximumBytes)
+                    : parsed.maximumBytes;
+            }
+        }
+        if (newOwnedMask & kCustomFilterOwnedWidth) {
+            if (parsed.minimumWidth) filter.minimumWidth = std::max(filter.minimumWidth, parsed.minimumWidth);
+            if (parsed.maximumWidth) {
+                filter.maximumWidth = filter.maximumWidth
+                    ? std::min(filter.maximumWidth, parsed.maximumWidth)
+                    : parsed.maximumWidth;
+            }
+        }
+        if (newOwnedMask & kCustomFilterOwnedHeight) {
+            if (parsed.minimumHeight) filter.minimumHeight = std::max(filter.minimumHeight, parsed.minimumHeight);
+            if (parsed.maximumHeight) {
+                filter.maximumHeight = filter.maximumHeight
+                    ? std::min(filter.maximumHeight, parsed.maximumHeight)
+                    : parsed.maximumHeight;
+            }
+        }
+        if (newOwnedMask & kCustomFilterOwnedPixels) {
+            if (parsed.minimumPixels) filter.minimumPixels = std::max(filter.minimumPixels, parsed.minimumPixels);
+            if (parsed.maximumPixels) {
+                filter.maximumPixels = filter.maximumPixels
+                    ? std::min(filter.maximumPixels, parsed.maximumPixels)
+                    : parsed.maximumPixels;
+            }
+        }
+        if (newOwnedMask & kCustomFilterOwnedOrientation) filter.orientation = parsed.orientation;
+        if (newOwnedMask & kCustomFilterOwnedAspect) filter.aspectClass = parsed.aspectClass;
+        thumbnailCustomOwnedMask_ = newOwnedMask;
         thumbnailCustomFilterExpression_ = rawExpression;
         ApplyThumbnailFilterMutation();
         return true;
@@ -30303,7 +31058,7 @@ void RefreshUiFeedbackTicker() {
         while (!expression.empty() && std::iswspace(expression.back())) expression.pop_back();
         if (expression.empty()) {
             thumbnailCustomFilterExpression_.clear();
-            folderBrowse_.ClearThumbnailFilter();
+            ClearCustomOwnedFilterFields();
             ApplyThumbnailFilterMutation();
             return;
         }
@@ -30334,11 +31089,11 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         SetWindowPos(thumbnailCustomFilterEdit_, HWND_TOP,
-            static_cast<int>(std::lround(chrome.customFilterField.left)),
-            static_cast<int>(std::lround(chrome.customFilterField.top + UiF(3.0f))),
-            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.right - chrome.customFilterField.left))),
-            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.bottom - chrome.customFilterField.top - UiF(6.0f)))),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            static_cast<int>(std::lround(chrome.customFilterField.left + UiF(1.0f))),
+            static_cast<int>(std::lround(chrome.customFilterField.top + UiF(1.0f))),
+            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.right - chrome.customFilterField.left - UiF(2.0f)))),
+            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.bottom - chrome.customFilterField.top - UiF(2.0f)))),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
     }
 
     void HideThumbnailSearchEdit() {
@@ -30354,6 +31109,8 @@ void RefreshUiFeedbackTicker() {
         const bool changed = normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_;
         normalThumbnailFilterExpanded_ = false;
         normalThumbnailSortExpanded_ = false;
+        thumbnailFilterPopupScrollOffset_ = 0.0f;
+        thumbnailSortPopupScrollOffset_ = 0.0f;
         HideThumbnailCustomFilterEdit();
         if (changed && invalidate) InvalidateImageViewport();
     }
@@ -30501,9 +31258,23 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ApplyThumbnailFilterMutation() {
-        normalThumbnailSelection_.clear();
-        normalThumbnailSelectionAnchor_.reset();
-        normalThumbnailBrowserState_.scrollRow = 0;
+        ApplyThumbnailFilterMutationImpl(false);
+    }
+
+    void ApplyThumbnailFilterMutationImpl(bool preserveSelection) {
+        std::wstring anchorPath;
+        if (preserveSelection && normalThumbnailSelectionAnchor_.has_value()) {
+            const auto oldCandidates = ThumbnailInputCandidates();
+            if (*normalThumbnailSelectionAnchor_ < oldCandidates.size()) {
+                anchorPath = oldCandidates[*normalThumbnailSelectionAnchor_];
+            }
+        }
+        if (!preserveSelection) {
+            normalThumbnailSelection_.clear();
+            normalThumbnailSelectionAnchor_.reset();
+            normalThumbnailFocusedItem_.reset();
+            normalThumbnailBrowserState_.scrollRow = 0;
+        }
         normalThumbnailBrowserState_.hoverItem.reset();
         for (auto& state : compareThumbnailBrowserStates_) {
             state.scrollRow = 0;
@@ -30511,6 +31282,37 @@ void RefreshUiFeedbackTicker() {
             if (state.visible && !state.closing) state.prefetchPending = true;
         }
         InvalidateNormalThumbnailBrowserCandidateCache();
+        if (preserveSelection) {
+            PruneThumbnailInputSelection();
+            const auto newCandidates = ThumbnailInputCandidates();
+            const auto findCandidateIndex = [&](const std::wstring& target) -> std::optional<std::size_t> {
+                if (target.empty()) return std::nullopt;
+                for (std::size_t i = 0; i < newCandidates.size(); ++i) {
+                    if (SamePath(newCandidates[i], target)) return i;
+                }
+                return std::nullopt;
+            };
+            normalThumbnailSelectionAnchor_ = findCandidateIndex(anchorPath);
+            if (!normalThumbnailSelectionAnchor_.has_value() && !normalThumbnailSelection_.empty()) {
+                normalThumbnailSelectionAnchor_ = findCandidateIndex(normalThumbnailSelection_.front());
+            }
+            const std::wstring revealTarget = !normalThumbnailSelection_.empty()
+                ? normalThumbnailSelection_.front()
+                : CurrentSourcePath();
+            const auto revealIndex = findCandidateIndex(revealTarget);
+            if (normalThumbnailBrowserState_.visible && revealIndex.has_value()) {
+                const std::size_t itemIndex = ThumbnailBrowserChildFolders().size() + *revealIndex;
+                const auto total = ThumbnailBrowserChildFolders().size() + newCandidates.size();
+                normalThumbnailBrowserState_.scrollRow = 0;
+                const auto layout = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), total);
+                const int cols = std::max(1, layout.columns);
+                const int targetRow = static_cast<int>(itemIndex / static_cast<std::size_t>(cols));
+                const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
+                normalThumbnailBrowserState_.scrollRow = std::clamp(targetRow, 0, maxScroll);
+            } else {
+                normalThumbnailBrowserState_.scrollRow = 0;
+            }
+        }
         QueueMissingThumbnailDimensionsProbe();
         if (folderBrowse_.ThumbnailFilter().similarityEnabled) {
             normalThumbnailSimilarityGeneration_ = folderBrowse_.AdvanceSimilarityGeneration();
@@ -30724,6 +31526,7 @@ void RefreshUiFeedbackTicker() {
         ThumbnailFilterReset=3100, ThumbnailFilterTypeAll, ThumbnailFilterTypeJpg, ThumbnailFilterTypePng,
         ThumbnailFilterTypeWebp, ThumbnailFilterTypeGif, ThumbnailFilterTypeTiff,
         ThumbnailFilterTypePsd, ThumbnailFilterTypeRaw, ThumbnailFilterTypeHdr, ThumbnailFilterTypeVec,
+        ThumbnailFilterTimeModeModified=3118, ThumbnailFilterTimeModeCreated=3119,
         ThumbnailFilterCreatedAny=3120, ThumbnailFilterCreated7, ThumbnailFilterCreated30, ThumbnailFilterCreated365,
         ThumbnailFilterModifiedAny=3130, ThumbnailFilterModified7, ThumbnailFilterModified30, ThumbnailFilterModified365,
         ThumbnailFilterSizeAny=3140, ThumbnailFilterSizeSmall, ThumbnailFilterSizeMedium, ThumbnailFilterSizeLarge,
@@ -30736,15 +31539,40 @@ void RefreshUiFeedbackTicker() {
 
     bool ApplyThumbnailFilterCommand(UINT command) {
         auto& filter = folderBrowse_.ThumbnailFilter();
+        if (command == ThumbnailFilterTimeModeModified || command == ThumbnailFilterTimeModeCreated) {
+            const bool nextCreated = (command == ThumbnailFilterTimeModeCreated);
+            if (thumbnailFilterTimeUseCreated_ != nextCreated) {
+                thumbnailFilterTimeUseCreated_ = nextCreated;
+                if (nextCreated && filter.modifiedWithinDays > 0 && filter.createdWithinDays == 0) {
+                    filter.createdWithinDays = filter.modifiedWithinDays;
+                    filter.modifiedWithinDays = 0;
+                    ApplyThumbnailFilterMutation();
+                } else if (!nextCreated && filter.createdWithinDays > 0 && filter.modifiedWithinDays == 0) {
+                    filter.modifiedWithinDays = filter.createdWithinDays;
+                    filter.createdWithinDays = 0;
+                    ApplyThumbnailFilterMutation();
+                } else {
+                    InvalidateImageViewport();
+                }
+            }
+            return true;
+        }
+        const bool wasActive = ThumbnailFilterCommandActive(command);
         bool changed = true;
         auto toggleTypeBit = [&](std::uint32_t bit) {
             filter.extension.clear();
             if ((filter.typeMask & bit) != 0u) filter.typeMask &= ~bit;
             else filter.typeMask |= bit;
+            thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType;
         };
         switch (command) {
-            case ThumbnailFilterReset: folderBrowse_.ClearThumbnailFilter(); break;
-            case ThumbnailFilterTypeAll: filter.typeMask = 0u; filter.extension.clear(); break;
+            case ThumbnailFilterReset:
+                folderBrowse_.ClearThumbnailFilter();
+                thumbnailCustomOwnedMask_ = 0u;
+                thumbnailCustomFilterExpression_.clear();
+                if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) SetWindowTextW(thumbnailCustomFilterEdit_, L"");
+                break;
+            case ThumbnailFilterTypeAll: filter.typeMask = 0u; filter.extension.clear(); thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType; break;
             case ThumbnailFilterTypeJpg: toggleTypeBit(fasticc::kThumbnailTypeMaskJpg); break;
             case ThumbnailFilterTypePng: toggleTypeBit(fasticc::kThumbnailTypeMaskPng); break;
             case ThumbnailFilterTypeWebp: toggleTypeBit(fasticc::kThumbnailTypeMaskWebp); break;
@@ -30754,42 +31582,64 @@ void RefreshUiFeedbackTicker() {
             case ThumbnailFilterTypeRaw: toggleTypeBit(fasticc::kThumbnailTypeMaskRaw); break;
             case ThumbnailFilterTypeHdr: toggleTypeBit(fasticc::kThumbnailTypeMaskHdr); break;
             case ThumbnailFilterTypeVec: toggleTypeBit(fasticc::kThumbnailTypeMaskVec); break;
-            case ThumbnailFilterCreatedAny: filter.createdWithinDays=0; break;
-            case ThumbnailFilterCreated7: filter.createdWithinDays=7; break;
-            case ThumbnailFilterCreated30: filter.createdWithinDays=30; break;
-            case ThumbnailFilterCreated365: filter.createdWithinDays=365; break;
-            case ThumbnailFilterModifiedAny: filter.modifiedWithinDays=0; break;
-            case ThumbnailFilterModified7: filter.modifiedWithinDays=7; break;
-            case ThumbnailFilterModified30: filter.modifiedWithinDays=30; break;
-            case ThumbnailFilterModified365: filter.modifiedWithinDays=365; break;
-            case ThumbnailFilterSizeAny: filter.minimumBytes=filter.maximumBytes=0u; break;
-            case ThumbnailFilterSizeSmall: filter.minimumBytes=0u; filter.maximumBytes=1024ull*1024ull-1u; break;
-            case ThumbnailFilterSizeMedium: filter.minimumBytes=1024ull*1024ull; filter.maximumBytes=10ull*1024ull*1024ull; break;
-            case ThumbnailFilterSizeLarge: filter.minimumBytes=10ull*1024ull*1024ull+1u; filter.maximumBytes=0u; break;
-            case ThumbnailFilterWidthAny: filter.minimumWidth=filter.maximumWidth=0u; break;
-            case ThumbnailFilterWidth1920: filter.minimumWidth=1920u; filter.maximumWidth=0u; break;
-            case ThumbnailFilterWidth3840: filter.minimumWidth=3840u; filter.maximumWidth=0u; break;
-            case ThumbnailFilterHeightAny: filter.minimumHeight=filter.maximumHeight=0u; break;
-            case ThumbnailFilterHeight1080: filter.minimumHeight=1080u; filter.maximumHeight=0u; break;
-            case ThumbnailFilterHeight2160: filter.minimumHeight=2160u; filter.maximumHeight=0u; break;
-            case ThumbnailFilterPixelsAny: filter.minimumPixels=filter.maximumPixels=0u; break;
-            case ThumbnailFilterPixelsSmall: filter.minimumPixels=0u; filter.maximumPixels=1999999u; break;
-            case ThumbnailFilterPixelsMedium: filter.minimumPixels=2000000u; filter.maximumPixels=12000000u; break;
-            case ThumbnailFilterPixelsLarge: filter.minimumPixels=12000001u; filter.maximumPixels=0u; break;
-            case ThumbnailFilterOrientAny: filter.orientation=fasticc::ThumbnailOrientationFilter::Any; break;
-            case ThumbnailFilterOrientLandscape: filter.orientation=fasticc::ThumbnailOrientationFilter::Landscape; break;
-            case ThumbnailFilterOrientPortrait: filter.orientation=fasticc::ThumbnailOrientationFilter::Portrait; break;
-            case ThumbnailFilterOrientSquare: filter.orientation=fasticc::ThumbnailOrientationFilter::Square; break;
-            case ThumbnailFilterRatioAny: filter.aspectClass=0; break;
-            case ThumbnailFilterRatio11: filter.aspectClass=1; break;
-            case ThumbnailFilterRatio43: filter.aspectClass=2; break;
-            case ThumbnailFilterRatio32: filter.aspectClass=3; break;
-            case ThumbnailFilterRatio169: filter.aspectClass=4; break;
+            case ThumbnailFilterCreatedAny: filter.createdWithinDays=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
+            case ThumbnailFilterCreated7: filter.createdWithinDays = wasActive ? 0 : 7; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
+            case ThumbnailFilterCreated30: filter.createdWithinDays = wasActive ? 0 : 30; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
+            case ThumbnailFilterCreated365: filter.createdWithinDays = wasActive ? 0 : 365; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
+            case ThumbnailFilterModifiedAny: filter.modifiedWithinDays=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
+            case ThumbnailFilterModified7: filter.modifiedWithinDays = wasActive ? 0 : 7; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
+            case ThumbnailFilterModified30: filter.modifiedWithinDays = wasActive ? 0 : 30; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
+            case ThumbnailFilterModified365: filter.modifiedWithinDays = wasActive ? 0 : 365; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
+            case ThumbnailFilterSizeAny: filter.minimumBytes=filter.maximumBytes=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes; break;
+            case ThumbnailFilterSizeSmall:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes=0u; filter.maximumBytes=1024ull*1024ull-1u; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterSizeMedium:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes=1024ull*1024ull; filter.maximumBytes=10ull*1024ull*1024ull; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterSizeLarge:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes=10ull*1024ull*1024ull+1u; filter.maximumBytes=0u; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterWidthAny: filter.minimumWidth=filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterWidth1920: filter.minimumWidth = wasActive ? 0u : 1920u; filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterWidth3840: filter.minimumWidth = wasActive ? 0u : 3840u; filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterHeightAny: filter.minimumHeight=filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterHeight1080: filter.minimumHeight = wasActive ? 0u : 1080u; filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterHeight2160: filter.minimumHeight = wasActive ? 0u : 2160u; filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterPixelsAny: filter.minimumPixels=filter.maximumPixels=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels; break;
+            case ThumbnailFilterPixelsSmall:
+                if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
+                else { filter.minimumPixels=0u; filter.maximumPixels=1999999u; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                break;
+            case ThumbnailFilterPixelsMedium:
+                if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
+                else { filter.minimumPixels=2000000u; filter.maximumPixels=12000000u; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                break;
+            case ThumbnailFilterPixelsLarge:
+                if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
+                else { filter.minimumPixels=12000001u; filter.maximumPixels=0u; }
+                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                break;
+            case ThumbnailFilterOrientAny: filter.orientation=fasticc::ThumbnailOrientationFilter::Any; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientLandscape: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Landscape; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientPortrait: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Portrait; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientSquare: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Square; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterRatioAny: filter.aspectClass=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio11: filter.aspectClass = wasActive ? 0 : 1; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio43: filter.aspectClass = wasActive ? 0 : 2; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio32: filter.aspectClass = wasActive ? 0 : 3; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio169: filter.aspectClass = wasActive ? 0 : 4; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
             default: changed=false; break;
         }
         if (changed) {
-            thumbnailCustomFilterExpression_.clear();
-            if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) SetWindowTextW(thumbnailCustomFilterEdit_, L"");
             ApplyThumbnailFilterMutation();
         }
         return changed;
@@ -31451,10 +32301,61 @@ void RefreshUiFeedbackTicker() {
     }
 
     void UpdateThumbnailChromePointer(int x, int y) {
-        const bool changed = !thumbnailChromePointerValid_ || thumbnailChromePointer_.x != x || thumbnailChromePointer_.y != y;
+        const bool moved = !thumbnailChromePointerValid_ || thumbnailChromePointer_.x != x || thumbnailChromePointer_.y != y;
         thumbnailChromePointer_ = POINT{x, y};
         thumbnailChromePointerValid_ = true;
-        if (changed) InvalidateImageViewport();
+        if (!ViewportThumbnailBrowserActive()) {
+            thumbnailScrollbarHovered_ = false;
+            thumbnailChromePointerInInteractive_ = false;
+            return;
+        }
+        bool overInteractive = false;
+        bool scrollbarHovered = false;
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        if (workspaceMode_ == WorkspaceMode::Normal && normalThumbnailBrowserState_.visible) {
+            const auto chrome = BuildNormalThumbnailBrowserChromeLayout();
+            overInteractive = IsPointInsideRect(chrome.topBar, fx, fy) ||
+                (ThumbnailSidebarVisibilityProgress() > 0.1f && IsPointInsideRect(chrome.sidebar, fx, fy)) ||
+                IsPointInsideRect(chrome.sidebarToggle, fx, fy) ||
+                ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                 IsPointInsideRect(chrome.popupPanel, fx, fy));
+            const std::size_t totalItems = NormalThumbnailBrowserDisplayItemCount();
+            if (!overInteractive && totalItems == 0u && ThumbnailEmptyFilterOrSearchActive() &&
+                IsPointInsideRect(ThumbnailEmptyStateClearButtonRect(chrome.grid), fx, fy)) {
+                overInteractive = true;
+            }
+            const auto layout = BuildNormalThumbnailBrowserLayout(chrome.grid, totalItems);
+            scrollbarHovered = !ThumbnailPointerInsideExpandedPopup() &&
+                ThumbnailGridScrollbarHitTest(chrome.grid, layout, x, y);
+            overInteractive = overInteractive || scrollbarHovered;
+        } else if (workspaceMode_ == WorkspaceMode::Compare) {
+            const int pane = ComparePaneAtPoint(x, y);
+            if (pane >= 0 && ComparePaneShowsThumbnailBrowser(pane)) {
+                const auto chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
+                overInteractive = IsPointInsideRect(chrome.topBar, fx, fy) ||
+                    (ThumbnailSidebarVisibilityProgress() > 0.1f && IsPointInsideRect(chrome.sidebar, fx, fy)) ||
+                    IsPointInsideRect(chrome.sidebarToggle, fx, fy) ||
+                    ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                     thumbnailChromeActiveComparePane_ == pane &&
+                     IsPointInsideRect(chrome.popupPanel, fx, fy));
+                const std::size_t totalItems = ThumbnailBrowserChildFolders().size() + CompareEmptyPickerCandidateIndices(pane).size();
+                if (!overInteractive && totalItems == 0u && ThumbnailEmptyFilterOrSearchActive() &&
+                    IsPointInsideRect(ThumbnailEmptyStateClearButtonRect(chrome.grid), fx, fy)) {
+                    overInteractive = true;
+                }
+                const auto layout = BuildCompareEmptyPickerLayout(pane, chrome.grid, totalItems);
+                scrollbarHovered = !ThumbnailPointerInsideExpandedPopup() &&
+                    ThumbnailGridScrollbarHitTest(chrome.grid, layout, x, y);
+                overInteractive = overInteractive || scrollbarHovered;
+            }
+        }
+        const bool wasInteractive = thumbnailChromePointerInInteractive_;
+        const bool wasScrollbarHovered = thumbnailScrollbarHovered_;
+        thumbnailChromePointerInInteractive_ = overInteractive;
+        thumbnailScrollbarHovered_ = scrollbarHovered;
+        if (scrollbarHovered != wasScrollbarHovered || (moved && (overInteractive || wasInteractive))) {
+            InvalidateImageViewport();
+        }
     }
 
     void DrawThumbnailText(const std::wstring& text,const D2D1_RECT_F& rect,ID2D1Brush* brush,
@@ -31724,23 +32625,32 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawThumbnailDropdownButton(const D2D1_RECT_F& rect, const std::wstring& label,
-                                     int iconKind, bool active, bool expanded, float radius, float opacity) {
+                                     int iconKind, bool active, bool expanded, float radius, float opacity,
+                                     bool enabled = true) {
         if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
-        const bool hovered = ThumbnailChromeHovered(rect);
-        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush((active || expanded)
-            ? D2D1::ColorF(0.965f, 0.90f, 0.82f, 0.98f * opacity)
-            : (hovered
-                ? D2D1::ColorF(0.91f, 0.92f, 0.93f, 0.94f * opacity)
-                : D2D1::ColorF(0.935f, 0.935f, 0.935f, 0.94f * opacity)));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush((active || expanded)
-            ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.44f * opacity)
-            : D2D1::ColorF(0.45f, 0.45f, 0.45f, (hovered ? 0.26f : 0.18f) * opacity));
-        ID2D1SolidColorBrush* fg = GetCachedSolidColorBrush((active || expanded)
-            ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.98f * opacity)
-            : D2D1::ColorF(0.17f, 0.17f, 0.17f, 0.95f * opacity));
-        ID2D1SolidColorBrush* chevronBrush = GetCachedSolidColorBrush((active || expanded)
-            ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.92f * opacity)
-            : D2D1::ColorF(0.36f, 0.36f, 0.36f, 0.82f * opacity));
+        const bool hovered = enabled && ThumbnailChromeHovered(rect);
+        ID2D1SolidColorBrush* fill = GetCachedSolidColorBrush(!enabled
+            ? D2D1::ColorF(0.935f, 0.935f, 0.935f, 0.72f * opacity)
+            : ((active || expanded)
+                ? D2D1::ColorF(0.965f, 0.90f, 0.82f, 0.98f * opacity)
+                : (hovered
+                    ? D2D1::ColorF(0.91f, 0.92f, 0.93f, 0.94f * opacity)
+                    : D2D1::ColorF(0.935f, 0.935f, 0.935f, 0.94f * opacity))));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(!enabled
+            ? D2D1::ColorF(0.45f, 0.45f, 0.45f, 0.12f * opacity)
+            : ((active || expanded)
+                ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.44f * opacity)
+                : D2D1::ColorF(0.45f, 0.45f, 0.45f, (hovered ? 0.26f : 0.18f) * opacity)));
+        ID2D1SolidColorBrush* fg = GetCachedSolidColorBrush(!enabled
+            ? D2D1::ColorF(0.42f, 0.42f, 0.42f, 0.58f * opacity)
+            : ((active || expanded)
+                ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.98f * opacity)
+                : D2D1::ColorF(0.17f, 0.17f, 0.17f, 0.95f * opacity)));
+        ID2D1SolidColorBrush* chevronBrush = GetCachedSolidColorBrush(!enabled
+            ? D2D1::ColorF(0.42f, 0.42f, 0.42f, 0.50f * opacity)
+            : ((active || expanded)
+                ? D2D1::ColorF(0.75f, 0.47f, 0.20f, 0.92f * opacity)
+                : D2D1::ColorF(0.36f, 0.36f, 0.36f, 0.82f * opacity)));
         if (fill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), fill);
         if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), border, UiF(1.0f));
 
@@ -32013,12 +32923,22 @@ void RefreshUiFeedbackTicker() {
 
     void DrawThumbnailFilterPanel(const NormalThumbnailBrowserChromeLayout& chrome, float progress) {
         if (!normalThumbnailFilterExpanded_ || chrome.popupPanel.right <= chrome.popupPanel.left) return;
+        const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
+            ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
+            : UiF(46.0f);
+        const auto popup = BuildThumbnailFilterPopupLayout(
+            chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
+            chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
         ID2D1SolidColorBrush* shadowOuter=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
         ID2D1SolidColorBrush* shadowInner=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
         ID2D1SolidColorBrush* bg=GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
+        ID2D1SolidColorBrush* chipBg=GetCachedSolidColorBrush(D2D1::ColorF(0.952f,0.956f,0.962f,0.96f*progress));
+        ID2D1SolidColorBrush* chipBorder=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.48f,0.52f,0.18f*progress));
         ID2D1SolidColorBrush* border=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
+        ID2D1SolidColorBrush* hairline=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.16f*progress));
         ID2D1SolidColorBrush* text=GetCachedSolidColorBrush(D2D1::ColorF(0.20f,0.20f,0.20f,0.94f*progress));
         ID2D1SolidColorBrush* muted=GetCachedSolidColorBrush(D2D1::ColorF(0.38f,0.38f,0.38f,0.78f*progress));
+        ID2D1SolidColorBrush* dimText=GetCachedSolidColorBrush(D2D1::ColorF(0.48f,0.48f,0.48f,0.46f*progress));
         ID2D1SolidColorBrush* active=GetCachedSolidColorBrush(D2D1::ColorF(0.965f,0.90f,0.82f,0.98f*progress));
         ID2D1SolidColorBrush* accent=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
         ID2D1SolidColorBrush* accentBorder=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.42f*progress));
@@ -32031,47 +32951,87 @@ void RefreshUiFeedbackTicker() {
             chrome.popupPanel.right+UiF(0.5f),chrome.popupPanel.bottom+UiF(3.0f)),UiF(10.5f),UiF(10.5f)),shadowInner);
         if(bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),bg);
         if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),border,UiF(1));
-        float y=chrome.popupPanel.top+UiF(11.0f);
-        const auto drawRow=[&](const wchar_t* heading,std::initializer_list<std::pair<UINT,const wchar_t*>> items){
-            const float labelW=UiF(82.0f), rowH=UiF(28.0f), gap=UiF(6.0f);
-            if (heading && *heading) {
-                DrawThumbnailText(heading,D2D1::RectF(chrome.popupPanel.left+UiF(14),y,chrome.popupPanel.left+labelW,y+rowH),muted);
-            }
-            const float left=chrome.popupPanel.left+labelW+UiF(8), right=chrome.popupPanel.right-UiF(14);
-            const float chipW=(right-left-gap*static_cast<float>(items.size()-1))/std::max<std::size_t>(1u,items.size());
-            float x=left;
-            for(const auto& item:items){
-                const D2D1_RECT_F r=D2D1::RectF(x,y,x+chipW,y+rowH);
-                const bool chipActive=ThumbnailFilterCommandActive(item.first);
-                if(chipActive && active) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r,UiF(7),UiF(7)),active);
-                    if(accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r,UiF(7),UiF(7)),accentBorder,UiF(1));
+
+        if (popup.scrollArea.bottom > popup.scrollArea.top) {
+            renderTarget_->PushAxisAlignedClip(popup.scrollArea, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            for (const auto& h : popup.headings) {
+                if (h.rect.bottom >= popup.scrollArea.top && h.rect.top <= popup.scrollArea.bottom) {
+                    DrawThumbnailText(h.label, h.rect, muted);
                 }
-                else if(ThumbnailPopupHovered(r) && hover) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r,UiF(7),UiF(7)),hover);
-                DrawThumbnailText(item.second,r,chipActive&&accent?accent:text,DWRITE_TEXT_ALIGNMENT_CENTER); x+=chipW+gap;
             }
-            y+=rowH+UiF(4.0f);
-        };
-        drawRow(L"类型",{{ThumbnailFilterTypeAll,L"全部"},{ThumbnailFilterTypeJpg,L"JPG"},{ThumbnailFilterTypePng,L"PNG"},{ThumbnailFilterTypeWebp,L"WEBP"},{ThumbnailFilterTypeGif,L"GIF"}});
-        drawRow(L"",{{ThumbnailFilterTypeTiff,L"TIFF"},{ThumbnailFilterTypePsd,L"PSD"},{ThumbnailFilterTypeRaw,L"RAW"},{ThumbnailFilterTypeHdr,L"HDR"},{ThumbnailFilterTypeVec,L"矢量"}});
-        drawRow(L"创建",{{ThumbnailFilterCreatedAny,L"不限"},{ThumbnailFilterCreated7,L"7天"},{ThumbnailFilterCreated30,L"30天"},{ThumbnailFilterCreated365,L"1年"}});
-        drawRow(L"修改",{{ThumbnailFilterModifiedAny,L"不限"},{ThumbnailFilterModified7,L"7天"},{ThumbnailFilterModified30,L"30天"},{ThumbnailFilterModified365,L"1年"}});
-        drawRow(L"大小",{{ThumbnailFilterSizeAny,L"不限"},{ThumbnailFilterSizeSmall,L"<1MB"},{ThumbnailFilterSizeMedium,L"1–10MB"},{ThumbnailFilterSizeLarge,L">10MB"}});
-        drawRow(L"宽度",{{ThumbnailFilterWidthAny,L"不限"},{ThumbnailFilterWidth1920,L"≥1920"},{ThumbnailFilterWidth3840,L"≥3840"}});
-        drawRow(L"高度",{{ThumbnailFilterHeightAny,L"不限"},{ThumbnailFilterHeight1080,L"≥1080"},{ThumbnailFilterHeight2160,L"≥2160"}});
-        drawRow(L"像素",{{ThumbnailFilterPixelsAny,L"不限"},{ThumbnailFilterPixelsSmall,L"<2MP"},{ThumbnailFilterPixelsMedium,L"2–12MP"},{ThumbnailFilterPixelsLarge,L">12MP"}});
-        drawRow(L"方向",{{ThumbnailFilterOrientAny,L"不限"},{ThumbnailFilterOrientLandscape,L"横向"},{ThumbnailFilterOrientPortrait,L"纵向"},{ThumbnailFilterOrientSquare,L"方形"}});
-        drawRow(L"比例",{{ThumbnailFilterRatioAny,L"不限"},{ThumbnailFilterRatio11,L"1:1"},{ThumbnailFilterRatio43,L"4:3"},{ThumbnailFilterRatio32,L"3:2"},{ThumbnailFilterRatio169,L"16:9"}});
+            const D2D1_RECT_F timeGroupBox = D2D1::RectF(
+                popup.timeModeModifiedRect.left, popup.timeModeModifiedRect.top,
+                popup.timeModeCreatedRect.right, popup.timeModeCreatedRect.bottom);
+            if (timeGroupBox.bottom >= popup.scrollArea.top && timeGroupBox.top <= popup.scrollArea.bottom) {
+                const bool useCreated = ThumbnailFilterTimeUsesCreated();
+                if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(timeGroupBox, UiF(6), UiF(6)), chipBg);
+                if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(timeGroupBox, UiF(6), UiF(6)), chipBorder, UiF(1));
+                const D2D1_RECT_F activeToggle = useCreated ? popup.timeModeCreatedRect : popup.timeModeModifiedRect;
+                const D2D1_RECT_F inactiveToggle = useCreated ? popup.timeModeModifiedRect : popup.timeModeCreatedRect;
+                if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(activeToggle.left + UiF(1.5f), activeToggle.top + UiF(1.5f),
+                        activeToggle.right - UiF(1.5f), activeToggle.bottom - UiF(1.5f)), UiF(5), UiF(5)), bg);
+                if (ThumbnailPopupHovered(inactiveToggle) && hover) {
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inactiveToggle, UiF(5), UiF(5)), hover);
+                }
+                DrawThumbnailText(L"修改", popup.timeModeModifiedRect, !useCreated ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawThumbnailText(L"创建", popup.timeModeCreatedRect, useCreated ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            for (const auto& slot : popup.chips) {
+                if (slot.rect.bottom < popup.scrollArea.top || slot.rect.top > popup.scrollArea.bottom) continue;
+                if (slot.dividerBefore && hairline) {
+                    renderTarget_->DrawLine(
+                        D2D1::Point2F(slot.dividerX, slot.dividerTop),
+                        D2D1::Point2F(slot.dividerX, slot.dividerBottom), hairline, UiF(1.0f));
+                }
+                const D2D1_RECT_F& r = slot.rect;
+                const bool chipActive = ThumbnailFilterCommandActive(slot.command);
+                const bool chipHover = ThumbnailPopupHovered(r);
+                if (chipActive && active) {
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), active);
+                    if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), accentBorder, UiF(1));
+                } else if (chipHover && hover) {
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), hover);
+                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBorder, UiF(1));
+                } else {
+                    if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBg);
+                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBorder, UiF(1));
+                }
+                ID2D1SolidColorBrush* chipTextBrush = (chipActive && accent) ? accent : (slot.available || chipHover ? text : dimText);
+                DrawThumbnailText(slot.label, r, chipTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            if (popup.maxScroll > 0.5f && border) {
+                const float trackH = popup.scrollArea.bottom - popup.scrollArea.top - UiF(8.0f);
+                const float thumbH = std::max(UiF(18.0f), trackH * (trackH / std::max(1.0f, popup.contentHeight)));
+                const float ratio = popup.scrollOffset / std::max(1.0f, popup.maxScroll);
+                const float thumbY = popup.scrollArea.top + UiF(4.0f) + (trackH - thumbH) * ratio;
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(chrome.popupPanel.right - UiF(6.0f), thumbY,
+                        chrome.popupPanel.right - UiF(3.0f), thumbY + thumbH),
+                    UiF(1.5f), UiF(1.5f)), border);
+            }
+            renderTarget_->PopAxisAlignedClip();
+        }
+
         if (chrome.customFilterField.right > chrome.customFilterField.left) {
+            if (hairline) {
+                const float divY = popup.scrollArea.bottom + UiF(1.0f);
+                renderTarget_->DrawLine(
+                    D2D1::Point2F(chrome.popupPanel.left + UiF(10.0f), divY),
+                    D2D1::Point2F(chrome.popupPanel.right - UiF(10.0f), divY), hairline, UiF(1.0f));
+            }
             DrawThumbnailText(L"自定义",D2D1::RectF(chrome.popupPanel.left+UiF(14),chrome.customFilterField.top,
-                chrome.popupPanel.left+UiF(82),chrome.customFilterField.bottom),muted);
+                chrome.customFilterField.left - UiF(6.0f),chrome.customFilterField.bottom),muted);
             if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterField,UiF(6),UiF(6)),border,UiF(1));
+            const bool hasActive = ThumbnailActiveFilterCount() > 0 || !thumbnailCustomFilterExpression_.empty();
             if (chrome.customFilterResetButton.right > chrome.customFilterResetButton.left) {
-                const bool hasActive = ThumbnailActiveFilterCount() > 0 || !thumbnailCustomFilterExpression_.empty();
-                if (hover && ThumbnailPopupHovered(chrome.customFilterResetButton))
+                if (hasActive && hover && ThumbnailPopupHovered(chrome.customFilterResetButton))
                     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),hover);
-                if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),border,UiF(1));
-                DrawThumbnailText(L"重置",chrome.customFilterResetButton,hasActive?text:muted,DWRITE_TEXT_ALIGNMENT_CENTER);
+                else if (!hasActive && chipBg)
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),chipBg);
+                if (hasActive && border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),border,UiF(1));
+                else if (hairline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),hairline,UiF(1));
+                DrawThumbnailText(L"清空",chrome.customFilterResetButton,hasActive?text:dimText,DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             if (hover && ThumbnailPopupHovered(chrome.customFilterApplyButton))
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterApplyButton,UiF(6),UiF(6)),hover);
@@ -32079,7 +33039,7 @@ void RefreshUiFeedbackTicker() {
             if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterApplyButton,UiF(6),UiF(6)),accentBorder,UiF(1));
             DrawThumbnailText(L"应用",chrome.customFilterApplyButton,accent?accent:text,DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-        SafeRelease(hover); SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(active); SafeRelease(muted); SafeRelease(text); SafeRelease(border); SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
+        SafeRelease(hover); SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(active); SafeRelease(dimText); SafeRelease(muted); SafeRelease(text); SafeRelease(hairline); SafeRelease(border); SafeRelease(chipBorder); SafeRelease(chipBg); SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
     }
 
     bool HandleThumbnailFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome,int x,int y) {
@@ -32098,26 +33058,30 @@ void RefreshUiFeedbackTicker() {
             if (thumbnailCustomFilterEdit_) SetFocus(thumbnailCustomFilterEdit_);
             return true;
         }
-        float rowY=chrome.popupPanel.top+UiF(11.0f);
-        const auto hitRow=[&](std::initializer_list<std::pair<UINT,const wchar_t*>> items)->UINT{
-            const float labelW=UiF(82.0f), rowH=UiF(28.0f), gap=UiF(6.0f);
-            const float left=chrome.popupPanel.left+labelW+UiF(8), right=chrome.popupPanel.right-UiF(14);
-            const float chipW=(right-left-gap*static_cast<float>(items.size()-1))/std::max<std::size_t>(1u,items.size());
-            float cx=left; UINT hit=0;
-            for(const auto& item:items){ const D2D1_RECT_F r=D2D1::RectF(cx,rowY,cx+chipW,rowY+rowH); if(IsPointInsideRect(r,static_cast<float>(x),static_cast<float>(y))) hit=item.first; cx+=chipW+gap; }
-            rowY+=rowH+UiF(4.0f); return hit;
-        };
-        UINT command=0;
-        if(!(command=hitRow({{ThumbnailFilterTypeAll,L""},{ThumbnailFilterTypeJpg,L""},{ThumbnailFilterTypePng,L""},{ThumbnailFilterTypeWebp,L""},{ThumbnailFilterTypeGif,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterTypeTiff,L""},{ThumbnailFilterTypePsd,L""},{ThumbnailFilterTypeRaw,L""},{ThumbnailFilterTypeHdr,L""},{ThumbnailFilterTypeVec,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterCreatedAny,L""},{ThumbnailFilterCreated7,L""},{ThumbnailFilterCreated30,L""},{ThumbnailFilterCreated365,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterModifiedAny,L""},{ThumbnailFilterModified7,L""},{ThumbnailFilterModified30,L""},{ThumbnailFilterModified365,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterSizeAny,L""},{ThumbnailFilterSizeSmall,L""},{ThumbnailFilterSizeMedium,L""},{ThumbnailFilterSizeLarge,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterWidthAny,L""},{ThumbnailFilterWidth1920,L""},{ThumbnailFilterWidth3840,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterHeightAny,L""},{ThumbnailFilterHeight1080,L""},{ThumbnailFilterHeight2160,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterPixelsAny,L""},{ThumbnailFilterPixelsSmall,L""},{ThumbnailFilterPixelsMedium,L""},{ThumbnailFilterPixelsLarge,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterOrientAny,L""},{ThumbnailFilterOrientLandscape,L""},{ThumbnailFilterOrientPortrait,L""},{ThumbnailFilterOrientSquare,L""}})) &&
-           !(command=hitRow({{ThumbnailFilterRatioAny,L""},{ThumbnailFilterRatio11,L""},{ThumbnailFilterRatio43,L""},{ThumbnailFilterRatio32,L""},{ThumbnailFilterRatio169,L""}}))) {}
+        const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
+            ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
+            : UiF(46.0f);
+        const auto popup = BuildThumbnailFilterPopupLayout(
+            chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
+            chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+        const float fx = static_cast<float>(x);
+        const float fy = static_cast<float>(y);
+        if (!IsPointInsideRect(popup.scrollArea, fx, fy)) return true;
+        if (IsPointInsideRect(popup.timeModeModifiedRect, fx, fy)) {
+            ApplyThumbnailFilterCommand(ThumbnailFilterTimeModeModified);
+            return true;
+        }
+        if (IsPointInsideRect(popup.timeModeCreatedRect, fx, fy)) {
+            ApplyThumbnailFilterCommand(ThumbnailFilterTimeModeCreated);
+            return true;
+        }
+        UINT command = 0;
+        for (const auto& slot : popup.chips) {
+            if (IsPointInsideRect(slot.rect, fx, fy)) {
+                command = slot.command;
+                break;
+            }
+        }
         if(command) ApplyThumbnailFilterCommand(command);
         return true;
     }
@@ -32156,7 +33120,7 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetThumbnailSort(mode);
         settings_.thumbnailSortMode=static_cast<int>(folderBrowse_.ThumbnailSort());
         QueueSettingsSave();
-        ApplyThumbnailFilterMutation();
+        ApplyThumbnailFilterMutationImpl(true);
     }
 
 
@@ -32189,9 +33153,16 @@ void RefreshUiFeedbackTicker() {
         if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),border,UiF(1));
         const auto state=ThumbnailSortVisualState();
         const float pad=UiF(9), rowH=UiF(26);
+        const D2D1_RECT_F clipRect = D2D1::RectF(chrome.popupPanel.left + UiF(2), chrome.popupPanel.top + UiF(4),
+            chrome.popupPanel.right - UiF(2), std::max(chrome.popupPanel.top + UiF(4), chrome.popupPanel.bottom - UiF(4)));
+        const float contentH = static_cast<float>(kThumbnailSortVisualChoices.size()) * rowH + pad * 2.0f;
+        const float maxScroll = std::max(0.0f, contentH - (chrome.popupPanel.bottom - chrome.popupPanel.top));
+        const float scroll = std::clamp(thumbnailSortPopupScrollOffset_, 0.0f, maxScroll);
+        renderTarget_->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for(std::size_t i=0;i<kThumbnailSortVisualChoices.size();++i){
-            const float top=chrome.popupPanel.top+pad+static_cast<float>(i)*rowH;
+            const float top=chrome.popupPanel.top+pad+static_cast<float>(i)*rowH - scroll;
             const D2D1_RECT_F row=D2D1::RectF(chrome.popupPanel.left+pad,top,chrome.popupPanel.right-pad,top+rowH-UiF(1));
+            if (row.bottom < clipRect.top || row.top > clipRect.bottom) continue;
             if(state.first==static_cast<int>(i) && active) {
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row,UiF(5),UiF(5)),active);
                 if(accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row,UiF(5),UiF(5)),accentBorder,UiF(1));
@@ -32200,22 +33171,29 @@ void RefreshUiFeedbackTicker() {
             DrawThumbnailText(kThumbnailSortVisualChoices[i].label,D2D1::RectF(row.left+UiF(8),row.top,row.right-UiF(6),row.bottom),
                 state.first==static_cast<int>(i)&&accent?accent:text);
         }
+        renderTarget_->PopAxisAlignedClip();
         SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(hover); SafeRelease(active); SafeRelease(text); SafeRelease(border); SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
     }
 
     bool HandleThumbnailSortPanelClick(const NormalThumbnailBrowserChromeLayout& chrome,int x,int y) {
         if(!normalThumbnailSortExpanded_ || !IsPointInsideRect(chrome.popupPanel,static_cast<float>(x),static_cast<float>(y))) return false;
         const float pad=UiF(9), rowH=UiF(26);
+        const float contentH = static_cast<float>(kThumbnailSortVisualChoices.size()) * rowH + pad * 2.0f;
+        const float maxScroll = std::max(0.0f, contentH - (chrome.popupPanel.bottom - chrome.popupPanel.top));
+        const float scroll = std::clamp(thumbnailSortPopupScrollOffset_, 0.0f, maxScroll);
         const auto currentState = ThumbnailSortVisualState();
         const bool descending = ThumbnailSortDirectionDescending();
         for(std::size_t i=0;i<kThumbnailSortVisualChoices.size();++i){
-            const float top=chrome.popupPanel.top+pad+static_cast<float>(i)*rowH;
+            const float top=chrome.popupPanel.top+pad+static_cast<float>(i)*rowH - scroll;
             const D2D1_RECT_F row=D2D1::RectF(chrome.popupPanel.left+pad,top,chrome.popupPanel.right-pad,top+rowH-UiF(1));
             if(!IsPointInsideRect(row,static_cast<float>(x),static_cast<float>(y))) continue;
             const auto& choice=kThumbnailSortVisualChoices[i];
             const bool nextDescending = (currentState.first == static_cast<int>(i) && choice.supportsDirection)
-                ? !descending : descending;
+                ? !descending
+                : (currentState.first == 0 && choice.supportsDirection &&
+                   i != 1u && i != 9u ? true : descending);
             normalThumbnailSortExpanded_ = false;
+            thumbnailSortPopupScrollOffset_ = 0.0f;
             SetThumbnailSortModeAndRefresh(choice.supportsDirection && nextDescending ? choice.descending : choice.ascending);
             return true;
         }
@@ -32283,11 +33261,12 @@ void RefreshUiFeedbackTicker() {
             DrawThumbnailText(chrome.filterResetLabel.empty() ? L"重置" : chrome.filterResetLabel,
                 chrome.filterResetButton, text, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
+        const bool similarityOn=folderBrowse_.ThumbnailFilter().similarityEnabled;
         DrawThumbnailDropdownButton(chrome.sortButton,
             chrome.sortLabel.empty() ? ThumbnailSortLabel() : chrome.sortLabel,
-            1, folderBrowse_.ThumbnailSort() != fasticc::ThumbnailSortMode::Explorer,
-            normalThumbnailSortExpanded_, UiF(7.0f), progress);
-        const bool sortDirectionEnabled=ThumbnailSortSupportsDirection();
+            1, !similarityOn && folderBrowse_.ThumbnailSort() != fasticc::ThumbnailSortMode::Explorer,
+            normalThumbnailSortExpanded_, UiF(7.0f), progress, !similarityOn);
+        const bool sortDirectionEnabled=!similarityOn && ThumbnailSortSupportsDirection();
         const bool sortDescending=ThumbnailSortDirectionDescending();
         DrawThumbnailSortDirectionGroup(chrome.sortAscendingButton, chrome.sortDescendingButton,
             sortDirectionEnabled, sortDescending, UiF(7.0f), progress);
@@ -32318,7 +33297,6 @@ void RefreshUiFeedbackTicker() {
         DrawThumbnailText(chrome.similarityLabel.empty() ? L"相似度匹配" : chrome.similarityLabel,
             D2D1::RectF(chrome.similarityButton.left+UiF(8),chrome.similarityButton.top,
             chrome.similarityButton.right-UiF(44),chrome.similarityButton.bottom),text,DWRITE_TEXT_ALIGNMENT_LEADING);
-        const bool similarityOn=folderBrowse_.ThumbnailFilter().similarityEnabled;
         const D2D1_RECT_F switchTrack=D2D1::RectF(chrome.similarityButton.right-UiF(39),chrome.similarityButton.top+UiF(6),
             chrome.similarityButton.right-UiF(7),chrome.similarityButton.bottom-UiF(6));
         ID2D1SolidColorBrush* switchBg=GetCachedSolidColorBrush(similarityOn?D2D1::ColorF(0.78f,0.52f,0.27f,0.95f*progress):D2D1::ColorF(0.68f,0.68f,0.68f,0.55f*progress));
@@ -32438,6 +33416,7 @@ void RefreshUiFeedbackTicker() {
         ++normalThumbnailCandidateRevision_;
         normalThumbnailBrowserCandidateIndices_.clear();
         normalThumbnailBrowserCandidateCacheDirty_ = true;
+        compareEmptyPickerCandidateCacheDirty_.fill(true);
     }
 
     const std::vector<std::wstring>& NormalThumbnailBrowserSourceFiles() const noexcept {
@@ -33374,7 +34353,9 @@ void RefreshUiFeedbackTicker() {
         const std::size_t totalItems = folders.size() + candidates.size();
         CompareEmptyPickerLayout layout = BuildNormalThumbnailBrowserLayout(side, totalItems);
         ID2D1SolidColorBrush* tile = GetCachedSolidColorBrush(D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.96f * progress));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.48f, 0.48f, 0.48f, 0.50f * progress));
+        ID2D1SolidColorBrush* placeholderFill = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.90f * progress));
+        ID2D1SolidColorBrush* hoverShadow = GetCachedSolidColorBrush(D2D1::ColorF(0.08f, 0.10f, 0.14f, 0.10f * progress));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.78f, 0.78f, 0.78f, 0.55f * progress));
         ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f * progress));
         ID2D1SolidColorBrush* currentOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.45f, 0.72f, 0.95f, 0.96f * progress));
         ID2D1SolidColorBrush* hoverOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.40f,0.43f,0.47f,0.62f*progress));
@@ -33384,10 +34365,10 @@ void RefreshUiFeedbackTicker() {
             D2D1_RECT_F cell = CompareEmptyPickerCellRect(layout, visible);
             const bool hovered = !normalThumbnailBrowserState_.closing &&
                 normalThumbnailBrowserState_.hoverItem && *normalThumbnailBrowserState_.hoverItem == item;
-            if (hovered) {
-                const float lift = UiF(2.0f);
-                cell = D2D1::RectF(cell.left - lift, cell.top - lift,
-                    cell.right + lift, cell.bottom + lift);
+            if (hovered && hoverShadow) {
+                const D2D1_RECT_F shadowRect = D2D1::RectF(
+                    cell.left, cell.top + UiF(1.0f), cell.right, cell.bottom + UiF(3.0f));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(shadowRect, UiF(9.0f), UiF(9.0f)), hoverShadow);
             }
             if (tile) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), tile);
             if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), border, UiF(1.0f));
@@ -33401,6 +34382,9 @@ void RefreshUiFeedbackTicker() {
                 std::wstring folderName = std::filesystem::path(folders[item]).filename().wstring();
                 if (folderName.empty()) folderName = folders[item];
                 DrawThumbnailCardLabel(cell, folderName, browserTextBrush);
+                if (normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ == item && currentOutline) {
+                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), currentOutline, UiF(2.2f));
+                }
                 continue;
             }
             const std::size_t ordinal = item - folders.size();
@@ -33422,6 +34406,8 @@ void RefreshUiFeedbackTicker() {
                     progress, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if (ThumbnailPrefetchFailedForCurrentEpoch(path)) {
                 DrawThumbnailLoadFailurePlaceholder(imageRect, progress);
+            } else if (placeholderFill) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(imageRect, UiF(5.0f), UiF(5.0f)), placeholderFill);
             }
             DrawThumbnailCellFormatBadge(imageRect, path, progress);
             DrawThumbnailCardLabel(cell, ThumbnailFilename(path), browserTextBrush);
@@ -33429,15 +34415,28 @@ void RefreshUiFeedbackTicker() {
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), accent, UiF(3.0f));
             } else if (SamePath(path, CurrentSourcePath()) && currentOutline) {
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), currentOutline, UiF(2.0f));
+            } else if (normalThumbnailFocusedItem_ && *normalThumbnailFocusedItem_ == item && currentOutline) {
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(8.0f), UiF(8.0f)), currentOutline, UiF(2.0f));
             }
         }
         if (totalItems == 0u && ThumbnailDirectoryLoading()) {
             DrawThumbnailText(L"正在读取文件夹…", side, browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
         } else if (ThumbnailSearchNoResultsReady(totalItems)) {
-            DrawThumbnailText(L"当前搜索条件无匹配结果", side, browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailText(L"当前搜索条件无匹配结果",
+                D2D1::RectF(side.left, side.top, side.right, std::max(side.top + UiF(24.0f), side.bottom - UiF(36.0f))),
+                browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailEmptyStateClearButton(side, progress);
+        } else if (totalItems == 0u && ThumbnailEmptyFilterOrSearchActive()) {
+            DrawThumbnailText(L"当前筛选条件无匹配结果",
+                D2D1::RectF(side.left, side.top, side.right, std::max(side.top + UiF(24.0f), side.bottom - UiF(36.0f))),
+                browserTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailEmptyStateClearButton(side, progress);
         }
         DrawThumbnailRecursiveSearchStatus(side, progress);
-        DrawThumbnailGridScrollbar(side, layout, normalThumbnailBrowserState_.scrollRow, progress);
+        DrawThumbnailDimensionProbeStatus(side, progress);
+        const bool normalScrollbarActive = (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::ThumbnailScrollbar &&
+            thumbnailScrollbarDragComparePane_ < 0) || thumbnailScrollbarHovered_;
+        DrawThumbnailGridScrollbar(side, layout, normalThumbnailBrowserState_.scrollRow, progress, normalScrollbarActive);
         if (normalThumbnailMarqueeActive_ && normalThumbnailMarqueeMoved_ && accent) {
             const RECT drag = NormalThumbnailMarqueeRect();
             const D2D1_RECT_F marquee = D2D1::RectF(static_cast<float>(drag.left), static_cast<float>(drag.top),
@@ -33447,7 +34446,7 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->DrawRectangle(marquee, accent, UiF(1.2f));
             SafeRelease(marqueeFill);
         }
-        SafeRelease(browserTextBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent); SafeRelease(border); SafeRelease(tile);
+        SafeRelease(browserTextBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent); SafeRelease(border); SafeRelease(hoverShadow); SafeRelease(placeholderFill); SafeRelease(tile);
         renderTarget_->SetTransform(previousTransform);
         renderTarget_->PopAxisAlignedClip();
         DrawNormalThumbnailBrowserChrome(progress);
@@ -33525,6 +34524,35 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    bool HandleThumbnailPopupWheel(const NormalThumbnailBrowserChromeLayout& chrome, short delta) {
+        const float step = (delta > 0 ? -1.0f : 1.0f) * UiF(32.0f);
+        if (normalThumbnailFilterExpanded_) {
+            const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
+                ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
+                : UiF(46.0f);
+            const auto popup = BuildThumbnailFilterPopupLayout(
+                chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
+                chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+            const float next = std::clamp(popup.scrollOffset + step, 0.0f, popup.maxScroll);
+            if (std::fabs(next - thumbnailFilterPopupScrollOffset_) > 0.5f) {
+                thumbnailFilterPopupScrollOffset_ = next;
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        if (normalThumbnailSortExpanded_) {
+            const float contentH = static_cast<float>(kThumbnailSortVisualChoices.size()) * UiF(26.0f) + UiF(18.0f);
+            const float maxScroll = std::max(0.0f, contentH - (chrome.popupPanel.bottom - chrome.popupPanel.top));
+            const float next = std::clamp(thumbnailSortPopupScrollOffset_ + step, 0.0f, maxScroll);
+            if (std::fabs(next - thumbnailSortPopupScrollOffset_) > 0.5f) {
+                thumbnailSortPopupScrollOffset_ = next;
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool HandleNormalThumbnailBrowserWheel(int x, int y, short delta, bool ctrlDown = false) {
         if (!normalThumbnailBrowserState_.visible || workspaceMode_ != WorkspaceMode::Normal || delta == 0) return false;
         const auto chrome = BuildNormalThumbnailBrowserChromeLayout();
@@ -33533,7 +34561,7 @@ void RefreshUiFeedbackTicker() {
             IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
             // The popup owns pointer/wheel input while open. Never scroll or hover the
             // thumbnail grid through a visible menu surface.
-            return true;
+            return HandleThumbnailPopupWheel(chrome, delta);
         }
         if (ThumbnailSidebarVisibilityProgress() > 0.90f &&
             IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y))) {
@@ -33684,6 +34712,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (action == fasticc::ThumbnailChromeHitAction::CompareButton) {
             if (normalThumbnailSelection_.size() >= 2u) OpenNormalThumbnailSelectionInCompare();
+            else ShowToast(L"请选择至少 2 张图片进行对比", fasticc::UiToastKind::Status);
             return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::SizeLarge) {
@@ -33716,8 +34745,16 @@ void RefreshUiFeedbackTicker() {
         const std::size_t displayCount = folders.size() + candidates.size();
         {
             const D2D1_RECT_F side = NormalThumbnailBrowserGridRect();
+            if (displayCount == 0u && ThumbnailEmptyFilterOrSearchActive() &&
+                IsPointInsideRect(ThumbnailEmptyStateClearButtonRect(side), static_cast<float>(x), static_cast<float>(y))) {
+                ClearThumbnailEmptyStateFilters();
+                return true;
+            }
             const CompareEmptyPickerLayout layout = BuildNormalThumbnailBrowserLayout(side, displayCount);
             if (SetThumbnailGridScrollFromPoint(side, layout, x, y, normalThumbnailBrowserState_.scrollRow)) {
+                thumbnailScrollbarDragComparePane_ = -1;
+                thumbnailScrollbarHovered_ = true;
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailScrollbar);
                 normalThumbnailBrowserState_.prefetchPending = true;
                 QueueNormalThumbnailBrowserPrefetch();
                 InvalidateImageViewport();
@@ -33733,10 +34770,15 @@ void RefreshUiFeedbackTicker() {
         if (item < folders.size()) {
             // Explorer-like grid semantics: single click only targets the card;
             // folder navigation is owned by the existing double-click path.
+            normalThumbnailFocusedItem_ = item;
+            normalThumbnailSelection_.clear();
+            normalThumbnailSelectionAnchor_.reset();
             ClearThumbnailFilenameTooltip();
+            InvalidateImageViewport();
             return true;
         }
         ClearThumbnailFilenameTooltip();
+        normalThumbnailFocusedItem_ = item;
         const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         if (shift) ExtendNormalThumbnailSelection(item);
@@ -33817,7 +34859,17 @@ void RefreshUiFeedbackTicker() {
                 EnsureThumbnailSearchEdit();
                 LayoutThumbnailSearchEdit();
                 if (advancedPreviewHost_.AdvancedActive()) advancedPreviewHost_.HideSurface();
-                normalThumbnailBrowserState_.scrollRow = 0;
+                normalThumbnailFocusedItem_.reset();
+                const std::wstring committedDir = ThumbnailCommittedDirectory();
+                if (HasSavedThumbnailScrollRow(committedDir)) {
+                    const std::size_t totalItems = NormalThumbnailBrowserDisplayItemCount();
+                    const auto layout = BuildNormalThumbnailBrowserLayout(NormalThumbnailBrowserGridRect(), totalItems);
+                    const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
+                    normalThumbnailBrowserState_.scrollRow = std::clamp(RestoredThumbnailScrollRow(committedDir), 0, maxScroll);
+                } else {
+                    normalThumbnailBrowserState_.scrollRow = 0;
+                    RevealCurrentPathInNormalThumbnailBrowser();
+                }
                 normalThumbnailBrowserState_.prefetchPending = true;
                 normalThumbnailBrowserState_.selectedPath.clear();
                 normalThumbnailBrowserState_.hoverItem.reset();
@@ -34043,16 +35095,21 @@ void RefreshUiFeedbackTicker() {
         const bool ownsExpandedChrome = thumbnailChromeActiveComparePane_ == pane;
         if (normalThumbnailFilterExpanded_ && ownsExpandedChrome) {
             const float width = std::min(UiF(620.0f), std::max(UiF(430.0f), layout.canvas.right - layout.filterButton.left - UiF(6.0f)));
-            layout.popupPanel = D2D1::RectF(layout.filterButton.left, layout.topBar.bottom + UiF(5.0f),
-                std::min(layout.canvas.right - UiF(6.0f), layout.filterButton.left + width),
-                std::min(layout.canvas.bottom - UiF(8.0f), layout.topBar.bottom + UiF(396.0f)));
-            const float customTop = layout.popupPanel.bottom - UiF(46.0f);
-            layout.customFilterApplyButton = D2D1::RectF(layout.popupPanel.right-UiF(68.0f),customTop+UiF(7.0f),
-                layout.popupPanel.right-UiF(8.0f),customTop+UiF(36.0f));
-            layout.customFilterResetButton = D2D1::RectF(layout.customFilterApplyButton.left-UiF(64.0f),customTop+UiF(7.0f),
-                layout.customFilterApplyButton.left-UiF(6.0f),customTop+UiF(36.0f));
-            layout.customFilterField = D2D1::RectF(layout.popupPanel.left+UiF(90.0f),customTop+UiF(7.0f),
-                layout.customFilterResetButton.left-UiF(6.0f),customTop+UiF(36.0f));
+            const float left = std::max(layout.canvas.left + UiF(6.0f),
+                std::min(layout.filterButton.left, layout.canvas.right - UiF(6.0f) - width));
+            const float top = layout.topBar.bottom + UiF(5.0f);
+            const float right = std::min(layout.canvas.right - UiF(6.0f), left + width);
+            const float maxBottom = layout.canvas.bottom - UiF(8.0f);
+            const float customBarHeight = UiF(44.0f);
+            const auto popup = BuildThumbnailFilterPopupLayout(left, top, right, maxBottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+            layout.popupPanel = D2D1::RectF(left, top, right, popup.panelBottom);
+            const float customTop = layout.popupPanel.bottom - customBarHeight;
+            layout.customFilterApplyButton = D2D1::RectF(layout.popupPanel.right-UiF(64.0f),customTop+UiF(7.0f),
+                layout.popupPanel.right-UiF(8.0f),customTop+UiF(35.0f));
+            layout.customFilterResetButton = D2D1::RectF(layout.customFilterApplyButton.left-UiF(60.0f),customTop+UiF(7.0f),
+                layout.customFilterApplyButton.left-UiF(6.0f),customTop+UiF(35.0f));
+            layout.customFilterField = D2D1::RectF(layout.popupPanel.left+UiF(68.0f),customTop+UiF(7.0f),
+                layout.customFilterResetButton.left-UiF(6.0f),customTop+UiF(35.0f));
         } else if (normalThumbnailSortExpanded_ && ownsExpandedChrome) {
             const float width = std::min(UiF(210.0f), std::max(UiF(168.0f), layout.canvas.right - layout.sortButton.left - UiF(6.0f)));
             layout.popupPanel = D2D1::RectF(layout.sortButton.left, layout.topBar.bottom + UiF(5.0f),
@@ -34171,11 +35228,12 @@ void RefreshUiFeedbackTicker() {
             DrawThumbnailText(chrome.filterResetLabel.empty() ? L"重置" : chrome.filterResetLabel,
                 chrome.filterResetButton, textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
+        const bool similarityOn = folderBrowse_.ThumbnailFilter().similarityEnabled;
         DrawThumbnailDropdownButton(chrome.sortButton,
             chrome.sortLabel.empty() ? ThumbnailCompactSortLabel(compactChrome) : chrome.sortLabel,
-            1, folderBrowse_.ThumbnailSort() != fasticc::ThumbnailSortMode::Explorer,
-            normalThumbnailSortExpanded_ && ownsExpandedChrome, UiF(6.0f), progress);
-        const bool sortDirectionEnabled=ThumbnailSortSupportsDirection();
+            1, !similarityOn && folderBrowse_.ThumbnailSort() != fasticc::ThumbnailSortMode::Explorer,
+            normalThumbnailSortExpanded_ && ownsExpandedChrome, UiF(6.0f), progress, !similarityOn);
+        const bool sortDirectionEnabled = !similarityOn && ThumbnailSortSupportsDirection();
         const bool sortDescending=ThumbnailSortDirectionDescending();
         DrawThumbnailSortDirectionGroup(chrome.sortAscendingButton, chrome.sortDescendingButton,
             sortDirectionEnabled, sortDescending, UiF(6.0f), progress);
@@ -34187,7 +35245,6 @@ void RefreshUiFeedbackTicker() {
             DrawThumbnailText(chrome.similarityLabel.empty() ? (compactChrome?L"相似":L"相似度") : chrome.similarityLabel,
                 D2D1::RectF(chrome.similarityButton.left+UiF(6),chrome.similarityButton.top,
                 chrome.similarityButton.right-UiF(31),chrome.similarityButton.bottom),textBrush,DWRITE_TEXT_ALIGNMENT_LEADING);
-            const bool similarityOn = folderBrowse_.ThumbnailFilter().similarityEnabled;
             const D2D1_RECT_F switchTrack = D2D1::RectF(chrome.similarityButton.right-UiF(28),chrome.similarityButton.top+UiF(6),
                 chrome.similarityButton.right-UiF(4),chrome.similarityButton.bottom-UiF(6));
             ID2D1SolidColorBrush* switchBg = GetCachedSolidColorBrush(similarityOn?D2D1::ColorF(0.78f,0.52f,0.27f,0.95f*progress):D2D1::ColorF(0.68f,0.68f,0.68f,0.55f*progress));
@@ -34316,11 +35373,25 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(infoBg); SafeRelease(accent); SafeRelease(muted); SafeRelease(textBrush); SafeRelease(border); SafeRelease(buttonActive); SafeRelease(buttonHover); SafeRelease(buttonBg); SafeRelease(sideBg); SafeRelease(topBg);
     }
 
-    std::vector<std::size_t> CompareEmptyPickerCandidateIndices(int pane) const {
+    const std::vector<std::size_t>& CompareEmptyPickerCandidateIndices(int pane) const {
+        if (pane < 0 || pane >= 4) {
+            static const std::vector<std::size_t> kEmpty;
+            return kEmpty;
+        }
+        const std::size_t cacheIndex = static_cast<std::size_t>(pane);
+        const std::wstring originalPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+        if (!compareEmptyPickerCandidateCacheDirty_[cacheIndex] &&
+            compareEmptyPickerCacheOriginalPath_[cacheIndex] == originalPath) {
+            return compareEmptyPickerCandidateCache_[cacheIndex];
+        }
         std::vector<std::size_t> result;
         const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
-        if (sourceFiles.empty()) return result;
-        const std::wstring originalPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+        if (sourceFiles.empty()) {
+            compareEmptyPickerCacheOriginalPath_[cacheIndex] = originalPath;
+            compareEmptyPickerCandidateCache_[cacheIndex] = std::move(result);
+            compareEmptyPickerCandidateCacheDirty_[cacheIndex] = false;
+            return compareEmptyPickerCandidateCache_[cacheIndex];
+        }
         result.reserve(sourceFiles.size());
         for (std::size_t i = 0u; i < sourceFiles.size(); ++i) {
             if (!IsCompareRasterPath(sourceFiles[i])) continue;
@@ -34389,7 +35460,10 @@ void RefreshUiFeedbackTicker() {
                 });
             }
         }
-        return result;
+        compareEmptyPickerCacheOriginalPath_[cacheIndex] = originalPath;
+        compareEmptyPickerCandidateCache_[cacheIndex] = std::move(result);
+        compareEmptyPickerCandidateCacheDirty_[cacheIndex] = false;
+        return compareEmptyPickerCandidateCache_[cacheIndex];
     }
 
     CompareEmptyPickerLayout BuildCompareEmptyPickerLayout(
@@ -34677,7 +35751,9 @@ void RefreshUiFeedbackTicker() {
         const std::size_t totalItems = folders.size() + candidates.size();
         CompareEmptyPickerLayout layout = BuildCompareEmptyPickerLayout(pane, grid, totalItems);
         ID2D1SolidColorBrush* tile = GetCachedSolidColorBrush(D2D1::ColorF(0.985f,0.985f,0.985f,0.96f*progress));
-        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.48f,0.48f,0.48f,0.34f*progress));
+        ID2D1SolidColorBrush* placeholderFill = GetCachedSolidColorBrush(D2D1::ColorF(0.94f,0.94f,0.94f,0.90f*progress));
+        ID2D1SolidColorBrush* hoverShadow = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.10f*progress));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.78f,0.78f,0.78f,0.45f*progress));
         ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.49f,0.24f,1.0f*progress));
         ID2D1SolidColorBrush* currentOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.45f,0.72f,0.95f,0.96f*progress));
         ID2D1SolidColorBrush* hoverOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.40f,0.43f,0.47f,0.62f*progress));
@@ -34687,7 +35763,10 @@ void RefreshUiFeedbackTicker() {
             D2D1_RECT_F cell=CompareEmptyPickerCellRect(layout,visible);
             const bool hovered=!compareThumbnailBrowserStates_[roleIndex].closing &&
                 compareThumbnailBrowserStates_[roleIndex].hoverItem && *compareThumbnailBrowserStates_[roleIndex].hoverItem==item;
-            if(hovered){ const float lift=UiF(2.0f); cell=D2D1::RectF(cell.left-lift,cell.top-lift,cell.right+lift,cell.bottom+lift); }
+            if(hovered&&hoverShadow) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(cell.left,cell.top+UiF(1.0f),cell.right,cell.bottom+UiF(3.0f)),UiF(8),UiF(8)),hoverShadow);
+            }
             if(tile) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell,UiF(7),UiF(7)),tile);
             if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell,UiF(7),UiF(7)),border,UiF(1));
             if(hovered&&hoverOutline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell,UiF(7),UiF(7)),hoverOutline,UiF(1.5f));
@@ -34710,6 +35789,7 @@ void RefreshUiFeedbackTicker() {
                 const float scale=std::min(aw/std::max<UINT>(1u,size.width),ah/std::max<UINT>(1u,size.height)); const float dw=size.width*scale,dh=size.height*scale,cx=(imageRect.left+imageRect.right)*0.5f,cy=(imageRect.top+imageRect.bottom)*0.5f;
                 DrawBitmapScaled(thumb,D2D1::RectF(cx-dw*0.5f,cy-dh*0.5f,cx+dw*0.5f,cy+dh*0.5f),progress,D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
             } else if(ThumbnailPrefetchFailedForCurrentEpoch(path)) DrawThumbnailLoadFailurePlaceholder(imageRect,progress);
+            else if(placeholderFill) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(imageRect,UiF(5),UiF(5)),placeholderFill);
             DrawThumbnailCellFormatBadge(imageRect,path,progress);
             DrawThumbnailCardLabel(cell,ThumbnailFilename(path),textBrush);
             if(NormalThumbnailSelectionContains(path)&&accent)
@@ -34720,13 +35800,24 @@ void RefreshUiFeedbackTicker() {
         if (totalItems == 0u && ThumbnailDirectoryLoading()) {
             DrawThumbnailText(L"正在读取文件夹…", grid, textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
         } else if (ThumbnailSearchNoResultsReady(totalItems)) {
-            DrawThumbnailText(L"当前搜索条件无匹配结果", grid, textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailText(L"当前搜索条件无匹配结果",
+                D2D1::RectF(grid.left, grid.top, grid.right, std::max(grid.top + UiF(24.0f), grid.bottom - UiF(36.0f))),
+                textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailEmptyStateClearButton(grid, progress);
+        } else if (totalItems == 0u && ThumbnailEmptyFilterOrSearchActive()) {
+            DrawThumbnailText(L"当前筛选条件无匹配结果",
+                D2D1::RectF(grid.left, grid.top, grid.right, std::max(grid.top + UiF(24.0f), grid.bottom - UiF(36.0f))),
+                textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawThumbnailEmptyStateClearButton(grid, progress);
         } else if (totalItems == 0u) {
             DrawThumbnailText(L"暂无可比较图片\n选择左侧文件夹，或将图片拖入此处",
                 grid, textBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
         DrawThumbnailRecursiveSearchStatus(grid, progress);
-        DrawThumbnailGridScrollbar(grid,layout,compareThumbnailBrowserStates_[roleIndex].scrollRow,progress);
+        DrawThumbnailDimensionProbeStatus(grid, progress);
+        const bool compareScrollbarActive = (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::ThumbnailScrollbar &&
+            thumbnailScrollbarDragComparePane_ == pane) || (thumbnailScrollbarHovered_ && ComparePaneAtPoint(thumbnailChromePointer_.x, thumbnailChromePointer_.y) == pane);
+        DrawThumbnailGridScrollbar(grid,layout,compareThumbnailBrowserStates_[roleIndex].scrollRow,progress,compareScrollbarActive);
         if (normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ == pane && normalThumbnailMarqueeMoved_ && accent) {
             const RECT drag=NormalThumbnailMarqueeRect();
             const D2D1_RECT_F marquee=D2D1::RectF((float)drag.left,(float)drag.top,(float)drag.right,(float)drag.bottom);
@@ -34735,7 +35826,7 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->DrawRectangle(marquee,accent,UiF(1.2f));
             SafeRelease(marqueeFill);
         }
-        SafeRelease(textBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent); SafeRelease(border); SafeRelease(tile);
+        SafeRelease(textBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent); SafeRelease(border); SafeRelease(hoverShadow); SafeRelease(placeholderFill); SafeRelease(tile);
         renderTarget_->SetTransform(previousTransform);
         renderTarget_->PopAxisAlignedClip();
         DrawCompareThumbnailBrowserChrome(pane,progress);
@@ -34847,6 +35938,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (action == fasticc::ThumbnailChromeHitAction::CompareButton) {
             if (normalThumbnailSelection_.size() >= 2u) OpenNormalThumbnailSelectionInCompare();
+            else ShowToast(L"请选择至少 2 张图片进行对比", fasticc::UiToastKind::Status);
             return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::SizeLarge) {
@@ -34875,8 +35967,17 @@ void RefreshUiFeedbackTicker() {
         const auto candidates=CompareEmptyPickerCandidateIndices(pane);
         const D2D1_RECT_F pickerSide=chrome.grid;
         if(!IsPointInsideRect(pickerSide,(float)x,(float)y)) return true;
-        const CompareEmptyPickerLayout layout=BuildCompareEmptyPickerLayout(pane,pickerSide,folders.size()+candidates.size());
+        const std::size_t displayCount = folders.size()+candidates.size();
+        if (displayCount == 0u && ThumbnailEmptyFilterOrSearchActive() &&
+            IsPointInsideRect(ThumbnailEmptyStateClearButtonRect(pickerSide), static_cast<float>(x), static_cast<float>(y))) {
+            ClearThumbnailEmptyStateFilters();
+            return true;
+        }
+        const CompareEmptyPickerLayout layout=BuildCompareEmptyPickerLayout(pane,pickerSide,displayCount);
         if(SetThumbnailGridScrollFromPoint(pickerSide,layout,x,y,compareThumbnailBrowserStates_[roleIndex].scrollRow)) {
+            thumbnailScrollbarDragComparePane_ = pane;
+            thumbnailScrollbarHovered_ = true;
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailScrollbar);
             compareThumbnailBrowserStates_[roleIndex].prefetchPending=true; QueueCompareEmptyPickerPrefetch(pane); InvalidateComparePane(pane); return true;
         }
         const auto item=CompareThumbnailBrowserItemAtPoint(pane,x,y);
@@ -34899,7 +36000,7 @@ void RefreshUiFeedbackTicker() {
         if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
             chrome.popupPanel.right > chrome.popupPanel.left &&
             IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
-            return true;
+            return HandleThumbnailPopupWheel(chrome, delta);
         }
         if (ThumbnailSidebarVisibilityProgress() > 0.90f &&
             IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y))) {
@@ -35978,6 +37079,13 @@ void RefreshUiFeedbackTicker() {
         if (!usingFlipModelPipeline_ && FullEditorVisible()) InvalidateRect(hwnd_, nullptr, FALSE);
         PAINTSTRUCT paint{};
         BeginPaint(hwnd_, &paint);
+        if (editorLayoutRedrawBarrierActive_) {
+            // A Full Editor layout transaction is in progress: native children are
+            // hidden/moved/shown one by one. Never present that half-laid-out frame;
+            // ScopedEditorLayoutRedraw re-invalidates and paints once at commit.
+            EndPaint(hwnd_, &paint);
+            return;
+        }
         const bool fullPresentationPaint = forceFullPresentationPaint_;
         RECT effectivePaint = paint.rcPaint;
         // Full Editor mixes native moving fields/trackbars/scrollbars with the
@@ -35996,9 +37104,32 @@ void RefreshUiFeedbackTicker() {
 
         HRESULT hr = EnsureRenderTarget();
         if (SUCCEEDED(hr)) {
+            editorChromeGdiPaintedThisFrame_ = false;
             if (usingFlipModelPipeline_) {
                 SyncD2dCanvasRegion();
+                const bool gdiEditorChrome = FullEditorVisible() && editWorkspacePresentationReady_ &&
+                    !toolbarSuppressedForLiveWindowResize_ && !lightweightLiveResizePaint;
+                if (gdiEditorChrome) {
+                    const RECT chromeDirty = (fullPresentationPaint || IsRectEmpty(&paint.rcPaint))
+                        ? effectivePaint : paint.rcPaint;
+                    editorChromeGdiPaintedThisFrame_ = PaintEditorWorkspaceChromeToGdi(paint.hdc, chromeDirty);
+                    if (editorChromeGdiPaintedThisFrame_ && !fullPresentationPaint && !IsRectEmpty(&paint.rcPaint)) {
+                        RECT client{};
+                        GetClientRect(hwnd_, &client);
+                        const RECT safeRc = EditorShellPixelRect(
+                            CurrentEditorShellLayout().safeCanvas,
+                            std::max<LONG>(1, client.right - client.left),
+                            std::max<LONG>(1, client.bottom - client.top));
+                        RECT canvasHit{};
+                        if (!IntersectRect(&canvasHit, &paint.rcPaint, &safeRc)) {
+                            RefreshUiFeedbackTicker();
+                            EndPaint(hwnd_, &paint);
+                            return;
+                        }
+                    }
+                }
                 if (d2dFrameLatencyWaitable_ && !lightweightLiveResizePaint &&
+                    !editorImmediatePresentRequested_ &&
                     IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
                     WaitForSingleObjectEx(d2dFrameLatencyWaitable_, 16u, FALSE);
                 }
@@ -36280,6 +37411,7 @@ void RefreshUiFeedbackTicker() {
                     DrawRightMouseGestureHint(renderTarget_);
                 }
                 DrawQuickCropModeHint();
+                DrawEditorEffectsHiddenPill();
                 DrawColorSamplerOverlay();
                 DrawToolbarBackground();
                 DrawPdfWorkspaceChrome();
@@ -36307,7 +37439,8 @@ void RefreshUiFeedbackTicker() {
             if (SUCCEEDED(hr) && usingFlipModelPipeline_ && d2dSwapChain_) {
                 EnsureD2dCanvasBottomZOrder();
                 DXGI_PRESENT_PARAMETERS presentParams{};
-                hr = d2dSwapChain_->Present1(lightweightLiveResizePaint ? 0u : 1u, 0u, &presentParams);
+                const UINT syncInterval = (lightweightLiveResizePaint || editorImmediatePresentRequested_) ? 0u : 1u;
+                hr = d2dSwapChain_->Present1(syncInterval, 0u, &presentParams);
                 if (hr == DXGI_STATUS_OCCLUDED) {
                     hr = S_OK;
                 } else if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
@@ -36538,23 +37671,174 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(background);
     }
 
+    void ReleaseEditorChromeBitmapOnly() noexcept {
+        if (editorChromeMemDc_ && editorChromeOldBmp_) {
+            SelectObject(editorChromeMemDc_, editorChromeOldBmp_);
+            editorChromeOldBmp_ = nullptr;
+        }
+        if (editorChromeDib_) {
+            DeleteObject(editorChromeDib_);
+            editorChromeDib_ = nullptr;
+        }
+        if (editorChromeMemDc_) {
+            DeleteDC(editorChromeMemDc_);
+            editorChromeMemDc_ = nullptr;
+        }
+        editorChromeDibSize_ = {};
+    }
+
+    void ReleaseEditorChromeDcResources() noexcept {
+        ReleaseEditorChromeBitmapOnly();
+        SafeRelease(editorChromeDcTarget_);
+    }
+
+    bool EnsureEditorChromeDcTarget(int width, int height) {
+        if (!d2dFactory_ || !hwnd_ || width <= 0 || height <= 0) return false;
+        if (!editorChromeDcTarget_) {
+            const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                96.0f, 96.0f,
+                D2D1_RENDER_TARGET_USAGE_NONE,
+                D2D1_FEATURE_LEVEL_DEFAULT);
+            if (FAILED(d2dFactory_->CreateDCRenderTarget(&props, &editorChromeDcTarget_)) ||
+                !editorChromeDcTarget_) {
+                return false;
+            }
+        }
+        if (!editorChromeMemDc_ || !editorChromeDib_ ||
+            editorChromeDibSize_.cx < width || editorChromeDibSize_.cy < height) {
+            const int allocW = std::max<int>(width, static_cast<int>(editorChromeDibSize_.cx));
+            const int allocH = std::max<int>(height, static_cast<int>(editorChromeDibSize_.cy));
+            ReleaseEditorChromeBitmapOnly();
+            HDC windowDc = GetDC(hwnd_);
+            if (!windowDc) return false;
+            editorChromeMemDc_ = CreateCompatibleDC(windowDc);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = allocW;
+            bmi.bmiHeader.biHeight = -allocH;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            editorChromeDib_ = CreateDIBSection(windowDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            ReleaseDC(hwnd_, windowDc);
+            if (!editorChromeMemDc_ || !editorChromeDib_) {
+                ReleaseEditorChromeBitmapOnly();
+                return false;
+            }
+            editorChromeOldBmp_ = SelectObject(editorChromeMemDc_, editorChromeDib_);
+            editorChromeDibSize_ = {allocW, allocH};
+        }
+        return true;
+    }
+
+    bool PaintEditorWorkspaceChromeToGdi(HDC targetDc, const RECT& dirtyRect) {
+        if (!targetDc || !hwnd_ || !FullEditorVisible() || !editWorkspacePresentationReady_ ||
+            toolbarSuppressedForLiveWindowResize_) {
+            return false;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd_, &client)) return false;
+        const LONG clientW = std::max<LONG>(1, client.right - client.left);
+        const LONG clientH = std::max<LONG>(1, client.bottom - client.top);
+        const auto shell = CurrentEditorShellLayout();
+
+        const D2D1_RECT_F historyPanel = EditorHistoryPanelRect();
+        if (timelineTextFormat_ && historyPanel.right > historyPanel.left &&
+            historyPanel.bottom > historyPanel.top) {
+            const auto history = editWorkspaceRuntime_.Session().History();
+            FollowEditorHistoryTailIfAdded(history.empty() ? 0u : history.back().historyNodeId,
+                history.size(), historyPanel);
+        }
+
+        const RECT dockRects[3] = {
+            EditorShellPixelRect(shell.rail, clientW, clientH),
+            EditorShellPixelRect(shell.inspector, clientW, clientH),
+            EditorShellPixelRect(shell.bottom, clientW, clientH)
+        };
+
+        const int savedDc = SaveDC(targetDc);
+        const HWND advancedSurface = advancedPreviewHost_.SurfaceWindow();
+        for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (child == d2dCanvasHwnd_ || child == advancedSurface) continue;
+            if (!IsWindowVisible(child)) continue;
+            RECT childRc{};
+            if (!GetWindowRect(child, &childRc)) continue;
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&childRc), 2);
+            if (childRc.right > childRc.left && childRc.bottom > childRc.top) {
+                ExcludeClipRect(targetDc, childRc.left, childRc.top, childRc.right, childRc.bottom);
+            }
+        }
+
+        auto acquireDcBrush = [this](const D2D1_COLOR_F& color) -> ID2D1SolidColorBrush* {
+            ID2D1SolidColorBrush* brush = nullptr;
+            if (editorChromeDcTarget_) editorChromeDcTarget_->CreateSolidColorBrush(color, &brush);
+            return brush;
+        };
+
+        bool ok = true;
+        for (const RECT& dockRc : dockRects) {
+            RECT hit{};
+            if (!IntersectRect(&hit, &dockRc, &dirtyRect)) continue;
+            const int w = hit.right - hit.left;
+            const int h = hit.bottom - hit.top;
+            if (w <= 0 || h <= 0) continue;
+            if (!EnsureEditorChromeDcTarget(w, h)) {
+                ok = false;
+                break;
+            }
+            RECT bindRect{0, 0, w, h};
+            if (FAILED(editorChromeDcTarget_->BindDC(editorChromeMemDc_, &bindRect))) {
+                ok = false;
+                break;
+            }
+            editorChromeDcTarget_->BeginDraw();
+            editorChromeDcTarget_->SetTransform(D2D1::Matrix3x2F::Translation(
+                -static_cast<float>(hit.left), -static_cast<float>(hit.top)));
+            DrawEditorWorkspaceChromeImpl(*editorChromeDcTarget_, acquireDcBrush, false);
+            const HRESULT endHr = editorChromeDcTarget_->EndDraw();
+            if (SUCCEEDED(endHr)) {
+                BitBlt(targetDc, hit.left, hit.top, w, h, editorChromeMemDc_, 0, 0, SRCCOPY);
+            } else {
+                if (endHr == D2DERR_RECREATE_TARGET) ReleaseEditorChromeDcResources();
+                ok = false;
+                break;
+            }
+        }
+
+        if (savedDc != 0) RestoreDC(targetDc, savedDc);
+        return ok;
+    }
+
     void DrawEditorWorkspaceChrome() {
         if (!renderTarget_ || !FullEditorVisible() || !editWorkspacePresentationReady_ ||
             toolbarSuppressedForLiveWindowResize_) return;
+        if (usingFlipModelPipeline_ && editorChromeGdiPaintedThisFrame_) return;
+        DrawEditorWorkspaceChromeImpl(*renderTarget_,
+            [this](const D2D1_COLOR_F& color) { return GetCachedSolidColorBrush(color); }, true);
+    }
+
+    void DrawEditorWorkspaceChromeImpl(
+        ID2D1RenderTarget& target,
+        const std::function<ID2D1SolidColorBrush*(const D2D1_COLOR_F&)>& acquireBrush,
+        bool updateHistoryTail) {
         const auto shell = CurrentEditorShellLayout();
         // One continuous frame around the image opening, with no floating
         // surfaces, outer margins or individual rounded panel corners.
-        ID2D1SolidColorBrush* frameBrush = GetCachedSolidColorBrush(D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f));
-        ID2D1SolidColorBrush* edgeBrush = GetCachedSolidColorBrush(D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f));
+        ID2D1SolidColorBrush* frameBrush = acquireBrush(D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f));
+        ID2D1SolidColorBrush* edgeBrush = acquireBrush(D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f));
         if (frameBrush) {
             for (const auto& side : {shell.rail, shell.inspector, shell.bottom})
-                renderTarget_->FillRectangle(EditorRect(side), frameBrush);
+                target.FillRectangle(EditorRect(side), frameBrush);
         }
         const auto opening = EditorRect(shell.safeCanvas);
         if (edgeBrush) {
-            renderTarget_->DrawLine(D2D1::Point2F(opening.left, opening.top), D2D1::Point2F(opening.left, opening.bottom), edgeBrush);
-            renderTarget_->DrawLine(D2D1::Point2F(opening.right, opening.top), D2D1::Point2F(opening.right, opening.bottom), edgeBrush);
-
+            const float leftEdge = std::max(shell.rail.left, opening.left - 0.5f);
+            const float rightEdge = std::min(shell.inspector.right, opening.right + 0.5f);
+            target.DrawLine(D2D1::Point2F(leftEdge, opening.top), D2D1::Point2F(leftEdge, opening.bottom), edgeBrush);
+            target.DrawLine(D2D1::Point2F(rightEdge, opening.top), D2D1::Point2F(rightEdge, opening.bottom), edgeBrush);
         }
         SafeRelease(edgeBrush);
         SafeRelease(frameBrush);
@@ -36569,20 +37853,20 @@ void RefreshUiFeedbackTicker() {
                 case fasticc::EditTool::Annotation: title = L"批注打码"; break;
                 default: break;
             }
-            ID2D1SolidColorBrush* headerBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
-            ID2D1SolidColorBrush* headerDivider = GetCachedSolidColorBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-            ID2D1SolidColorBrush* accentPill = GetCachedSolidColorBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
-            ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f));
+            ID2D1SolidColorBrush* headerBg = acquireBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
+            ID2D1SolidColorBrush* headerDivider = acquireBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+            ID2D1SolidColorBrush* accentPill = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
+            ID2D1SolidColorBrush* textBrush = acquireBrush(D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f));
             const auto alignment = timelineTextFormat_->GetTextAlignment();
             const auto paragraph = timelineTextFormat_->GetParagraphAlignment();
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             if (headerBg) {
-                renderTarget_->FillRectangle(
+                target.FillRectangle(
                     D2D1::RectF(inspector.left, inspector.top, inspector.right, inspector.top + UiF(40.0f)), headerBg);
             }
             if (headerDivider) {
-                renderTarget_->DrawLine(
+                target.DrawLine(
                     D2D1::Point2F(inspector.left, inspector.top + UiF(40.0f)),
                     D2D1::Point2F(inspector.right, inspector.top + UiF(40.0f)), headerDivider, 1.0f);
             }
@@ -36590,17 +37874,17 @@ void RefreshUiFeedbackTicker() {
                 const auto pillR = D2D1::RoundedRect(
                     D2D1::RectF(inspector.left + UiF(14.0f), inspector.top + UiF(13.0f), inspector.left + UiF(18.0f), inspector.top + UiF(27.0f)),
                     UiF(2.0f), UiF(2.0f));
-                renderTarget_->FillRoundedRectangle(pillR, accentPill);
+                target.FillRoundedRectangle(pillR, accentPill);
             }
             if (textBrush) {
                 const float titleRight = (editorInspectorVisible_ ? (inspector.right - UiF(74.0f)) : (inspector.right - UiF(14.0f)));
                 IDWriteTextFormat* titleFormat = editorInspectorTitleFormat_ ? editorInspectorTitleFormat_ : timelineTextFormat_;
                 IDWriteTextFormat* hintFormat = editorInspectorHintFormat_ ? editorInspectorHintFormat_ : timelineTextFormat_;
-                renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat,
+                target.DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat,
                     D2D1::RectF(inspector.left + UiF(25.0f), inspector.top + UiF(4.0f), titleRight, inspector.top + UiF(40.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 if (editActiveTool_ == fasticc::EditTool::None || !editorInspectorVisible_) {
                     const wchar_t* hint = L"选择左侧工具以显示参数";
-                    renderTarget_->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), hintFormat,
+                    target.DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), hintFormat,
                         D2D1::RectF(inspector.left + UiF(14.0f), inspector.top + UiF(54.0f), inspector.right - UiF(14.0f), inspector.top + UiF(90.0f)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
@@ -36611,9 +37895,8 @@ void RefreshUiFeedbackTicker() {
             if (editorInspectorVisible_ && editActiveTool_ != fasticc::EditTool::None) {
                 const auto layout = CurrentEditorInspectorLayout(shell);
                 IDWriteTextFormat* hintFormat = editorInspectorHintFormat_ ? editorInspectorHintFormat_ : timelineTextFormat_;
-                fasticc::DrawEditorInspectorCards(*renderTarget_, *timelineTextFormat_, *hintFormat,
-                    layout, UiF(8.0f), editorCardResetFeedback_,
-                    [this](const D2D1_COLOR_F& color) { return GetCachedSolidColorBrush(color); });
+                fasticc::DrawEditorInspectorCards(target, *timelineTextFormat_, *hintFormat,
+                    layout, UiF(8.0f), editorCardResetFeedback_, acquireBrush);
             }
 
             timelineTextFormat_->SetTextAlignment(alignment);
@@ -36625,14 +37908,14 @@ void RefreshUiFeedbackTicker() {
         const auto divider = EditorRect(shell.historyDivider);
 
         // Modern subtle divider with centered pill drag handle
-        ID2D1SolidColorBrush* divLineBrush = GetCachedSolidColorBrush(editHistoryDividerHovered_
+        ID2D1SolidColorBrush* divLineBrush = acquireBrush(editHistoryDividerHovered_
             ? D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.45f)
             : D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-        ID2D1SolidColorBrush* divHandleBrush = GetCachedSolidColorBrush(editHistoryDividerHovered_
+        ID2D1SolidColorBrush* divHandleBrush = acquireBrush(editHistoryDividerHovered_
             ? D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.85f)
             : D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f));
         if (divLineBrush) {
-            renderTarget_->DrawLine(
+            target.DrawLine(
                 D2D1::Point2F(divider.left + UiF(8.0f), divider.top + UiF(2.0f)),
                 D2D1::Point2F(divider.right - UiF(8.0f), divider.top + UiF(2.0f)), divLineBrush, 1.0f);
         }
@@ -36641,7 +37924,7 @@ void RefreshUiFeedbackTicker() {
             const float handleH = UiF(3.0f);
             const float handleX = (divider.left + divider.right - handleW) * 0.5f;
             const float handleY = divider.top + UiF(1.0f);
-            renderTarget_->FillRoundedRectangle(
+            target.FillRoundedRectangle(
                 D2D1::RoundedRect(D2D1::RectF(handleX, handleY, handleX + handleW, handleY + handleH), UiF(1.5f), UiF(1.5f)),
                 divHandleBrush);
         }
@@ -36654,21 +37937,21 @@ void RefreshUiFeedbackTicker() {
             const float headerRight = std::max(headerLeft, header.right - UiF(kEditorScrollbarReserveDip));
             const D2D1_RECT_F headerBox = D2D1::RectF(headerLeft, header.top + UiF(2.0f),
                 headerRight, header.bottom - UiF(2.0f));
-            ID2D1SolidColorBrush* headerBg = GetCachedSolidColorBrush(editHistoryHeaderHovered_
+            ID2D1SolidColorBrush* headerBg = acquireBrush(editHistoryHeaderHovered_
                 ? D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f)
                 : D2D1::ColorF(248.0f / 255.0f, 250.0f / 255.0f, 252.0f / 255.0f));
-            ID2D1SolidColorBrush* headerBorder = GetCachedSolidColorBrush(editHistoryHeaderHovered_
+            ID2D1SolidColorBrush* headerBorder = acquireBrush(editHistoryHeaderHovered_
                 ? D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f)
                 : D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-            ID2D1SolidColorBrush* headerTitleBrush = GetCachedSolidColorBrush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
-            ID2D1SolidColorBrush* headerAccent = GetCachedSolidColorBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
-            ID2D1SolidColorBrush* headerMuted = GetCachedSolidColorBrush(editHistoryHeaderHovered_
+            ID2D1SolidColorBrush* headerTitleBrush = acquireBrush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
+            ID2D1SolidColorBrush* headerAccent = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
+            ID2D1SolidColorBrush* headerMuted = acquireBrush(editHistoryHeaderHovered_
                 ? D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f)
                 : D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f));
 
             const auto roundedHeader = D2D1::RoundedRect(headerBox, UiF(6.0f), UiF(6.0f));
-            if (headerBg) renderTarget_->FillRoundedRectangle(roundedHeader, headerBg);
-            if (headerBorder) renderTarget_->DrawRoundedRectangle(roundedHeader, headerBorder, 1.0f);
+            if (headerBg) target.FillRoundedRectangle(roundedHeader, headerBg);
+            if (headerBorder) target.DrawRoundedRectangle(roundedHeader, headerBorder, 1.0f);
 
             // Left vertical accent pill
             if (headerAccent) {
@@ -36676,7 +37959,7 @@ void RefreshUiFeedbackTicker() {
                     D2D1::RectF(headerBox.left + UiF(8.0f), headerBox.top + UiF(7.0f),
                         headerBox.left + UiF(11.0f), headerBox.bottom - UiF(7.0f)),
                     UiF(1.5f), UiF(1.5f));
-                renderTarget_->FillRoundedRectangle(pill, headerAccent);
+                target.FillRoundedRectangle(pill, headerAccent);
             }
 
             if (timelineTextFormat_ && headerTitleBrush) {
@@ -36686,7 +37969,7 @@ void RefreshUiFeedbackTicker() {
                 timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
                 const wchar_t* titleStr = L"历史记录";
-                renderTarget_->DrawTextW(titleStr, static_cast<UINT32>(wcslen(titleStr)), timelineTextFormat_,
+                target.DrawTextW(titleStr, static_cast<UINT32>(wcslen(titleStr)), timelineTextFormat_,
                     D2D1::RectF(headerBox.left + UiF(18.0f), headerBox.top, headerBox.right - UiF(40.0f), headerBox.bottom),
                     headerTitleBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
@@ -36694,7 +37977,7 @@ void RefreshUiFeedbackTicker() {
                 if (headerMuted) {
                     timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                     const wchar_t* arrow = editorHistoryVisible_ ? L"▾" : L"▸";
-                    renderTarget_->DrawTextW(arrow, static_cast<UINT32>(wcslen(arrow)), timelineTextFormat_,
+                    target.DrawTextW(arrow, static_cast<UINT32>(wcslen(arrow)), timelineTextFormat_,
                         D2D1::RectF(headerBox.right - UiF(30.0f), headerBox.top, headerBox.right - UiF(10.0f), headerBox.bottom),
                         headerMuted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
@@ -36713,8 +37996,10 @@ void RefreshUiFeedbackTicker() {
         if (!timelineTextFormat_ || panel.right <= panel.left || panel.bottom <= panel.top) return;
 
         const auto history = editWorkspaceRuntime_.Session().History();
-        FollowEditorHistoryTailIfAdded(history.empty() ? 0u : history.back().historyNodeId,
-            history.size(), panel);
+        if (updateHistoryTail) {
+            FollowEditorHistoryTailIfAdded(history.empty() ? 0u : history.back().historyNodeId,
+                history.size(), panel);
+        }
         editHistoryScrollOffset_ = std::clamp(editHistoryScrollOffset_, 0.0f,
             EditHistoryMaximumScroll(panel, history.size()));
 
@@ -36724,21 +38009,21 @@ void RefreshUiFeedbackTicker() {
             listRight, panel.bottom - UiF(4.0f));
 
         // Draw outer card container for history list
-        ID2D1SolidColorBrush* cardBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
-        ID2D1SolidColorBrush* cardBorder = GetCachedSolidColorBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
-        if (cardBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBg);
-        if (cardBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBorder, 1.0f);
+        ID2D1SolidColorBrush* cardBg = acquireBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f));
+        ID2D1SolidColorBrush* cardBorder = acquireBrush(D2D1::ColorF(222.0f / 255.0f, 226.0f / 255.0f, 230.0f / 255.0f));
+        if (cardBg) target.FillRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBg);
+        if (cardBorder) target.DrawRoundedRectangle(D2D1::RoundedRect(listBox, UiF(8.0f), UiF(8.0f)), cardBorder, 1.0f);
         SafeRelease(cardBorder);
         SafeRelease(cardBg);
 
-        ID2D1SolidColorBrush* titleBrush = GetCachedSolidColorBrush(D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f));
-        ID2D1SolidColorBrush* mutedBrush = GetCachedSolidColorBrush(D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
-        ID2D1SolidColorBrush* futureBrush = GetCachedSolidColorBrush(D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f));
-        ID2D1SolidColorBrush* activeBgBrush = GetCachedSolidColorBrush(D2D1::ColorF(254.0f / 255.0f, 247.0f / 255.0f, 237.0f / 255.0f));
-        ID2D1SolidColorBrush* activeBorderBrush = GetCachedSolidColorBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.45f));
-        ID2D1SolidColorBrush* activePillBrush = GetCachedSolidColorBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
-        ID2D1SolidColorBrush* hoverBgBrush = GetCachedSolidColorBrush(D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f));
-        ID2D1SolidColorBrush* dotBrush = GetCachedSolidColorBrush(D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f));
+        ID2D1SolidColorBrush* titleBrush = acquireBrush(D2D1::ColorF(30.0f / 255.0f, 41.0f / 255.0f, 59.0f / 255.0f));
+        ID2D1SolidColorBrush* mutedBrush = acquireBrush(D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
+        ID2D1SolidColorBrush* futureBrush = acquireBrush(D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f));
+        ID2D1SolidColorBrush* activeBgBrush = acquireBrush(D2D1::ColorF(254.0f / 255.0f, 247.0f / 255.0f, 237.0f / 255.0f));
+        ID2D1SolidColorBrush* activeBorderBrush = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f, 0.45f));
+        ID2D1SolidColorBrush* activePillBrush = acquireBrush(D2D1::ColorF(181.0f / 255.0f, 115.0f / 255.0f, 53.0f / 255.0f));
+        ID2D1SolidColorBrush* hoverBgBrush = acquireBrush(D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f));
+        ID2D1SolidColorBrush* dotBrush = acquireBrush(D2D1::ColorF(203.0f / 255.0f, 213.0f / 255.0f, 225.0f / 255.0f));
 
         const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
         const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
@@ -36748,7 +38033,7 @@ void RefreshUiFeedbackTicker() {
         // Clip items strictly within the inner bounds of listBox
         const D2D1_RECT_F innerClip = D2D1::RectF(listBox.left + UiF(2.0f), listBox.top + UiF(2.0f),
             listBox.right - UiF(2.0f), listBox.bottom - UiF(2.0f));
-        renderTarget_->PushAxisAlignedClip(innerClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        target.PushAxisAlignedClip(innerClip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         const std::size_t current = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         for (std::size_t i = 0u; i < history.size(); ++i) {
@@ -36762,25 +38047,25 @@ void RefreshUiFeedbackTicker() {
 
             if (isCurrent) {
                 if (activeBgBrush) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), activeBgBrush);
+                    target.FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), activeBgBrush);
                 }
                 if (activeBorderBrush) {
-                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), activeBorderBrush, 1.0f);
+                    target.DrawRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), activeBorderBrush, 1.0f);
                 }
                 if (activePillBrush) {
                     const D2D1_RECT_F accent = D2D1::RectF(row.left + UiF(3.0f), row.top + UiF(6.0f),
                         row.left + UiF(6.0f), row.bottom - UiF(6.0f));
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(accent, UiF(1.5f), UiF(1.5f)), activePillBrush);
+                    target.FillRoundedRectangle(D2D1::RoundedRect(accent, UiF(1.5f), UiF(1.5f)), activePillBrush);
                 }
             } else {
                 if (isHovered && hoverBgBrush) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), hoverBgBrush);
+                    target.FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6.0f), UiF(6.0f)), hoverBgBrush);
                 }
                 if (dotBrush) {
                     // Small indicator bullet for non-current entries
                     const float dotY = (row.top + row.bottom) * 0.5f;
                     const float dotX = row.left + UiF(8.0f);
-                    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), UiF(2.0f), UiF(2.0f)), dotBrush);
+                    target.FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), UiF(2.0f), UiF(2.0f)), dotBrush);
                 }
             }
 
@@ -36789,12 +38074,12 @@ void RefreshUiFeedbackTicker() {
                                 (isHovered ? titleBrush : (isFuture ? futureBrush : mutedBrush));
             if (brush) {
                 const float textLeft = row.left + (isCurrent ? UiF(14.0f) : UiF(16.0f));
-                renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_,
+                target.DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_,
                     D2D1::RectF(textLeft, row.top, row.right - UiF(6.0f), row.bottom), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
 
-        renderTarget_->PopAxisAlignedClip();
+        target.PopAxisAlignedClip();
         timelineTextFormat_->SetTextAlignment(oldAlignment);
         timelineTextFormat_->SetParagraphAlignment(oldParagraph);
 
@@ -36862,6 +38147,7 @@ void RefreshUiFeedbackTicker() {
         ClearColorSamplerCopyFeedback();
         ClearEditorSaveFeedback();
         toastText_ = text;
+        toastKind_ = kind;
         KillTimer(hwnd_, kToastTimerId);
         if (!toastText_.empty()) {
             toastStartedAt_ = UiMotionNowMs();
@@ -36938,6 +38224,17 @@ void RefreshUiFeedbackTicker() {
             D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), frame.opacity * Style::textAlpha);
         if (background) renderTarget_->FillRoundedRectangle(
             D2D1::RoundedRect(rect, UiF(Style::radius), UiF(Style::radius)), background);
+        if (toastKind_ == fasticc::UiToastKind::WarningOrError) {
+            ID2D1SolidColorBrush* warnAccent = GetCachedSolidColorBrushWithOpacity(
+                D2D1::ColorF(0.92f, 0.38f, 0.26f, 1.0f), frame.opacity);
+            if (warnAccent) {
+                renderTarget_->FillRectangle(
+                    D2D1::RectF(rect.left + UiF(1.0f), rect.top + UiF(4.0f),
+                        rect.left + UiF(4.0f), rect.bottom - UiF(4.0f)),
+                    warnAccent);
+                SafeRelease(warnAccent);
+            }
+        }
         if (text) {
             renderTarget_->DrawTextLayout(
                 D2D1::Point2F(rect.left + UiF(Style::horizontalPadding),
@@ -37061,29 +38358,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::wstring ModeGuidanceShortcutLabel(std::uint16_t binding) const {
-        std::wstring label;
-        const std::uint8_t modifiers = fasticc::ShortcutModifiers(binding);
-        if (modifiers & fasticc::kShortcutModifierCtrl) label += L"Ctrl+";
-        if (modifiers & fasticc::kShortcutModifierAlt) label += L"Alt+";
-        if (modifiers & fasticc::kShortcutModifierShift) label += L"Shift+";
-        const std::uint8_t key = fasticc::ShortcutVirtualKey(binding);
-        if (key == VK_DELETE) return label + L"Delete";
-        switch (key) {
-            case VK_LEFT: return label + L"←";
-            case VK_RIGHT: return label + L"→";
-            case VK_UP: return label + L"↑";
-            case VK_DOWN: return label + L"↓";
-            case VK_SPACE: return label + L"Space";
-            case VK_HOME: return label + L"Home";
-            case VK_END: return label + L"End";
-            default: break;
-        }
-        if (key >= VK_F1 && key <= VK_F24) return label + L"F" + std::to_wstring(key - VK_F1 + 1);
-        if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) {
-            label += static_cast<wchar_t>(key);
-            return label;
-        }
-        return label + L"按键 " + std::to_wstring(key);
+        return fasticc::FormatShortcutBinding(binding);
     }
 
     std::wstring ModeGuidanceBoundAction(
@@ -37092,7 +38367,7 @@ void RefreshUiFeedbackTicker() {
         for (const auto& definition : fasticc::kShortcutDefinitions) {
             if (definition.action != action) continue;
             const auto binding = settings_.*definition.member;
-            if (fasticc::ResolveConfiguredShortcut(settings_, binding) != action) return {};
+            if (fasticc::ResolveConfiguredShortcut(settings_, binding, context) != action) return {};
             return ModeGuidanceShortcutLabel(binding);
         }
         return {};
@@ -37124,109 +38399,281 @@ void RefreshUiFeedbackTicker() {
         return D2D1::RectF(left, top, left + width, top + UiF(22.0f));
     }
 
-    void AppendModeGuidanceViewportBindings(std::wstring& hint) const {
-        const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
-            fasticc::ShortcutContext::Edit);
-        const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
-            fasticc::ShortcutContext::Edit);
-        if (!fit.empty()) hint += L"\n" + fit + L" 适应";
-        if (!actual.empty()) hint += L"\n" + actual + L" 实际大小";
+    struct ModeGuidanceEntry {
+        std::wstring label;
+        std::wstring key;
+    };
+
+    struct ModeGuidanceSection {
+        std::wstring heading;
+        std::vector<ModeGuidanceEntry> items;
+        std::vector<std::wstring> notes;
+    };
+
+    struct ModeGuidanceSpec {
+        std::wstring title;
+        std::vector<ModeGuidanceSection> sections;
+    };
+
+    void AppendModeGuidanceViewportBindings(
+        ModeGuidanceSection& section, fasticc::ShortcutContext context,
+        const wchar_t* fitLabel = L"适应", const wchar_t* actualLabel = L"实际大小") const {
+        const auto add = [&](fasticc::ShortcutAction action, const wchar_t* label) {
+            const auto key = ModeGuidanceBoundAction(action, context);
+            if (!key.empty()) section.items.push_back(ModeGuidanceEntry{label, key});
+        };
+        add(fasticc::ShortcutAction::Fit, fitLabel);
+        add(fasticc::ShortcutAction::Actual, actualLabel);
+        add(fasticc::ShortcutAction::ZoomIn, L"放大");
+        add(fasticc::ShortcutAction::ZoomOut, L"缩小");
+        add(fasticc::ShortcutAction::Fullscreen, L"全屏");
+    }
+
+    ModeGuidanceSpec BuildModeGuidanceSpec() const {
+        ModeGuidanceSpec spec;
+        const auto addAction = [this](ModeGuidanceSection& section,
+                fasticc::ShortcutAction action, fasticc::ShortcutContext context,
+                const wchar_t* label) {
+            const auto key = ModeGuidanceBoundAction(action, context);
+            if (!key.empty()) section.items.push_back(ModeGuidanceEntry{label, key});
+        };
+
+        if (IsCropMode()) {
+            spec.title = L"裁剪";
+            ModeGuidanceSection keys{L"快捷键"};
+            addAction(keys, fasticc::ShortcutAction::Undo, fasticc::ShortcutContext::Edit, L"撤销选框");
+            keys.items.push_back(ModeGuidanceEntry{L"确认裁剪", L"Enter / 双击"});
+            keys.items.push_back(ModeGuidanceEntry{L"清除或退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标"};
+            mouse.notes.push_back(L"拖动创建或调整选区，选框外拖动旋转；按住 Shift 吸附 15°");
+            spec.sections.push_back(std::move(mouse));
+        } else if (IsRedactMode()) {
+            spec.title = L"打码";
+            ModeGuidanceSection keys{L"快捷键"};
+            addAction(keys, fasticc::ShortcutAction::Undo, fasticc::ShortcutContext::Edit, L"撤销笔画");
+            keys.items.push_back(ModeGuidanceEntry{L"确认应用", L"Enter"});
+            keys.items.push_back(ModeGuidanceEntry{L"退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标"};
+            mouse.notes.push_back(L"选框、套索或画笔；画笔滚轮调大小；右键圈选快速打码");
+            spec.sections.push_back(std::move(mouse));
+        } else if (IsSplitMode()) {
+            spec.title = L"分割";
+            ModeGuidanceSection keys{L"操作与缩放"};
+            const auto ctx = fasticc::ShortcutContext::Split;
+            addAction(keys, fasticc::ShortcutAction::Delete, ctx, L"删除分割线");
+            addAction(keys, fasticc::ShortcutAction::Undo, ctx, L"撤销");
+            addAction(keys, fasticc::ShortcutAction::BlackWhitePreview, ctx, L"黑白预览");
+            AppendModeGuidanceViewportBindings(keys, ctx);
+            keys.items.push_back(ModeGuidanceEntry{L"导出结果", L"Enter"});
+            keys.items.push_back(ModeGuidanceEntry{L"退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标"};
+            mouse.notes.push_back(L"单击加线、拖动调整、右键删线");
+            spec.sections.push_back(std::move(mouse));
+        } else if (IsChromaMode()) {
+            spec.title = L"抠像";
+            ModeGuidanceSection keys{L"操作与缩放"};
+            const auto ctx = fasticc::ShortcutContext::Edit;
+            addAction(keys, fasticc::ShortcutAction::Undo, ctx, L"撤销");
+            const auto bwKey = ModeGuidanceShortcutLabel(settings_.shortcutBlackWhitePreview);
+            if (!bwKey.empty()) keys.items.push_back(ModeGuidanceEntry{L"黑白预览", bwKey});
+            AppendModeGuidanceViewportBindings(keys, ctx);
+            keys.items.push_back(ModeGuidanceEntry{L"应用结果", L"Enter"});
+            keys.items.push_back(ModeGuidanceEntry{L"撤销或退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标"};
+            mouse.notes.push_back(L"单击取色，叠加移除或恢复");
+            spec.sections.push_back(std::move(mouse));
+        } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
+            // Compression review is deliberately a two-image, non-navigable
+            // comparison. Its only inspection shortcut is the DifferencePreview hold.
+            spec.title = L"压缩对比";
+            ModeGuidanceSection keys{L"快捷键"};
+            addAction(keys, fasticc::ShortcutAction::DifferencePreview,
+                fasticc::ShortcutContext::Compare, L"按住查看差异热力图");
+            if (keys.items.empty()) {
+                keys.notes.push_back(L"未绑定差异预览快捷键");
+            }
+            spec.sections.push_back(std::move(keys));
+        } else if (IsCompareVisualMode()) {
+            spec.title = L"对比";
+            const auto ctx = fasticc::ShortcutContext::Compare;
+            ModeGuidanceSection inspect{L"对比与检查"};
+            addAction(inspect, fasticc::ShortcutAction::DifferencePreview, ctx, L"按住差异热力图");
+            addAction(inspect, fasticc::ShortcutAction::ColorSampler, ctx, L"同步取色");
+            addAction(inspect, fasticc::ShortcutAction::BlackWhitePreview, ctx, L"黑白预览");
+            addAction(inspect, fasticc::ShortcutAction::Paste, ctx, L"粘贴对比");
+            addAction(inspect, fasticc::ShortcutAction::CompareGroupPrev, ctx, L"上一原图组");
+            addAction(inspect, fasticc::ShortcutAction::CompareGroupNext, ctx, L"下一原图组");
+            inspect.items.push_back(ModeGuidanceEntry{L"切换当前窗格", L"← / →"});
+            inspect.items.push_back(ModeGuidanceEntry{L"退出对比", L"Esc"});
+            spec.sections.push_back(std::move(inspect));
+            ModeGuidanceSection view{L"视图与面板"};
+            AppendModeGuidanceViewportBindings(view, ctx, L"适应当前窗格", L"实际大小");
+            addAction(view, fasticc::ShortcutAction::ToggleThumbnailBrowser, ctx, L"缩略图墙");
+            addAction(view, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
+            addAction(view, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+            view.notes.push_back(L"鼠标拖拽调整当前窗格，使用工具栏导航和切换原图组");
+            spec.sections.push_back(std::move(view));
+        } else if (CurrentBrowseContentIsModel() ||
+                   advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
+            spec.title = L"3D 模型";
+            const auto ctx = fasticc::ShortcutContext::Model3D;
+            ModeGuidanceSection keys{L"视角与显示"};
+            addAction(keys, fasticc::ShortcutAction::ModelRollHold, ctx, L"按住滚动视角");
+            addAction(keys, fasticc::ShortcutAction::ModelResetRoll, ctx, L"重置旋转角度");
+            addAction(keys, fasticc::ShortcutAction::Fit, ctx, L"复位视角");
+            addAction(keys, fasticc::ShortcutAction::ZoomIn, ctx, L"拉近");
+            addAction(keys, fasticc::ShortcutAction::ZoomOut, ctx, L"推远");
+            addAction(keys, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
+            addAction(keys, fasticc::ShortcutAction::Fullscreen, ctx, L"全屏");
+            addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标操作"};
+            mouse.notes.push_back(L"左键拖动旋转；中键拖动平移；滚轮推拉镜头；Ctrl + 滚轮调整焦距");
+            spec.sections.push_back(std::move(mouse));
+        } else if (SequenceActive() || IsSequenceWorkspace()) {
+            spec.title = L"序列帧";
+            const auto ctx = fasticc::ShortcutContext::Sequence;
+            ModeGuidanceSection keys{L"播放与帧导航"};
+            addAction(keys, fasticc::ShortcutAction::PlayPause, ctx, L"播放 / 暂停");
+            addAction(keys, fasticc::ShortcutAction::Previous, ctx, L"上一帧");
+            addAction(keys, fasticc::ShortcutAction::Next, ctx, L"下一帧");
+            addAction(keys, fasticc::ShortcutAction::FirstItem, ctx, L"首帧");
+            addAction(keys, fasticc::ShortcutAction::LastItem, ctx, L"末帧");
+            AppendModeGuidanceViewportBindings(keys, ctx, L"适应窗口", L"实际大小");
+            addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+            keys.items.push_back(ModeGuidanceEntry{L"退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection bar{L"工具栏"};
+            bar.notes.push_back(L"通过工具栏调整 FPS 或打开序列文件夹");
+            spec.sections.push_back(std::move(bar));
+        } else if (pdfRuntime_.DocumentActive()) {
+            const auto ctx = fasticc::ShortcutContext::Pdf;
+            if (pdfRuntime_.PageSelectionActive()) {
+                spec.title = L"PDF 选页";
+                ModeGuidanceSection keys{L"操作"};
+                keys.items.push_back(ModeGuidanceEntry{L"全选页", L"Ctrl+A"});
+                addAction(keys, fasticc::ShortcutAction::FirstItem, ctx, L"滚至顶部");
+                addAction(keys, fasticc::ShortcutAction::LastItem, ctx, L"滚至底部");
+                keys.items.push_back(ModeGuidanceEntry{L"确认选页", L"Enter"});
+                keys.items.push_back(ModeGuidanceEntry{L"取消选页", L"Esc"});
+                keys.notes.push_back(L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS");
+                spec.sections.push_back(std::move(keys));
+            } else {
+                spec.title = L"PDF 阅读";
+                ModeGuidanceSection keys{L"页面与视图"};
+                addAction(keys, fasticc::ShortcutAction::Previous, ctx, L"上一页");
+                addAction(keys, fasticc::ShortcutAction::Next, ctx, L"下一页");
+                addAction(keys, fasticc::ShortcutAction::FirstItem, ctx, L"首页");
+                addAction(keys, fasticc::ShortcutAction::LastItem, ctx, L"末页");
+                addAction(keys, fasticc::ShortcutAction::PdfSearch, ctx, L"文本搜索");
+                AppendModeGuidanceViewportBindings(keys, ctx, L"适应窗口", L"实际大小");
+                addAction(keys, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
+                addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+                keys.items.push_back(ModeGuidanceEntry{L"退出", L"Esc"});
+                keys.notes.push_back(L"工具栏支持文本处理、内容识别、导出图像与发送 PS");
+                spec.sections.push_back(std::move(keys));
+            }
+        } else if (FullEditorVisible()) {
+            spec.title = L"完整编辑";
+            const auto ctx = fasticc::ShortcutContext::Edit;
+            ModeGuidanceSection keys{L"编辑与视图"};
+            addAction(keys, fasticc::ShortcutAction::Save, ctx, L"保存");
+            addAction(keys, fasticc::ShortcutAction::Undo, ctx, L"撤销");
+            addAction(keys, fasticc::ShortcutAction::Redo, ctx, L"重做");
+            addAction(keys, fasticc::ShortcutAction::QuickCrop, ctx, L"裁剪工具");
+            addAction(keys, fasticc::ShortcutAction::DifferencePreview, ctx, L"按住差异热力图");
+            addAction(keys, fasticc::ShortcutAction::EditToggleOriginal, ctx, L"切换原图 / 结果");
+            AppendModeGuidanceViewportBindings(keys, ctx, L"适应窗口", L"实际大小");
+            addAction(keys, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+            keys.items.push_back(ModeGuidanceEntry{L"取消或退出", L"Esc"});
+            spec.sections.push_back(std::move(keys));
+            ModeGuidanceSection mouse{L"鼠标"};
+            mouse.notes.push_back(L"左侧选工具、右侧调参数；历史面板撤销/重做；文件菜单保存或保存副本");
+            spec.sections.push_back(std::move(mouse));
+        } else if (workspaceMode_ == WorkspaceMode::Normal) {
+            spec.title = L"浏览";
+            const auto ctx = fasticc::ShortcutContext::Normal;
+            ModeGuidanceSection nav{L"浏览与缩放"};
+            addAction(nav, fasticc::ShortcutAction::Previous, ctx, L"上一张");
+            addAction(nav, fasticc::ShortcutAction::Next, ctx, L"下一张");
+            addAction(nav, fasticc::ShortcutAction::FirstItem, ctx, L"首张");
+            addAction(nav, fasticc::ShortcutAction::LastItem, ctx, L"末张");
+            addAction(nav, fasticc::ShortcutAction::Fit, ctx, L"适应窗口");
+            addAction(nav, fasticc::ShortcutAction::Actual, ctx, L"实际大小");
+            addAction(nav, fasticc::ShortcutAction::ZoomIn, ctx, L"放大");
+            addAction(nav, fasticc::ShortcutAction::ZoomOut, ctx, L"缩小");
+            addAction(nav, fasticc::ShortcutAction::Fullscreen, ctx, L"全屏");
+            addAction(nav, fasticc::ShortcutAction::Reload, ctx, L"刷新重载");
+            if (CanSwitchRawJpegGroupMember()) {
+                addAction(nav, fasticc::ShortcutAction::SwitchRawJpeg, ctx, L"切换 RAW/JPEG");
+            }
+            spec.sections.push_back(std::move(nav));
+
+            ModeGuidanceSection edit{L"编辑与画面"};
+            addAction(edit, fasticc::ShortcutAction::Open, ctx, L"打开");
+            if (CanCopyCurrentImage()) {
+                addAction(edit, fasticc::ShortcutAction::Copy, ctx, L"复制");
+            }
+            addAction(edit, fasticc::ShortcutAction::Paste, ctx, L"粘贴");
+            if (!advancedPreviewHost_.Browse2DActive()) {
+                if (CurrentOperationGate().CanCommit().allowed) {
+                    addAction(edit, fasticc::ShortcutAction::Save, ctx, L"保存");
+                }
+                addAction(edit, fasticc::ShortcutAction::QuickCrop, ctx, L"快速裁剪");
+                addAction(edit, fasticc::ShortcutAction::RotateLeft, ctx, L"左转 90°");
+                addAction(edit, fasticc::ShortcutAction::RotateRight, ctx, L"右转 90°");
+                addAction(edit, fasticc::ShortcutAction::Invert, ctx, L"反相");
+                addAction(edit, fasticc::ShortcutAction::Undo, ctx, L"撤销");
+                addAction(edit, fasticc::ShortcutAction::Redo, ctx, L"重做");
+                addAction(edit, fasticc::ShortcutAction::Delete, ctx, L"删除");
+            }
+            addAction(edit, fasticc::ShortcutAction::BlackWhitePreview, ctx, L"黑白预览");
+            addAction(edit, fasticc::ShortcutAction::ColorSampler, ctx, L"颜色取样");
+            spec.sections.push_back(std::move(edit));
+
+            ModeGuidanceSection tools{L"面板与动图"};
+            addAction(tools, fasticc::ShortcutAction::ToggleThumbnailBrowser, ctx, L"缩略图墙");
+            addAction(tools, fasticc::ShortcutAction::ToggleFileDetails, ctx, L"文件信息");
+            addAction(tools, fasticc::ShortcutAction::ModeHelp, ctx, L"本模式帮助");
+            if (StandaloneAnimationActive()) {
+                addAction(tools, fasticc::ShortcutAction::PlayPause, ctx, L"播放 / 暂停");
+                addAction(tools, fasticc::ShortcutAction::StepFramePrev, ctx, L"上一帧");
+                addAction(tools, fasticc::ShortcutAction::StepFrameNext, ctx, L"下一帧");
+            }
+            spec.sections.push_back(std::move(tools));
+
+            ModeGuidanceSection mouse{L"鼠标与手势"};
+            const wchar_t* wheel = settings_.wheelBehavior == 1
+                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
+            mouse.notes.push_back(std::wstring(L"左键拖拽漫游 / ") + wheel);
+            if (settings_.rightMouseGestures) {
+                mouse.notes.push_back(L"右键手势：水平拖进入对比；快速画圈快速打码；竖直拖调对比度");
+            }
+            spec.sections.push_back(std::move(mouse));
+        }
+
+        return spec;
     }
 
     std::wstring BuildModeGuidanceText() const {
-        std::wstring hint;
-        std::wstring title;
-        if (IsCropMode()) {
-            title = L"裁剪";
-            hint = L"鼠标：拖动选区或四角外旋转；Shift 吸附 15°\n键盘：Enter / 框内双击确认；Esc 清除选框或退出";
-        } else if (IsRedactMode()) {
-            title = L"打码";
-            hint = L"鼠标：选框、套索或画笔；画笔滚轮调大小\n右键圈选快速打码\n键盘：Ctrl+Z 撤销；Enter 确认；Esc 退出";
-        } else if (IsSplitMode()) {
-            title = L"分割";
-            hint = L"鼠标：单击加线、拖动调整、右键删线\n键盘：Delete 删线；Ctrl+Z 撤销；+/- 缩放\nEnter 导出；Esc 退出";
-            AppendModeGuidanceViewportBindings(hint);
-        } else if (IsChromaMode()) {
-            title = L"抠像";
-            hint = L"鼠标：单击取色，叠加移除或恢复\n键盘：Ctrl+Z 撤销；+/- 缩放；Enter 应用\nEsc 撤销本次或退出";
-            AppendModeGuidanceViewportBindings(hint);
-        } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
-            // Compression review is deliberately a two-image, non-navigable
-            // comparison. Its only inspection shortcut is the D hold preview.
-            title = L"压缩对比";
-            hint = L"键盘：按住 D 查看差异热力图";
-        } else if (IsCompareVisualMode()) {
-            title = L"对比";
-            hint = L"鼠标：拖拽调整当前窗格\n键盘：按住 D 查看差异\n使用对比工具栏导航和切换原图组";
-            const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
-                fasticc::ShortcutContext::Compare);
-            const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
-                fasticc::ShortcutContext::Compare);
-            if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
-            if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
-            hint += L"\nEsc 退出对比";
-        } else if (CurrentBrowseContentIsModel() ||
-                   advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
-            title = L"3D 模型";
-            hint = L"左键拖动旋转；中键拖动平移\n滚轮推拉镜头；Ctrl + 滚轮调整焦距\nR 复位视角和焦距；H 显示或隐藏文件信息";
-        } else if (SequenceActive() || IsSequenceWorkspace()) {
-            title = L"序列帧";
-            hint = L"键盘：Space 播放/暂停；Home/End 首/末帧\n工具栏调整 FPS 或打开文件";
-            const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
-                fasticc::ShortcutContext::Sequence);
-            const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
-                fasticc::ShortcutContext::Sequence);
-            if (!previous.empty()) hint += L"\n" + previous + L" 上一帧";
-            if (!next.empty()) hint += L" — " + next + L" 下一帧";
-            hint += L"\n通过序列工具栏的打开按钮选择文件 — Esc 退出";
-        } else if (pdfRuntime_.DocumentActive()) {
-            title = pdfRuntime_.PageSelectionActive() ? L"PDF 选页" : L"PDF 阅读";
-            hint = pdfRuntime_.PageSelectionActive()
-                ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
-                : L"工具栏上一页/下一页 — 查看与搜索 PDF 内容\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
-            if (!pdfRuntime_.PageSelectionActive()) {
-                const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
-                    fasticc::ShortcutContext::Pdf);
-                const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
-                    fasticc::ShortcutContext::Pdf);
-                if (!fit.empty()) hint += L"\n" + fit + L" 适应窗口";
-                if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+        const ModeGuidanceSpec spec = BuildModeGuidanceSpec();
+        if (spec.title.empty() || spec.sections.empty()) return {};
+        std::wstring text = spec.title;
+        for (const auto& section : spec.sections) {
+            if (section.items.empty() && section.notes.empty()) continue;
+            if (!section.heading.empty()) text += L"\n" + section.heading;
+            for (const auto& item : section.items) {
+                text += L"\n" + item.key + L" " + item.label;
             }
-        } else if (FullEditorVisible()) {
-            title = L"完整编辑";
-            hint = L"鼠标：左侧选工具、右侧调参数；历史面板撤销/重做\n文件菜单保存或保存副本\n键盘：Esc 按编辑状态取消或退出";
-        } else if (workspaceMode_ == WorkspaceMode::Normal) {
-            title = L"浏览";
-            const wchar_t* wheel = settings_.wheelBehavior == 1
-                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
-            hint = std::wstring(L"鼠标：拖拽漫游 / ") + wheel + L"\n键盘：";
-            const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
-                if (!binding.empty()) {
-                    hint += L"\n" + binding + L" " + action;
-                }
-            };
-            const auto context = fasticc::ShortcutContext::Normal;
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous, context), L"上一张");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Next, context), L"下一张");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Open, context), L"打开");
-            if (CanCopyCurrentImage())
-                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Copy, context), L"复制");
-            if (!advancedPreviewHost_.Browse2DActive()) {
-                if (CurrentOperationGate().CanCommit().allowed)
-                    append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Save, context), L"保存");
-                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::QuickCrop, context), L"快速裁剪");
+            for (const auto& note : section.notes) {
+                text += L"\n" + note;
             }
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::ToggleThumbnailBrowser, context), L"缩略图");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::ToggleFileDetails, context), L"文件信息");
-            if (CanSwitchRawJpegGroupMember())
-                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::SwitchRawJpeg, context), L"切换 RAW/JPEG");
-            hint += L"\n启用右键手势时可从单图进入对比";
         }
-
-        return hint.empty() ? std::wstring{} : title + L"\n" + hint;
+        return text;
     }
 
     void DrawModeGuidanceOverlay() {
@@ -37234,8 +38681,8 @@ void RefreshUiFeedbackTicker() {
             modeGuidanceRect_ = modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
             return;
         }
-        const std::wstring hint = ModeGuidancePopupAvailable() ? BuildModeGuidanceText() : std::wstring{};
-        if (hint.empty()) {
+        const ModeGuidanceSpec spec = ModeGuidancePopupAvailable() ? BuildModeGuidanceSpec() : ModeGuidanceSpec{};
+        if (spec.title.empty() || spec.sections.empty()) {
             modeGuidanceRect_ = modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
             modeGuidancePopupOpen_ = false;
             modeGuidancePopupAnimating_ = false;
@@ -37245,8 +38692,8 @@ void RefreshUiFeedbackTicker() {
 
         modeGuidanceStartedAt_ = 1u;
         const RECT viewport = OverlaySafeViewportRect();
-        const float padH = UiF(11.0f);
-        const float padV = UiF(6.0f);
+        const float padH = UiF(14.0f);
+        const float padV = UiF(10.0f);
         const float horizontalMargin = UiF(10.0f);
         const float viewportWidth = std::max(UiF(1.0f),
             static_cast<float>(viewport.right - viewport.left) - horizontalMargin * 2.0f - UiF(26.0f));
@@ -37255,29 +38702,144 @@ void RefreshUiFeedbackTicker() {
                 EditorToolRailAnimatedRect().right - UiF(14.0f)
             : viewportWidth;
         const float availableWidth = std::max(UiF(1.0f), std::min(viewportWidth, canvasWidth));
-        IDWriteTextLayout* layout = nullptr;
-        if (FAILED(dwriteFactory_->CreateTextLayout(
-                hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_,
-                std::max(UiF(1.0f), std::min(UiF(520.0f), availableWidth) - padH * 2.0f),
-                UiF(10000.0f), &layout)) || !layout) return;
-        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        DWRITE_TEXT_METRICS metrics{};
-        layout->GetMetrics(&metrics);
+        const float baseFont = std::max(UiF(11.0f), timelineTextFormat_->GetFontSize());
+        const float keyPadH = UiF(6.0f);
+        const float keyHeight = UiF(18.0f);
+        const float rowHeight = UiF(22.0f);
+        const float rowGap = UiF(4.0f);
+        const float colGap = UiF(16.0f);
+        const float headingHeight = UiF(18.0f);
+        const float sectionGap = UiF(8.0f);
 
-        const float width = std::min(
-            std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
-            availableWidth);
+        auto createTextLayout = [&](const std::wstring& text, float maxW, float fontSize,
+                                    DWRITE_FONT_WEIGHT weight, DWRITE_WORD_WRAPPING wrap,
+                                    DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) -> IDWriteTextLayout* {
+            IDWriteTextLayout* layout = nullptr;
+            if (FAILED(dwriteFactory_->CreateTextLayout(
+                    text.c_str(), static_cast<UINT32>(text.size()), timelineTextFormat_,
+                    std::max(UiF(1.0f), maxW), UiF(4000.0f), &layout)) || !layout) {
+                SafeRelease(layout);
+                return nullptr;
+            }
+            const DWRITE_TEXT_RANGE all{0u, static_cast<UINT32>(text.size())};
+            layout->SetFontSize(fontSize, all);
+            layout->SetFontWeight(weight, all);
+            layout->SetTextAlignment(align);
+            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            layout->SetWordWrapping(wrap);
+            return layout;
+        };
+
+        std::size_t totalItems = 0u;
+        float maxItemNeed = 0.0f;
+        float maxNoteNatural = 0.0f;
+        float maxHeadingWidth = 0.0f;
+        const float titleWidth = MeasureSingleLineTextWidth(spec.title, timelineTextFormat_) * 1.15f;
+        for (const auto& section : spec.sections) {
+            if (!section.heading.empty()) {
+                maxHeadingWidth = std::max(maxHeadingWidth,
+                    MeasureSingleLineTextWidth(section.heading, timelineTextFormat_));
+            }
+            totalItems += section.items.size();
+            for (const auto& item : section.items) {
+                const float labelW = MeasureSingleLineTextWidth(item.label, timelineTextFormat_);
+                const float keyW = MeasureSingleLineTextWidth(item.key, timelineTextFormat_) * 0.92f + keyPadH * 2.0f;
+                maxItemNeed = std::max(maxItemNeed, labelW + UiF(12.0f) + keyW);
+            }
+            for (const auto& note : section.notes) {
+                maxNoteNatural = std::max(maxNoteNatural,
+                    MeasureSingleLineTextWidth(note, timelineTextFormat_) * 0.94f + UiF(8.0f));
+            }
+        }
+
+        const float maxInner = std::max(UiF(1.0f), std::min(UiF(560.0f), availableWidth) - padH * 2.0f);
+        float innerWidth = 0.0f;
+        if (maxInner >= UiF(400.0f) && totalItems >= 3u) {
+            const float colNatural = std::max(UiF(190.0f), std::min((maxInner - colGap) * 0.5f, maxItemNeed));
+            innerWidth = std::min(maxInner, std::max(colNatural * 2.0f + colGap,
+                std::min(maxInner, std::max(titleWidth, maxNoteNatural))));
+        } else {
+            const float singleNeed = std::max({titleWidth, maxHeadingWidth, maxItemNeed,
+                std::min(maxInner, maxNoteNatural)});
+            innerWidth = std::min(maxInner, std::max(UiF(210.0f), singleNeed));
+        }
+
+        struct MeasuredNote {
+            std::wstring text;
+            float height = 0.0f;
+        };
+        struct MeasuredSection {
+            std::wstring heading;
+            std::vector<ModeGuidanceEntry> items;
+            std::vector<MeasuredNote> notes;
+            int columns = 1;
+            float colWidth = 0.0f;
+        };
+        auto measureSections = [&](float layoutInnerWidth, std::vector<MeasuredSection>& outSections,
+                                   float& outTitleHeight) -> float {
+            outSections.clear();
+            IDWriteTextLayout* titleLayout = createTextLayout(
+                spec.title, layoutInnerWidth, baseFont * 1.15f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TEXT_METRICS tm{};
+            if (titleLayout) {
+                titleLayout->GetMetrics(&tm);
+                SafeRelease(titleLayout);
+            }
+            outTitleHeight = std::max(UiF(18.0f), tm.height);
+            float y = padV + outTitleHeight + UiF(8.0f);
+            const bool twoCols = layoutInnerWidth >= UiF(400.0f);
+
+            for (std::size_t sIdx = 0u; sIdx < spec.sections.size(); ++sIdx) {
+                const auto& src = spec.sections[sIdx];
+                if (src.items.empty() && src.notes.empty()) continue;
+                MeasuredSection ms;
+                ms.heading = src.heading;
+                ms.items = src.items;
+                ms.columns = (twoCols && src.items.size() >= 2u) ? 2 : 1;
+                ms.colWidth = ms.columns == 2
+                    ? std::max(UiF(1.0f), (layoutInnerWidth - colGap) * 0.5f)
+                    : layoutInnerWidth;
+
+                if (!ms.heading.empty()) {
+                    y += headingHeight + UiF(3.0f);
+                }
+                if (!ms.items.empty()) {
+                    const std::size_t rows = (ms.items.size() + static_cast<std::size_t>(ms.columns) - 1u) /
+                        static_cast<std::size_t>(ms.columns);
+                    y += static_cast<float>(rows) * (rowHeight + rowGap);
+                }
+                for (const auto& note : src.notes) {
+                    IDWriteTextLayout* nl = createTextLayout(
+                        note, layoutInnerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_WORD_WRAPPING_WRAP);
+                    DWRITE_TEXT_METRICS nm{};
+                    if (nl) {
+                        nl->GetMetrics(&nm);
+                        SafeRelease(nl);
+                    }
+                    const float nh = std::max(UiF(15.0f), nm.height);
+                    ms.notes.push_back(MeasuredNote{note, nh});
+                    y += nh + UiF(3.0f);
+                }
+                outSections.push_back(std::move(ms));
+                if (sIdx + 1u < spec.sections.size()) y += sectionGap;
+            }
+            return y + padV;
+        };
+
+        std::vector<MeasuredSection> measuredSections;
+        float titleHeight = 0.0f;
+        float totalContentHeight = measureSections(innerWidth, measuredSections, titleHeight);
+
+        const float width = std::min(innerWidth + padH * 2.0f, availableWidth);
         const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelRect();
         const float popupBottom = FullEditorVisible()
             ? static_cast<float>(viewport.bottom) - UiF(6.0f)
             : std::min(static_cast<float>(viewport.bottom) - UiF(6.0f), panelForHeight.top - UiF(6.0f));
         const float maxPopupHeight = std::max(UiF(28.0f),
             popupBottom - static_cast<float>(viewport.top) - UiF(6.0f));
-        const float height = std::min(maxPopupHeight,
-            std::max(UiF(28.0f), metrics.height + padV * 2.0f));
-        layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
+        float height = std::min(maxPopupHeight, std::max(UiF(28.0f), totalContentHeight));
 
         const float diameter = UiF(22.0f);
         D2D1_POINT_2F anchor{};
@@ -37287,7 +38849,6 @@ void RefreshUiFeedbackTicker() {
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
             if (rail.right <= rail.left || rail.bottom <= rail.top) {
                 modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
-                SafeRelease(layout);
                 return;
             }
             modeGuidanceTriggerRect_ = EditorModeGuidanceControlRect(rail);
@@ -37296,22 +38857,24 @@ void RefreshUiFeedbackTicker() {
             const float canvasRight = std::max(anchor.x + UiF(1.0f),
                 std::min(canvas.right, static_cast<float>(viewport.right)) - UiF(6.0f));
             const float visibleWidth = std::min(width, std::max(UiF(1.0f), canvasRight - anchor.x));
+            if (visibleWidth + 0.5f < width) {
+                innerWidth = std::max(UiF(1.0f), visibleWidth - padH * 2.0f);
+                totalContentHeight = measureSections(innerWidth, measuredSections, titleHeight);
+                height = std::min(maxPopupHeight, std::max(UiF(28.0f), totalContentHeight));
+            }
             const float left = std::min(anchor.x, canvasRight - visibleWidth);
             const float top = std::clamp(anchor.y, static_cast<float>(viewport.top) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.top) + UiF(6.0f),
                     static_cast<float>(viewport.bottom) - height - UiF(6.0f)));
-            layout->SetMaxWidth(std::max(UiF(1.0f), visibleWidth - padH * 2.0f));
             finalPopupRect = D2D1::RectF(left, top, left + visibleWidth, top + height);
         } else {
             const D2D1_RECT_F panel = ToolbarPanelRect();
             if (panel.right <= panel.left || panel.bottom <= panel.top) {
                 modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
-                SafeRelease(layout);
                 return;
             }
             RECT helpRect{};
             if (!modeHelpButton_ || !GetWindowRect(modeHelpButton_, &helpRect)) {
-                SafeRelease(layout);
                 return;
             }
             MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
@@ -37327,21 +38890,16 @@ void RefreshUiFeedbackTicker() {
             finalPopupRect = D2D1::RectF(left, bottom - height, left + width, bottom);
         }
 
-        // Measure again at the final width. Keep the full layout under the
-        // viewport clip; overflowing content scrolls instead of being discarded.
-        layout->GetMetrics(&metrics);
-        modeGuidanceScrollMaximum_ = std::max(0.0f, metrics.height + padV * 2.0f - height);
+        modeGuidanceScrollMaximum_ = std::max(0.0f, totalContentHeight - height);
         modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_, 0.0f, modeGuidanceScrollMaximum_);
-        const auto titleEnd = hint.find(L'\n');
-        layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_RANGE{0u, static_cast<UINT32>(titleEnd == std::wstring::npos ? hint.size() : titleEnd)});
+        const float finalWidth = finalPopupRect.right - finalPopupRect.left;
         const float progress = ModeGuidancePopupProgress();
         const D2D1_RECT_F rect = FullEditorVisible()
             ? D2D1::RectF(finalPopupRect.left, finalPopupRect.top,
-                finalPopupRect.left + (finalPopupRect.right - finalPopupRect.left) * progress,
+                finalPopupRect.left + finalWidth * progress,
                 finalPopupRect.top + height * progress)
             : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
-                finalPopupRect.left + width * progress, finalPopupRect.bottom);
+                finalPopupRect.left + finalWidth * progress, finalPopupRect.bottom);
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         if (advancedPreviewHost_.Browse2DActive() &&
             (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) SyncAdvancedPreviewToolbarOcclusion();
@@ -37369,12 +38927,13 @@ void RefreshUiFeedbackTicker() {
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             renderTarget_->DrawTextW(question, 1u, timelineTextFormat_,
                 modeGuidanceTriggerRect_, triggerText, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
         SafeRelease(triggerText);
         SafeRelease(triggerBackground);
 
         if (progress <= 0.001f) {
-            SafeRelease(layout);
             return;
         }
 
@@ -37382,8 +38941,23 @@ void RefreshUiFeedbackTicker() {
             D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), progress * 0.95f);
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.35f);
-        ID2D1SolidColorBrush* text = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(0.96f, 0.96f, 0.96f, 1.0f), progress * 0.96f);
+        ID2D1SolidColorBrush* titleBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(0.97f, 0.97f, 0.97f, 1.0f), progress * 0.98f);
+        ID2D1SolidColorBrush* dividerBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.12f);
+        ID2D1SolidColorBrush* headingBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(1.0f, 0.70f, 0.34f, 1.0f), progress * 0.95f);
+        ID2D1SolidColorBrush* itemTextBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(0.92f, 0.92f, 0.92f, 1.0f), progress * 0.96f);
+        ID2D1SolidColorBrush* noteBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(0.76f, 0.76f, 0.76f, 1.0f), progress * 0.94f);
+        ID2D1SolidColorBrush* keyBgBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.10f);
+        ID2D1SolidColorBrush* keyBorderBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.36f);
+        ID2D1SolidColorBrush* keyTextBrush = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(1.0f, 0.87f, 0.66f, 1.0f), progress * 0.98f);
+
         renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if (background) {
             renderTarget_->FillRoundedRectangle(
@@ -37393,17 +38967,132 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->DrawRoundedRectangle(
                 D2D1::RoundedRect(rect, UiF(6.0f), UiF(6.0f)), border, UiF(1.0f));
         }
-        if (text) {
-            renderTarget_->DrawTextLayout(
-                D2D1::Point2F(finalPopupRect.left + padH,
-                    finalPopupRect.top + padV - modeGuidanceScrollOffset_),
-                layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+        const float contentLeft = finalPopupRect.left + padH;
+        float cursorY = finalPopupRect.top + padV - modeGuidanceScrollOffset_;
+        if (titleBrush) {
+            IDWriteTextLayout* titleLayout = createTextLayout(
+                spec.title, innerWidth, baseFont * 1.15f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_WORD_WRAPPING_WRAP);
+            if (titleLayout) {
+                renderTarget_->DrawTextLayout(
+                    D2D1::Point2F(contentLeft, cursorY),
+                    titleLayout, titleBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                SafeRelease(titleLayout);
+            }
+        }
+        cursorY += titleHeight + UiF(4.0f);
+        if (dividerBrush) {
+            renderTarget_->DrawLine(
+                D2D1::Point2F(contentLeft, cursorY),
+                D2D1::Point2F(contentLeft + innerWidth, cursorY),
+                dividerBrush, UiF(1.0f));
+        }
+        cursorY += UiF(4.0f);
+
+        for (std::size_t sIdx = 0u; sIdx < measuredSections.size(); ++sIdx) {
+            const auto& sec = measuredSections[sIdx];
+            if (!sec.heading.empty()) {
+                if (headingBrush) {
+                    IDWriteTextLayout* headLayout = createTextLayout(
+                        sec.heading, innerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                        DWRITE_WORD_WRAPPING_NO_WRAP);
+                    if (headLayout) {
+                        renderTarget_->DrawTextLayout(
+                            D2D1::Point2F(contentLeft, cursorY),
+                            headLayout, headingBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        SafeRelease(headLayout);
+                    }
+                }
+                cursorY += headingHeight + UiF(3.0f);
+            }
+            if (!sec.items.empty()) {
+                const std::size_t rows = (sec.items.size() + static_cast<std::size_t>(sec.columns) - 1u) /
+                    static_cast<std::size_t>(sec.columns);
+                for (std::size_t r = 0u; r < rows; ++r) {
+                    for (int c = 0; c < sec.columns; ++c) {
+                        const std::size_t idx = r * static_cast<std::size_t>(sec.columns) +
+                            static_cast<std::size_t>(c);
+                        if (idx >= sec.items.size()) break;
+                        const auto& item = sec.items[idx];
+                        const float cellLeft = contentLeft + static_cast<float>(c) * (sec.colWidth + colGap);
+                        const float cellRight = cellLeft + sec.colWidth;
+                        const float rawKeyW = MeasureSingleLineTextWidth(item.key, timelineTextFormat_) * 0.90f;
+                        const float pillW = std::clamp(rawKeyW + keyPadH * 2.0f,
+                            UiF(24.0f), std::max(UiF(24.0f), sec.colWidth * 0.56f));
+                        const float pillTop = cursorY + (rowHeight - keyHeight) * 0.5f;
+                        const D2D1_RECT_F pillRect = D2D1::RectF(
+                            cellRight - pillW, pillTop, cellRight, pillTop + keyHeight);
+                        const D2D1_ROUNDED_RECT pillRRect = D2D1::RoundedRect(pillRect, UiF(4.0f), UiF(4.0f));
+                        if (keyBgBrush) renderTarget_->FillRoundedRectangle(pillRRect, keyBgBrush);
+                        if (keyBorderBrush) renderTarget_->DrawRoundedRectangle(pillRRect, keyBorderBrush, UiF(1.0f));
+
+                        if (itemTextBrush) {
+                            const float labelMaxW = std::max(UiF(24.0f), pillRect.left - cellLeft - UiF(8.0f));
+                            IDWriteTextLayout* labelLayout = createTextLayout(
+                                item.label, labelMaxW, baseFont, DWRITE_FONT_WEIGHT_NORMAL,
+                                DWRITE_WORD_WRAPPING_NO_WRAP);
+                            if (labelLayout) {
+                                renderTarget_->PushAxisAlignedClip(
+                                    D2D1::RectF(cellLeft, cursorY, pillRect.left - UiF(6.0f), cursorY + rowHeight),
+                                    D2D1_ANTIALIAS_MODE_ALIASED);
+                                DWRITE_TEXT_METRICS lm{};
+                                labelLayout->GetMetrics(&lm);
+                                const float textY = cursorY + std::max(0.0f, (rowHeight - lm.height) * 0.5f);
+                                renderTarget_->DrawTextLayout(
+                                    D2D1::Point2F(cellLeft, textY),
+                                    labelLayout, itemTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                renderTarget_->PopAxisAlignedClip();
+                                SafeRelease(labelLayout);
+                            }
+                        }
+                        if (keyTextBrush) {
+                            IDWriteTextLayout* keyLayout = createTextLayout(
+                                item.key, std::max(UiF(1.0f), pillW - UiF(4.0f)), baseFont * 0.88f,
+                                DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_WORD_WRAPPING_NO_WRAP,
+                                DWRITE_TEXT_ALIGNMENT_CENTER);
+                            if (keyLayout) {
+                                DWRITE_TEXT_METRICS km{};
+                                keyLayout->GetMetrics(&km);
+                                const float ky = pillTop + std::max(0.0f, (keyHeight - km.height) * 0.5f);
+                                renderTarget_->DrawTextLayout(
+                                    D2D1::Point2F(pillRect.left + UiF(2.0f), ky),
+                                    keyLayout, keyTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                                SafeRelease(keyLayout);
+                            }
+                        }
+                    }
+                    cursorY += rowHeight + rowGap;
+                }
+            }
+            for (const auto& note : sec.notes) {
+                if (noteBrush) {
+                    IDWriteTextLayout* noteLayout = createTextLayout(
+                        note.text, innerWidth, baseFont * 0.92f, DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_WORD_WRAPPING_WRAP);
+                    if (noteLayout) {
+                        renderTarget_->DrawTextLayout(
+                            D2D1::Point2F(contentLeft, cursorY),
+                            noteLayout, noteBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        SafeRelease(noteLayout);
+                    }
+                }
+                cursorY += note.height + UiF(3.0f);
+            }
+            if (sIdx + 1u < measuredSections.size()) cursorY += sectionGap;
         }
         renderTarget_->PopAxisAlignedClip();
-        SafeRelease(text);
+
+        SafeRelease(keyTextBrush);
+        SafeRelease(keyBorderBrush);
+        SafeRelease(keyBgBrush);
+        SafeRelease(noteBrush);
+        SafeRelease(itemTextBrush);
+        SafeRelease(headingBrush);
+        SafeRelease(dividerBrush);
+        SafeRelease(titleBrush);
         SafeRelease(border);
         SafeRelease(background);
-        SafeRelease(layout);
     }
 
     bool EnsureProcessingLogoGeometry() {
@@ -37524,6 +39213,44 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(darkBase);
     }
 
+    void DrawEditorTopStatusPill(const std::wstring& label, float topOffsetDip = 12.0f) {
+        if (!renderTarget_ || !timelineTextFormat_ || label.empty()) return;
+        const RECT viewport = OverlaySafeViewportRect();
+        const float maxW = std::max(UiF(160.0f), static_cast<float>(viewport.right - viewport.left) - UiF(24.0f));
+        const float width = std::clamp(MeasureSingleLineTextWidth(label) + UiF(28.0f), UiF(150.0f), maxW);
+        const float height = UiF(28.0f);
+        const float centerX = (static_cast<float>(viewport.left) + static_cast<float>(viewport.right)) * 0.5f;
+        const float top = static_cast<float>(viewport.top) + UiF(topOffsetDip);
+        const D2D1_RECT_F box = D2D1::RectF(centerX - width * 0.5f, top, centerX + width * 0.5f, top + height);
+        ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
+            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.78f);
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
+            D2D1::ColorF(0.96f, 0.94f, 0.91f, 0.96f));
+        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(
+            D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f));
+        if (background) renderTarget_->FillRoundedRectangle(
+            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), background);
+        if (accent) renderTarget_->FillRectangle(
+            D2D1::RectF(box.left, box.top, box.left + UiF(3.0f), box.bottom), accent);
+        if (text) {
+            const DWRITE_TEXT_ALIGNMENT oldAlignment = timelineTextFormat_->GetTextAlignment();
+            const DWRITE_PARAGRAPH_ALIGNMENT oldParagraph = timelineTextFormat_->GetParagraphAlignment();
+            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
+                timelineTextFormat_, box, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            timelineTextFormat_->SetTextAlignment(oldAlignment);
+            timelineTextFormat_->SetParagraphAlignment(oldParagraph);
+        }
+        SafeRelease(accent); SafeRelease(text); SafeRelease(background);
+    }
+
+    void DrawEditorEffectsHiddenPill() {
+        if (!renderTarget_ || !editWorkspaceRuntime_.Active() || !editEffectsHidden_) return;
+        const float offset = QuickCropModeHintVisible() ? 48.0f : 12.0f;
+        DrawEditorTopStatusPill(L"原图对比中 · 按 Ctrl+H 恢复", offset);
+    }
+
     void DrawCenteredStatusOverlay() {
         if (!renderTarget_ || !timelineTextFormat_) return;
         std::wstring label;
@@ -37538,7 +39265,14 @@ void RefreshUiFeedbackTicker() {
         } else if (SequenceActive() && sequenceSession_.Buffering() && sequenceSession_.PlaybackRequested() && !sequenceSession_.Playing()) {
             label = L"正在缓冲序列帧…";
         }
-        if (label.empty()) return;
+        if (label.empty()) {
+            if (editWorkspaceRuntime_.Active() && pendingRestorePreviewToken_.generation != 0u) {
+                const float offset = (QuickCropModeHintVisible() ? 36.0f : 0.0f) +
+                    (editEffectsHidden_ ? 36.0f : 0.0f) + 12.0f;
+                DrawEditorTopStatusPill(L"正在恢复预览…", offset);
+            }
+            return;
+        }
 
 
         if (!dwriteFactory_) return;
@@ -37876,11 +39610,62 @@ void RefreshUiFeedbackTicker() {
                 corners[1], D2D1::Point2F((corners[1].x+corners[2].x)*0.5f,(corners[1].y+corners[2].y)*0.5f),
                 corners[2], D2D1::Point2F((corners[2].x+corners[3].x)*0.5f,(corners[2].y+corners[3].y)*0.5f),
                 corners[3], D2D1::Point2F((corners[3].x+corners[0].x)*0.5f,(corners[3].y+corners[0].y)*0.5f)}};
-            const float handle = UiF(5.0f);
-            for (const auto& point : points) {
-                const D2D1_RECT_F r = D2D1::RectF(point.x-handle, point.y-handle, point.x+handle, point.y+handle);
-                if (handleBrush) renderTarget_->FillRectangle(r, handleBrush);
-                renderTarget_->DrawRectangle(r, lineBrush, UiF(1.0f));
+            const std::array<CropDragMode, 8> pointModes{{
+                CropDragMode::TopLeft, CropDragMode::Top,
+                CropDragMode::TopRight, CropDragMode::Right,
+                CropDragMode::BottomRight, CropDragMode::Bottom,
+                CropDragMode::BottomLeft, CropDragMode::Left}};
+            CropDragMode highlightedHandle = cropDragMode_;
+            if (highlightedHandle == CropDragMode::None && hwnd_) {
+                POINT pt{};
+                if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                    highlightedHandle = HitTestCrop(pt.x, pt.y);
+                }
+            }
+            ID2D1SolidColorBrush* activeHandleBrush = GetCachedSolidColorBrush(
+                D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
+            for (std::size_t idx = 0; idx < points.size(); ++idx) {
+                const bool emphasized = pointModes[idx] == highlightedHandle;
+                const float handle = UiF(emphasized ? 6.5f : 5.0f);
+                const D2D1_RECT_F r = D2D1::RectF(points[idx].x-handle, points[idx].y-handle,
+                    points[idx].x+handle, points[idx].y+handle);
+                if (emphasized && activeHandleBrush) {
+                    renderTarget_->FillRectangle(r, activeHandleBrush);
+                    renderTarget_->DrawRectangle(r, lineBrush, UiF(1.5f));
+                } else {
+                    if (handleBrush) renderTarget_->FillRectangle(r, handleBrush);
+                    renderTarget_->DrawRectangle(r, lineBrush, UiF(1.0f));
+                }
+            }
+            SafeRelease(activeHandleBrush);
+            if (IsCropRotateDragMode(cropDragMode_)) {
+                const float snapped15 = std::round(cropRotationDegrees_ / 15.0f) * 15.0f;
+                const bool snapped = (GetKeyState(VK_SHIFT) & 0x8000) != 0 &&
+                    std::fabs(cropRotationDegrees_ - snapped15) < 0.05f;
+                wchar_t angleBuf[64]{};
+                swprintf_s(angleBuf, snapped ? L"%+.1f° · 吸附" : L"%+.1f°", cropRotationDegrees_);
+                const std::wstring angleText(angleBuf);
+                const float badgeW = std::max(UiF(72.0f), MeasureSingleLineTextWidth(angleText) + UiF(20.0f));
+                const float badgeH = UiF(26.0f);
+                const D2D1_RECT_F hud = D2D1::RectF(
+                    cropCenter.x - badgeW * 0.5f, cropCenter.y - badgeH * 0.5f,
+                    cropCenter.x + badgeW * 0.5f, cropCenter.y + badgeH * 0.5f);
+                ID2D1SolidColorBrush* hudBg = GetCachedSolidColorBrushWithOpacity(
+                    D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.80f);
+                if (hudBg) {
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(hud, UiF(6.0f), UiF(6.0f)), hudBg);
+                    SafeRelease(hudBg);
+                }
+                if (timelineTextFormat_) {
+                    const auto oldA = timelineTextFormat_->GetTextAlignment();
+                    const auto oldP = timelineTextFormat_->GetParagraphAlignment();
+                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    renderTarget_->DrawTextW(angleText.c_str(), static_cast<UINT32>(angleText.size()),
+                        timelineTextFormat_, hud, lineBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    timelineTextFormat_->SetTextAlignment(oldA);
+                    timelineTextFormat_->SetParagraphAlignment(oldP);
+                }
             }
         }
         SafeRelease(handleBrush); SafeRelease(gridBrush); SafeRelease(lineBrush); SafeRelease(dimBrush);
@@ -37920,16 +39705,43 @@ void RefreshUiFeedbackTicker() {
         return modifiers == fasticc::ShortcutModifiers(binding);
     }
 
-    std::uint16_t CurrentShortcutBinding(WPARAM key) const noexcept {
+    std::uint16_t CurrentShortcutBinding(WPARAM key, bool syntheticControl = false) const noexcept {
         std::uint8_t modifiers = 0u;
-        if (GetKeyState(VK_CONTROL) & 0x8000) modifiers |= fasticc::kShortcutModifierCtrl;
-        if (GetKeyState(VK_SHIFT) & 0x8000) modifiers |= fasticc::kShortcutModifierShift;
-        if (GetKeyState(VK_MENU) & 0x8000) modifiers |= fasticc::kShortcutModifierAlt;
+        if (syntheticControl || (GetKeyState(VK_CONTROL) & 0x8000) != 0) modifiers |= fasticc::kShortcutModifierCtrl;
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) modifiers |= fasticc::kShortcutModifierShift;
+        if ((GetKeyState(VK_MENU) & 0x8000) != 0) modifiers |= fasticc::kShortcutModifierAlt;
         return fasticc::MakeShortcutBinding(static_cast<std::uint8_t>(key & 0xffu), modifiers);
     }
 
+    bool ShortcutMatchesWithControl(std::uint16_t binding, WPARAM key, bool control) const noexcept {
+        return binding != 0u && CurrentShortcutBinding(key, control) == binding;
+    }
+
     bool AnyConfiguredShortcutMatches(WPARAM key) const noexcept {
-        return fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) != fasticc::ShortcutAction::None;
+        const std::uint16_t binding = CurrentShortcutBinding(key);
+        if (binding == 0u) return false;
+        for (const auto& definition : fasticc::kShortcutDefinitions) {
+            if (settings_.*definition.member == binding) return true;
+        }
+        return false;
+    }
+
+    bool ShortcutVirtualKeyMatchesAnyLatchOrNavigation(WPARAM key) const noexcept {
+        const std::uint8_t vk = static_cast<std::uint8_t>(key & 0xffu);
+        auto matchesKey = [key, vk](WPARAM latched, std::uint16_t configured) noexcept {
+            return (latched != 0 && latched == key) ||
+                (configured != 0u && fasticc::ShortcutVirtualKey(configured) == vk);
+        };
+        return matchesKey(colorSamplerActiveKey_, settings_.shortcutColorSampler) ||
+            matchesKey(fileDetailsActiveKey_, settings_.shortcutFileDetails) ||
+            matchesKey(compareDifferenceActiveKey_, settings_.shortcutDifferencePreview) ||
+            matchesKey(editDifferenceActiveKey_, settings_.shortcutDifferencePreview) ||
+            matchesKey(editOriginalActiveKey_, settings_.shortcutEditToggleOriginal) ||
+            matchesKey(modelRollActiveKey_, settings_.shortcutModelRollHold) ||
+            matchesKey(navigationHeldKey_, settings_.shortcutPrevious) ||
+            matchesKey(navigationHeldKey_, settings_.shortcutNext) ||
+            (settings_.shortcutModelResetRoll != 0u &&
+                fasticc::ShortcutVirtualKey(settings_.shortcutModelResetRoll) == vk);
     }
 
     short KeyZoomDelta(WPARAM key) const noexcept {
@@ -38647,30 +40459,87 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void HandleKeyUp(WPARAM key) {
-        if (fasticc::ShortcutVirtualKey(settings_.shortcutColorSampler) == static_cast<std::uint8_t>(key & 0xffu)) colorSamplerToggleKeyDown_ = false;
-        if (key == 'D') {
-            compareDifferenceKeyDown_ = false;
-            if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(true);
-            editDifferenceKeyDown_ = false;
-            if (editDifferencePreviewActive_) {
-                editDifferencePreviewActive_ = false;
-                editDifferenceImage_.reset();
-                SafeRelease(editDifferenceBitmap_);
-                InvalidateImageViewport();
+    void ReleaseDifferencePreviewHold() {
+        compareDifferenceKeyDown_ = false;
+        compareDifferenceActiveKey_ = 0;
+        if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(true);
+        editDifferenceKeyDown_ = false;
+        editDifferenceActiveKey_ = 0;
+        if (editDifferencePreviewActive_) {
+            editDifferencePreviewActive_ = false;
+            editDifferenceImage_.reset();
+            SafeRelease(editDifferenceBitmap_);
+            InvalidateImageViewport();
+        }
+    }
+
+    bool DispatchModeHelpCommand(fasticc::KeyRouteOwner routeOwner) {
+        if (routeOwner == fasticc::KeyRouteOwner::TextEntry ||
+            routeOwner == fasticc::KeyRouteOwner::ContextPopup) {
+            return false;
+        }
+        if (settings_.showModeHelpButton &&
+            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
+            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
+            if (HandleModeGuidanceClick(hx, hy)) return true;
+        }
+        if (!(contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) &&
+            !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) && !GetCapture()) {
+            std::wstring help;
+            if (editorPresentation_ == EditorPresentation::QuickOverlay) {
+                help = L"轻量编辑\n拖动创建裁剪选框，使用选框边角调整。Enter 确认当前工具，Esc 取消工具或按保存/放弃/取消流程退出。\n已有编辑与撤销历史由同一编辑会话保留；可切换完整编辑继续操作。";
+            } else if (ocrOverlay_.UsesSplitWorkspace()) {
+                help = L"文字识别\n在识别结果区域选择、搜索或复制文本。搜索框与文本输入优先处理自己的按键。\n使用关闭按钮返回图片；正在识别时取消由现有识别任务处理。";
+            } else if (advancedPreviewHost_.AdvancedActive()) {
+                const auto rollHold = fasticc::FormatShortcutBinding(settings_.shortcutModelRollHold);
+                const auto resetRoll = fasticc::FormatShortcutBinding(settings_.shortcutModelResetRoll);
+                help = L"高级预览\n使用预览工具栏切换视图、适应窗口或返回浏览。左键拖动环绕视角，中键拖动平移";
+                if (!rollHold.empty()) help += L"，按住 " + rollHold + L" 移动鼠标围绕模型几何中心旋转镜头视图";
+                if (!resetRoll.empty()) help += L"，" + resetRoll + L" 重置旋转角度";
+                help += L"。\n预览不会直接覆盖源文件。";
+            }
+            if (!help.empty()) {
+                ShowCenteredMessageBox(hwnd_, help.c_str(), L"模式帮助", MB_OK | MB_ICONINFORMATION);
+                return true;
             }
         }
-        if (key == 'H') editOriginalToggleKeyDown_ = false;
-        if (key == 'R' && modelViewRollKeyDown_) {
+        return false;
+    }
+
+    void HandleKeyUp(WPARAM key) {
+        const std::uint8_t vk = static_cast<std::uint8_t>(key & 0xffu);
+        if ((colorSamplerActiveKey_ != 0 && colorSamplerActiveKey_ == key) ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutColorSampler) == vk) {
+            colorSamplerToggleKeyDown_ = false;
+            colorSamplerActiveKey_ = 0;
+        }
+        if ((compareDifferenceActiveKey_ != 0 && compareDifferenceActiveKey_ == key) ||
+            (editDifferenceActiveKey_ != 0 && editDifferenceActiveKey_ == key) ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutDifferencePreview) == vk) {
+            ReleaseDifferencePreviewHold();
+        }
+        if ((editOriginalActiveKey_ != 0 && editOriginalActiveKey_ == key) ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutEditToggleOriginal) == vk) {
+            editOriginalToggleKeyDown_ = false;
+            editOriginalActiveKey_ = 0;
+        }
+        if (modelViewRollKeyDown_ &&
+            ((modelRollActiveKey_ != 0 && modelRollActiveKey_ == key) ||
+             fasticc::ShortcutVirtualKey(settings_.shortcutModelRollHold) == vk)) {
             ResetModelViewRollHold();
             FlushPendingModelOrbit();
             RefreshUiFeedbackTicker();
         }
-        if (fasticc::ShortcutVirtualKey(settings_.shortcutFileDetails) == static_cast<std::uint8_t>(key & 0xffu))
+        if ((fileDetailsActiveKey_ != 0 && fileDetailsActiveKey_ == key) ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutFileDetails) == vk) {
             fileDetailsToggleKeyDown_ = false;
+            fileDetailsActiveKey_ = 0;
+        }
         if (IsBrowseNavigationKey(key) ||
-            fasticc::ShortcutVirtualKey(settings_.shortcutPrevious) == static_cast<std::uint8_t>(key & 0xffu) ||
-            fasticc::ShortcutVirtualKey(settings_.shortcutNext) == static_cast<std::uint8_t>(key & 0xffu)) {
+            (navigationHeldKey_ != 0 && navigationHeldKey_ == key) ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutPrevious) == vk ||
+            fasticc::ShortcutVirtualKey(settings_.shortcutNext) == vk) {
             EndBrowseKeyHold(key);
         }
     }
@@ -38702,9 +40571,10 @@ void RefreshUiFeedbackTicker() {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    void ToggleDetailsPresentationFallback() {
+    void ToggleDetailsPresentationFallback(WPARAM key = 0) {
         if (fileDetailsToggleKeyDown_) return;
         fileDetailsToggleKeyDown_ = true;
+        fileDetailsActiveKey_ = key;
         fileDetailsHidden_ = !fileDetailsHidden_;
         if (fileDetailsHidden_) {
             CancelShootingInfoRead();
@@ -38723,7 +40593,15 @@ void RefreshUiFeedbackTicker() {
             case Action::Open: OpenDialog(); break;
             case Action::Save: SaveCurrentEdits(); break;
             case Action::Copy: CopyCurrentImageToClipboard(); break;
+            case Action::Paste:
+                if (IsCompareVisualMode()) PasteClipboardIntoCompareAtCursor();
+                else PasteClipboardIntoNormal();
+                break;
+            case Action::Delete:
+                DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+                break;
             case Action::Invert: InvertCurrentImage(); break;
+            case Action::BlackWhitePreview: ToggleBlackWhitePreview(); break;
             case Action::Undo: UndoLastEdit(); break;
             case Action::Redo: RedoLastEdit(); break;
             case Action::Fit: SetFitMode(); break;
@@ -38731,13 +40609,16 @@ void RefreshUiFeedbackTicker() {
             case Action::Fullscreen: ToggleFullscreen(); break;
             case Action::Previous: BeginBrowseKeyHold(key); Navigate(-1); break;
             case Action::Next: BeginBrowseKeyHold(key); Navigate(1); break;
+            case Action::FirstItem: NavigateToBoundaryImage(false); break;
+            case Action::LastItem: NavigateToBoundaryImage(true); break;
             case Action::ColorSampler:
                 if (!colorSamplerToggleKeyDown_) {
                     colorSamplerToggleKeyDown_ = true;
+                    colorSamplerActiveKey_ = key;
                     if (colorSamplerActive_) ExitColorSampler(); else ToggleColorSampler();
                 }
                 break;
-            case Action::ToggleFileDetails: ToggleDetailsPresentationFallback(); break;
+            case Action::ToggleFileDetails: ToggleDetailsPresentationFallback(key); break;
             case Action::ToggleThumbnailBrowser:
                 if (navigationKeyAutoRepeat_) break;
                 if (ThumbnailInputActive()) {
@@ -38747,6 +40628,11 @@ void RefreshUiFeedbackTicker() {
                 } else {
                     ToggleViewportThumbnailBrowserAtCursor(true);
                 }
+                break;
+            case Action::ModeHelp:
+                DispatchModeHelpCommand(fasticc::ResolveKeyRoute(
+                    BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key),
+                    (GetKeyState(VK_CONTROL) & 0x8000) != 0));
                 break;
             case Action::QuickCrop: EnterQuickCrop(); break;
             case Action::RotateLeft:
@@ -38766,13 +40652,23 @@ void RefreshUiFeedbackTicker() {
                 if (!navigationKeyAutoRepeat_) SwitchRawJpegGroupMember();
                 break;
             case Action::Reload: ReloadCurrentFromDisk(); break;
+            case Action::PlayPause:
+                if (StandaloneAnimationActive()) ToggleGifPlayback();
+                break;
+            case Action::StepFramePrev:
+                if (StandaloneAnimationActive()) StepGifFrame(-1);
+                break;
+            case Action::StepFrameNext:
+                if (StandaloneAnimationActive()) StepGifFrame(1);
+                break;
             default: break;
         }
     }
 
     bool HandleConfiguredContextShortcut(WPARAM key, fasticc::ShortcutContext context) {
         using Action = fasticc::ShortcutAction;
-        const auto action = fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key));
+        const auto action = fasticc::ResolveConfiguredShortcut(
+            settings_, CurrentShortcutBinding(key), context);
         if (action == Action::None) return false;
         if (!fasticc::ShortcutActionAllowed(action, context)) return false;
         if (context == fasticc::ShortcutContext::Pdf) {
@@ -38780,6 +40676,36 @@ void RefreshUiFeedbackTicker() {
                 const auto page = PdfNavigationBasePage();
                 if (action == Action::Previous && page > 0u) RequestPdfPage(page - 1u);
                 if (action == Action::Next && page < pdfRuntime_.ReadingLastPage()) RequestPdfPage(page + 1u);
+                return true;
+            }
+            if (action == Action::FirstItem) {
+                if (pdfRuntime_.PageSelectionActive()) {
+                    pdfRuntime_.SetGalleryScrollRow(0);
+                    InvalidateImageViewport();
+                } else {
+                    RequestPdfPage(0u);
+                }
+                return true;
+            }
+            if (action == Action::LastItem) {
+                if (pdfRuntime_.PageSelectionActive()) {
+                    const auto metrics = CurrentPdfGalleryMetrics();
+                    const int rows = static_cast<int>(
+                        (pdfRuntime_.Document().PageCount() + metrics.columns - 1u) / metrics.columns);
+                    pdfRuntime_.SetGalleryScrollRow(std::max(0, rows - metrics.visibleRows));
+                    InvalidateImageViewport();
+                } else if (pdfRuntime_.Document().PageCount()) {
+                    RequestPdfPage(pdfRuntime_.ReadingLastPage());
+                }
+                return true;
+            }
+            if (action == Action::PdfSearch) {
+                if (!pdfRuntime_.PageSelectionActive()) BeginPdfTextSearch();
+                return true;
+            }
+            if (action == Action::ZoomIn || action == Action::ZoomOut) {
+                const short delta = static_cast<short>(action == Action::ZoomIn ? WHEEL_DELTA : -WHEEL_DELTA);
+                ZoomPdfByWheel(delta, ocrOverlay_.UsesSplitWorkspace() ? ViewportCenterPoint() : PdfZoomCursor());
                 return true;
             }
             if (action == Action::Fit) { ResetPdfZoomToFit(); return true; }
@@ -38797,13 +40723,52 @@ void RefreshUiFeedbackTicker() {
                 InvalidateVisibleComparePanes();
                 return true;
             }
-        } else if (context == fasticc::ShortcutContext::Sequence &&
-            (action == Action::Previous || action == Action::Next)) {
-            StepSequence(action == Action::Previous ? -1 : 1); return true;
-        } else if (context == fasticc::ShortcutContext::Model3D && action == Action::Fit) {
-            if (advancedPreviewHost_.AdvancedActive()) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-            else ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
-            return true;
+            if (action == Action::CompareGroupPrev || action == Action::CompareGroupNext) {
+                NavigateCompareFamily(action == Action::CompareGroupPrev ? -1 : 1);
+                return true;
+            }
+        } else if (context == fasticc::ShortcutContext::Sequence) {
+            if (action == Action::Previous || action == Action::Next) {
+                StepSequence(action == Action::Previous ? -1 : 1);
+                return true;
+            }
+            if (action == Action::FirstItem) { TryShowSequenceFrame(0u, true); return true; }
+            if (action == Action::LastItem) {
+                if (!sequenceSession_.Frames().empty()) {
+                    TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true);
+                }
+                return true;
+            }
+            if (action == Action::PlayPause) { ToggleSequencePlayback(); return true; }
+        } else if (context == fasticc::ShortcutContext::Model3D) {
+            if (action == Action::ModelRollHold) { BeginModelViewRollHold(key); return true; }
+            if (action == Action::ModelResetRoll) {
+                if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
+                return true;
+            }
+            if (action == Action::Fit) {
+                if (advancedPreviewHost_.AdvancedActive()) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+                else ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
+                return true;
+            }
+        } else if (context == fasticc::ShortcutContext::Edit) {
+            // Edit workspace commits, undo/redo, quick-crop tool switch, and
+            // inspection toggles are handled exclusively by HandleEditWorkspaceKeyRoute
+            // against EditSession rather than Normal-mode handlers.
+            if (action == Action::Save || action == Action::Undo || action == Action::Redo ||
+                action == Action::QuickCrop || action == Action::DifferencePreview ||
+                action == Action::EditToggleOriginal) {
+                return false;
+            }
+        } else if (context == fasticc::ShortcutContext::Normal) {
+            if ((action == Action::PlayPause || action == Action::StepFramePrev || action == Action::StepFrameNext) &&
+                !StandaloneAnimationActive()) {
+                // On static images, Space navigates forward via HandleNormalKeyRoute.
+                return false;
+            }
+            if (action == Action::Reload && CurrentBrowseContentIsModel()) {
+                return false;
+            }
         }
         ExecuteShortcutAction(action, key);
         return true;
@@ -38910,6 +40875,8 @@ void RefreshUiFeedbackTicker() {
         ctx.editHasActiveTool = (editActiveTool_ != fasticc::EditTool::None);
         ctx.editQuickCropActive = (editActiveTool_ == fasticc::EditTool::CropTransform &&
                                    quickEditAction_ == QuickEditAction::Crop);
+        ctx.editCropHasPendingSelection = (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                                           (cropDragMode_ != CropDragMode::None || cropHasSelection_));
 
         ctx.thumbnailBrowserVisible = ThumbnailInputActive();
 
@@ -39023,16 +40990,35 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case fasticc::EscapeActionTarget::QuickEditWorkspace:
                 RequestExitEditWorkspace(); return true;
+            case fasticc::EscapeActionTarget::EditCropSelection:
+                if (!CurrentOperationGate().CanMutateImage().allowed) return true;
+                HandleCropEscape();
+                return true;
             case fasticc::EscapeActionTarget::EditQuickCrop:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
                 CancelEditorCrop(); return true;
             case fasticc::EscapeActionTarget::EditTool:
                 if (!CurrentOperationGate().CanMutateImage().allowed) return true;
-                DeactivateEditorTool(EditorToolExitReason::Escape);
-                RefreshEditSessionPreview();
-                LayoutToolbarButtons();
-                UpdateToolbarState();
-                InvalidateImageViewport();
+                {
+                    ScopedEditorLayoutRedraw redraw(this, !FullEditorVisible(), FullEditorVisible());
+                    DeactivateEditorTool(EditorToolExitReason::Escape);
+                    RefreshEditSessionPreview();
+                    LayoutToolbarButtons();
+                    UpdateToolbarState();
+                    if (FullEditorVisible()) {
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else {
+                        InvalidateImageViewport();
+                    }
+                }
+                if (FullEditorVisible()) {
+                    for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
+                            editorToolMaskButton_, editorToolAnnotationButton_}) {
+                        if (control && IsWindowVisible(control)) {
+                            RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                        }
+                    }
+                }
                 return true;
             case fasticc::EscapeActionTarget::EditWorkspace:
                 RequestExitEditWorkspace(); return true;
@@ -39147,15 +41133,21 @@ void RefreshUiFeedbackTicker() {
                 pdfRuntime_.SetAllPagesSelected(true);
                 UpdateToolbarState(); InvalidateImageViewport(); return;
             }
-            if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
-            if (key == VK_END) {
+            if (ShortcutMatchesWithControl(settings_.shortcutFirstItem, key, control) || key == VK_HOME) {
+                pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return;
+            }
+            if (ShortcutMatchesWithControl(settings_.shortcutLastItem, key, control) || key == VK_END) {
                 const auto metrics = CurrentPdfGalleryMetrics();
                 const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
                 pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
             }
             return;
         }
-        if (ShortcutMatches(settings_.shortcutFileDetails, key)) { ToggleDetailsPresentationFallback(); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutFileDetails, key, control)) {
+            ToggleDetailsPresentationFallback(key);
+            return;
+        }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
         if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
             const std::uint32_t page = PdfNavigationBasePage();
             if (page > 0u) RequestPdfPage(page - 1u); return;
@@ -39166,16 +41158,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (key == VK_HOME) { RequestPdfPage(0u); return; }
         if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.ReadingLastPage()); return; }
-        if (ShortcutMatches(settings_.shortcutFit, key)) {
-            ResetPdfZoomToFit(); return;
-        }
         if (const short delta = KeyZoomDelta(key)) {
             ZoomPdfByWheel(delta, PdfZoomCursor());
             return;
         }
-        if (control && key == 'F') { BeginPdfTextSearch(); return; }
-        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
-        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         return;
     }
 
@@ -39187,9 +41173,11 @@ void RefreshUiFeedbackTicker() {
             // connected to Qiewer's image-folder navigation, matching PDF's
             // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
             // Page/Space are therefore swallowed instead of changing viewer.
-            if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
-            else if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') BeginModelViewRollHold();
-            else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+            if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) ShowToast(L"3D 模型浏览为只读模式");
+            else if (ShortcutMatchesWithControl(settings_.shortcutModelRollHold, key, control)) BeginModelViewRollHold(key);
+            else if (ShortcutMatchesWithControl(settings_.shortcutModelResetRoll, key, control)) {
+                if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
+            } else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
@@ -39204,10 +41192,12 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatches(settings_.shortcutNext, key) ||
             key == VK_RIGHT || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
         if (key == VK_HOME || key == VK_END) return;
-        if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
-        else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
-        else if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') BeginModelViewRollHold();
-        else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+        if (ShortcutMatchesWithControl(settings_.shortcutOpen, key, control)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
+        else if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) ShowToast(L"高级预览为只读模式");
+        else if (ShortcutMatchesWithControl(settings_.shortcutModelRollHold, key, control)) BeginModelViewRollHold(key);
+        else if (ShortcutMatchesWithControl(settings_.shortcutModelResetRoll, key, control)) {
+            if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
+        } else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
@@ -39219,7 +41209,7 @@ void RefreshUiFeedbackTicker() {
     void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {
         // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
         // Normal Save and quick C now share the same transaction authority.
-        if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+        if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control) &&
             editCommitCoordinator_.Active() &&
             editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
             editCommitCoordinator_.ActiveRequest().exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess &&
@@ -39237,18 +41227,20 @@ void RefreshUiFeedbackTicker() {
             if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             return;
         }
-        // Reuse the shared difference module in Edit. D is hold-to-heatmap;
-        // Ctrl+H is a display-only original/result toggle and never changes
-        // edit state, history, dirty state, or the rendered candidate pixels.
-        if (control && key == 'H') {
+        // Reuse the shared difference module in Edit. Hold DifferencePreview
+        // (D) shows the heatmap; EditToggleOriginal (Ctrl+H) toggles original/result
+        // inspection without modifying edit state, history, dirty state, or pixels.
+        if (ShortcutMatchesWithControl(settings_.shortcutEditToggleOriginal, key, control)) {
             if (editOriginalToggleKeyDown_) return;
             editOriginalToggleKeyDown_ = true;
+            editOriginalActiveKey_ = key;
             ToggleEditOriginalInspection();
             return;
         }
-        if (!control && key == 'D') {
+        if (ShortcutMatchesWithControl(settings_.shortcutDifferencePreview, key, control)) {
             if (editDifferenceKeyDown_) return;
             editDifferenceKeyDown_ = true;
+            editDifferenceActiveKey_ = key;
             if (!BeginEditDifferencePreview()) {
                 ShowToast(L"当前编辑结果暂时无法生成差异热力图");
             }
@@ -39260,20 +41252,30 @@ void RefreshUiFeedbackTicker() {
         // already disabled by UpdateToolbarState(); this closes the keyboard
         // path as well. View-only inspection/fullscreen/zoom commands remain live.
         if (!CurrentOperationGate().CanMutateImage().allowed) {
-
             if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
             if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
+            if (const short delta = KeyZoomDelta(key)) { StartSmoothZoom(delta, ViewportCenterPoint()); return; }
             if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
             return;
         }
-        if (control && key == 'Z') {
-            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) RedoEditSessionState();
-            else UndoEditSessionState();
+        if (ShortcutMatchesWithControl(settings_.shortcutRedo, key, control)) { RedoEditSessionState(); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) { UndoEditSessionState(); return; }
+        if (settings_.shortcutRedo == fasticc::MakeShortcutBinding('Z',
+                fasticc::kShortcutModifierCtrl | fasticc::kShortcutModifierShift) &&
+            fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key, control),
+                fasticc::ShortcutContext::Edit) == fasticc::ShortcutAction::None &&
+            control && key == 'Y') {
+            RedoEditSessionState();
             return;
         }
-        if (control && key == 'Y') { RedoEditSessionState(); return; }
-        if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
-        if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) {
+            QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+            return;
+        }
+        if (ShortcutMatchesWithControl(settings_.shortcutQuickCrop, key, control)) {
+            SelectEditTool(fasticc::EditTool::CropTransform);
+            return;
+        }
         if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
         if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
         if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
@@ -39327,21 +41329,31 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleSplitKeyRoute(WPARAM key, bool control) {
-        if (control && key == 'Z') UndoSplitEdit();
-        else if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
-        else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
-        else if (const short delta = KeyZoomDelta(key)) StartSmoothZoom(delta, ViewportCenterPoint());
-        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
+        if (ShortcutMatchesWithControl(settings_.shortcutDelete, key, control)) {
+            DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+        } else if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) {
+            UndoSplitEdit();
+        } else if (ShortcutMatchesWithControl(settings_.shortcutBlackWhitePreview, key, control)) {
+            ToggleBlackWhitePreview();
+        } else if (ShortcutMatches(settings_.shortcutFit, key)) {
+            SetFitMode();
+        } else if (ShortcutMatches(settings_.shortcutActual, key)) {
+            SetActualSize();
+        } else if (const short delta = KeyZoomDelta(key)) {
+            StartSmoothZoom(delta, ViewportCenterPoint());
+        } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
+            ToggleFullscreen();
+        }
         return;
     }
 
     void HandleRedactKeyRoute(WPARAM key, bool control) {
-        if (control && key == 'Z') UndoRedactSessionStep();
+        if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) UndoRedactSessionStep();
         return;
     }
 
     void HandleCropKeyRoute(WPARAM key, bool control) {
-        if (control && key == 'Z') {
+        if (ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) {
             if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
             else ShowToast(L"当前没有可撤销的裁剪框");
         }
@@ -39351,10 +41363,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleChromaKeyRoute(WPARAM key) {
-        // Chroma owns the session. Only viewport inspection/fullscreen keys
-        // are allowed through; reload/navigation/edit shortcuts never reach
+        // Chroma owns the session. Only viewport inspection/fullscreen/preview
+        // keys are allowed through; reload/navigation/edit shortcuts never reach
         // the source while the temporary mask is active.
-        if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
+        if (ShortcutMatches(settings_.shortcutBlackWhitePreview, key)) ToggleBlackWhitePreview();
+        else if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
         else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
         else if (const short delta = KeyZoomDelta(key)) StartSmoothZoom(delta, ViewportCenterPoint());
         else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
@@ -39362,16 +41375,15 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleSequenceKeyRoute(WPARAM key) {
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence)) return;
         if (key == VK_LEFT || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
         if (key == VK_RIGHT || key == VK_NEXT) { StepSequence(1); return; }
         if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
-        if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
+        if (key == VK_END && !sequenceSession_.Frames().empty()) {
+            TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return;
+        }
         if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
-        if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
-        else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
-        else if (const short delta = KeyZoomDelta(key)) StartSmoothZoom(delta, ViewportCenterPoint());
-        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
-        else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
+        if (const short delta = KeyZoomDelta(key)) StartSmoothZoom(delta, ViewportCenterPoint());
         // R/Delete/Open/Save/Undo and every other browse/edit key are owned
         // by normal browsing and are intentionally swallowed here.
         return;
@@ -39380,13 +41392,14 @@ void RefreshUiFeedbackTicker() {
     void HandleAdvancedPreview2DKeyRoute(WPARAM key, bool control) {
         if (CurrentHdrBrowse2D()) {
             using Action = fasticc::ShortcutAction;
-            const auto binding = CurrentShortcutBinding(key);
-            auto action = fasticc::ResolveConfiguredShortcut(settings_, binding);
+            const auto binding = CurrentShortcutBinding(key, control);
+            auto action = fasticc::ResolveConfiguredShortcut(settings_, binding, fasticc::ShortcutContext::Normal);
             if (action == Action::None) action = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Normal);
             switch (action) {
                 case Action::Open: case Action::Copy: case Action::Fit: case Action::Actual:
                 case Action::Fullscreen: case Action::Previous: case Action::Next:
                 case Action::ToggleFileDetails: case Action::ToggleThumbnailBrowser: case Action::Reload:
+                case Action::FirstItem: case Action::LastItem:
                     ExecuteShortcutAction(action, key);
                     return;
                 case Action::Paste:
@@ -39401,8 +41414,8 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
         }
-        if (control && key == 'O') { OpenDialog(); return; }
-        if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutOpen, key, control)) { OpenDialog(); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutSave, key, control)) { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
         if (ShortcutMatches(settings_.shortcutFit, key)) { advancedPreviewHost_.FitBrowse2D(); return; }
         if (ShortcutMatches(settings_.shortcutActual, key)) { advancedPreviewHost_.ActualBrowse2D(); return; }
         if (const short delta = KeyZoomDelta(key)) {
@@ -39417,8 +41430,12 @@ void RefreshUiFeedbackTicker() {
             ShortcutMatches(settings_.shortcutPrevious, key);
         const bool configuredNext =
             ShortcutMatches(settings_.shortcutNext, key);
-        if (!configuredPrevious && !configuredNext && !IsBrowseNavigationKey(key) &&
-            key != VK_HOME && key != VK_END) return;
+        const bool configuredFirst =
+            ShortcutMatchesWithControl(settings_.shortcutFirstItem, key, control);
+        const bool configuredLast =
+            ShortcutMatchesWithControl(settings_.shortcutLastItem, key, control);
+        if (!configuredPrevious && !configuredNext && !configuredFirst && !configuredLast &&
+            !IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
 
         const bool fixedPreviousAlias =
             key == VK_PRIOR || key == VK_BACK;
@@ -39429,6 +41446,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (configuredPrevious) { Navigate(-1); return; }
         if (configuredNext) { Navigate(1); return; }
+        if (configuredFirst) { NavigateToBoundaryImage(false); return; }
+        if (configuredLast) { NavigateToBoundaryImage(true); return; }
 
         switch (key) {
             case VK_PRIOR:
@@ -39460,13 +41479,25 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleCompareKeyRoute(WPARAM key, bool control) {
-        if (control && key == 'V') {
+        if (ShortcutMatchesWithControl(settings_.shortcutPaste, key, control)) {
             PasteClipboardIntoCompareAtCursor();
             return;
         }
+        if (ShortcutMatchesWithControl(settings_.shortcutCompareGroupPrev, key, control)) {
+            NavigateCompareFamily(-1);
+            return;
+        }
+        if (ShortcutMatchesWithControl(settings_.shortcutCompareGroupNext, key, control)) {
+            NavigateCompareFamily(1);
+            return;
+        }
+        if (ShortcutMatchesWithControl(settings_.shortcutBlackWhitePreview, key, control)) {
+            ToggleBlackWhitePreview();
+            return;
+        }
         if (key == VK_LEFT || key == VK_RIGHT) {
-            // Plain arrows move the original pane one file at a time. Ctrl is
-            // the explicit family-navigation modifier.
+            // Plain arrows move the original pane one file at a time; Ctrl uses
+            // family navigation fallback when family shortcuts remain default.
             if (control) NavigateCompareFamily(key == VK_LEFT ? -1 : 1);
             else NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
             return;
@@ -39493,15 +41524,15 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleNormalKeyRoute(WPARAM key, bool control) {
-        if (control && key == 'V') {
+        if (ShortcutMatchesWithControl(settings_.shortcutPaste, key, control)) {
             PasteClipboardIntoNormal();
             return;
         }
 
         if (StandaloneAnimationActive()) {
-            if (!control && key == VK_SPACE) { ToggleGifPlayback(); return; }
-            if (!control && key == VK_OEM_4) { StepGifFrame(-1); return; }
-            if (!control && key == VK_OEM_6) { StepGifFrame(1); return; }
+            if (ShortcutMatchesWithControl(settings_.shortcutPlayPause, key, control)) { ToggleGifPlayback(); return; }
+            if (ShortcutMatchesWithControl(settings_.shortcutStepFramePrev, key, control)) { StepGifFrame(-1); return; }
+            if (ShortcutMatchesWithControl(settings_.shortcutStepFrameNext, key, control)) { StepGifFrame(1); return; }
         }
 
         const bool configuredPrevious =
@@ -39518,6 +41549,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (configuredPrevious) { Navigate(-1); return; }
         if (configuredNext) { Navigate(1); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutFirstItem, key, control)) { NavigateToBoundaryImage(false); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutLastItem, key, control)) { NavigateToBoundaryImage(true); return; }
         if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
         if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
         if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
@@ -39526,6 +41559,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (const short delta = KeyZoomDelta(key)) {
             StartSmoothZoom(delta, ViewportCenterPoint());
+            return;
+        }
+        if (ShortcutMatchesWithControl(settings_.shortcutReload, key, control)) {
+            ReloadCurrentFromDisk();
             return;
         }
 
@@ -39548,7 +41585,7 @@ void RefreshUiFeedbackTicker() {
                 return;
             case 'R':
                 if (fasticc::FixedShortcutFallback(
-                        CurrentShortcutBinding(key),
+                        CurrentShortcutBinding(key, control),
                         fasticc::ShortcutContext::Normal) ==
                     fasticc::ShortcutAction::Reload) {
                     ReloadCurrentFromDisk();
@@ -39570,32 +41607,14 @@ void RefreshUiFeedbackTicker() {
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
-        // F1 opens manual guidance only if the user has not bound F1 to
-        // another action. Text, IME, and context popup routing retain priority.
-        if (key == VK_F1 && settings_.showModeHelpButton &&
-            routeOwner != fasticc::KeyRouteOwner::TextEntry &&
+        // Mode Help shortcut (F1 default) opens manual guidance (or dedicated
+        // fallback dialog for QuickOverlay/OCR/AdvancedPreview); falls back to
+        // F1 only when ModeHelp is unset and F1 is unbound elsewhere.
+        if (routeOwner != fasticc::KeyRouteOwner::TextEntry &&
             routeOwner != fasticc::KeyRouteOwner::ContextPopup &&
-            fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) ==
-                fasticc::ShortcutAction::None &&
-            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
-            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
-            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
-            if (HandleModeGuidanceClick(hx, hy)) return;
-        }
-        if (key == VK_F1 && routeOwner != fasticc::KeyRouteOwner::TextEntry &&
-            routeOwner != fasticc::KeyRouteOwner::ContextPopup &&
-            !(contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) &&
-            !fasticc::IsPointerInteractionActive(pointerInteractionOwner_) && !GetCapture() &&
-            fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) == fasticc::ShortcutAction::None) {
-            std::wstring help;
-            if (editorPresentation_ == EditorPresentation::QuickOverlay) {
-                help = L"轻量编辑\n拖动创建裁剪选框，使用选框边角调整。Enter 确认当前工具，Esc 取消工具或按保存/放弃/取消流程退出。\n已有编辑与撤销历史由同一编辑会话保留；可切换完整编辑继续操作。";
-            } else if (ocrOverlay_.UsesSplitWorkspace()) {
-                help = L"文字识别\n在识别结果区域选择、搜索或复制文本。搜索框与文本输入优先处理自己的按键。\n使用关闭按钮返回图片；正在识别时取消由现有识别任务处理。";
-            } else if (advancedPreviewHost_.AdvancedActive()) {
-                help = L"高级预览\n使用预览工具栏切换视图、适应窗口或返回浏览。左键拖动环绕视角，中键拖动平移，按住 R 移动鼠标围绕模型几何中心旋转镜头视图，Alt+R 重置旋转角度。\n预览不会直接覆盖源文件。";
-            }
-            if (!help.empty()) { ShowCenteredMessageBox(hwnd_, help.c_str(), L"模式帮助", MB_OK | MB_ICONINFORMATION); return; }
+            (ShortcutMatches(settings_.shortcutModeHelp, key) ||
+             (key == VK_F1 && settings_.shortcutModeHelp == 0u && !AnyConfiguredShortcutMatches(key)))) {
+            if (DispatchModeHelpCommand(routeOwner)) return;
         }
         if (routeOwner == fasticc::KeyRouteOwner::CompareMode ||
             routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) {
@@ -39614,25 +41633,22 @@ void RefreshUiFeedbackTicker() {
             DispatchResolvedEnterAction(fasticc::ResolveEnterAction(BuildCurrentEnterContext()));
             return;
         }
-        if (key == VK_DELETE) {
-            if (routeOwner == fasticc::KeyRouteOwner::SplitMode) {
-                DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
-                return;
-            }
-            if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
-                // Thumbnail input owns configured bindings before destructive
-                // selection fallback; Split deletion keeps its resolved owner.
-                HandleThumbnailKey(key);
-                return;
-            }
-            if (routeOwner != fasticc::KeyRouteOwner::NormalMode || CurrentBrowseContentIsModel()) return;
-            if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;
-            DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
-            return;
-        }
 
         if (routeOwner == fasticc::KeyRouteOwner::TextEntry) return;
         if (routeOwner == fasticc::KeyRouteOwner::OcrBoxSelection) return;
+        // DifferencePreview hold gesture works across both Compare and
+        // CompressionCompare visual modes (and CompressionCompare accepts no
+        // other navigation or sampling keys).
+        if (IsCompareVisualMode() && ShortcutMatches(settings_.shortcutDifferencePreview, key)) {
+            if (compareDifferenceKeyDown_) return;
+            compareDifferenceKeyDown_ = true;
+            compareDifferenceActiveKey_ = key;
+            if (!BeginCompareDifferencePreview()) {
+                ShowToast(L"差异预览需要至少两张已加载图片");
+            }
+            ScheduleNextCompareNativeWarmup();
+            return;
+        }
         if (routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) return;
         if (routeOwner == fasticc::KeyRouteOwner::Pdf) { HandlePdfKeyRoute(key, control); return; }
 
@@ -39652,18 +41668,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        // D is a true hold preview in Compare: press to replace every visible
-        // pane with a black-to-white difference heatmap, release to restore photos.
-        if (!control && key == 'D' && routeOwner == fasticc::KeyRouteOwner::CompareMode) {
-            if (compareDifferenceKeyDown_) return;
-            compareDifferenceKeyDown_ = true;
-            if (!BeginCompareDifferencePreview()) {
-                ShowToast(L"差异预览需要至少两张已加载图片");
-            }
-            ScheduleNextCompareNativeWarmup();
-            return;
-        }
-
         // Ignore WM_KEYDOWN auto-repeat so holding the configured sampler key
         // cannot rapidly enter/exit the sampler. The latch is released by HandleKeyUp.
         if (ShortcutMatches(settings_.shortcutColorSampler, key) && !ViewportThumbnailBrowserActive() &&
@@ -39671,6 +41675,7 @@ void RefreshUiFeedbackTicker() {
              routeOwner == fasticc::KeyRouteOwner::CompareMode)) {
             if (colorSamplerToggleKeyDown_) return;
             colorSamplerToggleKeyDown_ = true;
+            colorSamplerActiveKey_ = key;
             if (colorSamplerActive_) ExitColorSampler();
             else ToggleColorSampler();
             return;
@@ -39682,8 +41687,10 @@ void RefreshUiFeedbackTicker() {
             // The staged model card is already the entry surface of the standalone
             // 3D file viewer. Do not let ordinary image shortcuts escape to another
             // source before realtime D3D is realized on first interaction.
-            if (!control && (GetKeyState(VK_MENU) & 0x8000) == 0 && key == 'R') {
-                BeginModelViewRollHold();
+            if (ShortcutMatches(settings_.shortcutModelRollHold, key)) {
+                BeginModelViewRollHold(key);
+            } else if (ShortcutMatches(settings_.shortcutModelResetRoll, key)) {
+                if (!navigationKeyAutoRepeat_) ResetModelViewRoll();
             } else if (ShortcutMatches(settings_.shortcutFit, key)) {
                 ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
             } else if (const short delta = KeyZoomDelta(key)) {
@@ -39691,7 +41698,7 @@ void RefreshUiFeedbackTicker() {
             } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
                 ToggleFullscreen();
             } else if (ShortcutMatches(settings_.shortcutFileDetails, key)) {
-                ToggleDetailsPresentationFallback();
+                ToggleDetailsPresentationFallback(key);
             }
             return;
         }
@@ -39713,8 +41720,13 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
-        if (control && key == 'Y') {
-            ToggleBlackWhitePreview();
+        if (ShortcutMatches(settings_.shortcutBlackWhitePreview, key)) {
+            if (routeOwner == fasticc::KeyRouteOwner::NormalMode ||
+                routeOwner == fasticc::KeyRouteOwner::CompareMode ||
+                routeOwner == fasticc::KeyRouteOwner::SplitMode ||
+                routeOwner == fasticc::KeyRouteOwner::ChromaMode) {
+                ToggleBlackWhitePreview();
+            }
             return;
         }
         if (ShortcutMatches(settings_.shortcutInvert, key)) {
@@ -39737,7 +41749,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode && control && key == 'Z') {
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode &&
+            ShortcutMatchesWithControl(settings_.shortcutUndo, key, control)) {
             UndoChromaSessionStep();
             return;
         }
@@ -40749,6 +42762,34 @@ void RefreshUiFeedbackTicker() {
             compareThumbnailScrollByDirectory_[i][key] = compareThumbnailBrowserStates_[i].scrollRow;
     }
 
+    bool HasSavedThumbnailScrollRow(const std::wstring& directory) const {
+        const std::wstring key = ThumbnailDirectoryStateKey(directory);
+        return !key.empty() && normalThumbnailScrollByDirectory_.find(key) != normalThumbnailScrollByDirectory_.end();
+    }
+
+    void RevealCurrentPathInNormalThumbnailBrowser() {
+        if (!normalThumbnailBrowserState_.visible) return;
+        const std::wstring current = CurrentSourcePath();
+        if (current.empty()) return;
+        const auto& folders = ThumbnailBrowserChildFolders();
+        const auto& candidates = NormalThumbnailBrowserCandidateIndices();
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        for (std::size_t i = 0u; i < candidates.size(); ++i) {
+            if (candidates[i] < sourceFiles.size() && SamePath(sourceFiles[candidates[i]], current)) {
+                const std::size_t itemIndex = folders.size() + i;
+                const auto layout = BuildNormalThumbnailBrowserLayout(
+                    NormalThumbnailBrowserGridRect(), folders.size() + candidates.size());
+                const int cols = std::max(1, layout.columns);
+                const int itemRow = static_cast<int>(itemIndex / static_cast<std::size_t>(cols));
+                const int maxScroll = std::max(0, layout.totalRows - layout.visibleRows);
+                const int centerOffset = std::max(0, (layout.visibleRows - 1) / 2);
+                normalThumbnailBrowserState_.scrollRow = std::clamp(itemRow - centerOffset, 0, maxScroll);
+                normalThumbnailFocusedItem_ = itemIndex;
+                return;
+            }
+        }
+    }
+
     int RestoredThumbnailScrollRow(const std::wstring& directory, std::optional<std::size_t> compareRole = std::nullopt) const {
         const std::wstring key = ThumbnailDirectoryStateKey(directory);
         if (key.empty()) return 0;
@@ -40893,6 +42934,7 @@ void RefreshUiFeedbackTicker() {
         if (!target || target->empty()) return false;
         normalThumbnailSelection_.clear();
         normalThumbnailSelectionAnchor_.reset();
+        normalThumbnailFocusedItem_.reset();
         normalThumbnailMarqueeActive_ = false;
         normalThumbnailMarqueeBaseSelection_.clear();
         SyncThumbnailSidebarToDirectory(*target);
@@ -40906,6 +42948,7 @@ void RefreshUiFeedbackTicker() {
         SyncThumbnailSidebarToDirectory(directory);
         normalThumbnailSelection_.clear();
         normalThumbnailSelectionAnchor_.reset();
+        normalThumbnailFocusedItem_.reset();
         normalThumbnailMarqueeActive_ = false;
         normalThumbnailMarqueeBaseSelection_.clear();
         folderBrowse_.NavigateThumbnailDirectory(directory, pushHistory);
@@ -41339,7 +43382,12 @@ void RefreshUiFeedbackTicker() {
             InvalidateNormalThumbnailBrowserCandidateCache();
             CancelThumbnailDimensionProbes();
             PruneThumbnailInputSelection();
-            normalThumbnailBrowserState_.scrollRow = RestoredThumbnailScrollRow(normalThumbnailBrowseCommittedDirectory_);
+            if (HasSavedThumbnailScrollRow(normalThumbnailBrowseCommittedDirectory_)) {
+                normalThumbnailBrowserState_.scrollRow = RestoredThumbnailScrollRow(normalThumbnailBrowseCommittedDirectory_);
+            } else {
+                normalThumbnailBrowserState_.scrollRow = 0;
+                RevealCurrentPathInNormalThumbnailBrowser();
+            }
             normalThumbnailBrowserState_.prefetchPending = true;
             QueueNormalThumbnailBrowserPrefetch();
             if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueVisibleThumbnailSimilarityWork();
@@ -44452,12 +46500,14 @@ void RefreshUiFeedbackTicker() {
 
     void ResetModelViewRollHold() noexcept {
         modelViewRollKeyDown_ = false;
+        modelRollActiveKey_ = 0;
         modelViewRollHasLastPoint_ = false;
     }
 
-    void BeginModelViewRollHold() {
+    void BeginModelViewRollHold(WPARAM key = 'R') {
         if (navigationKeyAutoRepeat_ && modelViewRollKeyDown_) return;
         modelViewRollKeyDown_ = true;
+        modelRollActiveKey_ = key;
         modelViewRollHasLastPoint_ = false;
     }
 
@@ -46510,6 +48560,7 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailBrowserState_.closing = false;
         normalThumbnailBrowserState_.transitionStartedAt = 0u;
         normalThumbnailBrowserState_.hoverItem.reset();
+        normalThumbnailFocusedItem_.reset();
         normalThumbnailBrowserState_.selectedPath.clear();
         CloseThumbnailPopupPanels(false);
         HideThumbnailSearchEdit();
@@ -52476,6 +54527,9 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailMarqueeBaseSelection_.clear();
                 normalThumbnailSimilarityRerankPending_ = false;
                 break;
+            case fasticc::PointerInteractionOwner::ThumbnailScrollbar:
+                thumbnailScrollbarDragComparePane_ = -1;
+                break;
             case fasticc::PointerInteractionOwner::TemporaryGroupRight:
                 suppressNextContextMenu_ = true;
                 ResetTemporaryGroupPointerState(false);
@@ -52597,6 +54651,32 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             }
+            case fasticc::PointerInteractionOwner::ThumbnailScrollbar: {
+                UpdateThumbnailChromePointer(x, y);
+                if (thumbnailScrollbarDragComparePane_ < 0 && normalThumbnailBrowserState_.visible) {
+                    const D2D1_RECT_F side = NormalThumbnailBrowserGridRect();
+                    const auto layout = BuildNormalThumbnailBrowserLayout(side, NormalThumbnailBrowserDisplayItemCount());
+                    if (SetThumbnailGridScrollFromPoint(side, layout, x, y, normalThumbnailBrowserState_.scrollRow, false)) {
+                        normalThumbnailBrowserState_.prefetchPending = true;
+                        QueueNormalThumbnailBrowserPrefetch();
+                        InvalidateImageViewport();
+                    }
+                } else if (workspaceMode_ == WorkspaceMode::Compare &&
+                           thumbnailScrollbarDragComparePane_ >= 0 &&
+                           ComparePaneShowsThumbnailBrowser(thumbnailScrollbarDragComparePane_)) {
+                    const int pane = thumbnailScrollbarDragComparePane_;
+                    const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
+                    const auto chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
+                    const std::size_t total = ThumbnailBrowserChildFolders().size() + CompareEmptyPickerCandidateIndices(pane).size();
+                    const auto layout = BuildCompareEmptyPickerLayout(pane, chrome.grid, total);
+                    if (SetThumbnailGridScrollFromPoint(chrome.grid, layout, x, y, compareThumbnailBrowserStates_[roleIndex].scrollRow, false)) {
+                        compareThumbnailBrowserStates_[roleIndex].prefetchPending = true;
+                        QueueCompareEmptyPickerPrefetch(pane);
+                        InvalidateComparePane(pane);
+                    }
+                }
+                return true;
+            }
             case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
             case fasticc::PointerInteractionOwner::TemporaryGroupRight:
                 UpdateTemporaryGroupMouseMove(x, y, wParam);
@@ -52631,6 +54711,7 @@ void RefreshUiFeedbackTicker() {
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
                         FlushPendingModelOrbit();
                         advancedPreviewHost_.OrbitLight(dx, dy);
+                        if (advancedPreviewHost_.ModelOrbitFramePending()) RefreshUiFeedbackTicker();
                     } else if (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D) {
                         // Merge motion until the next presentation tick. Rendering
                         // may wait for the worker, so don't do it per WM_MOUSEMOVE.
@@ -52654,6 +54735,7 @@ void RefreshUiFeedbackTicker() {
                     pendingModelPanDy_ += dy;
                 } else {
                     advancedPreviewHost_.Pan(dx, dy);
+                    if (advancedPreviewHost_.ModelOrbitFramePending()) RefreshUiFeedbackTicker();
                 }
                 return true;
             }
@@ -52815,6 +54897,12 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             }
+            case fasticc::PointerInteractionOwner::ThumbnailScrollbar: {
+                thumbnailScrollbarDragComparePane_ = -1;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                InvalidateImageViewport();
+                return true;
+            }
             case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
                 HandleTemporaryGroupLeftButtonUp(x, y);
                 return true;
@@ -52875,7 +54963,7 @@ void RefreshUiFeedbackTicker() {
                         const bool onImage = IsPointInsideRect(image,
                             static_cast<float>(cropDragStartScreen_.x), static_cast<float>(cropDragStartScreen_.y)) &&
                             IsPointInsideRect(image, static_cast<float>(x), static_cast<float>(y));
-                        if (onImage) {
+                        if (onImage && !IsCropRotateDragMode(cropDragMode_)) {
                             const bool insideExistingSelection = cropStartHadSelection_ &&
                                 IsPointInsideCropSelectionScreen(
                                     cropDragStartScreen_.x, cropDragStartScreen_.y,
@@ -53230,7 +55318,9 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (IsCropMode()) {
-            UpdateCropCursor(x, y);
+            if (!EditorChromeContainsPoint(x, y)) {
+                UpdateCropCursor(x, y);
+            }
         }
     }
 
@@ -53415,7 +55505,10 @@ void RefreshUiFeedbackTicker() {
         const bool haveGesture = redactGestureActive_ && !redactGesturePoints_.empty();
         const bool showBrushPreview = redactTool_ == fasticc::RedactToolKind::Brush &&
             redactBrushPreviewValid_ && redactBrushSizeScrubbing_;
-        if (!haveGesture && !showBrushPreview) return;
+        const auto* selectedObject = editorAnnotationSelectedId_ != 0u
+            ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
+        const bool showSelectedOutline = selectedObject && !selectedObject->points.empty();
+        if (!haveGesture && !showBrushPreview && !showSelectedOutline) return;
 
         ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.96f, 0.50f, 0.18f, 1.0f));
         if (!accent) return;
@@ -53498,6 +55591,31 @@ void RefreshUiFeedbackTicker() {
                 D2D1::Ellipse(center, brushRadiusPx, brushRadiusPx), inner, UiF(1.0f));
             SafeRelease(inner);
             SafeRelease(outer);
+        }
+
+        if (showSelectedOutline) {
+            D2D1_POINT_2F p0 = RedactPointToScreen(selectedObject->points.front());
+            float minX = p0.x, maxX = p0.x, minY = p0.y, maxY = p0.y;
+            for (const auto& pt : selectedObject->points) {
+                const D2D1_POINT_2F s = RedactPointToScreen(pt);
+                minX = std::min(minX, s.x); maxX = std::max(maxX, s.x);
+                minY = std::min(minY, s.y); maxY = std::max(maxY, s.y);
+            }
+            const float pad = selectedObject->tool == fasticc::RedactToolKind::Brush
+                ? std::max(UiF(5.0f), selectedObject->brushRadius *
+                    std::min(destination.right - destination.left, destination.bottom - destination.top))
+                : UiF(5.0f);
+            const D2D1_RECT_F selBox = D2D1::RectF(minX - pad, minY - pad, maxX + pad, maxY + pad);
+            ID2D1SolidColorBrush* whiteSel = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f));
+            if (whiteSel) {
+                renderTarget_->DrawRectangle(
+                    D2D1::RectF(selBox.left - UiF(1.0f), selBox.top - UiF(1.0f),
+                        selBox.right + UiF(1.0f), selBox.bottom + UiF(1.0f)),
+                    whiteSel, UiF(2.5f));
+                SafeRelease(whiteSel);
+            }
+            accent->SetOpacity(0.98f);
+            renderTarget_->DrawRectangle(selBox, accent, UiF(1.5f));
         }
 
         accent->SetOpacity(1.0f);
@@ -54176,7 +56294,20 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::wstring EditorParameterValueText(EditorParameterKind kind, bool caption = false) const {
-        const auto rounded = std::llround(EditorParameterValue(kind));
+        const float value = EditorParameterValue(kind);
+        if (kind == EditorParameterKind::Exposure) {
+            const float snapped = std::fabs(value) < 0.005f ? 0.0f : value;
+            const long long hundredths = std::llround(static_cast<double>(snapped) * 100.0);
+            if (hundredths == 0) return L"0.0";
+            wchar_t buffer[32]{};
+            if (hundredths % 10 == 0) {
+                std::swprintf(buffer, std::size(buffer), L"%.1f", static_cast<double>(hundredths) / 100.0);
+            } else {
+                std::swprintf(buffer, std::size(buffer), L"%.2f", static_cast<double>(hundredths) / 100.0);
+            }
+            return (caption && hundredths > 0 ? L"+" : L"") + std::wstring(buffer);
+        }
+        const auto rounded = std::llround(value);
         const bool signedCaption = caption && rounded > 0 &&
             kind != EditorParameterKind::AutoStrength && kind != EditorParameterKind::AutoLuminance &&
             kind != EditorParameterKind::AutoColor && kind != EditorParameterKind::Grain;
@@ -54482,9 +56613,19 @@ void RefreshUiFeedbackTicker() {
         }
         editorParameterScrubChanged_ = false;
         if (titleClick) {
-            pendingEditorParameterClickKind_ = kind;
-            pendingEditorParameterClickDeadline_ = GetTickCount64() + GetDoubleClickTime() + 1u;
-            SetTimer(hwnd_, kEditorParameterClickTimerId, GetDoubleClickTime() + 1u, nullptr);
+            pendingEditorParameterClickKind_ = EditorParameterKind::None;
+            pendingEditorParameterClickDeadline_ = 0u;
+            const auto control = EditorControlForParameter(kind);
+            if (EditorParameterInputAllowed() && control && IsWindowVisible(control)) {
+                ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
+                auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
+                lastTitleToggleKind_ = kind;
+                lastTitleToggleAt_ = GetTickCount64();
+                lastTitleTogglePrevExpanded_ = widget.expanded;
+                widget.expanded = !widget.expanded;
+                LayoutToolbarButtons();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
         }
         if (fasticc::VerboseDiagnosticsEnabled()) fasticc::AppendDiagnosticLogVerbose(L"AUTO_OPT_PROFILE",
             L"stage=parameter-settled state=" + std::to_wstring(editWorkspaceRuntime_.Session().StateVersion()) +
@@ -54516,9 +56657,26 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ResetEditorParameter(HWND control) {
+        ResetEditorParameterImpl(control, false);
+    }
+
+    void ResetEditorParameterImpl(HWND control, bool fromTitleDoubleClick) {
         CancelPendingEditorParameterClick();
         const EditorParameterKind kind = EditorParameterForControl(control);
         if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
+        const auto now = GetTickCount64();
+        if (fromTitleDoubleClick && lastTitleToggleKind_ == kind &&
+            now - lastTitleToggleAt_ <= static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u) {
+            auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
+            if (widget.expanded != lastTitleTogglePrevExpanded_) {
+                ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
+                widget.expanded = lastTitleTogglePrevExpanded_;
+                LayoutToolbarButtons();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+        lastTitleToggleKind_ = EditorParameterKind::None;
+        lastTitleToggleAt_ = 0u;
         float reset = 0.0f;
         if (kind == EditorParameterKind::GrainSize) reset = fasticc::kGrainSizeDefault;
         else if (kind == EditorParameterKind::AutoStrength) reset = 80.0f;
@@ -55169,7 +57327,9 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, 1u, L"正在分析自动优化…");
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_ && IsWindow(hwnd_)) {
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
+        }
         const ULONGLONG autoOptimizePlanStartedAt = GetTickCount64();
         fasticc::AutoOptimizePlan plan{};
         if (!fasticc::BuildAutoOptimizePlan(*editWorkspaceRuntime_.OriginalPreview(), plan)) {
@@ -55346,15 +57506,20 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    void CancelEditorCrop(bool requestExit = true) {
+    void CancelEditorCrop(bool requestExit = true, bool restoreDefaultTool = true) {
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
         const bool quickCrop = editorPresentation_ == EditorPresentation::QuickOverlay;
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
         RestoreEditorCropOverlayFromState();
         CancelPendingEditorParameterClick();
-        editActiveTool_ = (FullEditorVisible() && !quickCrop) ? fasticc::EditTool::ColorAdjustment : fasticc::EditTool::None;
         quickEditAction_ = QuickEditAction::None;
+        if (!restoreDefaultTool) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+        ScopedEditorLayoutRedraw redraw(this, !FullEditorVisible(), FullEditorVisible() && !quickCrop);
+        editActiveTool_ = (FullEditorVisible() && !quickCrop) ? fasticc::EditTool::ColorAdjustment : fasticc::EditTool::None;
         if (quickCrop) {
             pendingEditWorkspaceRequestPath_.clear();
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -55372,9 +57537,11 @@ void RefreshUiFeedbackTicker() {
         }
         if (quickCrop && requestExit) RequestExitEditWorkspace();
         if (quickCrop && requestExit && editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.Session().HasUnsavedChanges()) RefreshEditSessionPreview();
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        InvalidateImageViewport();
+        if (quickCrop) {
+            LayoutToolbarButtons();
+            UpdateToolbarState();
+            InvalidateImageViewport();
+        }
     }
 
     void InitializeEditorMaskTool() {
@@ -55461,7 +57628,7 @@ void RefreshUiFeedbackTicker() {
 
     void CancelEditorTransientAction() {
         if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-            CancelEditorCrop(false);
+            CancelEditorCrop(false, false);
         } else if (editActiveTool_ == fasticc::EditTool::Mask) {
             if (HasPendingChromaAction()) CancelPendingChromaAction();
             KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
@@ -55514,48 +57681,66 @@ void RefreshUiFeedbackTicker() {
         if (!keepQuickAction) quickEditAction_ = QuickEditAction::None;
         if (!keepQuickAction && !FullEditorVisible()) BeginToolbarContentTransition();
         const QuickEditAction quickAction = quickEditAction_;
-        DeactivateEditorTool(keepQuickAction ? EditorToolExitReason::Save : EditorToolExitReason::UserSwitch);
-        quickEditAction_ = quickAction;
-        CancelPendingEditorParameterClick();
-        editActiveTool_ = tool;
-        editorInspectorScrollOffset_ = 0.0f;
-        if (FullEditorVisible()) {
-            RECT client{}; GetClientRect(hwnd_, &client);
-            editorInspectorVisible_ = tool != fasticc::EditTool::None;
-        }
-        SetHoveredButton(nullptr);
-        if (tool == fasticc::EditTool::AutoOptimize) {
-            if (CurrentEditSessionState().autoOptimize.enabled) {
-                EnsureEditorAutoOptimizePlan();
+        {
+            // Snapshot the clean outgoing inspector BEFORE DeactivateEditorTool or
+            // tool initialization touches any native child HWND, and keep the
+            // redraw barrier active until the final layout commits atomically.
+            ScopedEditorLayoutRedraw redraw(this, !FullEditorVisible(), FullEditorVisible());
+            DeactivateEditorTool(keepQuickAction ? EditorToolExitReason::Save : EditorToolExitReason::UserSwitch);
+            quickEditAction_ = quickAction;
+            CancelPendingEditorParameterClick();
+            editActiveTool_ = tool;
+            editorInspectorScrollOffset_ = 0.0f;
+            if (FullEditorVisible()) {
+                RECT client{}; GetClientRect(hwnd_, &client);
+                editorInspectorVisible_ = tool != fasticc::EditTool::None;
             }
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        } else if (tool == fasticc::EditTool::CropTransform) {
-            if (FullEditorVisible()) EnsureCustomCropControls();
-            cropAspectSelection_ = CropAspectPreset::Free;
-            RestoreEditorCropOverlayFromState();
-            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-        } else if (tool == fasticc::EditTool::Mask) {
-            InitializeEditorMaskTool();
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        } else if (tool == fasticc::EditTool::Annotation) {
-            EnsureRedactControls();
-            redactTool_ = fasticc::RedactToolKind::Brush;
-            editorAnnotationMoveMode_ = false;
-            editorAnnotationSelectedId_ = 0u;
-            SetCursor(LoadCursorW(nullptr, IDC_CROSS));
-        } else {
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            SetHoveredButton(nullptr);
+            if (tool == fasticc::EditTool::AutoOptimize) {
+                if (CurrentEditSessionState().autoOptimize.enabled) {
+                    EnsureEditorAutoOptimizePlan();
+                }
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            } else if (tool == fasticc::EditTool::CropTransform) {
+                if (FullEditorVisible()) EnsureCustomCropControls();
+                cropAspectSelection_ = CropAspectPreset::Free;
+                RestoreEditorCropOverlayFromState();
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            } else if (tool == fasticc::EditTool::Mask) {
+                InitializeEditorMaskTool();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            } else if (tool == fasticc::EditTool::Annotation) {
+                EnsureRedactControls();
+                redactTool_ = fasticc::RedactToolKind::Brush;
+                editorAnnotationMoveMode_ = false;
+                editorAnnotationSelectedId_ = 0u;
+                SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+            } else {
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            }
+            RefreshEditSessionPreview();
+            UpdateEditorControlTexts();
+            LayoutToolbarButtons();
+            UpdateToolbarState();
+            UpdateCropDimensionsDisplay();
+            UpdateTitle();
+            if (FullEditorVisible()) {
+                InvalidateImageViewport();
+            } else {
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
+                        editorToolMaskButton_, editorToolAnnotationButton_}) {
+                    if (control) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+                }
+            }
         }
-        RefreshEditSessionPreview();
-        UpdateEditorControlTexts();
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        UpdateCropDimensionsDisplay();
-        UpdateTitle();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
-                editorToolMaskButton_, editorToolAnnotationButton_}) {
-            if (control) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+        if (FullEditorVisible()) {
+            for (HWND control : {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
+                    editorToolMaskButton_, editorToolAnnotationButton_}) {
+                if (control && IsWindowVisible(control)) {
+                    RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                }
+            }
         }
     }
 
@@ -56179,10 +58364,15 @@ void RefreshUiFeedbackTicker() {
             // intentionally stale. Exit logically now and let the normal loader
             // refresh only this rare post-save case.
             const bool toolbarContentTransition = BeginToolbarContentTransition();
+            if (!toolbarContentTransition && settings_.toolbarAutoHideEnabled) {
+                SetToolbarAutoHideStateImmediate(true, false);
+            }
             LeaveEditWorkspaceNow();
             if (!toolbarContentTransition) {
                 SetToolbarAutoHideStateImmediate(true, false);
-                SetToolbarAutoHideTarget(false, true);
+                if (!settings_.toolbarAutoHideEnabled) {
+                    SetToolbarAutoHideTarget(false, true);
+                }
             }
             return;
         }
@@ -56193,9 +58383,11 @@ void RefreshUiFeedbackTicker() {
         editorPresentation_ = EditorPresentation::Browse;
         StartNormalRectVisualAnimation(editorImageRect, kEditWorkspaceExitVisualDurationMs);
         if (!settings_.uiAnimations) {
-            LeaveEditWorkspaceNow();
             SetToolbarAutoHideStateImmediate(true, false);
-            SetToolbarAutoHideTarget(false, true);
+            LeaveEditWorkspaceNow();
+            if (!settings_.toolbarAutoHideEnabled) {
+                SetToolbarAutoHideTarget(false, true);
+            }
             return;
         }
         UpdateToolbarState();
@@ -56324,8 +58516,14 @@ void RefreshUiFeedbackTicker() {
             cropRotationDegrees_ = cropStartRotationDegrees_;
             cropAspectSelection_ = cropStartAspectSelection_;
             cropDragMode_ = CropDragMode::None;
-            if (GetCapture() == hwnd_) ReleaseCapture();
+            if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::CropDrag) {
+                EndPointerInteraction();
+            } else if (GetCapture() == hwnd_) {
+                ReleaseCapture();
+            }
             UpdateCropCursor(lastMouse_.x, lastMouse_.y);
+            UpdateToolbarState();
+            UpdateCropDimensionsDisplay();
             InvalidateImageViewport();
             return;
         }
@@ -56342,7 +58540,9 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState();
             UpdateCropDimensionsDisplay();
             InvalidateImageViewport();
-            ActivateModeGuidance();
+            if (!FullEditorVisible()) {
+                ActivateModeGuidance();
+            }
             return;
         }
         CancelCropMode();
@@ -56669,34 +58869,15 @@ void RefreshUiFeedbackTicker() {
         if (nearBottom && withinX) return CropDragMode::Bottom;
         if (px >= rect.left && px <= rect.right && py >= rect.top && py <= rect.bottom) return CropDragMode::Move;
 
-        // Corner outer rotation hotzones (10..48 DIP outside each upright corner).
-        const float rotateInner = UiF(10.0f);
-        const float rotateOuter = UiF(48.0f);
-        const struct CornerZone {
-            D2D1_POINT_2F pt;
-            float outX;
-            float outY;
-            CropDragMode mode;
-        } zones[4] = {
-            {D2D1::Point2F(rect.left, rect.top), -1.0f, -1.0f, CropDragMode::RotateTopLeft},
-            {D2D1::Point2F(rect.right, rect.top), 1.0f, -1.0f, CropDragMode::RotateTopRight},
-            {D2D1::Point2F(rect.right, rect.bottom), 1.0f, 1.0f, CropDragMode::RotateBottomRight},
-            {D2D1::Point2F(rect.left, rect.bottom), -1.0f, 1.0f, CropDragMode::RotateBottomLeft},
-        };
-        CropDragMode bestRotate = CropDragMode::None;
-        float bestDistance = rotateOuter + 1.0f;
-        for (const auto& zone : zones) {
-            const float dx = px - zone.pt.x;
-            const float dy = py - zone.pt.y;
-            const float distance = std::hypot(dx, dy);
-            if (distance >= rotateInner && distance <= rotateOuter &&
-                dx * zone.outX + dy * zone.outY > 0.0f && distance < bestDistance) {
-                bestDistance = distance;
-                bestRotate = zone.mode;
-            }
-        }
-        if (bestRotate != CropDragMode::None) return bestRotate;
-        return CropDragMode::Create;
+        // Anywhere outside the crop box triggers rotation; pick the quadrant
+        // relative to the crop center so the curved rotation cursor always wraps
+        // naturally around the selection frame.
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        if (px < cx && py < cy) return CropDragMode::RotateTopLeft;
+        if (px >= cx && py < cy) return CropDragMode::RotateTopRight;
+        if (px >= cx && py >= cy) return CropDragMode::RotateBottomRight;
+        return CropDragMode::RotateBottomLeft;
     }
 
     void UpdateCropCursor(int x, int y) {
@@ -58257,7 +60438,7 @@ void RefreshUiFeedbackTicker() {
                 chromaSwatchButton_, chromaBackgroundButton_}) {
             if (control) InvalidateRect(control, nullptr, FALSE);
         }
-        LayoutToolbarButtons();
+        if (!editorLayoutRedrawBarrierActive_) LayoutToolbarButtons();
     }
 
     void SetChromaToleranceValue(int value, bool rebuildPreview = true) {
@@ -58369,6 +60550,24 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool CanChromaRestore() const noexcept {
+        if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Mask) {
+            return fasticc::HasSessionMasks(CurrentEditSessionState());
+        }
+        return workspaceMode_ == WorkspaceMode::Chroma && chromaSessionChanged_;
+    }
+
+    void NormalizeChromaCombineMode() {
+        if (chromaCombineMode_ == ChromaCombineMode::Subtract && !CanChromaRestore()) {
+            chromaCombineMode_ = ChromaCombineMode::Add;
+            if (chromaLastCombineMode_ == ChromaCombineMode::Subtract) {
+                chromaLastCombineMode_ = ChromaCombineMode::Add;
+            }
+            if (chromaAddButton_) InvalidateRect(chromaAddButton_, nullptr, FALSE);
+            if (chromaSubtractButton_) InvalidateRect(chromaSubtractButton_, nullptr, FALSE);
+        }
+    }
+
     bool HasPendingChromaAction() const noexcept {
         return IsChromaMode() && chromaSample_.valid;
     }
@@ -58393,6 +60592,9 @@ void RefreshUiFeedbackTicker() {
         UndoEditSessionState();
         chromaSessionChanged_ = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() !=
             chromaSessionHistoryStartNodeId_;
+        NormalizeChromaCombineMode();
+        UpdateChromaControlTexts();
+        UpdateToolbarState();
     }
 
     void CancelPendingChromaAction() {
@@ -58417,6 +60619,7 @@ void RefreshUiFeedbackTicker() {
         } else {
             chromaToolMode_ = mode;
             chromaCombineMode_ = chromaLastCombineMode_;
+            NormalizeChromaCombineMode();
         }
         UpdateChromaControlTexts();
         UpdateToolbarState();
@@ -58426,6 +60629,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetChromaCombineMode(ChromaCombineMode mode) {
         if (!IsChromaMode() || chromaBusy_ || chromaToolMode_ == ChromaToolMode::None) return;
+        if (mode == ChromaCombineMode::Subtract && !CanChromaRestore()) return;
         if (HasPendingChromaAction()) {
             ShowToast(L"请先应用或撤销当前预览");
             return;
@@ -58516,7 +60720,7 @@ void RefreshUiFeedbackTicker() {
         SetWorkspaceMode(WorkspaceMode::Chroma);
         chromaBusy_ = true;
         chromaCommitPending_ = false;
-        // Once preparation completes, 整图 + 移除 starts preview-only. Only
+        // Once preparation completes, 全图同色 + 移除 starts preview-only. Only
         // 应用 may commit that preview.
         chromaToolMode_ = ChromaToolMode::Global;
         chromaParametersVisible_ = false;
@@ -58780,6 +60984,7 @@ void RefreshUiFeedbackTicker() {
         bool commit = false) {
         if (!IsChromaMode() || !chromaWorkingImage_ || chromaToolMode_ == ChromaToolMode::None) return;
         if (seedX >= chromaWorkingImage_->width || seedY >= chromaWorkingImage_->height) return;
+        NormalizeChromaCombineMode();
         fasticc::ChromaKeySample sample = chromaSample_;
         const std::shared_ptr<DecodedImage> sampleSource =
             chromaCombineMode_ == ChromaCombineMode::Subtract && chromaSessionBaseline_
@@ -58927,8 +61132,8 @@ void RefreshUiFeedbackTicker() {
             const bool localSelection =
                 result->selectionMode == fasticc::ChromaKeySelectionMode::Local;
             const wchar_t* historyLabel = result->combineMode == fasticc::ChromaKeyCombineMode::Subtract
-                ? (localSelection ? L"恢复局部抠像区域" : L"恢复抠像区域")
-                : (localSelection ? L"添加局部抠像区域" : L"添加抠像区域");
+                ? (localSelection ? L"恢复相连抠像区域" : L"恢复全图抠像区域")
+                : (localSelection ? L"添加相连抠像区域" : L"添加全图抠像区域");
             editWorkspaceRuntime_.Session().Checkpoint(historyLabel);
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
             chromaWorkingImage_ = result->preview;
@@ -75538,6 +77743,7 @@ private:
     bool shootingInfoReadPending_ = false;
     bool fileDetailsHidden_ = false;
     bool fileDetailsToggleKeyDown_ = false;
+    WPARAM fileDetailsActiveKey_ = 0;
     bool currentImageInfoExpansionAnimating_ = false;
     float currentImageInfoExpansionFrom_ = 0.0f;
     ULONGLONG currentImageInfoExpansionStartedAt_ = 0u;
@@ -75613,6 +77819,12 @@ private:
     ThumbnailBrowserState normalThumbnailBrowserState_{};
     mutable std::vector<std::size_t> normalThumbnailBrowserCandidateIndices_;
     mutable bool normalThumbnailBrowserCandidateCacheDirty_ = true;
+    mutable std::array<std::vector<std::size_t>, 4> compareEmptyPickerCandidateCache_{};
+    mutable std::array<bool, 4> compareEmptyPickerCandidateCacheDirty_{{true, true, true, true}};
+    mutable std::array<std::wstring, 4> compareEmptyPickerCacheOriginalPath_{};
+    int thumbnailScrollbarDragComparePane_ = -1;
+    bool thumbnailScrollbarHovered_ = false;
+    bool thumbnailChromePointerInInteractive_ = false;
     std::vector<std::wstring> normalThumbnailBrowseFiles_;
     std::vector<std::wstring> normalThumbnailBrowseFolders_;
     std::vector<ThumbnailFolderTreeLevel> normalThumbnailBrowseTreeLevels_;
@@ -75638,6 +77850,10 @@ private:
     bool thumbnailChromePointerValid_ = false;
     int thumbnailSidebarTreeScrollRow_ = 0;
     std::wstring thumbnailCustomFilterExpression_;
+    bool thumbnailFilterTimeUseCreated_ = false;
+    std::uint32_t thumbnailCustomOwnedMask_ = 0u;
+    float thumbnailFilterPopupScrollOffset_ = 0.0f;
+    float thumbnailSortPopupScrollOffset_ = 0.0f;
     HWND thumbnailCustomFilterEdit_ = nullptr;
     bool thumbnailSidebarAnimationActive_ = false;
     ULONGLONG thumbnailSidebarAnimationStartedAt_ = 0u;
@@ -75667,6 +77883,7 @@ private:
     // execution and cancellation. Retained across save-before-delete continuation.
     std::optional<ThumbnailDeletePresentation> pendingThumbnailDeletePresentation_;
     std::optional<std::size_t> normalThumbnailSelectionAnchor_;
+    std::optional<std::size_t> normalThumbnailFocusedItem_;
     bool normalThumbnailMarqueeActive_ = false;
     bool normalThumbnailMarqueeMoved_ = false;
     POINT normalThumbnailMarqueeStart_{0, 0};
@@ -75858,6 +78075,7 @@ private:
     float pendingModelOrbitDy_ = 0.0f;
     float pendingModelRollDelta_ = 0.0f;
     bool modelViewRollKeyDown_ = false;
+    WPARAM modelRollActiveKey_ = 0;
     bool modelViewRollHasLastPoint_ = false;
     POINT modelViewRollLastPoint_{};
     float pendingModelLightOrbitDx_ = 0.0f;
@@ -75985,8 +78203,10 @@ private:
     // rectangle that was visible when its snapshot was captured.
     bool toolbarContentCollapseGeometryLocked_ = false;
     bool toolbarNativeHandoffActive_ = false;
+    bool toolbarSnapshotHideBeforeMove_ = false;
     std::vector<HWND>* toolbarSnapshotControls_ = nullptr;
     bool toolbarNativeRevealed_ = false;
+    bool toolbarLastLayoutUsedHandoff_ = false;
     D2D1_RECT_F toolbarContentCollapseBaseRect_{};
     // Internal override used only while the content transition changes the
     // toolbar target. Normal cursor/auto-hide updates must not interrupt the
@@ -76001,6 +78221,12 @@ private:
     ID2D1Bitmap* toolbarLiveResizeSnapshot_ = nullptr;
     float toolbarLiveResizeSnapshotProgress_ = 1.0f;
     ID2D1Layer* toolbarLayer_ = nullptr;
+    ID2D1DCRenderTarget* editorChromeDcTarget_ = nullptr;
+    HDC editorChromeMemDc_ = nullptr;
+    HBITMAP editorChromeDib_ = nullptr;
+    HGDIOBJ editorChromeOldBmp_ = nullptr;
+    SIZE editorChromeDibSize_{};
+    bool editorChromeGdiPaintedThisFrame_ = false;
     std::vector<ToolbarAnimationControl> toolbarAnimationControls_;
     std::wstring externalEditWatchPath_;
     FileIdentityRecord externalEditWatchIdentity_{};
@@ -76259,8 +78485,10 @@ private:
     ULONGLONG editWorkspaceExitVisualStartedAt_ = 0u;
     bool editDifferencePreviewActive_ = false;
     bool editDifferenceKeyDown_ = false;
+    WPARAM editDifferenceActiveKey_ = 0;
     bool editEffectsHidden_ = false;
     bool editOriginalToggleKeyDown_ = false;
+    WPARAM editOriginalActiveKey_ = 0;
     std::shared_ptr<DecodedImage> editDifferenceImage_;
     ID2D1Bitmap* editDifferenceBitmap_ = nullptr;
     ID2D1Bitmap* editOriginalInspectBitmap_ = nullptr;
@@ -76303,6 +78531,9 @@ private:
     // as the immutable full-resolution Original until the workspace exits.
     EditorParameterKind pendingEditorParameterClickKind_ = EditorParameterKind::None;
     ULONGLONG pendingEditorParameterClickDeadline_ = 0u;
+    EditorParameterKind lastTitleToggleKind_ = EditorParameterKind::None;
+    ULONGLONG lastTitleToggleAt_ = 0u;
+    bool lastTitleTogglePrevExpanded_ = false;
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
     static constexpr std::size_t kEditorParameterCount = fasticc::kEditorParameterKindCount;
     static constexpr UINT kEditorParameterValueBase = 2700;
@@ -76347,6 +78578,7 @@ private:
     std::wstring lastSplitOutputPath_;
     FileIdentityRecord lastSplitOutputIdentity_{};
     std::wstring toastText_;
+    fasticc::UiToastKind toastKind_ = fasticc::UiToastKind::Status;
     ULONGLONG toastStartedAt_ = 0u;
     UINT toastDurationMs_ = 0u;
     bool toastActive_ = false;
@@ -76381,6 +78613,7 @@ private:
     float navigationProcessCadenceMs_ = 250.0f;
     float navigationInputCadenceMs_ = 250.0f;
     bool navigationKeyAutoRepeat_ = false;
+    bool lastSysKeyDownHandled_ = false;
     int compareNavigationFeedbackRoleIndex_ = -1;
     std::array<float, 4> compareNavigationHudWidth_{};
     std::array<IDWriteTextLayout*, 4> compareHudFilenameLayout_{nullptr, nullptr, nullptr, nullptr};
@@ -76625,6 +78858,7 @@ private:
     std::vector<BYTE> blackWhiteFrameScratch_;
     bool colorSamplerActive_ = false;
     bool colorSamplerToggleKeyDown_ = false;
+    WPARAM colorSamplerActiveKey_ = 0;
     ColorSamplerReading colorSamplerReading_{};
     std::array<ColorSamplerReading, 4> compareColorSamplerReadings_{};
     POINT colorSamplerLastPoint_{};
@@ -76705,6 +78939,7 @@ private:
     std::array<std::shared_ptr<fasticc::ControlledAdmissionObservation>, 7> controlledHeavyObservations_{};
     bool compareDifferencePreviewActive_ = false;
     bool compareDifferenceKeyDown_ = false;
+    WPARAM compareDifferenceActiveKey_ = 0;
     std::array<std::shared_ptr<DecodedImage>, 4> compareDifferenceImage_{};
     std::array<ID2D1Bitmap*, 4> compareDifferenceBitmap_{nullptr, nullptr, nullptr, nullptr};
     fasticc::UiPayloadMailbox<CompareAsyncResult> compareLoadMailbox_;

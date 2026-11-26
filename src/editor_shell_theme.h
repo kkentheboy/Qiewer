@@ -59,8 +59,7 @@ inline void DrawDockedFrame(HDC dc, const RECT& client, const RECT& canvas) noex
 }
 
 inline constexpr int kHistoryHeight = 180;
-// 60% taller than the original 32-DIP title, rounded to a logical pixel.
-inline constexpr int kHistoryHeaderHeight = static_cast<int>(32.0f * 1.6f + 0.5f);
+inline constexpr int kHistoryHeaderHeight = 38;
 inline constexpr int kHistoryDividerHeight = 6;
 struct InspectorSplit { RECT upper{}, divider{}, header{}, history{}; };
 inline InspectorSplit BuildInspectorSplit(const RECT& panel, int historyHeight,

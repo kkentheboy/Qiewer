@@ -158,17 +158,40 @@ int main() {
     }
     assert(std::all_of(flatOut.ao.pixels.begin(), flatOut.ao.pixels.end(), [](std::uint8_t v) { return v == 255u; }));
 
-    // Seamless keeps dimensions and actually alters edge content.
+    // Seamless keeps dimensions, dramatically reduces border seam discontinuity
+    // on non-periodic input, and avoids distorting an already-periodic texture.
     auto checker = MakeChecker(w, h);
-    Params seamless = params;
-    seamless.seamlessEnabled = true;
-    seamless.seamlessBlendPercent = 20.0f;
-    Result seamlessOut;
-    assert(Generate({checker.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Diffuse, seamless, seamlessOut));
-    assert(seamlessOut.diffuse.width == w && seamlessOut.diffuse.height == h);
-    assert(seamlessOut.diffuse.pixels != checker);
+    {
+        Params seamless = params;
+        seamless.seamlessEnabled = true;
+        seamless.seamlessBlendPercent = 20.0f;
+        Result seamlessGrad;
+        assert(Generate(view, Map::Diffuse | Map::Normal | Map::Ao, seamless, seamlessGrad));
+        assert(seamlessGrad.diffuse.width == w && seamlessGrad.diffuse.height == h);
+        assert(seamlessGrad.diffuse.pixels != rgba);
 
-    // Delight changes an illuminated gradient while preserving alpha.
+        auto horizontalSeamError = [&](const std::vector<std::uint8_t>& px) -> double {
+            double total = 0.0;
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const std::size_t l = (static_cast<std::size_t>(y) * w) * 4u;
+                const std::size_t r = (static_cast<std::size_t>(y) * w + (w - 1u)) * 4u;
+                total += std::abs(static_cast<int>(px[l]) - static_cast<int>(px[r]));
+            }
+            return total / static_cast<double>(h);
+        };
+        const double beforeSeam = horizontalSeamError(rgba);
+        const double afterSeam = horizontalSeamError(seamlessGrad.diffuse.pixels);
+        assert(beforeSeam > 200.0);
+        assert(afterSeam < beforeSeam * 0.15);
+
+        // Already-periodic checkerboard must not be warped/blurred by seamless mode.
+        Result seamlessChecker;
+        assert(Generate({checker.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Diffuse, seamless, seamlessChecker));
+        assert(seamlessChecker.diffuse.width == w && seamlessChecker.diffuse.height == h);
+        assert(horizontalSeamError(seamlessChecker.diffuse.pixels) >= 150.0); // crisp opposite checker phases preserved
+    }
+
+    // Delight flattens an illuminated gradient while preserving alpha.
     Params delight = params;
     delight.delightEnabled = true;
     delight.delightRadius = 8u;
@@ -179,6 +202,97 @@ int main() {
     assert(Generate(view, Map::Diffuse, delight, delightOut));
     assert(delightOut.diffuse.pixels != rgba);
     for (std::size_t i = 3u; i < delightOut.diffuse.pixels.size(); i += 4u) assert(delightOut.diffuse.pixels[i] == 255u);
+    {
+        const std::size_t row = static_cast<std::size_t>(h / 2u) * w;
+        const int beforeSpread = std::abs(static_cast<int>(rgba[(row + w - 4u) * 4u]) -
+                                          static_cast<int>(rgba[(row + 4u) * 4u]));
+        const int afterSpread = std::abs(static_cast<int>(delightOut.diffuse.pixels[(row + w - 4u) * 4u]) -
+                                         static_cast<int>(delightOut.diffuse.pixels[(row + 4u) * 4u]));
+        assert(afterSpread < beforeSpread);
+    }
+
+    // HBAO crevice occlusion: deep pit floor must be significantly darker than raised plateau.
+    {
+        std::vector<std::uint8_t> pit(static_cast<std::size_t>(w) * h * 4u, 220u);
+        for (std::size_t i = 3u; i < pit.size(); i += 4u) pit[i] = 255u;
+        for (std::uint32_t y = 10u; y < 22u; ++y) {
+            for (std::uint32_t x = 24u; x < 40u; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * w + x) * 4u;
+                pit[o] = 20u; pit[o + 1u] = 20u; pit[o + 2u] = 20u;
+            }
+        }
+        Result pitOut;
+        Params aoParams = params;
+        aoParams.aoRadius = 6u;
+        aoParams.aoStrength = 1.5f;
+        assert(Generate({pit.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Ao, aoParams, pitOut));
+        const std::uint8_t plateauAo = pitOut.ao.pixels[2u * w + 2u];
+        const std::uint8_t pitCenterAo = pitOut.ao.pixels[16u * w + 32u];
+        assert(plateauAo >= 245u);
+        assert(pitCenterAo + 40u < plateauAo);
+    }
+
+    // Roughness micro-variance: textured surface with same mean luminance must be rougher than flat surface.
+    {
+        std::vector<std::uint8_t> flatMid(static_cast<std::size_t>(w) * h * 4u, 130u);
+        for (std::size_t i = 3u; i < flatMid.size(); i += 4u) flatMid[i] = 255u;
+        std::vector<std::uint8_t> roughMid(static_cast<std::size_t>(w) * h * 4u, 255u);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::uint8_t v = ((x + y) & 1u) ? 180u : 80u; // exact mean = 130
+                const std::size_t o = (static_cast<std::size_t>(y) * w + x) * 4u;
+                roughMid[o] = v; roughMid[o + 1u] = v; roughMid[o + 2u] = v;
+            }
+        }
+        Result flatRough, texRough;
+        assert(Generate({flatMid.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Roughness, params, flatRough));
+        assert(Generate({roughMid.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Roughness, params, texRough));
+        double flatMean = 0.0, texMean = 0.0;
+        for (std::size_t i = 0; i < flatRough.roughness.pixels.size(); ++i) {
+            flatMean += flatRough.roughness.pixels[i];
+            texMean += texRough.roughness.pixels[i];
+        }
+        assert(texMean > flatMean);
+    }
+
+    // Metallic chroma discrimination: neutral silver scores higher than vivid green dielectric of similar luma.
+    {
+        std::vector<std::uint8_t> metalTest(static_cast<std::size_t>(w) * h * 4u, 255u);
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * w + x) * 4u;
+                if (x < w / 2u) {
+                    // Neutral silver (~165 luma)
+                    metalTest[o] = 165u; metalTest[o + 1u] = 165u; metalTest[o + 2u] = 165u;
+                } else {
+                    // Vivid green dielectric (~165 luma: 0.2126*15 + 0.7152*225 + 0.0722*15 ≈ 165)
+                    metalTest[o] = 15u; metalTest[o + 1u] = 225u; metalTest[o + 2u] = 15u;
+                }
+            }
+        }
+        Params mp = params;
+        mp.inferMetallic = true;
+        mp.metallicThreshold = 0.50f;
+        mp.metallicTransition = 0.15f;
+        Result metalOut;
+        assert(Generate({metalTest.data(), w, h, static_cast<std::size_t>(w) * 4u}, Map::Metallic, mp, metalOut));
+        const std::uint8_t silverVal = metalOut.metallic.pixels[static_cast<std::size_t>(h / 2u) * w + w / 4u];
+        const std::uint8_t greenVal = metalOut.metallic.pixels[static_cast<std::size_t>(h / 2u) * w + (3u * w) / 4u];
+        assert(silverVal > 200u);
+        assert(greenVal + 80u < silverVal);
+    }
+
+    // Odd and tiny dimensions must succeed cleanly with all maps + seamless + delight.
+    for (const auto [tw, th] : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{1u, 1u}, {3u, 3u}, {17u, 13u}}) {
+        auto smallRgba = MakeGradient(tw, th);
+        Params fullP = ParamsForPreset(Preset::Ground);
+        fullP.inferMetallic = true;
+        Result smallOut;
+        assert(Generate({smallRgba.data(), tw, th, static_cast<std::size_t>(tw) * 4u}, AllMaps(), fullP, smallOut));
+        assert(smallOut.diffuse.width == tw && smallOut.diffuse.height == th);
+        assert(smallOut.normal.pixels.size() == static_cast<std::size_t>(tw) * th * 4u);
+        assert(smallOut.ao.pixels.size() == static_cast<std::size_t>(tw) * th);
+    }
 
     // Simple and Sobel are now real separate normal filters.
     Params simple = params;

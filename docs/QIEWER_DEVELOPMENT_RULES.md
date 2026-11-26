@@ -127,15 +127,19 @@ distinct from human visual acceptance.
   revision remains current; otherwise the selection is cleared.
   A configured binding on Delete is resolved first by the shared thumbnail input
   route; an unsafe binding is consumed rather than falling through to deletion.
-- `settings.h` owns shortcut binding validation, action/context policy and fixed
-  fallback aliases. Settings UI, INI decoding and context dispatch use that policy.
-  Effective invalid/duplicate groups revert together to the verified default group
-  with diagnostics; loading does not rewrite the original INI. Esc, Enter and
-  Alt+F4 remain reserved; F11 is a valid default. Normal configured H/F/C/I/O/R
-  bindings precede fixed aliases. Modal owners keep their local safety keys;
-  other configured actions execute only within their explicit context allowlist.
-  Shortcut saves use the same definition table and preserve an invalid original
-  group on unrelated saves; an explicit group edit replaces the group atomically.
+- `settings.h` owns shortcut binding validation, action/context scope bitmasks
+  (`ShortcutScopeMask`), conflict lookup (`FindConflictingShortcutIndex`) and fixed
+  fallback aliases. Settings UI, INI decoding, Mode Guidance and context dispatch use
+  that policy (`kShortcutDefinitions` covers all 37 customizable actions). Effective
+  invalid/duplicate groups revert together to the verified default group with
+  diagnostics; loading does not rewrite the original INI. `Esc`, `Enter`, `Tab` and
+  `Alt+F4` remain reserved; `F11` is a valid default. Disjoint-scope actions (such as
+  Normal `Reload = R` and 3D `ModelRollHold = R`) may share a key without conflict,
+  while overlapping-scope duplicates are prompted live inside Settings (`Swap` /
+  `Replace & Clear optional` / `Cancel`). Normal/context configured bindings precede
+  fixed aliases, and modal owners retain their local safety keys. Shortcut saves
+  use the same definition table and preserve an invalid original group on unrelated
+  saves; an explicit group edit replaces the group atomically.
 - PDF search Esc from the search Edit, page Edit, page canvas or toolbar uses the
   existing `CancelTextSearch` operation and keeps the document open. OCR/page
   selection and native IME retain their inner input ownership.
@@ -145,7 +149,9 @@ distinct from human visual acceptance.
   changing the machine clipboard. It uses project-local fixtures/settings and
   closes its own process. This automated evidence does not replace visual review.
 
-Manual mode help remains one discardable ViewerApp presentation. Its native
+Manual mode help remains one discardable ViewerApp presentation backed by
+`BuildModeGuidanceSpec()` / `BuildModeGuidanceText()` and rendered in dual-column
+action + keycap rows synchronized live with `AppSettings` shortcuts. Its native
 button uses the existing command path for keyboard activation; popup clicks,
 double-clicks, right-button gestures/context menus and wheels are consumed before
 image/editor owners, with matching releases and capture-loss cleanup. Existing
@@ -156,35 +162,25 @@ surface until it finishes. Help text reads effective bindings and local tool
 routes; measured overflow scrolls inside the existing popup and cannot execute
 commands or write Session/history/settings state.
 
-Quick editing, AdvancedPreview and OCR split have a read-only F1 fallback on
-their parent canvas when no text/IME, configured binding, popup or pointer
-capture owns the key. Native PSD/AI canvas F1 uses each existing window's local
-help; native text controls retain key ownership. Recent notifications remain
-bounded display records accessible from the operations/context menu and cannot
+Quick editing, AdvancedPreview and OCR split have a read-only ModeHelp (`F1`
+default / fallback) on their parent canvas when no text/IME, configured binding,
+popup or pointer capture owns the key. Native PSD/AI canvas F1 uses each existing
+window's local help; native text controls retain key ownership. Recent notifications
+remain bounded display records accessible from the operations/context menu and cannot
 authorize recovery or replay a file action. Compression's committed summary
 reads the existing result's actual path, byte counts, dimensions and source
 retention outcome; unknown dimensions/format are displayed as unknown.
 
-Settings reflow uses its existing window owner and measured viewport. Native
-combo dropdowns close before controls move or hide; focus leaves fully hidden
-content for the active section navigation. The six navigation buttons compress
-within the available height above the fixed Save/Cancel footer. The bounded
-`tools/test_pr66_settings_gui.py` exercises these native controls and the help
-preference Save/Cancel path using project-local settings; current-DPI evidence
-does not replace cross-monitor or manual OCR-entry acceptance.
-
-Help topics reflow into a compact grid above the readable body at narrow widths.
+Settings reflow uses its existing window owner and measured viewport, targeting a
+wide default client size (`>= 900 DIP`) at launch. Native combo dropdowns close before
+controls move or hide; focus leaves fully hidden content for the active section
+navigation. Shortcuts group into four dual-column (`label — hotkey`) cards, and
+OCR `SecretId`/`SecretKey` rows collapse when Windows Local OCR (`0`) is active.
+Help body content dynamically reflects edited OCR engine and shortcut bindings.
 SettingsWindowState retains only derived layout descriptors and immutable help
 heading offsets; resize/DPI remeasures geometry, while scrolling moves the active
-page without remeasuring every page. Changes to wrapped editor/status text also
-invalidate derived geometry and reflow an initialized dialog on its UI thread.
-Native dropdown/focus retirement continues
-on that production path. Scroll timing reports include message handling and
-completed native painting; they do not stand in for monitor presentation FPS.
-Native Settings children retire when crossing the fixed header/footer vertically;
-horizontal overflow uses child window regions and the existing horizontal scroll
-range. Resize repaints the final fixed-shell geometry; scroll/page transitions
-retain pending parent paints while batching child moves with SWP_NOREDRAW.
+page via batched `BeginDeferWindowPos` moves and cached `SetWindowRgn` viewport
+clipping (`SetSettingsChildClip`) without popping out partially scrolled children.
 Fixed backdrops stay above scrolling HWNDs. Native scrollbar geometry and
 hit testing remain USER32-owned; nonclient drawing reads that geometry for a
 visible trough/thumb. Owner-draw hover is transient SettingsWindowState data,

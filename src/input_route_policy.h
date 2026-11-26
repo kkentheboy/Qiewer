@@ -82,6 +82,7 @@ enum class EscapeActionTarget : unsigned char {
     AdvancedPreviewExit,   // 退出实时高级预览
     AdvancedBrowse2D,      // 被动 2D 高级预览消费 Esc
     QuickEditWorkspace,    // 退出 AI/PSD 快捷编辑
+    EditCropSelection,     // 取消编辑裁剪当前拖动或选框（保留裁剪工具）
     EditQuickCrop,         // 取消编辑器一次性裁剪
     EditTool,              // 退出当前编辑工具
     EditWorkspace,         // 退出编辑工作区
@@ -124,6 +125,7 @@ struct EscapeContext {
     bool editWorkspaceActive = false;
     bool editHasActiveTool = false;
     bool editQuickCropActive = false;
+    bool editCropHasPendingSelection = false;
 
     bool thumbnailBrowserVisible = false;
 
@@ -231,6 +233,7 @@ enum class PointerInteractionOwner : unsigned char {
     SplitDrag,
     ViewportPan,
     BrowseSideButton,
+    ThumbnailScrollbar,
 };
 
 constexpr bool IsPointerInteractionActive(PointerInteractionOwner owner) noexcept {

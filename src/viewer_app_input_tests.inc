@@ -1195,10 +1195,11 @@
         folderBrowse_.ThumbnailFilter().extension = L"png";
         key(hwnd_, VK_ESCAPE);
         check(normalThumbnailBrowserState_.visible && ThumbnailActiveFilterCount() == 0, L"owned preset filter resets before wall closes");
-        normal(); thumbnailCustomFilterExpression_ = L"*.png";
+        normal(); thumbnailCustomFilterExpression_ = L"宽>=2000";
         folderBrowse_.ThumbnailFilter().extension = L"png";
         key(hwnd_, VK_ESCAPE);
-        check(thumbnailCustomFilterExpression_ == L"*.png" && folderBrowse_.ThumbnailFilter().extension == L"png", L"Esc preserves custom global filter expression");
+        check(thumbnailCustomFilterExpression_.empty() && ThumbnailActiveFilterCount() == 0 && normalThumbnailBrowserState_.visible,
+            L"Esc clears active custom filter expression before closing wall");
         thumbnailCustomFilterExpression_.clear();
         normal(); compare();
         compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
@@ -2769,6 +2770,40 @@
             std::filesystem::remove_all(raceDir, raceEc);
 
             if (!files_.empty()) LoadCurrent();
+        }
+        // Verify newly customizable shortcuts sync live into Mode Guidance and
+        // dispatch cleanly without leaving stale hardcoded bindings behind.
+        {
+            normal();
+            settings_ = fasticc::AppSettings{};
+            settings_.uiAnimations = false;
+            settings_.shortcutBlackWhitePreview = fasticc::MakeShortcutBinding('B', fasticc::kShortcutModifierCtrl | fasticc::kShortcutModifierAlt);
+            settings_.shortcutInvert = fasticc::MakeShortcutBinding('N', fasticc::kShortcutModifierCtrl);
+            settings_.shortcutModeHelp = fasticc::MakeShortcutBinding(VK_F2);
+            settings_.shortcutDifferencePreview = fasticc::MakeShortcutBinding('X');
+
+            const std::wstring normalGuidance = BuildModeGuidanceText();
+            check(normalGuidance.find(L"Ctrl+Alt+B 黑白预览") != std::wstring::npos &&
+                normalGuidance.find(L"Ctrl+N 反相") != std::wstring::npos &&
+                normalGuidance.find(L"F2 本模式帮助") != std::wstring::npos &&
+                normalGuidance.find(L"Num + 放大") != std::wstring::npos,
+                L"Normal mode guidance includes missing shortcuts and reflects live rebinds");
+
+            const WorkspaceMode savedMode = workspaceMode_;
+            SetWorkspaceMode(WorkspaceMode::CompressionCompare);
+            const std::wstring compGuidance = BuildModeGuidanceText();
+            check(compGuidance.find(L"X 按住查看差异热力图") != std::wstring::npos &&
+                compGuidance.find(L"同步取色") == std::wstring::npos,
+                L"CompressionCompare guidance reflects rebound DifferencePreview without sampler");
+            SetWorkspaceMode(savedMode);
+
+            // Auto-hidden floating toolbar controls must be SW_HIDE (never left WS_VISIBLE offscreen).
+            settings_.toolbarAutoHideEnabled = true;
+            SetToolbarAutoHideStateImmediate(true, false);
+            check(!modeHelpButton_ || !IsWindowVisible(modeHelpButton_),
+                L"hidden floating toolbar controls are SW_HIDE rather than left WS_VISIBLE offscreen");
+            SetToolbarAutoHideStateImmediate(false, false);
+            settings_.toolbarAutoHideEnabled = false;
         }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.

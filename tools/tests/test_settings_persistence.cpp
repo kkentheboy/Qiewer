@@ -146,8 +146,10 @@ int main() {
         defaultShortcuts.shortcutRotateRight == MakeShortcutBinding(VK_DOWN));
     configured.shortcutRotateRight = MakeShortcutBinding('U');
     CHECK(ValidateShortcutSet(configured).valid);
-    configured.shortcutRotateRight = MakeShortcutBinding(VK_DELETE, kShortcutModifierCtrl);
+    configured.shortcutRotateRight = MakeShortcutBinding(VK_TAB);
     CHECK(ValidateShortcutSet(configured).issue == ShortcutValidationIssue::Reserved);
+    configured.shortcutRotateRight = MakeShortcutBinding(VK_DELETE, kShortcutModifierCtrl);
+    CHECK(ValidateShortcutSet(configured).valid);
     configured.shortcutRotateLeft = 0u;
     configured.shortcutRotateRight = MakeShortcutBinding('U', kShortcutModifierCtrl);
     configured.shortcutZoomIn = MakeShortcutBinding('Q');
@@ -161,6 +163,42 @@ int main() {
         rotationRoundTrip.shortcutRotateLeft == 0u);
     CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('J')) == ShortcutAction::SwitchRawJpeg);
     CHECK(!ShortcutActionAllowed(ShortcutAction::SwitchRawJpeg, ShortcutContext::Compare));
+
+    // Disjoint-scope shortcuts (Normal Reload='R' vs Model3D ModelRollHold='R') coexist cleanly.
+    CHECK(defaultShortcuts.shortcutReload == MakeShortcutBinding('R') &&
+        defaultShortcuts.shortcutModelRollHold == MakeShortcutBinding('R') &&
+        ValidateShortcutSet(defaultShortcuts).valid);
+    CHECK(FindConflictingShortcutIndex(defaultShortcuts, 0u, defaultShortcuts.shortcutOpen) >=
+        kShortcutDefinitions.size());
+
+    // Overlapping-scope conflicts (e.g. BlackWhitePreview vs Invert in Normal) are rejected.
+    AppSettings overlappingShortcuts = defaultShortcuts;
+    overlappingShortcuts.shortcutBlackWhitePreview = overlappingShortcuts.shortcutInvert;
+    const auto bwIndex = static_cast<std::size_t>(std::find_if(
+        std::begin(kShortcutDefinitions), std::end(kShortcutDefinitions),
+        [](const ShortcutDefinition& def) { return def.action == ShortcutAction::BlackWhitePreview; }) -
+        std::begin(kShortcutDefinitions));
+    CHECK(FindConflictingShortcutIndex(defaultShortcuts, bwIndex, defaultShortcuts.shortcutInvert) <
+        kShortcutDefinitions.size());
+    CHECK(!ValidateShortcutSet(overlappingShortcuts).valid &&
+        ValidateShortcutSet(overlappingShortcuts).issue == ShortcutValidationIssue::Duplicate);
+
+    // Newly customizable shortcuts round-trip through INI persistence.
+    AppSettings customNewShortcuts = defaultShortcuts;
+    customNewShortcuts.shortcutBlackWhitePreview = MakeShortcutBinding('B', kShortcutModifierCtrl | kShortcutModifierAlt);
+    customNewShortcuts.shortcutDelete = MakeShortcutBinding(VK_BACK, kShortcutModifierCtrl);
+    customNewShortcuts.shortcutModeHelp = MakeShortcutBinding(VK_F2);
+    customNewShortcuts.shortcutDifferencePreview = MakeShortcutBinding('X');
+    customNewShortcuts.shortcutModelRollHold = MakeShortcutBinding('T');
+    customNewShortcuts.shortcutModelResetRoll = MakeShortcutBinding('T', kShortcutModifierAlt);
+    CHECK(ValidateShortcutSet(customNewShortcuts).valid);
+    const AppSettings decodedNewShortcuts = DecodeSettingsIni(EncodeSettingsIni(customNewShortcuts));
+    CHECK(decodedNewShortcuts.shortcutBlackWhitePreview == customNewShortcuts.shortcutBlackWhitePreview &&
+        decodedNewShortcuts.shortcutDelete == customNewShortcuts.shortcutDelete &&
+        decodedNewShortcuts.shortcutModeHelp == customNewShortcuts.shortcutModeHelp &&
+        decodedNewShortcuts.shortcutDifferencePreview == customNewShortcuts.shortcutDifferencePreview &&
+        decodedNewShortcuts.shortcutModelRollHold == customNewShortcuts.shortcutModelRollHold &&
+        decodedNewShortcuts.shortcutModelResetRoll == customNewShortcuts.shortcutModelResetRoll);
 
     AppSettings duplicateShortcuts = defaultShortcuts;
     duplicateShortcuts.shortcutSave = duplicateShortcuts.shortcutOpen;

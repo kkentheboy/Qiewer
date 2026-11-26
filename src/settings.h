@@ -52,6 +52,20 @@ enum class ShortcutAction : std::uint8_t {
     Reload,
     Delete,
     Paste,
+    BlackWhitePreview,
+    FirstItem,
+    LastItem,
+    ModeHelp,
+    PlayPause,
+    StepFramePrev,
+    StepFrameNext,
+    DifferencePreview,
+    CompareGroupPrev,
+    CompareGroupNext,
+    EditToggleOriginal,
+    PdfSearch,
+    ModelRollHold,
+    ModelResetRoll,
 };
 
 enum class ShortcutContext : std::uint8_t {
@@ -62,8 +76,42 @@ enum class ShortcutContext : std::uint8_t {
     Pdf,
     Sequence,
     Model3D,
-    Ocr
+    Ocr,
+    Split
 };
+
+using ShortcutScopeMask = std::uint16_t;
+inline constexpr ShortcutScopeMask kShortcutScopeNormal = 1u << 0;
+inline constexpr ShortcutScopeMask kShortcutScopeThumbnail = 1u << 1;
+inline constexpr ShortcutScopeMask kShortcutScopeCompare = 1u << 2;
+inline constexpr ShortcutScopeMask kShortcutScopeEdit = 1u << 3;
+inline constexpr ShortcutScopeMask kShortcutScopePdf = 1u << 4;
+inline constexpr ShortcutScopeMask kShortcutScopeSequence = 1u << 5;
+inline constexpr ShortcutScopeMask kShortcutScopeModel3D = 1u << 6;
+inline constexpr ShortcutScopeMask kShortcutScopeOcr = 1u << 7;
+inline constexpr ShortcutScopeMask kShortcutScopeSplit = 1u << 8;
+
+enum class ShortcutGroup : std::uint8_t {
+    FileAndEdit = 0,
+    ViewAndNav = 1,
+    PanelsAndTools = 2,
+    ModeSpecific = 3,
+};
+
+constexpr ShortcutScopeMask ShortcutContextScopeMask(ShortcutContext context) noexcept {
+    switch (context) {
+    case ShortcutContext::Normal: return kShortcutScopeNormal;
+    case ShortcutContext::Thumbnail: return kShortcutScopeThumbnail;
+    case ShortcutContext::Compare: return kShortcutScopeCompare;
+    case ShortcutContext::Edit: return kShortcutScopeEdit;
+    case ShortcutContext::Pdf: return kShortcutScopePdf;
+    case ShortcutContext::Sequence: return kShortcutScopeSequence;
+    case ShortcutContext::Model3D: return kShortcutScopeModel3D;
+    case ShortcutContext::Ocr: return kShortcutScopeOcr;
+    case ShortcutContext::Split: return kShortcutScopeSplit;
+    }
+    return kShortcutScopeNormal;
+}
 
 enum class ShortcutBindingStatus : std::uint8_t {
     Valid,
@@ -117,7 +165,7 @@ inline bool IsTextInputShortcutBinding(std::uint16_t binding) noexcept {
 inline bool IsReservedShortcutBinding(std::uint16_t binding) noexcept {
     const std::uint8_t key = ShortcutVirtualKey(binding);
     const std::uint8_t modifiers = ShortcutModifiers(binding);
-    if (key == VK_ESCAPE || key == VK_RETURN) return true;
+    if (key == VK_ESCAPE || key == VK_RETURN || key == VK_TAB) return true;
     // Any Alt+F4 variant remains the operating-system close gesture.
     return key == VK_F4 && (modifiers & kShortcutModifierAlt) != 0u;
 }
@@ -143,7 +191,15 @@ inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t 
 inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) noexcept;
 
 inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
+    std::uint16_t binding, ShortcutContext context) noexcept;
+
+inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
     std::uint16_t binding) noexcept;
+
+inline std::size_t FindConflictingShortcutIndex(const AppSettings& settings,
+    std::size_t targetIndex, std::uint16_t candidateBinding) noexcept;
+
+inline std::wstring FormatShortcutBinding(std::uint16_t binding);
 
 inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context) noexcept;
 
@@ -209,6 +265,23 @@ struct AppSettings {
     std::uint16_t shortcutFileDetails = MakeShortcutBinding('H');
     std::uint16_t shortcutQuickCrop = MakeShortcutBinding('C');
     std::uint16_t shortcutSwitchRawJpeg = MakeShortcutBinding('J');
+    std::uint16_t shortcutPaste = MakeShortcutBinding('V', kShortcutModifierCtrl);
+    std::uint16_t shortcutDelete = MakeShortcutBinding(VK_DELETE);
+    std::uint16_t shortcutReload = MakeShortcutBinding('R');
+    std::uint16_t shortcutBlackWhitePreview = MakeShortcutBinding('Y', kShortcutModifierCtrl);
+    std::uint16_t shortcutFirstItem = MakeShortcutBinding(VK_HOME);
+    std::uint16_t shortcutLastItem = MakeShortcutBinding(VK_END);
+    std::uint16_t shortcutModeHelp = MakeShortcutBinding(VK_F1);
+    std::uint16_t shortcutPlayPause = MakeShortcutBinding(VK_SPACE);
+    std::uint16_t shortcutStepFramePrev = MakeShortcutBinding(VK_OEM_4);
+    std::uint16_t shortcutStepFrameNext = MakeShortcutBinding(VK_OEM_6);
+    std::uint16_t shortcutDifferencePreview = MakeShortcutBinding('D');
+    std::uint16_t shortcutCompareGroupPrev = MakeShortcutBinding(VK_LEFT, kShortcutModifierCtrl);
+    std::uint16_t shortcutCompareGroupNext = MakeShortcutBinding(VK_RIGHT, kShortcutModifierCtrl);
+    std::uint16_t shortcutEditToggleOriginal = MakeShortcutBinding('H', kShortcutModifierCtrl);
+    std::uint16_t shortcutPdfSearch = MakeShortcutBinding('F', kShortcutModifierCtrl);
+    std::uint16_t shortcutModelRollHold = MakeShortcutBinding('R');
+    std::uint16_t shortcutModelResetRoll = MakeShortcutBinding('R', kShortcutModifierAlt);
     bool autoSaveEdits = false;
     bool replaceSourceAfterFormatChange = false;
     bool editorAutoDetectionCompleted = false;
@@ -247,32 +320,65 @@ struct ShortcutDefinition {
     const wchar_t* label;
     bool optional = false;
     bool requiresModifier = false;
+    ShortcutGroup group = ShortcutGroup::FileAndEdit;
+    ShortcutScopeMask scopeMask = kShortcutScopeNormal;
 };
-inline constexpr std::array<ShortcutDefinition, 20> kShortcutDefinitions = {{
-    {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开"},
-    {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存"},
-    {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片"},
-    {ShortcutAction::Invert, &AppSettings::shortcutInvert, L"Invert", L"反相"},
-    {ShortcutAction::Undo, &AppSettings::shortcutUndo, L"Undo", L"撤销"},
-    {ShortcutAction::Redo, &AppSettings::shortcutRedo, L"Redo", L"重做"},
-    {ShortcutAction::Fit, &AppSettings::shortcutFit, L"Fit", L"适应窗口"},
-    {ShortcutAction::Actual, &AppSettings::shortcutActual, L"Actual", L"实际大小"},
-    {ShortcutAction::Fullscreen, &AppSettings::shortcutFullscreen, L"Fullscreen", L"全屏"},
-    {ShortcutAction::ColorSampler, &AppSettings::shortcutColorSampler, L"ColorSampler", L"取色"},
-    {ShortcutAction::Previous, &AppSettings::shortcutPrevious, L"Previous", L"上一张"},
-    {ShortcutAction::Next, &AppSettings::shortcutNext, L"Next", L"下一张"},
-    {ShortcutAction::RotateLeft, &AppSettings::shortcutRotateLeft, L"RotateLeft", L"向左旋转", true},
-    {ShortcutAction::RotateRight, &AppSettings::shortcutRotateRight, L"RotateRight", L"向右旋转", true},
-    {ShortcutAction::ZoomIn, &AppSettings::shortcutZoomIn, L"ZoomIn", L"放大", true},
-    {ShortcutAction::ZoomOut, &AppSettings::shortcutZoomOut, L"ZoomOut", L"缩小", true},
-    {ShortcutAction::ToggleThumbnailBrowser, &AppSettings::shortcutThumbnail, L"ThumbnailBrowser", L"缩略图", true},
-    {ShortcutAction::ToggleFileDetails, &AppSettings::shortcutFileDetails, L"FileDetails", L"文件信息", true},
-    {ShortcutAction::QuickCrop, &AppSettings::shortcutQuickCrop, L"QuickCrop", L"快速裁剪", true},
-    {ShortcutAction::SwitchRawJpeg, &AppSettings::shortcutSwitchRawJpeg, L"SwitchRawJpeg", L"RAW/JPEG", true},
+inline constexpr std::array<ShortcutDefinition, 37> kShortcutDefinitions = {{
+    {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
+    {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit},
+    {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeCompare},
+    {ShortcutAction::Invert, &AppSettings::shortcutInvert, L"Invert", L"反相", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
+    {ShortcutAction::Undo, &AppSettings::shortcutUndo, L"Undo", L"撤销", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit | kShortcutScopeSplit},
+    {ShortcutAction::Redo, &AppSettings::shortcutRedo, L"Redo", L"重做", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit},
+    {ShortcutAction::Fit, &AppSettings::shortcutFit, L"Fit", L"适应窗口", false, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeModel3D | kShortcutScopeOcr | kShortcutScopeSplit},
+    {ShortcutAction::Actual, &AppSettings::shortcutActual, L"Actual", L"实际大小", false, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeOcr | kShortcutScopeSplit},
+    {ShortcutAction::Fullscreen, &AppSettings::shortcutFullscreen, L"Fullscreen", L"全屏", false, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeThumbnail | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeModel3D | kShortcutScopeOcr | kShortcutScopeSplit},
+    {ShortcutAction::ColorSampler, &AppSettings::shortcutColorSampler, L"ColorSampler", L"取色", false, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal | kShortcutScopeCompare},
+    {ShortcutAction::Previous, &AppSettings::shortcutPrevious, L"Previous", L"上一张 / 上一页", false, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopePdf | kShortcutScopeSequence},
+    {ShortcutAction::Next, &AppSettings::shortcutNext, L"Next", L"下一张 / 下一页", false, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopePdf | kShortcutScopeSequence},
+    {ShortcutAction::RotateLeft, &AppSettings::shortcutRotateLeft, L"RotateLeft", L"向左旋转", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
+    {ShortcutAction::RotateRight, &AppSettings::shortcutRotateRight, L"RotateRight", L"向右旋转", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
+    {ShortcutAction::ZoomIn, &AppSettings::shortcutZoomIn, L"ZoomIn", L"放大", true, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeModel3D | kShortcutScopeOcr | kShortcutScopeSplit},
+    {ShortcutAction::ZoomOut, &AppSettings::shortcutZoomOut, L"ZoomOut", L"缩小", true, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeModel3D | kShortcutScopeOcr | kShortcutScopeSplit},
+    {ShortcutAction::ToggleThumbnailBrowser, &AppSettings::shortcutThumbnail, L"ThumbnailBrowser", L"缩略图栏", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal | kShortcutScopeThumbnail | kShortcutScopeCompare},
+    {ShortcutAction::ToggleFileDetails, &AppSettings::shortcutFileDetails, L"FileDetails", L"文件信息", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal | kShortcutScopeThumbnail | kShortcutScopeCompare | kShortcutScopePdf | kShortcutScopeModel3D},
+    {ShortcutAction::QuickCrop, &AppSettings::shortcutQuickCrop, L"QuickCrop", L"快速裁剪", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit},
+    {ShortcutAction::SwitchRawJpeg, &AppSettings::shortcutSwitchRawJpeg, L"SwitchRawJpeg", L"切换 RAW/JPEG", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal},
+    {ShortcutAction::Paste, &AppSettings::shortcutPaste, L"Paste", L"粘贴图片", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeCompare},
+    {ShortcutAction::Delete, &AppSettings::shortcutDelete, L"Delete", L"删除", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeThumbnail | kShortcutScopeSplit},
+    {ShortcutAction::Reload, &AppSettings::shortcutReload, L"Reload", L"重新加载", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
+    {ShortcutAction::BlackWhitePreview, &AppSettings::shortcutBlackWhitePreview, L"BlackWhitePreview", L"黑白预览", true, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeSplit},
+    {ShortcutAction::FirstItem, &AppSettings::shortcutFirstItem, L"FirstItem", L"首张 / 首页 / 首帧", true, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopePdf | kShortcutScopeSequence},
+    {ShortcutAction::LastItem, &AppSettings::shortcutLastItem, L"LastItem", L"末张 / 末页 / 末帧", true, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal | kShortcutScopePdf | kShortcutScopeSequence},
+    {ShortcutAction::ModeHelp, &AppSettings::shortcutModeHelp, L"ModeHelp", L"模式帮助", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal | kShortcutScopeCompare | kShortcutScopeEdit | kShortcutScopePdf | kShortcutScopeSequence | kShortcutScopeModel3D | kShortcutScopeSplit},
+    {ShortcutAction::PlayPause, &AppSettings::shortcutPlayPause, L"PlayPause", L"播放 / 暂停", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal | kShortcutScopeSequence},
+    {ShortcutAction::StepFramePrev, &AppSettings::shortcutStepFramePrev, L"StepFramePrev", L"动图上一帧", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal},
+    {ShortcutAction::StepFrameNext, &AppSettings::shortcutStepFrameNext, L"StepFrameNext", L"动图下一帧", true, false, ShortcutGroup::PanelsAndTools, kShortcutScopeNormal},
+    {ShortcutAction::DifferencePreview, &AppSettings::shortcutDifferencePreview, L"DifferencePreview", L"差异热力图（按住）", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeCompare | kShortcutScopeEdit},
+    {ShortcutAction::CompareGroupPrev, &AppSettings::shortcutCompareGroupPrev, L"CompareGroupPrev", L"对比上一组", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeCompare},
+    {ShortcutAction::CompareGroupNext, &AppSettings::shortcutCompareGroupNext, L"CompareGroupNext", L"对比下一组", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeCompare},
+    {ShortcutAction::EditToggleOriginal, &AppSettings::shortcutEditToggleOriginal, L"EditToggleOriginal", L"编辑对比原图", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeEdit},
+    {ShortcutAction::PdfSearch, &AppSettings::shortcutPdfSearch, L"PdfSearch", L"PDF 文本搜索", true, false, ShortcutGroup::ModeSpecific, kShortcutScopePdf},
+    {ShortcutAction::ModelRollHold, &AppSettings::shortcutModelRollHold, L"ModelRollHold", L"3D 旋转镜头（按住）", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
+    {ShortcutAction::ModelResetRoll, &AppSettings::shortcutModelResetRoll, L"ModelResetRoll", L"3D 重置旋转角", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
 }};
 
 inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept {
     return index < kShortcutDefinitions.size() ? settings.*kShortcutDefinitions[index].member : 0u;
+}
+
+inline std::size_t FindConflictingShortcutIndex(const AppSettings& settings,
+    std::size_t targetIndex, std::uint16_t candidateBinding) noexcept {
+    if (targetIndex >= kShortcutDefinitions.size() || candidateBinding == 0u) {
+        return (std::numeric_limits<std::size_t>::max)();
+    }
+    const ShortcutScopeMask targetScope = kShortcutDefinitions[targetIndex].scopeMask;
+    for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
+        if (index == targetIndex) continue;
+        if ((kShortcutDefinitions[index].scopeMask & targetScope) == 0u) continue;
+        if (ShortcutBindingAt(settings, index) == candidateBinding) return index;
+    }
+    return (std::numeric_limits<std::size_t>::max)();
 }
 
 inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) noexcept {
@@ -303,14 +409,11 @@ inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) no
             result.binding = binding;
             return result;
         }
-        if (definition.optional &&
-            (binding == MakeShortcutBinding('R') || ShortcutVirtualKey(binding) == VK_DELETE)) {
-            return {false, ShortcutValidationIssue::Reserved, index, index, binding};
-        }
         if (definition.requiresModifier && ShortcutModifiers(binding) == 0u) {
             return {false, ShortcutValidationIssue::ModifierRequired, index, index, binding};
         }
         for (std::size_t previous = 0u; previous < index; ++previous) {
+            if ((definition.scopeMask & kShortcutDefinitions[previous].scopeMask) == 0u) continue;
             if (binding != ShortcutBindingAt(settings, previous)) continue;
             result.valid = false;
             result.issue = ShortcutValidationIssue::Duplicate;
@@ -339,56 +442,93 @@ inline short ViewportZoomShortcutDelta(const AppSettings& settings, std::uint16_
 }
 
 inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
-    std::uint16_t binding) noexcept {
+    std::uint16_t binding, ShortcutContext context) noexcept {
     if (binding == 0u) return ShortcutAction::None;
+    const ShortcutScopeMask scope = ShortcutContextScopeMask(context);
     ShortcutAction result = ShortcutAction::None;
     bool found = false;
-    const auto consider = [&](std::uint16_t candidate, ShortcutAction action) noexcept {
-        if (candidate != binding) return;
-        if (found) {
-            result = ShortcutAction::None;
-            return;
-        }
+    for (const auto& definition : kShortcutDefinitions) {
+        if ((definition.scopeMask & scope) == 0u) continue;
+        if (settings.*definition.member != binding) continue;
+        if (found) return ShortcutAction::None;
         found = true;
-        result = action;
-    };
-    for (const auto& definition : kShortcutDefinitions) consider(settings.*definition.member, definition.action);
+        result = definition.action;
+    }
     return result;
+}
+
+inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
+    std::uint16_t binding) noexcept {
+    return ResolveConfiguredShortcut(settings, binding, ShortcutContext::Normal);
 }
 
 inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context) noexcept {
     if (action == ShortcutAction::None) return false;
-    switch (context) {
-    case ShortcutContext::Normal:
-        return true;
-    case ShortcutContext::Thumbnail:
-        return action == ShortcutAction::Fullscreen || action == ShortcutAction::ToggleFileDetails ||
-            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Delete;
-    case ShortcutContext::Compare:
-        return action == ShortcutAction::Copy || action == ShortcutAction::Fit ||
-            action == ShortcutAction::Actual || action == ShortcutAction::Fullscreen ||
-            action == ShortcutAction::ColorSampler || action == ShortcutAction::ToggleFileDetails ||
-            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Paste ||
-            action == ShortcutAction::ZoomIn || action == ShortcutAction::ZoomOut;
-    case ShortcutContext::Edit:
-        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
-            action == ShortcutAction::Fullscreen;
-    case ShortcutContext::Pdf:
-        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
-            action == ShortcutAction::Fullscreen || action == ShortcutAction::Previous ||
-            action == ShortcutAction::Next || action == ShortcutAction::ToggleFileDetails;
-    case ShortcutContext::Sequence:
-        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
-            action == ShortcutAction::Fullscreen || action == ShortcutAction::Previous ||
-            action == ShortcutAction::Next;
-    case ShortcutContext::Model3D:
-        return action == ShortcutAction::Fit || action == ShortcutAction::ToggleFileDetails ||
-            action == ShortcutAction::Fullscreen;
-    case ShortcutContext::Ocr:
-        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
-            action == ShortcutAction::Fullscreen;
+    const ShortcutScopeMask scope = ShortcutContextScopeMask(context);
+    for (const auto& definition : kShortcutDefinitions) {
+        if (definition.action == action) {
+            return (definition.scopeMask & scope) != 0u;
+        }
     }
     return false;
+}
+
+inline std::wstring FormatShortcutBinding(std::uint16_t binding) {
+    if (binding == 0u) return {};
+    std::wstring label;
+    const std::uint8_t modifiers = ShortcutModifiers(binding);
+    if ((modifiers & kShortcutModifierCtrl) != 0u) label += L"Ctrl+";
+    if ((modifiers & kShortcutModifierAlt) != 0u) label += L"Alt+";
+    if ((modifiers & kShortcutModifierShift) != 0u) label += L"Shift+";
+    const std::uint8_t key = ShortcutVirtualKey(binding);
+    switch (key) {
+    case VK_LEFT: return label + L"←";
+    case VK_RIGHT: return label + L"→";
+    case VK_UP: return label + L"↑";
+    case VK_DOWN: return label + L"↓";
+    case VK_SPACE: return label + L"Space";
+    case VK_DELETE: return label + L"Delete";
+    case VK_BACK: return label + L"Backspace";
+    case VK_INSERT: return label + L"Insert";
+    case VK_HOME: return label + L"Home";
+    case VK_END: return label + L"End";
+    case VK_PRIOR: return label + L"PgUp";
+    case VK_NEXT: return label + L"PgDn";
+    case VK_ADD: return label + L"Num +";
+    case VK_SUBTRACT: return label + L"Num -";
+    case VK_MULTIPLY: return label + L"Num *";
+    case VK_DIVIDE: return label + L"Num /";
+    case VK_OEM_PLUS: return label + L"=";
+    case VK_OEM_MINUS: return label + L"-";
+    case VK_OEM_4: return label + L"[";
+    case VK_OEM_6: return label + L"]";
+    case VK_OEM_1: return label + L";";
+    case VK_OEM_2: return label + L"/";
+    case VK_OEM_3: return label + L"`";
+    case VK_OEM_5: return label + L"\\";
+    case VK_OEM_7: return label + L"'";
+    case VK_OEM_COMMA: return label + L",";
+    case VK_OEM_PERIOD: return label + L".";
+    default: break;
+    }
+    if (key >= VK_F1 && key <= VK_F24) {
+        return label + L"F" + std::to_wstring(key - VK_F1 + 1);
+    }
+    if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9) {
+        return label + L"Num " + std::to_wstring(key - VK_NUMPAD0);
+    }
+    if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) {
+        label += static_cast<wchar_t>(key);
+        return label;
+    }
+    const UINT scanCode = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
+    if (scanCode != 0u) {
+        wchar_t keyName[64]{};
+        if (GetKeyNameTextW(static_cast<LONG>(scanCode << 16), keyName, static_cast<int>(std::size(keyName))) > 0) {
+            return label + keyName;
+        }
+    }
+    return label + L"按键 " + std::to_wstring(key);
 }
 
 inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,

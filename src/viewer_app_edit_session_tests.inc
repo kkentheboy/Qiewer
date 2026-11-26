@@ -2594,11 +2594,17 @@
             L"Quick crop without a selection starts at the original image ratio");
         setFreeCrop(1.4f);
         ToggleCropAspectLock();
+        HandleKey(VK_ESCAPE);
+        check(editWorkspaceRuntime_.Active() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editActiveTool_ == fasticc::EditTool::CropTransform &&
+            !cropHasSelection_,
+            L"Quick crop Esc clears the active crop selection before exiting");
         cropMouse(WM_LBUTTONDOWN, 0.08f, 0.12f);
         cropMouse(WM_MOUSEMOVE, 0.28f, 0.44f);
         cropMouse(WM_LBUTTONUP, 0.28f, 0.44f);
         check(cropHasSelection_ && std::fabs(cropRatio() - 1.4f) < 0.001f,
-            L"redrawing a crop keeps the previously locked selection ratio");
+            L"redrawing a crop after Esc keeps the previously locked selection ratio");
         check(editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
             HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
@@ -3220,6 +3226,15 @@
             DrainRestorePreviewCompletions();
             check(maskReady && chromaSessionBaseline_ && chromaWorkingImage_,
                 L"Restore-enabled Mask selection prepares baseline and working images asynchronously");
+            if (maskReady && !fasticc::HasSessionMasks(CurrentEditSessionState())) {
+                UpdateToolbarState();
+                SetChromaCombineMode(ChromaCombineMode::Subtract);
+                check(!CanChromaRestore() &&
+                    chromaSubtractButton_ && !IsWindowEnabled(chromaSubtractButton_) &&
+                    editorMaskResetButton_ && !IsWindowEnabled(editorMaskResetButton_) &&
+                    chromaCombineMode_ != ChromaCombineMode::Subtract,
+                    L"Full Mask disables Restore and Reset All until a mask exists");
+            }
 
             if (maskReady) {
                 const auto pendingState = CurrentEditSessionState();
@@ -3276,6 +3291,15 @@
                 CurrentEditSessionState().mask.chromaOperations.size() == maskOperationsBefore + 1u &&
                 editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != maskCommitNodeBefore && dirty_,
                 L"actual Mask StartChromaPreview commit reaches DocumentSession through owner timer after failed post");
+            if (maskCommitted) {
+                UpdateToolbarState();
+                SetChromaCombineMode(ChromaCombineMode::Subtract);
+                check(CanChromaRestore() &&
+                    chromaSubtractButton_ && IsWindowEnabled(chromaSubtractButton_) &&
+                    editorMaskResetButton_ && IsWindowEnabled(editorMaskResetButton_) &&
+                    chromaCombineMode_ == ChromaCombineMode::Subtract,
+                    L"Full Mask enables Restore and Reset All after a removal is committed");
+            }
         }
 
         // Undo the temporary branch through the production handler, cancel and
@@ -3286,6 +3310,9 @@
             editWorkspaceRuntime_.Session().CanUndo()) {
             UndoEditSessionState();
         }
+        check(!CanChromaRestore() && chromaCombineMode_ != ChromaCombineMode::Subtract &&
+            chromaSubtractButton_ && !IsWindowEnabled(chromaSubtractButton_),
+            L"Full Mask undo back to unmasked state disables Restore and normalizes combine mode");
         editWorkspaceRuntime_.CancelRestoreRequest();
         pendingRestorePreviewToken_ = {};
         editWorkspaceRuntime_.JoinRecipePreviewWorkers();
@@ -3948,6 +3975,19 @@
         check(waitRestoreIdleForEditTest(10000u) && chromaSessionBaseline_ &&
             chromaWorkingImage_ && !chromaBusy_,
             L"quick chroma accepts current Session pixels through the async preview owner before sampling");
+        {
+            wchar_t globalBuf[32]{};
+            wchar_t localBuf[32]{};
+            if (chromaGlobalButton_) GetWindowTextW(chromaGlobalButton_, globalBuf, static_cast<int>(std::size(globalBuf)));
+            if (chromaLocalButton_) GetWindowTextW(chromaLocalButton_, localBuf, static_cast<int>(std::size(localBuf)));
+            SetChromaCombineMode(ChromaCombineMode::Subtract);
+            check(std::wstring(globalBuf) == L"全图同色" &&
+                std::wstring(localBuf) == L"相连区域" &&
+                !CanChromaRestore() &&
+                chromaSubtractButton_ && !IsWindowEnabled(chromaSubtractButton_) &&
+                chromaCombineMode_ != ChromaCombineMode::Subtract,
+                L"quick chroma uses clear scope labels and disables Restore before any removal is applied");
+        }
         UndoChromaSessionStep();
         check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeChromaNode &&
             HistoryEquivalent(beforeChromaState, editWorkspaceRuntime_.Session().State()),
@@ -3978,6 +4018,12 @@
             fileChromaState.renderBaseState &&
             PersistentEquivalent(*fileChromaState.renderBaseState, beforeChromaState) && dirty_,
             L"quick chroma captures exact crop/color/annotation input in Session");
+        SetChromaCombineMode(ChromaCombineMode::Subtract);
+        check(CanChromaRestore() &&
+            chromaSubtractButton_ && IsWindowEnabled(chromaSubtractButton_) &&
+            chromaCombineMode_ == ChromaCombineMode::Subtract,
+            L"quick chroma enables Restore after a removal is applied");
+        SetChromaCombineMode(ChromaCombineMode::Add);
         std::wstring chromaReplayError;
         const auto replay = fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(),
             fileChromaState, {}, {}, &chromaReplayError);
@@ -5054,33 +5100,26 @@
         const auto expandedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+        check(!exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory,
-            L"first click of an expanded-title double click does not collapse or add history");
+            L"single click toggles the expanded row immediately without adding history");
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(exposureWidgets.expanded &&
             pendingEditorParameterClickKind_ == EditorParameterKind::None &&
             EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory + 1u,
-            L"expanded-title double click resets once, cancels its pending toggle and preserves layout");
+            L"expanded-title double click resets once and restores the expanded layout");
         const float afterLabel = EditorParameterValue(EditorParameterKind::Exposure);
 
-        const auto beforeDelayedCollapseHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto beforeImmediateCollapseHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeDelayedCollapseHistory,
-            L"stationary title click leaves the expanded row unchanged during the double-click window");
-        SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
-        check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure,
-            L"an early title-click timer cannot commit before its real deadline");
-        check(finishPendingEditorParameterClick() && !exposureWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeDelayedCollapseHistory,
-            L"one stationary title click collapses after the deadline without changing value history");
+        check(!exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeImmediateCollapseHistory,
+            L"stationary title click collapses immediately without waiting for double-click timeout or adding history");
 
         // Establish a non-default value in history so the collapsed-state reset
         // must create one normal checkpoint while retaining the collapsed row.
@@ -5090,11 +5129,11 @@
         const auto collapsedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(!exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
+        check(exposureWidgets.expanded &&
+            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
             EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == collapsedDoubleClickHistory,
-            L"first click of a collapsed-title double click does not expand or reset the value");
+            L"first click expands immediately without changing value history");
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(!exposureWidgets.expanded &&
@@ -5106,27 +5145,25 @@
         const auto beforeToolSwitchHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        const bool clickWasPending = pendingEditorParameterClickKind_ == EditorParameterKind::Exposure;
+        check(exposureWidgets.expanded, L"single click expands before tool switch");
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
+        check(!exposureWidgets.expanded, L"second single click collapses again before tool switch");
         SelectEditTool(fasticc::EditTool::CropTransform);
         HandleKey('F');
         check(editWorkspaceRuntime_.Active() && !ThumbnailInputActive(),
             L"Full Crop keeps F inside the editor");
-        SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
-        const bool toolSwitchRetiredClick = clickWasPending &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None && !exposureWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeToolSwitchHistory;
         SelectEditTool(fasticc::EditTool::ColorAdjustment);
-        check(toolSwitchRetiredClick && !exposureWidgets.expanded,
-            L"switching tools cancels a pending title toggle so its stale timer cannot change layout");
+        check(!exposureWidgets.expanded &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeToolSwitchHistory,
+            L"switching tools preserves collapsed layout without spurious history");
 
         const auto beforeExposureReexpandHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(!exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
-            finishPendingEditorParameterClick() && exposureWidgets.expanded &&
+        check(exposureWidgets.expanded &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeExposureReexpandHistory,
-            L"a single title click expands the parameter after returning to its tool");
+            L"a single title click expands the parameter immediately after returning to its tool");
 
         const auto beforeIndependentClicks = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
@@ -5276,8 +5313,8 @@
         const auto reservedShell = CurrentEditorShellLayout();
         const auto reservedInspector = CurrentEditorInspectorLayout(reservedShell);
         check(std::fabs(reservedShell.historyHeader.bottom - reservedShell.historyHeader.top -
-                UiF(32.0f * 1.6f)) <= UiF(1.0f),
-            L"history title allocates sixty percent more height with DPI pixel rounding");
+                UiF(38.0f)) <= UiF(1.0f),
+            L"history title uses compact 38-DIP height with DPI pixel rounding");
         check(reservedInspector.scrollbarVisible &&
             reservedInspector.content.right <= reservedInspector.scrollbar.left &&
             reservedInspector.scrollbar.right <= reservedInspector.viewport.right,
@@ -5655,14 +5692,22 @@
                 cropRectImage_ = D2D1::RectF(cleanW * 0.20f, cleanH * 0.20f, cleanW * 0.80f, cleanH * 0.80f);
                 LayoutToolbarButtons();
 
-                // Item 5: 4 outer corner rotation hotzones, 4 curved cursors, upright crop frame & rotation fit.
+                // Item 5: rotation triggers anywhere outside the crop box, 4 curved cursors, upright crop frame & rotation fit.
                 const D2D1_RECT_F scr = CropRectToScreen();
                 const float diag = UiF(15.0f);
+                const float farOut = UiF(72.0f);
+                const float midX = (scr.left + scr.right) * 0.5f;
+                const float midY = (scr.top + scr.bottom) * 0.5f;
                 check(HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(scr.top - diag))) == CropDragMode::RotateTopLeft &&
                     HitTestCrop(static_cast<int>(std::lround(scr.right + diag)), static_cast<int>(std::lround(scr.top - diag))) == CropDragMode::RotateTopRight &&
                     HitTestCrop(static_cast<int>(std::lround(scr.right + diag)), static_cast<int>(std::lround(scr.bottom + diag))) == CropDragMode::RotateBottomRight &&
-                    HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(scr.bottom + diag))) == CropDragMode::RotateBottomLeft,
-                    L"quality item5: HitTestCrop detects all 4 outer corner rotation zones");
+                    HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(scr.bottom + diag))) == CropDragMode::RotateBottomLeft &&
+                    IsCropRotateDragMode(HitTestCrop(static_cast<int>(std::lround(midX)), static_cast<int>(std::lround(scr.top - diag)))) &&
+                    IsCropRotateDragMode(HitTestCrop(static_cast<int>(std::lround(midX)), static_cast<int>(std::lround(scr.bottom + diag)))) &&
+                    IsCropRotateDragMode(HitTestCrop(static_cast<int>(std::lround(scr.left - diag)), static_cast<int>(std::lround(midY)))) &&
+                    IsCropRotateDragMode(HitTestCrop(static_cast<int>(std::lround(scr.right + diag)), static_cast<int>(std::lround(midY)))) &&
+                    IsCropRotateDragMode(HitTestCrop(static_cast<int>(std::lround(scr.right + farOut)), static_cast<int>(std::lround(midY)))),
+                    L"quality item5: HitTestCrop detects rotation anywhere outside the crop box");
                 const HCURSOR handCursor = LoadCursorW(nullptr, IDC_HAND);
                 const HCURSOR rotTL = GetCropRotateCursor(CropDragMode::RotateTopLeft);
                 const HCURSOR rotTR = GetCropRotateCursor(CropDragMode::RotateTopRight);
@@ -5673,6 +5718,54 @@
                     rotTL != rotTR && rotTL != rotBR && rotTL != rotBL &&
                     rotTR != rotBR && rotTR != rotBL && rotBR != rotBL,
                     L"quality item5: GetCropRotateCursor builds 4 distinct custom curved rotation cursors");
+
+                // Dragging from outside the right edge rotates the crop box through the production pointer path.
+                const int rotStartX = static_cast<int>(std::lround(scr.right + diag));
+                const int rotStartY = static_cast<int>(std::lround(midY));
+                const int rotEndY = static_cast<int>(std::lround(midY + UiF(32.0f)));
+                SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rotStartX, rotStartY));
+                SendMessageW(hwnd_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(rotStartX, rotEndY));
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(rotStartX, rotEndY));
+                check(std::fabs(cropRotationDegrees_) > 0.5f && cropHasSelection_,
+                    L"quality item5: dragging outside a crop edge rotates the selection");
+
+                // Full Editor Crop Esc clears the selection while staying in CropTransform so
+                // a subsequent click summons full-image crop and dragging marquee-selects.
+                const auto editCropMouse = [&](UINT message, float u, float v) {
+                    const auto image = DestinationRect();
+                    const int mx = static_cast<int>(std::lround(image.left + (image.right - image.left) * u));
+                    const int my = static_cast<int>(std::lround(image.top + (image.bottom - image.top) * v));
+                    SendMessageW(hwnd_, message, message == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(mx, my));
+                };
+                HandleKey(VK_ESCAPE);
+                check(editWorkspaceRuntime_.Active() && FullEditorVisible() &&
+                    editActiveTool_ == fasticc::EditTool::CropTransform && !cropHasSelection_,
+                    L"full editor crop first Esc clears crop box while keeping CropTransform active");
+                editCropMouse(WM_LBUTTONDOWN, 0.5f, 0.5f);
+                editCropMouse(WM_LBUTTONUP, 0.5f, 0.5f);
+                check(editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_ &&
+                    cropRectImage_.left == 0.0f && cropRectImage_.top == 0.0f &&
+                    cropRectImage_.right == cleanW && cropRectImage_.bottom == cleanH,
+                    L"full editor crop click after Esc summons full-image crop box again");
+                HandleKey(VK_ESCAPE);
+                check(editActiveTool_ == fasticc::EditTool::CropTransform && !cropHasSelection_,
+                    L"full editor crop Esc after re-click clears box again");
+                cropAspectSelection_ = CropAspectPreset::Free;
+                editCropMouse(WM_LBUTTONDOWN, 0.20f, 0.20f);
+                editCropMouse(WM_MOUSEMOVE, 0.65f, 0.65f);
+                editCropMouse(WM_LBUTTONUP, 0.65f, 0.65f);
+                check(editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_ &&
+                    cropRectImage_.left > 0.0f && cropRectImage_.right < cleanW &&
+                    cropRectImage_.top > 0.0f && cropRectImage_.bottom < cleanH,
+                    L"full editor crop drag after Esc marquee-selects a new sub-crop");
+                HandleKey(VK_ESCAPE);
+                HandleKey(VK_ESCAPE);
+                check(editWorkspaceRuntime_.Active() && FullEditorVisible() &&
+                    editActiveTool_ == fasticc::EditTool::None && !cropHasSelection_,
+                    L"full editor crop second Esc exits CropTransform tool");
+                SelectEditTool(fasticc::EditTool::CropTransform);
+                cropHasSelection_ = true;
+                cropRectImage_ = D2D1::RectF(cleanW * 0.20f, cleanH * 0.20f, cleanW * 0.80f, cleanH * 0.80f);
 
                 cropRotationDegrees_ = 18.0f;
                 const auto uprightCorners = CropScreenCorners();

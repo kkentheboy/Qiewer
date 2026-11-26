@@ -10,7 +10,7 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
         case TooltipId::Invert:
             return L"反转所有颜色；连续再次反相可恢复此前状态。";
         case TooltipId::Chroma:
-            return L"按颜色选择透明区域，可使用整图或区域取样。";
+            return L"按颜色选择透明区域，可使用全图同色或相连区域取样。";
         case TooltipId::Compare:
             return L"以当前图片进入统一对比；所有分栏都可替换图片，也可自动接入其他普通 Qiewer 窗口并同步缩放、平移。";
         case TooltipId::AutoOptimize:
