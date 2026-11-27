@@ -33,9 +33,22 @@ bool CanScaleImage(
     double scaleFactor,
     const ImageScaleOptions& options = {});
 
+bool CanScaleImageToDimensions(
+    unsigned int targetWidth,
+    unsigned int targetHeight,
+    const ImageScaleOptions& options = {}) noexcept;
+
 std::shared_ptr<DecodedImage> ScaleImage(
     const DecodedImage& source,
     double scaleFactor,
+    const ImageScaleOptions& options = {},
+    std::wstring* errorMessage = nullptr,
+    const std::function<bool()>& shouldCancel = {});
+
+std::shared_ptr<DecodedImage> ScaleImageToDimensions(
+    const DecodedImage& source,
+    unsigned int targetWidth,
+    unsigned int targetHeight,
     const ImageScaleOptions& options = {},
     std::wstring* errorMessage = nullptr,
     const std::function<bool()>& shouldCancel = {});

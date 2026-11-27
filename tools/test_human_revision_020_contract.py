@@ -7,7 +7,9 @@ EDIT_INC = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8-sig')
 
 # Save / Ctrl+S / exit-dialog Save converge on the same preset.
 assert MAIN.count('QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave())') >= 3
-assert 'QueueEditCommit(fasticc::EditCommitRequest::SaveCopy())' in MAIN
+save_copy_prompt = MAIN[MAIN.index('bool PromptAndQueueEditSaveCopy()'):MAIN.index('MakeSessionSaveCommitRequest')]
+assert 'fasticc::EditCommitRequest::SaveCopy()' in save_copy_prompt
+assert 'QueueEditCommit(request)' in save_copy_prompt
 assert 'QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())' in MAIN
 
 # Successful overwrite commit owns one disk boundary then exits only for exact submitted state.

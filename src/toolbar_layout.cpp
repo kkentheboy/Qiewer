@@ -225,14 +225,20 @@ bool ParameterUsesInlineSlider(EditTool tool, EditorCardId cardId,
 enum class InspectorActionRowShape {
     Full,
     TwoColumns,
+    ThreeColumns,
     CropDimensions,
     FourColumns,
+    UnitDpi,
+    PresetSwap,
+    LabeledPair,
+    ParameterValuePair,
 };
 
 struct InspectorRowDefinition {
     EditorParameterKind parameter = EditorParameterKind::None;
     InspectorActionRowShape actionShape = InspectorActionRowShape::Full;
     std::array<EditorInspectorActionId, 4> actions{};
+    std::array<const wchar_t*, 2> fieldLabels{};
     std::size_t actionCount = 0u;
 };
 
@@ -259,12 +265,26 @@ InspectorRowDefinition ActionRow(
     return row;
 }
 
-const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(EditTool tool) {
+InspectorRowDefinition LabeledActionRow(
+    InspectorActionRowShape shape,
+    std::initializer_list<EditorInspectorActionId> actions,
+    std::initializer_list<const wchar_t*> labels) {
+    InspectorRowDefinition row = ActionRow(shape, actions);
+    const std::size_t labelCount = std::min(labels.size(), row.fieldLabels.size());
+    std::copy_n(labels.begin(), labelCount, row.fieldLabels.begin());
+    return row;
+}
+
+const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
+    EditTool tool,
+    CropTransformSubMode cropTransformMode,
+    bool cropTransformResizeNeedsFitChoice,
+    bool cropTransformResizeContain) {
     using Action = EditorInspectorActionId;
     using Shape = InspectorActionRowShape;
 
     static const auto definitions = [] {
-        std::array<std::vector<InspectorCardDefinition>, 4> result;
+        std::array<std::vector<InspectorCardDefinition>, 8> result;
         auto& color = result[0];
         color = {
             {EditorCardId::BasicLighting, L"基础光影", true, {
@@ -288,25 +308,78 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(EditTool to
             {EditorCardId::AutoOptimizeParameters, L"优化参数", true, {
                 ParameterRow(EditorParameterKind::AutoStrength), ParameterRow(EditorParameterKind::AutoLuminance),
                 ParameterRow(EditorParameterKind::AutoColor), ActionRow(Shape::Full, {Action::AutoReset})}}};
-        auto& crop = result[2];
-        crop = {
-            {EditorCardId::CropAspect, L"裁剪比例", true, {
-                ActionRow(Shape::Full, {Action::CropAspect})}},
-            {EditorCardId::CropDimensions, L"目标尺寸 (像素)", true, {
+        const InspectorCardDefinition modeTabsCard{
+            EditorCardId::TransformModeTabs, L"功能模式", false, {
+                ActionRow(Shape::ThreeColumns,
+                    {Action::TransformTabCrop, Action::TransformTabFixedSize, Action::TransformTabExpand})}};
+        const InspectorCardDefinition unitDpiCard{
+            EditorCardId::TransformUnitDpi, L"单位与分辨率", false, {
+                ActionRow(Shape::Full, {Action::TransformCurrentInfo}),
+                LabeledActionRow(Shape::UnitDpi, {Action::TransformUnit, Action::TransformDpi}, {nullptr, L"DPI"})}};
+        const InspectorCardDefinition cropCard{
+            EditorCardId::CropModule, L"裁剪", true, {
+                ActionRow(Shape::Full, {Action::CropAspect}),
                 ActionRow(Shape::CropDimensions,
-                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight})}},
-            {EditorCardId::CropFlip, L"画面翻转", true, {
+                    {Action::CropWidth, Action::CropAspectLock, Action::CropHeight}),
                 ActionRow(Shape::TwoColumns,
-                    {Action::CropFlipHorizontal, Action::CropFlipVertical})}}};
-        auto& mask = result[3];
+                    {Action::CropFlipHorizontal, Action::CropFlipVertical}),
+                ActionRow(Shape::ThreeColumns,
+                    {Action::CropReset, Action::CropCancel, Action::CropConfirm})}};
+        result[2] = {modeTabsCard, cropCard, unitDpiCard};
+        result[3] = {
+            modeTabsCard,
+            unitDpiCard,
+            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+                ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
+                ActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                ActionRow(Shape::Full, {Action::TransformOutputHint}),
+                ActionRow(Shape::Full, {Action::TransformReset})}}};
+        result[4] = {
+            modeTabsCard,
+            unitDpiCard,
+            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+                ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
+                ActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
+                ActionRow(Shape::ThreeColumns,
+                    {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
+                ActionRow(Shape::Full, {Action::TransformOutputHint}),
+                ActionRow(Shape::Full, {Action::TransformReset})}}};
+        result[5] = {
+            modeTabsCard,
+            unitDpiCard,
+            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+                ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
+                ActionRow(Shape::CropDimensions,
+                    {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
+                ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
+                ActionRow(Shape::Full, {Action::TransformOutputHint}),
+                ActionRow(Shape::Full, {Action::TransformReset})}}};
+        result[6] = {
+            modeTabsCard,
+            unitDpiCard,
+            {EditorCardId::CanvasTransformModule, L"扩展边距", true, {
+                LabeledActionRow(Shape::LabeledPair,
+                    {Action::TransformExpandTop, Action::TransformExpandBottom}, {L"上", L"下"}),
+                LabeledActionRow(Shape::LabeledPair,
+                    {Action::TransformExpandLeft, Action::TransformExpandRight}, {L"左", L"右"}),
+                LabeledActionRow(Shape::LabeledPair,
+                    {Action::TransformExpandWidth, Action::TransformExpandHeight}, {L"宽", L"高"}),
+                ActionRow(Shape::ThreeColumns,
+                    {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
+                ActionRow(Shape::Full, {Action::TransformOutputHint}),
+                ActionRow(Shape::Full, {Action::TransformReset})}}};
+        auto& mask = result[7];
         mask = {
             {EditorCardId::MaskSampling, L"取样设置", true, {
                 ActionRow(Shape::TwoColumns, {Action::MaskGlobal, Action::MaskLocal}),
                 ActionRow(Shape::TwoColumns, {Action::MaskAdd, Action::MaskSubtract})}},
             {EditorCardId::MaskRefinement, L"微调参数", true, {
-                ActionRow(Shape::Full, {Action::MaskTolerance}),
-                ActionRow(Shape::Full, {Action::MaskConnectivity}),
-                ActionRow(Shape::Full, {Action::MaskBackground})}}};
+                ActionRow(Shape::ParameterValuePair, {Action::MaskTolerance, Action::MaskToleranceValue}),
+                ActionRow(Shape::ParameterValuePair, {Action::MaskConnectivity, Action::MaskConnectivityValue}),
+                ActionRow(Shape::TwoColumns, {Action::MaskBackgroundTransparent, Action::MaskBackgroundColor})}}};
         return result;
     }();
     static const std::vector<InspectorCardDefinition> annotation = {
@@ -321,8 +394,17 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(EditTool to
     switch (tool) {
         case EditTool::ColorAdjustment: return definitions[0];
         case EditTool::AutoOptimize: return definitions[1];
-        case EditTool::CropTransform: return definitions[2];
-        case EditTool::Mask: return definitions[3];
+        case EditTool::CropTransform:
+            switch (cropTransformMode) {
+                case CropTransformSubMode::Crop: return definitions[2];
+                case CropTransformSubMode::FixedSize:
+                    if (!cropTransformResizeNeedsFitChoice) return definitions[3];
+                    return cropTransformResizeContain ? definitions[4] : definitions[5];
+                case CropTransformSubMode::ExpandMargins:
+                default:
+                    return definitions[6];
+            }
+        case EditTool::Mask: return definitions[7];
         case EditTool::Annotation: return annotation;
         case EditTool::None:
         default: {
@@ -337,9 +419,6 @@ const std::vector<InspectorRowDefinition>& InspectorTrailingRows(EditTool tool) 
     using Shape = InspectorActionRowShape;
     static const std::vector<InspectorRowDefinition> color = {
         ActionRow(Shape::TwoColumns, {Action::ColorInvert, Action::ColorReset})};
-    static const std::vector<InspectorRowDefinition> crop = {
-        ActionRow(Shape::Full, {Action::CropReset}),
-        ActionRow(Shape::TwoColumns, {Action::CropCancel, Action::CropConfirm})};
     static const std::vector<InspectorRowDefinition> mask = {
         ActionRow(Shape::Full, {Action::MaskReset})};
     static const std::vector<InspectorRowDefinition> annotation = {
@@ -347,9 +426,9 @@ const std::vector<InspectorRowDefinition>& InspectorTrailingRows(EditTool tool) 
     static const std::vector<InspectorRowDefinition> empty;
     switch (tool) {
         case EditTool::ColorAdjustment: return color;
-        case EditTool::CropTransform: return crop;
         case EditTool::Mask: return mask;
         case EditTool::Annotation: return annotation;
+        case EditTool::CropTransform:
         case EditTool::None:
         case EditTool::AutoOptimize:
         default: return empty;
@@ -405,6 +484,7 @@ bool FitsVertical(const ToolbarRectF& clip, float top, float height) noexcept {
 
 void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
                        const std::array<EditorInspectorActionId, 4>& ids, std::size_t count,
+                       const std::array<const wchar_t*, 2>& fieldLabels,
                        InspectorActionRowShape shape, float innerLeft, float innerWidth,
                        float y, float rowHeight, float columnGap, float uiScale,
                        const ToolbarRectF& controlClip) {
@@ -414,9 +494,77 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
         ? Scale(4.0f, uiScale) : NonNegative(columnGap);
     const float gap = std::min(requestedGap,
         count > 1u ? boundedWidth / static_cast<float>(count - 1u) : 0.0f);
+    const bool visibleRow = FitsVertical(controlClip, y, rowHeight);
+
+    if (shape == InspectorActionRowShape::UnitDpi && count == 2u) {
+        const float labelWidth = std::min(Scale(26.0f, uiScale), std::max(0.0f, boundedWidth * 0.25f));
+        const float remaining = std::max(0.0f, boundedWidth - labelWidth - gap * 2.0f);
+        const float unitWidth = remaining * 0.54f;
+        const ToolbarRectF unitBounds{innerLeft, y, innerLeft + unitWidth, y + rowHeight};
+        const float labelLeft = unitBounds.right + gap;
+        const ToolbarRectF labelBounds{labelLeft, y, labelLeft + labelWidth, y + rowHeight};
+        const float dpiLeft = labelBounds.right + gap;
+        const ToolbarRectF dpiBounds{dpiLeft, y, std::max(dpiLeft, innerLeft + boundedWidth), y + rowHeight};
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[0], unitBounds, unitBounds.right > unitBounds.left && visibleRow});
+        if (fieldLabels[1] && *fieldLabels[1]) {
+            layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
+                cardId, labelBounds, fieldLabels[1],
+                labelBounds.right > labelBounds.left && visibleRow});
+        }
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[1], dpiBounds, dpiBounds.right > dpiBounds.left && visibleRow});
+        return;
+    }
+
+    if (shape == InspectorActionRowShape::LabeledPair && count == 2u) {
+        const float pairGap = std::min(Scale(8.0f, uiScale), boundedWidth * 0.2f);
+        const float columnWidth = std::max(0.0f, (boundedWidth - pairGap) * 0.5f);
+        const float labelWidth = std::min(Scale(18.0f, uiScale), std::max(0.0f, columnWidth * 0.4f));
+        const float labelGap = std::min(Scale(2.0f, uiScale), std::max(0.0f, columnWidth - labelWidth));
+        for (std::size_t i = 0; i < 2u; ++i) {
+            const float colLeft = i == 0u ? innerLeft : innerLeft + columnWidth + pairGap;
+            const float colRight = i == 0u ? innerLeft + columnWidth : innerLeft + boundedWidth;
+            const ToolbarRectF labelBounds{colLeft, y, colLeft + labelWidth, y + rowHeight};
+            const float fieldLeft = labelBounds.right + labelGap;
+            const ToolbarRectF fieldBounds{fieldLeft, y, std::max(fieldLeft, colRight), y + rowHeight};
+            if (fieldLabels[i] && *fieldLabels[i]) {
+                layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
+                    cardId, labelBounds, fieldLabels[i],
+                    labelBounds.right > labelBounds.left && visibleRow});
+            }
+            layout.actions.push_back(EditorInspectorActionLayout{
+                cardId, ids[i], fieldBounds, fieldBounds.right > fieldBounds.left && visibleRow});
+        }
+        return;
+    }
+
+    if (shape == InspectorActionRowShape::ParameterValuePair && count == 2u) {
+        const float valueWidth = std::min(Scale(kInspectorValueWidthDip, uiScale), boundedWidth);
+        const float valueGap = std::min(Scale(kInspectorValueGapDip, uiScale),
+            std::max(0.0f, boundedWidth - valueWidth));
+        const float labelWidth = std::max(0.0f, boundedWidth - valueWidth - valueGap);
+        const ToolbarRectF labelBounds{innerLeft, y, innerLeft + labelWidth, y + rowHeight};
+        const float valueLeft = innerLeft + labelWidth + valueGap;
+        const ToolbarRectF valueBounds{
+            valueLeft,
+            y + Scale(kInspectorValueVerticalInsetDip, uiScale),
+            valueLeft + valueWidth,
+            y + rowHeight - Scale(kInspectorValueVerticalInsetDip, uiScale)};
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[0], labelBounds, labelBounds.right > labelBounds.left && visibleRow});
+        layout.actions.push_back(EditorInspectorActionLayout{
+            cardId, ids[1], valueBounds, valueBounds.right > valueBounds.left && visibleRow});
+        return;
+    }
+
     std::array<float, 4> widths{};
     if (shape == InspectorActionRowShape::Full || count == 1u) {
         widths[0] = boundedWidth;
+    } else if (shape == InspectorActionRowShape::PresetSwap && count == 2u) {
+        const float swapWidth = std::min(Scale(34.0f, uiScale), std::max(0.0f, boundedWidth - gap));
+        widths[0] = std::max(0.0f, boundedWidth - swapWidth - gap);
+        widths[1] = swapWidth;
     } else if (shape == InspectorActionRowShape::CropDimensions && count == 3u) {
         const float lockWidth = std::min(Scale(32.0f, uiScale),
             std::max(0.0f, boundedWidth - 2.0f * gap));
@@ -435,7 +583,7 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
     for (std::size_t i = 0; i < count; ++i) {
         const float right = i + 1u == count ? innerLeft + boundedWidth : x + widths[i];
         const ToolbarRectF bounds{x, y, std::max(x, right), y + rowHeight};
-        const bool visible = bounds.right > bounds.left && FitsVertical(controlClip, y, rowHeight);
+        const bool visible = bounds.right > bounds.left && visibleRow;
         layout.actions.push_back(EditorInspectorActionLayout{
             cardId, ids[i], bounds, visible});
         x = right + (i + 1u < count ? gap : 0.0f);
@@ -482,7 +630,9 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const float innerWidth = innerRight - innerLeft;
     const float innerWidthDip = innerWidth / uiScale;
 
-    const auto& cards = InspectorCardDefinitions(input.tool);
+    const auto& cards = InspectorCardDefinitions(
+        input.tool, input.cropTransformMode, input.cropTransformResizeNeedsFitChoice,
+        input.cropTransformResizeContain);
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
         (!input.annotationBrushActive || input.annotationMoveMode) ? 2u : cards.size();
     const auto& trailingRows = InspectorTrailingRows(input.tool);
@@ -673,8 +823,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                 layout.parameters.push_back(parameter);
             } else {
                 AppendActionSlots(layout, card.id, row.actions, row.actionCount,
-                    row.actionShape, innerLeft, innerWidth, rowY, rowHeight, columnGap,
-                    uiScale, layout.controlClip);
+                    row.fieldLabels, row.actionShape, innerLeft, innerWidth, rowY, rowHeight,
+                    columnGap, uiScale, layout.controlClip);
                 rowY += rowHeight + rowGap;
             }
         }
@@ -684,8 +834,8 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     for (std::size_t rowIndex = 0; rowIndex < trailingRows.size(); ++rowIndex) {
         const auto& row = trailingRows[rowIndex];
         AppendActionSlots(layout, EditorCardId::None, row.actions, row.actionCount,
-            row.actionShape, innerLeft, innerWidth, cardTop, rowHeight, columnGap, uiScale,
-            layout.controlClip);
+            row.fieldLabels, row.actionShape, innerLeft, innerWidth, cardTop, rowHeight,
+            columnGap, uiScale, layout.controlClip);
         cardTop += rowHeight;
         if (rowIndex + 1u < trailingRows.size()) cardTop += rowGap;
     }

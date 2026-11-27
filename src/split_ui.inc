@@ -853,17 +853,75 @@
             0, 0, Ui(18), Ui(24), hwnd_, nullptr, instance_, nullptr);
         splitModeLabel_ = CreateWindowExW(0, L"STATIC", L"长图", WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
             0, 0, Ui(42), Ui(24), hwnd_, nullptr, instance_, nullptr);
+        const auto attachSplitScrub = [this](HWND edit) {
+            fasticc::numeric_scrub::NumericScrubCallbacks cb;
+            cb.unfocusTarget = hwnd_;
+            cb.forwardWheelToParent = false;
+            cb.canInteract = [this, edit] {
+                return IsSplitMode() && !splitPreparing_ && !splitExporting_ && IsWindowEnabled(edit) != FALSE;
+            };
+            cb.getSpec = [] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = 1.0;
+                spec.maxValue = 32.0;
+                spec.defaultValue = 2.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 8.0;
+                spec.shiftStep = 5.0;
+                spec.shiftPixelsPerStepDip = 16.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 16.0;
+                return spec;
+            };
+            cb.getValue = [this, edit] {
+                return static_cast<double>(ReadSplitDimension(edit).value_or(2));
+            };
+            cb.onScrubValue = [this, edit](double val, fasticc::numeric_scrub::ScrubModifier) {
+                const int dim = std::clamp(static_cast<int>(std::lround(val)), 1, 32);
+                splitUpdatingControls_ = true;
+                SetControlTextIfChanged(edit, std::to_wstring(dim));
+                splitUpdatingControls_ = false;
+                splitControlEditPending_ = true;
+                RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this, edit](bool commit, bool changed, double startValue) {
+                if (!changed) return;
+                if (!commit) {
+                    const int restore = std::clamp(static_cast<int>(std::lround(startValue)), 1, 32);
+                    splitUpdatingControls_ = true;
+                    SetControlTextIfChanged(edit, std::to_wstring(restore));
+                    splitUpdatingControls_ = false;
+                    splitControlEditPending_ = false;
+                    UpdateToolbarState();
+                    return;
+                }
+                if (IsSplitMode()) {
+                    RequestSplitRedetect();
+                }
+            };
+            cb.onReset = [this, edit] {
+                if (!IsSplitMode() || splitPreparing_ || splitExporting_) return;
+                splitUpdatingControls_ = true;
+                SetControlTextIfChanged(edit, L"2");
+                splitUpdatingControls_ = false;
+                splitControlEditPending_ = true;
+                RequestSplitRedetect();
+            };
+            fasticc::numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
+        };
         if (splitRowsEdit_) {
             SendMessageW(splitRowsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitRowsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
             fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_, true, 2);
+            attachSplitScrub(splitRowsEdit_);
         }
         if (splitColsEdit_) {
             SendMessageW(splitColsEdit_, EM_SETLIMITTEXT, 16, 0);
             SetWindowSubclass(splitColsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
             fasticc::MakeEditControlVerticallyCentered(splitColsEdit_, true, 2);
+            attachSplitScrub(splitColsEdit_);
         }
         ApplyToolbarFonts();
         AddToolbarTooltip(splitLongButton_, L"切换为长图模式并重新识别横向切线");

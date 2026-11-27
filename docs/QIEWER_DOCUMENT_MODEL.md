@@ -205,7 +205,14 @@ Leaving a browse image with an already-admitted save for the exact current
 Session revision detaches the existing request. A quick in-place save settled
 on the source installs the disk Undo boundary and reloads the committed raster.
 The next quick Session starts with that raster as its input. Save-as-copy
-keeps the current Session and its in-memory history. Pure JPEG rotation verifies
+keeps the current Session and its in-memory history. Interactive Save Copy
+prompts via `ShowSaveCopyOptionsDialog` for an optional custom copy filename
+(never overwriting the source or existing files; empty/unchanged keeps default
+naming), output format (`JPEG`/`PNG`/`GIF`/`TIFF`/`BMP`),
+JPEG quality, optional `CMYK` vs `RGB` color space (for CMYK sources), and an
+optional Edit Mode default-format preference (`AppSettings::editDefaultSaveFormat`),
+transporting the chosen `SaveCopyOptions` inside `EditCommitRequest` without
+creating a second save or session authority. Pure JPEG rotation verifies
 the staged image's oriented dimensions before publication. Indexed JPEGs without
 an orientation tag use the full-quality fallback because GDI+ can silently ignore
 the requested transform on those inputs.
@@ -222,6 +229,19 @@ edge decontamination. Later edits apply to the group output. `MaskState::alpha`
 is an auxiliary manual mask applied once after semantic replay. Clearing masks
 recursively removes mask operations while preserving other edits; removing the
 only output operation restores the exact prior state and its saved comparison.
+
+`EditSessionState::matte` (`MatteBackgroundState`) is the single owner of the
+Mask background. Disabled keeps transparency (export stays transparent); enabled
+flattens the top-level render over `rgb` after Mask replay and before
+annotations/crop, so preview, history, dirty comparison, clipboard copy and
+export all use the same state. Both Full-editor Mask (`MaskRefinement` card) and
+Quick Chroma present two side-by-side peer choice buttons (`透明` on the left,
+`颜色` on the right); clicking `颜色` opens Qiewer's self-drawn HSL picker
+(`src/ui/hsl_color_picker_popup.h/.cpp`) with transient canvas preview that
+commits a single checkpoint only on Apply and leaves Session untouched on
+Cancel. `matte` is never stored inside a Chroma `renderBaseState`, and Mask
+working/baseline inputs (including Quick Chroma re-entry) are rendered with it
+cleared so sampling always sees transparent pixels.
 
 The split is:
 
@@ -308,6 +328,10 @@ while the existing throttled preview and single checkpoint on release remain in
 place.
 Numeric EDIT fields retain finite decimal drafts, and focusing or leaving a field
 without changing its draft cannot write a rounded display value back to the Session.
+In Edit mode, `H` (`shortcutFileDetails`) toggles an independent bottom-right file-info
+HUD (`editFileDetailsVisible_`, defaulting to hidden on fresh edit entry and never
+mutating browse-mode `fileDetailsHidden_`), anchored inside `safeCanvas` with interactive
+format switching disabled.
 Session-backed whole-image quarter turns use `CropTransformState::quarterTurns`
 (normalized to 0–3) and the existing Rotate90 recipe, independently of the crop's
 fine `rotationDegrees` correction. A turn remaps normalized crop bounds and swaps
@@ -315,8 +339,30 @@ the horizontal/vertical flip axes. While the Crop tool is open, its preview hide
 fine-angle correction while presenting accepted whole-image quarter turns and
 horizontal/vertical flips live; toggling flip in the Crop tool mirrors any
 pending crop selection across the flip axis, and confirming the crop maps that
-selection back so the committed output matches the live preview. The rotation visual
-starts only after an accepted preview for the current source.
+selection back so the committed output matches the live preview.
+`CropTransformState` also owns non-destructive canvas scaling (`resizeEnabled`,
+`resizeWidthPx`, `resizeHeightPx`, `resizeFitMode` (`Contain` vs `Cover`),
+`resizeBackgroundEnabled`, `resizeBackgroundRgb`), additive canvas expansion (`expandEnabled`,
+`expandLeftPx`/`expandTopPx`/`expandRightPx`/`expandBottomPx`, `expandBackgroundEnabled`,
+`expandBackgroundRgb`), and output density (`outputDpi`, defaulting to `72` DPI when
+the source lacks physical resolution metadata), applied cumulatively in order
+`Rotate90/Crop/Flip -> Resize (Contain fit-inside with background or Cover centered long-edge crop) -> Expand`.
+`CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
+`ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
+The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `指定尺寸`,
+`扩展边距`); unit selection (`px` / `cm` / `mm`) is presentation-only UI state
+converted via effective DPI, and opaque sources default padding backgrounds to white
+while alpha-capable sources default to transparent. `FixedSize` defaults to ratio-locked,
+hides the fit-mode and fill-background controls whenever target dimensions naturally fill
+the source aspect ratio (even when unlocked), and reveals fit-mode/background controls only
+when `CanvasResizeNeedsFitChoice` is true. Both `FixedSize` and `ExpandMargins` apply
+immediately (including debounced text input without clobbering the focused edit field)
+without a separate Apply button, and crop hover cursors update only while
+`CropOverlayInteractive()` is true.
+The Save Copy dialog (`ShowSaveCopyOptionsDialog`) prompts for explicit confirmation before
+closing whenever `hasMeaningfulAlpha` is true and the chosen output format or color space
+drops alpha (`SaveCopySelectionLosesAlpha`: JPEG, BMP, or CMYK).
+The rotation visual starts only after an accepted preview for the current source.
 The image interpolates from its retained browse rectangle to editor Fit
 with cubic ease-out over 280 ms; native children honor the host animation setting.
 Dirty exit uses the existing raster/PSD save, discard and cancel paths. AI exposes

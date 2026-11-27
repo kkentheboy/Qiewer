@@ -1,6 +1,7 @@
 #pragma once
 
 #include "file_identity.h"
+#include "save_policy.h"
 
 #include <cstdint>
 #include <string>
@@ -90,6 +91,7 @@ struct EditCommitRequest {
     EditCommitOverwriteRule overwriteRule = EditCommitOverwriteRule::RequireSafeOverwrite;
     EditCommitPresentation presentation = EditCommitPresentation::Interactive;
     EditCommitPostAction postAction{};
+    SaveCopyOptions copyOptions{};
     bool notifyUser = true;
 
     static EditCommitRequest InteractiveSave() noexcept;

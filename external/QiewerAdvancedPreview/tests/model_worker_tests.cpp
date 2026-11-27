@@ -944,6 +944,127 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
+    // Protocol 1.5: Model3D optimization, untextured UV/bake fast-path skip,
+    // original/optimized variant toggle, and out-of-process export.
+    {
+        std::string gridObj = "o Grid\n";
+        const int gx = 10, gy = 10;
+        for (int y = 0; y <= gy; ++y) {
+            for (int x = 0; x <= gx; ++x) {
+                const float fx = (static_cast<float>(x) / gx - 0.5f) * 2.0f;
+                const float fy = (static_cast<float>(y) / gy - 0.5f) * 2.0f;
+                const float fz = 0.25f * std::sin(fx * 3.14159f) * std::cos(fy * 3.14159f);
+                gridObj += "v " + std::to_string(fx) + " " + std::to_string(fy) + " " + std::to_string(fz) + "\n";
+            }
+        }
+        for (int y = 0; y < gy; ++y) {
+            for (int x = 0; x < gx; ++x) {
+                const int a = y * (gx + 1) + x + 1;
+                const int b = a + 1;
+                const int c = a + (gx + 1) + 1;
+                const int d = a + (gx + 1);
+                gridObj += "f " + std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c) + "\n";
+                gridObj += "f " + std::to_string(a) + " " + std::to_string(c) + " " + std::to_string(d) + "\n";
+            }
+        }
+        const fs::path optGridObj = temp.root / L"optimize-grid.obj";
+        if (!Check(WriteText(optGridObj, gridObj), "could not write optimize grid OBJ fixture")) return 1;
+
+        const std::uint64_t optGeneration = generation++;
+        SurfaceReply origFrame;
+        error.clear();
+        if (!Check(client.LoadModel(optGridObj.wstring(), optGeneration, 320u, 240u, false, &origFrame, error) &&
+                   origFrame.triangleCount == 200u && origFrame.hasAnyTexture == 0u &&
+                   origFrame.hasOptimizedVariant == 0u && OpenAndConsumeSharedSurface(origFrame),
+                   "untextured grid must load with 200 tris and hasAnyTexture=0")) {
+            PrintError(error);
+            return 1;
+        }
+
+        fasticc::ipc::model3d::OptimizeModelPayload optPayload{};
+        optPayload.cleanupFlags = 0x3Fu; // enableCleanup + weld + cleanDegenerate + unifyNormals + fillHoles + removeIslands
+        optPayload.retopoFlags = 0x0Du;  // enableRetopo + preserveSharp + preserveBorders
+        optPayload.faceType = 1u; // QuadDominant
+        optPayload.targetTriangles = 60u;
+        optPayload.symmetryAxis = 1u; // X axis
+        optPayload.uvStrategy = 0u;
+        optPayload.bakeFlags = 0x4Fu;
+        optPayload.targetTextureSize = 1024u;
+        optPayload.edgePaddingPx = 8u;
+        optPayload.sharpAngleDeg = 45.0f;
+
+        SurfaceReply optFrame;
+        error.clear();
+        if (!Check(client.OptimizeModel(optGeneration, optPayload, optFrame, error) &&
+                   optFrame.hasOptimizedVariant == 1u && optFrame.activeVariant == 1u &&
+                   optFrame.skippedUvAndBake == 1u && optFrame.bakedTextureEdge == 0u &&
+                   optFrame.originalTriangleCount == 200u &&
+                   (optFrame.triangleCount + optFrame.quadCount * 2u) < 200u &&
+                   OpenAndConsumeSharedSurface(optFrame),
+                   "untextured OptimizeModel must skip UV/bake, reduce faces, and return a fresh surface")) {
+            PrintError(error);
+            return 1;
+        }
+
+        // Toggle back to Original and then back to Optimized without reloading
+        SurfaceReply origVariant;
+        error.clear();
+        if (!Check(client.SwitchModelVariant(optGeneration, false, origVariant, error) &&
+                   origVariant.hasOptimizedVariant == 1u && origVariant.activeVariant == 0u &&
+                   origVariant.triangleCount == 200u && OpenAndConsumeSharedSurface(origVariant),
+                   "SwitchModelVariant(false) must restore original mesh metadata and surface")) {
+            PrintError(error);
+            return 1;
+        }
+        SurfaceReply optVariant;
+        error.clear();
+        if (!Check(client.SwitchModelVariant(optGeneration, true, optVariant, error) &&
+                   optVariant.hasOptimizedVariant == 1u && optVariant.activeVariant == 1u &&
+                   OpenAndConsumeSharedSurface(optVariant),
+                   "SwitchModelVariant(true) must restore optimized mesh")) {
+            PrintError(error);
+            return 1;
+        }
+
+        // Export optimized model to OBJ (format=3) and GLB (format=1) via IPC and reload the GLB
+        const fs::path exportedObj = temp.root / L"exported-opt.obj";
+        const fs::path exportedGlb = temp.root / L"exported-opt.glb";
+        error.clear();
+        if (!Check(client.ExportOptimizedModel(optGeneration, exportedObj.wstring(), 3u, error) &&
+                   fs::is_regular_file(exportedObj) && fs::file_size(exportedObj) > 100u,
+                   "ExportOptimizedModel OBJ failed")) {
+            PrintError(error);
+            return 1;
+        }
+        error.clear();
+        if (!Check(client.ExportOptimizedModel(optGeneration, exportedGlb.wstring(), 1u, error) &&
+                   fs::is_regular_file(exportedGlb) && fs::file_size(exportedGlb) > 100u,
+                   "ExportOptimizedModel GLB failed")) {
+            PrintError(error);
+            return 1;
+        }
+
+        // Stale generation must be rejected without resetting the worker
+        SurfaceReply staleOpt;
+        error.clear();
+        if (!Check(!client.SwitchModelVariant(optGeneration - 1u, false, staleOpt, error) &&
+                   client.WorkerAlive(),
+                   "stale SwitchModelVariant must fail without killing worker")) {
+            return 1;
+        }
+
+        // Reload the exported GLB to verify round-trip integrity
+        SurfaceReply reloadedGlb;
+        error.clear();
+        if (!Check(client.LoadModel(exportedGlb.wstring(), generation++, 320u, 240u, false, &reloadedGlb, error) &&
+                   reloadedGlb.triangleCount > 0u && reloadedGlb.hasOptimizedVariant == 0u &&
+                   OpenAndConsumeSharedSurface(reloadedGlb),
+                   "exported GLB did not reload cleanly and clear optimized variant state")) {
+            PrintError(error);
+            return 1;
+        }
+    }
+
     // Generation authority remains host-owned: a staged scene cannot be activated
     // with a different generation, and the mismatch does not destroy the worker.
     const std::uint64_t stagedGeneration = generation++;

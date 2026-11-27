@@ -34,11 +34,10 @@
 
         RECT button{};
         GetWindowRect(redactFillButton_, &button);
-        SetForegroundWindow(hwnd_);
-        const UINT selected = TrackPopupMenuEx(
+        const UINT selected = fasticc::TrackTogglePopupMenuEx(
             menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            button.left, button.top, hwnd_, nullptr);
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            button.left, button.top, hwnd_, redactFillButton_, popupToggleGuard_);
         DestroyMenu(menu);
         if (selected != 0u) {
             SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(selected, 0), 0);
@@ -200,6 +199,18 @@
         }
         AppendMenuW(file, MF_STRING | (commit && editWorkspaceRuntime_.Session().HasUnsavedChanges() ? 0 : MF_GRAYED), kEditorSave, L"保存	Ctrl+S");
         AppendMenuW(file, MF_STRING | (commit ? 0 : MF_GRAYED), kEditorSaveCopy, L"保存副本…");
+        if (HMENU defaultFormatMenu = CreatePopupMenu()) {
+            const int currentPref = std::clamp(settings_.editDefaultSaveFormat, 0, fasticc::kEditDefaultSaveFormatMax);
+            AppendMenuW(defaultFormatMenu, MF_STRING | (currentPref == 0 ? MF_CHECKED : 0),
+                kEditorDefaultCopyFormatBase, L"自动（跟随设置）");
+            for (const auto& info : fasticc::kSaveCopyFormats) {
+                AppendMenuW(defaultFormatMenu,
+                    MF_STRING | (currentPref == info.preferenceValue ? MF_CHECKED : 0),
+                    kEditorDefaultCopyFormatBase + static_cast<UINT>(info.preferenceValue),
+                    info.label);
+            }
+            AppendMenuW(file, MF_POPUP, reinterpret_cast<UINT_PTR>(defaultFormatMenu), L"副本默认格式");
+        }
         AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(file, MF_STRING | (mutate ? 0 : MF_GRAYED), kEditorExit, L"退出编辑	Esc");
         AppendMenuW(edit, MF_STRING | (mutate && editWorkspaceRuntime_.Session().CanUndo() ? 0 : MF_GRAYED), kEditorUndo, L"撤回	Ctrl+Z");
@@ -216,8 +227,9 @@
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), L"编辑");
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"视图");
         RECT button{}; GetWindowRect(editorRecoveryButton_, &button);
-        const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            button.left, button.bottom, hwnd_, nullptr);
+        const UINT command = fasticc::TrackTogglePopupMenuEx(
+            menu, TPM_RIGHTBUTTON, button.left, button.bottom,
+            hwnd_, editorRecoveryButton_, popupToggleGuard_);
         DestroyMenu(menu);
         if (command) SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(command, BN_CLICKED), 0);
     }
@@ -251,6 +263,10 @@
         input.rowHeightDip = kButtonSize;
         input.annotationBrushActive = redactTool_ == fasticc::RedactToolKind::Brush;
         input.annotationMoveMode = editorAnnotationMoveMode_;
+        input.cropTransformMode = editorTransformSubMode_;
+        input.cropTransformResizeNeedsFitChoice = CurrentTransformResizeNeedsFitChoice();
+        input.cropTransformResizeContain =
+            editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain;
         for (std::size_t i = 1; i < editorParameterWidgets_.size(); ++i)
             input.expandedParameters[i] = editorParameterWidgets_[i].expanded;
         return fasticc::BuildEditorInspectorLayout(input);
@@ -566,8 +582,11 @@
             case EditorInspectorActionId::MaskAdd: return chromaAddButton_;
             case EditorInspectorActionId::MaskSubtract: return chromaSubtractButton_;
             case EditorInspectorActionId::MaskTolerance: return chromaToleranceScrubButton_;
+            case EditorInspectorActionId::MaskToleranceValue: return chromaToleranceEdit_;
             case EditorInspectorActionId::MaskConnectivity: return chromaConnectivityScrubButton_;
-            case EditorInspectorActionId::MaskBackground: return chromaBackgroundButton_;
+            case EditorInspectorActionId::MaskConnectivityValue: return chromaConnectivityEdit_;
+            case EditorInspectorActionId::MaskBackgroundTransparent: return chromaBackgroundTransparentButton_;
+            case EditorInspectorActionId::MaskBackgroundColor: return chromaBackgroundColorButton_;
             case EditorInspectorActionId::MaskReset: return editorMaskResetButton_;
             case EditorInspectorActionId::AnnotationRect: return redactRectButton_;
             case EditorInspectorActionId::AnnotationLasso: return redactLassoButton_;
@@ -576,6 +595,31 @@
             case EditorInspectorActionId::AnnotationFill: return redactFillButton_;
             case EditorInspectorActionId::AnnotationBrushSize: return redactBrushSizeButton_;
             case EditorInspectorActionId::AnnotationDeleteLast: return editorAnnotationDeleteLastButton_;
+            case EditorInspectorActionId::TransformCurrentInfo: return nullptr;
+            case EditorInspectorActionId::TransformUnit: return transformUnitButton_;
+            case EditorInspectorActionId::TransformDpi: return transformDpiEdit_;
+            case EditorInspectorActionId::TransformPreset: return transformPresetButton_;
+            case EditorInspectorActionId::TransformSwapOrientation: return transformSwapOrientationButton_;
+            case EditorInspectorActionId::TransformResizeWidth: return transformResizeWidthEdit_;
+            case EditorInspectorActionId::TransformResizeLock: return transformResizeLockButton_;
+            case EditorInspectorActionId::TransformResizeHeight: return transformResizeHeightEdit_;
+            case EditorInspectorActionId::TransformExpandWidth: return transformExpandWidthEdit_;
+            case EditorInspectorActionId::TransformExpandHeight: return transformExpandHeightEdit_;
+            case EditorInspectorActionId::TransformExpandTop: return transformExpandTopEdit_;
+            case EditorInspectorActionId::TransformExpandBottom: return transformExpandBottomEdit_;
+            case EditorInspectorActionId::TransformExpandLeft: return transformExpandLeftEdit_;
+            case EditorInspectorActionId::TransformExpandRight: return transformExpandRightEdit_;
+            case EditorInspectorActionId::TransformExpandBgTransparent: return transformExpandBgTransparentButton_;
+            case EditorInspectorActionId::TransformExpandBgWhite: return transformExpandBgWhiteButton_;
+            case EditorInspectorActionId::TransformExpandBgColor: return transformExpandBgColorButton_;
+            case EditorInspectorActionId::TransformOutputHint: return nullptr;
+            case EditorInspectorActionId::TransformReset: return transformResetButton_;
+            case EditorInspectorActionId::TransformApply: return transformApplyButton_;
+            case EditorInspectorActionId::TransformTabCrop: return transformTabCropButton_;
+            case EditorInspectorActionId::TransformTabFixedSize: return transformTabFixedSizeButton_;
+            case EditorInspectorActionId::TransformTabExpand: return transformTabExpandButton_;
+            case EditorInspectorActionId::TransformFitContain: return transformFitContainButton_;
+            case EditorInspectorActionId::TransformFitCover: return transformFitCoverButton_;
             default: return nullptr;
         }
     }
@@ -626,6 +670,33 @@
                 state.autoOptimize.intent = fasticc::AutoOptimizeIntent{state.autoOptimize.enabled, 0.80f, 1.0f, 1.0f};
                 state.autoOptimize.intentValid = true;
                 session.Checkpoint(L"重置优化参数");
+                break;
+            case EditorCardId::CropModule: {
+                cropAspectSelection_ = CropAspectPreset::Free;
+                SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
+                if (currentImage_) {
+                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                    cropHasSelection_ = true;
+                    cropRotationDegrees_ = 0.0f;
+                    UpdateCropDimensionsDisplay();
+                    InvalidateImageViewport();
+                }
+                if (state.crop.flipHorizontal || state.crop.flipVertical) {
+                    const bool hadFlipH = state.crop.flipHorizontal;
+                    const bool hadFlipV = state.crop.flipVertical;
+                    state.crop.flipHorizontal = false;
+                    state.crop.flipVertical = false;
+                    if (hadFlipH) MirrorPendingCropSelection(true);
+                    if (hadFlipV) MirrorPendingCropSelection(false);
+                    if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                        preservePendingCropOverlayOnce_ = true;
+                    }
+                    session.Checkpoint(L"重置裁剪");
+                }
+                break;
+            }
+            case EditorCardId::CanvasTransformModule:
+                ResetEditorCanvasTransformState(true);
                 break;
             case EditorCardId::CropAspect:
                 cropAspectSelection_ = CropAspectPreset::Free;
@@ -687,31 +758,6 @@
 
 // ViewerApp presentation only. Values, preview requests and history remain in
 // the existing DocumentSession/EditWorkspaceRuntime parameter path.
-    void CancelPendingEditorParameterClick() {
-        KillTimer(hwnd_, kEditorParameterClickTimerId);
-        pendingEditorParameterClickKind_ = EditorParameterKind::None;
-        pendingEditorParameterClickDeadline_ = 0u;
-    }
-
-    void CommitPendingEditorParameterClick() {
-        const auto kind = pendingEditorParameterClickKind_;
-        if (kind == EditorParameterKind::None) return;
-        const auto now = GetTickCount64();
-        if (now < pendingEditorParameterClickDeadline_) {
-            SetTimer(hwnd_, kEditorParameterClickTimerId,
-                static_cast<UINT>(pendingEditorParameterClickDeadline_ - now), nullptr);
-            return;
-        }
-        CancelPendingEditorParameterClick();
-        const auto control = EditorControlForParameter(kind);
-        if (!EditorParameterInputAllowed() || !control || !IsWindowVisible(control)) return;
-        ScopedEditorLayoutRedraw redraw(this);
-        auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
-        widget.expanded = !widget.expanded;
-        LayoutToolbarButtons();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-    }
-
     static float EditorParameterSliderScale(EditorParameterKind kind) noexcept {
         return kind == EditorParameterKind::Exposure ? 100.0f : 1.0f;
     }
@@ -746,7 +792,6 @@
             }
         }
         if (message == WM_SETFOCUS) {
-            app->CancelPendingEditorParameterClick();
             app->editorParameterWidgets_[static_cast<std::size_t>(kind)].valueDraftDirty = false;
             return DefSubclassProc(control, message, wParam, lParam);
         }
@@ -772,6 +817,8 @@
             fasticc::MakeEditControlVerticallyCentered(widget.value);
             fasticc::EnableCenteredEditRoundedBorder(widget.value);
             SetWindowSubclass(widget.value, EditorParameterValueSubclassProc, i, reinterpret_cast<DWORD_PTR>(this));
+            AttachEditorParameterNumericScrub(widget.value, kind);
+            AddToolbarTooltip(widget.value, L"单击插入输入；左右拖动调值（Shift 粗调 / Ctrl 精调）；双击重置");
             widget.slider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_TABSTOP |
                 TBS_HORZ | TBS_NOTICKS, 0, 0, 1, 1, hwnd_,
                 reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditorParameterSliderBase + i)), instance_, nullptr);
@@ -802,6 +849,12 @@
         WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data) {
         auto* app = reinterpret_cast<ViewerApp*>(data);
         if (message == WM_ERASEBKGND) return 1;
+        if (message == WM_MOUSEWHEEL) {
+            if (app && app->hwnd_) {
+                return SendMessageW(app->hwnd_, message, wParam, lParam);
+            }
+            return 0;
+        }
         if (message == WM_MOUSEMOVE) {
             if (!GetPropW(control, L"QiewerSliderHover")) {
                 SetPropW(control, L"QiewerSliderHover", reinterpret_cast<HANDLE>(1));
@@ -972,7 +1025,6 @@
     }
 
     void ExpandEditorParameterSlider(EditorParameterKind kind) {
-        CancelPendingEditorParameterClick();
         auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
         if (widget.expanded) return;
         ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
@@ -994,7 +1046,6 @@
         if (id <= kEditorParameterCollapseBase || id >= kEditorParameterCollapseBase + kEditorParameterCount)
             return false;
         if (notification == BN_CLICKED && EditorParameterInputAllowed()) {
-            CancelPendingEditorParameterClick();
             ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
             const auto index = id - kEditorParameterCollapseBase;
             editorParameterWidgets_[index].expanded = false;

@@ -431,6 +431,18 @@ prompts so edits are neither silently discarded nor replaced by `displayPixels`/
   sRGB outputs unless `verifyNormalizedSrgbColor == false` for explicit lossless
   pass-through) before atomic `FileCommitTransaction::PublishNew` / `ReplaceSource`
   and `SHChangeNotify`.
+- **In-App Edit Overwrite & Interactive Save Copy**: In-app overwrite saves
+  (`SaveImageOverPath`, `SaveImageOverOriginal`) preserve the source's container
+  format and color space: CMYK JPEG/TIFF sources convert rendered Working sRGB
+  pixels back to `32bppCMYK` via the source's embedded CMYK ICC (or
+  `SafeDefaultCmykProfile()`) and verify the emitted CMYK color model/ICC before
+  replacement; RGB sources with a valid embedded RGB ICC preserve that profile on
+  compatible non-PNG containers. Interactive Save Copy (`ShowSaveCopyOptionsDialog`
+  in `src/ui/save_copy_dialog.*`, invoked before `QueueEditCommit` / `SaveCurrentEdits`
+  copy commits) lets users select mainstream output formats (`JPEG`, `PNG`, `GIF`,
+  `TIFF`, `BMP`), JPEG quality, and—when the source is CMYK—choose between `CMYK`
+  (for CMYK-capable JPEG/TIFF) and `RGB (sRGB)`, while defaulting via `ResolveDefaultCopyFormat`
+  from `AppSettings::saveOpaqueAsJpeg` (default `true`) and `AppSettings::editDefaultSaveFormat`.
 
 `CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
 

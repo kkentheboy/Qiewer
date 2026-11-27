@@ -22,6 +22,9 @@
 #include "../../src/png_quantizer.h"
 #include "../../src/png_perceptual.h"
 #include "../../src/thumbnail_handler_state.h"
+#include "../../src/ui/hsl_color_picker_popup.h"
+#include "../../src/ui/numeric_scrub_edit.h"
+#include "../../src/ui/popup_toggle_guard.h"
 
 #include <array>
 #include <atomic>
@@ -755,6 +758,88 @@ void TestSavePolicy() {
     decision = ResolveSavePolicy({
         SaveSourceKind::AnimatedImage, false, false, false, true, true});
     CHECK(decision.format == SaveFormat::Png && decision.suffix == L"_frame");
+
+    // Non-alpha default-to-JPG setting (default true) vs unchecked (preserve source format).
+    CHECK(SaveFormatFromExtension(L"C:\\img\\photo.JPG") == SaveFormat::Jpeg);
+    CHECK(SaveFormatFromExtension(L"C:\\img\\logo.png") == SaveFormat::Png);
+    CHECK(SaveFormatFromExtension(L"C:\\img\\anim.gif") == SaveFormat::Gif);
+    CHECK(SaveFormatFromExtension(L"C:\\img\\print.tif") == SaveFormat::Tiff);
+    CHECK(SaveFormatFromExtension(L"C:\\img\\raw.bmp") == SaveFormat::Bmp);
+    CHECK(SaveFormatFromExtension(L"C:\\img\\camera.cr3") == SaveFormat::PreserveSource);
+
+    CHECK(SaveFormatSupportsCmyk(SaveFormat::Jpeg));
+    CHECK(SaveFormatSupportsCmyk(SaveFormat::Tiff));
+    CHECK(!SaveFormatSupportsCmyk(SaveFormat::Png));
+    CHECK(!SaveFormatSupportsCmyk(SaveFormat::Gif));
+    CHECK(!SaveFormatSupportsCmyk(SaveFormat::Bmp));
+    CHECK(SaveFormatSupportsAlpha(SaveFormat::Png));
+    CHECK(SaveFormatSupportsAlpha(SaveFormat::Tiff));
+    CHECK(SaveFormatSupportsAlpha(SaveFormat::Gif));
+    CHECK(!SaveFormatSupportsAlpha(SaveFormat::Jpeg));
+    CHECK(!SaveFormatSupportsAlpha(SaveFormat::Bmp));
+
+    // Opaque PNG copy: default (saveOpaqueAsJpeg=true) -> JPEG; unchecked -> PNG.
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Png, false, true, kEditDefaultSaveFormatAuto) == SaveFormat::Jpeg);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Png, false, false, kEditDefaultSaveFormatAuto) == SaveFormat::Png);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Tiff, false, false, kEditDefaultSaveFormatAuto) == SaveFormat::Tiff);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::PreserveSource, false, false, kEditDefaultSaveFormatAuto) == SaveFormat::Png);
+    // Transparent image with Auto defaults to PNG (or source alpha-capable format when unchecked).
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Png, true, true, kEditDefaultSaveFormatAuto) == SaveFormat::Png);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Tiff, true, false, kEditDefaultSaveFormatAuto) == SaveFormat::Tiff);
+    // Explicit Edit Mode default copy format overrides Auto rule.
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Jpeg, false, true, PreferenceFromSaveFormat(SaveFormat::Png)) == SaveFormat::Png);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Jpeg, false, true, PreferenceFromSaveFormat(SaveFormat::Gif)) == SaveFormat::Gif);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Jpeg, false, true, PreferenceFromSaveFormat(SaveFormat::Tiff)) == SaveFormat::Tiff);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Jpeg, false, true, PreferenceFromSaveFormat(SaveFormat::Bmp)) == SaveFormat::Bmp);
+    // Non-interactive fallback protects transparency; interactive dialog allows explicit selection with hint.
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Png, true, true, PreferenceFromSaveFormat(SaveFormat::Jpeg), false) == SaveFormat::Png);
+    CHECK(ResolveDefaultCopyFormat(SaveFormat::Png, true, true, PreferenceFromSaveFormat(SaveFormat::Jpeg), true) == SaveFormat::Jpeg);
+
+    // Overwrite always preserves source format regardless of saveOpaqueAsJpeg / editDefaultSaveFormat.
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, true, true, true, false, true,
+        false, SaveFormat::Png, PreferenceFromSaveFormat(SaveFormat::Gif)});
+    CHECK(decision.overwriteSource && decision.format == SaveFormat::PreserveSource);
+
+    // Copy with saveOpaqueAsJpeg=false keeps opaque PNG as PNG.
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, false, true, true, false, true,
+        false, SaveFormat::Png, kEditDefaultSaveFormatAuto});
+    CHECK(!decision.overwriteSource && decision.format == SaveFormat::Png && decision.suffix == L"_edited");
+
+    // Copy with explicit Edit Mode default TIFF uses TIFF.
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, false, true, false, false, true,
+        true, SaveFormat::Jpeg, PreferenceFromSaveFormat(SaveFormat::Tiff)});
+    CHECK(!decision.overwriteSource && decision.format == SaveFormat::Tiff && decision.suffix == L"_edited");
+
+    // Save Copy filename normalization & safety checks.
+    std::wstring normalizedName;
+    std::wstring nameError;
+    CHECK(NormalizeSaveCopyBaseName(L"   ", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        normalizedName.empty());
+    CHECK(NormalizeSaveCopyBaseName(L"  my_export_v2  ", SaveFormat::Png, normalizedName, &nameError) &&
+        normalizedName == L"my_export_v2");
+    CHECK(NormalizeSaveCopyBaseName(L"photo.jpg", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        normalizedName == L"photo");
+    CHECK(NormalizeSaveCopyBaseName(L"photo.jpeg", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        normalizedName == L"photo");
+    CHECK(NormalizeSaveCopyBaseName(L"shot.v1.png", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        normalizedName == L"shot.v1.png");
+    CHECK(NormalizeSaveCopyBaseName(L"draft...", SaveFormat::Png, normalizedName, &nameError) &&
+        normalizedName == L"draft");
+    CHECK(!NormalizeSaveCopyBaseName(L"...", SaveFormat::Png, normalizedName, &nameError) &&
+        !nameError.empty());
+    CHECK(!NormalizeSaveCopyBaseName(L"bad/name", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        !nameError.empty());
+    CHECK(!NormalizeSaveCopyBaseName(L"bad:name", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        !nameError.empty());
+    CHECK(!NormalizeSaveCopyBaseName(L"CON", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        !nameError.empty());
+    CHECK(!NormalizeSaveCopyBaseName(L"lpt1.txt", SaveFormat::Jpeg, normalizedName, &nameError) &&
+        !nameError.empty());
+    CHECK(!NormalizeSaveCopyBaseName(std::wstring(181u, L'a'), SaveFormat::Jpeg, normalizedName, &nameError) &&
+        !nameError.empty());
 }
 
 void TestChromaKey() {
@@ -3137,6 +3222,59 @@ void TestEditSessionStateEngine() {
     CHECK(maskedNoCrop != nullptr);
     CHECK(maskedNoCrop->srgbPixels[3] == 0u);
 
+    {
+        // Matte background: transparent stays transparent; colour flattens fully
+        // transparent and semi-transparent pixels over the chosen RGB and is
+        // tracked by history/dirty equivalence.
+        const auto beforeMatte = session.State();
+        CHECK(beforeMatte.matte.rgb == 0xffffffu);
+        auto& maskRef = session.State().mask.MutableAlpha(source.width, source.height);
+        maskRef[1] = 128u;
+        CHECK(session.Checkpoint(L"抠像半透明 Mask"));
+        auto semiTransparent = RenderEditSession(source, session.State(), EditSessionRenderOptions{false, false, false}, {}, nullptr);
+        CHECK(semiTransparent != nullptr && semiTransparent->srgbPixels[7] == 128u);
+
+        session.State().matte.enabled = true;
+        session.State().matte.rgb = 0x336699u;
+        CHECK(session.Checkpoint(L"抠像背景"));
+        CHECK(session.HasUnsavedChanges());
+        auto matted = RenderEditSession(source, session.State(), EditSessionRenderOptions{false, false, false}, {}, nullptr);
+        CHECK(matted != nullptr);
+        CHECK(matted->srgbPixels[0] == 0x99u && matted->srgbPixels[1] == 0x66u &&
+              matted->srgbPixels[2] == 0x33u && matted->srgbPixels[3] == 255u);
+        const unsigned inv = 255u - semiTransparent->srgbPixels[7];
+        CHECK(matted->srgbPixels[4] == static_cast<std::uint8_t>(std::min(255u, semiTransparent->srgbPixels[4] + (0x99u * inv + 127u) / 255u)));
+        CHECK(matted->srgbPixels[5] == static_cast<std::uint8_t>(std::min(255u, semiTransparent->srgbPixels[5] + (0x66u * inv + 127u) / 255u)));
+        CHECK(matted->srgbPixels[6] == static_cast<std::uint8_t>(std::min(255u, semiTransparent->srgbPixels[6] + (0x33u * inv + 127u) / 255u)));
+        CHECK(matted->srgbPixels[7] == 255u);
+        CHECK(!PersistentEquivalent(beforeMatte, session.State()));
+        // Disabling matte while keeping rgb is equivalent to default transparent.
+        MatteBackgroundState disabledRemembered{false, 0x336699u};
+        CHECK(MatteBackgroundEqual(disabledRemembered, MatteBackgroundState{}));
+        EditSessionState cleared = session.State();
+        ClearSessionMasks(cleared);
+        CHECK(!cleared.matte.enabled);
+        CHECK(session.Undo());
+        CHECK(!session.State().matte.enabled);
+        auto transparent = RenderEditSession(source, session.State(), EditSessionRenderOptions{false, false, false}, {}, nullptr);
+        CHECK(transparent != nullptr && transparent->srgbPixels[3] == 0u);
+        CHECK(session.Redo());
+        session.State().matte.enabled = false;
+        CHECK(session.Checkpoint(L"抠像背景透明"));
+
+        // HSL picker conversion and hex parsing round-trips.
+        for (const std::uint32_t sample : {0x000000u, 0xffffffu, 0xff0000u, 0x00ff00u, 0x0000ffu, 0x438edbu, 0xb57335u, 0x336699u}) {
+            const auto hsl = RgbToHsl(sample);
+            const std::uint32_t roundTripped = HslToRgb(hsl.h, hsl.s, hsl.l);
+            CHECK(roundTripped == sample);
+            std::uint32_t parsed = 0u;
+            CHECK(ParseHexRgb(FormatHexRgb(sample), &parsed) && parsed == sample);
+        }
+        std::uint32_t shortHex = 0u;
+        CHECK(ParseHexRgb(L" #369 ", &shortHex) && shortHex == 0x336699u);
+        CHECK(!ParseHexRgb(L"#ZZZZZZ", &shortHex));
+        CHECK(!ParseHexRgb(L"#1234", &shortHex));
+    }
     AnnotationObject annotation;
     annotation.tool = RedactToolKind::Rectangle;
     annotation.effect = RedactEffectKind::SolidBlack;
@@ -3328,6 +3466,281 @@ void TestSplitAutoOptimizeAndInvert() {
     CHECK(alphaInverted->srgbPixels[3] == 64u);
 }
 
+void TestCanvasTransformAndAlphaLoss() {
+    using namespace fasticc;
+
+    // 1. SaveCopySelectionLosesAlpha checks
+    CHECK(SaveCopySelectionLosesAlpha(true, SaveFormat::Jpeg, SaveCopyColorSpace::Rgb));
+    CHECK(SaveCopySelectionLosesAlpha(true, SaveFormat::Bmp, SaveCopyColorSpace::Rgb));
+    CHECK(SaveCopySelectionLosesAlpha(true, SaveFormat::Tiff, SaveCopyColorSpace::Cmyk));
+    CHECK(!SaveCopySelectionLosesAlpha(true, SaveFormat::Png, SaveCopyColorSpace::Rgb));
+    CHECK(!SaveCopySelectionLosesAlpha(true, SaveFormat::Gif, SaveCopyColorSpace::Rgb));
+    CHECK(!SaveCopySelectionLosesAlpha(true, SaveFormat::Tiff, SaveCopyColorSpace::Rgb));
+    CHECK(!SaveCopySelectionLosesAlpha(false, SaveFormat::Jpeg, SaveCopyColorSpace::Rgb));
+    CHECK(!SaveCopySelectionLosesAlpha(false, SaveFormat::Bmp, SaveCopyColorSpace::Rgb));
+
+    // 2. ScaleImageToDimensions downscale and upscale
+    DecodedImage scaleSrc;
+    scaleSrc.width = 40u;
+    scaleSrc.height = 20u;
+    scaleSrc.srgbPixels.resize(static_cast<std::size_t>(40u) * 20u * 4u, 200u);
+    std::wstring scaleErr;
+    auto downscaled = ScaleImageToDimensions(scaleSrc, 20u, 10u, {}, &scaleErr);
+    CHECK(downscaled != nullptr && downscaled->width == 20u && downscaled->height == 10u);
+    auto upscaled = ScaleImageToDimensions(scaleSrc, 80u, 40u, {}, &scaleErr);
+    CHECK(upscaled != nullptr && upscaled->width == 80u && upscaled->height == 40u);
+
+    // 3. Resize unlocked aspect-fill centered cover crop (100x50 -> 40x40 trims x < 25 and x >= 75)
+    DecodedImage wideImg;
+    wideImg.width = 100u;
+    wideImg.height = 50u;
+    wideImg.srgbPixels.resize(static_cast<std::size_t>(100u) * 50u * 4u, 0u);
+    for (std::uint32_t y = 0u; y < 50u; ++y) {
+        for (std::uint32_t x = 0u; x < 100u; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * 100u + x) * 4u;
+            const bool centerSquare = (x >= 30u && x < 70u);
+            wideImg.srgbPixels[off + 0u] = centerSquare ? 0u : 250u;   // B
+            wideImg.srgbPixels[off + 1u] = centerSquare ? 220u : 10u;  // G
+            wideImg.srgbPixels[off + 2u] = 20u;                         // R
+            wideImg.srgbPixels[off + 3u] = 255u;                        // A
+        }
+    }
+
+    DocumentSession session;
+    session.Begin(100u, 50u);
+    session.State().crop.resizeEnabled = true;
+    session.State().crop.resizeWidthPx = 40u;
+    session.State().crop.resizeHeightPx = 40u;
+    session.State().crop.resizeFitMode = CanvasResizeFitMode::Cover;
+    session.Checkpoint(L"缩放裁剪");
+    CHECK(session.HasUnsavedChanges());
+    const RecipeDimensions coverDims = ResolveCropOutputDimensions(100u, 50u, session.State().crop);
+    CHECK(coverDims.width == 40u && coverDims.height == 40u);
+
+    std::wstring renderErr;
+    auto coverRendered = RenderEditSession(wideImg, session.State(), {}, {}, &renderErr);
+    CHECK(coverRendered != nullptr && coverRendered->width == 40u && coverRendered->height == 40u);
+    // Center pixel in output should retain green center stripe (edge blue stripe trimmed away).
+    const std::size_t centerOff = (static_cast<std::size_t>(20u) * 40u + 20u) * 4u;
+    CHECK(coverRendered->srgbPixels[centerOff + 1u] > 180u);
+    CHECK(coverRendered->srgbPixels[centerOff + 0u] < 40u);
+
+    // 3b. FixedSize Contain mode (e.g. narrow portrait contract -> A4 proportions) + white pad
+    DocumentSession containSession;
+    containSession.Begin(68u, 102u);
+    DecodedImage contractImg;
+    contractImg.width = 68u;
+    contractImg.height = 102u;
+    contractImg.srgbPixels.resize(static_cast<std::size_t>(68u) * 102u * 4u, 255u);
+    for (std::size_t off = 0u; off + 3u < contractImg.srgbPixels.size(); off += 4u) {
+        contractImg.srgbPixels[off + 0u] = 20u;   // B
+        contractImg.srgbPixels[off + 1u] = 30u;   // G
+        contractImg.srgbPixels[off + 2u] = 40u;   // R
+        contractImg.srgbPixels[off + 3u] = 255u;  // A
+    }
+    containSession.State().crop.resizeEnabled = true;
+    containSession.State().crop.resizeWidthPx = 248u;
+    containSession.State().crop.resizeHeightPx = 350u;
+    containSession.State().crop.resizeFitMode = CanvasResizeFitMode::Contain;
+    containSession.State().crop.resizeBackgroundEnabled = true;
+    containSession.State().crop.resizeBackgroundRgb = 0xFFFFFFu;
+    containSession.State().crop.outputDpi = 300u;
+    containSession.Checkpoint(L"固定尺寸完整保留");
+    auto containRendered = RenderEditSession(contractImg, containSession.State(), {}, {}, &renderErr);
+    CHECK(containRendered != nullptr && containRendered->width == 248u && containRendered->height == 350u);
+    // Left edge (x=0) is white padded; top center (x=124, y=0) preserves the dark contract content uncropped!
+    CHECK(containRendered->srgbPixels[0u] == 255u && containRendered->srgbPixels[1u] == 255u &&
+        containRendered->srgbPixels[2u] == 255u && containRendered->srgbPixels[3u] == 255u);
+    const std::size_t topCenterOff = static_cast<std::size_t>(124u) * 4u;
+    CHECK(containRendered->srgbPixels[topCenterOff + 0u] < 50u && containRendered->srgbPixels[topCenterOff + 2u] < 60u);
+
+    // Additive composition: FixedSize -> ExpandMargins stacks on top of resize output.
+    containSession.State().crop.expandEnabled = true;
+    containSession.State().crop.expandLeftPx = 10u;
+    containSession.State().crop.expandRightPx = 20u;
+    containSession.State().crop.expandTopPx = 5u;
+    containSession.State().crop.expandBottomPx = 15u;
+    containSession.State().crop.expandBackgroundEnabled = false;
+    containSession.Checkpoint(L"叠加扩展边距");
+    const RecipeDimensions stackedResizeDims = ResolveCropResizeDimensions(68u, 102u, containSession.State().crop);
+    const RecipeDimensions stackedOutDims = ResolveCropOutputDimensions(68u, 102u, containSession.State().crop);
+    CHECK(stackedResizeDims.width == 248u && stackedResizeDims.height == 350u);
+    CHECK(stackedOutDims.width == 278u && stackedOutDims.height == 370u);
+    auto stackedRendered = RenderEditSession(contractImg, containSession.State(), {}, {}, &renderErr);
+    CHECK(stackedRendered != nullptr && stackedRendered->width == 278u && stackedRendered->height == 370u);
+    CHECK(stackedRendered->srgbPixels[3u] == 0u);  // new outer border is transparent while inner A4 card remains white+content
+
+    // 4. Expand canvas (transparent vs colored solid bg) & DPI Undo/Redo
+    DocumentSession expandSession;
+    expandSession.Begin(20u, 10u);
+    DecodedImage tinyImg;
+    tinyImg.width = 20u;
+    tinyImg.height = 10u;
+    tinyImg.srgbPixels.resize(static_cast<std::size_t>(20u) * 10u * 4u, 255u);
+    expandSession.State().crop.expandEnabled = true;
+    expandSession.State().crop.expandLeftPx = 5u;
+    expandSession.State().crop.expandTopPx = 3u;
+    expandSession.State().crop.expandRightPx = 7u;
+    expandSession.State().crop.expandBottomPx = 4u;
+    expandSession.State().crop.expandBackgroundEnabled = false;
+    expandSession.State().crop.outputDpi = 300u;
+    expandSession.Checkpoint(L"扩充画布");
+    const RecipeDimensions expDims = ResolveCropOutputDimensions(20u, 10u, expandSession.State().crop);
+    CHECK(expDims.width == 32u && expDims.height == 17u);
+    auto expTrans = RenderEditSession(tinyImg, expandSession.State(), {}, {}, &renderErr);
+    CHECK(expTrans != nullptr && expTrans->width == 32u && expTrans->height == 17u);
+    CHECK(expTrans->srgbPixels[3u] == 0u);  // top-left expanded pixel is transparent
+
+    expandSession.State().crop.expandBackgroundEnabled = true;
+    expandSession.State().crop.expandBackgroundRgb = 0x112233u;
+    expandSession.Checkpoint(L"填充画布颜色");
+    auto expSolid = RenderEditSession(tinyImg, expandSession.State(), {}, {}, &renderErr);
+    CHECK(expSolid != nullptr && expSolid->width == 32u && expSolid->height == 17u);
+    CHECK(expSolid->srgbPixels[0u] == 0x33u && expSolid->srgbPixels[1u] == 0x22u &&
+        expSolid->srgbPixels[2u] == 0x11u && expSolid->srgbPixels[3u] == 255u);
+
+    CHECK(expandSession.Undo());
+    CHECK(!expandSession.State().crop.expandBackgroundEnabled && expandSession.State().crop.outputDpi == 300u);
+    CHECK(expandSession.Undo());
+    CHECK(expandSession.State().crop.outputDpi == 0u && !expandSession.HasUnsavedChanges());
+    CHECK(expandSession.Redo());
+    CHECK(expandSession.State().crop.outputDpi == 300u && expandSession.HasUnsavedChanges());
+
+    // 5. Shared aspect-fit authority (`CanvasResizeNeedsFitChoice`)
+    CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 1536u, 1024u));
+    CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 768u, 512u));
+    CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 800u, 533u));
+    CHECK(CanvasResizeNeedsFitChoice(1536u, 1024u, 800u, 534u));
+    CHECK(CanvasResizeNeedsFitChoice(1536u, 1024u, 1080u, 1080u));
+    CHECK(CanvasResizeNeedsFitChoice(1536u, 1024u, 2480u, 3508u));
+}
+
+void TestNumericScrubAccumulator() {
+    using namespace fasticc::numeric_scrub;
+    NumericScrubStepSpec intSpec{};
+    intSpec.minValue = -100.0;
+    intSpec.maxValue = 100.0;
+    intSpec.defaultValue = 0.0;
+    intSpec.normalStep = 1.0;
+    intSpec.normalPixelsPerStepDip = 3.0;
+    intSpec.shiftStep = 10.0;
+    intSpec.shiftPixelsPerStepDip = 12.0;
+    intSpec.ctrlStep = 1.0;
+    intSpec.ctrlPixelsPerStepDip = 12.0;
+
+    NumericScrubAccumulator acc;
+    acc.Reset(13.0);
+    double out = 0.0;
+    // Normal: 9 px at 1x DPI -> +3
+    CHECK(acc.Advance(9, 1.0, ScrubModifier::Normal, intSpec, &out));
+    CHECK(std::fabs(out - 16.0) < 1e-9);
+    // Switching to Shift mid-drag snaps cleanly to next multiple of 10 (16 -> 20 -> 30)
+    CHECK(acc.Advance(12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - 20.0) < 1e-9);
+    CHECK(acc.Advance(12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - 30.0) < 1e-9);
+    // Shift left from 23 -> 20 -> 10, and across 0 to -10
+    acc.Reset(23.0);
+    CHECK(acc.Advance(-12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - 20.0) < 1e-9);
+    acc.Reset(-13.0);
+    CHECK(acc.Advance(12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - (-10.0)) < 1e-9);
+    CHECK(acc.Advance(-12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - (-20.0)) < 1e-9);
+
+    // Sub-threshold remainder when switching Normal -> Ctrl does not carry over as a jump
+    acc.Reset(0.0);
+    CHECK(!acc.Advance(2, 1.0, ScrubModifier::Normal, intSpec, &out));
+    CHECK(!acc.Advance(4, 1.0, ScrubModifier::CtrlFine, intSpec, &out));
+    CHECK(acc.Advance(8, 1.0, ScrubModifier::CtrlFine, intSpec, &out));
+    CHECK(std::fabs(out - 1.0) < 1e-9);
+
+    // Clamping at boundaries
+    acc.Reset(95.0);
+    CHECK(acc.Advance(36, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - 100.0) < 1e-9);
+    CHECK(!acc.Advance(24, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(acc.Advance(-12, 1.0, ScrubModifier::ShiftCoarse, intSpec, &out));
+    CHECK(std::fabs(out - 90.0) < 1e-9);
+
+    // Exposure fine Ctrl vs Normal vs Shift (fractional steps)
+    NumericScrubStepSpec expSpec{};
+    expSpec.minValue = -5.0;
+    expSpec.maxValue = 5.0;
+    expSpec.defaultValue = 0.0;
+    expSpec.normalStep = 0.05;
+    expSpec.normalPixelsPerStepDip = 3.0;
+    expSpec.shiftStep = 0.5;
+    expSpec.shiftPixelsPerStepDip = 14.0;
+    expSpec.ctrlStep = 0.01;
+    expSpec.ctrlPixelsPerStepDip = 6.0;
+    acc.Reset(0.13);
+    CHECK(acc.Advance(6, 1.0, ScrubModifier::CtrlFine, expSpec, &out));
+    CHECK(std::fabs(out - 0.14) < 1e-9);
+    CHECK(acc.Advance(14, 1.0, ScrubModifier::ShiftCoarse, expSpec, &out));
+    CHECK(std::fabs(out - 0.5) < 1e-9);
+}
+
+void TestPopupButtonToggleGuard() {
+    using fasticc::PopupButtonToggleGuard;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    HWND parent = CreateWindowExW(
+        0, L"STATIC", L"", WS_POPUP, 0, 0, 200, 100,
+        nullptr, nullptr, inst, nullptr);
+    CHECK(parent != nullptr);
+    HWND btnA = CreateWindowExW(
+        0, L"BUTTON", L"A", WS_CHILD, 0, 0, 50, 30,
+        parent, nullptr, inst, nullptr);
+    HWND btnB = CreateWindowExW(
+        0, L"BUTTON", L"B", WS_CHILD, 60, 0, 50, 30,
+        parent, nullptr, inst, nullptr);
+    CHECK(btnA != nullptr && btnB != nullptr);
+
+    CHECK(PostMessageW(btnA, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4)) != FALSE);
+    CHECK(PostMessageW(btnA, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(4, 4)) != FALSE);
+    CHECK(PostMessageW(btnB, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4)) != FALSE);
+    CHECK(PopupButtonToggleGuard::ConsumeQueuedTriggerClick(btnA));
+
+    MSG msg{};
+    CHECK(!PeekMessageW(&msg, btnA, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE));
+    CHECK(!PeekMessageW(&msg, btnA, WM_LBUTTONDBLCLK, WM_LBUTTONDBLCLK, PM_REMOVE));
+    CHECK(PeekMessageW(&msg, btnB, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE) != FALSE);
+
+    PopupButtonToggleGuard guard;
+    CHECK(PostMessageW(btnA, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4)) != FALSE);
+    CHECK(!guard.OnModalPopupDismissed(btnA, true));
+    CHECK(PeekMessageW(&msg, btnA, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE) != FALSE);
+
+    SendMessageW(btnA, BM_SETSTATE, TRUE, 0);
+    CHECK((SendMessageW(btnA, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0);
+    CHECK(guard.OnModalPopupDismissed(btnA, false));
+    CHECK((SendMessageW(btnA, BM_GETSTATE, 0, 0) & BST_PUSHED) == 0);
+    CHECK(guard.suppressedButton == nullptr);
+
+    guard.suppressedButton = btnA;
+    guard.suppressedAtMs = GetTickCount64();
+    CHECK(!guard.HandleButtonMouseMessage(btnB, WM_LBUTTONDOWN));
+    CHECK(guard.suppressedButton == nullptr);
+
+    guard.suppressedButton = btnA;
+    guard.suppressedAtMs = GetTickCount64();
+    CHECK(!guard.HandleButtonMouseMessage(btnA, WM_LBUTTONUP));
+    CHECK(guard.suppressedButton == nullptr);
+
+    guard.suppressedButton = btnA;
+    guard.suppressedAtMs = GetTickCount64();
+    CHECK(guard.HandleButtonMouseMessage(btnA, WM_LBUTTONDOWN));
+    CHECK(guard.suppressedButton == nullptr);
+    CHECK(!guard.HandleButtonMouseMessage(btnA, WM_LBUTTONDOWN));
+
+    guard.suppressedButton = btnA;
+    guard.suppressedAtMs = GetTickCount64();
+    CHECK(guard.ConsumePendingSuppress(btnA));
+    CHECK(!guard.ConsumePendingSuppress(btnA));
+
+    DestroyWindow(parent);
+}
 
 }  // namespace
 
@@ -3361,6 +3774,9 @@ int main() {
     TestPngStructureValidation();
     TestPngRgbaQuantizer();
     TestPngPerceptualQuality();
+    TestCanvasTransformAndAlphaLoss();
+    TestNumericScrubAccumulator();
+    TestPopupButtonToggleGuard();
     std::cout << "core tests passed\n";
     return 0;
 }

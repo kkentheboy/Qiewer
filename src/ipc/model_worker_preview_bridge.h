@@ -4,6 +4,7 @@
 #include "../resource_budget.h"
 
 #include "qiewer_preview_bridge.h"
+#include <qiewer_preview/optimize/model_optimize_types.h>
 
 #include <Windows.h>
 #include <dxgi.h>
@@ -46,6 +47,13 @@ public:
         std::uint64_t sourceBytes = 0u;
         float focalLengthMm = qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
         bool smoothShading = true;
+        qiewer::preview::optimize::ModelTextureSummary textureSummary{};
+        std::uint64_t originalTriangleCount = 0u;
+        std::uint32_t uvChartCount = 0u;
+        std::uint32_t bakedTextureEdge = 0u;
+        bool hasOptimizedVariant = false;
+        bool showingOptimized = false;
+        bool skippedUvAndBake = false;
     };
 
     ModelInfo CurrentModelInfo() const {
@@ -450,6 +458,102 @@ public:
         return true;
     }
 
+    static OptimizeModelPayload PackOptimizeOptions(
+        const qiewer::preview::optimize::ModelOptimizeOptions& o) noexcept {
+        OptimizeModelPayload p{};
+        p.cleanupFlags =
+            (o.enableCleanup ? (1u << 0u) : 0u) |
+            (o.weldVertices ? (1u << 1u) : 0u) |
+            (o.cleanDegenerate ? (1u << 2u) : 0u) |
+            (o.unifyNormals ? (1u << 3u) : 0u) |
+            (o.fillSmallHoles ? (1u << 4u) : 0u) |
+            (o.removeTinyIslands ? (1u << 5u) : 0u) |
+            (o.taubinSmooth ? (1u << 6u) : 0u);
+        p.taubinIterations = o.taubinIterations;
+        p.retopoFlags =
+            (o.enableRetopo ? (1u << 0u) : 0u) |
+            (o.useRatio ? (1u << 1u) : 0u) |
+            (o.preserveSharpEdges ? (1u << 2u) : 0u) |
+            (o.preserveBorders ? (1u << 3u) : 0u);
+        p.targetTriangles = o.targetTriangles;
+        p.targetRatio = o.targetRatio;
+        p.sharpAngleDeg = o.sharpAngleDeg;
+        p.faceType = static_cast<std::uint8_t>(o.faceType);
+        p.symmetryAxis = static_cast<std::uint8_t>(o.symmetryAxis);
+        p.symmetryCenter = static_cast<std::uint8_t>(o.symmetryCenter);
+        p.bakeFlags =
+            (o.enableBake ? (1u << 0u) : 0u) |
+            (o.bakeBaseColor ? (1u << 1u) : 0u) |
+            (o.bakeMetallicRoughness ? (1u << 2u) : 0u) |
+            (o.bakeNormal ? (1u << 3u) : 0u) |
+            (o.bakeAo ? (1u << 4u) : 0u) |
+            (o.bakeOpacity ? (1u << 5u) : 0u) |
+            (o.antiBleedNormalFilter ? (1u << 6u) : 0u);
+        p.uvStrategy = static_cast<std::uint8_t>(o.uvStrategy);
+        p.targetTextureSize = o.targetTextureSize;
+        p.edgePaddingPx = o.edgePaddingPx;
+        return p;
+    }
+
+    bool PrepareModelOptimizeFor(
+        const std::wstring& path,
+        std::uint64_t generation,
+        const qiewer::preview::optimize::ModelOptimizeOptions& options,
+        qiewer::preview::PreparedPreview& out,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            error = L"当前 3D 预览未处于隔离工作进程模式，无法执行模型优化。";
+            return false;
+        }
+        if (cancelled && cancelled()) {
+            error = L"模型优化已取消。";
+            return false;
+        }
+        SurfaceReply reply;
+        const OptimizeModelPayload payload = PackOptimizeOptions(options);
+        if (!client_.OptimizeModel(generation, payload, reply, error, cancelled)) return false;
+        if (cancelled && cancelled()) {
+            error = L"模型优化已取消。";
+            return false;
+        }
+        return ImportSurface(reply, path, generation, out, error);
+    }
+
+    bool PrepareSwitchModelVariantFor(
+        const std::wstring& path,
+        std::uint64_t generation,
+        bool showOptimized,
+        qiewer::preview::PreparedPreview& out,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            error = L"当前 3D 预览未就绪。";
+            return false;
+        }
+        SurfaceReply reply;
+        if (!client_.SwitchModelVariant(generation, showOptimized, reply, error, cancelled)) return false;
+        return ImportSurface(reply, path, generation, out, error);
+    }
+
+    bool ExportOptimizedModelFor(
+        std::uint64_t generation,
+        const std::wstring& outputPath,
+        qiewer::preview::optimize::ModelExportFormat format,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        if (!externalActive_.load(std::memory_order_acquire)) {
+            error = L"当前 3D 预览未就绪，无法导出优化模型。";
+            return false;
+        }
+        return client_.ExportOptimizedModel(
+            generation, outputPath, static_cast<std::uint8_t>(format), error, cancelled);
+    }
+
+    void CancelActiveModelIo() const noexcept {
+        client_.CancelPendingIo();
+    }
+
     bool ApplyProbe(
         qiewer::preview::PreviewProbeResult probe,
         std::uint64_t currentGeneration,
@@ -795,7 +899,25 @@ private:
         pendingKeyedMutex_ = std::move(keyed);
         pendingResourceId_ = reply.lease.resourceId;
         pendingSurfaceBytes_ = static_cast<std::size_t>(reply.surface.byteSize);
-        pendingModelInfo_ = ModelInfo{{reply.triangleCount, reply.quadCount, reply.ngonCount}, reply.sourceBytes};
+        ModelInfo info{};
+        info.sourceFaces = {reply.triangleCount, reply.quadCount, reply.ngonCount};
+        info.sourceBytes = reply.sourceBytes;
+        info.focalLengthMm = currentModelInfo_.focalLengthMm > 0.0f
+            ? currentModelInfo_.focalLengthMm
+            : qiewer::preview::D3D11PreviewRenderer::kDefaultModelFocalLengthMm;
+        info.smoothShading = currentModelInfo_.smoothShading;
+        info.textureSummary.hasAnyTexture = reply.hasAnyTexture;
+        info.textureSummary.channelMask = reply.textureChannelMask;
+        info.textureSummary.hasAlphaMaterial = reply.hasAlphaMaterial;
+        info.textureSummary.materialCount = reply.materialCount;
+        info.textureSummary.maxTextureEdge = reply.maxTextureEdge;
+        info.originalTriangleCount = reply.originalTriangleCount;
+        info.uvChartCount = reply.uvChartCount;
+        info.bakedTextureEdge = reply.bakedTextureEdge;
+        info.hasOptimizedVariant = (reply.hasOptimizedVariant != 0u);
+        info.showingOptimized = (reply.activeVariant != 0u);
+        info.skippedUvAndBake = (reply.skippedUvAndBake != 0u);
+        pendingModelInfo_ = info;
         return true;
     }
 

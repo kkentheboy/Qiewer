@@ -9,7 +9,9 @@
 #include "temporary_group.h"
 #include "thread_pool.h"
 #include "edit_control_centering.h"
+#include "ui/numeric_scrub_edit.h"
 #include "operation_gate.h"
+#include "save_policy.h"
 #include "ipc/isolated_process_launch.h"
 
 #include <commctrl.h>
@@ -93,6 +95,8 @@ constexpr UINT kIdSettingsTabShortcuts = 2086;
 constexpr UINT kIdSettingsTabHelp = 2039;
 constexpr UINT kIdShowModeHelpButton = 2087;
 constexpr UINT kIdRawJpegGroupBrowse = 2088;
+constexpr UINT kIdSaveOpaqueAsJpeg = 2089;
+constexpr UINT kIdEditDefaultSaveFormat = 2090;
 constexpr UINT kIdShortcutBase = 2300;
 constexpr UINT kIdShortcutReset = 2400;
 constexpr UINT kIdShortcutStatus = 2401;
@@ -536,6 +540,9 @@ struct SettingsWindowState {
     HWND preferRaster = nullptr;
     HWND rawJpegGroupBrowse = nullptr;
     HWND overwriteOriginal = nullptr;
+    HWND saveOpaqueAsJpeg = nullptr;
+    HWND editDefaultSaveFormatLabel = nullptr;
+    HWND editDefaultSaveFormat = nullptr;
     HWND staticEditorPath = nullptr;
     HWND rawEditorPath = nullptr;
     HWND psdEditorPath = nullptr;
@@ -1725,6 +1732,7 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                 // Keep combo/OCR label + field on one row when space permits.
                 const auto pairedField = [&]() -> HWND {
                     if (original.hwnd == state.wheelLabel) return state.wheelBehavior;
+                    if (original.hwnd == state.editDefaultSaveFormatLabel) return state.editDefaultSaveFormat;
                     if (original.hwnd == state.ocrEngineLabel) return state.ocrEngine;
                     if (original.hwnd == state.ocrSecretIdLabel && !isControlCollapsed(state.ocrSecretId)) return state.ocrSecretId;
                     if (original.hwnd == state.ocrSecretKeyLabel && !isControlCollapsed(state.ocrSecretKey)) return state.ocrSecretKey;
@@ -1733,20 +1741,22 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                 if (pairedField != nullptr) {
                     const int availableWidth = std::max(86, cardWidth - 24);
                     if (availableWidth >= 240) {
-                        const int labelWidth = 82;
+                        const int labelWidth = pairedField == state.editDefaultSaveFormat ? 124 : 82;
                         const int fieldWidth = availableWidth - labelWidth - 8;
-                        const bool isCombo = (pairedField == state.wheelBehavior || pairedField == state.ocrEngine);
+                        const bool isCombo = (pairedField == state.wheelBehavior || pairedField == state.ocrEngine ||
+                            pairedField == state.editDefaultSaveFormat);
                         item.x = left + 12;
                         item.y = cursor;
                         item.width = labelWidth;
                         item.height = 28;
                         setMeasured(pairedField, left + 12 + labelWidth + 8, cursor, fieldWidth,
-                            isCombo ? (pairedField == state.wheelBehavior ? 160 : 100) : 29);
+                            isCombo ? (pairedField == state.ocrEngine ? 100 : 180) : 29);
                         cursor += 36;
                         continue;
                     }
                 }
                 if ((original.hwnd == state.wheelBehavior || original.hwnd == state.ocrEngine ||
+                        original.hwnd == state.editDefaultSaveFormat ||
                         original.hwnd == state.ocrSecretId || original.hwnd == state.ocrSecretKey) &&
                     cardWidth - 24 >= 240) {
                     continue;
@@ -1810,7 +1820,8 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                 item.y = cursor;
                 item.width = std::max(86, cardWidth - 24);
                 const bool combo = original.hwnd == state.ocrEngine ||
-                    original.hwnd == state.wheelBehavior;
+                    original.hwnd == state.wheelBehavior ||
+                    original.hwnd == state.editDefaultSaveFormat;
                 if (original.hwnd == state.helpText) {
                     item.height = std::max(190, std::min(400, logicalHeight - 200));
                 } else if (!combo) {
@@ -3090,6 +3101,11 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     setCheck(state.preferRaster, state.edited.preferRasterCompanion);
     setCheck(state.rawJpegGroupBrowse, state.edited.rawJpegGroupBrowse);
     setCheck(state.overwriteOriginal, state.edited.overwriteOriginal);
+    setCheck(state.saveOpaqueAsJpeg, state.edited.saveOpaqueAsJpeg);
+    if (state.editDefaultSaveFormat) {
+        SendMessageW(state.editDefaultSaveFormat, CB_SETCURSEL,
+            static_cast<WPARAM>(std::clamp(state.edited.editDefaultSaveFormat, 0, kEditDefaultSaveFormatMax)), 0);
+    }
     setCheck(state.autoFit, state.edited.autoFit);
     setCheck(state.startMaximized, state.edited.startMaximized);
     setCheck(state.openLastSessionOnStartup, state.edited.openLastSessionOnStartup);
@@ -3166,6 +3182,12 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.preferRasterCompanion = isChecked(state.preferRaster, true);
     state.edited.rawJpegGroupBrowse = isChecked(state.rawJpegGroupBrowse, false);
     state.edited.overwriteOriginal = isChecked(state.overwriteOriginal, true);
+    state.edited.saveOpaqueAsJpeg = isChecked(state.saveOpaqueAsJpeg, true);
+    if (state.editDefaultSaveFormat) {
+        const LRESULT selected = SendMessageW(state.editDefaultSaveFormat, CB_GETCURSEL, 0, 0);
+        state.edited.editDefaultSaveFormat = selected == CB_ERR
+            ? 0 : std::clamp(static_cast<int>(selected), 0, kEditDefaultSaveFormatMax);
+    }
     state.edited.showModeHelpButton = isChecked(state.showModeHelpButton, true);
     state.edited.autoFit = isChecked(state.autoFit, true);
     state.edited.startMaximized = isChecked(state.startMaximized, true);
@@ -3258,7 +3280,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->uiAnimations = AddSwitchControl(
                 *state, L"界面动画", 200, 74, 300, kIdUiAnimations);
 
-            AddSectionCard(*state, L"保存与删除习惯", 184, 130, 696, 106, kSettingsGeneralTab);
+            AddSectionCard(*state, L"保存与删除习惯", 184, 130, 696, 174, kSettingsGeneralTab);
             state->overwriteOriginal = AddSwitchControl(
                 *state, L"保存时默认覆盖，不再询问", 200, 158, 300, kIdOverwriteOriginal);
             state->autoSaveEdits = AddSwitchControl(
@@ -3267,6 +3289,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"删除前确认", 200, 192, 300, kIdConfirmDelete);
             state->replaceSourceAfterFormatChange = AddSwitchControl(
                 *state, L"格式转换后回收原文件", 536, 192, 300, kIdReplaceSourceAfterFormatChange);
+            state->saveOpaqueAsJpeg = AddSwitchControl(
+                *state, L"无透明信息时默认保存为 JPG", 200, 226, 300, kIdSaveOpaqueAsJpeg);
+            state->editDefaultSaveFormatLabel = AddControl(
+                *state, L"STATIC", L"编辑副本默认格式", SS_LEFT | SS_CENTERIMAGE,
+                0, 200, 260, 124, 28, 0);
+            state->editDefaultSaveFormat = AddControl(
+                *state, WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                WS_EX_STATICEDGE, 332, 260, 260, 180, kIdEditDefaultSaveFormat);
+            SendMessageW(state->editDefaultSaveFormat, CB_ADDSTRING, 0,
+                reinterpret_cast<LPARAM>(L"自动（跟随透明/原格式规则）"));
+            for (const auto& info : kSaveCopyFormats) {
+                SendMessageW(state->editDefaultSaveFormat, CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(info.label));
+            }
 
             // Section 1: 浏览 (Viewing)
             state->creationTab = kSettingsViewingTab;
@@ -3288,6 +3324,42 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->toolbarAutoHideSeconds = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, 0,
                 630, 152, 54, 28, kIdToolbarAutoHideSeconds);
+            if (state->toolbarAutoHideSeconds) {
+                auto* st = state;
+                numeric_scrub::NumericScrubCallbacks cb;
+                cb.unfocusTarget = st->hwnd;
+                cb.forwardWheelToParent = true;
+                cb.canInteract = [st] {
+                    return st->toolbarAutoHideSeconds && IsWindowEnabled(st->toolbarAutoHideSeconds) != FALSE;
+                };
+                cb.getSpec = [] {
+                    numeric_scrub::NumericScrubStepSpec spec{};
+                    spec.minValue = 0.1;
+                    spec.maxValue = 10.0;
+                    spec.defaultValue = 1.5;
+                    spec.normalStep = 0.1;
+                    spec.normalPixelsPerStepDip = 4.0;
+                    spec.shiftStep = 0.5;
+                    spec.shiftPixelsPerStepDip = 12.0;
+                    spec.ctrlStep = 0.05;
+                    spec.ctrlPixelsPerStepDip = 10.0;
+                    return spec;
+                };
+                cb.getValue = [st] {
+                    return ParseAutoHideSeconds(st->toolbarAutoHideSeconds, st->edited.toolbarAutoHideSeconds, 0.1, 10.0);
+                };
+                const auto applySeconds = [st](double val) {
+                    const double clamped = std::clamp(std::round(val * 100.0) / 100.0, 0.1, 10.0);
+                    SetControlText(st->toolbarAutoHideSeconds, FormatAutoHideSeconds(clamped));
+                    RedrawWindow(st->toolbarAutoHideSeconds, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+                };
+                cb.onScrubValue = [applySeconds](double val, numeric_scrub::ScrubModifier) { applySeconds(val); };
+                cb.onEndScrub = [applySeconds](bool commit, bool changed, double startValue) {
+                    if (!commit && changed) applySeconds(startValue);
+                };
+                cb.onReset = [applySeconds] { applySeconds(1.5); };
+                numeric_scrub::AttachNumericScrubEdit(state->toolbarAutoHideSeconds, std::move(cb));
+            }
             state->toolbarAutoHideSecondsUnit = AddControl(
                 *state, L"STATIC", L"秒", SS_CENTER | SS_CENTERIMAGE, 0,
                 690, 152, 30, 28, 0);
@@ -3336,6 +3408,48 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->quickPngQuality = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_NUMBER | ES_CENTER, 0,
                 706, 40, 60, 28, kIdQuickPngQuality);
+            {
+                auto* st = state;
+                const auto attachQualityScrub = [st](HWND edit, int minVal, int maxVal, int defVal) {
+                    if (!edit) return;
+                    numeric_scrub::NumericScrubCallbacks cb;
+                    cb.unfocusTarget = st->hwnd;
+                    cb.forwardWheelToParent = true;
+                    cb.canInteract = [edit] { return IsWindowEnabled(edit) != FALSE; };
+                    cb.getSpec = [minVal, maxVal, defVal] {
+                        numeric_scrub::NumericScrubStepSpec spec{};
+                        spec.minValue = static_cast<double>(minVal);
+                        spec.maxValue = static_cast<double>(maxVal);
+                        spec.defaultValue = static_cast<double>(defVal);
+                        spec.normalStep = 1.0;
+                        spec.normalPixelsPerStepDip = 4.0;
+                        spec.shiftStep = 5.0;
+                        spec.shiftPixelsPerStepDip = 12.0;
+                        spec.ctrlStep = 1.0;
+                        spec.ctrlPixelsPerStepDip = 12.0;
+                        return spec;
+                    };
+                    cb.getValue = [edit, minVal, maxVal, defVal] {
+                        return static_cast<double>(ParseLong(edit, defVal, minVal, maxVal));
+                    };
+                    const auto applyQ = [edit, minVal, maxVal](int q) {
+                        const int clamped = std::clamp(q, minVal, maxVal);
+                        SetControlText(edit, std::to_wstring(clamped));
+                        RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+                    };
+                    cb.onScrubValue = [applyQ](double val, numeric_scrub::ScrubModifier) {
+                        applyQ(static_cast<int>(std::lround(val)));
+                    };
+                    cb.onEndScrub = [applyQ](bool commit, bool changed, double startValue) {
+                        if (!commit && changed) applyQ(static_cast<int>(std::lround(startValue)));
+                    };
+                    cb.onReset = [applyQ, defVal] { applyQ(defVal); };
+                    numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
+                };
+                attachQualityScrub(state->jpegQuality, 60, 100, 95);
+                attachQualityScrub(state->quickJpegQuality, 1, 100, 90);
+                attachQualityScrub(state->quickPngQuality, 1, 100, 90);
+            }
             state->qualityPairs = {{
                 {jpegLabel, state->jpegQuality},
                 {quickJpegLabel, state->quickJpegQuality},
@@ -3570,6 +3684,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 TooltipText(TooltipId::SettingsPreferRaster));
             SetSettingsTooltip(*state, state->overwriteOriginal,
                 TooltipText(TooltipId::SettingsOverwriteOriginal));
+            SetSettingsTooltip(*state, state->saveOpaqueAsJpeg,
+                TooltipText(TooltipId::SettingsSaveOpaqueAsJpeg));
+            SetSettingsTooltip(*state, state->editDefaultSaveFormat,
+                TooltipText(TooltipId::SettingsEditDefaultSaveFormat));
             SetSettingsTooltip(*state, state->autoSaveEdits,
                 TooltipText(TooltipId::SettingsAutoSave));
             SetSettingsTooltip(*state, state->jpegQuality,
@@ -4439,6 +4557,10 @@ SettingsDialogResult ShowSettingsDialog(
     MSG message{};
     BOOL messageResult = 1;
     while (IsWindow(hwnd) && (messageResult = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
+            numeric_scrub::CancelActiveNumericScrub(GetCapture())) {
+            continue;
+        }
         if (!IsDialogMessageW(hwnd, &message)) {
             TranslateMessage(&message);
             DispatchMessageW(&message);

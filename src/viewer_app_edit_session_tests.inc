@@ -5035,6 +5035,7 @@
             const auto entries = editWorkspaceRuntime_.Session().History();
             return entries[editWorkspaceRuntime_.Session().CurrentHistoryIndex()].label;
         };
+        // Exercise the native parameter label, EDIT scrub/insert/reset and trackbar production routes.
         const auto parameterValueText = [&](const EditorParameterWidgets& widgets) {
             wchar_t text[64]{};
             GetWindowTextW(widgets.value, text, static_cast<int>(std::size(text)));
@@ -5046,34 +5047,26 @@
             GetWindowTextW(control, text, static_cast<int>(std::size(text)));
             return std::wstring(text);
         };
-        const auto finishPendingEditorParameterClick = [&]() {
-            if (pendingEditorParameterClickKind_ == EditorParameterKind::None) return false;
-            const ULONGLONG deadline = pendingEditorParameterClickDeadline_;
-            const ULONGLONG timeout = GetTickCount64() +
-                static_cast<ULONGLONG>(GetDoubleClickTime()) + 500u;
-            while (GetTickCount64() <= deadline && GetTickCount64() < timeout) Sleep(1u);
-            if (GetTickCount64() <= deadline) return false;
-            SendMessageW(hwnd_, WM_TIMER, kEditorParameterClickTimerId, 0);
-            return pendingEditorParameterClickKind_ == EditorParameterKind::None;
-        };
-        SetFocus(exposureWidgets.value);
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        check(!exposureWidgets.expanded,
-            L"parameter title press waits until click versus drag intent is known");
-        const int exposureScrubStepPixels = 20 * std::max(1, Ui(3));
+        // Unfocused EDIT drag scrubs live (Normal), commits one checkpoint on mouse-up,
+        // and does not alter title expand state.
+        SetFocus(hwnd_);
+        const double testDpiScale = static_cast<double>(currentDpi_ > 0u ? currentDpi_ : 96u) / 96.0;
+        const int scrubDeadzonePx = std::max(3, static_cast<int>(std::lround(4.0 * testDpiScale)));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        const int exposureScrubStepPixels = static_cast<int>(std::lround(20.0 * std::max(1.0, 3.0 * testDpiScale)));
         std::array<std::wstring, 3> exposureScrubValues{};
         std::array<std::wstring, 3> exposureScrubTitles{};
         for (int step = 1; step <= 3; ++step) {
-            SendMessageW(editorColorExposureButton_, WM_MOUSEMOVE, MK_LBUTTON,
-                MAKELPARAM(20 + step * exposureScrubStepPixels, 10));
+            SendMessageW(exposureWidgets.value, WM_MOUSEMOVE, MK_LBUTTON,
+                MAKELPARAM(10 + scrubDeadzonePx + step * exposureScrubStepPixels, 10));
             exposureScrubValues[static_cast<std::size_t>(step - 1)] = parameterValueText(exposureWidgets);
             exposureScrubTitles[static_cast<std::size_t>(step - 1)] = parameterTitleText(EditorParameterKind::Exposure);
         }
-        const bool scrubFramesCorrect = (exposureWidgets.expanded && IsWindowVisible(exposureWidgets.slider) &&
-            GetFocus() == exposureWidgets.value && exposureScrubValues[0] == L"1" &&
-            exposureScrubValues[1] == L"2" && exposureScrubValues[2] == L"3" &&
-            exposureScrubTitles[0] == L"曝光 +1" && exposureScrubTitles[1] == L"曝光 +2" &&
-            exposureScrubTitles[2] == L"曝光 +3" &&
+        const bool scrubFramesCorrect = (!exposureWidgets.expanded &&
+            GetFocus() == hwnd_ && exposureScrubValues[0] == L"1.0" &&
+            exposureScrubValues[1] == L"2.0" && exposureScrubValues[2] == L"3.0" &&
+            exposureScrubTitles[0] == L"曝光 +1.0" && exposureScrubTitles[1] == L"曝光 +2.0" &&
+            exposureScrubTitles[2] == L"曝光 +3.0" &&
             std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 3.0f) < 0.00001f &&
             editorParameterPreviewTimerArmed_ &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == widgetHistory);
@@ -5081,71 +5074,87 @@
             fasticc::AppendDiagnosticLog(L"EDIT_SESSION_TEST", L"scrub-frame-detail values=" +
                 exposureScrubValues[0] + L"," + exposureScrubValues[1] + L"," + exposureScrubValues[2] +
                 L" titles=" + exposureScrubTitles[0] + L"," + exposureScrubTitles[1] + L"," + exposureScrubTitles[2] +
-                L" focus=" + std::to_wstring(GetFocus() == exposureWidgets.value) +
+                L" focus=" + std::to_wstring(GetFocus() == hwnd_) +
                 L" value=" + std::to_wstring(EditorParameterValue(EditorParameterKind::Exposure)) +
                 L" previewTimer=" + std::to_wstring(editorParameterPreviewTimerArmed_) +
                 L" history=" + std::to_wstring(editWorkspaceRuntime_.Session().CurrentHistoryIndex()) +
                 L" expectedHistory=" + std::to_wstring(widgetHistory));
         }
         check(scrubFramesCorrect,
-            L"each title-drag frame updates rounded EDIT text while focused, with preview throttling and commit timing unchanged");
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0,
-            MAKELPARAM(20 + 3 * exposureScrubStepPixels, 10));
-        check(exposureWidgets.expanded && IsWindowVisible(exposureWidgets.slider) &&
+            L"each value-EDIT drag frame updates rounded text without stealing focus, with preview throttling");
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0,
+            MAKELPARAM(10 + scrubDeadzonePx + 3 * exposureScrubStepPixels, 10));
+        check(!exposureWidgets.expanded &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == widgetHistory + 1u,
-            L"parameter label release retains slider and creates one scrub checkpoint");
+            L"value-EDIT release preserves collapsed layout and creates one scrub checkpoint");
         check(currentHistoryLabel() == EditorParameterHistoryLabel(EditorParameterKind::Exposure),
             L"scrub history names its exact parameter and committed value");
 
-        const auto expandedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(!exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory,
-            L"single click toggles the expanded row immediately without adding history");
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
+        // Esc mid-drag cancels the scrub and restores pre-drag value without adding history.
+        const auto beforeCancelScrubHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_MOUSEMOVE, MK_LBUTTON,
+            MAKELPARAM(10 - scrubDeadzonePx - exposureScrubStepPixels, 10));
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 2.0f) < 0.01f,
+            L"dragging value-EDIT left decrements exposure live");
+        HandleKey(VK_ESCAPE);
+        check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 3.0f) < 0.0001f &&
+            GetCapture() != exposureWidgets.value &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeCancelScrubHistory,
+            L"Esc during value-EDIT scrub cancels drag and restores start value without history");
+
+        // Double-click on unfocused value-EDIT resets to default without altering expand state.
+        const auto beforeEditResetHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        check(GetFocus() == exposureWidgets.value &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeEditResetHistory,
+            L"single click on value-EDIT enters insert mode immediately without adding history");
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        check(!exposureWidgets.expanded && GetFocus() == hwnd_ &&
             EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == expandedDoubleClickHistory + 1u,
-            L"expanded-title double click resets once and restores the expanded layout");
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeEditResetHistory + 1u,
+            L"value-EDIT double-click resets once, unfocuses and preserves collapsed state");
         const float afterLabel = EditorParameterValue(EditorParameterKind::Exposure);
 
-        const auto beforeImmediateCollapseHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(!exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeImmediateCollapseHistory,
-            L"stationary title click collapses immediately without waiting for double-click timeout or adding history");
-
-        // Establish a non-default value in history so the collapsed-state reset
-        // must create one normal checkpoint while retaining the collapsed row.
+        // Title buttons ONLY toggle slider expansion on click; title drag and title double-click
+        // never scrub or reset values.
         editWorkspaceRuntime_.Session().State().color.exposureEv = 0.75f;
-        editWorkspaceRuntime_.Session().Checkpoint(L"双击重置测试值");
+        editWorkspaceRuntime_.Session().Checkpoint(L"标题仅展开测试");
         SyncEditorParameterWidgets(EditorParameterKind::Exposure, true);
-        const auto collapsedDoubleClickHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        const auto titleBaselineHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SendMessageW(editorColorExposureButton_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(80, 10));
+        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(80, 10));
+        check(EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory,
+            L"dragging parameter title no longer scrubs value or adds history");
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
             EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == collapsedDoubleClickHistory,
-            L"first click expands immediately without changing value history");
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory,
+            L"single click on parameter title expands slider immediately");
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(!exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::None &&
-            EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == collapsedDoubleClickHistory + 1u,
-            L"collapsed-title double click resets once and preserves the collapsed layout");
-
-        const auto beforeToolSwitchHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+            EditorParameterValue(EditorParameterKind::Exposure) == 0.75f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory,
+            L"double click on parameter title does not reset value");
+        // Double-click reset on expanded value-EDIT preserves expanded layout.
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded, L"single click expands before tool switch");
+        check(exposureWidgets.expanded, L"title click re-expands slider");
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        check(exposureWidgets.expanded && EditorParameterValue(EditorParameterKind::Exposure) == 0.0f &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == titleBaselineHistory + 1u,
+            L"value-EDIT double-click resets value while preserving expanded layout");
+
+        const auto beforeToolSwitchHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
         check(!exposureWidgets.expanded, L"second single click collapses again before tool switch");
@@ -5158,53 +5167,12 @@
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeToolSwitchHistory,
             L"switching tools preserves collapsed layout without spurious history");
 
-        const auto beforeExposureReexpandHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeExposureReexpandHistory,
-            L"a single title click expands the parameter immediately after returning to its tool");
-
-        const auto beforeIndependentClicks = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(80, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(80, 10));
-        check(!exposureWidgets.expanded && finishPendingEditorParameterClick() && exposureWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeIndependentClicks,
-            L"two independent DOWN clicks outside the double-click rectangle retain both disclosure actions");
-
         SendMessageW(editorColorContrastButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
         SendMessageW(editorColorContrastButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        const auto beforeContrastExpansionHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        const bool contrastExpansionWasPending = !contrastWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Contrast;
-        const bool contrastExpansionCommitted = contrastExpansionWasPending &&
-            finishPendingEditorParameterClick() && exposureWidgets.expanded && contrastWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeContrastExpansionHistory;
-        const auto contrastExpandedLayout = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
-        const auto contrastLayoutRow = std::find_if(contrastExpandedLayout.parameters.begin(),
-            contrastExpandedLayout.parameters.end(), [](const auto& row) {
-                return row.kind == EditorParameterKind::Contrast;
-            });
-        const bool contrastLayoutExpanded = contrastLayoutRow != contrastExpandedLayout.parameters.end() &&
-            contrastLayoutRow->cardId == fasticc::EditorCardId::BasicLighting &&
-            contrastLayoutRow->expanded &&
-            contrastLayoutRow->slider.bottom > contrastLayoutRow->slider.top;
-        check(contrastExpansionCommitted && contrastLayoutExpanded,
-            L"one delayed title click expands another parameter without editing or hiding existing sliders");
-        const auto beforeTitleToggleHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(exposureWidgets.expanded &&
-            pendingEditorParameterClickKind_ == EditorParameterKind::Exposure &&
-            finishPendingEditorParameterClick() && !exposureWidgets.expanded && contrastWidgets.expanded &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == beforeTitleToggleHistory,
-            L"delayed stationary title click collapses only its slider without editing or history");
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONUP, 0, MAKELPARAM(20, 10));
-        check(finishPendingEditorParameterClick() && exposureWidgets.expanded,
-            L"a later single title click expands the collapsed parameter after its deadline");
+        check(exposureWidgets.expanded && contrastWidgets.expanded,
+            L"single clicks expand multiple parameters immediately without delay");
         wchar_t minimumText[32]{}, maximumText[32]{}, collapseText[32]{};
         GetWindowTextW(exposureWidgets.minimum, minimumText, static_cast<int>(std::size(minimumText)));
         GetWindowTextW(exposureWidgets.maximum, maximumText, static_cast<int>(std::size(maximumText)));
@@ -5284,10 +5252,13 @@
         editWorkspaceRuntime_.MarkSaveQueued();
         SetWindowTextW(exposureWidgets.value, L"-2");
         SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
-        SendMessageW(editorColorExposureButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+        SetFocus(hwnd_);
+        SendMessageW(exposureWidgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(exposureWidgets.value, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(40, 10));
+        SendMessageW(exposureWidgets.value, WM_LBUTTONUP, 0, MAKELPARAM(40, 10));
         check(EditorParameterValue(EditorParameterKind::Exposure) == 5.0f &&
             editorParameterScrubKind_ == EditorParameterKind::None,
-            L"parameter input and title drag cannot edit while save owns the workspace");
+            L"parameter input and value-EDIT drag cannot edit while save owns the workspace");
         editWorkspaceRuntime_.MarkSaveFailed();
         UpdateToolbarState();
         SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorParameterCollapseBase +
@@ -5340,20 +5311,74 @@
             L"grain size uses the Session default when reset through the production handler");
         check(currentHistoryLabel() == L"重置颗粒大小 25",
             L"reset history names the parameter and restored value");
+        // Mouse wheel over sidebar titles, value edits, and sliders scrolls the inspector
+        // instead of changing parameter values.
+        const float scrollBeforeWheel = editorInspectorScrollOffset_;
+        const float grainBeforeWheel = EditorParameterValue(EditorParameterKind::GrainSize);
+        const auto historyBeforeWheel = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        RECT grainValueRect{};
+        GetWindowRect(grainSizeWidgets.value, &grainValueRect);
+        const LPARAM wheelPt = MAKELPARAM((grainValueRect.left + grainValueRect.right) / 2,
+            (grainValueRect.top + grainValueRect.bottom) / 2);
+        SendMessageW(grainSizeWidgets.value, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPt);
+        SendMessageW(editorEffectsGrainSizeButton_, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPt);
+        SendMessageW(grainSizeWidgets.slider, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), wheelPt);
+        check(editorInspectorScrollOffset_ < scrollBeforeWheel &&
+            EditorParameterValue(EditorParameterKind::GrainSize) == grainBeforeWheel &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBeforeWheel,
+            L"sidebar mouse wheel only scrolls inspector and never modifies parameters");
         for (const auto& entry : {
                 std::pair{EditorParameterKind::Vibrance, L"自然饱和"},
                 std::pair{EditorParameterKind::Lightness, L"明度"},
                 std::pair{EditorParameterKind::Shadows, L"阴影"},
                 std::pair{EditorParameterKind::Hue, L"色相"}}) {
             const auto oldValue = EditorParameterValue(entry.first);
-            StepEditorParameter(EditorControlForParameter(entry.first), oldValue > 0.0f ? -1 : 1);
+            auto& widgets = editorParameterWidgets_[static_cast<std::size_t>(entry.first)];
+            SetFocus(hwnd_);
+            const int dragDelta = (oldValue > 0.0f ? -1 : 1) * std::max(6, Ui(10));
+            SendMessageW(widgets.value, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 10));
+            SendMessageW(widgets.value, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20 + dragDelta, 10));
+            SendMessageW(widgets.value, WM_LBUTTONUP, 0, MAKELPARAM(20 + dragDelta, 10));
             const auto label = currentHistoryLabel();
             check(label == EditorParameterHistoryLabel(entry.first) && label.find(entry.second) == 0u,
-                L"wheel history identifies the actual colour parameter and value");
+                L"value-EDIT scrub history identifies the actual colour parameter and value");
             UndoEditSessionState();
             check(EditorParameterValue(entry.first) == oldValue,
                 L"parameter-specific history retains the existing Undo state semantics");
         }
+        // Transform expand edit supports scrub and double-click reset inside CropTransform.
+        SelectEditTool(fasticc::EditTool::CropTransform);
+        SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+        SetFocus(hwnd_);
+        const int expandDragPx = std::max(8, Ui(16));
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(transformExpandTopEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10 + expandDragPx, 10));
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10 + expandDragPx, 10));
+        check(editorTransformExpandTopPx_ > 0u,
+            L"transform expand top EDIT horizontal drag updates margin and commits once");
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        check(editorTransformExpandTopPx_ == 0u && GetFocus() == hwnd_,
+            L"transform expand top EDIT double-click resets margin to zero");
+        // Mask tolerance EDIT in Full Editor supports scrub and double-click reset to 30.
+        SelectEditTool(fasticc::EditTool::Mask);
+        LayoutToolbarButtons();
+        SetFocus(hwnd_);
+        const int chromaDragPx = scrubDeadzonePx + 3 * std::max(1, Ui(3));
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(chromaToleranceEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10 + chromaDragPx, 10));
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10 + chromaDragPx, 10));
+        check(chromaTolerance_ > 30 && IsWindowVisible(chromaToleranceEdit_),
+            L"mask tolerance EDIT horizontal drag adjusts tolerance live inside Full Editor");
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
+        SendMessageW(chromaToleranceEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
+        check(chromaTolerance_ == 30 && GetFocus() == hwnd_,
+            L"mask tolerance EDIT double-click resets tolerance to default 30");
+        SelectEditTool(fasticc::EditTool::ColorAdjustment);
         const auto historyBeforeFixture = editWorkspaceRuntime_.Session().History();
         FollowEditorHistoryTailIfAdded(historyBeforeFixture.empty() ? 0u : historyBeforeFixture.back().historyNodeId,
             historyBeforeFixture.size(), EditorHistoryPanelRect());
@@ -5631,16 +5656,16 @@
                     nearF(cropRotationDegrees_, 12.0f),
                     L"quality item4: vertical flip toggles live and mirrors crop rect & rotation");
 
-                // Double-click CropFlip card header to reset both flips back to initial selection.
+                // Double-click CropModule card header to reset crop rect, rotation, and flips.
                 const auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
-                const auto flipCard = std::find_if(cropInspector.cards.begin(), cropInspector.cards.end(),
-                    [](const auto& card) { return card.id == fasticc::EditorCardId::CropFlip; });
-                bool flipHeaderResetOk = false;
-                if (flipCard != cropInspector.cards.end() && flipCard->canReset &&
-                    flipCard->headerHit.bottom > flipCard->headerHit.top) {
-                    const int hx = static_cast<int>(std::lround((flipCard->headerHit.left + flipCard->headerHit.right) * 0.5f));
-                    const int hy = static_cast<int>(std::lround((flipCard->headerHit.top + flipCard->headerHit.bottom) * 0.5f));
-                    if (HitTestEditorCardHeader(static_cast<float>(hx), static_cast<float>(hy)) == fasticc::EditorCardId::CropFlip) {
+                const auto cropModuleCard = std::find_if(cropInspector.cards.begin(), cropInspector.cards.end(),
+                    [](const auto& card) { return card.id == fasticc::EditorCardId::CropModule; });
+                bool cropModuleHeaderResetOk = false;
+                if (cropModuleCard != cropInspector.cards.end() && cropModuleCard->canReset &&
+                    cropModuleCard->headerHit.bottom > cropModuleCard->headerHit.top) {
+                    const int hx = static_cast<int>(std::lround((cropModuleCard->headerHit.left + cropModuleCard->headerHit.right) * 0.5f));
+                    const int hy = static_cast<int>(std::lround((cropModuleCard->headerHit.top + cropModuleCard->headerHit.bottom) * 0.5f));
+                    if (HitTestEditorCardHeader(static_cast<float>(hx), static_cast<float>(hy)) == fasticc::EditorCardId::CropModule) {
                         const ULONGLONG now = GetTickCount64();
                         if (now <= suppressViewportDoubleClickUntil_) {
                             Sleep(static_cast<DWORD>(suppressViewportDoubleClickUntil_ - now + 1u));
@@ -5648,20 +5673,24 @@
                         }
                         SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(hx, hy));
                         waitRestoreIdleForEditTest(10000u);
-                        flipHeaderResetOk = !CurrentEditSessionState().crop.flipHorizontal &&
+                        cropModuleHeaderResetOk = !CurrentEditSessionState().crop.flipHorizontal &&
                             !CurrentEditSessionState().crop.flipVertical &&
-                            nearF(cropRectImage_.left, initialSelection.left) &&
-                            nearF(cropRectImage_.top, initialSelection.top) &&
-                            nearF(cropRectImage_.right, initialSelection.right) &&
-                            nearF(cropRectImage_.bottom, initialSelection.bottom) &&
-                            nearF(cropRotationDegrees_, 12.0f) &&
-                            currentHistoryLabel() == L"重置画面翻转";
+                            nearF(cropRectImage_.left, 0.0f) &&
+                            nearF(cropRectImage_.top, 0.0f) &&
+                            nearF(cropRectImage_.right, imgW) &&
+                            nearF(cropRectImage_.bottom, imgH) &&
+                            nearF(cropRotationDegrees_, 0.0f) &&
+                            currentHistoryLabel() == L"重置裁剪";
                     }
                 }
-                check(flipHeaderResetOk,
-                    L"quality item4: CropFlip card header double-click resets flips and mirrors selection back");
+                check(cropModuleHeaderResetOk,
+                    L"quality item4: CropModule card header double-click resets crop and flips cleanly");
 
-                // Flip horizontal once and confirm crop -> committed Session maps back to pre-flip space cleanly.
+                // Restore initial selection & fine angle, flip horizontal once, and confirm crop ->
+                // committed Session maps back to pre-flip space cleanly.
+                cropRectImage_ = initialSelection;
+                cropHasSelection_ = true;
+                cropRotationDegrees_ = 12.0f;
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipHorizontal, BN_CLICKED),
                     reinterpret_cast<LPARAM>(editorCropFlipHorizontalButton_));
                 waitRestoreIdleForEditTest(10000u);
@@ -5775,6 +5804,111 @@
                     (fittedRotated.right - fittedRotated.left) < cleanW &&
                     CropRotationFitsImage(18.0f, fittedRotated),
                     L"quality item5: crop frame stays upright during rotation and fits strictly inside rotated canvas");
+
+                // FixedSize progressive disclosure, instant apply, and canvas cursor stability.
+                cropHasSelection_ = false;
+                cropRotationDegrees_ = 0.0f;
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                waitRestoreIdleForEditTest(10000u);
+                const bool initialFixedExactOk = editorTransformResizeLocked_ &&
+                    !CurrentTransformResizeNeedsFitChoice() &&
+                    transformFitContainButton_ && !IsWindowVisible(transformFitContainButton_) &&
+                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_));
+                check(initialFixedExactOk,
+                    L"FixedSize defaults to ratio-locked and hides fit/bg/apply controls when ratio matches");
+
+                const HCURSOR arrowCursor = LoadCursorW(nullptr, IDC_ARROW);
+                const auto viewportRect = ActiveImageViewportRect();
+                const int bgX = (viewportRect.left + viewportRect.right) / 2;
+                const int bgY = (viewportRect.top + viewportRect.bottom) / 2;
+                SetCursor(arrowCursor);
+                HandleMouseMove(bgX, bgY, 0);
+                check(!CropOverlayInteractive() && GetCursor() == arrowCursor,
+                    L"FixedSize canvas hover never flickers cursor back to IDC_CROSS");
+
+                ToggleTransformResizeLock();
+                const UINT mismatchW = 1080u;
+                const UINT mismatchH = (static_cast<UINT>(cleanW) == static_cast<UINT>(cleanH)) ? 720u : 1080u;
+                const std::wstring mismatchDraft = std::to_wstring(mismatchH) + L".";
+                SetFocus(transformResizeHeightEdit_);
+                SetWindowTextW(transformResizeWidthEdit_, std::to_wstring(mismatchW).c_str());
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeWidth, EN_CHANGE),
+                    reinterpret_cast<LPARAM>(transformResizeWidthEdit_));
+                SetWindowTextW(transformResizeHeightEdit_, mismatchDraft.c_str());
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeHeight, EN_CHANGE),
+                    reinterpret_cast<LPARAM>(transformResizeHeightEdit_));
+                const auto mismatchInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto findMismatchAction = [&](fasticc::EditorInspectorActionId actionId) {
+                    return std::find_if(mismatchInspector.actions.begin(), mismatchInspector.actions.end(),
+                        [actionId](const auto& item) { return item.id == actionId; });
+                };
+                const auto fitContainAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitContain);
+                const auto fitCoverAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitCover);
+                const auto bgWhiteAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformExpandBgWhite);
+                const bool expandedOnMismatch = !editorTransformResizeLocked_ &&
+                    CurrentTransformResizeNeedsFitChoice() &&
+                    editorTransformLastLayoutNeedsFitChoice_ &&
+                    fitContainAct != mismatchInspector.actions.end() &&
+                    fitCoverAct != mismatchInspector.actions.end() &&
+                    bgWhiteAct != mismatchInspector.actions.end() &&
+                    static_cast<bool>(IsWindowVisible(transformFitContainButton_)) == fitContainAct->visible &&
+                    static_cast<bool>(IsWindowVisible(transformFitCoverButton_)) == fitCoverAct->visible &&
+                    static_cast<bool>(IsWindowVisible(transformExpandBgWhiteButton_)) == bgWhiteAct->visible;
+                check(expandedOnMismatch,
+                    L"FixedSize unlocks and reveals fit/background controls immediately when target ratio differs");
+
+                SendMessageW(hwnd_, WM_TIMER, kEditorTransformInstantApplyTimerId, 0);
+                waitRestoreIdleForEditTest(10000u);
+                wchar_t focusedDraftBuf[32]{};
+                GetWindowTextW(transformResizeHeightEdit_, focusedDraftBuf, static_cast<int>(std::size(focusedDraftBuf)));
+                check(CurrentEditSessionState().crop.HasResize() &&
+                    CurrentEditSessionState().crop.resizeWidthPx == mismatchW &&
+                    CurrentEditSessionState().crop.resizeHeightPx == mismatchH &&
+                    GetFocus() == transformResizeHeightEdit_ &&
+                    std::wstring(focusedDraftBuf) == mismatchDraft,
+                    L"FixedSize instant apply commits via debounce timer without clobbering focused edit text");
+
+                const UINT exactHalfW = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanW * 0.5f)));
+                const UINT exactHalfH = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanH * 0.5f)));
+                SetWindowTextW(transformResizeWidthEdit_, std::to_wstring(exactHalfW).c_str());
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeWidth, EN_CHANGE),
+                    reinterpret_cast<LPARAM>(transformResizeWidthEdit_));
+                SetWindowTextW(transformResizeHeightEdit_, std::to_wstring(exactHalfH).c_str());
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeHeight, EN_CHANGE),
+                    reinterpret_cast<LPARAM>(transformResizeHeightEdit_));
+                const auto matchedInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto findMatchedAction = [&](fasticc::EditorInspectorActionId actionId) {
+                    return std::find_if(matchedInspector.actions.begin(), matchedInspector.actions.end(),
+                        [actionId](const auto& item) { return item.id == actionId; });
+                };
+                const bool collapsedOnManualMatch = !editorTransformResizeLocked_ &&
+                    !CurrentTransformResizeNeedsFitChoice() &&
+                    !editorTransformLastLayoutNeedsFitChoice_ &&
+                    findMatchedAction(fasticc::EditorInspectorActionId::TransformFitContain) == matchedInspector.actions.end() &&
+                    findMatchedAction(fasticc::EditorInspectorActionId::TransformExpandBgWhite) == matchedInspector.actions.end() &&
+                    !IsWindowVisible(transformFitContainButton_) &&
+                    !IsWindowVisible(transformExpandBgWhiteButton_);
+                check(collapsedOnManualMatch,
+                    L"FixedSize hides fit/background controls even while unlocked when manually typed dimensions match source ratio");
+                SendMessageW(hwnd_, WM_TIMER, kEditorTransformInstantApplyTimerId, 0);
+                waitRestoreIdleForEditTest(10000u);
+                check(CurrentEditSessionState().crop.HasResize() &&
+                    CurrentEditSessionState().crop.resizeWidthPx == exactHalfW &&
+                    CurrentEditSessionState().crop.resizeHeightPx == exactHalfH,
+                    L"FixedSize instant apply commits manually typed exact-ratio dimensions");
+
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+                waitRestoreIdleForEditTest(10000u);
+                SetCursor(arrowCursor);
+                HandleMouseMove(bgX, bgY, 0);
+                check(!CropOverlayInteractive() && GetCursor() == arrowCursor &&
+                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_)),
+                    L"ExpandMargins canvas hover preserves IDC_ARROW and hides Apply button");
+
+                SetFocus(hwnd_);
+                ResetEditorCanvasTransformState();
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::Crop);
+                waitRestoreIdleForEditTest(10000u);
             }
             editorHistoryVisible_ = true;
         }
@@ -9005,6 +9139,174 @@
             if (currentIndex_ >= files_.size()) currentIndex_ = 0u;
             LoadCurrent();
             waitFor(isReady, 15000u);
+        }
+        {
+            // Production regression: Save Copy multi-format encoding (JPEG/PNG/GIF/TIFF/BMP),
+            // non-alpha default-to-JPG setting, Edit Mode default format, and CMYK preservation
+            // on overwrite + CMYK/RGB choice on copy.
+            const std::filesystem::path fmtRoot =
+                std::filesystem::path(CurrentSourcePath()).parent_path() /
+                (L"save_copy_fmt_check_" + CreateUniqueTempToken());
+            std::error_code dirErr;
+            std::filesystem::create_directories(fmtRoot, dirErr);
+            const bool dirReady = !dirErr && std::filesystem::exists(fmtRoot, dirErr);
+            check(dirReady, L"save copy format/CMYK test creates isolated scratch directory");
+            if (dirReady) {
+                auto makeSample = [](bool withAlpha, BYTE r, BYTE g, BYTE b) {
+                    auto img = std::make_shared<DecodedImage>();
+                    img->width = 32u;
+                    img->height = 24u;
+                    img->sourceWidth = 32u;
+                    img->sourceHeight = 24u;
+                    img->srgbPixels.resize(32u * 24u * 4u, 255u);
+                    for (UINT y = 0u; y < 24u; ++y) {
+                        for (UINT x = 0u; x < 32u; ++x) {
+                            const std::size_t off = (static_cast<std::size_t>(y) * 32u + x) * 4u;
+                            const bool transparent = withAlpha && x < 10u && y < 10u;
+                            const BYTE a = transparent ? 0u : 255u;
+                            img->srgbPixels[off + 0u] = transparent ? 0u : b;
+                            img->srgbPixels[off + 1u] = transparent ? 0u : g;
+                            img->srgbPixels[off + 2u] = transparent ? 0u : r;
+                            img->srgbPixels[off + 3u] = a;
+                        }
+                    }
+                    return img;
+                };
+                const auto opaqueImg = makeSample(false, 200u, 90u, 45u);
+                const auto alphaImg = makeSample(true, 40u, 170u, 210u);
+
+                // 1) All 5 mainstream formats encode and verify cleanly (both opaque & alpha inputs).
+                for (const auto& info : fasticc::kSaveCopyFormats) {
+                    GUID container{};
+                    const bool mapped = ResolveSaveFormatContainer(info.format, container);
+                    const std::wstring outOpaque = (fmtRoot / (std::wstring(L"opaque") + info.extension)).wstring();
+                    const std::wstring outAlpha = (fmtRoot / (std::wstring(L"alpha") + info.extension)).wstring();
+                    std::wstring err1, err2;
+                    const bool ok1 = mapped && SaveImageToChosenPath(*opaqueImg, outOpaque, container, {}, &err1, wicFactory_);
+                    const bool ok2 = mapped && SaveImageToChosenPath(*alphaImg, outAlpha, container, {}, &err2, wicFactory_);
+                    check(ok1 && ok2, L"production SaveImageToChosenPath encodes and verifies JPEG/PNG/GIF/TIFF/BMP");
+                }
+
+                // 2) CMYK overwrite preserves CMYK + ICC; CMYK copy supports both CMYK (JPEG/TIFF) and RGB (JPEG/PNG/GIF).
+                if (const auto* defaultCmyk = SafeDefaultCmykProfile()) {
+                    BatchNativeColorInput cmykSourceNative{};
+                    const HRESULT toCmykHr = ConvertRenderedSrgbToNativeColorInput(
+                        wicFactory_, *opaqueImg, BatchNativeColorModel::Cmyk, *defaultCmyk, {}, cmykSourceNative);
+                    const std::wstring cmykJpg = (fmtRoot / L"print_cmyk.jpg").wstring();
+                    FileIdentityRecord cmykId{};
+                    const HRESULT writeCmykHr = SUCCEEDED(toCmykHr)
+                        ? EncodeImageToFile(cmykJpg, GUID_ContainerFormatJpeg, *opaqueImg, 95, {},
+                            wicFactory_, false, 0u, &cmykId, &cmykSourceNative)
+                        : toCmykHr;
+                    BatchNativeColorModel probedModel = BatchNativeColorModel::Unsupported;
+                    std::vector<BYTE> probedIcc;
+                    const bool probed = SUCCEEDED(writeCmykHr) &&
+                        ReadSourceColorProfileForSave(wicFactory_, cmykJpg, probedModel, probedIcc);
+                    check(probed && probedModel == BatchNativeColorModel::Cmyk && !probedIcc.empty(),
+                        L"CMYK fixture encodes and probes back as CMYK with ICC profile");
+
+                    if (probed) {
+                        auto editedOpaque = makeSample(false, 80u, 160u, 220u);
+                        editedOpaque->sourceCmyk = true;
+                        const FileIdentityRecord beforeOverwrite = QueryFileIdentity(cmykJpg);
+                        std::wstring overwriteErr;
+                        FileIdentityRecord afterOverwrite{};
+                        const bool overwritten = SaveImageOverPath(
+                            *editedOpaque, cmykJpg, false, &overwriteErr, wicFactory_,
+                            &settings_, {}, &beforeOverwrite, {}, &afterOverwrite);
+                        BatchNativeColorModel afterModel = BatchNativeColorModel::Unsupported;
+                        std::vector<BYTE> afterIcc;
+                        const bool afterProbed = overwritten &&
+                            ReadSourceColorProfileForSave(wicFactory_, cmykJpg, afterModel, afterIcc);
+                        check(afterProbed && afterModel == BatchNativeColorModel::Cmyk && afterIcc == probedIcc,
+                            L"SaveImageOverPath preserves CMYK color space and embedded CMYK ICC profile on overwrite");
+
+                        // Save Copy as CMYK TIFF preserves CMYK + ICC.
+                        BatchNativeColorInput cmykCopyNative{};
+                        const HRESULT copyCmykHr = ConvertRenderedSrgbToNativeColorInput(
+                            wicFactory_, *editedOpaque, BatchNativeColorModel::Cmyk, afterIcc, {}, cmykCopyNative);
+                        const std::wstring cmykTiffCopy = (fmtRoot / L"print_cmyk_copy.tiff").wstring();
+                        std::wstring tiffErr;
+                        const bool savedCmykTiff = SUCCEEDED(copyCmykHr) && SaveImageToChosenPath(
+                            *editedOpaque, cmykTiffCopy, GUID_ContainerFormatTiff, cmykJpg, &tiffErr,
+                            wicFactory_, &settings_, {}, nullptr, 95, false, 0u, {}, nullptr, &cmykCopyNative);
+                        BatchNativeColorModel tiffModel = BatchNativeColorModel::Unsupported;
+                        std::vector<BYTE> tiffIcc;
+                        check(savedCmykTiff &&
+                            ReadSourceColorProfileForSave(wicFactory_, cmykTiffCopy, tiffModel, tiffIcc) &&
+                            tiffModel == BatchNativeColorModel::Cmyk && tiffIcc == afterIcc,
+                            L"Save Copy with CMYK color space writes verified CMYK TIFF with ICC profile");
+
+                        // Save Copy as RGB JPEG from CMYK source writes normalized sRGB without CMYK ICC leak.
+                        const std::wstring rgbJpgCopy = (fmtRoot / L"print_rgb_copy.jpg").wstring();
+                        std::wstring rgbErr;
+                        const bool savedRgbJpg = SaveImageToChosenPath(
+                            *editedOpaque, rgbJpgCopy, GUID_ContainerFormatJpeg, cmykJpg, &rgbErr,
+                            wicFactory_, &settings_, {}, nullptr, 92, false, 0u, {}, nullptr, nullptr);
+                        BatchNativeColorModel rgbModel = BatchNativeColorModel::Unsupported;
+                        std::vector<BYTE> rgbIcc;
+                        check(savedRgbJpg &&
+                            ReadSourceColorProfileForSave(wicFactory_, rgbJpgCopy, rgbModel, rgbIcc) &&
+                            rgbModel == BatchNativeColorModel::Rgb &&
+                            (rgbIcc.empty() || BatchColorModelForIcc(rgbIcc) == BatchNativeColorModel::Rgb),
+                            L"Save Copy with RGB color space from CMYK source outputs verified RGB without CMYK ICC");
+                    }
+                }
+
+                // 3) PromptSaveCopyOptions honors saveOpaqueAsJpeg and persists setAsEditDefaultFormat.
+                const bool savedOpaqueJpegPref = settings_.saveOpaqueAsJpeg;
+                const int savedEditDefaultFmt = settings_.editDefaultSaveFormat;
+                const auto savedPromptHook = controlledSaveCopyOptionsPrompt_;
+                settings_.saveOpaqueAsJpeg = false;
+                settings_.editDefaultSaveFormat = fasticc::kEditDefaultSaveFormatAuto;
+                const std::wstring opaquePngPath = (fmtRoot / L"opaque.png").wstring();
+                fasticc::SaveCopyDialogInput observedInput{};
+                controlledSaveCopyOptionsPrompt_ = [&](const fasticc::SaveCopyDialogInput& in,
+                                                       fasticc::SaveCopyDialogResult& out) {
+                    observedInput = in;
+                    out.accepted = true;
+                    out.format = fasticc::SaveFormat::Tiff;
+                    out.colorSpace = fasticc::SaveCopyColorSpace::Rgb;
+                    out.jpegQuality = 88;
+                    out.setAsEditDefaultFormat = true;
+                    out.customBaseName = L"custom_copy_name";
+                    return true;
+                };
+                fasticc::SaveCopyOptions chosen{};
+                const bool prompted = PromptSaveCopyOptions(opaquePngPath, false, chosen);
+                check(prompted && observedInput.initialFormat == fasticc::SaveFormat::Png &&
+                    chosen.explicitChoice && chosen.format == fasticc::SaveFormat::Tiff &&
+                    chosen.customBaseName == L"custom_copy_name" &&
+                    settings_.editDefaultSaveFormat == fasticc::PreferenceFromSaveFormat(fasticc::SaveFormat::Tiff),
+                    L"PromptSaveCopyOptions honors unchecked saveOpaqueAsJpeg, customBaseName, and updates editDefaultSaveFormat");
+
+                // 4) BuildUniquePathForBaseName preserves source & existing files cleanly.
+                const std::wstring customTarget1 = BuildUniquePathForBaseName(
+                    fmtRoot.wstring(), L"custom_copy_name", L".jpg", opaquePngPath);
+                check(std::filesystem::path(customTarget1).filename().wstring() == L"custom_copy_name.jpg",
+                    L"BuildUniquePathForBaseName uses requested stem when unused");
+                {
+                    std::ofstream occupy(std::filesystem::path(customTarget1), std::ios::binary);
+                    occupy << "x";
+                }
+                const std::wstring customTarget2 = BuildUniquePathForBaseName(
+                    fmtRoot.wstring(), L"custom_copy_name", L".jpg", opaquePngPath);
+                check(std::filesystem::path(customTarget2).filename().wstring() == L"custom_copy_name_2.jpg",
+                    L"BuildUniquePathForBaseName appends _2 when destination already exists");
+                {
+                    std::ofstream occupySrc(std::filesystem::path(opaquePngPath), std::ios::binary);
+                    occupySrc << "src";
+                }
+                const std::wstring protectedTarget = BuildUniquePathForBaseName(
+                    fmtRoot.wstring(), L"opaque", L".png", opaquePngPath);
+                check(!SamePath(protectedTarget, opaquePngPath) &&
+                    std::filesystem::path(protectedTarget).filename().wstring() == L"opaque_2.png",
+                    L"BuildUniquePathForBaseName never collides with protected source path");
+                controlledSaveCopyOptionsPrompt_ = savedPromptHook;
+                settings_.saveOpaqueAsJpeg = savedOpaqueJpegPref;
+                settings_.editDefaultSaveFormat = savedEditDefaultFmt;
+                std::filesystem::remove_all(fmtRoot, dirErr);
+            }
         }
         fasticc::AppendDiagnosticLog(L"SESSION_ROTATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

@@ -62,6 +62,24 @@ void DrawEditorInspectorCards(
                 D2D1::Point2F(card.divider.right, card.divider.top), divider.Get(), 1.0f);
         }
     }
+    if (!layout.fieldLabels.empty()) {
+        const auto labelBrush = brush(D2D1::ColorF(71.0f / 255.0f, 85.0f / 255.0f, 105.0f / 255.0f));
+        if (labelBrush) {
+            const auto prevAlignment = hintFormat.GetTextAlignment();
+            const auto prevParagraph = hintFormat.GetParagraphAlignment();
+            hintFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            hintFormat.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            for (const auto& label : layout.fieldLabels) {
+                if (!label.visible || !label.text || !*label.text) continue;
+                const auto labelRect = rect(label.bounds);
+                if (labelRect.bottom <= clip.top || labelRect.top >= clip.bottom) continue;
+                target.DrawTextW(label.text, static_cast<UINT32>(std::wcslen(label.text)),
+                    &hintFormat, labelRect, labelBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+            hintFormat.SetTextAlignment(prevAlignment);
+            hintFormat.SetParagraphAlignment(prevParagraph);
+        }
+    }
     target.PopAxisAlignedClip();
 }
 

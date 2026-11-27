@@ -55,6 +55,12 @@
 #include "context_popup_layout.h"
 #include "toolbar_layout.h"
 #include "ui/editor_inspector_paint.h"
+#include "ui/hsl_color_picker_popup.h"
+#include "ui/popup_toggle_guard.h"
+#include "ui/model_optimize_panel.h"
+#include "ui/numeric_scrub_edit.h"
+#include "ui/save_copy_dialog.h"
+#include <qiewer_preview/optimize/model_exporter.h>
 #include "editor_shell_theme.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
@@ -321,8 +327,9 @@ constexpr UINT kFullResolutionStableCommitMs = 400u;
 constexpr UINT kEmbeddedThumbnailFitStableCommitMs = 170u;
 constexpr UINT kWheelInteractionLeewayMs = 400u;
 constexpr UINT kJpegWheelStableCommitMs = 200u;
-constexpr UINT_PTR kEditorParameterClickTimerId = 138;
 constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
+constexpr UINT_PTR kEditorTransformInstantApplyTimerId = 144;
+constexpr UINT kEditorTransformInstantApplyMs = 250u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
@@ -404,7 +411,8 @@ constexpr UINT kButtonChromaLocal = 1021;
 constexpr UINT kButtonChromaToleranceScrub = 1022;
 constexpr UINT kEditChromaTolerance = 1023;
 constexpr UINT kButtonChromaSwatch = 1024;
-constexpr UINT kButtonChromaBackground = 1025;
+constexpr UINT kButtonChromaBackgroundTransparent = 1025;
+constexpr UINT kButtonChromaBackgroundColor = 1033;
 constexpr UINT kButtonChromaConnectivityScrub = 1026;
 constexpr UINT kEditChromaConnectivity = 1027;
 constexpr UINT kButtonThumbnailList = 1028;
@@ -448,6 +456,7 @@ constexpr UINT kButtonPreviewPlane = 1083;
 constexpr UINT kButtonPreviewCube = 1084;
 constexpr UINT kButtonPreviewCylinder = 1085;
 constexpr UINT kButtonPreviewPbrControls = 1086;
+constexpr UINT kButtonPreviewOptimize = 1087;
 constexpr UINT kContextPbrUseCurrentAsBaseColor = 1300;
 constexpr UINT kPbrMenuPreset = 1301;
 constexpr UINT kPbrMenuSeamless = 1302;
@@ -618,6 +627,42 @@ constexpr UINT kEditorEffectsGrain = 1965;
 constexpr UINT kEditorEffectsGrainSize = 1966;
 constexpr UINT kEditorCropFlipHorizontal = 1967;
 constexpr UINT kEditorCropFlipVertical = 1968;
+constexpr UINT kEditorDefaultCopyFormatBase = 1970;
+constexpr UINT kButtonCropAspectA4 = 2000;
+constexpr UINT kButtonTransformUnit = 2001;
+constexpr UINT kEditTransformDpi = 2002;
+constexpr UINT kButtonTransformPreset = 2005;
+constexpr UINT kButtonTransformSwapOrientation = 2006;
+constexpr UINT kEditTransformResizeWidth = 2007;
+constexpr UINT kButtonTransformResizeLock = 2008;
+constexpr UINT kEditTransformResizeHeight = 2009;
+constexpr UINT kEditTransformExpandWidth = 2010;
+constexpr UINT kEditTransformExpandHeight = 2011;
+constexpr UINT kEditTransformExpandTop = 2012;
+constexpr UINT kEditTransformExpandBottom = 2013;
+constexpr UINT kEditTransformExpandLeft = 2014;
+constexpr UINT kEditTransformExpandRight = 2015;
+constexpr UINT kButtonTransformExpandBgTransparent = 2016;
+constexpr UINT kButtonTransformExpandBgColor = 2017;
+constexpr UINT kButtonTransformReset = 2018;
+constexpr UINT kButtonTransformApply = 2019;
+constexpr UINT kMenuTransformUnitPx = 2020;
+constexpr UINT kMenuTransformUnitCm = 2021;
+constexpr UINT kMenuTransformUnitMm = 2022;
+constexpr UINT kMenuTransformPresetA4 = 2023;
+constexpr UINT kMenuTransformPreset1080P = 2024;
+constexpr UINT kMenuTransformPreset2K = 2025;
+constexpr UINT kMenuTransformPreset4K = 2026;
+constexpr UINT kMenuTransformPresetSquare1080 = 2027;
+constexpr UINT kButtonTransformTabCrop = 2028;
+constexpr UINT kButtonTransformTabFixedSize = 2029;
+constexpr UINT kButtonTransformTabExpand = 2030;
+constexpr UINT kButtonTransformFitContain = 2031;
+constexpr UINT kButtonTransformFitCover = 2032;
+constexpr UINT kButtonTransformExpandBgWhite = 2033;
+constexpr UINT kMenuTransformPreset1080PVertical = 2034;
+constexpr UINT kMenuTransformPreset2KVertical = 2035;
+constexpr UINT kMenuTransformPreset4KVertical = 2036;
 constexpr UINT kPdfPreviousPage = 1220;
 constexpr UINT kPdfNextPage = 1222;
 constexpr UINT kPdfZoomOut = 1223;
@@ -1573,14 +1618,6 @@ enum class ChromaCombineMode {
     Subtract
 };
 
-enum class ChromaBackgroundMode {
-    Transparent,
-    Black,
-    White,
-    Green,
-    Red
-};
-
 using fasticc::EditorParameterKind;
 
 
@@ -1757,13 +1794,32 @@ enum class CropAspectPreset {
     SixteenNine,
     ThreeFour,
     TwoThree,
-    NineSixteen
+    NineSixteen,
+    A4
 };
 
 struct CropAspectLockedCurrentRatio { double ratio = 0.0; };
 using CropAspectSelection = std::variant<
     CropAspectPreset,
     CropAspectLockedCurrentRatio>;
+
+enum class TransformSizeUnit : unsigned char {
+    Pixels = 0,
+    Centimeters = 1,
+    Millimeters = 2
+};
+
+enum class TransformPresetKind : unsigned char {
+    Custom = 0,
+    A4 = 1,
+    P1080 = 2,
+    QHD2K = 3,
+    UHD4K = 4,
+    Square1080 = 5,
+    P1080Vertical = 6,
+    QHD2KVertical = 7,
+    UHD4KVertical = 8
+};
 
 constexpr std::size_t CompareRoleIndex(CompareRole role) noexcept {
     return static_cast<std::size_t>(role);
@@ -8371,6 +8427,29 @@ std::wstring BuildUniqueEditedPath(
         (sourcePath.stem().wstring() + suffix + L"_" + CreateUniqueTempToken() + extension)).wstring();
 }
 
+std::wstring BuildUniquePathForBaseName(
+    const std::wstring& folder,
+    const std::wstring& baseName,
+    const wchar_t* extension,
+    const std::wstring& protectedSourcePath = {}) {
+    const auto isOccupiedOrProtected = [&](const std::filesystem::path& path) {
+        if (!protectedSourcePath.empty() && SamePath(path.wstring(), protectedSourcePath)) {
+            return true;
+        }
+        std::error_code ec;
+        return std::filesystem::exists(path, ec);
+    };
+    std::filesystem::path candidate = std::filesystem::path(folder) / (baseName + extension);
+    if (!isOccupiedOrProtected(candidate)) return candidate.wstring();
+    for (unsigned index = 2; index < 100000; ++index) {
+        candidate = std::filesystem::path(folder) /
+            (baseName + L"_" + std::to_wstring(index) + extension);
+        if (!isOccupiedOrProtected(candidate)) return candidate.wstring();
+    }
+    return (std::filesystem::path(folder) /
+        (baseName + L"_" + CreateUniqueTempToken() + extension)).wstring();
+}
+
 namespace {
 
 bool EnvD2dPipelineRequestsLegacy() noexcept {
@@ -8682,6 +8761,7 @@ public:
         // otherwise a blocked running task can leave an invisible zombie process
         // during static destruction after the Viewer has declared shutdown complete.
         fasticc::GlobalThreadPool().Shutdown(true);
+        modelOptimizePanel_.Destroy();
         // PreviewCore owns D3D resources; join its Qiewer-owned worker before
         // releasing the parent rendering/COM lifetime.
         advancedPreviewHost_.Shutdown();
@@ -8705,7 +8785,7 @@ public:
         ResetBrowseWheelZoomGroup();
         StopSmoothZoomTicker();
         KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-        CancelPendingEditorParameterClick();
+        CancelTransformInstantApply();
         KillTimer(hwnd_, kEditorParameterPreviewTimerId);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         KillTimer(hwnd_, kBrowseSettleTimerId);
@@ -8737,17 +8817,25 @@ public:
         }
         for (HWND control : {openButton_, thumbnailListButton_, saveButton_, autoOptimizeButton_,
              sequenceButton_, advancedPreviewButton_, previewExitButton_, previewOpenButton_,
-             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_,
+             previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_,
              previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
              sequencePlayButton_, sequenceLoopButton_, settingsButton_, chromaExitButton_,
              chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_, chromaParametersButton_,
              chromaToleranceScrubButton_, chromaToleranceEdit_, chromaConnectivityScrubButton_,
-             chromaConnectivityEdit_, chromaSwatchButton_, chromaBackgroundButton_, operationsButton_,
+             chromaConnectivityEdit_, chromaSwatchButton_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_, operationsButton_,
              compareExitButton_, compareSyncButton_, compareFollowButton_,
              compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
              compareLayoutFourGridButton_,
              compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
              cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
+             transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
+             transformUnitButton_, transformDpiEdit_, transformPresetButton_, transformSwapOrientationButton_,
+             transformResizeWidthEdit_, transformResizeLockButton_, transformResizeHeightEdit_,
+             transformFitContainButton_, transformFitCoverButton_,
+             transformExpandWidthEdit_, transformExpandHeightEdit_,
+             transformExpandTopEdit_, transformExpandBottomEdit_, transformExpandLeftEdit_, transformExpandRightEdit_,
+             transformExpandBgTransparentButton_, transformExpandBgWhiteButton_, transformExpandBgColorButton_,
+             transformResetButton_, transformApplyButton_,
              cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_, cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_, cropAspectTwoThreeButton_, cropAspectNineSixteenButton_,
              splitLongButton_, splitWideButton_, splitGridButton_, splitUndoButton_, splitRedetectButton_, splitCancelButton_, splitConfirmButton_,
              splitRowsEdit_, splitColsEdit_, splitMultiplyLabel_, splitModeLabel_,
@@ -9403,6 +9491,20 @@ private:
                 }
                 if (contextPopupOperationMode_) HideOperationReasonTooltip();
                 return 0;
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONDBLCLK: {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (!PtInRect(&client, point)) {
+                    HWND ownerButton = contextPopupOwnerButton_;
+                    CloseContextPopup();
+                    if (ownerButton) {
+                        fasticc::PopupButtonToggleGuard::ConsumeQueuedTriggerClick(ownerButton);
+                    }
+                }
+                return 0;
+            }
             case WM_LBUTTONUP: {
                 const int index = ContextPopupItemAtPoint(
                     GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -9472,6 +9574,7 @@ private:
                 if (contextPopupWindow_ == hwnd) {
                     const bool wasGestureLoopPopup = contextPopupGestureLoopMode_;
                     contextPopupWindow_ = nullptr;
+                    contextPopupOwnerButton_ = nullptr;
                     contextPopupGestureLoopMode_ = false;
                     if (wasGestureLoopPopup) {
                         pendingRightLoopPoints_.clear();
@@ -9678,6 +9781,16 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->originalButtonProc_ : nullptr;
         if (app) {
+            if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP) &&
+                app->popupToggleGuard_.HandleButtonMouseMessage(hwnd, message)) {
+                return 0;
+            }
+            if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) &&
+                app->contextPopupWindow_ && IsWindowVisible(app->contextPopupWindow_) &&
+                app->contextPopupOwnerButton_ == hwnd) {
+                app->CloseContextPopup();
+                return 0;
+            }
             if (hwnd == app->modeHelpButton_ && message == WM_KEYDOWN && wParam == VK_RETURN) {
                 if ((static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) == 0u)
                     SendMessageW(hwnd, BM_CLICK, 0, 0);
@@ -9711,48 +9824,52 @@ private:
             }
             const EditorParameterKind editorParameter = app->EditorParameterForControl(hwnd);
             if (editorParameter != EditorParameterKind::None) {
-                if (message == WM_LBUTTONDOWN) { app->BeginEditorParameterScrub(hwnd, GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_MOUSEMOVE && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->UpdateEditorParameterScrub(GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_LBUTTONUP && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->EndEditorParameterScrub(true, true); return 0; }
-                if (message == WM_CAPTURECHANGED && app->editorParameterScrubKind_ != EditorParameterKind::None) { app->EndEditorParameterScrub(false); return 0; }
-                if (message == WM_LBUTTONDBLCLK) { app->ResetEditorParameterImpl(hwnd, true); return 0; }
-                if (message == WM_MOUSEWHEEL) {
-                    app->lastWheelInteractionTime_ = GetTickCount64();
-                    app->MarkFullResolutionViewInteraction();
-                    app->StepEditorParameter(hwnd, GET_WHEEL_DELTA_WPARAM(wParam));
+                if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+                    if (app->EditorParameterInputAllowed()) {
+                        SetPropW(hwnd, L"QiewerTitleClick", reinterpret_cast<HANDLE>(1));
+                        SetPropW(hwnd, L"QiewerTitleClickX",
+                            reinterpret_cast<HANDLE>(static_cast<INT_PTR>(GET_X_LPARAM(lParam))));
+                        SetPropW(hwnd, L"QiewerTitleClickY",
+                            reinterpret_cast<HANDLE>(static_cast<INT_PTR>(GET_Y_LPARAM(lParam))));
+                        SetCapture(hwnd);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
                     return 0;
+                }
+                if (message == WM_LBUTTONUP && GetPropW(hwnd, L"QiewerTitleClick") != nullptr) {
+                    const int pressX = static_cast<int>(reinterpret_cast<INT_PTR>(
+                        GetPropW(hwnd, L"QiewerTitleClickX")));
+                    const int pressY = static_cast<int>(reinterpret_cast<INT_PTR>(
+                        GetPropW(hwnd, L"QiewerTitleClickY")));
+                    RemovePropW(hwnd, L"QiewerTitleClick");
+                    RemovePropW(hwnd, L"QiewerTitleClickX");
+                    RemovePropW(hwnd, L"QiewerTitleClickY");
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    RECT rc{};
+                    GetClientRect(hwnd, &rc);
+                    const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    const int dragTolerance = std::max(4, app->Ui(6));
+                    if (PtInRect(&rc, pt) &&
+                        std::abs(pt.x - pressX) <= dragTolerance &&
+                        std::abs(pt.y - pressY) <= dragTolerance &&
+                        app->EditorParameterInputAllowed() && IsWindowVisible(hwnd)) {
+                        app->ToggleEditorParameterExpanded(editorParameter);
+                    }
+                    return 0;
+                }
+                if ((message == WM_CAPTURECHANGED || message == WM_NCDESTROY) &&
+                    GetPropW(hwnd, L"QiewerTitleClick") != nullptr) {
+                    RemovePropW(hwnd, L"QiewerTitleClick");
+                    RemovePropW(hwnd, L"QiewerTitleClickX");
+                    RemovePropW(hwnd, L"QiewerTitleClickY");
+                }
+                if (message == WM_MOUSEWHEEL && app->hwnd_) {
+                    return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
             }
-            if (hwnd == app->chromaToleranceScrubButton_) {
-                if (message == WM_LBUTTONDOWN) { app->BeginChromaToleranceScrub(GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_MOUSEMOVE && app->chromaToleranceScrubbing_) { app->UpdateChromaToleranceScrub(GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_LBUTTONUP && app->chromaToleranceScrubbing_) { app->EndChromaToleranceScrub(); return 0; }
-                if (message == WM_CAPTURECHANGED && app->chromaToleranceScrubbing_) app->EndChromaToleranceScrub(false);
-                if (message == WM_LBUTTONDBLCLK && app->IsChromaMode() && !app->chromaBusy_) {
-                    app->SetChromaToleranceValue(30);
-                    return 0;
-                }
-                if (message == WM_MOUSEWHEEL && app->IsChromaMode() && !app->chromaBusy_) {
-                    const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    app->SetChromaToleranceValue(app->chromaTolerance_ + (delta > 0 ? 2 : -2));
-                    return 0;
-                }
-            }
-            if (hwnd == app->chromaConnectivityScrubButton_) {
-                if (message == WM_LBUTTONDOWN) { app->BeginChromaConnectivityScrub(GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_MOUSEMOVE && app->chromaConnectivityScrubbing_) { app->UpdateChromaConnectivityScrub(GET_X_LPARAM(lParam)); return 0; }
-                if (message == WM_LBUTTONUP && app->chromaConnectivityScrubbing_) { app->EndChromaConnectivityScrub(); return 0; }
-                if (message == WM_CAPTURECHANGED && app->chromaConnectivityScrubbing_) app->EndChromaConnectivityScrub(false);
-                if (message == WM_LBUTTONDBLCLK && app->IsChromaMode() && !app->chromaBusy_ &&
-                    app->chromaToolMode_ == ChromaToolMode::Local) {
-                    app->SetChromaConnectivityValue(50);
-                    return 0;
-                }
-                if (message == WM_MOUSEWHEEL && app->IsChromaMode() && !app->chromaBusy_ &&
-                    app->chromaToolMode_ == ChromaToolMode::Local) {
-                    const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    app->SetChromaConnectivityValue(app->chromaConnectivityStrictness_ + (delta > 0 ? 2 : -2));
-                    return 0;
+            if (hwnd == app->chromaToleranceScrubButton_ || hwnd == app->chromaConnectivityScrubButton_) {
+                if (message == WM_MOUSEWHEEL && app->hwnd_) {
+                    return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
             }
             if (hwnd == app->redactBrushSizeButton_) {
@@ -9760,10 +9877,8 @@ private:
                 if (message == WM_MOUSEMOVE && app->redactBrushSizeScrubbing_) { app->UpdateRedactBrushSizeScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->redactBrushSizeScrubbing_) { app->EndRedactBrushSizeScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->redactBrushSizeScrubbing_) app->EndRedactBrushSizeScrub(false);
-                if (message == WM_MOUSEWHEEL && app->IsRedactMode() && app->redactTool_ == fasticc::RedactToolKind::Brush) {
-                    const short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    app->SetRedactBrushDiameterPercent(app->redactBrushDiameterPercent_ + (delta > 0 ? 1 : -1));
-                    return 0;
+                if (message == WM_MOUSEWHEEL && app->hwnd_ && app->FullEditorVisible()) {
+                    return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
             }
             if (hwnd == app->pdfZoomRatioButton_) {
@@ -9772,6 +9887,9 @@ private:
                 if (message == WM_LBUTTONUP && app->pdfRuntime_.ZoomScrubbing()) { app->EndPdfZoomScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->pdfRuntime_.ZoomScrubbing()) app->EndPdfZoomScrub(false);
                 if (message == WM_LBUTTONDBLCLK) { app->ResetPdfZoomToFit(); return 0; }
+            }
+            if (message == WM_MOUSEWHEEL && app->hwnd_ && app->FullEditorVisible()) {
+                return SendMessageW(app->hwnd_, message, wParam, lParam);
             }
             if (message == WM_MOUSEMOVE) {
                 TRACKMOUSEEVENT tracking{};
@@ -9788,9 +9906,12 @@ private:
             } else if (message == WM_ERASEBKGND) {
                 return 1;
             } else if (message == WM_SETCURSOR && IsWindowEnabled(hwnd)) {
-                SetCursor(LoadCursorW(
-                    nullptr,
-                    (editorParameter != EditorParameterKind::None || hwnd == app->chromaToleranceScrubButton_ || hwnd == app->chromaConnectivityScrubButton_ || hwnd == app->pdfZoomRatioButton_) ? IDC_SIZEWE : IDC_HAND));
+                HCURSOR cursor = LoadCursorW(nullptr,
+                    hwnd == app->pdfZoomRatioButton_
+                        ? IDC_SIZEWE
+                        : ((hwnd == app->chromaToleranceScrubButton_ || hwnd == app->chromaConnectivityScrubButton_)
+                            ? IDC_ARROW : IDC_HAND));
+                SetCursor(cursor);
                 return TRUE;
             }
         }
@@ -9810,9 +9931,10 @@ private:
         const LRESULT result = original
             ? CallWindowProcW(original, hwnd, message, wParam, lParam)
             : DefWindowProcW(hwnd, message, wParam, lParam);
-        if (message == WM_NCDESTROY) {
-            RemovePropW(hwnd, L"QiewerOwner");
-        }
+                if (message == WM_NCDESTROY) {
+                    RemovePropW(hwnd, L"QiewerTitleClick");
+                    RemovePropW(hwnd, L"QiewerOwner");
+                }
         return result;
     }
 
@@ -9894,6 +10016,14 @@ private:
                 if (currentDpi_ == 0) currentDpi_ = 96;
                 RecreateTimelineTextFormat();
                 advancedPreviewHost_.Initialize(hwnd_, instance_, kMessageAdvancedPreviewReady);
+                modelOptimizePanel_.Initialize(hwnd_, instance_, {
+                    [this](const qiewer::preview::optimize::ModelOptimizeOptions& opt) { StartModelOptimize(opt); },
+                    [this]() { CancelModelOptimizeFromUi(); },
+                    [this](bool showOptimized) { SwitchModelOptimizeVariant(showOptimized); },
+                    [this]() { ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe); },
+                    [this]() { BeginModelOptimizeExport(); },
+                    [this](bool) { UpdateToolbarState(); },
+                });
                 advancedPreviewHost_.SetIdentityResolver([this](const std::wstring& path) {
                     return CachedFolderIdentity(path);
                 });
@@ -10628,7 +10758,7 @@ private:
                         return TRUE;
                     }
                 }
-                if (IsCropMode() && LOWORD(lParam) == HTCLIENT) {
+                if (CropOverlayInteractive() && LOWORD(lParam) == HTCLIENT) {
                     POINT point{};
                     GetCursorPos(&point);
                     ScreenToClient(hwnd_, &point);
@@ -10827,6 +10957,7 @@ private:
                         // expensive DXGI ResizeBuffers + re-render until mouse-up.
                         advancedPreviewHost_.Resize(ImageCanvasRect(), false);
                     }
+                    if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
@@ -10837,6 +10968,7 @@ private:
                 // presentation gate wait for the final viewport.
                 DemoteCompareDetailToInteractiveProxiesForGesture();
                 if (wParam == SIZE_MINIMIZED) {
+                    modelOptimizePanel_.Hide();
                     toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
                         toolbarAutoHideProgress_ >= 0.5f;
                     toolbarRestoreActivationPending_ = true;
@@ -10880,6 +11012,7 @@ private:
                 if (advancedPreviewHost_.SurfaceReady()) {
                     advancedPreviewHost_.Resize(ImageCanvasRect(), true);
                 }
+                if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     for (auto& state : compareThumbnailBrowserStates_) state.prefetchPending = true;
                     RefreshUiFeedbackTicker();
@@ -10926,7 +11059,10 @@ private:
                 // The OCR card is a separate top-level surface. Moving it for every
                 // title-bar drag message makes normal window movement visibly hitch.
                 // Keep it attached logically and snap it once the move/size gesture ends.
-                if (!windowMoveSizeActive_) ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
+                if (!windowMoveSizeActive_) {
+                    ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
+                    if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
+                }
                 break;
 
             case WM_DISPLAYCHANGE:
@@ -10986,6 +11122,7 @@ private:
                 if (advancedPreviewHost_.SurfaceReady()) {
                     advancedPreviewHost_.Resize(ImageCanvasRect(), true);
                 }
+                if (modelOptimizePanel_.IsVisible()) modelOptimizePanel_.UpdatePosition();
 
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
                 ResetOverscrollRuntime(false);
@@ -11447,6 +11584,11 @@ private:
                 HDC dc = reinterpret_cast<HDC>(wParam);
                 const HWND control = reinterpret_cast<HWND>(lParam);
                 if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_ ||
+                    control == transformDpiEdit_ || control == transformResizeWidthEdit_ || control == transformResizeHeightEdit_ ||
+                    control == transformExpandWidthEdit_ || control == transformExpandHeightEdit_ ||
+                    control == transformExpandTopEdit_ || control == transformExpandBottomEdit_ ||
+                    control == transformExpandLeftEdit_ || control == transformExpandRightEdit_ ||
+                    ((control == chromaToleranceEdit_ || control == chromaConnectivityEdit_) && FullEditorVisible()) ||
                     IsEditorParameterValueEdit(control)) {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, RGB(255, 255, 255));
@@ -11481,7 +11623,11 @@ private:
                     if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(LTGRAY_BRUSH));
                     return reinterpret_cast<LRESULT>(brush);
                 }
-                if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_) {
+                if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_ ||
+                    control == transformDpiEdit_ || control == transformResizeWidthEdit_ || control == transformResizeHeightEdit_ ||
+                    control == transformExpandWidthEdit_ || control == transformExpandHeightEdit_ ||
+                    control == transformExpandTopEdit_ || control == transformExpandBottomEdit_ ||
+                    control == transformExpandLeftEdit_ || control == transformExpandRightEdit_) {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, RGB(255, 255, 255));
                     SetTextColor(dc, RGB(35, 35, 35));
@@ -11572,10 +11718,6 @@ private:
                     }
                     return 0;
                 }
-                if (wParam == kEditorParameterClickTimerId) {
-                    CommitPendingEditorParameterClick();
-                    return 0;
-                }
                 if (wParam == kEditorCardResetFeedbackTimerId) {
                     KillTimer(hwnd_, kEditorCardResetFeedbackTimerId);
                     if (editorCardResetFeedback_ != fasticc::EditorCardId::None) {
@@ -11593,6 +11735,17 @@ private:
                     } else {
                         KillTimer(hwnd_, kEditorParameterPreviewTimerId);
                         editorParameterPreviewTimerArmed_ = false;
+                    }
+                    return 0;
+                }
+                if (wParam == kEditorTransformInstantApplyTimerId) {
+                    KillTimer(hwnd_, kEditorTransformInstantApplyTimerId);
+                    editorTransformInstantApplyArmed_ = false;
+                    const wchar_t* label = editorTransformPendingApplyLabel_;
+                    editorTransformPendingApplyLabel_ = nullptr;
+                    if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
+                        editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop) {
+                        ApplyEditorCanvasTransform(label, true);
                     }
                     return 0;
                 }
@@ -12480,7 +12633,7 @@ private:
                     return 0;
                 }
                 if (IsChromaMode()) return 0;
-                if (IsCropMode()) {
+                if (CropOverlayInteractive()) {
                     const ULONGLONG nowTick = GetTickCount64();
                     const ULONGLONG doubleClickWindowMs =
                         static_cast<ULONGLONG>(std::max<UINT>(GetDoubleClickTime(), 500u));
@@ -12824,6 +12977,7 @@ private:
             }
 
             case WM_LBUTTONUP: {
+                popupToggleGuard_.Clear();
                 if (advancedPreviewMiddlePan_) return 0;
                 if (modeGuidanceConsumedMainMouseDown_) {
                     modeGuidanceConsumedMainMouseDown_ = false;
@@ -13000,17 +13154,25 @@ private:
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
         for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
-                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_,
+                previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
                 compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
                 cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
+                transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
+                transformUnitButton_, transformDpiEdit_, transformPresetButton_, transformSwapOrientationButton_,
+                transformResizeWidthEdit_, transformResizeLockButton_, transformResizeHeightEdit_,
+                transformFitContainButton_, transformFitCoverButton_,
+                transformExpandWidthEdit_, transformExpandHeightEdit_,
+                transformExpandTopEdit_, transformExpandBottomEdit_, transformExpandLeftEdit_, transformExpandRightEdit_,
+                transformExpandBgTransparentButton_, transformExpandBgWhiteButton_, transformExpandBgColorButton_,
+                transformResetButton_, transformApplyButton_,
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_, cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_, cropAspectTwoThreeButton_, cropAspectNineSixteenButton_, autoOptimizeButton_, sequenceButton_, settingsButton_,
                 frameEdit_, frameTotalLabel_, fpsEdit_, fpsLabel_,
                 chromaExitButton_, chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_,
                 chromaAddButton_, chromaSubtractButton_, chromaParametersButton_, chromaToleranceScrubButton_, chromaToleranceEdit_, chromaConnectivityScrubButton_,
-                chromaConnectivityEdit_, chromaBackgroundButton_, splitLongButton_, splitWideButton_, splitGridButton_, splitUndoButton_, splitRedetectButton_, splitCancelButton_,
+                chromaConnectivityEdit_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_, splitLongButton_, splitWideButton_, splitGridButton_, splitUndoButton_, splitRedetectButton_, splitCancelButton_,
                 splitConfirmButton_, splitRowsEdit_, splitColsEdit_, splitMultiplyLabel_, splitModeLabel_,
                 redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_,
                 editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_,
@@ -13105,37 +13267,119 @@ private:
         AddToolbarTooltip(compressionCancelButton_, L"取消本次压缩并保留原文件");
     }
 
+    static LRESULT CALLBACK EditorTransformEditSubclassProc(HWND control, UINT message,
+        WPARAM wParam, LPARAM lParam, UINT_PTR /*id*/, DWORD_PTR data) {
+        auto* app = reinterpret_cast<ViewerApp*>(data);
+        TrackEditImeComposition(control, message);
+        if (message == WM_GETDLGCODE) return DefSubclassProc(control, message, wParam, lParam) | DLGC_WANTALLKEYS;
+        if (message == WM_KEYDOWN && !EditImeComposing(control)) {
+            if (wParam == VK_UP || wParam == VK_DOWN) {
+                if (app) {
+                    const bool fast = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    const UINT cid = static_cast<UINT>(GetDlgCtrlID(control));
+                    if (app->NudgeTransformEditControl(cid, wParam == VK_UP ? 1 : -1, fast)) {
+                        return 0;
+                    }
+                }
+            }
+            if (wParam == VK_RETURN) {
+                if (app) {
+                    app->CancelTransformInstantApply();
+                    app->FlushTransformEditControl(static_cast<UINT>(GetDlgCtrlID(control)), true);
+                    SetFocus(app->hwnd_);
+                }
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                if (app) {
+                    app->CancelTransformInstantApply();
+                    app->UpdateCropDimensionsDisplay();
+                    app->UpdateEditorTransformControlTexts();
+                    SetFocus(app->hwnd_);
+                }
+                return 0;
+            }
+        }
+        return DefSubclassProc(control, message, wParam, lParam);
+    }
+
+    HWND CreateTransformEditControl(UINT id, int width = 54) {
+        HWND edit = CreateWindowExW(
+            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL,
+            0, 0, Ui(width), Ui(24), hwnd_,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance_, nullptr);
+        if (edit) {
+            SendMessageW(edit, EM_SETLIMITTEXT, 12, 0);
+            fasticc::MakeEditControlVerticallyCentered(edit);
+            fasticc::EnableCenteredEditRoundedBorder(edit);
+            SetWindowSubclass(edit, EditorTransformEditSubclassProc, static_cast<UINT_PTR>(id),
+                reinterpret_cast<DWORD_PTR>(this));
+            AttachTransformNumericScrub(edit, id);
+        }
+        return edit;
+    }
+
     void EnsureCustomCropControls() {
         if (customCropConfirmButton_) return;
         customCropConfirmButton_ = CreateOwnerButton(L"确认裁剪", kButtonCustomCropConfirm, 78);
         customCropCancelButton_ = CreateOwnerButton(L"取消", kButtonCustomCropCancel, 56);
         cropAspectButton_ = CreateOwnerButton(L"自由", kButtonCropAspectMenu, 88);
-        cropPixelWidthEdit_ = CreateWindowExW(
-            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL | ES_NUMBER,
-            0, 0, Ui(54), Ui(24), hwnd_,
-            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCropWidth)), instance_, nullptr);
+        cropPixelWidthEdit_ = CreateTransformEditControl(kEditCropWidth, 54);
         cropAspectLockButton_ = CreateOwnerButton(L"", kButtonCropAspectLock, 28);
-        cropPixelHeightEdit_ = CreateWindowExW(
-            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL | ES_NUMBER,
-            0, 0, Ui(54), Ui(24), hwnd_,
-            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditCropHeight)), instance_, nullptr);
-        if (cropPixelWidthEdit_) {
-            SendMessageW(cropPixelWidthEdit_, EM_SETLIMITTEXT, 6, 0);
-            fasticc::MakeEditControlVerticallyCentered(cropPixelWidthEdit_);
-            fasticc::EnableCenteredEditRoundedBorder(cropPixelWidthEdit_);
-        }
-        if (cropPixelHeightEdit_) {
-            SendMessageW(cropPixelHeightEdit_, EM_SETLIMITTEXT, 6, 0);
-            fasticc::MakeEditControlVerticallyCentered(cropPixelHeightEdit_);
-            fasticc::EnableCenteredEditRoundedBorder(cropPixelHeightEdit_);
-        }
+        cropPixelHeightEdit_ = CreateTransformEditControl(kEditCropHeight, 54);
+        transformTabCropButton_ = CreateOwnerButton(L"裁剪", kButtonTransformTabCrop, 72);
+        transformTabFixedSizeButton_ = CreateOwnerButton(L"指定尺寸", kButtonTransformTabFixedSize, 82);
+        transformTabExpandButton_ = CreateOwnerButton(L"扩展边距", kButtonTransformTabExpand, 82);
+        transformUnitButton_ = CreateOwnerButton(L"像素 (px)", kButtonTransformUnit, 110);
+        transformDpiEdit_ = CreateTransformEditControl(kEditTransformDpi, 58);
+        transformPresetButton_ = CreateOwnerButton(L"预设: 自定义", kButtonTransformPreset, 120);
+        transformSwapOrientationButton_ = CreateOwnerButton(L"", kButtonTransformSwapOrientation, 30);
+        transformResizeWidthEdit_ = CreateTransformEditControl(kEditTransformResizeWidth, 64);
+        transformResizeLockButton_ = CreateOwnerButton(L"", kButtonTransformResizeLock, 28);
+        transformResizeHeightEdit_ = CreateTransformEditControl(kEditTransformResizeHeight, 64);
+        transformFitContainButton_ = CreateOwnerButton(L"完整保留", kButtonTransformFitContain, 86);
+        transformFitCoverButton_ = CreateOwnerButton(L"裁切铺满", kButtonTransformFitCover, 86);
+        transformExpandWidthEdit_ = CreateTransformEditControl(kEditTransformExpandWidth, 84);
+        transformExpandHeightEdit_ = CreateTransformEditControl(kEditTransformExpandHeight, 84);
+        transformExpandTopEdit_ = CreateTransformEditControl(kEditTransformExpandTop, 84);
+        transformExpandBottomEdit_ = CreateTransformEditControl(kEditTransformExpandBottom, 84);
+        transformExpandLeftEdit_ = CreateTransformEditControl(kEditTransformExpandLeft, 84);
+        transformExpandRightEdit_ = CreateTransformEditControl(kEditTransformExpandRight, 84);
+        transformExpandBgTransparentButton_ = CreateOwnerButton(L"透明", kButtonTransformExpandBgTransparent, 68);
+        transformExpandBgWhiteButton_ = CreateOwnerButton(L"白色", kButtonTransformExpandBgWhite, 68);
+        transformExpandBgColorButton_ = CreateOwnerButton(L"颜色", kButtonTransformExpandBgColor, 68);
+        transformResetButton_ = CreateOwnerButton(L"重置尺寸", kButtonTransformReset, 78);
+        transformApplyButton_ = CreateOwnerButton(L"应用", kButtonTransformApply, 78);
         ApplyToolbarFonts();
         AddToolbarTooltip(customCropConfirmButton_, L"确认当前裁剪范围（Enter）");
         AddToolbarTooltip(customCropCancelButton_, L"取消裁剪并返回浏览（Esc）");
         AddToolbarTooltip(cropAspectButton_, L"裁剪比例；点击展开比例菜单");
-        AddToolbarTooltip(cropPixelWidthEdit_, L"裁剪宽度（像素）");
+        AddToolbarTooltip(cropPixelWidthEdit_, L"裁剪宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
         AddToolbarTooltip(cropAspectLockButton_, L"锁定宽高比（开启）：修改宽或高将按比例同步");
-        AddToolbarTooltip(cropPixelHeightEdit_, L"裁剪高度（像素）");
+        AddToolbarTooltip(cropPixelHeightEdit_, L"裁剪高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformTabCropButton_, L"局部裁剪、比例调整与翻转");
+        AddToolbarTooltip(transformTabFixedSizeButton_, L"按 A4、1080P、2K、4K 等指定目标尺寸重定画面（支持完整留白或裁切铺满）");
+        AddToolbarTooltip(transformTabExpandButton_, L"在当前画面基础上向四周扩展画布边距并填充背景（支持 ↑/↓ 微调）");
+        AddToolbarTooltip(transformUnitButton_, L"切换面板统一显示与输入单位（像素 / 厘米 / 毫米）");
+        AddToolbarTooltip(transformDpiEdit_, L"图像分辨率 DPI（默认 72，A4 预设 300）：单击输入，左右拖动调值，双击重置");
+        AddToolbarTooltip(transformPresetButton_, L"选择 A4（300 DPI）或常用屏幕目标尺寸预设");
+        AddToolbarTooltip(transformSwapOrientationButton_, L"交换目标宽高（横竖对调）");
+        AddToolbarTooltip(transformResizeWidthEdit_, L"目标宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformResizeLockButton_, L"锁定原图比例；解锁后可设为任意目标宽高并选择保留或裁切");
+        AddToolbarTooltip(transformResizeHeightEdit_, L"目标高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformFitContainButton_, L"完整保留：等比缩放到目标框内不裁任何内容，多出区域填充背景");
+        AddToolbarTooltip(transformFitCoverButton_, L"裁切铺满：等比缩放铺满目标框，居中裁切较长边");
+        AddToolbarTooltip(transformExpandWidthEdit_, L"扩展后总宽度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformExpandHeightEdit_, L"扩展后总高度：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置");
+        AddToolbarTooltip(transformExpandTopEdit_, L"向上扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
+        AddToolbarTooltip(transformExpandBottomEdit_, L"向下扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
+        AddToolbarTooltip(transformExpandLeftEdit_, L"向左扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
+        AddToolbarTooltip(transformExpandRightEdit_, L"向右扩展边距：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击归零");
+        AddToolbarTooltip(transformExpandBgTransparentButton_, L"填充区域保持透明通道（导出不支持透明格式时会提醒）");
+        AddToolbarTooltip(transformExpandBgWhiteButton_, L"填充纯白色背景（适合合同、文档、证件照）");
+        AddToolbarTooltip(transformExpandBgColorButton_, L"打开取色器自定义填充颜色");
+        AddToolbarTooltip(transformResetButton_, L"恢复当前功能页修改前的尺寸与参数");
+        AddToolbarTooltip(transformApplyButton_, L"应用当前尺寸或边距设置");
     }
 
     void EnsureSequenceControls() {
@@ -13163,10 +13407,12 @@ private:
         if (frameEdit_) {
             SendMessageW(frameEdit_, EM_SETLIMITTEXT, 8, 0);
             fasticc::MakeEditControlVerticallyCentered(frameEdit_);
+            AttachSequenceNumericScrub(frameEdit_, kEditSequenceFrame);
         }
         if (fpsEdit_) {
             SendMessageW(fpsEdit_, EM_SETLIMITTEXT, 3, 0);
             fasticc::MakeEditControlVerticallyCentered(fpsEdit_);
+            AttachSequenceNumericScrub(fpsEdit_, kEditSequenceFps);
         }
         ApplyToolbarFonts();
         AddToolbarTooltip(sequencePlayButton_, L"播放 / 暂停序列帧");
@@ -13196,19 +13442,22 @@ private:
             0, L"EDIT", L"50", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
             0, 0, Ui(42), Ui(24), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kEditChromaConnectivity)), instance_, nullptr);
-        SetControlTextIfChanged(chromaToleranceScrubButton_,
-            FullEditorVisible() ? (L"容差 " + std::to_wstring(chromaTolerance_)) : L"容差");
-        SetControlTextIfChanged(chromaConnectivityScrubButton_,
-            FullEditorVisible() ? (L"连通 " + std::to_wstring(chromaConnectivityStrictness_)) : L"连通限制");
+        SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
+        SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
         chromaSwatchButton_ = CreateOwnerButton(L"", kButtonChromaSwatch, 30);
-        chromaBackgroundButton_ = CreateOwnerButton(L"预览：透明", kButtonChromaBackground, 88);
+        chromaBackgroundTransparentButton_ = CreateOwnerButton(L"透明", kButtonChromaBackgroundTransparent, 58);
+        chromaBackgroundColorButton_ = CreateOwnerButton(L"颜色", kButtonChromaBackgroundColor, 62);
         if (chromaToleranceEdit_) {
             SendMessageW(chromaToleranceEdit_, EM_SETLIMITTEXT, 3, 0);
             fasticc::MakeEditControlVerticallyCentered(chromaToleranceEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(chromaToleranceEdit_);
+            AttachChromaNumericScrub(chromaToleranceEdit_, kEditChromaTolerance);
         }
         if (chromaConnectivityEdit_) {
             SendMessageW(chromaConnectivityEdit_, EM_SETLIMITTEXT, 3, 0);
             fasticc::MakeEditControlVerticallyCentered(chromaConnectivityEdit_);
+            fasticc::EnableCenteredEditRoundedBorder(chromaConnectivityEdit_);
+            AttachChromaNumericScrub(chromaConnectivityEdit_, kEditChromaConnectivity);
         }
         ApplyToolbarFonts();
         AddToolbarTooltip(chromaExitButton_, L"退出抠像模式并放弃本次抠像会话");
@@ -13220,11 +13469,14 @@ private:
         AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：从当前抠像结果中恢复已移除区域");
-        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：按住标题左右拖动可调整数值");
+        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：相似颜色取样范围");
+        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
         AddToolbarTooltip(chromaConnectivityScrubButton_,
             L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
-        AddToolbarTooltip(chromaBackgroundButton_, L"预览背景：透明、黑、白、绿或红；只影响查看");
+        AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
+        AddToolbarTooltip(chromaBackgroundColorButton_, L"颜色背景：打开 HSL 拾色器自定义背景色，导出带该背景色");
     }
 
     void CreateToolbarTooltips() {
@@ -13253,6 +13505,7 @@ private:
         AddToolbarTooltip(previewResetButton_, L"复位视角（R）");
         AddToolbarTooltip(previewEnvironmentButton_, L"单击加载或开关环境贴图；进入 3D 后可右键更换贴图");
         AddToolbarTooltip(previewWireframeButton_, L"切换线框显示");
+        AddToolbarTooltip(previewOptimizeButton_, L"模型优化与重拓扑（网格清理 / 减面 / 无光影烘焙）");
         AddToolbarTooltip(previewToggle360Button_, L"二维与 360° 环视切换");
         AddToolbarTooltip(previewSphereButton_, L"PBR 球体预览");
         AddToolbarTooltip(previewPlaneButton_, L"PBR 平面预览");
@@ -13288,10 +13541,13 @@ private:
         AddToolbarTooltip(chromaLocalButton_, L"相连区域：只处理与点击位置连续相连的相似颜色");
         AddToolbarTooltip(chromaAddButton_, L"移除：连续点击会把新的抠像区域加入当前结果");
         AddToolbarTooltip(chromaSubtractButton_, L"恢复：连续点击可把已移除区域恢复到当前抠像结果");
-        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：按住标题左右拖动可调整数值");
+        AddToolbarTooltip(chromaToleranceScrubButton_, L"容差：相似颜色取样范围");
+        AddToolbarTooltip(chromaToleranceEdit_, L"容差（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 30");
         AddToolbarTooltip(chromaConnectivityScrubButton_, L"连通限制：相连区域抠像中限制颜色桥接，数值越高越不容易跨过细小连接");
+        AddToolbarTooltip(chromaConnectivityEdit_, L"连通限制（0–100）：单击输入，左右拖动调值（Shift 粗调 / Ctrl 精调），双击重置为 50");
         AddToolbarTooltip(chromaSwatchButton_, L"当前取样颜色");
-        AddToolbarTooltip(chromaBackgroundButton_, L"预览背景：透明、黑、白、绿或红；只影响查看");
+        AddToolbarTooltip(chromaBackgroundTransparentButton_, L"透明背景：保持抠像透明通道，导出为透明");
+        AddToolbarTooltip(chromaBackgroundColorButton_, L"颜色背景：打开 HSL 拾色器自定义背景色，导出带该背景色");
     }
 
 
@@ -13466,7 +13722,7 @@ private:
                 editorColorTemperatureButton_, editorColorTintButton_, editorColorVibranceButton_, editorColorSaturationButton_, editorColorHueButton_,
                 editorColorHslSaturationButton_, editorColorLightnessButton_,
                 editorEffectsTextureButton_, editorEffectsClarityButton_, editorEffectsDehazeButton_, editorEffectsVignetteButton_, editorEffectsGrainButton_, editorEffectsGrainSizeButton_}) {
-            AddToolbarTooltip(control, L"左右拖动或滚轮调整；双击恢复该参数");
+            AddToolbarTooltip(control, L"单击展开或收起滑轨");
         }
         EnsureEditorParameterWidgets();
         EnsureEditorPaneScrollBars();
@@ -13553,6 +13809,7 @@ private:
         previewResetButton_ = CreateOwnerButton(L"复位视角", kButtonPreviewReset);
         previewEnvironmentButton_ = CreateOwnerButton(L"环境贴图", kButtonPreviewEnvironment);
         previewWireframeButton_ = CreateOwnerButton(L"切换线框显示", kButtonPreviewWireframe);
+        previewOptimizeButton_ = CreateOwnerButton(L"模型优化", kButtonPreviewOptimize);
         previewToggle360Button_ = CreateOwnerButton(L"切换二维与 360° 环视", kButtonPreviewToggle360);
         previewSphereButton_ = CreateOwnerButton(L"球体预览", kButtonPreviewSphere);
         previewPlaneButton_ = CreateOwnerButton(L"平面预览", kButtonPreviewPlane);
@@ -15314,16 +15571,27 @@ private:
 
     void InvalidateCurrentImageInfoArea() {
         if (!hwnd_) return;
-        // DrawCurrentImageInfo is intentionally anchored to the client bottom-right,
-        // outside ImageViewportRect(). Keep navigation metadata fresh without
-        // repainting the complete floating-toolbar band. The bounds below cover
-        // its documented 488 DIP max width and 120 DIP text-layout height.
+        // DrawCurrentImageInfo is intentionally anchored to the client bottom-right
+        // (or the central safeCanvas bottom-right in Full Editor).
         RECT client{};
         GetClientRect(hwnd_, &client);
+        LONG rightBound = client.right;
+        LONG bottomBound = client.bottom;
+        LONG leftBound = client.left;
+        LONG topBound = client.top;
+        if (FullEditorVisible()) {
+            const auto safe = CurrentEditorShellLayout().safeCanvas;
+            if (safe.right > safe.left && safe.bottom > safe.top) {
+                leftBound = static_cast<LONG>(std::floor(safe.left));
+                topBound = static_cast<LONG>(std::floor(safe.top));
+                rightBound = static_cast<LONG>(std::ceil(safe.right));
+                bottomBound = static_cast<LONG>(std::ceil(safe.bottom));
+            }
+        }
         RECT dirty{
-            std::max<LONG>(client.left, client.right - Ui(500)),
-            std::max<LONG>(client.top, client.bottom - Ui(230)),
-            client.right, client.bottom};
+            std::max<LONG>(leftBound, rightBound - Ui(500)),
+            std::max<LONG>(topBound, bottomBound - Ui(230)),
+            rightBound, bottomBound};
         if (!IsRectEmpty(&dirty)) {
             if (usingFlipModelPipeline_) {
                 RedrawWindow(hwnd_, &dirty, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
@@ -20050,6 +20318,10 @@ void RefreshUiFeedbackTicker() {
             (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform);
     }
 
+    bool CropOverlayInteractive() const noexcept {
+        return IsCropMode() && !editorTransformPreviewActive_;
+    }
+
     bool IsChromaMode() const noexcept {
         return workspaceMode_ == WorkspaceMode::Chroma ||
             (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Mask);
@@ -20424,7 +20696,7 @@ void RefreshUiFeedbackTicker() {
 
         for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
                 previewExitButton_, previewOpenButton_, previewFitButton_, previewResetButton_,
-                previewEnvironmentButton_, previewWireframeButton_, previewToggle360Button_,
+                previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_, previewToggle360Button_,
                 previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
                 operationsButton_, autoOptimizeButton_,
                 compareExitButton_, compareSyncButton_, compareFollowButton_,
@@ -20432,6 +20704,14 @@ void RefreshUiFeedbackTicker() {
                 compareLayoutFourGridButton_,
                 compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
                 cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
+                transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
+                transformUnitButton_, transformDpiEdit_, transformPresetButton_, transformSwapOrientationButton_,
+                transformResizeWidthEdit_, transformResizeLockButton_, transformResizeHeightEdit_,
+                transformFitContainButton_, transformFitCoverButton_,
+                transformExpandWidthEdit_, transformExpandHeightEdit_,
+                transformExpandTopEdit_, transformExpandBottomEdit_, transformExpandLeftEdit_, transformExpandRightEdit_,
+                transformExpandBgTransparentButton_, transformExpandBgWhiteButton_, transformExpandBgColorButton_,
+                transformResetButton_, transformApplyButton_,
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_, cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_, cropAspectTwoThreeButton_, cropAspectNineSixteenButton_, buttons_[0], buttons_[1], buttons_[2], buttons_[3],
                 sequencePlayButton_, sequenceLoopButton_, frameEdit_, frameTotalLabel_, fpsEdit_, fpsLabel_,
                 splitLongButton_, splitWideButton_, splitGridButton_, splitUndoButton_, splitRedetectButton_, splitCancelButton_, splitConfirmButton_,
@@ -20459,7 +20739,7 @@ void RefreshUiFeedbackTicker() {
         for (HWND control : {chromaExitButton_, chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_,
                 chromaGlobalButton_, chromaLocalButton_, chromaAddButton_, chromaSubtractButton_, chromaParametersButton_,
                 chromaToleranceScrubButton_, chromaToleranceEdit_, chromaConnectivityScrubButton_, chromaConnectivityEdit_,
-                chromaSwatchButton_, chromaBackgroundButton_}) {
+                chromaSwatchButton_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_}) {
             show(control, false);
         }
 
@@ -20512,6 +20792,9 @@ void RefreshUiFeedbackTicker() {
             EnsureEditorWorkspaceControls();
             const auto shellLayout = CurrentEditorShellLayout();
             const auto inspector = CurrentEditorInspectorLayout(shellLayout);
+            if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                editorTransformLastLayoutNeedsFitChoice_ = CurrentTransformResizeNeedsFitChoice();
+            }
             const float historyMaximum = EditHistoryMaximumScroll(EditorRect(shellLayout.history),
                 editWorkspaceRuntime_.Session().History().size());
             editorInspectorScrollOffset_ = inspector.scrollOffsetPx;
@@ -20632,18 +20915,40 @@ void RefreshUiFeedbackTicker() {
                 // Direct-C creates these child HWNDs before frame zero. Keep the
                 // entire crop row in one z-order cohort after final placement so
                 // a stale sibling HWND cannot cover Confirm/Cancel or an edit box.
-                for (HWND edit : {cropPixelWidthEdit_, cropPixelHeightEdit_}) {
+                for (HWND edit : {cropPixelWidthEdit_, cropPixelHeightEdit_, transformDpiEdit_,
+                        transformResizeWidthEdit_, transformResizeHeightEdit_,
+                        transformExpandWidthEdit_, transformExpandHeightEdit_,
+                        transformExpandTopEdit_, transformExpandBottomEdit_,
+                        transformExpandLeftEdit_, transformExpandRightEdit_}) {
                     if (edit && IsWindow(edit)) {
                         fasticc::SetCenteredEditRoundedBorderBaseColor(edit, RGB(255, 255, 255));
                     }
                 }
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
                         cropPixelHeightEdit_, editorCropFlipHorizontalButton_, editorCropFlipVerticalButton_,
-                        editorCropResetButton_, editorCropCancelButton_, editorCropConfirmButton_}) {
-                    if (!control || !IsWindow(control)) continue;
+                        editorCropResetButton_, editorCropCancelButton_, editorCropConfirmButton_,
+                        transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
+                        transformUnitButton_, transformDpiEdit_, transformPresetButton_, transformSwapOrientationButton_,
+                        transformResizeWidthEdit_, transformResizeLockButton_, transformResizeHeightEdit_,
+                        transformFitContainButton_, transformFitCoverButton_,
+                        transformExpandWidthEdit_, transformExpandHeightEdit_,
+                        transformExpandTopEdit_, transformExpandBottomEdit_, transformExpandLeftEdit_, transformExpandRightEdit_,
+                        transformExpandBgTransparentButton_, transformExpandBgWhiteButton_, transformExpandBgColorButton_,
+                        transformResetButton_, transformApplyButton_}) {
+                    if (!control || !IsWindow(control) || !IsWindowVisible(control)) continue;
                     SetWindowPos(control, HWND_TOP, 0, 0, 0, 0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     InvalidateRect(control, nullptr, FALSE);
+                }
+            }
+            if (presentationReady && editorInspectorVisible_ && editActiveTool_ == fasticc::EditTool::Mask) {
+                for (HWND edit : {chromaToleranceEdit_, chromaConnectivityEdit_}) {
+                    if (edit && IsWindow(edit)) {
+                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, RGB(255, 255, 255));
+                        SetWindowPos(edit, HWND_TOP, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        InvalidateRect(edit, nullptr, FALSE);
+                    }
                 }
             }
             if (presentationReady && editorInspectorVisible_) {
@@ -20773,7 +21078,7 @@ void RefreshUiFeedbackTicker() {
                 row.insert(row.end(), {previewToggle360Button_, previewResetButton_});
             } else {
                 row.insert(row.end(), {previewFitButton_, previewResetButton_, previewEnvironmentButton_,
-                    previewWireframeButton_});
+                    previewWireframeButton_, previewOptimizeButton_});
             }
             const int rowWidth = static_cast<int>(row.size()) * (buttonSize + gap) - gap;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
@@ -20809,21 +21114,29 @@ void RefreshUiFeedbackTicker() {
 
             if (chromaParametersVisible_) {
                 for (HWND control : {chromaToleranceScrubButton_, chromaToleranceEdit_, chromaConnectivityScrubButton_,
-                        chromaConnectivityEdit_, chromaSwatchButton_, chromaBackgroundButton_}) show(control, true);
+                        chromaConnectivityEdit_, chromaSwatchButton_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_}) show(control, true);
+                for (HWND edit : {chromaToleranceEdit_, chromaConnectivityEdit_}) {
+                    if (edit && IsWindow(edit)) {
+                        fasticc::SetCenteredEditRoundedBorderBaseColor(edit, RGB(246, 246, 246));
+                    }
+                }
                 SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
                 SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
                 const int parameterY = static_cast<int>(std::lround(panel.top + UiF(5.0f)));
                 const int tolLabelW = std::max(Ui(46), MeasureControlButtonTextWidth(L"容差") + Ui(14));
                 const int connLabelW = std::max(Ui(70), MeasureControlButtonTextWidth(L"连通限制") + Ui(14));
-                const int pWidths[] = {tolLabelW, Ui(42), connLabelW, Ui(42), Ui(30), Ui(88)};
-                const int parameterWidth = pWidths[0] + pWidths[1] + pWidths[2] + pWidths[3] + pWidths[4] + pWidths[5] + gap * 3 + groupGap * 2;
+                const int bgTransW = std::max(Ui(58), MeasureControlButtonTextWidth(L"透明") + Ui(28));
+                const int bgColorW = std::max(Ui(60), MeasureControlButtonTextWidth(L"颜色") + Ui(30));
+                const int pWidths[] = {tolLabelW, Ui(42), connLabelW, Ui(42), Ui(30), bgTransW, bgColorW};
+                const int parameterWidth = pWidths[0] + pWidths[1] + pWidths[2] + pWidths[3] + pWidths[4] + pWidths[5] + pWidths[6] + gap * 3 + groupGap * 3;
                 int px = static_cast<int>(std::lround((panel.left + panel.right - parameterWidth) * 0.5f));
                 place(chromaToleranceScrubButton_, px, parameterY, pWidths[0], buttonSize); px += pWidths[0] + gap;
                 place(chromaToleranceEdit_, px, parameterY + (buttonSize - Ui(24)) / 2, pWidths[1], Ui(24)); px += pWidths[1] + groupGap;
                 place(chromaConnectivityScrubButton_, px, parameterY, pWidths[2], buttonSize); px += pWidths[2] + gap;
                 place(chromaConnectivityEdit_, px, parameterY + (buttonSize - Ui(24)) / 2, pWidths[3], Ui(24)); px += pWidths[3] + groupGap;
-                place(chromaSwatchButton_, px, parameterY + Ui(2), pWidths[4], Ui(30)); px += pWidths[4] + gap;
-                place(chromaBackgroundButton_, px, parameterY, pWidths[5], buttonSize);
+                place(chromaSwatchButton_, px, parameterY + Ui(2), pWidths[4], Ui(30)); px += pWidths[4] + groupGap;
+                place(chromaBackgroundTransparentButton_, px, parameterY, pWidths[5], buttonSize); px += pWidths[5] + gap;
+                place(chromaBackgroundColorButton_, px, parameterY, pWidths[6], buttonSize);
             }
             finishLayout();
             return;
@@ -21311,6 +21624,14 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorColorReset, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
                     const auto& cropState = CurrentEditSessionState().crop;
+                    const bool bgEnabled = ActiveTransformBgEnabled();
+                    const std::uint32_t bgRgb = ActiveTransformBgRgb();
+                    add(kButtonTransformTabCrop, interactive,
+                        editorTransformSubMode_ == fasticc::CropTransformSubMode::Crop);
+                    add(kButtonTransformTabFixedSize, interactive,
+                        editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize);
+                    add(kButtonTransformTabExpand, interactive,
+                        editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins);
                     add(kButtonCropAspectMenu, interactive);
                     add(kButtonCropAspectLock, interactive, CropAspectIsLocked());
                     add(kEditorCropFlipHorizontal, interactive, cropState.flipHorizontal);
@@ -21318,14 +21639,30 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorCropReset, interactive);
                     add(kEditorCropCancel, interactive);
                     add(kEditorCropConfirm, interactive);
+                    add(kButtonTransformUnit, interactive);
+                    add(kButtonTransformPreset, interactive);
+                    add(kButtonTransformSwapOrientation, interactive);
+                    add(kButtonTransformResizeLock, interactive, editorTransformResizeLocked_);
+                    add(kButtonTransformFitContain, interactive,
+                        editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain);
+                    add(kButtonTransformFitCover, interactive,
+                        editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Cover);
+                    add(kButtonTransformExpandBgTransparent, interactive, !bgEnabled);
+                    add(kButtonTransformExpandBgWhite, interactive, bgEnabled && bgRgb == 0xFFFFFFu);
+                    add(kButtonTransformExpandBgColor, interactive, bgEnabled && bgRgb != 0xFFFFFFu);
+                    add(kButtonTransformReset, interactive);
+                    add(kButtonTransformApply, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::Mask) {
                     const bool maskInteractive = interactive && !chromaBusy_;
                     const bool canRestore = CanChromaRestore();
+                    const bool matteEnabled = EffectiveChromaMatte().enabled;
                     add(kButtonChromaGlobal, maskInteractive);
                     add(kButtonChromaLocal, maskInteractive);
                     add(kButtonChromaAdd, maskInteractive && chromaToolMode_ != ChromaToolMode::None);
                     add(kButtonChromaSubtract, maskInteractive && chromaToolMode_ != ChromaToolMode::None && canRestore);
-                    add(kEditorMaskReset, maskInteractive && canRestore);
+                    add(kButtonChromaBackgroundTransparent, maskInteractive, !matteEnabled);
+                    add(kButtonChromaBackgroundColor, maskInteractive, matteEnabled);
+                    add(kEditorMaskReset, maskInteractive && (canRestore || matteEnabled));
                 } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
                     add(kEditorAnnotationMove, interactive, editorAnnotationMoveMode_);
                     add(kEditorAnnotationDeleteLast,
@@ -21396,6 +21733,10 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonPreviewReset);
                     add(kButtonPreviewEnvironment);
                     add(kButtonPreviewWireframe);
+                    add(kButtonPreviewOptimize,
+                        advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+                            !modelStaticPreviewActive_,
+                        modelOptimizePanel_.IsVisible());
                 }
                 break;
             }
@@ -21420,7 +21761,8 @@ void RefreshUiFeedbackTicker() {
                 add(kButtonSequenceLoop, true, settings_.sequenceAutoLoop);
                 break;
 
-            case fasticc::ToolbarLayoutMode::Chroma:
+            case fasticc::ToolbarLayoutMode::Chroma: {
+                const bool matteEnabled = EffectiveChromaMatte().enabled;
                 add(kButtonChromaExit);
                 add(kButtonChromaGlobal, !chromaBusy_);
                 add(kButtonChromaLocal, !chromaBusy_);
@@ -21430,8 +21772,11 @@ void RefreshUiFeedbackTicker() {
                 add(kButtonChromaApplySample,
                     !chromaBusy_ && HasPendingChromaAction() && chromaPendingPreview_);
                 add(kButtonChromaParameters, true, chromaParametersVisible_);
+                add(kButtonChromaBackgroundTransparent, !chromaBusy_, !matteEnabled);
+                add(kButtonChromaBackgroundColor, !chromaBusy_, matteEnabled);
                 add(kButtonChromaFinish, !chromaBusy_ && !HasPendingChromaAction());
                 break;
+            }
 
             case fasticc::ToolbarLayoutMode::Compression:
                 add(kButtonCompressionCancel, !compression_.busy);
@@ -21747,11 +22092,15 @@ void RefreshUiFeedbackTicker() {
             chromaToolMode_ == ChromaToolMode::Local);
         SetControlEnabledIfChanged(chromaConnectivityEdit_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
             chromaToolMode_ == ChromaToolMode::Local);
-        SetControlEnabledIfChanged(chromaBackgroundButton_, !sequenceBufferLock && IsChromaMode());
+        SetControlEnabledIfChanged(chromaBackgroundTransparentButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
+        SetControlEnabledIfChanged(chromaBackgroundColorButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
 
         const bool cropControlsActive = (cropWorkspace ||
             (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform));
         for (HWND control : {cropPixelWidthEdit_, cropPixelHeightEdit_,
+                transformDpiEdit_, transformResizeWidthEdit_, transformResizeHeightEdit_,
+                transformExpandWidthEdit_, transformExpandHeightEdit_,
+                transformExpandTopEdit_, transformExpandBottomEdit_, transformExpandLeftEdit_, transformExpandRightEdit_,
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_,
                 cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_,
                 cropAspectTwoThreeButton_, cropAspectNineSixteenButton_}) {
@@ -22893,6 +23242,9 @@ void RefreshUiFeedbackTicker() {
             case kButtonPreviewWireframe:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
                 return true;
+            case kButtonPreviewOptimize:
+                if (notification == BN_CLICKED) ToggleModelOptimizePanel();
+                return true;
             case kButtonPreviewToggle360:
                 if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleHdr360);
                 return true;
@@ -23101,7 +23453,24 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
                 return true;
             case kEditorSaveCopy:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());
+                if (notification == BN_CLICKED) PromptAndQueueEditSaveCopy();
+                return true;
+            case kEditorDefaultCopyFormatBase:
+            case kEditorDefaultCopyFormatBase + 1:
+            case kEditorDefaultCopyFormatBase + 2:
+            case kEditorDefaultCopyFormatBase + 3:
+            case kEditorDefaultCopyFormatBase + 4:
+            case kEditorDefaultCopyFormatBase + 5:
+                if (notification == BN_CLICKED) {
+                    const int pref = static_cast<int>(id - kEditorDefaultCopyFormatBase);
+                    settings_.editDefaultSaveFormat = std::clamp(pref, 0, fasticc::kEditDefaultSaveFormatMax);
+                    QueueSettingsSave();
+                    const auto* fmtInfo = fasticc::FindSaveCopyFormatInfo(
+                        fasticc::SaveFormatFromPreference(settings_.editDefaultSaveFormat));
+                    ShowToast(fmtInfo
+                        ? (std::wstring(L"编辑副本默认格式已设为 ") + fmtInfo->shortLabel)
+                        : L"编辑副本默认格式已设为自动（跟随设置）");
+                }
                 return true;
             case kEditorUndo:
                 if (notification == BN_CLICKED) UndoEditSessionState();
@@ -23193,17 +23562,20 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case kEditorCropFlipHorizontal:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editorTransformPreviewActive_ = false;
                     FlipCurrent(true);
                 }
                 return true;
             case kEditorCropFlipVertical:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editorTransformPreviewActive_ = false;
                     FlipCurrent(false);
                 }
                 return true;
             case kEditorCropReset:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
                     editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
+                    editorTransformPreviewActive_ = false;
                     SelectWholeEditorCropImage();
                 }
                 return true;
@@ -23250,10 +23622,23 @@ void RefreshUiFeedbackTicker() {
                 if (workspaceMode_ == WorkspaceMode::Crop) CancelCropMode();
                 return true;
             case kButtonCropAspectMenu:
-                if (notification == BN_CLICKED) ShowCropAspectMenu();
+                if (notification == BN_CLICKED) {
+                    if (popupToggleGuard_.ConsumePendingSuppress(cropAspectButton_)) return true;
+                    if (editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformPreviewActive_) {
+                        editorTransformPreviewActive_ = false;
+                        RefreshEditSessionPreview();
+                    }
+                    ShowCropAspectMenu();
+                }
                 return true;
             case kButtonCropAspectLock:
-                if (notification == BN_CLICKED) ToggleCropAspectLock();
+                if (notification == BN_CLICKED) {
+                    if (editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformPreviewActive_) {
+                        editorTransformPreviewActive_ = false;
+                        RefreshEditSessionPreview();
+                    }
+                    ToggleCropAspectLock();
+                }
                 return true;
             case kEditCropWidth:
                 if (notification == EN_CHANGE) ReadCropWidthInput(false);
@@ -23263,15 +23648,135 @@ void RefreshUiFeedbackTicker() {
                 if (notification == EN_CHANGE) ReadCropHeightInput(false);
                 else if (notification == EN_KILLFOCUS) ReadCropHeightInput(true);
                 return true;
-            case kButtonCropAspectFree: SetCropAspectPreset(CropAspectPreset::Free); return true;
-            case kButtonCropAspectSquare: SetCropAspectPreset(CropAspectPreset::Square); return true;
-            case kButtonCropAspectFourThree: SetCropAspectPreset(CropAspectPreset::FourThree); return true;
-            case kButtonCropAspectThreeTwo: SetCropAspectPreset(CropAspectPreset::ThreeTwo); return true;
-            case kButtonCropAspectSixteenNine: SetCropAspectPreset(CropAspectPreset::SixteenNine); return true;
-            case kButtonCropAspectThreeFour: SetCropAspectPreset(CropAspectPreset::ThreeFour); return true;
-            case kButtonCropAspectTwoThree: SetCropAspectPreset(CropAspectPreset::TwoThree); return true;
-            case kButtonCropAspectNineSixteen: SetCropAspectPreset(CropAspectPreset::NineSixteen); return true;
-            case kButtonCropAspectOriginal: SetCropAspectPreset(CropAspectPreset::Original); return true;
+            case kButtonCropAspectFree: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::Free); return true;
+            case kButtonCropAspectSquare: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::Square); return true;
+            case kButtonCropAspectFourThree: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::FourThree); return true;
+            case kButtonCropAspectThreeTwo: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::ThreeTwo); return true;
+            case kButtonCropAspectSixteenNine: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::SixteenNine); return true;
+            case kButtonCropAspectThreeFour: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::ThreeFour); return true;
+            case kButtonCropAspectTwoThree: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::TwoThree); return true;
+            case kButtonCropAspectNineSixteen: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::NineSixteen); return true;
+            case kButtonCropAspectA4: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::A4); return true;
+            case kButtonCropAspectOriginal: editorTransformPreviewActive_ = false; SetCropAspectPreset(CropAspectPreset::Original); return true;
+            case kButtonTransformUnit:
+                if (notification == BN_CLICKED) ShowTransformUnitMenu();
+                return true;
+            case kMenuTransformUnitPx:
+                SetTransformSizeUnit(TransformSizeUnit::Pixels);
+                return true;
+            case kMenuTransformUnitCm:
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                return true;
+            case kMenuTransformUnitMm:
+                SetTransformSizeUnit(TransformSizeUnit::Millimeters);
+                return true;
+            case kEditTransformDpi:
+                if (notification == EN_CHANGE) ReadTransformDpiInput(false);
+                else if (notification == EN_KILLFOCUS) ReadTransformDpiInput(true);
+                return true;
+            case kButtonTransformTabCrop:
+                if (notification == BN_CLICKED) SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::Crop);
+                return true;
+            case kButtonTransformTabFixedSize:
+                if (notification == BN_CLICKED) SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                return true;
+            case kButtonTransformTabExpand:
+                if (notification == BN_CLICKED) SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+                return true;
+            case kButtonTransformFitContain:
+                if (notification == BN_CLICKED) SetTransformResizeFitMode(fasticc::CanvasResizeFitMode::Contain);
+                return true;
+            case kButtonTransformFitCover:
+                if (notification == BN_CLICKED) SetTransformResizeFitMode(fasticc::CanvasResizeFitMode::Cover);
+                return true;
+            case kButtonTransformPreset:
+                if (notification == BN_CLICKED) ShowTransformPresetMenu();
+                return true;
+            case kMenuTransformPresetA4:
+                ApplyTransformPreset(TransformPresetKind::A4);
+                return true;
+            case kMenuTransformPreset1080P:
+                ApplyTransformPreset(TransformPresetKind::P1080);
+                return true;
+            case kMenuTransformPreset2K:
+                ApplyTransformPreset(TransformPresetKind::QHD2K);
+                return true;
+            case kMenuTransformPreset4K:
+                ApplyTransformPreset(TransformPresetKind::UHD4K);
+                return true;
+            case kMenuTransformPreset1080PVertical:
+                ApplyTransformPreset(TransformPresetKind::P1080Vertical);
+                return true;
+            case kMenuTransformPreset2KVertical:
+                ApplyTransformPreset(TransformPresetKind::QHD2KVertical);
+                return true;
+            case kMenuTransformPreset4KVertical:
+                ApplyTransformPreset(TransformPresetKind::UHD4KVertical);
+                return true;
+            case kMenuTransformPresetSquare1080:
+                ApplyTransformPreset(TransformPresetKind::Square1080);
+                return true;
+            case kButtonTransformSwapOrientation:
+                if (notification == BN_CLICKED) SwapTransformOrientation();
+                return true;
+            case kEditTransformResizeWidth:
+                if (notification == EN_CHANGE) ReadTransformResizeInput(true, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformResizeInput(true, true);
+                return true;
+            case kEditTransformResizeHeight:
+                if (notification == EN_CHANGE) ReadTransformResizeInput(false, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformResizeInput(false, true);
+                return true;
+            case kButtonTransformResizeLock:
+                if (notification == BN_CLICKED) ToggleTransformResizeLock();
+                return true;
+            case kEditTransformExpandWidth:
+                if (notification == EN_CHANGE) ReadTransformExpandSizeInput(true, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandSizeInput(true, true);
+                return true;
+            case kEditTransformExpandHeight:
+                if (notification == EN_CHANGE) ReadTransformExpandSizeInput(false, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandSizeInput(false, true);
+                return true;
+            case kEditTransformExpandTop:
+                if (notification == EN_CHANGE) ReadTransformExpandPaddingInput(0, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandPaddingInput(0, true);
+                return true;
+            case kEditTransformExpandBottom:
+                if (notification == EN_CHANGE) ReadTransformExpandPaddingInput(1, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandPaddingInput(1, true);
+                return true;
+            case kEditTransformExpandLeft:
+                if (notification == EN_CHANGE) ReadTransformExpandPaddingInput(2, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandPaddingInput(2, true);
+                return true;
+            case kEditTransformExpandRight:
+                if (notification == EN_CHANGE) ReadTransformExpandPaddingInput(3, false);
+                else if (notification == EN_KILLFOCUS) ReadTransformExpandPaddingInput(3, true);
+                return true;
+            case kButtonTransformExpandBgTransparent:
+                if (notification == BN_CLICKED) ApplyTransformSolidBackground(false, 0u, L"背景设为透明");
+                return true;
+            case kButtonTransformExpandBgWhite:
+                if (notification == BN_CLICKED) ApplyTransformSolidBackground(true, 0xFFFFFFu, L"背景设为白色");
+                return true;
+            case kButtonTransformExpandBgColor:
+                if (notification == BN_CLICKED) OpenTransformExpandBgColorPicker();
+                return true;
+            case kButtonTransformReset:
+                if (notification == BN_CLICKED) ResetEditorCanvasTransformState(false);
+                return true;
+            case kButtonTransformApply:
+                if (notification == BN_CLICKED) {
+                    const HWND focused = GetFocus();
+                    if (focused && IsWindow(focused) && GetParent(focused) == hwnd_) {
+                        FlushTransformEditControl(static_cast<UINT>(GetDlgCtrlID(focused)), true);
+                    }
+                    ApplyEditorCanvasTransform(
+                        editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins
+                            ? L"扩展边距" : L"应用指定尺寸");
+                }
+                return true;
             case kButtonChromaExit:
                 if (notification == BN_CLICKED) ExitChromaModeDiscard();
                 return true;
@@ -23304,8 +23809,11 @@ void RefreshUiFeedbackTicker() {
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return true;
-            case kButtonChromaBackground:
-                if (notification == BN_CLICKED) CycleChromaBackground();
+            case kButtonChromaBackgroundTransparent:
+                if (notification == BN_CLICKED) SetChromaBackgroundTransparent();
+                return true;
+            case kButtonChromaBackgroundColor:
+                if (notification == BN_CLICKED) OpenChromaBackgroundColorPicker();
                 return true;
             case kEditChromaTolerance:
                 if (notification == EN_CHANGE) ReadChromaTolerance(false);
@@ -23553,6 +24061,10 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (id != kEditCropWidth && id != kEditCropHeight &&
+            id != kEditTransformDpi && id != kEditTransformResizeWidth && id != kEditTransformResizeHeight &&
+            id != kEditTransformExpandWidth && id != kEditTransformExpandHeight &&
+            id != kEditTransformExpandTop && id != kEditTransformExpandBottom &&
+            id != kEditTransformExpandLeft && id != kEditTransformExpandRight &&
             id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
             id != kEditChromaConnectivity && id != kEditSplitRows && id != kEditSplitCols &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo &&
@@ -24202,7 +24714,7 @@ void RefreshUiFeedbackTicker() {
                     L"退出 Qiewer", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
             CancelRedactMode(false);
         } else if (workspaceMode_ == WorkspaceMode::Chroma) {
-            if ((chromaSessionChanged_ || HasPendingChromaAction()) &&
+            if ((chromaSessionChanged_ || chromaMatteChanged_ || HasPendingChromaAction()) &&
                 ShowCenteredMessageBox(hwnd_,
                     L"抠像尚未完成。退出 Qiewer 将放弃本次抠像，确定退出吗？",
                     L"退出 Qiewer", MB_YESNO | MB_ICONQUESTION) != IDYES) return false;
@@ -25167,6 +25679,7 @@ void RefreshUiFeedbackTicker() {
             case kButtonPreviewReset: icon = Icon::RotateCcw; break;
             case kButtonPreviewEnvironment: icon = Icon::Earth; break;
             case kButtonPreviewWireframe: icon = Icon::Grid3x3; break;
+            case kButtonPreviewOptimize: icon = Icon::WandSparkles; break;
             case kButtonPreviewToggle360: icon = Icon::Orbit; break;
             case kButtonPreviewSphere: icon = Icon::Globe; break;
             case kButtonPreviewPlane: icon = Icon::Diamond; break;
@@ -25206,6 +25719,10 @@ void RefreshUiFeedbackTicker() {
             case kButtonSequenceLoop: icon = Icon::Repeat; break;
             case kButtonCropAspectMenu: icon = Icon::ChevronDown; break;
             case kButtonCropAspectLock: icon = CropAspectIsLocked() ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
+            case kButtonTransformUnit:
+            case kButtonTransformPreset: icon = Icon::ChevronDown; break;
+            case kButtonTransformSwapOrientation: icon = Icon::ArrowLeftRight; break;
+            case kButtonTransformResizeLock: icon = editorTransformResizeLocked_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
             case kButtonRedactFill: icon = Icon::ChevronDown; break;
             default: return false;
         }
@@ -25313,7 +25830,7 @@ void RefreshUiFeedbackTicker() {
         const UINT id = item->CtlID;
         const bool known = id == kButtonModeGuidanceHelp || id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
             id == kButtonPreviewExit || id == kButtonPreviewOpen ||
-            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe ||
+            id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe || id == kButtonPreviewOptimize ||
             id == kButtonPreviewToggle360 || id == kButtonPreviewSphere || id == kButtonPreviewPlane || id == kButtonPreviewCube || id == kButtonPreviewCylinder || id == kButtonPreviewPbrControls ||
             id == kButtonAutoOptimize || id == kButtonPrevious || id == kButtonNext ||
             id == kButtonRotateLeft || id == kButtonRotateRight ||
@@ -25322,13 +25839,19 @@ void RefreshUiFeedbackTicker() {
             id == kButtonChromaExit || id == kButtonChromaFinish || id == kButtonChromaCancelSample || id == kButtonChromaApplySample || id == kButtonChromaGlobal ||
             id == kButtonChromaLocal || id == kButtonChromaAdd || id == kButtonChromaSubtract || id == kButtonChromaParameters ||
             id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub ||
-            id == kButtonChromaSwatch || id == kButtonChromaBackground ||
+            id == kButtonChromaSwatch || id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
             id == kButtonOperations || id == kButtonCompareExit || id == kButtonCompareSync || id == kButtonCompareFollow ||
             id == kCompareLayoutTwoVertical || id == kCompareLayoutTwoHorizontal || id == kCompareLayoutThreeColumns ||
             id == kCompareLayoutFourGrid ||
             id == kButtonCompressionSave || id == kButtonCompressionCopy || id == kButtonCompressionCancel ||
             id == kButtonCustomCropConfirm || id == kButtonCustomCropCancel ||
             id == kButtonCropAspectMenu || id == kButtonCropAspectLock ||
+            id == kButtonTransformUnit || id == kButtonTransformTabCrop ||
+            id == kButtonTransformTabFixedSize || id == kButtonTransformTabExpand ||
+            id == kButtonTransformPreset || id == kButtonTransformSwapOrientation || id == kButtonTransformResizeLock ||
+            id == kButtonTransformFitContain || id == kButtonTransformFitCover ||
+            id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor ||
+            id == kButtonTransformReset || id == kButtonTransformApply ||
             id == kButtonCropAspectFree || id == kButtonCropAspectSquare || id == kButtonCropAspectFourThree ||
             id == kButtonCropAspectThreeTwo || id == kButtonCropAspectSixteenNine ||
             id == kButtonCropAspectThreeFour || id == kButtonCropAspectTwoThree || id == kButtonCropAspectNineSixteen ||
@@ -25365,6 +25888,8 @@ void RefreshUiFeedbackTicker() {
             (id == kButtonChromaAdd && chromaCombineMode_ == ChromaCombineMode::Add) ||
             (id == kButtonChromaSubtract && chromaCombineMode_ == ChromaCombineMode::Subtract) ||
             (id == kButtonChromaParameters && chromaParametersVisible_) ||
+            (id == kButtonChromaBackgroundTransparent && IsChromaMode() && !EffectiveChromaMatte().enabled) ||
+            (id == kButtonChromaBackgroundColor && IsChromaMode() && EffectiveChromaMatte().enabled) ||
             (id == kButtonCompareSync && compareSession_.SyncOperations()) ||
             (id == kButtonCompareFollow && compareSession_.FollowNavigation()) ||
             (id == kCompareLayoutTwoVertical && compareSession_.Layout() == CompareLayout::TwoVertical) ||
@@ -25394,10 +25919,24 @@ void RefreshUiFeedbackTicker() {
             (id == kEditorColorInvert && editWorkspaceRuntime_.Active() && CurrentEditSessionState().color.invert) ||
             (id == kEditorCropFlipHorizontal && editWorkspaceRuntime_.Active() && CurrentEditSessionState().crop.flipHorizontal) ||
             (id == kEditorCropFlipVertical && editWorkspaceRuntime_.Active() && CurrentEditSessionState().crop.flipVertical) ||
+            (id == kButtonTransformTabCrop && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::Crop) ||
+            (id == kButtonTransformTabFixedSize && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) ||
+            (id == kButtonTransformTabExpand && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) ||
+            (id == kButtonTransformFitContain && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain) ||
+            (id == kButtonTransformFitCover && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Cover) ||
+            (id == kButtonTransformResizeLock && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && editorTransformResizeLocked_) ||
+            (id == kButtonTransformExpandBgTransparent && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && !ActiveTransformBgEnabled()) ||
+            (id == kButtonTransformExpandBgWhite && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && ActiveTransformBgEnabled() && ActiveTransformBgRgb() == 0xFFFFFFu) ||
+            (id == kButtonTransformExpandBgColor && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform && ActiveTransformBgEnabled() && ActiveTransformBgRgb() != 0xFFFFFFu) ||
             (id == kEditorAnnotationMove && editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_);
         const bool toleranceLabel = id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub;
         const bool chromaChoice = id == kButtonChromaGlobal || id == kButtonChromaLocal ||
-            id == kButtonChromaAdd || id == kButtonChromaSubtract;
+            id == kButtonChromaAdd || id == kButtonChromaSubtract ||
+            id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
+            id == kButtonTransformTabCrop || id == kButtonTransformTabFixedSize || id == kButtonTransformTabExpand ||
+            id == kButtonTransformFitContain || id == kButtonTransformFitCover ||
+            id == kButtonTransformResizeLock ||
+            id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor;
         const bool cancelAction = ((id == kButtonChromaExit || id == kButtonChromaCancelSample) && IsChromaMode()) ||
             (id == kButtonCompressionCancel && workspaceMode_ == WorkspaceMode::CompressionCompare) ||
             (id == kButtonCustomCropCancel && workspaceMode_ == WorkspaceMode::Crop) ||
@@ -25407,7 +25946,7 @@ void RefreshUiFeedbackTicker() {
         const bool confirmAction = (id == kButtonChromaFinish && IsChromaMode()) ||
             ((id == kButtonCompressionSave || id == kButtonCompressionCopy) && workspaceMode_ == WorkspaceMode::CompressionCompare) ||
             (id == kButtonCustomCropConfirm && workspaceMode_ == WorkspaceMode::Crop) ||
-            (id == kEditorCropConfirm && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) ||
+            ((id == kEditorCropConfirm || id == kButtonTransformApply) && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) ||
             (id == kButtonSplitConfirm && IsSplitMode()) ||
             (id == kButtonRedactConfirm && IsRedactMode());
         const bool dangerAction = false;
@@ -25426,22 +25965,31 @@ void RefreshUiFeedbackTicker() {
         const bool isInspectorChoice = FullEditorVisible() && (
             id == kButtonChromaGlobal || id == kButtonChromaLocal ||
             id == kButtonChromaAdd || id == kButtonChromaSubtract ||
+            id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
             id == kButtonRedactRect || id == kButtonRedactLasso ||
             id == kButtonRedactBrush || id == kEditorAnnotationMove ||
             id == kButtonCropAspectLock ||
-            id == kEditorCropFlipHorizontal || id == kEditorCropFlipVertical);
+            id == kEditorCropFlipHorizontal || id == kEditorCropFlipVertical ||
+            id == kButtonTransformTabCrop || id == kButtonTransformTabFixedSize || id == kButtonTransformTabExpand ||
+            id == kButtonTransformFitContain || id == kButtonTransformFitCover ||
+            id == kButtonTransformResizeLock ||
+            id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor);
 
         const bool isInspectorAction = FullEditorVisible() && (
             id == kEditorColorInvert || id == kEditorColorReset ||
             id == kEditorCropReset || id == kEditorMaskReset ||
             id == kEditorAnnotationDeleteLast || id == kEditorAutoReset ||
             id == kEditorAutoToggle ||
-            id == kButtonCropAspectMenu || id == kButtonChromaBackground);
+            id == kButtonCropAspectMenu ||
+            id == kButtonTransformUnit || id == kButtonTransformPreset ||
+            id == kButtonTransformSwapOrientation || id == kButtonTransformReset);
 
         const bool isInspectorHeaderAction = FullEditorVisible() && (id == kEditorUndo || id == kEditorRedo);
 
         const bool inInspectorCard = (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) || isInspectorScrub || isInspectorChoice ||
-            (FullEditorVisible() && (id == kButtonCropAspectMenu || id == kButtonRedactFill || id == kButtonChromaBackground || id == kButtonChromaSwatch));
+            (FullEditorVisible() && (id == kButtonCropAspectMenu || id == kButtonRedactFill || id == kButtonChromaSwatch ||
+                id == kButtonTransformUnit || id == kButtonTransformPreset || id == kButtonTransformSwapOrientation ||
+                id == kButtonTransformReset || id == kButtonTransformApply));
 
         HBRUSH baseBrush = inInspectorCard ? CreateSolidBrush(RGB(255, 255, 255)) : panelControlBrush_;
         bool ownsBaseBrush = inInspectorCard;
@@ -25711,40 +26259,11 @@ void RefreshUiFeedbackTicker() {
             }
         } else if (FullEditorVisible() &&
             (id == kButtonChromaToleranceScrub || id == kButtonChromaConnectivityScrub)) {
-            const std::wstring captionText(caption);
-            const auto separator = captionText.find_last_of(L' ');
-            const int valueWidth = std::clamp<int>(Ui(44), Ui(36), static_cast<int>((rect.right - rect.left) / 3));
             RECT label = rect;
             label.left += Ui(10);
-            label.right = std::max(label.left, rect.right - valueWidth - Ui(8));
-
-            RECT valBadge;
-            valBadge.right = rect.right - Ui(6);
-            valBadge.left = valBadge.right - valueWidth;
-            valBadge.top = rect.top + Ui(4);
-            valBadge.bottom = rect.bottom - Ui(4);
-
-            COLORREF badgeBg = !enabled ? RGB(244, 246, 248) : (pressed ? RGB(181, 115, 53) : (hovered ? RGB(246, 236, 222) : RGB(241, 244, 247)));
-            COLORREF badgeBorder = !enabled ? RGB(232, 235, 238) : (pressed ? RGB(181, 115, 53) : (hovered ? RGB(225, 185, 145) : RGB(225, 228, 232)));
-            COLORREF badgeText = !enabled ? RGB(172, 178, 186) : (pressed ? RGB(255, 255, 255) : (hovered ? RGB(160, 90, 30) : RGB(30, 41, 59)));
-
-            roundRectSurfaceCache_.Paint(
-                item->hDC,
-                valBadge,
-                UiF(3.5f),
-                drawSurface ? background : baseColor,
-                true,
-                badgeBg,
-                true,
-                badgeBorder,
-                1.0f);
-
-            const std::wstring name = captionText.substr(0, separator);
-            const std::wstring number = separator == std::wstring::npos ? L"" : captionText.substr(separator + 1);
+            label.right -= Ui(6);
             SetTextColor(item->hDC, text);
-            DrawTextW(item->hDC, name.c_str(), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SetTextColor(item->hDC, badgeText);
-            DrawTextW(item->hDC, number.c_str(), -1, &valBadge, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(item->hDC, caption, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else if (id == kButtonRedactFill) {
             RECT swatch = rect;
             swatch.left += Ui(7);
@@ -25861,7 +26380,60 @@ void RefreshUiFeedbackTicker() {
             HBRUSH frameBrush = CreateSolidBrush(hovered ? RGB(197, 137, 78) : RGB(112, 118, 116));
             FrameRect(item->hDC, &swatch, frameBrush);
             DeleteObject(frameBrush);
-        } else if (id == kButtonCropAspectMenu) {
+        } else if (id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
+            id == kButtonTransformExpandBgTransparent || id == kButtonTransformExpandBgWhite || id == kButtonTransformExpandBgColor) {
+            SIZE textSize{};
+            const int captionLen = lstrlenW(caption);
+            GetTextExtentPoint32W(item->hDC, caption, captionLen, &textSize);
+            const int iconSize = Ui(12);
+            const int iconGap = Ui(5);
+            const int contentWidth = iconSize + iconGap + textSize.cx;
+            const int left = rect.left + std::max(Ui(5), static_cast<int>((rect.right - rect.left - contentWidth) / 2));
+            const int cy = (rect.top + rect.bottom) / 2;
+            const int iconTop = cy - iconSize / 2;
+            if (id == kButtonChromaBackgroundTransparent || id == kButtonTransformExpandBgTransparent) {
+                const RECT iconRect{left, iconTop, left + iconSize, iconTop + iconSize};
+                const int cell = std::max(2, iconSize / 3);
+                HBRUSH darkBrush = CreateSolidBrush(RGB(196, 200, 206));
+                HBRUSH lightBrush = CreateSolidBrush(RGB(246, 247, 249));
+                for (int y = iconRect.top; y < iconRect.bottom; y += cell) {
+                    for (int x = iconRect.left; x < iconRect.right; x += cell) {
+                        const bool alt = (((x - iconRect.left) / cell) + ((y - iconRect.top) / cell)) & 1;
+                        RECT cellRc{x, y, std::min<LONG>(x + cell, iconRect.right), std::min<LONG>(y + cell, iconRect.bottom)};
+                        FillRect(item->hDC, &cellRc, alt ? darkBrush : lightBrush);
+                    }
+                }
+                DeleteObject(lightBrush);
+                DeleteObject(darkBrush);
+                const COLORREF frameColor = (active && isInspectorChoice)
+                    ? RGB(255, 255, 255) : RGB(168, 174, 182);
+                HBRUSH frame = CreateSolidBrush(frameColor);
+                FrameRect(item->hDC, &iconRect, frame);
+                DeleteObject(frame);
+            } else {
+                const std::uint32_t swatchRgb = (id == kButtonTransformExpandBgWhite)
+                    ? 0xFFFFFFu
+                    : ((id == kButtonTransformExpandBgColor) ? ActiveTransformBgRgb() : EffectiveChromaMatte().rgb);
+                const COLORREF dotColor = RGB(
+                    (swatchRgb >> 16) & 0xffu,
+                    (swatchRgb >> 8) & 0xffu,
+                    swatchRgb & 0xffu);
+                const COLORREF ringColor = (active && isInspectorChoice)
+                    ? RGB(255, 255, 255) : RGB(168, 174, 182);
+                qiewer::editorshell::PaintSmoothCircle(
+                    item->hDC,
+                    static_cast<float>(left) + static_cast<float>(iconSize) * 0.5f,
+                    static_cast<float>(cy),
+                    static_cast<float>(iconSize) * 0.5f,
+                    dotColor,
+                    true,
+                    ringColor,
+                    std::max(1.0f, UiF(1.2f)));
+            }
+            RECT textRect{left + iconSize + iconGap, rect.top, rect.right - Ui(4), rect.bottom};
+            DrawTextW(item->hDC, caption, captionLen, &textRect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        } else if (id == kButtonCropAspectMenu || id == kButtonTransformUnit || id == kButtonTransformPreset) {
             const std::wstring aspectCaption(caption);
             RECT textRect = rect;
             textRect.right = std::max(textRect.left, textRect.right - Ui(17));
@@ -35865,6 +36437,7 @@ void RefreshUiFeedbackTicker() {
         if (!ComparePaneShowsThumbnailBrowser(pane)) return false;
         const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
         if (compareThumbnailBrowserStates_[roleIndex].closing) return true;
+        const int previousActivePane = thumbnailChromeActiveComparePane_;
         thumbnailChromeActiveComparePane_ = pane;
         const auto chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
         const auto hitChrome = [&](const D2D1_RECT_F& rect) {
@@ -35906,7 +36479,9 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport(); return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::FilterButton) {
-            const bool opening=!normalThumbnailFilterExpanded_; CloseThumbnailPopupPanels(false); normalThumbnailFilterExpanded_=opening;
+            const bool opening = !normalThumbnailFilterExpanded_ || previousActivePane != pane;
+            CloseThumbnailPopupPanels(false);
+            normalThumbnailFilterExpanded_ = opening;
             EnsureThumbnailCustomFilterEdit(); SetFocus(hwnd_); LayoutThumbnailSearchEdit(); InvalidateImageViewport(); return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::FilterReset) {
@@ -35914,7 +36489,9 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::SortButton) {
-            const bool opening=!normalThumbnailSortExpanded_; CloseThumbnailPopupPanels(false); normalThumbnailSortExpanded_=opening;
+            const bool opening = !normalThumbnailSortExpanded_ || previousActivePane != pane;
+            CloseThumbnailPopupPanels(false);
+            normalThumbnailSortExpanded_ = opening;
             SetFocus(hwnd_); LayoutThumbnailSearchEdit(); InvalidateImageViewport(); return true;
         }
         if (action == fasticc::ThumbnailChromeHitAction::SortAscending) {
@@ -36262,11 +36839,19 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    fasticc::MatteBackgroundState EffectiveChromaMatte() const noexcept {
+        if (chromaPickerPreviewActive_) {
+            return fasticc::MatteBackgroundState{true, chromaPickerPreviewRgb_};
+        }
+        return CurrentEditSessionState().matte;
+    }
+
     void DrawChromaPreviewBackground(const D2D1_RECT_F& destination) {
         if (!renderTarget_ || !IsChromaMode()) return;
+        const fasticc::MatteBackgroundState matte = EffectiveChromaMatte();
         renderTarget_->PushAxisAlignedClip(destination, D2D1_ANTIALIAS_MODE_ALIASED);
         ID2D1SolidColorBrush* brush = nullptr;
-        if (chromaBackgroundMode_ == ChromaBackgroundMode::Transparent) {
+        if (!matte.enabled) {
             if (EnsureChromaCheckerBrush()) {
                 renderTarget_->FillRectangle(destination, chromaCheckerBrush_);
             } else {
@@ -36275,17 +36860,16 @@ void RefreshUiFeedbackTicker() {
                 SafeRelease(brush);
             }
         } else {
-            D2D1_COLOR_F color = D2D1::ColorF(0.0f, 0.0f, 0.0f);
-            if (chromaBackgroundMode_ == ChromaBackgroundMode::White) color = D2D1::ColorF(1.0f, 1.0f, 1.0f);
-            else if (chromaBackgroundMode_ == ChromaBackgroundMode::Green) color = D2D1::ColorF(0.0f, 1.0f, 0.0f);
-            else if (chromaBackgroundMode_ == ChromaBackgroundMode::Red) color = D2D1::ColorF(1.0f, 0.0f, 0.0f);
+            const D2D1_COLOR_F color = D2D1::ColorF(
+                static_cast<float>((matte.rgb >> 16) & 0xffu) / 255.0f,
+                static_cast<float>((matte.rgb >> 8) & 0xffu) / 255.0f,
+                static_cast<float>(matte.rgb & 0xffu) / 255.0f);
             renderTarget_->CreateSolidColorBrush(MapColorForTarget(color), &brush);
             if (brush) renderTarget_->FillRectangle(destination, brush);
             SafeRelease(brush);
         }
         renderTarget_->PopAxisAlignedClip();
     }
-
     static std::wstring FormatFileSize(std::uint64_t bytes) {
         return fasticc::FormatDisplayFileSize(bytes);
     }
@@ -36473,8 +37057,12 @@ void RefreshUiFeedbackTicker() {
         return fasticc::FormatShootingMetadata(metadata);
     }
 
+    bool CurrentFileDetailsHidden() const noexcept {
+        return editWorkspaceRuntime_.Active() ? !editFileDetailsVisible_ : fileDetailsHidden_;
+    }
+
     bool ShootingInfoSourceCurrent(const ShootingInfoRead& read) const {
-        return !shuttingDown_.load() && currentImageInfoExpanded_ && !fileDetailsHidden_ &&
+        return !shuttingDown_.load() && currentImageInfoExpanded_ && !CurrentFileDetailsHidden() &&
             currentImageMatchesSource_ && !navigationAwaitingNewFrame_ &&
             ActiveWorkspaceSurface() == WorkspaceSurface::Image && !editWorkspaceRuntime_.Active() &&
             read.loadGeneration == imageLoad_.CurrentGeneration() &&
@@ -36560,11 +37148,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CurrentImageInfoContainsPoint(int x, int y) const {
-        if (fileDetailsHidden_ || workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+        if (CurrentFileDetailsHidden() || workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
             SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
             colorSamplerActive_ || ocrBoxSelectionActive_ ||
             normalThumbnailBrowserState_.visible || RunningImagePanelContainsPoint(x, y) ||
-            TemporaryGroupPanelContainsPoint(x, y) || ToolbarPanelContainsPoint(x, y)) return false;
+            TemporaryGroupPanelContainsPoint(x, y) ||
+            (editWorkspaceRuntime_.Active() ? EditorChromeContainsPoint(x, y) : ToolbarPanelContainsPoint(x, y))) {
+            return false;
+        }
         const auto hit = [&](const D2D1_RECT_F& rect) {
             return rect.right > rect.left && rect.bottom > rect.top &&
                 IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
@@ -36723,7 +37314,7 @@ void RefreshUiFeedbackTicker() {
         currentImageFormatBadgeRect_ = D2D1::RectF();
         const bool modelActive = CurrentBrowseContentIsModel() &&
             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
-        if (fileDetailsHidden_) { SyncAdvancedPreviewToolbarOcclusion(); return; }
+        if (CurrentFileDetailsHidden()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         if (!renderTarget_ || !imageInfoTextFormat_ ||
             workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
             SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
@@ -36756,7 +37347,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = CurrentSourcePath();
         const bool transientSource = path.empty() && !transientSourceDisplayName_.empty();
         const bool sourceMatchesImage = transientSource || hdrBrowse ||
-            pdfRuntime_.DocumentActive() ||
+            pdfRuntime_.DocumentActive() || editWorkspaceRuntime_.Active() ||
             ((currentImageMatchesSource_ || dirty_ || editWorkspaceRuntime_.RecipeSourceImage()) &&
              SamePath(path, currentSourceInfoPath_));
         std::wstring text;
@@ -36777,6 +37368,13 @@ void RefreshUiFeedbackTicker() {
             appendFaces(info.sourceFaces.triangles, L" 三角面");
             appendFaces(info.sourceFaces.quads, L" 四边面");
             appendFaces(info.sourceFaces.ngons, L" 多边面");
+            if (info.hasOptimizedVariant && info.showingOptimized && info.originalTriangleCount > 0u) {
+                const std::uint64_t curTris = info.sourceFaces.triangles + info.sourceFaces.quads * 2u;
+                const double pct = (1.0 - static_cast<double>(curTris) / static_cast<double>(info.originalTriangleCount)) * 100.0;
+                wchar_t pctBuf[32]{};
+                swprintf_s(pctBuf, L"%.1f%%", pct);
+                text += L"  ·  优化后 (-" + std::wstring(pctBuf) + L")";
+            }
             text += L"  ·  " + FormatFileSizeWithUnknown(info.sourceBytes, info.sourceBytes != 0u);
             formatLabel = DisplayFormatName(path);
         } else if (sourceMatchesImage && (currentImage_ || hdrBrowse)) {
@@ -36862,6 +37460,15 @@ void RefreshUiFeedbackTicker() {
 
         RECT viewport{};
         GetClientRect(hwnd_, &viewport);
+        if (FullEditorVisible()) {
+            const auto safe = CurrentEditorShellLayout().safeCanvas;
+            if (safe.right > safe.left && safe.bottom > safe.top) {
+                viewport.left = static_cast<LONG>(std::floor(safe.left));
+                viewport.top = static_cast<LONG>(std::floor(safe.top));
+                viewport.right = static_cast<LONG>(std::ceil(safe.right));
+                viewport.bottom = static_cast<LONG>(std::ceil(safe.bottom));
+            }
+        }
         const float margin = UiF(10.0f);
         const float horizontalPadding = UiF((shootingSection && expansionProgress > 0.001f) ? 10.0f : 6.0f);
         const float verticalPadding = UiF(3.0f);
@@ -36946,9 +37553,11 @@ void RefreshUiFeedbackTicker() {
                 static_cast<float>(viewport.bottom) - footerHeight - margin),
             static_cast<float>(viewport.right) - margin,
             static_cast<float>(viewport.bottom) - margin);
-        combinedRect = KeepMetadataHudClearOfPersistentOverlays(combinedRect, D2D1::RectF(
-            static_cast<float>(viewport.left), static_cast<float>(viewport.top),
-            static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)));
+        if (!FullEditorVisible()) {
+            combinedRect = KeepMetadataHudClearOfPersistentOverlays(combinedRect, D2D1::RectF(
+                static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+                static_cast<float>(viewport.right), static_cast<float>(viewport.bottom)));
+        }
         combinedRect.left = std::max(static_cast<float>(viewport.left) + margin, combinedRect.right - totalWidth);
         const D2D1_RECT_F formatBadgeRect = D2D1::RectF(
             combinedRect.right - formatBadgeWidth, combinedRect.bottom - footerHeight,
@@ -37349,7 +37958,7 @@ void RefreshUiFeedbackTicker() {
                 if (cropCanvasRotated || std::fabs(rotationAngle) > 0.01f || flipAnimating) {
                     renderTarget_->SetTransform(previousTransform);
                 }
-                if (!editInspectionPresentation && IsCropMode()) DrawCropOverlay(destination);
+                if (!editInspectionPresentation && CropOverlayInteractive()) DrawCropOverlay(destination);
                 if (!editInspectionPresentation && IsSplitMode()) DrawSplitOverlay(destination);
                 if (!editInspectionPresentation && IsRedactMode()) DrawRedactOverlay();
                 if (clipToOcrImagePane) renderTarget_->PopAxisAlignedClip();
@@ -37897,6 +38506,134 @@ void RefreshUiFeedbackTicker() {
                 IDWriteTextFormat* hintFormat = editorInspectorHintFormat_ ? editorInspectorHintFormat_ : timelineTextFormat_;
                 fasticc::DrawEditorInspectorCards(target, *timelineTextFormat_, *hintFormat,
                     layout, UiF(8.0f), editorCardResetFeedback_, acquireBrush);
+                if (editActiveTool_ == fasticc::EditTool::CropTransform && hintFormat) {
+                    const D2D1_RECT_F viewport = EditorRect(shell.inspectorViewport);
+                    const bool pushedClip = viewport.right > viewport.left && viewport.bottom > viewport.top;
+                    if (pushedClip) {
+                        target.PushAxisAlignedClip(viewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    }
+                    ID2D1SolidColorBrush* infoBrush = acquireBrush(
+                        D2D1::ColorF(71.0f / 255.0f, 85.0f / 255.0f, 105.0f / 255.0f));
+                    ID2D1SolidColorBrush* hintTextBrush = acquireBrush(
+                        D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f));
+                    const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
+                    const auto [expandBaseW, expandBaseH] = EditExpandBaseDimensions();
+                    const auto [infoW, infoH] =
+                        editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins
+                            ? std::pair<UINT, UINT>{expandBaseW, expandBaseH}
+                            : std::pair<UINT, UINT>{resizeBaseW, resizeBaseH};
+                    const unsigned int dpi = EffectiveEditDpi();
+                    const auto& activeCrop = CurrentEditSessionState().crop;
+                    for (const auto& action : layout.actions) {
+                        if (!action.visible) continue;
+                        if (action.id == fasticc::EditorInspectorActionId::TransformCurrentInfo && infoBrush) {
+                            std::wstring currentLine;
+                            if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize &&
+                                activeCrop.HasResize()) {
+                                currentLine = L"当前 " + std::to_wstring(infoW) + L"×" +
+                                    std::to_wstring(infoH) + L" → " +
+                                    std::to_wstring(activeCrop.resizeWidthPx) + L"×" +
+                                    std::to_wstring(activeCrop.resizeHeightPx) + L" px · " +
+                                    std::to_wstring(dpi) + L" DPI";
+                                if (editorTransformUnit_ != TransformSizeUnit::Pixels) {
+                                    currentLine += L" (" + FormatTransformValue(activeCrop.resizeWidthPx, editorTransformUnit_, dpi) +
+                                        L"×" + FormatTransformValue(activeCrop.resizeHeightPx, editorTransformUnit_, dpi) +
+                                        L" " + TransformUnitShortSuffix(editorTransformUnit_) + L")";
+                                }
+                            } else {
+                                currentLine = L"当前 " + std::to_wstring(infoW) + L"×" +
+                                    std::to_wstring(infoH) + L" px · " + std::to_wstring(dpi) + L" DPI";
+                                if (editorTransformUnit_ != TransformSizeUnit::Pixels) {
+                                    currentLine += L" (" + FormatTransformValue(infoW, editorTransformUnit_, dpi) +
+                                        L"×" + FormatTransformValue(infoH, editorTransformUnit_, dpi) +
+                                        L" " + TransformUnitShortSuffix(editorTransformUnit_) + L")";
+                                }
+                            }
+                            hintFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            hintFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            target.DrawTextW(currentLine.c_str(), static_cast<UINT32>(currentLine.size()),
+                                hintFormat, EditorRect(action.bounds), infoBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        } else if (action.id == fasticc::EditorInspectorActionId::TransformOutputHint && hintTextBrush) {
+                            std::wstring outLine;
+                            if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+                                const UINT outW = expandBaseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_;
+                                const UINT outH = expandBaseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_;
+                                outLine = L"画布 " + std::to_wstring(expandBaseW) + L"×" + std::to_wstring(expandBaseH) +
+                                    L" → " + std::to_wstring(outW) + L"×" + std::to_wstring(outH) + L" px";
+                                if (editorTransformUnit_ != TransformSizeUnit::Pixels) {
+                                    outLine += L" (" + FormatTransformValue(outW, editorTransformUnit_, dpi) +
+                                        L"×" + FormatTransformValue(outH, editorTransformUnit_, dpi) + L" " +
+                                        TransformUnitShortSuffix(editorTransformUnit_) + L")";
+                                }
+                            } else {
+                                const UINT rw = editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : resizeBaseW;
+                                const UINT rh = editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : resizeBaseH;
+                                outLine = L"目标 " + std::to_wstring(rw) + L"×" + std::to_wstring(rh) + L" px";
+                                if (resizeBaseW > 0u && resizeBaseH > 0u && rw > 0u && rh > 0u) {
+                                    const bool ratioDiffers = fasticc::CanvasResizeNeedsFitChoice(
+                                        resizeBaseW, resizeBaseH, rw, rh);
+                                    if (ratioDiffers) {
+                                        const double srcRatio = static_cast<double>(resizeBaseW) / static_cast<double>(resizeBaseH);
+                                        const double dstRatio = static_cast<double>(rw) / static_cast<double>(rh);
+                                        if (editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain) {
+                                            const double scale = std::min(
+                                                static_cast<double>(rw) / static_cast<double>(resizeBaseW),
+                                                static_cast<double>(rh) / static_cast<double>(resizeBaseH));
+                                            const UINT fitW = static_cast<UINT>(std::clamp<long>(std::lround(resizeBaseW * scale), 1L, static_cast<long>(rw)));
+                                            const UINT fitH = static_cast<UINT>(std::clamp<long>(std::lround(resizeBaseH * scale), 1L, static_cast<long>(rh)));
+                                            const UINT totalPadX = rw > fitW ? (rw - fitW) : 0u;
+                                            const UINT totalPadY = rh > fitH ? (rh - fitH) : 0u;
+                                            const UINT padX = totalPadX / 2u;
+                                            const UINT padY = totalPadY / 2u;
+                                            if (totalPadX > 0u) {
+                                                outLine += totalPadX == 1u
+                                                    ? L" · 完整保留，左右补 1 px"
+                                                    : L" · 完整保留，左右各补 " + std::to_wstring(padX) + L" px";
+                                            } else if (totalPadY > 0u) {
+                                                outLine += totalPadY == 1u
+                                                    ? L" · 完整保留，上下补 1 px"
+                                                    : L" · 完整保留，上下各补 " + std::to_wstring(padY) + L" px";
+                                            } else {
+                                                outLine += L" · 完整保留";
+                                            }
+                                        } else {
+                                            if (srcRatio > dstRatio) {
+                                                const UINT cropW = static_cast<UINT>(std::clamp<long>(std::lround(resizeBaseH * dstRatio), 1L, static_cast<long>(resizeBaseW)));
+                                                const UINT totalTrimX = resizeBaseW > cropW ? (resizeBaseW - cropW) : 0u;
+                                                const UINT trimX = totalTrimX / 2u;
+                                                outLine += totalTrimX == 1u
+                                                    ? L" · 裁切铺满，左右裁 1 px"
+                                                    : L" · 裁切铺满，左右各裁 " + std::to_wstring(trimX) + L" px";
+                                            } else {
+                                                const UINT cropH = static_cast<UINT>(std::clamp<long>(std::lround(resizeBaseW / dstRatio), 1L, static_cast<long>(resizeBaseH)));
+                                                const UINT totalTrimY = resizeBaseH > cropH ? (resizeBaseH - cropH) : 0u;
+                                                const UINT trimY = totalTrimY / 2u;
+                                                outLine += totalTrimY == 1u
+                                                    ? L" · 裁切铺满，上下裁 1 px"
+                                                    : L" · 裁切铺满，上下各裁 " + std::to_wstring(trimY) + L" px";
+                                            }
+                                        }
+                                    } else if (rw < resizeBaseW || rh < resizeBaseH) {
+                                        outLine += L" · 等比缩小（正好填满）";
+                                    } else if (rw > resizeBaseW || rh > resizeBaseH) {
+                                        outLine += L" · 等比放大（正好填满）";
+                                    } else {
+                                        outLine += L" · 与当前尺寸一致";
+                                    }
+                                }
+                            }
+                            hintFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            hintFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                            target.DrawTextW(outLine.c_str(), static_cast<UINT32>(outLine.size()),
+                                hintFormat, EditorRect(action.bounds), hintTextBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        }
+                    }
+                    SafeRelease(hintTextBrush);
+                    SafeRelease(infoBrush);
+                    if (pushedClip) {
+                        target.PopAxisAlignedClip();
+                    }
+                }
             }
 
             timelineTextFormat_->SetTextAlignment(alignment);
@@ -40571,6 +41308,19 @@ void RefreshUiFeedbackTicker() {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    void ToggleEditFileDetailsHud(WPARAM key = 0) {
+        if (fileDetailsToggleKeyDown_ || !editWorkspaceRuntime_.Active()) return;
+        fileDetailsToggleKeyDown_ = true;
+        fileDetailsActiveKey_ = key;
+        editFileDetailsVisible_ = !editFileDetailsVisible_;
+        if (!editFileDetailsVisible_) {
+            CancelShootingInfoRead();
+            currentImageInfoExpanded_ = false;
+        }
+        InvalidateCurrentImageInfoArea();
+        InvalidateImageViewport();
+    }
+
     void ToggleDetailsPresentationFallback(WPARAM key = 0) {
         if (fileDetailsToggleKeyDown_) return;
         fileDetailsToggleKeyDown_ = true;
@@ -41256,6 +42006,10 @@ void RefreshUiFeedbackTicker() {
             if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
             if (const short delta = KeyZoomDelta(key)) { StartSmoothZoom(delta, ViewportCenterPoint()); return; }
             if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
+            if (ShortcutMatchesWithControl(settings_.shortcutFileDetails, key, control)) {
+                ToggleEditFileDetailsHud(key);
+                return;
+            }
             return;
         }
         if (ShortcutMatchesWithControl(settings_.shortcutRedo, key, control)) { RedoEditSessionState(); return; }
@@ -41279,6 +42033,10 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
         if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
         if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
+        if (ShortcutMatchesWithControl(settings_.shortcutFileDetails, key, control)) {
+            ToggleEditFileDetailsHud(key);
+            return;
+        }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
         // Editing is a self-contained session. No browser/global shortcut is
         // allowed to fall through (including F thumbnail browsing, delete,
@@ -41597,6 +42355,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleKey(WPARAM key) {
+        if (key == VK_ESCAPE && fasticc::numeric_scrub::IsNumericScrubDragging(GetCapture())) {
+            fasticc::numeric_scrub::CancelActiveNumericScrub(GetCapture());
+            return;
+        }
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (key == VK_TAB && !control && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
             modeHelpButton_ && IsWindowVisible(modeHelpButton_) &&
@@ -42584,6 +43346,8 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewBrowsePending_ = false;
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
+        modelOptimizePanel_.Hide();
+        modelOptimizePanel_.SetBusy(false);
         advancedPreviewHost_.OnCurrentFileChanged(path, generation);
 
         FileIdentityRecord identity = QueryFileIdentity(
@@ -45956,10 +46720,16 @@ void RefreshUiFeedbackTicker() {
         RECT button{};
         GetWindowRect(previewPbrControlsButton_, &button);
         ShowRoundedContextPopup(std::move(items), button.left, button.top, false, true);
+        if (contextPopupWindow_) contextPopupOwnerButton_ = previewPbrControlsButton_;
     }
 
     void ShowPbrRootMenu() {
         if (!IsPbrPreviewActive()) return;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+            contextPopupOwnerButton_ == previewPbrControlsButton_) {
+            CloseContextPopup();
+            return;
+        }
         std::vector<ContextPopupItem> items;
         items.reserve(14u);
         items.push_back({kPbrMenuPreset, L"预设", true, false});
@@ -46632,7 +47402,116 @@ void RefreshUiFeedbackTicker() {
             pendingModelPreviewCommand_.reset();
             ExecuteAdvancedPreviewCommand(command);
         }
+        modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), CurrentSourcePath(), true);
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ToggleModelOptimizePanel() {
+        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D ||
+            modelStaticPreviewActive_) {
+            return;
+        }
+        modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), CurrentSourcePath(), false);
+        modelOptimizePanel_.Toggle();
+    }
+
+    void StartModelOptimize(const qiewer::preview::optimize::ModelOptimizeOptions& options) {
+        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+        const std::wstring path = CurrentSourcePath();
+        const std::uint64_t generation = imageLoad_.CurrentGeneration();
+        if (path.empty()) return;
+        if (!ArmOwnerCompletionTimer() ||
+            !advancedPreviewHost_.RequestModelOptimize(path, generation, options)) {
+            ShowToast(L"已有模型优化任务正在执行或 3D 视口尚未就绪", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const auto info = advancedPreviewHost_.CurrentModelInfo();
+        const bool willBake = info.textureSummary.hasAnyTexture != 0u &&
+                              options.enableBake &&
+                              options.uvStrategy == qiewer::preview::optimize::OptimizeUvStrategy::RebuildAndBake;
+        modelOptimizePanel_.SetBusy(
+            true,
+            willBake ? L"正在清理、减面、展 UV 与无光影迁移贴图…" : L"正在清理网格并执行自适应减面…");
+        BeginOverlayLease(
+            fasticc::OverlayLeaseKind::ForegroundLoad, generation,
+            willBake ? L"正在优化 3D 模型并迁移贴图…" : L"正在优化 3D 模型几何…");
+        UpdateToolbarState();
+    }
+
+    void CancelModelOptimizeFromUi() {
+        advancedPreviewHost_.CancelModelOptimize();
+        modelOptimizePanel_.SetBusy(false);
+        modelOptimizePanel_.SetStatusNotice(L"已取消模型优化");
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+        UpdateToolbarState();
+    }
+
+    void SwitchModelOptimizeVariant(bool showOptimized) {
+        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+        const std::wstring path = CurrentSourcePath();
+        const std::uint64_t generation = imageLoad_.CurrentGeneration();
+        if (path.empty()) return;
+        if (!ArmOwnerCompletionTimer() ||
+            !advancedPreviewHost_.RequestSwitchModelVariant(path, generation, showOptimized)) {
+            return;
+        }
+        modelOptimizePanel_.SetBusy(true, showOptimized ? L"正在切换至优化后模型…" : L"正在切换回原始模型…");
+    }
+
+    void BeginModelOptimizeExport() {
+        if (advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+        const auto info = advancedPreviewHost_.CurrentModelInfo();
+        if (!info.hasOptimizedVariant) {
+            ShowToast(L"请先执行一次模型优化预览后再导出", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const std::wstring srcPath = CurrentSourcePath();
+        const auto defFmt = qiewer::preview::optimize::ResolveDefaultExportFormat(srcPath, info.textureSummary);
+        const std::wstring stem = std::filesystem::path(srcPath).stem().wstring();
+        const std::wstring baseName = (stem.empty() ? L"model" : stem) + L"_optimized";
+        const std::wstring suggested = baseName + qiewer::preview::optimize::ExportFormatExtension(defFmt);
+
+        wchar_t fileBuf[32768]{};
+        wcsncpy_s(fileBuf, suggested.c_str(), _TRUNCATE);
+        const std::wstring initDir = std::filesystem::path(srcPath).parent_path().wstring();
+
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter =
+            L"glTF Binary (*.glb)\0*.glb\0"
+            L"Wavefront OBJ (*.obj)\0*.obj\0"
+            L"Binary STL (*.stl)\0*.stl\0\0";
+        ofn.nFilterIndex = defFmt == qiewer::preview::optimize::ModelExportFormat::Obj
+            ? 2u : (defFmt == qiewer::preview::optimize::ModelExportFormat::Stl ? 3u : 1u);
+        ofn.lpstrFile = fileBuf;
+        ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
+        ofn.lpstrInitialDir = initDir.empty() ? nullptr : initDir.c_str();
+        ofn.lpstrTitle = L"导出优化后的 3D 模型";
+        ofn.lpstrDefExt = defFmt == qiewer::preview::optimize::ModelExportFormat::Obj
+            ? L"obj" : (defFmt == qiewer::preview::optimize::ModelExportFormat::Stl ? L"stl" : L"glb");
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (!GetSaveFileNameW(&ofn)) return;
+
+        const std::wstring outputPath(fileBuf);
+        auto chosenFmt = qiewer::preview::optimize::ModelExportFormat::Glb;
+        const auto ext = qiewer::preview::detail::ExtensionView(outputPath);
+        if (qiewer::preview::detail::EqualsExtension(ext, L".stl")) {
+            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Stl;
+        } else if (qiewer::preview::detail::EqualsExtension(ext, L".obj")) {
+            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Obj;
+        } else if (ofn.nFilterIndex == 2u) {
+            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Obj;
+        } else if (ofn.nFilterIndex == 3u) {
+            chosenFmt = qiewer::preview::optimize::ModelExportFormat::Stl;
+        }
+
+        if (advancedPreviewHost_.RequestModelExport(outputPath, chosenFmt)) {
+            ShowToast(L"正在后台导出优化后的 3D 模型…");
+            modelOptimizePanel_.SetStatusNotice(L"正在导出模型…");
+        } else {
+            ShowToast(L"无法启动模型导出（已有导出任务或目标不可用）", fasticc::UiToastKind::WarningOrError);
+        }
     }
 
     bool ActivateModelRealtimeFromInteraction(
@@ -48962,6 +49841,11 @@ void RefreshUiFeedbackTicker() {
 
     void ShowPdfOcrMenu() {
         if (!pdfRuntime_.DocumentActive() || !pdfOcrButton_ || !IsWindow(pdfOcrButton_)) return;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+            contextPopupOwnerButton_ == pdfOcrButton_) {
+            CloseContextPopup();
+            return;
+        }
         std::vector<ContextPopupItem> items;
         items.push_back(ContextPopupItem{kPdfOcrEntireDocument, L"整个文档识别", pdfRuntime_.Document().PageCount() > 0u && !ocrBusy_, false});
         items.push_back(ContextPopupItem{kPdfOcrCurrentPage, L"单页内容识别", pdfRuntime_.Document().PageCount() > 0u && !ocrBusy_, false});
@@ -48969,6 +49853,7 @@ void RefreshUiFeedbackTicker() {
         RECT button{};
         GetWindowRect(pdfOcrButton_, &button);
         ShowRoundedContextPopup(std::move(items), button.left, button.top, true, true);
+        if (contextPopupWindow_) contextPopupOwnerButton_ = pdfOcrButton_;
     }
 
     void BeginPdfSelectionBoxOcr() {
@@ -49397,6 +50282,8 @@ void RefreshUiFeedbackTicker() {
         // state is left immediately below, before any normal-toolbar layout/state
         // is committed, so ActiveWorkspaceSurface() cannot be torn between modes.
         const bool toolbarTransition = BeginToolbarContentTransition();
+        modelOptimizePanel_.Hide();
+        modelOptimizePanel_.SetBusy(false);
         advancedPreviewHost_.LeaveAdvanced(restoreHdrBrowse);
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
@@ -49791,6 +50678,42 @@ void RefreshUiFeedbackTicker() {
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Export) {
             ShowToast(success && applied ? L"PBR 导出完成" : (error.empty() ? L"PBR 导出失败" : error),
                 (success && applied) ? fasticc::UiToastKind::ActionSuccess : fasticc::UiToastKind::WarningOrError);
+        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelOptimize) {
+            modelOptimizePanel_.SetBusy(false);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+            if (success && applied) {
+                const auto info = advancedPreviewHost_.CurrentModelInfo();
+                modelOptimizePanel_.SyncModelState(info, path, false);
+                const std::uint64_t curT = info.sourceFaces.triangles + info.sourceFaces.quads * 2u;
+                std::wstring msg = L"模型优化完成：" + std::to_wstring(curT) + L" 面";
+                if (info.skippedUvAndBake && info.textureSummary.hasAnyTexture == 0u) {
+                    msg += L"（无贴图已跳过 UV）";
+                }
+                modelOptimizePanel_.SetStatusNotice(msg, false);
+                ShowToast(msg, fasticc::UiToastKind::ActionSuccess);
+            } else {
+                const std::wstring msg = error.empty() ? L"模型优化失败或已取消" : error;
+                modelOptimizePanel_.SetStatusNotice(msg, true);
+                ShowToast(msg, fasticc::UiToastKind::WarningOrError);
+            }
+        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelSwitchVariant) {
+            modelOptimizePanel_.SetBusy(false);
+            if (success && applied) {
+                modelOptimizePanel_.SyncModelState(advancedPreviewHost_.CurrentModelInfo(), path, false);
+            } else if (!error.empty()) {
+                ShowToast(error, fasticc::UiToastKind::WarningOrError);
+            }
+        } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::ModelExport) {
+            if (success && applied) {
+                const std::wstring fn = std::filesystem::path(completion->exportOutputPath).filename().wstring();
+                const std::wstring msg = L"模型导出完成：" + fn;
+                modelOptimizePanel_.SetStatusNotice(msg, false);
+                ShowToast(msg, fasticc::UiToastKind::ActionSuccess);
+            } else {
+                const std::wstring msg = error.empty() ? L"模型导出失败" : error;
+                modelOptimizePanel_.SetStatusNotice(msg, true);
+                ShowToast(msg, fasticc::UiToastKind::WarningOrError);
+            }
         }
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
@@ -50209,6 +51132,8 @@ void RefreshUiFeedbackTicker() {
         // or when a previous advanced presentation must be torn down.
         if (previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||
             previewHostWasActive) {
+            modelOptimizePanel_.Hide();
+            modelOptimizePanel_.SetBusy(false);
             advancedPreviewHost_.OnCurrentFileChanged(
                 requestedPath, generation,
                 deferredPreviewOwnsPresentation || preserveRasterPreviewSurface);
@@ -50838,6 +51763,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CanSwitchImageFormatBadge() const {
+        if (editWorkspaceRuntime_.Active()) return false;
         return CanSwitchCmykProof() || CanSwitchRawJpegGroupMember();
     }
 
@@ -51464,6 +52390,125 @@ void RefreshUiFeedbackTicker() {
             RestartSequenceTimer();
             UpdateTitle();
         }
+    }
+
+    void AttachSequenceNumericScrub(HWND edit, UINT cid) {
+        if (!edit) return;
+        fasticc::numeric_scrub::NumericScrubCallbacks cb;
+        cb.unfocusTarget = hwnd_;
+        cb.forwardWheelToParent = false;
+        if (cid == kEditSequenceFrame) {
+            cb.canInteract = [this, edit] {
+                return SequenceActive() && IsWindowEnabled(edit) != FALSE;
+            };
+            cb.getSpec = [this] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = 1.0;
+                spec.maxValue = static_cast<double>(std::max<std::size_t>(1u, sequenceSession_.Frames().size()));
+                spec.defaultValue = 1.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 4.0;
+                spec.shiftStep = 10.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                return spec;
+            };
+            cb.getValue = [this] {
+                return static_cast<double>(sequenceSession_.Cursor() + 1u);
+            };
+            cb.onScrubValue = [this, edit](double val, fasticc::numeric_scrub::ScrubModifier) {
+                if (!SequenceActive()) return;
+                const std::size_t count = std::max<std::size_t>(1u, sequenceSession_.Frames().size());
+                const std::size_t target = static_cast<std::size_t>(std::clamp<long long>(
+                    std::llround(val), 1ll, static_cast<long long>(count))) - 1u;
+                TryShowSequenceFrame(target, true);
+                sequenceSession_.BeginFrameControlUpdate();
+                SetControlTextIfChanged(edit, std::to_wstring(sequenceSession_.Cursor() + 1u));
+                sequenceSession_.EndFrameControlUpdate();
+                RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this](bool commit, bool changed, double startValue) {
+                if (!commit && changed && SequenceActive()) {
+                    const std::size_t count = std::max<std::size_t>(1u, sequenceSession_.Frames().size());
+                    const std::size_t target = static_cast<std::size_t>(std::clamp<long long>(
+                        std::llround(startValue), 1ll, static_cast<long long>(count))) - 1u;
+                    TryShowSequenceFrame(target, true);
+                }
+            };
+            cb.onReset = [this, edit] {
+                if (!SequenceActive()) return;
+                TryShowSequenceFrame(0u, true);
+                sequenceSession_.BeginFrameControlUpdate();
+                SetControlTextIfChanged(edit, std::to_wstring(sequenceSession_.Cursor() + 1u));
+                sequenceSession_.EndFrameControlUpdate();
+            };
+        } else {
+            cb.canInteract = [this, edit] {
+                return IsSequenceWorkspace() && !SequenceUsesEmbeddedAnimation() && IsWindowEnabled(edit) != FALSE;
+            };
+            cb.getSpec = [] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = static_cast<double>(kMinimumSequenceFps);
+                spec.maxValue = static_cast<double>(kMaximumSequenceFps);
+                spec.defaultValue = 30.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 4.0;
+                spec.shiftStep = 5.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                return spec;
+            };
+            cb.getValue = [this] {
+                return static_cast<double>(sequenceSession_.Fps());
+            };
+            cb.onScrubValue = [this, edit](double val, fasticc::numeric_scrub::ScrubModifier) {
+                if (!IsSequenceWorkspace() || SequenceUsesEmbeddedAnimation()) return;
+                const int fps = std::clamp(static_cast<int>(std::lround(val)), kMinimumSequenceFps, kMaximumSequenceFps);
+                sequenceSession_.SetFps(fps);
+                sequenceSession_.BeginFpsControlUpdate();
+                SetControlTextIfChanged(edit, std::to_wstring(fps));
+                sequenceSession_.EndFpsControlUpdate();
+                RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this, edit](bool commit, bool changed, double startValue) {
+                if (!IsSequenceWorkspace() || SequenceUsesEmbeddedAnimation()) return;
+                if (!commit && changed) {
+                    const int restoreFps = std::clamp(static_cast<int>(std::lround(startValue)),
+                        kMinimumSequenceFps, kMaximumSequenceFps);
+                    sequenceSession_.SetFps(restoreFps);
+                    sequenceSession_.BeginFpsControlUpdate();
+                    SetControlTextIfChanged(edit, std::to_wstring(restoreFps));
+                    sequenceSession_.EndFpsControlUpdate();
+                    return;
+                }
+                if (commit && changed) {
+                    if (settings_.lastSequenceFps != sequenceSession_.Fps()) {
+                        settings_.lastSequenceFps = sequenceSession_.Fps();
+                        QueueSettingsSave();
+                    }
+                    sequenceSession_.BeginFpsRetarget();
+                    ReevaluateSequenceBufferAfterFpsChange();
+                }
+            };
+            cb.onReset = [this, edit] {
+                if (!IsSequenceWorkspace() || SequenceUsesEmbeddedAnimation()) return;
+                const int defFps = std::clamp(30, kMinimumSequenceFps, kMaximumSequenceFps);
+                if (sequenceSession_.Fps() == defFps) return;
+                sequenceSession_.SetFps(defFps);
+                sequenceSession_.BeginFpsControlUpdate();
+                SetControlTextIfChanged(edit, std::to_wstring(defFps));
+                sequenceSession_.EndFpsControlUpdate();
+                if (settings_.lastSequenceFps != defFps) {
+                    settings_.lastSequenceFps = defFps;
+                    QueueSettingsSave();
+                }
+                sequenceSession_.BeginFpsRetarget();
+                ReevaluateSequenceBufferAfterFpsChange();
+            };
+        }
+        fasticc::numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
     }
 
     UINT SequenceIntervalMs() const {
@@ -55180,7 +56225,7 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
         }
-        if (IsCropMode()) {
+        if (CropOverlayInteractive()) {
             BeginCropDrag(x, y);
             return;
         }
@@ -55317,7 +56362,7 @@ void RefreshUiFeedbackTicker() {
             HandleSplitMouseMove(x, y);
             return;
         }
-        if (IsCropMode()) {
+        if (CropOverlayInteractive()) {
             if (!EditorChromeContainsPoint(x, y)) {
                 UpdateCropCursor(x, y);
             }
@@ -55333,6 +56378,7 @@ void RefreshUiFeedbackTicker() {
             case CropAspectPreset::ThreeFour: return 3.0 / 4.0;
             case CropAspectPreset::TwoThree: return 2.0 / 3.0;
             case CropAspectPreset::NineSixteen: return 9.0 / 16.0;
+            case CropAspectPreset::A4: return 210.0 / 297.0;
             case CropAspectPreset::Original:
                 if (currentImage_ && currentImage_->height > 0) {
                     return static_cast<double>(currentImage_->width) / static_cast<double>(currentImage_->height);
@@ -55937,6 +56983,7 @@ void RefreshUiFeedbackTicker() {
             case CropAspectPreset::ThreeFour: return L"3:4";
             case CropAspectPreset::TwoThree: return L"2:3";
             case CropAspectPreset::NineSixteen: return L"9:16";
+            case CropAspectPreset::A4: return L"A4";
             case CropAspectPreset::Free:
             default: return L"自由";
         }
@@ -55952,19 +56999,1295 @@ void RefreshUiFeedbackTicker() {
         return CropAspectPresetName(CropAspectPreset::Free);
     }
 
+    static const wchar_t* TransformUnitLabel(TransformSizeUnit unit) noexcept {
+        switch (unit) {
+            case TransformSizeUnit::Centimeters: return L"厘米 (cm)";
+            case TransformSizeUnit::Millimeters: return L"毫米 (mm)";
+            case TransformSizeUnit::Pixels:
+            default: return L"像素 (px)";
+        }
+    }
+
+    static const wchar_t* TransformUnitShortSuffix(TransformSizeUnit unit) noexcept {
+        switch (unit) {
+            case TransformSizeUnit::Centimeters: return L"cm";
+            case TransformSizeUnit::Millimeters: return L"mm";
+            case TransformSizeUnit::Pixels:
+            default: return L"px";
+        }
+    }
+
+    static const wchar_t* TransformPresetLabel(TransformPresetKind preset) noexcept {
+        switch (preset) {
+            case TransformPresetKind::A4: return L"预设: A4 (300DPI)";
+            case TransformPresetKind::P1080: return L"预设: 1080P 横屏";
+            case TransformPresetKind::QHD2K: return L"预设: 2K 横屏";
+            case TransformPresetKind::UHD4K: return L"预设: 4K 横屏";
+            case TransformPresetKind::P1080Vertical: return L"预设: 1080P 竖屏";
+            case TransformPresetKind::QHD2KVertical: return L"预设: 2K 竖屏";
+            case TransformPresetKind::UHD4KVertical: return L"预设: 4K 竖屏";
+            case TransformPresetKind::Square1080: return L"预设: 1080方形";
+            case TransformPresetKind::Custom:
+            default: return L"预设: 自定义";
+        }
+    }
+
+    unsigned int EffectiveEditDpi() const noexcept {
+        if (editorTransformDpi_ >= 1u && editorTransformDpi_ <= 2400u) return editorTransformDpi_;
+        if (editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u) return editSourceDpi_;
+        return 72u;
+    }
+
+    static unsigned int ReadImageFileDpi(IWICImagingFactory* factory, const std::wstring& path) noexcept {
+        if (!factory || path.empty()) return 72u;
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICMetadataQueryReader* reader = nullptr;
+        unsigned int resolvedDpi = 72u;
+        const HRESULT hr = factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+        if (SUCCEEDED(hr) && decoder && SUCCEEDED(decoder->GetFrame(0, &frame)) && frame) {
+            double dpiX = 0.0;
+            double dpiY = 0.0;
+            const bool hasResolution = SUCCEEDED(frame->GetResolution(&dpiX, &dpiY)) &&
+                std::isfinite(dpiX) && dpiX >= 1.0 && dpiX <= 2400.0;
+            bool hasExplicitMetadata = false;
+            if (SUCCEEDED(frame->GetMetadataQueryReader(&reader)) && reader) {
+                static constexpr const wchar_t* kQueries[] = {
+                    L"/pHYs/PixelsPerUnitX",
+                    L"/app1/ifd/{ushort=282}",
+                    L"/ifd/{ushort=282}",
+                    L"/app0/{ushort=1}"
+                };
+                for (const wchar_t* query : kQueries) {
+                    PROPVARIANT value{};
+                    PropVariantInit(&value);
+                    if (SUCCEEDED(reader->GetMetadataByName(query, &value)) && value.vt != VT_EMPTY) {
+                        hasExplicitMetadata = true;
+                        PropVariantClear(&value);
+                        break;
+                    }
+                    PropVariantClear(&value);
+                }
+            }
+            if (hasResolution && (hasExplicitMetadata || std::fabs(dpiX - 96.0) > 0.25)) {
+                resolvedDpi = static_cast<unsigned int>(std::clamp<long>(std::lround(dpiX), 1L, 2400L));
+            }
+        }
+        SafeRelease(reader);
+        SafeRelease(frame);
+        SafeRelease(decoder);
+        return resolvedDpi;
+    }
+
+    static double PixelsToTransformUnit(double pixels, TransformSizeUnit unit, unsigned int dpi) noexcept {
+        const double safeDpi = static_cast<double>(std::clamp(dpi, 1u, 2400u));
+        switch (unit) {
+            case TransformSizeUnit::Centimeters: return pixels * 2.54 / safeDpi;
+            case TransformSizeUnit::Millimeters: return pixels * 25.4 / safeDpi;
+            case TransformSizeUnit::Pixels:
+            default: return pixels;
+        }
+    }
+
+    static double TransformUnitToPixels(double value, TransformSizeUnit unit, unsigned int dpi) noexcept {
+        const double safeDpi = static_cast<double>(std::clamp(dpi, 1u, 2400u));
+        switch (unit) {
+            case TransformSizeUnit::Centimeters: return value * safeDpi / 2.54;
+            case TransformSizeUnit::Millimeters: return value * safeDpi / 25.4;
+            case TransformSizeUnit::Pixels:
+            default: return value;
+        }
+    }
+
+    static std::wstring FormatTransformNumber(double value, int decimals) {
+        if (!std::isfinite(value)) value = 0.0;
+        if (decimals <= 0) {
+            return std::to_wstring(std::llround(value));
+        }
+        wchar_t fmt[16]{};
+        swprintf_s(fmt, L"%%.%df", decimals);
+        wchar_t buffer[64]{};
+        swprintf_s(buffer, fmt, value);
+        std::wstring result(buffer);
+        const auto dot = result.find(L'.');
+        if (dot != std::wstring::npos) {
+            while (!result.empty() && result.back() == L'0') result.pop_back();
+            if (!result.empty() && result.back() == L'.') result.pop_back();
+        }
+        if (result == L"-0") result = L"0";
+        return result;
+    }
+
+    static std::wstring FormatTransformValue(UINT pixels, TransformSizeUnit unit, unsigned int dpi) {
+        const double val = PixelsToTransformUnit(static_cast<double>(pixels), unit, dpi);
+        return FormatTransformNumber(val, unit == TransformSizeUnit::Pixels ? 0 : 2);
+    }
+
+    static bool ParseTransformInputDouble(HWND edit, double& outValue) {
+        if (!edit || !IsWindow(edit)) return false;
+        wchar_t raw[64]{};
+        GetWindowTextW(edit, raw, static_cast<int>(std::size(raw)));
+        const wchar_t* p = raw;
+        while (*p == L' ' || *p == L'\t') ++p;
+        if (*p == L'\0') return false;
+        wchar_t* end = nullptr;
+        const double parsed = wcstod(p, &end);
+        if (end == p) return false;
+        while (*end == L' ' || *end == L'\t') ++end;
+        if (*end != L'\0' || !std::isfinite(parsed)) return false;
+        outValue = parsed;
+        return true;
+    }
+
+    std::pair<UINT, UINT> EditTransformBaseDimensions() const noexcept {
+        if (!editWorkspaceRuntime_.Active()) {
+            if (!currentImage_) return {0u, 0u};
+            return SourceDimensionsForImage(*currentImage_);
+        }
+        const auto baseImg = editWorkspaceRuntime_.OriginalPreview()
+            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
+        if (!baseImg) return {0u, 0u};
+        const auto src = SourceDimensionsForImage(*baseImg);
+        const auto base = fasticc::ResolveCropBaseDimensions(src.first, src.second, CurrentEditSessionState().crop);
+        return {std::max<UINT>(1u, base.width), std::max<UINT>(1u, base.height)};
+    }
+
+    std::pair<UINT, UINT> EditExpandBaseDimensions() const noexcept {
+        if (!editWorkspaceRuntime_.Active()) return EditTransformBaseDimensions();
+        const auto baseImg = editWorkspaceRuntime_.OriginalPreview()
+            ? editWorkspaceRuntime_.OriginalPreview() : currentImage_;
+        if (!baseImg) return {0u, 0u};
+        const auto src = SourceDimensionsForImage(*baseImg);
+        const auto postResize = fasticc::ResolveCropResizeDimensions(
+            src.first, src.second, CurrentEditSessionState().crop);
+        return {std::max<UINT>(1u, postResize.width), std::max<UINT>(1u, postResize.height)};
+    }
+
+    bool CurrentTransformResizeNeedsFitChoice() const noexcept {
+        if (!editWorkspaceRuntime_.Active() ||
+            editActiveTool_ != fasticc::EditTool::CropTransform ||
+            editorTransformSubMode_ != fasticc::CropTransformSubMode::FixedSize) {
+            return false;
+        }
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        const UINT targetW = editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : baseW;
+        const UINT targetH = editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : baseH;
+        return fasticc::CanvasResizeNeedsFitChoice(baseW, baseH, targetW, targetH);
+    }
+
+    void CancelTransformInstantApply() noexcept {
+        if (editorTransformInstantApplyArmed_ && hwnd_ && IsWindow(hwnd_)) {
+            KillTimer(hwnd_, kEditorTransformInstantApplyTimerId);
+        }
+        editorTransformInstantApplyArmed_ = false;
+        editorTransformPendingApplyLabel_ = nullptr;
+    }
+
+    void ArmTransformInstantApply(const wchar_t* label) {
+        editorTransformPendingApplyLabel_ = label;
+        if (hwnd_ && IsWindow(hwnd_)) {
+            editorTransformInstantApplyArmed_ =
+                SetTimer(hwnd_, kEditorTransformInstantApplyTimerId, kEditorTransformInstantApplyMs, nullptr) != 0;
+        }
+    }
+
+    void SyncTransformLayoutIfNeeded() {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        const bool needsFitChoice = CurrentTransformResizeNeedsFitChoice();
+        if (needsFitChoice == editorTransformLastLayoutNeedsFitChoice_) return;
+        ScopedEditorLayoutRedraw redraw(this, false, true);
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    bool ActiveTransformBgEnabled() const noexcept {
+        return editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize
+            ? editorTransformResizeBgEnabled_ : editorTransformExpandBgEnabled_;
+    }
+
+    std::uint32_t ActiveTransformBgRgb() const noexcept {
+        return editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize
+            ? editorTransformResizeBgRgb_ : editorTransformExpandBgRgb_;
+    }
+
+    void SyncTransformDraftFromSession(bool preserveActiveTab = false) {
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        const auto& crop = CurrentEditSessionState().crop;
+        editorTransformDpi_ = crop.outputDpi >= 1u && crop.outputDpi <= 2400u
+            ? crop.outputDpi : (editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u);
+        if (!preserveActiveTab) {
+            if (crop.HasExpand() && !crop.HasResize()) editorTransformSubMode_ = fasticc::CropTransformSubMode::ExpandMargins;
+            else if (crop.HasResize()) editorTransformSubMode_ = fasticc::CropTransformSubMode::FixedSize;
+        }
+        editorTransformResizeWidthPx_ = crop.HasResize() ? std::clamp(crop.resizeWidthPx, 2u, 32768u) : std::max<UINT>(2u, baseW);
+        editorTransformResizeHeightPx_ = crop.HasResize() ? std::clamp(crop.resizeHeightPx, 2u, 32768u) : std::max<UINT>(2u, baseH);
+        editorTransformResizeFitMode_ = crop.resizeFitMode;
+        editorTransformResizeBgEnabled_ = crop.HasResize() ? crop.resizeBackgroundEnabled : editorTransformDefaultOpaqueWhite_;
+        editorTransformResizeBgRgb_ = crop.HasResize() ? crop.resizeBackgroundRgb : 0xFFFFFFu;
+        editorTransformExpandLeftPx_ = crop.HasExpand() ? crop.expandLeftPx : 0u;
+        editorTransformExpandTopPx_ = crop.HasExpand() ? crop.expandTopPx : 0u;
+        editorTransformExpandRightPx_ = crop.HasExpand() ? crop.expandRightPx : 0u;
+        editorTransformExpandBottomPx_ = crop.HasExpand() ? crop.expandBottomPx : 0u;
+        editorTransformExpandBgEnabled_ = crop.HasExpand() ? crop.expandBackgroundEnabled : editorTransformDefaultOpaqueWhite_;
+        editorTransformExpandBgRgb_ = crop.HasExpand() ? crop.expandBackgroundRgb : 0xFFFFFFu;
+        editorTransformPreset_ = TransformPresetKind::Custom;
+        UpdateEditorTransformControlTexts();
+    }
+
+    void UpdateEditorTransformControlTexts(bool preserveFocusedEdit = false) {
+        if (!transformUnitButton_ || editorTransformUpdatingInputs_) return;
+        editorTransformUpdatingInputs_ = true;
+        const HWND focused = preserveFocusedEdit ? GetFocus() : nullptr;
+        const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
+        const auto [expandBaseW, expandBaseH] = EditExpandBaseDimensions();
+        const unsigned int dpi = EffectiveEditDpi();
+        const TransformSizeUnit unit = editorTransformUnit_;
+
+        SetControlTextIfChanged(transformUnitButton_, TransformUnitLabel(unit));
+        SetControlTextIfChanged(transformPresetButton_, TransformPresetLabel(editorTransformPreset_));
+        if (focused != transformDpiEdit_) {
+            SetControlTextIfChanged(transformDpiEdit_, std::to_wstring(dpi));
+        }
+
+        const UINT resizeW = editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : std::max<UINT>(2u, resizeBaseW);
+        const UINT resizeH = editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : std::max<UINT>(2u, resizeBaseH);
+        if (focused != transformResizeWidthEdit_) {
+            SetControlTextIfChanged(transformResizeWidthEdit_, FormatTransformValue(resizeW, unit, dpi));
+        }
+        if (focused != transformResizeHeightEdit_) {
+            SetControlTextIfChanged(transformResizeHeightEdit_, FormatTransformValue(resizeH, unit, dpi));
+        }
+
+        const UINT totalExpandW = expandBaseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_;
+        const UINT totalExpandH = expandBaseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_;
+        if (focused != transformExpandWidthEdit_) {
+            SetControlTextIfChanged(transformExpandWidthEdit_, FormatTransformValue(totalExpandW, unit, dpi));
+        }
+        if (focused != transformExpandHeightEdit_) {
+            SetControlTextIfChanged(transformExpandHeightEdit_, FormatTransformValue(totalExpandH, unit, dpi));
+        }
+        if (focused != transformExpandTopEdit_) {
+            SetControlTextIfChanged(transformExpandTopEdit_, FormatTransformValue(editorTransformExpandTopPx_, unit, dpi));
+        }
+        if (focused != transformExpandBottomEdit_) {
+            SetControlTextIfChanged(transformExpandBottomEdit_, FormatTransformValue(editorTransformExpandBottomPx_, unit, dpi));
+        }
+        if (focused != transformExpandLeftEdit_) {
+            SetControlTextIfChanged(transformExpandLeftEdit_, FormatTransformValue(editorTransformExpandLeftPx_, unit, dpi));
+        }
+        if (focused != transformExpandRightEdit_) {
+            SetControlTextIfChanged(transformExpandRightEdit_, FormatTransformValue(editorTransformExpandRightPx_, unit, dpi));
+        }
+        if (transformResetButton_) {
+            SetControlTextIfChanged(transformResetButton_,
+                editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins ? L"重置边距" : L"重置尺寸");
+        }
+        editorTransformUpdatingInputs_ = false;
+    }
+
+    void RefreshTransformOutputHintInPlace() {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ApplyEditorCanvasTransform(const wchar_t* checkpointLabel, bool preserveFocusedEdit = false) {
+        CancelTransformInstantApply();
+        if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        auto& session = editWorkspaceRuntime_.Session();
+        auto& crop = session.State().crop;
+        const auto previous = crop;
+        const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
+
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+            crop.expandLeftPx = std::min<UINT>(editorTransformExpandLeftPx_, 32768u);
+            crop.expandTopPx = std::min<UINT>(editorTransformExpandTopPx_, 32768u);
+            crop.expandRightPx = std::min<UINT>(editorTransformExpandRightPx_, 32768u);
+            crop.expandBottomPx = std::min<UINT>(editorTransformExpandBottomPx_, 32768u);
+            crop.expandBackgroundEnabled = editorTransformExpandBgEnabled_;
+            crop.expandBackgroundRgb = editorTransformExpandBgRgb_;
+            crop.expandEnabled = crop.expandLeftPx > 0u || crop.expandTopPx > 0u ||
+                crop.expandRightPx > 0u || crop.expandBottomPx > 0u || crop.expandBackgroundEnabled;
+        } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+            const UINT targetW = std::clamp<UINT>(
+                editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : resizeBaseW, 2u, 32768u);
+            const UINT targetH = std::clamp<UINT>(
+                editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : resizeBaseH, 2u, 32768u);
+            const bool differsFromBase = targetW != resizeBaseW || targetH != resizeBaseH;
+            crop.resizeEnabled = differsFromBase;
+            crop.resizeWidthPx = differsFromBase ? targetW : 0u;
+            crop.resizeHeightPx = differsFromBase ? targetH : 0u;
+            crop.resizeFitMode = editorTransformResizeFitMode_;
+            crop.resizeBackgroundEnabled = editorTransformResizeBgEnabled_;
+            crop.resizeBackgroundRgb = editorTransformResizeBgRgb_;
+        }
+
+        const unsigned int defaultDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+        crop.outputDpi = (editorTransformDpi_ >= 1u && editorTransformDpi_ <= 2400u && editorTransformDpi_ != defaultDpi)
+            ? editorTransformDpi_ : 0u;
+
+        if (!fasticc::CropStateEqual(previous, crop)) {
+            session.Checkpoint(checkpointLabel ? checkpointLabel : L"调整尺寸与画布");
+            dirty_ = session.HasUnsavedChanges();
+        }
+        editorTransformPreviewActive_ =
+            editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop;
+        RefreshEditSessionPreview();
+        preserveFocusedTransformEditDuringSync_ = preserveFocusedEdit;
+        UpdateEditorControlTexts();
+        preserveFocusedTransformEditDuringSync_ = false;
+        SyncTransformLayoutIfNeeded();
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateImageViewport();
+    }
+
+    void ResetEditorCanvasTransformState(bool calledFromCardReset = false) {
+        CancelTransformInstantApply();
+        if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return;
+        auto& session = editWorkspaceRuntime_.Session();
+        auto& crop = session.State().crop;
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        bool hadTransform = false;
+        const wchar_t* label = L"重置尺寸与画布";
+
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+            hadTransform = crop.HasResize() || (!crop.HasExpand() && crop.outputDpi != 0u);
+            editorTransformResizeWidthPx_ = std::max<UINT>(2u, baseW);
+            editorTransformResizeHeightPx_ = std::max<UINT>(2u, baseH);
+            editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
+            editorTransformResizeBgEnabled_ = editorTransformDefaultOpaqueWhite_;
+            editorTransformResizeBgRgb_ = 0xFFFFFFu;
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            crop.resizeEnabled = false;
+            crop.resizeWidthPx = 0u;
+            crop.resizeHeightPx = 0u;
+            crop.resizeFitMode = fasticc::CanvasResizeFitMode::Contain;
+            crop.resizeBackgroundEnabled = false;
+            if (!crop.HasExpand()) {
+                editorTransformDpi_ = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+                crop.outputDpi = 0u;
+            }
+            label = L"重置指定尺寸";
+        } else {
+            hadTransform = crop.HasExpand() || (!crop.HasResize() && crop.outputDpi != 0u);
+            editorTransformExpandLeftPx_ = 0u;
+            editorTransformExpandTopPx_ = 0u;
+            editorTransformExpandRightPx_ = 0u;
+            editorTransformExpandBottomPx_ = 0u;
+            editorTransformExpandBgEnabled_ = editorTransformDefaultOpaqueWhite_;
+            editorTransformExpandBgRgb_ = 0xFFFFFFu;
+            crop.expandEnabled = false;
+            crop.expandLeftPx = 0u;
+            crop.expandTopPx = 0u;
+            crop.expandRightPx = 0u;
+            crop.expandBottomPx = 0u;
+            crop.expandBackgroundEnabled = false;
+            if (!crop.HasResize()) {
+                editorTransformDpi_ = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+                crop.outputDpi = 0u;
+            }
+            label = L"重置扩展边距";
+        }
+        if (hadTransform) {
+            session.Checkpoint(label);
+        }
+        UpdateEditorTransformControlTexts();
+        if (!calledFromCardReset) {
+            dirty_ = session.HasUnsavedChanges();
+            RefreshEditSessionPreview();
+            UpdateEditorControlTexts();
+            SyncTransformLayoutIfNeeded();
+            UpdateToolbarState();
+            UpdateTitle();
+            InvalidateImageViewport();
+        }
+    }
+
+    void SetEditorCropTransformSubMode(fasticc::CropTransformSubMode subMode) {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        if (editorTransformSubMode_ == subMode) return;
+        CancelTransformInstantApply();
+        ScopedEditorLayoutRedraw redraw(this, false, true);
+        editorTransformSubMode_ = subMode;
+        editorTransformPreset_ = TransformPresetKind::Custom;
+        editorTransformPreviewActive_ = (subMode != fasticc::CropTransformSubMode::Crop);
+        UpdateEditorTransformControlTexts();
+        LayoutToolbarButtons();
+        RefreshEditSessionPreview();
+        if (subMode == fasticc::CropTransformSubMode::Crop) {
+            RestoreEditorCropOverlayFromState();
+        } else {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        }
+        UpdateToolbarState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void SetTransformResizeFitMode(fasticc::CanvasResizeFitMode fitMode) {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        if (editorTransformResizeFitMode_ == fitMode) return;
+        ScopedEditorLayoutRedraw redraw(this, false, true);
+        editorTransformResizeFitMode_ = fitMode;
+        LayoutToolbarButtons();
+        ApplyEditorCanvasTransform(fitMode == fasticc::CanvasResizeFitMode::Contain
+            ? L"切换完整保留模式" : L"切换裁切铺满模式");
+    }
+
+    void ShowTransformUnitMenu() {
+        if (!transformUnitButton_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING | (editorTransformUnit_ == TransformSizeUnit::Pixels ? MF_CHECKED : 0),
+            kMenuTransformUnitPx, L"像素 (px)");
+        AppendMenuW(menu, MF_STRING | (editorTransformUnit_ == TransformSizeUnit::Centimeters ? MF_CHECKED : 0),
+            kMenuTransformUnitCm, L"厘米 (cm)");
+        AppendMenuW(menu, MF_STRING | (editorTransformUnit_ == TransformSizeUnit::Millimeters ? MF_CHECKED : 0),
+            kMenuTransformUnitMm, L"毫米 (mm)");
+        RECT rect{};
+        GetWindowRect(transformUnitButton_, &rect);
+        TPMPARAMS tpm{sizeof(tpm), rect};
+        const UINT selected = fasticc::TrackTogglePopupMenuEx(
+            menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL,
+            rect.left, rect.top, hwnd_, transformUnitButton_, popupToggleGuard_, &tpm);
+        DestroyMenu(menu);
+        if (selected != 0u) {
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(selected, 0), 0);
+        }
+    }
+
+    void SetTransformSizeUnit(TransformSizeUnit unit) {
+        editorTransformUnit_ = unit;
+        UpdateCropDimensionsDisplay();
+        UpdateEditorTransformControlTexts();
+        if (cropPixelWidthEdit_ && IsWindow(cropPixelWidthEdit_)) {
+            AddToolbarTooltip(cropPixelWidthEdit_,
+                unit == TransformSizeUnit::Pixels ? L"裁剪宽度（像素）" : L"裁剪宽度（按当前所选单位）");
+        }
+        if (cropPixelHeightEdit_ && IsWindow(cropPixelHeightEdit_)) {
+            AddToolbarTooltip(cropPixelHeightEdit_,
+                unit == TransformSizeUnit::Pixels ? L"裁剪高度（像素）" : L"裁剪高度（按当前所选单位）");
+        }
+        UpdateToolbarState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ShowTransformPresetMenu() {
+        if (!transformPresetButton_) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::A4 ? MF_CHECKED : 0),
+            kMenuTransformPresetA4, L"A4 纸张 (210 × 297 mm · 300 DPI)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::P1080 ? MF_CHECKED : 0),
+            kMenuTransformPreset1080P, L"1080P 横屏 (1920 × 1080)");
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::QHD2K ? MF_CHECKED : 0),
+            kMenuTransformPreset2K, L"2K 横屏 (2560 × 1440)");
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::UHD4K ? MF_CHECKED : 0),
+            kMenuTransformPreset4K, L"4K 横屏 (3840 × 2160)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::P1080Vertical ? MF_CHECKED : 0),
+            kMenuTransformPreset1080PVertical, L"1080P 竖屏 (1080 × 1920)");
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::QHD2KVertical ? MF_CHECKED : 0),
+            kMenuTransformPreset2KVertical, L"2K 竖屏 (1440 × 2560)");
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::UHD4KVertical ? MF_CHECKED : 0),
+            kMenuTransformPreset4KVertical, L"4K 竖屏 (2160 × 3840)");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (editorTransformPreset_ == TransformPresetKind::Square1080 ? MF_CHECKED : 0),
+            kMenuTransformPresetSquare1080, L"1:1 方形 (1080 × 1080)");
+        RECT rect{};
+        GetWindowRect(transformPresetButton_, &rect);
+        TPMPARAMS tpm{sizeof(tpm), rect};
+        const UINT selected = fasticc::TrackTogglePopupMenuEx(
+            menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL,
+            rect.left, rect.top, hwnd_, transformPresetButton_, popupToggleGuard_, &tpm);
+        DestroyMenu(menu);
+        if (selected != 0u) {
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(selected, 0), 0);
+        }
+    }
+
+    void ApplyTransformPreset(TransformPresetKind preset) {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        UINT presetW = 0u;
+        UINT presetH = 0u;
+        unsigned int presetDpi = EffectiveEditDpi();
+        switch (preset) {
+            case TransformPresetKind::A4:
+                presetDpi = 300u;
+                presetW = 2480u;
+                presetH = 3508u;
+                break;
+            case TransformPresetKind::P1080:
+                presetW = 1920u;
+                presetH = 1080u;
+                break;
+            case TransformPresetKind::QHD2K:
+                presetW = 2560u;
+                presetH = 1440u;
+                break;
+            case TransformPresetKind::UHD4K:
+                presetW = 3840u;
+                presetH = 2160u;
+                break;
+            case TransformPresetKind::P1080Vertical:
+                presetW = 1080u;
+                presetH = 1920u;
+                break;
+            case TransformPresetKind::QHD2KVertical:
+                presetW = 1440u;
+                presetH = 2560u;
+                break;
+            case TransformPresetKind::UHD4KVertical:
+                presetW = 2160u;
+                presetH = 3840u;
+                break;
+            case TransformPresetKind::Square1080:
+                presetW = 1080u;
+                presetH = 1080u;
+                break;
+            case TransformPresetKind::Custom:
+            default:
+                return;
+        }
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
+        const double presetRatio = static_cast<double>(presetW) / static_cast<double>(presetH);
+        if (std::fabs(presetRatio - baseRatio) / std::max(presetRatio, baseRatio) > 1.0e-3) {
+            editorTransformResizeLocked_ = false;
+        }
+        editorTransformSubMode_ = fasticc::CropTransformSubMode::FixedSize;
+        editorTransformResizeWidthPx_ = presetW;
+        editorTransformResizeHeightPx_ = presetH;
+        editorTransformDpi_ = presetDpi;
+        editorTransformPreset_ = preset;
+        UpdateEditorTransformControlTexts();
+        ApplyEditorCanvasTransform(L"应用指定尺寸预设");
+    }
+
+    void SwapTransformOrientation() {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        std::swap(editorTransformResizeWidthPx_, editorTransformResizeHeightPx_);
+        editorTransformPreset_ = TransformPresetKind::Custom;
+        UpdateEditorTransformControlTexts();
+        ApplyEditorCanvasTransform(L"交换目标宽高");
+    }
+
+    void ToggleTransformResizeLock() {
+        editorTransformResizeLocked_ = !editorTransformResizeLocked_;
+        if (editorTransformResizeLocked_) {
+            const auto [baseW, baseH] = EditTransformBaseDimensions();
+            if (baseW > 0u && baseH > 0u && editorTransformResizeWidthPx_ >= 2u) {
+                const double ratio = static_cast<double>(baseW) / static_cast<double>(baseH);
+                editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
+                    std::lround(static_cast<double>(editorTransformResizeWidthPx_) / ratio), 2L, 32768L));
+                editorTransformPreset_ = TransformPresetKind::Custom;
+                UpdateEditorTransformControlTexts();
+                ApplyEditorCanvasTransform(L"锁定目标比例");
+                ShowToast(L"目标比例已锁定");
+                return;
+            }
+        }
+        UpdateToolbarState();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        ShowToast(editorTransformResizeLocked_
+            ? L"目标比例已锁定"
+            : L"目标比例已解锁（目标比例与原图不同时可选择补边或裁切）");
+    }
+
+    void ReadTransformDpiInput(bool finalize) {
+        if (editorTransformUpdatingInputs_) return;
+        double parsed = 0.0;
+        if (!ParseTransformInputDouble(transformDpiEdit_, parsed) || parsed < 1.0) {
+            if (finalize) UpdateEditorTransformControlTexts();
+            return;
+        }
+        const unsigned int oldDpi = EffectiveEditDpi();
+        const unsigned int newDpi = static_cast<unsigned int>(std::clamp<long>(std::lround(parsed), 1L, 2400L));
+        if (!finalize) {
+            if (editorTransformUnit_ == TransformSizeUnit::Pixels && newDpi != oldDpi) {
+                editorTransformDpi_ = newDpi;
+                editorTransformPreset_ = TransformPresetKind::Custom;
+                UpdateCropDimensionsDisplay();
+                RefreshTransformOutputHintInPlace();
+                ArmTransformInstantApply(L"修改分辨率 DPI");
+            }
+            return;
+        }
+        if (newDpi != oldDpi || editorTransformInstantApplyArmed_) {
+            if (editorTransformUnit_ != TransformSizeUnit::Pixels && newDpi != oldDpi) {
+                const double factor = static_cast<double>(newDpi) / static_cast<double>(oldDpi);
+                if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+                    editorTransformExpandLeftPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandLeftPx_ * factor), 0L, 32768L));
+                    editorTransformExpandTopPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandTopPx_ * factor), 0L, 32768L));
+                    editorTransformExpandRightPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandRightPx_ * factor), 0L, 32768L));
+                    editorTransformExpandBottomPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformExpandBottomPx_ * factor), 0L, 32768L));
+                } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformResizeWidthPx_ * factor), 2L, 32768L));
+                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(std::lround(editorTransformResizeHeightPx_ * factor), 2L, 32768L));
+                }
+            }
+            editorTransformDpi_ = newDpi;
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateCropDimensionsDisplay();
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"修改分辨率 DPI");
+        }
+    }
+
+    void ReadTransformResizeInput(bool widthInput, bool finalize) {
+        if (editorTransformUpdatingInputs_) return;
+        const HWND edit = widthInput ? transformResizeWidthEdit_ : transformResizeHeightEdit_;
+        double parsed = 0.0;
+        if (!ParseTransformInputDouble(edit, parsed) || parsed <= 0.0) {
+            if (finalize) UpdateEditorTransformControlTexts();
+            return;
+        }
+        const UINT px = static_cast<UINT>(std::clamp<long>(
+            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 2L, 32768L));
+        const auto [baseW, baseH] = EditTransformBaseDimensions();
+        const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
+
+        if (widthInput) {
+            editorTransformResizeWidthPx_ = px;
+            if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
+                    std::lround(static_cast<double>(px) / baseRatio), 2L, 32768L));
+            }
+        } else {
+            editorTransformResizeHeightPx_ = px;
+            if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
+                    std::lround(static_cast<double>(px) * baseRatio), 2L, 32768L));
+            }
+        }
+        editorTransformPreset_ = TransformPresetKind::Custom;
+        editorTransformUpdatingInputs_ = true;
+        const HWND paired = widthInput ? transformResizeHeightEdit_ : transformResizeWidthEdit_;
+        const UINT pairedVal = widthInput ? editorTransformResizeHeightPx_ : editorTransformResizeWidthPx_;
+        SetControlTextIfChanged(paired, FormatTransformValue(pairedVal, editorTransformUnit_, EffectiveEditDpi()));
+        editorTransformUpdatingInputs_ = false;
+        if (finalize) {
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"调整指定尺寸");
+        } else {
+            SyncTransformLayoutIfNeeded();
+            RefreshTransformOutputHintInPlace();
+            ArmTransformInstantApply(L"调整指定尺寸");
+        }
+    }
+
+    void ReadTransformExpandSizeInput(bool widthInput, bool finalize) {
+        if (editorTransformUpdatingInputs_) return;
+        const HWND edit = widthInput ? transformExpandWidthEdit_ : transformExpandHeightEdit_;
+        double parsed = 0.0;
+        if (!ParseTransformInputDouble(edit, parsed) || parsed <= 0.0) {
+            if (finalize) UpdateEditorTransformControlTexts();
+            return;
+        }
+        const UINT totalPx = static_cast<UINT>(std::clamp<long>(
+            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 1L, 65536L));
+        const auto [baseW, baseH] = EditExpandBaseDimensions();
+        const UINT baseEdge = widthInput ? baseW : baseH;
+        if (totalPx < baseEdge) {
+            if (finalize) {
+                ShowToast(L"扩展后的画布总尺寸不能小于当前画面", fasticc::UiToastKind::WarningOrError);
+                UpdateEditorTransformControlTexts();
+            }
+            return;
+        }
+        const UINT extra = totalPx - baseEdge;
+        if (widthInput) {
+            editorTransformExpandLeftPx_ = extra / 2u;
+            editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
+        } else {
+            editorTransformExpandTopPx_ = extra / 2u;
+            editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
+        }
+        editorTransformUpdatingInputs_ = true;
+        const unsigned int dpi = EffectiveEditDpi();
+        if (widthInput) {
+            SetControlTextIfChanged(transformExpandLeftEdit_, FormatTransformValue(editorTransformExpandLeftPx_, editorTransformUnit_, dpi));
+            SetControlTextIfChanged(transformExpandRightEdit_, FormatTransformValue(editorTransformExpandRightPx_, editorTransformUnit_, dpi));
+        } else {
+            SetControlTextIfChanged(transformExpandTopEdit_, FormatTransformValue(editorTransformExpandTopPx_, editorTransformUnit_, dpi));
+            SetControlTextIfChanged(transformExpandBottomEdit_, FormatTransformValue(editorTransformExpandBottomPx_, editorTransformUnit_, dpi));
+        }
+        editorTransformUpdatingInputs_ = false;
+        if (finalize) {
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"扩展边距");
+        } else {
+            RefreshTransformOutputHintInPlace();
+            ArmTransformInstantApply(L"扩展边距");
+        }
+    }
+
+    void ReadTransformExpandPaddingInput(int edge, bool finalize) {
+        if (editorTransformUpdatingInputs_) return;
+        HWND edit = nullptr;
+        UINT* target = nullptr;
+        if (edge == 0) { edit = transformExpandTopEdit_; target = &editorTransformExpandTopPx_; }
+        else if (edge == 1) { edit = transformExpandBottomEdit_; target = &editorTransformExpandBottomPx_; }
+        else if (edge == 2) { edit = transformExpandLeftEdit_; target = &editorTransformExpandLeftPx_; }
+        else { edit = transformExpandRightEdit_; target = &editorTransformExpandRightPx_; }
+        double parsed = 0.0;
+        if (!ParseTransformInputDouble(edit, parsed) || parsed < 0.0) {
+            if (finalize) UpdateEditorTransformControlTexts();
+            return;
+        }
+        *target = static_cast<UINT>(std::clamp<long>(
+            std::lround(TransformUnitToPixels(parsed, editorTransformUnit_, EffectiveEditDpi())), 0L, 32768L));
+        editorTransformUpdatingInputs_ = true;
+        const auto [baseW, baseH] = EditExpandBaseDimensions();
+        const unsigned int dpi = EffectiveEditDpi();
+        if (edge >= 2) {
+            SetControlTextIfChanged(transformExpandWidthEdit_,
+                FormatTransformValue(baseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_, editorTransformUnit_, dpi));
+        } else {
+            SetControlTextIfChanged(transformExpandHeightEdit_,
+                FormatTransformValue(baseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_, editorTransformUnit_, dpi));
+        }
+        editorTransformUpdatingInputs_ = false;
+        if (finalize) {
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"扩展边距");
+        } else {
+            RefreshTransformOutputHintInPlace();
+            ArmTransformInstantApply(L"扩展边距");
+        }
+    }
+
+    bool NudgeTransformEditControl(UINT cid, int direction, bool fast) {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return false;
+        if (direction == 0) return false;
+        const int sign = direction > 0 ? 1 : -1;
+        const int mult = fast ? 5 : 1;
+        const unsigned int dpi = EffectiveEditDpi();
+        double unitStep = 10.0;
+        if (editorTransformUnit_ == TransformSizeUnit::Millimeters) unitStep = 5.0;
+        else if (editorTransformUnit_ == TransformSizeUnit::Centimeters) unitStep = 0.5;
+        const long stepPx = std::max<long>(1L, std::lround(
+            TransformUnitToPixels(unitStep * mult, editorTransformUnit_, dpi))) * sign;
+
+        if (cid == kEditTransformDpi) {
+            const long nextDpi = std::clamp<long>(static_cast<long>(EffectiveEditDpi()) + sign * 10L * mult, 1L, 2400L);
+            if (static_cast<unsigned int>(nextDpi) != EffectiveEditDpi()) {
+                editorTransformDpi_ = static_cast<unsigned int>(nextDpi);
+                UpdateCropDimensionsDisplay();
+                UpdateEditorTransformControlTexts();
+                ApplyEditorCanvasTransform(L"修改分辨率 DPI");
+            }
+            return true;
+        }
+        if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
+            const bool widthInput = cid == kEditTransformResizeWidth;
+            const auto [baseW, baseH] = EditTransformBaseDimensions();
+            const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
+            if (widthInput) {
+                const UINT nextW = static_cast<UINT>(std::clamp<long>(
+                    static_cast<long>(editorTransformResizeWidthPx_) + stepPx, 2L, 32768L));
+                editorTransformResizeWidthPx_ = nextW;
+                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
+                        std::lround(static_cast<double>(nextW) / baseRatio), 2L, 32768L));
+                }
+            } else {
+                const UINT nextH = static_cast<UINT>(std::clamp<long>(
+                    static_cast<long>(editorTransformResizeHeightPx_) + stepPx, 2L, 32768L));
+                editorTransformResizeHeightPx_ = nextH;
+                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
+                        std::lround(static_cast<double>(nextH) * baseRatio), 2L, 32768L));
+                }
+            }
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"调整指定尺寸");
+            return true;
+        }
+        if (cid == kEditTransformExpandWidth || cid == kEditTransformExpandHeight) {
+            const bool widthInput = cid == kEditTransformExpandWidth;
+            const auto [baseW, baseH] = EditExpandBaseDimensions();
+            const UINT curTotal = widthInput
+                ? (baseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_)
+                : (baseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_);
+            const UINT baseEdge = widthInput ? baseW : baseH;
+            const UINT nextTotal = static_cast<UINT>(std::clamp<long>(
+                static_cast<long>(curTotal) + stepPx, static_cast<long>(baseEdge), 65536L));
+            const UINT extra = nextTotal - baseEdge;
+            if (widthInput) {
+                editorTransformExpandLeftPx_ = extra / 2u;
+                editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
+            } else {
+                editorTransformExpandTopPx_ = extra / 2u;
+                editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
+            }
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"扩展边距");
+            return true;
+        }
+        UINT* edgeTarget = nullptr;
+        if (cid == kEditTransformExpandTop) edgeTarget = &editorTransformExpandTopPx_;
+        else if (cid == kEditTransformExpandBottom) edgeTarget = &editorTransformExpandBottomPx_;
+        else if (cid == kEditTransformExpandLeft) edgeTarget = &editorTransformExpandLeftPx_;
+        else if (cid == kEditTransformExpandRight) edgeTarget = &editorTransformExpandRightPx_;
+        if (edgeTarget) {
+            *edgeTarget = static_cast<UINT>(std::clamp<long>(
+                static_cast<long>(*edgeTarget) + stepPx, 0L, 32768L));
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"扩展边距");
+            return true;
+        }
+        return false;
+    }
+
+    void FlushTransformEditControl(UINT cid, bool applyIfFocused = true) {
+        if (!applyIfFocused) return;
+        if (cid == kEditCropWidth) ReadCropWidthInput(true);
+        else if (cid == kEditCropHeight) ReadCropHeightInput(true);
+        else if (cid == kEditTransformDpi) ReadTransformDpiInput(true);
+        else if (cid == kEditTransformResizeWidth) ReadTransformResizeInput(true, true);
+        else if (cid == kEditTransformResizeHeight) ReadTransformResizeInput(false, true);
+        else if (cid == kEditTransformExpandWidth) ReadTransformExpandSizeInput(true, true);
+        else if (cid == kEditTransformExpandHeight) ReadTransformExpandSizeInput(false, true);
+        else if (cid == kEditTransformExpandTop) ReadTransformExpandPaddingInput(0, true);
+        else if (cid == kEditTransformExpandBottom) ReadTransformExpandPaddingInput(1, true);
+        else if (cid == kEditTransformExpandLeft) ReadTransformExpandPaddingInput(2, true);
+        else if (cid == kEditTransformExpandRight) ReadTransformExpandPaddingInput(3, true);
+    }
+
+    bool CanScrubTransformControl(HWND edit, UINT cid) const {
+        if (!edit || !IsWindowEnabled(edit)) return false;
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            return currentImage_ != nullptr &&
+                (workspaceMode_ == WorkspaceMode::Crop ||
+                 (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform));
+        }
+        return editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform &&
+            CurrentOperationGate().CanMutateImage().allowed;
+    }
+
+    fasticc::numeric_scrub::NumericScrubStepSpec TransformEditScrubSpec(UINT cid) const noexcept {
+        fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+        if (cid == kEditTransformDpi) {
+            const unsigned int defDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+            spec.minValue = 1.0;
+            spec.maxValue = 2400.0;
+            spec.defaultValue = static_cast<double>(defDpi);
+            spec.normalStep = 1.0;
+            spec.normalPixelsPerStepDip = 2.0;
+            spec.shiftStep = 10.0;
+            spec.shiftPixelsPerStepDip = 10.0;
+            spec.ctrlStep = 1.0;
+            spec.ctrlPixelsPerStepDip = 10.0;
+            return spec;
+        }
+        const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform;
+        const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
+        const unsigned int dpi = EffectiveEditDpi();
+        if (unit == TransformSizeUnit::Centimeters) {
+            spec.normalStep = 0.1;
+            spec.normalPixelsPerStepDip = 3.0;
+            spec.shiftStep = 0.5;
+            spec.shiftPixelsPerStepDip = 10.0;
+            spec.ctrlStep = 0.01;
+            spec.ctrlPixelsPerStepDip = 6.0;
+        } else if (unit == TransformSizeUnit::Millimeters) {
+            spec.normalStep = 1.0;
+            spec.normalPixelsPerStepDip = 3.0;
+            spec.shiftStep = 10.0;
+            spec.shiftPixelsPerStepDip = 12.0;
+            spec.ctrlStep = 0.1;
+            spec.ctrlPixelsPerStepDip = 6.0;
+        } else {
+            spec.normalStep = 2.0;
+            spec.normalPixelsPerStepDip = 2.0;
+            spec.shiftStep = 10.0;
+            spec.shiftPixelsPerStepDip = 8.0;
+            spec.ctrlStep = 1.0;
+            spec.ctrlPixelsPerStepDip = 8.0;
+        }
+
+        double minPx = 2.0;
+        double maxPx = 32768.0;
+        double defPx = 2.0;
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            const UINT imgDim = currentImage_
+                ? (cid == kEditCropWidth ? currentImage_->width : currentImage_->height)
+                : 32768u;
+            maxPx = static_cast<double>(std::max<UINT>(2u, imgDim));
+            defPx = maxPx;
+        } else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
+            const auto [baseW, baseH] = EditTransformBaseDimensions();
+            defPx = static_cast<double>(std::max<UINT>(2u, cid == kEditTransformResizeWidth ? baseW : baseH));
+        } else if (cid == kEditTransformExpandWidth || cid == kEditTransformExpandHeight) {
+            const auto [baseW, baseH] = EditExpandBaseDimensions();
+            const UINT baseEdge = std::max<UINT>(1u, cid == kEditTransformExpandWidth ? baseW : baseH);
+            minPx = static_cast<double>(baseEdge);
+            maxPx = 65536.0;
+            defPx = minPx;
+        } else {
+            minPx = 0.0;
+            maxPx = 32768.0;
+            defPx = 0.0;
+        }
+        spec.minValue = PixelsToTransformUnit(minPx, unit, dpi);
+        spec.maxValue = PixelsToTransformUnit(maxPx, unit, dpi);
+        spec.defaultValue = PixelsToTransformUnit(defPx, unit, dpi);
+        return spec;
+    }
+
+    double TransformEditCurrentValue(UINT cid) const noexcept {
+        if (cid == kEditTransformDpi) return static_cast<double>(EffectiveEditDpi());
+        const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform;
+        const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
+        const unsigned int dpi = EffectiveEditDpi();
+        double px = 0.0;
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            if (cropHasSelection_ && currentImage_) {
+                const D2D1_RECT_F norm = NormalizeRect(cropRectImage_);
+                px = cid == kEditCropWidth ? (norm.right - norm.left) : (norm.bottom - norm.top);
+            } else if (currentImage_) {
+                px = static_cast<double>(cid == kEditCropWidth ? currentImage_->width : currentImage_->height);
+            }
+        } else if (cid == kEditTransformResizeWidth) {
+            px = static_cast<double>(editorTransformResizeWidthPx_);
+        } else if (cid == kEditTransformResizeHeight) {
+            px = static_cast<double>(editorTransformResizeHeightPx_);
+        } else if (cid == kEditTransformExpandWidth) {
+            const auto [baseW, baseH] = EditExpandBaseDimensions();
+            px = static_cast<double>(baseW + editorTransformExpandLeftPx_ + editorTransformExpandRightPx_);
+        } else if (cid == kEditTransformExpandHeight) {
+            const auto [baseW, baseH] = EditExpandBaseDimensions();
+            px = static_cast<double>(baseH + editorTransformExpandTopPx_ + editorTransformExpandBottomPx_);
+        } else if (cid == kEditTransformExpandTop) {
+            px = static_cast<double>(editorTransformExpandTopPx_);
+        } else if (cid == kEditTransformExpandBottom) {
+            px = static_cast<double>(editorTransformExpandBottomPx_);
+        } else if (cid == kEditTransformExpandLeft) {
+            px = static_cast<double>(editorTransformExpandLeftPx_);
+        } else if (cid == kEditTransformExpandRight) {
+            px = static_cast<double>(editorTransformExpandRightPx_);
+        }
+        return PixelsToTransformUnit(px, unit, dpi);
+    }
+
+    void PreviewEditorCanvasTransformLive() {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        auto& crop = editWorkspaceRuntime_.Session().State().crop;
+        const auto [resizeBaseW, resizeBaseH] = EditTransformBaseDimensions();
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+            crop.expandLeftPx = std::min<UINT>(editorTransformExpandLeftPx_, 32768u);
+            crop.expandTopPx = std::min<UINT>(editorTransformExpandTopPx_, 32768u);
+            crop.expandRightPx = std::min<UINT>(editorTransformExpandRightPx_, 32768u);
+            crop.expandBottomPx = std::min<UINT>(editorTransformExpandBottomPx_, 32768u);
+            crop.expandBackgroundEnabled = editorTransformExpandBgEnabled_;
+            crop.expandBackgroundRgb = editorTransformExpandBgRgb_;
+            crop.expandEnabled = crop.expandLeftPx > 0u || crop.expandTopPx > 0u ||
+                crop.expandRightPx > 0u || crop.expandBottomPx > 0u || crop.expandBackgroundEnabled;
+        } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+            const UINT targetW = std::clamp<UINT>(
+                editorTransformResizeWidthPx_ > 0u ? editorTransformResizeWidthPx_ : resizeBaseW, 2u, 32768u);
+            const UINT targetH = std::clamp<UINT>(
+                editorTransformResizeHeightPx_ > 0u ? editorTransformResizeHeightPx_ : resizeBaseH, 2u, 32768u);
+            const bool differsFromBase = targetW != resizeBaseW || targetH != resizeBaseH;
+            crop.resizeEnabled = differsFromBase;
+            crop.resizeWidthPx = differsFromBase ? targetW : 0u;
+            crop.resizeHeightPx = differsFromBase ? targetH : 0u;
+            crop.resizeFitMode = editorTransformResizeFitMode_;
+            crop.resizeBackgroundEnabled = editorTransformResizeBgEnabled_;
+            crop.resizeBackgroundRgb = editorTransformResizeBgRgb_;
+        }
+        const unsigned int defaultDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+        crop.outputDpi = (editorTransformDpi_ >= 1u && editorTransformDpi_ <= 2400u && editorTransformDpi_ != defaultDpi)
+            ? editorTransformDpi_ : 0u;
+        editorTransformPreviewActive_ =
+            editorTransformSubMode_ != fasticc::CropTransformSubMode::Crop;
+        RefreshEditSessionPreview();
+        RefreshTransformOutputHintInPlace();
+        InvalidateImageViewport();
+    }
+
+    void BeginTransformEditScrub(UINT cid) {
+        CancelTransformInstantApply();
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
+                editorTransformPreviewActive_) {
+                editorTransformPreviewActive_ = false;
+                RefreshEditSessionPreview();
+                RestoreEditorCropOverlayFromState();
+            }
+            cropScrubStartRect_ = cropRectImage_;
+            cropScrubStartHasSelection_ = cropHasSelection_;
+            return;
+        }
+        if (!editWorkspaceRuntime_.Active()) return;
+        editorTransformScrubStartCrop_ = CurrentEditSessionState().crop;
+        editorTransformScrubStartDpi_ = editorTransformDpi_;
+        editorTransformScrubStartResizeW_ = editorTransformResizeWidthPx_;
+        editorTransformScrubStartResizeH_ = editorTransformResizeHeightPx_;
+        editorTransformScrubStartExpandLeft_ = editorTransformExpandLeftPx_;
+        editorTransformScrubStartExpandTop_ = editorTransformExpandTopPx_;
+        editorTransformScrubStartExpandRight_ = editorTransformExpandRightPx_;
+        editorTransformScrubStartExpandBottom_ = editorTransformExpandBottomPx_;
+        editorTransformScrubStartPreset_ = editorTransformPreset_;
+    }
+
+    void UpdateTransformEditScrub(HWND edit, UINT cid, double value) {
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            if (!currentImage_) return;
+            const bool widthInput = cid == kEditCropWidth;
+            const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
+                editActiveTool_ == fasticc::EditTool::CropTransform;
+            const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
+            const long maxPx = static_cast<long>(std::max<UINT>(2u, widthInput ? currentImage_->width : currentImage_->height));
+            const long targetPx = std::clamp<long>(
+                std::lround(TransformUnitToPixels(value, unit, EffectiveEditDpi())), 2L, maxPx);
+            ApplyCropDimensionInput(widthInput, targetPx, true);
+            if (edit) RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            return;
+        }
+        const unsigned int dpi = EffectiveEditDpi();
+        if (cid == kEditTransformDpi) {
+            editorTransformDpi_ = static_cast<unsigned int>(std::clamp<long>(std::lround(value), 1L, 2400L));
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateCropDimensionsDisplay();
+            UpdateEditorTransformControlTexts();
+            PreviewEditorCanvasTransformLive();
+        } else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
+            const bool widthInput = cid == kEditTransformResizeWidth;
+            const UINT px = static_cast<UINT>(std::clamp<long>(
+                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)), 2L, 32768L));
+            const auto [baseW, baseH] = EditTransformBaseDimensions();
+            const double baseRatio = baseH > 0u ? static_cast<double>(baseW) / static_cast<double>(baseH) : 1.0;
+            if (widthInput) {
+                editorTransformResizeWidthPx_ = px;
+                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                    editorTransformResizeHeightPx_ = static_cast<UINT>(std::clamp<long>(
+                        std::lround(static_cast<double>(px) / baseRatio), 2L, 32768L));
+                }
+            } else {
+                editorTransformResizeHeightPx_ = px;
+                if (editorTransformResizeLocked_ && baseRatio > 0.0) {
+                    editorTransformResizeWidthPx_ = static_cast<UINT>(std::clamp<long>(
+                        std::lround(static_cast<double>(px) * baseRatio), 2L, 32768L));
+                }
+            }
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateEditorTransformControlTexts();
+            PreviewEditorCanvasTransformLive();
+        } else if (cid == kEditTransformExpandWidth || cid == kEditTransformExpandHeight) {
+            const bool widthInput = cid == kEditTransformExpandWidth;
+            const auto [baseW, baseH] = EditExpandBaseDimensions();
+            const UINT baseEdge = widthInput ? baseW : baseH;
+            const UINT totalPx = static_cast<UINT>(std::clamp<long>(
+                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)),
+                static_cast<long>(baseEdge), 65536L));
+            const UINT extra = totalPx - baseEdge;
+            if (widthInput) {
+                editorTransformExpandLeftPx_ = extra / 2u;
+                editorTransformExpandRightPx_ = extra - editorTransformExpandLeftPx_;
+            } else {
+                editorTransformExpandTopPx_ = extra / 2u;
+                editorTransformExpandBottomPx_ = extra - editorTransformExpandTopPx_;
+            }
+            UpdateEditorTransformControlTexts();
+            PreviewEditorCanvasTransformLive();
+        } else {
+            const UINT px = static_cast<UINT>(std::clamp<long>(
+                std::lround(TransformUnitToPixels(value, editorTransformUnit_, dpi)), 0L, 32768L));
+            if (cid == kEditTransformExpandTop) editorTransformExpandTopPx_ = px;
+            else if (cid == kEditTransformExpandBottom) editorTransformExpandBottomPx_ = px;
+            else if (cid == kEditTransformExpandLeft) editorTransformExpandLeftPx_ = px;
+            else if (cid == kEditTransformExpandRight) editorTransformExpandRightPx_ = px;
+            UpdateEditorTransformControlTexts();
+            PreviewEditorCanvasTransformLive();
+        }
+        if (edit) RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+    }
+
+    void EndTransformEditScrub(UINT cid, bool commit, bool changed) {
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            if (!commit && changed) {
+                cropRectImage_ = cropScrubStartRect_;
+                cropHasSelection_ = cropScrubStartHasSelection_;
+                UpdateCropDimensionsDisplay();
+                InvalidateImageViewport();
+            }
+            return;
+        }
+        if (!editWorkspaceRuntime_.Active() || !changed) return;
+        if (!commit) {
+            editWorkspaceRuntime_.Session().State().crop = editorTransformScrubStartCrop_;
+            editorTransformDpi_ = editorTransformScrubStartDpi_;
+            editorTransformResizeWidthPx_ = editorTransformScrubStartResizeW_;
+            editorTransformResizeHeightPx_ = editorTransformScrubStartResizeH_;
+            editorTransformExpandLeftPx_ = editorTransformScrubStartExpandLeft_;
+            editorTransformExpandTopPx_ = editorTransformScrubStartExpandTop_;
+            editorTransformExpandRightPx_ = editorTransformScrubStartExpandRight_;
+            editorTransformExpandBottomPx_ = editorTransformScrubStartExpandBottom_;
+            editorTransformPreset_ = editorTransformScrubStartPreset_;
+            UpdateCropDimensionsDisplay();
+            UpdateEditorTransformControlTexts();
+            RefreshEditSessionPreview();
+            RefreshTransformOutputHintInPlace();
+            InvalidateImageViewport();
+            return;
+        }
+        editWorkspaceRuntime_.Session().State().crop = editorTransformScrubStartCrop_;
+        const wchar_t* label = L"调整尺寸与画布";
+        if (cid == kEditTransformDpi) label = L"修改分辨率 DPI";
+        else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) label = L"调整指定尺寸";
+        else label = L"扩展边距";
+        ApplyEditorCanvasTransform(label);
+    }
+
+    void ResetTransformEditControl(UINT cid) {
+        CancelTransformInstantApply();
+        if (cid == kEditCropWidth || cid == kEditCropHeight) {
+            if (!currentImage_) return;
+            if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
+                editorTransformPreviewActive_) {
+                editorTransformPreviewActive_ = false;
+                RefreshEditSessionPreview();
+                RestoreEditorCropOverlayFromState();
+            }
+            const bool widthInput = cid == kEditCropWidth;
+            const long fullDim = static_cast<long>(std::max<UINT>(2u, widthInput ? currentImage_->width : currentImage_->height));
+            ApplyCropDimensionInput(widthInput, fullDim, true);
+            return;
+        }
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        if (cid == kEditTransformDpi) {
+            const unsigned int defDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u;
+            editorTransformDpi_ = defDpi;
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateCropDimensionsDisplay();
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"重置分辨率 DPI");
+        } else if (cid == kEditTransformResizeWidth || cid == kEditTransformResizeHeight) {
+            const auto [baseW, baseH] = EditTransformBaseDimensions();
+            const bool widthInput = cid == kEditTransformResizeWidth;
+            if (widthInput || editorTransformResizeLocked_) editorTransformResizeWidthPx_ = std::max<UINT>(2u, baseW);
+            if (!widthInput || editorTransformResizeLocked_) editorTransformResizeHeightPx_ = std::max<UINT>(2u, baseH);
+            editorTransformPreset_ = TransformPresetKind::Custom;
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"重置目标尺寸");
+        } else if (cid == kEditTransformExpandWidth) {
+            editorTransformExpandLeftPx_ = 0u;
+            editorTransformExpandRightPx_ = 0u;
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"重置扩展边距");
+        } else if (cid == kEditTransformExpandHeight) {
+            editorTransformExpandTopPx_ = 0u;
+            editorTransformExpandBottomPx_ = 0u;
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"重置扩展边距");
+        } else {
+            if (cid == kEditTransformExpandTop) editorTransformExpandTopPx_ = 0u;
+            else if (cid == kEditTransformExpandBottom) editorTransformExpandBottomPx_ = 0u;
+            else if (cid == kEditTransformExpandLeft) editorTransformExpandLeftPx_ = 0u;
+            else if (cid == kEditTransformExpandRight) editorTransformExpandRightPx_ = 0u;
+            UpdateEditorTransformControlTexts();
+            ApplyEditorCanvasTransform(L"重置扩展边距");
+        }
+    }
+
+    void AttachTransformNumericScrub(HWND edit, UINT cid) {
+        if (!edit) return;
+        fasticc::numeric_scrub::NumericScrubCallbacks cb;
+        cb.unfocusTarget = hwnd_;
+        cb.forwardWheelToParent = true;
+        cb.canInteract = [this, edit, cid] { return CanScrubTransformControl(edit, cid); };
+        cb.getSpec = [this, cid] { return TransformEditScrubSpec(cid); };
+        cb.getValue = [this, cid] { return TransformEditCurrentValue(cid); };
+        cb.onBeginScrub = [this, cid] { BeginTransformEditScrub(cid); };
+        cb.onScrubValue = [this, edit, cid](double val, fasticc::numeric_scrub::ScrubModifier) {
+            UpdateTransformEditScrub(edit, cid, val);
+        };
+        cb.onEndScrub = [this, cid](bool commit, bool changed, double) {
+            EndTransformEditScrub(cid, commit, changed);
+        };
+        cb.onReset = [this, cid] { ResetTransformEditControl(cid); };
+        fasticc::numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
+    }
+
+    void ApplyTransformSolidBackground(bool enabled, std::uint32_t rgb, const wchar_t* checkpointLabel) {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
+        if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+            editorTransformResizeBgEnabled_ = enabled;
+            if (enabled) editorTransformResizeBgRgb_ = rgb;
+        } else {
+            editorTransformSubMode_ = fasticc::CropTransformSubMode::ExpandMargins;
+            editorTransformExpandBgEnabled_ = enabled;
+            if (enabled) editorTransformExpandBgRgb_ = rgb;
+        }
+        ApplyEditorCanvasTransform(checkpointLabel);
+    }
+
+    void OpenTransformExpandBgColorPicker() {
+        if (!transformExpandBgColorButton_ || !editWorkspaceRuntime_.Active()) return;
+        if (popupToggleGuard_.ConsumePendingSuppress(transformExpandBgColorButton_)) return;
+        const bool isFixedSize = editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize;
+        if (!isFixedSize) editorTransformSubMode_ = fasticc::CropTransformSubMode::ExpandMargins;
+        RECT buttonRect{};
+        GetWindowRect(transformExpandBgColorButton_, &buttonRect);
+        const POINT anchor{buttonRect.left, buttonRect.bottom};
+        const std::uint32_t previousRgb = isFixedSize ? editorTransformResizeBgRgb_ : editorTransformExpandBgRgb_;
+        const bool previousEnabled = isFixedSize ? editorTransformResizeBgEnabled_ : editorTransformExpandBgEnabled_;
+        std::uint32_t chosenRgb = previousRgb;
+        const bool applied = fasticc::ShowHslColorPicker(
+            hwnd_, instance_, anchor, previousRgb, &chosenRgb,
+            [this, isFixedSize](std::uint32_t previewRgb) {
+                if (isFixedSize) {
+                    editorTransformResizeBgEnabled_ = true;
+                    editorTransformResizeBgRgb_ = previewRgb;
+                } else {
+                    editorTransformExpandBgEnabled_ = true;
+                    editorTransformExpandBgRgb_ = previewRgb;
+                }
+                if (transformExpandBgColorButton_) InvalidateRect(transformExpandBgColorButton_, nullptr, FALSE);
+            },
+            transformExpandBgColorButton_);
+        popupToggleGuard_.OnModalPopupDismissed(transformExpandBgColorButton_, applied);
+        if (applied) {
+            ApplyTransformSolidBackground(true, chosenRgb,
+                isFixedSize ? L"设置指定尺寸补边颜色" : L"设置扩展边距背景颜色");
+        } else {
+            if (isFixedSize) {
+                editorTransformResizeBgEnabled_ = previousEnabled;
+                editorTransformResizeBgRgb_ = previousRgb;
+            } else {
+                editorTransformExpandBgEnabled_ = previousEnabled;
+                editorTransformExpandBgRgb_ = previousRgb;
+            }
+            if (transformExpandBgColorButton_) InvalidateRect(transformExpandBgColorButton_, nullptr, FALSE);
+            UpdateToolbarState();
+        }
+    }
+
     void UpdateCropDimensionsDisplay() {
         if (cropUpdatingDimensionsInput_) return;
         if (!cropPixelWidthEdit_ || !cropPixelHeightEdit_) return;
         cropUpdatingDimensionsInput_ = true;
+        const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform;
+        const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
+        const unsigned int dpi = EffectiveEditDpi();
         if (cropHasSelection_ && currentImage_) {
             const D2D1_RECT_F norm = NormalizeRect(cropRectImage_);
-            const int w = std::max(1, static_cast<int>(std::round(norm.right - norm.left)));
-            const int h = std::max(1, static_cast<int>(std::round(norm.bottom - norm.top)));
-            SetControlTextIfChanged(cropPixelWidthEdit_, std::to_wstring(w));
-            SetControlTextIfChanged(cropPixelHeightEdit_, std::to_wstring(h));
+            const UINT w = static_cast<UINT>(std::max(1, static_cast<int>(std::round(norm.right - norm.left))));
+            const UINT h = static_cast<UINT>(std::max(1, static_cast<int>(std::round(norm.bottom - norm.top))));
+            SetControlTextIfChanged(cropPixelWidthEdit_, FormatTransformValue(w, unit, dpi));
+            SetControlTextIfChanged(cropPixelHeightEdit_, FormatTransformValue(h, unit, dpi));
         } else if (currentImage_) {
-            SetControlTextIfChanged(cropPixelWidthEdit_, std::to_wstring(currentImage_->width));
-            SetControlTextIfChanged(cropPixelHeightEdit_, std::to_wstring(currentImage_->height));
+            SetControlTextIfChanged(cropPixelWidthEdit_, FormatTransformValue(currentImage_->width, unit, dpi));
+            SetControlTextIfChanged(cropPixelHeightEdit_, FormatTransformValue(currentImage_->height, unit, dpi));
         } else {
             SetControlTextIfChanged(cropPixelWidthEdit_, L"");
             SetControlTextIfChanged(cropPixelHeightEdit_, L"");
@@ -55993,8 +58316,13 @@ void RefreshUiFeedbackTicker() {
         TPMPARAMS tpm{};
         tpm.cbSize = sizeof(tpm);
         tpm.rcExclude = rect;
-        TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL, rect.left, rect.top, hwnd_, &tpm);
+        const UINT selected = fasticc::TrackTogglePopupMenuEx(
+            menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_VERTICAL,
+            rect.left, rect.top, hwnd_, cropAspectButton_, popupToggleGuard_, &tpm);
         DestroyMenu(menu);
+        if (selected != 0u) {
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(selected, 0), 0);
+        }
     }
 
     void ToggleCropAspectLock() {
@@ -56074,13 +58402,24 @@ void RefreshUiFeedbackTicker() {
     void ReadCropDimensionInput(bool widthInput, bool finalize) {
         const HWND edit = widthInput ? cropPixelWidthEdit_ : cropPixelHeightEdit_;
         if (cropUpdatingDimensionsInput_ || !currentImage_ || !edit) return;
-        wchar_t buffer[32]{};
-        GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
-        wchar_t* end = nullptr;
-        long targetDimension = wcstol(buffer, &end, 10);
-        if (end == buffer || targetDimension <= 0) {
+        const bool useTransformUnit = editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::CropTransform;
+        const TransformSizeUnit unit = useTransformUnit ? editorTransformUnit_ : TransformSizeUnit::Pixels;
+        double parsed = 0.0;
+        if (!ParseTransformInputDouble(edit, parsed) || parsed <= 0.0) {
             if (finalize) UpdateCropDimensionsDisplay();
             return;
+        }
+        long targetDimension = std::lround(TransformUnitToPixels(parsed, unit, EffectiveEditDpi()));
+        if (targetDimension <= 0) {
+            if (finalize) UpdateCropDimensionsDisplay();
+            return;
+        }
+        if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform &&
+            editorTransformPreviewActive_) {
+            editorTransformPreviewActive_ = false;
+            RefreshEditSessionPreview();
+            RestoreEditorCropOverlayFromState();
         }
         const long maximum = static_cast<long>(widthInput ? currentImage_->width : currentImage_->height);
         targetDimension = std::clamp<long>(targetDimension, 2, std::max(2L, maximum));
@@ -56340,6 +58679,16 @@ void RefreshUiFeedbackTicker() {
         if (editorSaveCopyButton_) InvalidateRect(editorSaveCopyButton_, nullptr, FALSE);
         if (editorUndoButton_) InvalidateRect(editorUndoButton_, nullptr, FALSE);
         if (editorRedoButton_) InvalidateRect(editorRedoButton_, nullptr, FALSE);
+        if (chromaBackgroundTransparentButton_) InvalidateRect(chromaBackgroundTransparentButton_, nullptr, FALSE);
+        if (chromaBackgroundColorButton_) InvalidateRect(chromaBackgroundColorButton_, nullptr, FALSE);
+        UpdateEditorTransformControlTexts(preserveFocusedTransformEditDuringSync_);
+        for (HWND button : {transformTabCropButton_, transformTabFixedSizeButton_, transformTabExpandButton_,
+                transformUnitButton_, transformPresetButton_, transformSwapOrientationButton_,
+                transformResizeLockButton_, transformFitContainButton_, transformFitCoverButton_,
+                transformExpandBgTransparentButton_, transformExpandBgWhiteButton_, transformExpandBgColorButton_,
+                transformResetButton_, transformApplyButton_}) {
+            if (button) InvalidateRect(button, nullptr, FALSE);
+        }
     }
 
     bool EditorScreenPointToOriginal(int x, int y, fasticc::RedactPoint& point) const {
@@ -56473,7 +58822,7 @@ void RefreshUiFeedbackTicker() {
         const fasticc::EditSessionState& snapshot) {
         const auto original = editWorkspaceRuntime_.OriginalPreview();
         const bool globalColourOnly = !snapshot.renderBaseState && !EditStateRequestsRestore(snapshot) &&
-            !snapshot.mask.alpha && snapshot.mask.chromaOperations.empty() &&
+            !snapshot.mask.alpha && snapshot.mask.chromaOperations.empty() && !snapshot.matte.enabled &&
             snapshot.crop.IsIdentity() && snapshot.annotation.Empty() &&
             snapshot.color.texture == 0.0f && snapshot.color.clarity == 0.0f &&
             snapshot.color.dehaze == 0.0f && snapshot.color.grain == 0.0f && snapshot.color.vignette == 0.0f;
@@ -56526,23 +58875,131 @@ void RefreshUiFeedbackTicker() {
             std::fabs(a.right - b.right) < 0.01f && std::fabs(a.bottom - b.bottom) < 0.01f;
     }
 
-    void BeginEditorParameterScrub(HWND control, int x, bool capturePointer = true) {
-        const EditorParameterKind kind = EditorParameterForControl(control);
+    void ToggleEditorParameterExpanded(EditorParameterKind kind) {
+        if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
+        const auto control = EditorControlForParameter(kind);
+        if (!control || !IsWindowVisible(control)) return;
+        ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
+        auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
+        widget.expanded = !widget.expanded;
+        LayoutToolbarButtons();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    static fasticc::numeric_scrub::NumericScrubStepSpec EditorParameterScrubSpec(EditorParameterKind kind) noexcept {
+        fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+        switch (kind) {
+            case EditorParameterKind::Exposure:
+                spec.minValue = -5.0;
+                spec.maxValue = 5.0;
+                spec.defaultValue = 0.0;
+                spec.normalStep = 0.05;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 0.5;
+                spec.shiftPixelsPerStepDip = 14.0;
+                spec.ctrlStep = 0.01;
+                spec.ctrlPixelsPerStepDip = 6.0;
+                break;
+            case EditorParameterKind::Hue:
+                spec.minValue = -180.0;
+                spec.maxValue = 180.0;
+                spec.defaultValue = 0.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 2.0;
+                spec.shiftStep = 10.0;
+                spec.shiftPixelsPerStepDip = 10.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 10.0;
+                break;
+            case EditorParameterKind::GrainSize:
+                spec.minValue = static_cast<double>(fasticc::kGrainSizeMinimum);
+                spec.maxValue = static_cast<double>(fasticc::kGrainSizeMaximum);
+                spec.defaultValue = static_cast<double>(fasticc::kGrainSizeDefault);
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 5.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                break;
+            case EditorParameterKind::AutoStrength:
+            case EditorParameterKind::AutoLuminance:
+            case EditorParameterKind::AutoColor:
+            case EditorParameterKind::Grain:
+                spec.minValue = 0.0;
+                spec.maxValue = 100.0;
+                spec.defaultValue = kind == EditorParameterKind::Grain ? 0.0
+                    : (kind == EditorParameterKind::AutoStrength ? 80.0 : 100.0);
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 10.0;
+                spec.shiftPixelsPerStepDip = 14.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                break;
+            default:
+                spec.minValue = -100.0;
+                spec.maxValue = 100.0;
+                spec.defaultValue = 0.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 10.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                break;
+        }
+        return spec;
+    }
+
+    void AttachEditorParameterNumericScrub(HWND edit, EditorParameterKind kind) {
+        if (!edit || kind == EditorParameterKind::None) return;
+        fasticc::numeric_scrub::NumericScrubCallbacks cb;
+        cb.unfocusTarget = hwnd_;
+        cb.forwardWheelToParent = true;
+        cb.canInteract = [this, edit] {
+            return EditorParameterInputAllowed() && IsWindowEnabled(edit) != FALSE;
+        };
+        cb.getSpec = [kind] { return EditorParameterScrubSpec(kind); };
+        cb.getValue = [this, kind] { return static_cast<double>(EditorParameterValue(kind)); };
+        cb.onBeginScrub = [this, kind] {
+            BeginEditorParameterScrubSession(kind, false);
+        };
+        cb.onScrubValue = [this, edit, kind](double val, fasticc::numeric_scrub::ScrubModifier) {
+            if (editorParameterScrubKind_ != kind) return;
+            SetEditorParameterValue(kind, static_cast<float>(val), false);
+            editorParameterPreviewDirty_ = true;
+            RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            QueueEditorParameterPreview();
+        };
+        cb.onEndScrub = [this, kind](bool commit, bool changed, double startValue) {
+            if (editorParameterScrubKind_ != kind) return;
+            if (!commit && changed) {
+                editorParameterScrubKind_ = EditorParameterKind::None;
+                KillTimer(hwnd_, kEditorParameterPreviewTimerId);
+                editorParameterPreviewTimerArmed_ = false;
+                editorParameterPreviewDirty_ = false;
+                editWorkspaceRuntime_.EndPreviewInteraction();
+                editorParameterScrubChanged_ = false;
+                SetEditorParameterValue(kind, static_cast<float>(startValue), false);
+                editorParameterScrubChanged_ = false;
+                RefreshEditSessionPreview();
+                return;
+            }
+            EndEditorParameterScrub(false);
+        };
+        cb.onReset = [this, kind] {
+            ResetEditorParameter(EditorControlForParameter(kind));
+        };
+        fasticc::numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
+    }
+
+    void BeginEditorParameterScrubSession(EditorParameterKind kind, bool expandSlider = false) {
         if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
         if (editorParameterWidgets_[static_cast<std::size_t>(kind)].valueDraftDirty)
             CommitEditorParameterInput(kind);
-        editorParameterPointerPress_ = capturePointer;
-        editorParameterPressMoved_ = false;
-        // A real double click arrives as WM_LBUTTONDBLCLK and resets instead
-        // of entering this down handler. Any new DOWN is a distinct click,
-        // including two positions outside Windows' double-click rectangle.
-        if (pendingEditorParameterClickKind_ != EditorParameterKind::None) {
-            pendingEditorParameterClickDeadline_ = GetTickCount64();
-            CommitPendingEditorParameterClick();
-        }
-        if (!capturePointer) ExpandEditorParameterSlider(kind);
+        if (expandSlider) ExpandEditorParameterSlider(kind);
         editorParameterScrubKind_ = kind;
-        editorParameterScrubStartX_ = x;
         editorParameterScrubStartValue_ = EditorParameterValue(kind);
         editorParameterScrubChanged_ = false;
         editWorkspaceRuntime_.CancelRestoreRequest();
@@ -56558,45 +59015,18 @@ void RefreshUiFeedbackTicker() {
                 });
             });
         }
-        if (capturePointer) SetCapture(control);
-        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
     }
 
-    void UpdateEditorParameterScrub(int x) {
-        if (editorParameterScrubKind_ == EditorParameterKind::None) return;
-        const auto inputStarted = fasticc::QueryPerformanceTicks();
-        const float pixel = static_cast<float>(x - editorParameterScrubStartX_);
-        if (!editorParameterPressMoved_ && std::fabs(pixel) < static_cast<float>(Ui(2))) return;
-        editorParameterPressMoved_ = true;
-        ExpandEditorParameterSlider(editorParameterScrubKind_);
-        float scale = 1.0f / static_cast<float>(std::max(1, Ui(3)));
-        if (editorParameterScrubKind_ == EditorParameterKind::Exposure) scale *= 0.05f;
-        else if (editorParameterScrubKind_ == EditorParameterKind::Hue) scale *= 1.0f;
-        SetEditorParameterValue(editorParameterScrubKind_, editorParameterScrubStartValue_ + pixel * scale, false);
-        editorParameterPreviewDirty_ = true;
-        if (HWND control = EditorControlForParameter(editorParameterScrubKind_)) {
-            RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
-        }
-        // Rendering is latest-only on the workspace worker. A repeating timer
-        // samples the current Session during continuous movement; restarting
-        // the timer for every input would starve preview admission.
-        QueueEditorParameterPreview();
-        if (fasticc::VerboseDiagnosticsEnabled()) fasticc::AppendDiagnosticLogVerbose(L"AUTO_OPT_PROFILE",
-            L"stage=parameter-input state=" + std::to_wstring(editWorkspaceRuntime_.Session().StateVersion()) +
-            L" document=" + std::to_wstring(editWorkspaceRuntime_.Document().Id().value) +
-            L" context=" + std::to_wstring(editWorkspaceRuntime_.ContextEpoch()) +
-            L" qpc=" + std::to_wstring(inputStarted) +
-            L" handlerMs=" + std::to_wstring(1000.0 * static_cast<double>(
-                fasticc::QueryPerformanceTicks() - inputStarted) /
-                static_cast<double>(qpcFrequency_.QuadPart > 0 ? qpcFrequency_.QuadPart : 1)));
+    void BeginEditorParameterScrub(HWND control, int /*x*/, bool capturePointer = true) {
+        const EditorParameterKind kind = EditorParameterForControl(control);
+        if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
+        BeginEditorParameterScrubSession(kind, !capturePointer);
     }
 
-    void EndEditorParameterScrub(bool releaseCapture = true, bool toggleOnClick = false) {
+    void EndEditorParameterScrub(bool releaseCapture = true, bool /*toggleOnClick*/ = false) {
         if (editorParameterScrubKind_ == EditorParameterKind::None) return;
         const auto inputStarted = fasticc::QueryPerformanceTicks();
         const EditorParameterKind kind = editorParameterScrubKind_;
-        const bool titleClick = toggleOnClick && editorParameterPointerPress_ && !editorParameterPressMoved_;
-        editorParameterPointerPress_ = false;
         editorParameterScrubKind_ = EditorParameterKind::None;
         if (releaseCapture && GetCapture()) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -56612,21 +59042,6 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
         }
         editorParameterScrubChanged_ = false;
-        if (titleClick) {
-            pendingEditorParameterClickKind_ = EditorParameterKind::None;
-            pendingEditorParameterClickDeadline_ = 0u;
-            const auto control = EditorControlForParameter(kind);
-            if (EditorParameterInputAllowed() && control && IsWindowVisible(control)) {
-                ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
-                auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
-                lastTitleToggleKind_ = kind;
-                lastTitleToggleAt_ = GetTickCount64();
-                lastTitleTogglePrevExpanded_ = widget.expanded;
-                widget.expanded = !widget.expanded;
-                LayoutToolbarButtons();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-        }
         if (fasticc::VerboseDiagnosticsEnabled()) fasticc::AppendDiagnosticLogVerbose(L"AUTO_OPT_PROFILE",
             L"stage=parameter-settled state=" + std::to_wstring(editWorkspaceRuntime_.Session().StateVersion()) +
             L" document=" + std::to_wstring(editWorkspaceRuntime_.Document().Id().value) +
@@ -56637,46 +59052,9 @@ void RefreshUiFeedbackTicker() {
                 static_cast<double>(qpcFrequency_.QuadPart > 0 ? qpcFrequency_.QuadPart : 1)));
     }
 
-    void StepEditorParameter(HWND control, int direction) {
-        const EditorParameterKind kind = EditorParameterForControl(control);
-        if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
-        ExpandEditorParameterSlider(kind);
-        float step = 2.0f;
-        if (kind == EditorParameterKind::Exposure) step = 0.10f;
-        else if (kind == EditorParameterKind::Hue) step = 2.0f;
-        editorParameterScrubChanged_ = false;
-        SetEditorParameterValue(kind, EditorParameterValue(kind) + step * (direction >= 0 ? 1.0f : -1.0f), false);
-        if (editorParameterScrubChanged_) {
-            editWorkspaceRuntime_.Session().Checkpoint(EditorParameterHistoryLabel(kind));
-            RefreshEditSessionPreview();
-            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-            editorParameterScrubChanged_ = false;
-            UpdateToolbarState();
-            UpdateTitle();
-        }
-    }
-
     void ResetEditorParameter(HWND control) {
-        ResetEditorParameterImpl(control, false);
-    }
-
-    void ResetEditorParameterImpl(HWND control, bool fromTitleDoubleClick) {
-        CancelPendingEditorParameterClick();
         const EditorParameterKind kind = EditorParameterForControl(control);
         if (kind == EditorParameterKind::None || !EditorParameterInputAllowed()) return;
-        const auto now = GetTickCount64();
-        if (fromTitleDoubleClick && lastTitleToggleKind_ == kind &&
-            now - lastTitleToggleAt_ <= static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u) {
-            auto& widget = editorParameterWidgets_[static_cast<std::size_t>(kind)];
-            if (widget.expanded != lastTitleTogglePrevExpanded_) {
-                ScopedEditorLayoutRedraw redraw(this, false, FullEditorVisible());
-                widget.expanded = lastTitleTogglePrevExpanded_;
-                LayoutToolbarButtons();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            }
-        }
-        lastTitleToggleKind_ = EditorParameterKind::None;
-        lastTitleToggleAt_ = 0u;
         float reset = 0.0f;
         if (kind == EditorParameterKind::GrainSize) reset = fasticc::kGrainSizeDefault;
         else if (kind == EditorParameterKind::AutoStrength) reset = 80.0f;
@@ -57014,8 +59392,9 @@ void RefreshUiFeedbackTicker() {
             : PresentEditSessionPreview(std::move(result->image), result->gpuKey, cacheable);
         if (preparingQuickChroma) {
             if (presented && successfulExecution) {
-                chromaSessionBaseline_ = currentImage_;
-                chromaWorkingImage_ = currentImage_;
+                chromaSessionBaseline_ = result->maskBaseline ? std::move(result->maskBaseline) : currentImage_;
+                chromaWorkingImage_ = result->maskWorking ? std::move(result->maskWorking) : currentImage_;
+                chromaSessionOriginal_ = chromaWorkingImage_;
             }
             UpdateChromaControlTexts();
             UpdateToolbarState();
@@ -57150,6 +59529,39 @@ void RefreshUiFeedbackTicker() {
                             else if (std::max(result->image->width, result->image->height) > result->chromaInputEdge)
                                 result->image = fasticc::BuildPreviewProxy(*result->image,
                                     result->chromaInputEdge, cancelled, false);
+                            if (result->image && !result->prepareMaskInput && snapshot.matte.enabled && original) {
+                                // Re-entering Quick Chroma on an already-matted session must still
+                                // sample transparent pixels rather than the baked background colour.
+                                auto baselineState = snapshot;
+                                auto workingState = snapshot;
+                                fasticc::ClearSessionMasks(baselineState);
+                                workingState.matte = {};
+                                auto maskOptions = options;
+                                if (result->execution.restoreArtifactEligible) {
+                                    maskOptions.restoreLuminance = result->execution.restoreLuminance;
+                                    maskOptions.restoreColor = result->execution.restoreColor;
+                                }
+                                fasticc::EditSessionRenderResult maskExecution{};
+                                auto maskWorking = fasticc::RenderEditSession(*original,
+                                    workingState, maskOptions, cancelled, &result->error,
+                                    &restoreExecutionService_, &maskExecution);
+                                auto maskBaseline = (maskWorking && !maskExecution.restoreDegraded)
+                                    ? fasticc::RenderEditSession(*original, baselineState, maskOptions,
+                                        cancelled, &result->error, &restoreExecutionService_, &maskExecution)
+                                    : nullptr;
+                                if (maskWorking && maskBaseline && !maskExecution.restoreDegraded) {
+                                    if (std::max(maskWorking->width, maskWorking->height) > result->chromaInputEdge) {
+                                        maskWorking = fasticc::BuildPreviewProxy(*maskWorking,
+                                            result->chromaInputEdge, cancelled, false);
+                                    }
+                                    if (std::max(maskBaseline->width, maskBaseline->height) > result->chromaInputEdge) {
+                                        maskBaseline = fasticc::BuildPreviewProxy(*maskBaseline,
+                                            result->chromaInputEdge, cancelled, false);
+                                    }
+                                    result->maskWorking = std::move(maskWorking);
+                                    result->maskBaseline = std::move(maskBaseline);
+                                }
+                            }
                         }
                         result->renderMs = GetTickCount64() - renderStartedAt;
                         if (result->image && result->prepareMaskInput) {
@@ -57163,6 +59575,7 @@ void RefreshUiFeedbackTicker() {
                             baselineState.annotation = {};
                             workingState.crop = {};
                             workingState.annotation = {};
+                            workingState.matte = {};
                             auto maskOptions = options;
                             maskOptions.applyCropTransform = false;
                             maskOptions.applyAnnotations = false;
@@ -57259,7 +59672,7 @@ void RefreshUiFeedbackTicker() {
         const auto snapshot = static_cast<const fasticc::EditWorkspaceRuntime&>(editWorkspaceRuntime_).Session().State();
         fasticc::EditSessionRenderOptions options{};
         options.produceDisplayPixels = false;
-        options.applyCropTransform = editActiveTool_ != fasticc::EditTool::CropTransform;
+        options.applyCropTransform = editActiveTool_ != fasticc::EditTool::CropTransform || editorTransformPreviewActive_;
         options.applyAnnotations = true;
         const auto previewKey = editWorkspaceRuntime_.MakePreviewKey(options);
         const auto gpuKey = editWorkspaceRuntime_.MakeGpuPreviewKey(options);
@@ -57434,10 +59847,18 @@ void RefreshUiFeedbackTicker() {
     bool ConfirmEditorCrop() {
         ClearCropDoubleClickRestore();
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return false;
+        if (editorTransformPreviewActive_) {
+            editorTransformPreviewActive_ = false;
+            RefreshEditSessionPreview();
+            RestoreEditorCropOverlayFromState();
+            UpdateToolbarState();
+            InvalidateImageViewport();
+            return false;
+        }
         if (!cropHasSelection_) return false;
         const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
         const auto& current = CurrentEditSessionState().crop;
-        fasticc::CropTransformState next{};
+        fasticc::CropTransformState next = current;
         next.enabled = true;
         next.left = std::clamp(selected.left / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
         next.top = std::clamp(selected.top / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
@@ -57486,7 +59907,6 @@ void RefreshUiFeedbackTicker() {
         const bool quickCrop = quickEditAction_ == QuickEditAction::Crop;
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
-        CancelPendingEditorParameterClick();
         editActiveTool_ = FullEditorVisible() ? fasticc::EditTool::ColorAdjustment : fasticc::EditTool::None;
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         RefreshEditSessionPreview();
@@ -57512,7 +59932,6 @@ void RefreshUiFeedbackTicker() {
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
         RestoreEditorCropOverlayFromState();
-        CancelPendingEditorParameterClick();
         quickEditAction_ = QuickEditAction::None;
         if (!restoreDefaultTool) {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -57557,6 +59976,7 @@ void RefreshUiFeedbackTicker() {
         options.applyAnnotations = false;
         workingState.crop = {};
         workingState.annotation = {};
+        workingState.matte = {};
         chromaSessionBaseline_.reset();
         chromaWorkingImage_.reset();
         if (!EditStateRequestsRestore(workingState)) {
@@ -57571,7 +59991,6 @@ void RefreshUiFeedbackTicker() {
         chromaParametersVisible_ = false;
         chromaCombineMode_ = ChromaCombineMode::Add;
         chromaLastCombineMode_ = ChromaCombineMode::Add;
-        chromaBackgroundMode_ = ChromaBackgroundMode::Transparent;
         chromaSample_ = {};
         chromaDistanceCache_.reset();
         chromaPreviewSource_.reset();
@@ -57584,6 +60003,8 @@ void RefreshUiFeedbackTicker() {
     static void BeginChromaStateGroup(
         fasticc::EditSessionState& state, bool inputBeforeCropAndAnnotations) {
         fasticc::EditSessionState inputState = state;
+        const auto outputMatte = state.matte;
+        inputState.matte = {};
         const auto outputCrop = inputBeforeCropAndAnnotations ? state.crop : fasticc::CropTransformState{};
         const auto outputAnnotations = inputBeforeCropAndAnnotations ? state.annotation : fasticc::AnnotationState{};
         if (inputBeforeCropAndAnnotations) {
@@ -57592,6 +60013,7 @@ void RefreshUiFeedbackTicker() {
         }
         state = {};
         state.renderBaseState = std::make_shared<const fasticc::EditSessionState>(std::move(inputState));
+        state.matte = outputMatte;
         state.crop = outputCrop;
         state.annotation = outputAnnotations;
     }
@@ -57600,6 +60022,7 @@ void RefreshUiFeedbackTicker() {
 
     bool HasEditorTransientAction() const {
         if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+            if (editorTransformPreviewActive_) return false;
             if (!currentImage_) return false;
             const auto& crop = CurrentEditSessionState().crop;
             const auto close = [](double a, double b) { return std::fabs(a - b) <= 0.000001; };
@@ -57657,7 +60080,7 @@ void RefreshUiFeedbackTicker() {
     void DeactivateEditorTool(EditorToolExitReason reason) {
         if (editActiveTool_ == fasticc::EditTool::None) return;
         CancelEditorTransientAction();
-        CancelPendingEditorParameterClick();
+        CancelTransformInstantApply();
         editActiveTool_ = fasticc::EditTool::None;
         if (reason != EditorToolExitReason::Save) quickEditAction_ = QuickEditAction::None;
     }
@@ -57688,7 +60111,6 @@ void RefreshUiFeedbackTicker() {
             ScopedEditorLayoutRedraw redraw(this, !FullEditorVisible(), FullEditorVisible());
             DeactivateEditorTool(keepQuickAction ? EditorToolExitReason::Save : EditorToolExitReason::UserSwitch);
             quickEditAction_ = quickAction;
-            CancelPendingEditorParameterClick();
             editActiveTool_ = tool;
             editorInspectorScrollOffset_ = 0.0f;
             if (FullEditorVisible()) {
@@ -57704,6 +60126,9 @@ void RefreshUiFeedbackTicker() {
             } else if (tool == fasticc::EditTool::CropTransform) {
                 if (FullEditorVisible()) EnsureCustomCropControls();
                 cropAspectSelection_ = CropAspectPreset::Free;
+                editorTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
+                editorTransformPreviewActive_ = false;
+                SyncTransformDraftFromSession(true);
                 RestoreEditorCropOverlayFromState();
                 SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             } else if (tool == fasticc::EditTool::Mask) {
@@ -58104,6 +60529,14 @@ void RefreshUiFeedbackTicker() {
         // surface has final content/geometry.  The barrier is committed only after
         // native child controls and D2D chrome are ready for the same frame.
         editWorkspaceEnterSourceRect_ = CurrentNormalRectVisual(DestinationRect());
+        editFileDetailsVisible_ = false;
+        editSourceDpi_ = ReadImageFileDpi(wicFactory_, source);
+        editorTransformDefaultOpaqueWhite_ = !HasMeaningfulAlpha(*sourceImage);
+        editorTransformUnit_ = TransformSizeUnit::Pixels;
+        editorTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
+        editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
+        editorTransformResizeLocked_ = true;
+        editorTransformPreviewActive_ = false;
         editorPresentation_ = quickOverlay ? EditorPresentation::QuickOverlay : EditorPresentation::FullEditor;
         editorInspectorVisible_ = !quickOverlay;
         editorHistoryVisible_ = true;
@@ -58127,6 +60560,7 @@ void RefreshUiFeedbackTicker() {
         // animation clock before child HWND creation/layout made the left rail
         // appear in staggered holes, especially on direct-C entry.
         EnsureEditorWorkspaceControls();
+        SyncTransformDraftFromSession();
         LayoutToolbarButtons();
         UpdateToolbarState();
 
@@ -58282,8 +60716,16 @@ void RefreshUiFeedbackTicker() {
         editWorkspaceExitVisualActive_ = false;
         editWorkspaceExitVisualStartedAt_ = 0u;
         editHistoryScrollOffset_ = 0.0f;
-        CancelPendingEditorParameterClick();
+        CancelTransformInstantApply();
         editActiveTool_ = fasticc::EditTool::None;
+        editFileDetailsVisible_ = false;
+        editSourceDpi_ = 72u;
+        editorTransformDefaultOpaqueWhite_ = true;
+        editorTransformUnit_ = TransformSizeUnit::Pixels;
+        editorTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
+        editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
+        editorTransformLastLayoutNeedsFitChoice_ = false;
+        editorTransformPreviewActive_ = false;
         editWorkspacePresentationReady_ = false;
         quickEditAction_ = QuickEditAction::None;
         editorPresentation_ = EditorPresentation::Browse;
@@ -58357,7 +60799,6 @@ void RefreshUiFeedbackTicker() {
         // Visual retract begins on the Esc/click frame. Tool cleanup follows and
         // must not create a stationary pause before the chrome starts moving.
         DeactivateEditorTool(EditorToolExitReason::WorkspaceExit);
-        CancelPendingEditorParameterClick();
         editActiveTool_ = fasticc::EditTool::None;
         if (editBrowseReloadAfterExit_) {
             // A saved crop changes source geometry, so the pre-edit browse frame is
@@ -58478,11 +60919,14 @@ void RefreshUiFeedbackTicker() {
         }
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         preservePendingCropOverlayOnce_ = false;
+        CancelTransformInstantApply();
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) {
+            SyncTransformDraftFromSession(true);
             RestoreEditorCropOverlayFromState();
         }
         RefreshEditSessionPreview();
         UpdateEditorControlTexts();
+        SyncTransformLayoutIfNeeded();
         UpdateToolbarState();
         UpdateTitle();
     }
@@ -58508,7 +60952,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleCropEscape() {
-        if (!IsCropMode()) return;
+        if (!CropOverlayInteractive()) return;
         ClearCropDoubleClickRestore();
         if (cropDragMode_ != CropDragMode::None) {
             cropHasSelection_ = cropStartHadSelection_;
@@ -59630,6 +62074,285 @@ void RefreshUiFeedbackTicker() {
         return SUCCEEDED(hr) && width > 0u && height > 0u;
     }
 
+    static bool ResolveSaveFormatContainer(fasticc::SaveFormat format, GUID& container) noexcept {
+        switch (format) {
+            case fasticc::SaveFormat::Jpeg:
+                container = GUID_ContainerFormatJpeg;
+                return true;
+            case fasticc::SaveFormat::Png:
+                container = GUID_ContainerFormatPng;
+                return true;
+            case fasticc::SaveFormat::Gif:
+                container = GUID_ContainerFormatGif;
+                return true;
+            case fasticc::SaveFormat::Tiff:
+                container = GUID_ContainerFormatTiff;
+                return true;
+            case fasticc::SaveFormat::Bmp:
+                container = GUID_ContainerFormatBmp;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static bool ContainerRequiresAlphaVerification(const GUID& container) noexcept {
+        return IsEqualGUID(container, GUID_ContainerFormatPng) ||
+            IsEqualGUID(container, GUID_ContainerFormatTiff);
+    }
+
+    static bool ReadSourceColorProfileForSave(
+        IWICImagingFactory* factory,
+        const std::wstring& path,
+        BatchNativeColorModel& outModel,
+        std::vector<BYTE>& outIccProfile) {
+        outModel = BatchNativeColorModel::Unsupported;
+        outIccProfile.clear();
+        if (path.empty() || IsRawExtension(path)) return false;
+        if (IsPsdExtension(path)) {
+            std::vector<BYTE> psdBytes;
+            if (!ReadBinaryFile(path, psdBytes)) return false;
+            std::vector<BYTE> icc;
+            if (fasticc::ExtractPsdDocumentIccProfile(psdBytes, icc) && ValidateIccProfile(icc)) {
+                outModel = BatchColorModelForIcc(icc);
+                outIccProfile = std::move(icc);
+                return outModel != BatchNativeColorModel::Unsupported;
+            }
+            return false;
+        }
+        if (!factory) return false;
+        Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(factory->CreateDecoderFromFilename(
+                path.c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand, decoder.GetAddressOf())) || !decoder) {
+            return false;
+        }
+        if (FAILED(decoder->GetFrame(0u, frame.GetAddressOf())) || !frame) return false;
+        WICPixelFormatGUID sourceFormat{};
+        if (FAILED(frame->GetPixelFormat(&sourceFormat))) return false;
+        outModel = BatchColorModelForPixelFormat(sourceFormat);
+        if (outModel == BatchNativeColorModel::Unsupported) return false;
+        bool profilePresent = false;
+        std::vector<BYTE> icc;
+        if (ReadBatchFrameIccProfile(factory, frame.Get(), icc, profilePresent) == S_OK &&
+            !icc.empty() && BatchColorModelForIcc(icc) == outModel) {
+            outIccProfile = std::move(icc);
+        }
+        return true;
+    }
+
+    static HRESULT ConvertRenderedSrgbToNativeColorInput(
+        IWICImagingFactory* factory,
+        const DecodedImage& rendered,
+        BatchNativeColorModel targetModel,
+        const std::vector<BYTE>& preferredIccProfile,
+        const std::function<bool()>& shouldCancel,
+        BatchNativeColorInput& output) {
+        output = BatchNativeColorInput{};
+        const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(rendered.width) * rendered.height;
+        const std::uint64_t stride64 = static_cast<std::uint64_t>(rendered.width) * 4ull;
+        const std::uint64_t bytes64 = stride64 * rendered.height;
+        if (!factory || rendered.width == 0u || rendered.height == 0u ||
+            stride64 > UINT_MAX || bytes64 > UINT_MAX || bytes64 > SIZE_MAX ||
+            rendered.srgbPixels.size() < static_cast<std::size_t>(bytes64)) {
+            return E_INVALIDARG;
+        }
+        if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+        const std::size_t pixelCount = static_cast<std::size_t>(pixelCount64);
+        if (targetModel == BatchNativeColorModel::Cmyk) {
+            const std::vector<BYTE>* cmykProfile =
+                (!preferredIccProfile.empty() && IccProfileIsCmyk(preferredIccProfile))
+                    ? &preferredIccProfile : SafeDefaultCmykProfile();
+            if (!cmykProfile || cmykProfile->empty()) {
+                return WINCODEC_ERR_NOTINITIALIZED;
+            }
+            // Rendered working pixels are premultiplied sRGB BGRA. Matte any
+            // transparency onto white to produce straight opaque sRGB BGRA.
+            std::vector<BYTE> opaqueBgra;
+            try { opaqueBgra.resize(static_cast<std::size_t>(bytes64)); }
+            catch (...) { return E_OUTOFMEMORY; }
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                const std::size_t off = i * 4u;
+                const UINT alpha = rendered.srgbPixels[off + 3u];
+                if (alpha == 255u) {
+                    opaqueBgra[off + 0u] = rendered.srgbPixels[off + 0u];
+                    opaqueBgra[off + 1u] = rendered.srgbPixels[off + 1u];
+                    opaqueBgra[off + 2u] = rendered.srgbPixels[off + 2u];
+                } else {
+                    const UINT bg = 255u - alpha;
+                    opaqueBgra[off + 0u] = static_cast<BYTE>((std::min)(255u, static_cast<UINT>(rendered.srgbPixels[off + 0u]) + bg));
+                    opaqueBgra[off + 1u] = static_cast<BYTE>((std::min)(255u, static_cast<UINT>(rendered.srgbPixels[off + 1u]) + bg));
+                    opaqueBgra[off + 2u] = static_cast<BYTE>((std::min)(255u, static_cast<UINT>(rendered.srgbPixels[off + 2u]) + bg));
+                }
+                opaqueBgra[off + 3u] = 255u;
+            }
+            IWICColorContext* srgbContext = nullptr;
+            IWICColorContext* cmykContext = nullptr;
+            IWICBitmapSource* sourceBitmap = nullptr;
+            HRESULT hr = AcquireWorkerSrgbContext(factory, &srgbContext);
+            if (SUCCEEDED(hr)) {
+                hr = CreateValidatedIccContextFromBytes(factory, *cmykProfile, &cmykContext);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = fasticc::CreateReadOnlyMemoryBitmapSource(
+                    rendered.width, rendered.height, GUID_WICPixelFormat32bppBGRA,
+                    static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
+                    opaqueBgra.data(), &sourceBitmap);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = ConvertColorContextParallel(
+                    factory, sourceBitmap, srgbContext, cmykContext,
+                    GUID_WICPixelFormat32bppCMYK, rendered.width, rendered.height,
+                    output.pixels, shouldCancel);
+            }
+            SafeRelease(sourceBitmap);
+            SafeRelease(cmykContext);
+            SafeRelease(srgbContext);
+            if (FAILED(hr)) {
+                output = BatchNativeColorInput{};
+                return hr;
+            }
+            output.width = rendered.width;
+            output.height = rendered.height;
+            output.bytesPerPixel = 4u;
+            output.pixelFormat = GUID_WICPixelFormat32bppCMYK;
+            output.model = BatchNativeColorModel::Cmyk;
+            output.hasAlpha = false;
+            output.meaningfulAlpha = false;
+            output.iccProfile = *cmykProfile;
+            return S_OK;
+        }
+
+        if (targetModel == BatchNativeColorModel::Rgb) {
+            if (preferredIccProfile.empty() || !IccProfileIsRgb(preferredIccProfile)) {
+                return E_INVALIDARG;
+            }
+            std::vector<BYTE> straightBgra;
+            try { straightBgra.resize(static_cast<std::size_t>(bytes64)); }
+            catch (...) { return E_OUTOFMEMORY; }
+            bool meaningfulAlpha = false;
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                const std::size_t off = i * 4u;
+                const UINT alpha = rendered.srgbPixels[off + 3u];
+                if (alpha == 255u) {
+                    straightBgra[off + 0u] = rendered.srgbPixels[off + 0u];
+                    straightBgra[off + 1u] = rendered.srgbPixels[off + 1u];
+                    straightBgra[off + 2u] = rendered.srgbPixels[off + 2u];
+                    straightBgra[off + 3u] = 255u;
+                } else {
+                    meaningfulAlpha = true;
+                    if (alpha == 0u) {
+                        straightBgra[off + 0u] = 0u;
+                        straightBgra[off + 1u] = 0u;
+                        straightBgra[off + 2u] = 0u;
+                    } else {
+                        straightBgra[off + 0u] = static_cast<BYTE>((std::min)(255u, (static_cast<UINT>(rendered.srgbPixels[off + 0u]) * 255u + alpha / 2u) / alpha));
+                        straightBgra[off + 1u] = static_cast<BYTE>((std::min)(255u, (static_cast<UINT>(rendered.srgbPixels[off + 1u]) * 255u + alpha / 2u) / alpha));
+                        straightBgra[off + 2u] = static_cast<BYTE>((std::min)(255u, (static_cast<UINT>(rendered.srgbPixels[off + 2u]) * 255u + alpha / 2u) / alpha));
+                    }
+                    straightBgra[off + 3u] = static_cast<BYTE>(alpha);
+                }
+            }
+            IWICColorContext* srgbContext = nullptr;
+            IWICColorContext* targetContext = nullptr;
+            IWICBitmapSource* sourceBitmap = nullptr;
+            HRESULT hr = AcquireWorkerSrgbContext(factory, &srgbContext);
+            if (SUCCEEDED(hr)) {
+                hr = CreateValidatedIccContextFromBytes(factory, preferredIccProfile, &targetContext);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = fasticc::CreateReadOnlyMemoryBitmapSource(
+                    rendered.width, rendered.height, GUID_WICPixelFormat32bppBGRA,
+                    static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
+                    straightBgra.data(), &sourceBitmap);
+            }
+            if (SUCCEEDED(hr)) {
+                hr = ConvertColorContextParallel(
+                    factory, sourceBitmap, srgbContext, targetContext,
+                    GUID_WICPixelFormat32bppBGRA, rendered.width, rendered.height,
+                    output.pixels, shouldCancel);
+            }
+            SafeRelease(sourceBitmap);
+            SafeRelease(targetContext);
+            SafeRelease(srgbContext);
+            if (FAILED(hr)) {
+                output = BatchNativeColorInput{};
+                return hr;
+            }
+            if (meaningfulAlpha && output.pixels.size() == straightBgra.size()) {
+                for (std::size_t i = 0; i < pixelCount; ++i) {
+                    output.pixels[i * 4u + 3u] = straightBgra[i * 4u + 3u];
+                }
+            }
+            output.width = rendered.width;
+            output.height = rendered.height;
+            output.bytesPerPixel = 4u;
+            output.pixelFormat = GUID_WICPixelFormat32bppBGRA;
+            output.model = BatchNativeColorModel::Rgb;
+            output.hasAlpha = true;
+            output.meaningfulAlpha = meaningfulAlpha;
+            output.iccProfile = preferredIccProfile;
+            return S_OK;
+        }
+        return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    }
+
+    static bool PreparePreserveSourceNativeColorInput(
+        IWICImagingFactory* factory,
+        const DecodedImage& image,
+        const std::wstring& sourcePath,
+        const GUID& container,
+        bool ignoredBrokenIcc,
+        const std::function<bool()>& shouldCancel,
+        BatchNativeColorInput& outNative,
+        bool& outUseNative,
+        std::wstring* errorMessage = nullptr) {
+        outNative = BatchNativeColorInput{};
+        outUseNative = false;
+        BatchNativeColorModel sourceModel = BatchNativeColorModel::Unsupported;
+        std::vector<BYTE> sourceIcc;
+        ReadSourceColorProfileForSave(factory, sourcePath, sourceModel, sourceIcc);
+        if (sourceModel == BatchNativeColorModel::Unsupported && image.sourceCmyk) {
+            sourceModel = BatchNativeColorModel::Cmyk;
+        }
+        if (sourceModel == BatchNativeColorModel::Cmyk &&
+            BatchNativeFormatSupportedByTarget(container, BatchNativeColorModel::Cmyk, false)) {
+            const HRESULT hr = ConvertRenderedSrgbToNativeColorInput(
+                factory, image, BatchNativeColorModel::Cmyk,
+                ignoredBrokenIcc ? std::vector<BYTE>{} : sourceIcc,
+                shouldCancel, outNative);
+            if (FAILED(hr)) {
+                if (errorMessage) {
+                    *errorMessage = hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)
+                        ? L"保存任务已取消。"
+                        : L"无法保持原图 CMYK 色彩空间进行编码，原文件未被替换。";
+                }
+                return false;
+            }
+            outUseNative = true;
+            return true;
+        }
+        if (!ignoredBrokenIcc &&
+            sourceModel == BatchNativeColorModel::Rgb && !sourceIcc.empty() &&
+            !IsEqualGUID(container, GUID_ContainerFormatPng) &&
+            BatchNativeFormatSupportedByTarget(container, BatchNativeColorModel::Rgb, HasMeaningfulAlpha(image))) {
+            BatchNativeColorInput rgbCandidate{};
+            const HRESULT hr = ConvertRenderedSrgbToNativeColorInput(
+                factory, image, BatchNativeColorModel::Rgb, sourceIcc, shouldCancel, rgbCandidate);
+            if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+                if (errorMessage) *errorMessage = L"保存任务已取消。";
+                return false;
+            }
+            if (SUCCEEDED(hr)) {
+                outNative = std::move(rgbCandidate);
+                outUseNative = true;
+            }
+        }
+        return true;
+    }
+
     static HRESULT EncodeImageToFile(
         const std::wstring& path,
         const GUID& container,
@@ -59653,6 +62376,7 @@ void RefreshUiFeedbackTicker() {
         IPropertyBag2* properties = nullptr;
         IWICBitmap* sourceBitmap = nullptr;
         IWICFormatConverter* converter = nullptr;
+        IWICPalette* gifPalette = nullptr;
         IWICBitmapDecoder* metadataDecoder = nullptr;
         IWICBitmapFrameDecode* metadataFrame = nullptr;
         IWICMetadataBlockReader* metadataReader = nullptr;
@@ -59673,12 +62397,14 @@ void RefreshUiFeedbackTicker() {
                 nativeColorInput->meaningfulAlpha))) {
             return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         }
-        // Opaque JPEGs are by far the common case. Avoid copying the complete
+        // Opaque JPEGs/BMPs are common cases. Avoid copying the complete
         // full-resolution BGRA buffer unless alpha actually needs flattening.
         const bool jpeg = IsEqualGUID(container, GUID_ContainerFormatJpeg);
+        const bool bmp = IsEqualGUID(container, GUID_ContainerFormatBmp);
+        const bool gif = IsEqualGUID(container, GUID_ContainerFormatGif);
         const bool outputNeedsAlpha = nativeColorInput
             ? nativeColorInput->meaningfulAlpha : HasMeaningfulAlpha(image);
-        if (jpeg && outputNeedsAlpha) {
+        if ((jpeg || bmp) && outputNeedsAlpha) {
             if (nativeColorInput &&
                 (nativeColorInput->bytesPerPixel != 4u ||
                  !IsEqualGUID(nativeColorInput->pixelFormat, GUID_WICPixelFormat32bppBGRA))) {
@@ -59775,9 +62501,12 @@ void RefreshUiFeedbackTicker() {
         WICPixelFormatGUID targetFormat = nativeColorInput
             ? (jpeg && nativeColorInput->model == BatchNativeColorModel::Rgb
                 ? GUID_WICPixelFormat24bppBGR : nativeColorInput->pixelFormat)
-            : ((jpeg ||
-                (IsEqualGUID(container, GUID_ContainerFormatPng) && !outputNeedsAlpha))
-                    ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA);
+            : (gif
+                ? GUID_WICPixelFormat8bppIndexed
+                : ((jpeg || bmp ||
+                    ((IsEqualGUID(container, GUID_ContainerFormatPng) ||
+                      IsEqualGUID(container, GUID_ContainerFormatTiff)) && !outputNeedsAlpha))
+                        ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA));
         const WICPixelFormatGUID requestedTargetFormat = targetFormat;
         if (SUCCEEDED(hr)) {
             encodeStage = L"set-pixel-format";
@@ -59906,6 +62635,31 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
+        if (SUCCEEDED(hr) && densityDpi > 0u) {
+            if (!metadataQueryWriter) {
+                frame->GetMetadataQueryWriter(&metadataQueryWriter);
+            }
+            if (metadataQueryWriter) {
+                if (IsEqualGUID(container, GUID_ContainerFormatPng)) {
+                    metadataQueryWriter->RemoveMetadataByName(L"/pHYs");
+                } else if (jpeg || IsEqualGUID(container, GUID_ContainerFormatTiff)) {
+                    const wchar_t* prefix = jpeg ? L"/app1/ifd/" : L"/ifd/";
+                    PROPVARIANT resVar{};
+                    resVar.vt = VT_UI8;
+                    resVar.uhVal.LowPart = densityDpi;
+                    resVar.uhVal.HighPart = 1u;
+                    metadataQueryWriter->SetMetadataByName((std::wstring(prefix) + L"{ushort=282}").c_str(), &resVar);
+                    metadataQueryWriter->SetMetadataByName((std::wstring(prefix) + L"{ushort=283}").c_str(), &resVar);
+                    PROPVARIANT unitVar{};
+                    unitVar.vt = VT_UI2;
+                    unitVar.uiVal = 2u;
+                    metadataQueryWriter->SetMetadataByName((std::wstring(prefix) + L"{ushort=296}").c_str(), &unitVar);
+                }
+            }
+            const double dpi = static_cast<double>(densityDpi);
+            frame->SetResolution(dpi, dpi);
+        }
+
         if (SUCCEEDED(hr) && nativeColorInput && !nativeColorInput->iccProfile.empty()) {
             hr = CreateValidatedIccContextFromBytes(factory, nativeColorInput->iccProfile,
                 &nativeColorContext);
@@ -59914,7 +62668,7 @@ void RefreshUiFeedbackTicker() {
                 hr = frame->SetColorContexts(1u, contexts);
             }
         } else if (SUCCEEDED(hr) && !nativeColorInput && fasticc::policy::kPreserveIcc &&
-            !IsEqualGUID(container, GUID_ContainerFormatPng) &&
+            !IsEqualGUID(container, GUID_ContainerFormatPng) && !gif && !bmp &&
             SUCCEEDED(CreateSrgbContext(factory, &outputColorContext)) && outputColorContext) {
             IWICColorContext* contexts[] = {outputColorContext};
             // Best effort: not every WIC encoder accepts a color context.
@@ -59943,6 +62697,17 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const bool needsConverter = !nativeColorInput || nativeColorInput->pixelFormat != targetFormat;
+        if (SUCCEEDED(hr) && gif && IsEqualGUID(targetFormat, GUID_WICPixelFormat8bppIndexed)) {
+            encodeStage = L"create-gif-palette";
+            hr = factory->CreatePalette(&gifPalette);
+            if (SUCCEEDED(hr) && gifPalette) {
+                hr = gifPalette->InitializeFromBitmap(
+                    sourceBitmap, 256u, outputNeedsAlpha ? TRUE : FALSE);
+            }
+            if (SUCCEEDED(hr) && gifPalette) {
+                hr = frame->SetPalette(gifPalette);
+            }
+        }
         if (SUCCEEDED(hr) && needsConverter) {
             encodeStage = L"create-format-converter";
             hr = factory->CreateFormatConverter(&converter);
@@ -59952,10 +62717,10 @@ void RefreshUiFeedbackTicker() {
             hr = converter->Initialize(
                 sourceBitmap,
                 targetFormat,
-                WICBitmapDitherTypeNone,
-                nullptr,
-                0.0,
-                WICBitmapPaletteTypeMedianCut);
+                gifPalette ? WICBitmapDitherTypeErrorDiffusion : WICBitmapDitherTypeNone,
+                gifPalette,
+                (gifPalette && outputNeedsAlpha) ? 50.0 : 0.0,
+                gifPalette ? WICBitmapPaletteTypeCustom : WICBitmapPaletteTypeMedianCut);
         }
         if (SUCCEEDED(hr)) {
             encodeStage = L"write-pixels";
@@ -60007,6 +62772,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(metadataReader);
         SafeRelease(metadataFrame);
         SafeRelease(metadataDecoder);
+        SafeRelease(gifPalette);
         SafeRelease(converter);
         SafeRelease(sourceBitmap);
         SafeRelease(properties);
@@ -60094,13 +62860,21 @@ void RefreshUiFeedbackTicker() {
         const std::function<bool()>& shouldCancel = {},
         const FileIdentityRecord* expectedIdentity = nullptr,
         const std::function<bool()>& beginCommit = {},
-        FileIdentityRecord* committedIdentity = nullptr) {
+        FileIdentityRecord* committedIdentity = nullptr,
+        unsigned int densityDpi = 0u) {
         if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (original.empty()) return false;
         GUID container{};
         if (!GetContainerFormatForPath(original, container, factoryOverride)) {
             if (errorMessage) *errorMessage = L"此格式没有可用的写入编码器，无法直接覆盖源文件。";
+            return false;
+        }
+        BatchNativeColorInput nativeColor{};
+        bool useNativeColor = false;
+        if (!PreparePreserveSourceNativeColorInput(
+                factoryOverride, image, original, container, ignoredBrokenIcc,
+                shouldCancel, nativeColor, useNativeColor, errorMessage)) {
             return false;
         }
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".tmp");
@@ -60111,7 +62885,8 @@ void RefreshUiFeedbackTicker() {
             image,
             std::clamp(saveSettings.cropJpegQuality, 60, 100),
             ignoredBrokenIcc ? std::wstring{} : original,
-            factoryOverride, false, 0u, &stagedIdentity);
+            factoryOverride, false, densityDpi, &stagedIdentity,
+            useNativeColor ? &nativeColor : nullptr);
         if (FAILED(hr)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[192]{};
@@ -60120,9 +62895,12 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const bool expectSavedAlpha =
-            !IsEqualGUID(container, GUID_ContainerFormatJpeg) && HasMeaningfulAlpha(image);
-        if (!VerifySavedImageFile(
-                temporary, image.width, image.height, expectSavedAlpha, &container, factoryOverride)) {
+            ContainerRequiresAlphaVerification(container) &&
+            !(useNativeColor && nativeColor.model == BatchNativeColorModel::Cmyk) &&
+            HasMeaningfulAlpha(image);
+        if (!VerifySavedImageFile(temporary, image.width, image.height, expectSavedAlpha, &container,
+                factoryOverride, false, !useNativeColor,
+                useNativeColor ? &nativeColor : nullptr, shouldCancel)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"临时保存文件重新解码校验失败，原文件未被替换。";
             return false;
@@ -60161,6 +62939,18 @@ void RefreshUiFeedbackTicker() {
                 MB_OK | MB_ICONWARNING);
             return false;
         }
+        const bool ignoredBrokenIcc = currentImage_ && currentImage_->ignoredBrokenIcc;
+        BatchNativeColorInput nativeColor{};
+        bool useNativeColor = false;
+        std::wstring nativeError;
+        if (!PreparePreserveSourceNativeColorInput(
+                wicFactory_, image, original, container, ignoredBrokenIcc,
+                {}, nativeColor, useNativeColor, &nativeError)) {
+            ShowCenteredMessageBox(hwnd_,
+                nativeError.empty() ? L"无法保持原图色彩空间，原文件未被替换。" : nativeError.c_str(),
+                L"Qiewer", MB_OK | MB_ICONERROR);
+            return false;
+        }
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".tmp");
         FileIdentityRecord stagedIdentity{};
         const HRESULT hr = EncodeImageToFile(
@@ -60168,7 +62958,8 @@ void RefreshUiFeedbackTicker() {
             container,
             image,
             std::clamp(settings_.cropJpegQuality, 60, 100),
-            currentImage_ && currentImage_->ignoredBrokenIcc ? std::wstring{} : original, wicFactory_, false, 0u, &stagedIdentity);
+            ignoredBrokenIcc ? std::wstring{} : original, wicFactory_, false, 0u, &stagedIdentity,
+            useNativeColor ? &nativeColor : nullptr);
         if (FAILED(hr)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[160]{};
@@ -60177,8 +62968,12 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const bool expectSavedAlpha =
-            !IsEqualGUID(container, GUID_ContainerFormatJpeg) && HasMeaningfulAlpha(image);
-        if (!VerifySavedImageFile(temporary, image.width, image.height, expectSavedAlpha, &container)) {
+            ContainerRequiresAlphaVerification(container) &&
+            !(useNativeColor && nativeColor.model == BatchNativeColorModel::Cmyk) &&
+            HasMeaningfulAlpha(image);
+        if (!VerifySavedImageFile(temporary, image.width, image.height, expectSavedAlpha, &container,
+                wicFactory_, false, !useNativeColor,
+                useNativeColor ? &nativeColor : nullptr)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             ShowCenteredMessageBox(hwnd_, L"临时保存文件校验失败，原文件未被替换。",
                 L"Qiewer", MB_OK | MB_ICONERROR);
@@ -60413,29 +63208,19 @@ void RefreshUiFeedbackTicker() {
         SetControlTextIfChanged(chromaFinishButton_, L"完成");
         SetControlTextIfChanged(chromaCancelSampleButton_, L"撤销");
         SetControlTextIfChanged(chromaApplySampleButton_, L"应用");
-        SetControlTextIfChanged(chromaToleranceScrubButton_,
-            FullEditorVisible() ? (L"容差 " + std::to_wstring(chromaTolerance_)) : L"容差");
-        SetControlTextIfChanged(chromaConnectivityScrubButton_,
-            FullEditorVisible() ? (L"连通 " + std::to_wstring(chromaConnectivityStrictness_)) : L"连通限制");
+        SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
+        SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
         if (chromaToleranceEdit_ && GetFocus() != chromaToleranceEdit_) {
             SetControlTextIfChanged(chromaToleranceEdit_, std::to_wstring(chromaTolerance_));
         }
         if (chromaConnectivityEdit_ && GetFocus() != chromaConnectivityEdit_) {
             SetControlTextIfChanged(chromaConnectivityEdit_, std::to_wstring(chromaConnectivityStrictness_));
         }
-        const wchar_t* background = L"透明";
-        switch (chromaBackgroundMode_) {
-            case ChromaBackgroundMode::Black: background = L"黑"; break;
-            case ChromaBackgroundMode::White: background = L"白"; break;
-            case ChromaBackgroundMode::Green: background = L"绿"; break;
-            case ChromaBackgroundMode::Red: background = L"红"; break;
-            case ChromaBackgroundMode::Transparent:
-            default: break;
-        }
-        SetControlTextIfChanged(chromaBackgroundButton_, std::wstring(L"预览：") + background);
+        SetControlTextIfChanged(chromaBackgroundTransparentButton_, L"透明");
+        SetControlTextIfChanged(chromaBackgroundColorButton_, L"颜色");
         for (HWND control : {chromaExitButton_, chromaFinishButton_, chromaCancelSampleButton_, chromaApplySampleButton_, chromaGlobalButton_, chromaLocalButton_,
                 chromaAddButton_, chromaSubtractButton_, chromaParametersButton_, chromaToleranceScrubButton_, chromaConnectivityScrubButton_,
-                chromaSwatchButton_, chromaBackgroundButton_}) {
+                chromaSwatchButton_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_}) {
             if (control) InvalidateRect(control, nullptr, FALSE);
         }
         if (!editorLayoutRedrawBarrierActive_) LayoutToolbarButtons();
@@ -60443,8 +63228,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetChromaToleranceValue(int value, bool rebuildPreview = true) {
         value = std::clamp(value, 0, 100);
-        SetControlTextIfChanged(chromaToleranceScrubButton_,
-            FullEditorVisible() ? (L"容差 " + std::to_wstring(value)) : L"容差");
+        SetControlTextIfChanged(chromaToleranceScrubButton_, L"容差");
         if (value == chromaTolerance_) return;
         chromaTolerance_ = value;
         SetControlTextIfChanged(chromaToleranceEdit_, std::to_wstring(value));
@@ -60472,8 +63256,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetChromaConnectivityValue(int value, bool rebuildPreview = true) {
         value = std::clamp(value, 0, 100);
-        SetControlTextIfChanged(chromaConnectivityScrubButton_,
-            FullEditorVisible() ? (L"连通 " + std::to_wstring(value)) : L"连通限制");
+        SetControlTextIfChanged(chromaConnectivityScrubButton_, L"连通限制");
         if (value == chromaConnectivityStrictness_) return;
         chromaConnectivityStrictness_ = value;
         SetControlTextIfChanged(chromaConnectivityEdit_, std::to_wstring(value));
@@ -60496,58 +63279,86 @@ void RefreshUiFeedbackTicker() {
         if (normalizeText) SetControlTextIfChanged(chromaConnectivityEdit_, std::to_wstring(chromaConnectivityStrictness_));
     }
 
-    void BeginChromaConnectivityScrub(int x) {
-        if (!IsChromaMode() || chromaBusy_ || chromaToolMode_ != ChromaToolMode::Local) return;
-        chromaConnectivityScrubbing_ = true;
-        chromaConnectivityScrubStartX_ = x;
-        chromaConnectivityScrubStartValue_ = chromaConnectivityStrictness_;
-        SetCapture(chromaConnectivityScrubButton_);
-        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-    }
-
-    void UpdateChromaConnectivityScrub(int x) {
-        if (!chromaConnectivityScrubbing_) return;
-        const int delta = (x - chromaConnectivityScrubStartX_) / std::max(1, Ui(3));
-        SetChromaConnectivityValue(chromaConnectivityScrubStartValue_ + delta);
-    }
-
-    void EndChromaConnectivityScrub(bool releaseCapture = true) {
-        if (!chromaConnectivityScrubbing_) return;
-        chromaConnectivityScrubbing_ = false;
-        if (releaseCapture && GetCapture() == chromaConnectivityScrubButton_) ReleaseCapture();
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        if (IsChromaMode() && chromaSample_.valid && chromaToolMode_ == ChromaToolMode::Local) {
-            KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-            StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
+    void AttachChromaNumericScrub(HWND edit, UINT cid) {
+        if (!edit) return;
+        fasticc::numeric_scrub::NumericScrubCallbacks cb;
+        cb.unfocusTarget = hwnd_;
+        cb.forwardWheelToParent = true;
+        if (cid == kEditChromaTolerance) {
+            cb.canInteract = [this, edit] {
+                return IsChromaMode() && !chromaBusy_ && IsWindowEnabled(edit) != FALSE;
+            };
+            cb.getSpec = [] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = 0.0;
+                spec.maxValue = 100.0;
+                spec.defaultValue = 30.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 5.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                return spec;
+            };
+            cb.getValue = [this] { return static_cast<double>(chromaTolerance_); };
+            cb.onScrubValue = [this, edit](double val, fasticc::numeric_scrub::ScrubModifier) {
+                SetChromaToleranceValue(static_cast<int>(std::lround(val)), true);
+                RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this](bool commit, bool changed, double startValue) {
+                if (!changed) return;
+                if (!commit) {
+                    SetChromaToleranceValue(static_cast<int>(std::lround(startValue)), true);
+                    return;
+                }
+                if (IsChromaMode() && chromaSample_.valid) {
+                    KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+                    StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
+                }
+            };
+            cb.onReset = [this] {
+                SetChromaToleranceValue(30, true);
+            };
+        } else {
+            cb.canInteract = [this, edit] {
+                return IsChromaMode() && !chromaBusy_ &&
+                    chromaToolMode_ == ChromaToolMode::Local && IsWindowEnabled(edit) != FALSE;
+            };
+            cb.getSpec = [] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = 0.0;
+                spec.maxValue = 100.0;
+                spec.defaultValue = 50.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 3.0;
+                spec.shiftStep = 5.0;
+                spec.shiftPixelsPerStepDip = 12.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 12.0;
+                return spec;
+            };
+            cb.getValue = [this] { return static_cast<double>(chromaConnectivityStrictness_); };
+            cb.onScrubValue = [this, edit](double val, fasticc::numeric_scrub::ScrubModifier) {
+                SetChromaConnectivityValue(static_cast<int>(std::lround(val)), true);
+                RedrawWindow(edit, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this](bool commit, bool changed, double startValue) {
+                if (!changed) return;
+                if (!commit) {
+                    SetChromaConnectivityValue(static_cast<int>(std::lround(startValue)), true);
+                    return;
+                }
+                if (IsChromaMode() && chromaSample_.valid && chromaToolMode_ == ChromaToolMode::Local) {
+                    KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
+                    StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
+                }
+            };
+            cb.onReset = [this] {
+                SetChromaConnectivityValue(50, true);
+            };
         }
-    }
-
-    void BeginChromaToleranceScrub(int x) {
-        if (!IsChromaMode() || chromaBusy_) return;
-        chromaToleranceScrubbing_ = true;
-        chromaToleranceScrubStartX_ = x;
-        chromaToleranceScrubStartValue_ = chromaTolerance_;
-        SetCapture(chromaToleranceScrubButton_);
-        SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
-    }
-
-    void UpdateChromaToleranceScrub(int x) {
-        if (!chromaToleranceScrubbing_) return;
-        const int delta = (x - chromaToleranceScrubStartX_) / std::max(1, Ui(3));
-        SetChromaToleranceValue(chromaToleranceScrubStartValue_ + delta);
-    }
-
-    void EndChromaToleranceScrub(bool releaseCapture = true) {
-        if (!chromaToleranceScrubbing_) return;
-        chromaToleranceScrubbing_ = false;
-        if (releaseCapture && GetCapture() == chromaToleranceScrubButton_) ReleaseCapture();
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        // Scrubbing stays on the inexpensive proxy. Full-resolution work is
-        // intentionally deferred until the user presses 确认.
-        if (IsChromaMode() && chromaSample_.valid) {
-            KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
-            StartChromaPreview(chromaSeedX_, chromaSeedY_, false, true);
-        }
+        fasticc::numeric_scrub::AttachNumericScrubEdit(edit, std::move(cb));
     }
 
     bool CanChromaRestore() const noexcept {
@@ -60590,8 +63401,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         UndoEditSessionState();
-        chromaSessionChanged_ = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() !=
+        const bool backAtEntry = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() ==
             chromaSessionHistoryStartNodeId_;
+        chromaSessionChanged_ = !backAtEntry;
+        if (backAtEntry) chromaMatteChanged_ = false;
         NormalizeChromaCombineMode();
         UpdateChromaControlTexts();
         UpdateToolbarState();
@@ -60643,44 +63456,105 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void CycleChromaBackground() {
-        if (!IsChromaMode() || !chromaBackgroundButton_) return;
-        HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        constexpr UINT kTransparent = 1;
-        constexpr UINT kBlack = 2;
-        constexpr UINT kWhite = 3;
-        constexpr UINT kGreen = 4;
-        constexpr UINT kRed = 5;
-        const auto addItem = [&](UINT id, const wchar_t* text, ChromaBackgroundMode mode) {
-            UINT flags = MF_STRING;
-            if (chromaBackgroundMode_ == mode) flags |= MF_CHECKED;
-            AppendMenuW(menu, flags, id, text);
-        };
-        addItem(kTransparent, L"透明", ChromaBackgroundMode::Transparent);
-        addItem(kBlack, L"黑色", ChromaBackgroundMode::Black);
-        addItem(kWhite, L"白色", ChromaBackgroundMode::White);
-        addItem(kGreen, L"纯绿", ChromaBackgroundMode::Green);
-        addItem(kRed, L"纯红", ChromaBackgroundMode::Red);
-
-        RECT buttonRect{};
-        GetWindowRect(chromaBackgroundButton_, &buttonRect);
-        const UINT selected = TrackPopupMenu(
-            menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-            buttonRect.left, buttonRect.bottom, 0, hwnd_, nullptr);
-        DestroyMenu(menu);
-        switch (selected) {
-            case kTransparent: chromaBackgroundMode_ = ChromaBackgroundMode::Transparent; break;
-            case kBlack: chromaBackgroundMode_ = ChromaBackgroundMode::Black; break;
-            case kWhite: chromaBackgroundMode_ = ChromaBackgroundMode::White; break;
-            case kGreen: chromaBackgroundMode_ = ChromaBackgroundMode::Green; break;
-            case kRed: chromaBackgroundMode_ = ChromaBackgroundMode::Red; break;
-            default: return;
+    bool CanEditChromaBackground() {
+        if (!IsChromaMode()) return false;
+        if (!editWorkspaceRuntime_.Session().Active() ||
+            !SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())) return false;
+        if (chromaBusy_ || HasPendingChromaAction()) {
+            ShowToast(L"请先应用或撤销当前抠像预览，再设置背景。", fasticc::UiToastKind::WarningOrError);
+            return false;
         }
+        return true;
+    }
+
+    void ApplyChromaBackgroundState(const fasticc::MatteBackgroundState& next) {
+        if (!IsChromaMode() || !editWorkspaceRuntime_.Session().Active() ||
+            !SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath()) ||
+            chromaBusy_ || HasPendingChromaAction()) return;
+        const fasticc::MatteBackgroundState current = CurrentEditSessionState().matte;
+        if (fasticc::MatteBackgroundEqual(current, next)) return;
+        editWorkspaceRuntime_.Session().State().matte = next;
+        editWorkspaceRuntime_.Session().Checkpoint(next.enabled ? L"设置抠像背景颜色" : L"设置抠像背景透明");
+        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        chromaMatteChanged_ = true;
+        RefreshEditSessionPreview();
         UpdateChromaControlTexts();
+        UpdateToolbarState();
+        UpdateTitle();
         InvalidateImageViewport();
     }
 
+    void SetChromaBackgroundTransparent() {
+        if (!CanEditChromaBackground()) return;
+        fasticc::MatteBackgroundState next = CurrentEditSessionState().matte;
+        if (!next.enabled) return;
+        // Preserve next.rgb so reopening 颜色 restores the user's last custom colour.
+        next.enabled = false;
+        ApplyChromaBackgroundState(next);
+    }
+
+    void OpenChromaBackgroundColorPicker() {
+        if (!CanEditChromaBackground() || !chromaBackgroundColorButton_) return;
+        if (popupToggleGuard_.ConsumePendingSuppress(chromaBackgroundColorButton_)) return;
+        const fasticc::MatteBackgroundState current = CurrentEditSessionState().matte;
+        RECT buttonRect{};
+        GetWindowRect(chromaBackgroundColorButton_, &buttonRect);
+        const POINT anchor{buttonRect.left, buttonRect.bottom};
+
+        // When a matte colour is already baked into bitmap_, prepare a transient
+        // un-matted preview bitmap so live HSL dragging updates the canvas smoothly.
+        bool createdTempPreview = false;
+        if (current.enabled && !chromaPreviewBitmap_ && editWorkspaceRuntime_.OriginalPreview()) {
+            auto unmatted = CurrentEditSessionState();
+            unmatted.matte = {};
+            fasticc::EditSessionRenderOptions opts{};
+            opts.produceDisplayPixels = false;
+            opts.applyCropTransform = editActiveTool_ != fasticc::EditTool::CropTransform;
+            opts.applyAnnotations = true;
+            if (CanonicalRestoreInput(unmatted)) {
+                if (const auto artifact = restoreArtifactCache_.Find(CurrentRestoreArtifactKey())) {
+                    opts.restoreLuminance = artifact->luminance;
+                    opts.restoreColor = artifact->color;
+                }
+            }
+            if (!EditStateRequestsRestore(unmatted) || opts.restoreLuminance) {
+                auto rendered = fasticc::RenderEditSession(
+                    *editWorkspaceRuntime_.OriginalPreview(), unmatted, opts, {}, nullptr, &restoreExecutionService_);
+                if (rendered && RefreshDisplayPixels(*rendered) &&
+                    SUCCEEDED(CreateBitmapForImage(*rendered, &chromaPreviewBitmap_))) {
+                    createdTempPreview = true;
+                }
+            }
+        }
+
+        std::uint32_t chosenRgb = current.rgb;
+        const bool applied = fasticc::ShowHslColorPicker(
+            hwnd_, instance_, anchor, current.rgb, &chosenRgb,
+            [this](std::uint32_t previewRgb) {
+                chromaPickerPreviewActive_ = true;
+                chromaPickerPreviewRgb_ = previewRgb;
+                if (chromaBackgroundTransparentButton_) InvalidateRect(chromaBackgroundTransparentButton_, nullptr, FALSE);
+                if (chromaBackgroundColorButton_) InvalidateRect(chromaBackgroundColorButton_, nullptr, FALSE);
+                InvalidateImageViewport();
+                if (hwnd_ && IsWindow(hwnd_)) UpdateWindow(hwnd_);
+            },
+            chromaBackgroundColorButton_);
+        popupToggleGuard_.OnModalPopupDismissed(chromaBackgroundColorButton_, applied);
+
+        chromaPickerPreviewActive_ = false;
+        if (createdTempPreview) SafeRelease(chromaPreviewBitmap_);
+        if (shuttingDown_.load(std::memory_order_acquire)) return;
+        if (applied) {
+            fasticc::MatteBackgroundState next{};
+            next.enabled = true;
+            next.rgb = chosenRgb;
+            ApplyChromaBackgroundState(next);
+        } else {
+            if (chromaBackgroundTransparentButton_) InvalidateRect(chromaBackgroundTransparentButton_, nullptr, FALSE);
+            if (chromaBackgroundColorButton_) InvalidateRect(chromaBackgroundColorButton_, nullptr, FALSE);
+            InvalidateImageViewport();
+        }
+    }
     void ClearChromaPendingPreview() {
         KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
         ++chromaGeneration_;
@@ -60726,7 +63600,7 @@ void RefreshUiFeedbackTicker() {
         chromaParametersVisible_ = false;
         chromaCombineMode_ = ChromaCombineMode::Add;
         chromaLastCombineMode_ = ChromaCombineMode::Add;
-        chromaBackgroundMode_ = ChromaBackgroundMode::Transparent;
+        chromaMatteChanged_ = false;
         chromaSample_ = {};
         chromaDistanceCache_.reset();
         chromaPreviewSource_.reset();
@@ -60766,6 +63640,8 @@ void RefreshUiFeedbackTicker() {
         if (workspaceMode_ == WorkspaceMode::Chroma) SetWorkspaceMode(WorkspaceMode::Normal);
         if (chromaSessionUsesDocument_) RefreshEditSessionPreview();
         chromaSessionChanged_ = false;
+        chromaMatteChanged_ = false;
+        chromaPickerPreviewActive_ = false;
         chromaWorkingImage_.reset();
         chromaSessionOriginal_.reset();
         chromaSessionBaseline_.reset();
@@ -60784,7 +63660,7 @@ void RefreshUiFeedbackTicker() {
         if (HasPendingChromaAction()) return;
         ClearChromaPendingPreview();
         if (chromaSessionUsesDocument_) {
-            if (!chromaSessionChanged_ && editWorkspaceRuntime_.Session().Active() &&
+            if (!chromaSessionChanged_ && !chromaMatteChanged_ && editWorkspaceRuntime_.Session().Active() &&
                 editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != chromaSessionHistoryStartNodeId_) {
                 editWorkspaceRuntime_.Session().JumpToHistoryNode(chromaSessionHistoryStartNodeId_);
             }
@@ -60803,6 +63679,8 @@ void RefreshUiFeedbackTicker() {
         chromaSessionOriginal_.reset();
         chromaSessionBaseline_.reset();
         chromaSessionChanged_ = false;
+        chromaMatteChanged_ = false;
+        chromaPickerPreviewActive_ = false;
         chromaSessionUsesDocument_ = false;
         chromaSessionHistoryStartNodeId_ = 0u;
         LayoutToolbarButtons();
@@ -61191,6 +64069,8 @@ void RefreshUiFeedbackTicker() {
         chromaBusy_ = false;
         chromaCommitPending_ = false;
         chromaSessionChanged_ = false;
+        chromaMatteChanged_ = false;
+        chromaPickerPreviewActive_ = false;
         chromaToolMode_ = ChromaToolMode::None;
         chromaParametersVisible_ = false;
         chromaCombineMode_ = ChromaCombineMode::Replace;
@@ -62682,7 +65562,9 @@ void RefreshUiFeedbackTicker() {
         const GUID* expectedContainer = nullptr,
         IWICImagingFactory* factoryOverride = nullptr,
         bool dimensionsAfterExifOrientation = false,
-        bool verifyNormalizedSrgbColor = true) {
+        bool verifyNormalizedSrgbColor = true,
+        const BatchNativeColorInput* expectedNative = nullptr,
+        const fasticc::BatchConversionCancellationProbe& shouldCancel = {}) {
         return VerifyEncodedImageFile(
             path,
             expectedWidth,
@@ -62691,8 +65573,8 @@ void RefreshUiFeedbackTicker() {
             expectedContainer,
             factoryOverride ? factoryOverride : wicFactory_,
             dimensionsAfterExifOrientation,
-            {},
-            nullptr,
+            shouldCancel,
+            expectedNative,
             verifyNormalizedSrgbColor);
     }
 
@@ -63858,7 +66740,8 @@ void RefreshUiFeedbackTicker() {
         bool preservePngColorSemantics = false,
         unsigned int densityDpi = 0u,
         const std::function<bool()>& beginCommit = {},
-        FileIdentityRecord* committedIdentity = nullptr) {
+        FileIdentityRecord* committedIdentity = nullptr,
+        const BatchNativeColorInput* nativeColorInput = nullptr) {
         if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (path.empty()) return false;
@@ -63871,7 +66754,8 @@ void RefreshUiFeedbackTicker() {
         const HRESULT hr = EncodeImageToFile(
             temporary, container, image,
             jpegQualityOverride >= 0 ? jpegQualityOverride : saveSettings.cropJpegQuality,
-            metadataSource, factoryOverride, preservePngColorSemantics, densityDpi, &stagedIdentity);
+            metadataSource, factoryOverride, preservePngColorSemantics, densityDpi, &stagedIdentity,
+            nativeColorInput);
         if (FAILED(hr)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[192]{};
@@ -63880,11 +66764,16 @@ void RefreshUiFeedbackTicker() {
             else ShowCenteredMessageBox(hwnd_, message, L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
         }
-        const bool expectSavedAlpha = !IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
-            HasMeaningfulAlpha(image);
+        const UINT expectedWidth = nativeColorInput ? nativeColorInput->width : image.width;
+        const UINT expectedHeight = nativeColorInput ? nativeColorInput->height : image.height;
+        const bool expectSavedAlpha = ContainerRequiresAlphaVerification(container) &&
+            !(nativeColorInput && nativeColorInput->model == BatchNativeColorModel::Cmyk) &&
+            (nativeColorInput ? nativeColorInput->meaningfulAlpha : HasMeaningfulAlpha(image));
         if (!VerifySavedImageFile(
-                temporary, image.width, image.height, expectSavedAlpha,
-                &container, factoryOverride, false, !preservePngColorSemantics)) {
+                temporary, expectedWidth, expectedHeight, expectSavedAlpha,
+                &container, factoryOverride, false,
+                nativeColorInput == nullptr && !preservePngColorSemantics,
+                nativeColorInput, shouldCancel)) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存文件重新解码校验失败，原文件未做任何处理。";
             else ShowCenteredMessageBox(hwnd_, L"保存文件校验失败，原文件未做任何处理。",
@@ -63979,10 +66868,25 @@ void RefreshUiFeedbackTicker() {
             result.recipeSource->IsAnimated() || HasMeaningfulAlpha(*result.recipeSource)) {
             return 0;
         }
+        if (!result.overwriteRequested) {
+            if (result.copyOptions.explicitChoice) {
+                if (result.copyOptions.format != fasticc::SaveFormat::Jpeg) return 0;
+                if (result.recipeSource->sourceCmyk &&
+                    result.copyOptions.colorSpace == fasticc::SaveCopyColorSpace::Rgb) {
+                    return 0;
+                }
+            } else {
+                const fasticc::SaveFormat defaultFmt = fasticc::ResolveDefaultCopyFormat(
+                    fasticc::SaveFormatFromExtension(result.sourcePath), false,
+                    result.saveSettings.saveOpaqueAsJpeg,
+                    result.saveSettings.editDefaultSaveFormat, false);
+                if (defaultFmt != fasticc::SaveFormat::Jpeg) return 0;
+            }
+        }
         if (!result.editSessionSave) return 0;
         const auto& state = result.editSessionState;
         if (state.renderBaseState || state.autoOptimize.enabled ||
-            !state.color.IsIdentity() || !state.mask.IsIdentity()) {
+            !state.color.IsIdentity() || !state.mask.IsIdentity() || state.matte.enabled) {
             return 0;
         }
         for (const auto& item : state.annotation.objects) {
@@ -63990,6 +66894,7 @@ void RefreshUiFeedbackTicker() {
         }
         const auto& crop = state.crop;
         if (crop.enabled || crop.flipHorizontal || crop.flipVertical ||
+            crop.HasResize() || crop.HasExpand() || crop.outputDpi != 0u ||
             std::fabs(crop.rotationDegrees) > 1e-4f ||
             std::fabs(crop.scale - 1.0) > 1e-4) {
             return 0;
@@ -64454,7 +67359,8 @@ void RefreshUiFeedbackTicker() {
         bool overwriteRequested,
         const FileIdentityRecord& sourceFileIdentity,
         RecipeSaveSubmissionAuthority* queuedAuthority = nullptr,
-        const fasticc::EditCommitPostAction& postAction = {}) {
+        const fasticc::EditCommitPostAction& postAction = {},
+        const fasticc::SaveCopyOptions& copyOptions = {}) {
         if (!recipeSource || recipe.Empty() || source.empty()) return false;
         if ((hwnd_ && !ArmOwnerCompletionTimer()) || !EnsureRecipeSaveWorker()) {
             ShowToast(L"无法启动后台保存任务", fasticc::UiToastKind::WarningOrError);
@@ -64486,6 +67392,7 @@ void RefreshUiFeedbackTicker() {
         result->notifyUser = notifyUser;
         result->cropOutput = cropOutput;
         result->overwriteRequested = overwriteRequested;
+        result->copyOptions = copyOptions;
         result->saveSettings.overwriteOriginal = overwriteRequested;
         const auto previousPostActionAuthority = recipeSave_.PendingPostActionAuthority(
             source, sourceFileIdentity.logicalPathKey);
@@ -64604,6 +67511,7 @@ void RefreshUiFeedbackTicker() {
         result->notifyUser = request.notifyUser;
         result->cropOutput = state.crop.enabled;
         result->overwriteRequested = safeOverwrite;
+        result->copyOptions = request.copyOptions;
         result->saveSettings.overwriteOriginal = safeOverwrite;
         result->editCommitRequest = request;
 
@@ -64674,7 +67582,8 @@ void RefreshUiFeedbackTicker() {
         bool notifyUser,
         bool overwriteRequested,
         const FileIdentityRecord& sourceFileIdentity,
-        const fasticc::EditCommitPostAction& postAction = {}) {
+        const fasticc::EditCommitPostAction& postAction = {},
+        const fasticc::SaveCopyOptions& copyOptions = {}) {
         if (!editWorkspaceRuntime_.RecipeSourceImage() || editWorkspaceRuntime_.Recipe().Empty() || !sourceFileIdentity.valid) return false;
         return QueueRecipeSaveSnapshot(
             CurrentSourcePath(),
@@ -64684,7 +67593,7 @@ void RefreshUiFeedbackTicker() {
             editOutputKind_ == EditOutputKind::Crop,
             notifyUser,
             overwriteRequested,
-            sourceFileIdentity, nullptr, postAction);
+            sourceFileIdentity, nullptr, postAction, copyOptions);
     }
 
     // All failed save kinds retry through the same atomic owner handoff.
@@ -64776,7 +67685,10 @@ void RefreshUiFeedbackTicker() {
             IsEditableExtension(source),
             IsAlphaCapableEditableExtension(source),
             alpha,
-            fasticc::policy::kSavePreviewBesideSource});
+            fasticc::policy::kSavePreviewBesideSource,
+            saveSettings.saveOpaqueAsJpeg,
+            fasticc::SaveFormatFromExtension(source),
+            saveSettings.editDefaultSaveFormat});
 
         bool saved = false;
         bool commitStarted = false;
@@ -64789,6 +67701,7 @@ void RefreshUiFeedbackTicker() {
             return commitStarted;
         };
         const bool ignoredBrokenIcc = result.recipeSource ? result.recipeSource->ignoredBrokenIcc : false;
+        const unsigned int outputDpi = result.editSessionSave ? result.editSessionState.crop.outputDpi : 0u;
         IWICImagingFactory* activeFactory = factoryOverride ? factoryOverride : wicFactory_;
         if (decision.overwriteSource) {
             FileIdentityRecord backupIdentity{};
@@ -64820,7 +67733,7 @@ void RefreshUiFeedbackTicker() {
                         saved = SaveImageOverPath(
                             *result.rendered, source, ignoredBrokenIcc,
                             &result.error, activeFactory, &saveSettings, shouldCancel,
-                            &expectedFileIdentity, beginCommit, &result.committedIdentity);
+                            &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi);
                         if (saved) {
                             result.warning = L"JPEG 无损旋转不可用，已使用完整质量重编码保存";
                         }
@@ -64830,7 +67743,7 @@ void RefreshUiFeedbackTicker() {
                 saved = SaveImageOverPath(
                     *result.rendered, source, ignoredBrokenIcc,
                     &result.error, activeFactory, &saveSettings, shouldCancel,
-                    &expectedFileIdentity, beginCommit, &result.committedIdentity);
+                    &expectedFileIdentity, beginCommit, &result.committedIdentity, outputDpi);
             }
             if (saved) {
                 outputPath = source;
@@ -64851,17 +67764,46 @@ void RefreshUiFeedbackTicker() {
                 }
             }
 
-            const bool png = decision.format == fasticc::SaveFormat::Png;
-            const wchar_t* extension = png ? L".png" : L".jpg";
-            const GUID container = png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
-            const wchar_t* suffix = decision.formatConversion
+            const bool explicitCopy = result.copyOptions.explicitChoice && !result.overwriteRequested;
+            fasticc::SaveFormat targetFormat = explicitCopy
+                ? result.copyOptions.format : decision.format;
+            if (fasticc::FindSaveCopyFormatInfo(targetFormat) == nullptr) {
+                targetFormat = alpha ? fasticc::SaveFormat::Png : fasticc::SaveFormat::Jpeg;
+            }
+            const wchar_t* extension = fasticc::SaveFormatExtension(targetFormat);
+            GUID container = GUID_ContainerFormatJpeg;
+            if (!ResolveSaveFormatContainer(targetFormat, container)) {
+                result.error = L"所选输出格式不受支持。";
+                return false;
+            }
+            const int effectiveJpegQuality = explicitCopy
+                ? std::clamp(result.copyOptions.jpegQuality, 60, 100)
+                : std::clamp(saveSettings.cropJpegQuality, 60, 100);
+            const bool formatConversion = !explicitCopy && decision.formatConversion;
+            const wchar_t* defaultCopySuffix =
+                (kind == fasticc::SaveSourceKind::RawPreview || kind == fasticc::SaveSourceKind::PsdPreview)
+                    ? L"_preview"
+                    : ((kind == fasticc::SaveSourceKind::AnimatedImage || kind == fasticc::SaveSourceKind::SequenceFrame)
+                        ? L"_frame" : L"_edited");
+            const wchar_t* suffix = formatConversion
                 ? L""
                 : (result.cropOutput ? L"_crop"
-                    : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str()));
-            outputPath = BuildUniqueEditedPath(folder.wstring(), source, suffix, extension);
-            const std::wstring metadataSource = kind == fasticc::SaveSourceKind::StaticRaster
-                ? source : std::wstring{};
-            const bool destructiveConversion = decision.formatConversion &&
+                    : (explicitCopy
+                        ? defaultCopySuffix
+                        : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str())));
+            if (explicitCopy && !result.copyOptions.customBaseName.empty()) {
+                outputPath = BuildUniquePathForBaseName(
+                    folder.wstring(), result.copyOptions.customBaseName, extension, source);
+            } else {
+                outputPath = BuildUniqueEditedPath(folder.wstring(), source, suffix, extension);
+            }
+            const bool containerSupportsMetadata =
+                !IsEqualGUID(container, GUID_ContainerFormatGif) &&
+                !IsEqualGUID(container, GUID_ContainerFormatBmp);
+            const std::wstring metadataSource =
+                (kind == fasticc::SaveSourceKind::StaticRaster && containerSupportsMetadata && !ignoredBrokenIcc)
+                    ? source : std::wstring{};
+            const bool destructiveConversion = formatConversion &&
                 result.overwriteRequested && saveSettings.replaceSourceAfterFormatChange;
             if (destructiveConversion && fasticc::OperationGate::NativeRecycleAvailable()) {
                 FileIdentityRecord backupIdentity{};
@@ -64875,7 +67817,10 @@ void RefreshUiFeedbackTicker() {
                     expectedFileIdentity = backupIdentity;
                 }
             }
-            if (losslessQuarterTurns != 0 && !png) {
+            const bool wantCmykCopy = explicitCopy &&
+                result.copyOptions.colorSpace == fasticc::SaveCopyColorSpace::Cmyk &&
+                fasticc::SaveFormatSupportsCmyk(targetFormat);
+            if (losslessQuarterTurns != 0 && targetFormat == fasticc::SaveFormat::Jpeg && !wantCmykCopy) {
                 const LosslessJpegStageResult losslessOutcome = TryStageAndCommitLosslessJpegRotation(
                     source, outputPath, false, *result.recipeSource, losslessQuarterTurns, ignoredBrokenIcc,
                     activeFactory, nullptr, shouldCancel, beginCommit,
@@ -64889,8 +67834,8 @@ void RefreshUiFeedbackTicker() {
                     if (result.rendered && !(shouldCancel && shouldCancel())) {
                         saved = SaveImageToChosenPath(
                             *result.rendered, outputPath, container, metadataSource, &result.error,
-                            activeFactory, &saveSettings, shouldCancel, nullptr, -1, false, 0u, beginCommit,
-                            &result.committedIdentity);
+                            activeFactory, &saveSettings, shouldCancel, nullptr, effectiveJpegQuality,
+                            false, outputDpi, beginCommit, &result.committedIdentity);
                         if (saved && result.warning.empty()) {
                             result.warning = L"JPEG 无损旋转不可用，已使用完整质量重编码保存";
                         }
@@ -64901,10 +67846,31 @@ void RefreshUiFeedbackTicker() {
                     RenderRecipeSavePayload(result, activeFactory, shouldCancel);
                 }
                 if (result.rendered && !(shouldCancel && shouldCancel())) {
-                    saved = SaveImageToChosenPath(
-                        *result.rendered, outputPath, container, metadataSource, &result.error,
-                        activeFactory, &saveSettings, shouldCancel, nullptr, -1, false, 0u, beginCommit,
-                        &result.committedIdentity);
+                    BatchNativeColorInput cmykNative{};
+                    const BatchNativeColorInput* nativePtr = nullptr;
+                    if (wantCmykCopy) {
+                        BatchNativeColorModel srcModel = BatchNativeColorModel::Unsupported;
+                        std::vector<BYTE> srcIcc;
+                        ReadSourceColorProfileForSave(activeFactory, source, srcModel, srcIcc);
+                        const HRESULT cmykHr = ConvertRenderedSrgbToNativeColorInput(
+                            activeFactory, *result.rendered, BatchNativeColorModel::Cmyk,
+                            ignoredBrokenIcc ? std::vector<BYTE>{} : srcIcc,
+                            shouldCancel, cmykNative);
+                        if (FAILED(cmykHr)) {
+                            result.error = cmykHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)
+                                ? L"保存任务已取消。"
+                                : L"无法转换为 CMYK 色彩空间，保存副本已取消。";
+                            saved = false;
+                        } else {
+                            nativePtr = &cmykNative;
+                        }
+                    }
+                    if (result.error.empty()) {
+                        saved = SaveImageToChosenPath(
+                            *result.rendered, outputPath, container, metadataSource, &result.error,
+                            activeFactory, &saveSettings, shouldCancel, nullptr, effectiveJpegQuality,
+                            false, outputDpi, beginCommit, &result.committedIdentity, nativePtr);
+                    }
                 }
             }
             if (saved && destructiveConversion && !fasticc::OperationGate::NativeRecycleAvailable()) {
@@ -65124,6 +68090,7 @@ void RefreshUiFeedbackTicker() {
                 failedSnapshot.sourceFileIdentity = result->sourceFileIdentity;
                 failedSnapshot.cropOutput = result->cropOutput;
                 failedSnapshot.overwriteRequested = result->overwriteRequested;
+                failedSnapshot.copyOptions = result->copyOptions;
                 failedSnapshot.editSessionSave = true;
                 failedSnapshot.renderSourcePath = result->renderSourcePath;
                 failedSnapshot.editSessionState = result->editSessionState;
@@ -65172,6 +68139,7 @@ void RefreshUiFeedbackTicker() {
             failedSnapshot.sourceFileIdentity = result->sourceFileIdentity;
             failedSnapshot.cropOutput = result->cropOutput;
             failedSnapshot.overwriteRequested = result->overwriteRequested;
+            failedSnapshot.copyOptions = result->copyOptions;
             failedSnapshot.lastError = result->error;
             failedSnapshot.sessionRevision = result->recipeRevision;
             failedSnapshot.saveSettings = result->saveSettings;
@@ -65781,6 +68749,89 @@ void RefreshUiFeedbackTicker() {
         ExecutePostCommitAction(action, source, output, authority, committedIdentity, &sourceToken, controlledDelete);
     }
 
+    bool PromptSaveCopyOptions(
+        const std::wstring& source,
+        bool cropOutput,
+        fasticc::SaveCopyOptions& outOptions) {
+        outOptions = {};
+        if (source.empty()) return false;
+        if (ControlledGuiValidationMode() && !controlledSaveCopyOptionsPrompt_) {
+            return true;
+        }
+        const bool sourceIsCmyk =
+            (editWorkspaceRuntime_.OriginalPreview() && editWorkspaceRuntime_.OriginalPreview()->sourceCmyk) ||
+            (currentImage_ && currentImage_->sourceCmyk);
+        const bool hasAlpha = currentImage_ ? HasMeaningfulAlpha(*currentImage_) : false;
+        const fasticc::SaveFormat sourceFormat = fasticc::SaveFormatFromExtension(source);
+        const fasticc::SaveFormat initialFormat = fasticc::ResolveDefaultCopyFormat(
+            sourceFormat, hasAlpha, settings_.saveOpaqueAsJpeg,
+            settings_.editDefaultSaveFormat, true);
+        const fasticc::SaveCopyColorSpace initialColorSpace =
+            (sourceIsCmyk && fasticc::SaveFormatSupportsCmyk(initialFormat))
+                ? fasticc::SaveCopyColorSpace::Cmyk
+                : fasticc::SaveCopyColorSpace::Rgb;
+
+        const std::filesystem::path sourceFs(source);
+        std::wstring stem = sourceFs.stem().wstring();
+        if (stem.empty()) stem = L"image";
+        const wchar_t* suffix = cropOutput
+            ? L"_crop"
+            : ((IsRawExtension(source) || IsPsdExtension(source))
+                ? L"_preview"
+                : ((currentImage_ && currentImage_->IsAnimated()) ? L"_frame" : L"_edited"));
+
+        fasticc::SaveCopyDialogInput input{};
+        input.sourceFileName = sourceFs.filename().wstring();
+        input.previewBaseName = stem + suffix;
+        input.sourceIsCmyk = sourceIsCmyk;
+        input.hasMeaningfulAlpha = hasAlpha;
+        input.initialFormat = initialFormat;
+        input.initialColorSpace = initialColorSpace;
+        input.initialJpegQuality = std::clamp(settings_.cropJpegQuality, 60, 100);
+
+        fasticc::SaveCopyDialogResult dialogResult{};
+        if (ControlledGuiValidationMode() && controlledSaveCopyOptionsPrompt_) {
+            if (!controlledSaveCopyOptionsPrompt_(input, dialogResult)) return false;
+        } else {
+            dialogResult = fasticc::ShowSaveCopyOptionsDialog(hwnd_, instance_, input);
+        }
+        if (!dialogResult.accepted) return false;
+        if (dialogResult.setAsEditDefaultFormat) {
+            settings_.editDefaultSaveFormat = fasticc::PreferenceFromSaveFormat(dialogResult.format);
+            QueueSettingsSave();
+        }
+        outOptions.explicitChoice = true;
+        outOptions.format = dialogResult.format;
+        outOptions.colorSpace = dialogResult.colorSpace;
+        outOptions.jpegQuality = std::clamp(dialogResult.jpegQuality, 60, 100);
+        outOptions.customBaseName = dialogResult.customBaseName;
+        return true;
+    }
+
+    bool PromptAndQueueEditSaveCopy() {
+        const fasticc::OperationGateDecision commitDecision = CurrentOperationGate().CanCommit();
+        if (!commitDecision.allowed) {
+            if (commitDecision.block == fasticc::OperationGateBlock::EditorTransientAction) {
+                ShowToast(OperationGateReason(commitDecision.block));
+            }
+            return false;
+        }
+        const std::wstring source = editWorkspaceRuntime_.SourcePath();
+        if (source.empty()) return false;
+        const auto viewGeneration = imageLoad_.CurrentGeneration();
+        fasticc::SaveCopyOptions copyOptions{};
+        if (!PromptSaveCopyOptions(source, CurrentEditSessionState().crop.enabled, copyOptions)) {
+            return false;
+        }
+        if (viewGeneration != imageLoad_.CurrentGeneration() ||
+            !SamePath(editWorkspaceRuntime_.SourcePath(), source)) {
+            return false;
+        }
+        fasticc::EditCommitRequest request = fasticc::EditCommitRequest::SaveCopy();
+        request.copyOptions = copyOptions;
+        return QueueEditCommit(request);
+    }
+
     fasticc::EditCommitRequest MakeSessionSaveCommitRequest(bool overwriteRequested) const {
         fasticc::EditCommitRequest request = overwriteRequested
             ? fasticc::EditCommitRequest::InteractiveSave()
@@ -65839,6 +68890,17 @@ void RefreshUiFeedbackTicker() {
             synchronousViewGeneration != imageLoad_.CurrentGeneration() ||
             !SamePath(CurrentSourcePath(), source)) return false;
         const bool overwriteRequested = writeChoice == SaveWriteChoice::Overwrite;
+        fasticc::SaveCopyOptions copyOptions{};
+        if (!overwriteRequested && notifyUser) {
+            const bool isCropCopy = editWorkspaceRuntime_.Session().Active()
+                ? CurrentEditSessionState().crop.enabled
+                : (editOutputKind_ == EditOutputKind::Crop);
+            if (!PromptSaveCopyOptions(source, isCropCopy, copyOptions) ||
+                synchronousViewGeneration != imageLoad_.CurrentGeneration() ||
+                !SamePath(CurrentSourcePath(), source)) {
+                return false;
+            }
+        }
         if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
             !fasticc::OperationGate::NativeRecycleAvailable()) {
             ShowToast(L"当前版本暂不支持回收原文件；若保存为新格式，原文件将保留", fasticc::UiToastKind::WarningOrError);
@@ -65884,11 +68946,12 @@ void RefreshUiFeedbackTicker() {
                 MakeSessionSaveCommitRequest(overwriteRequested);
             commitRequest.notifyUser = notifyUser;
             commitRequest.postAction = request.postAction;
+            commitRequest.copyOptions = copyOptions;
             return QueueEditCommit(commitRequest);
         }
         if (recipeSave) {
             return QueueRecipeSave(
-                notifyUser, overwriteRequested, expectedSourceIdentity, request.postAction);
+                notifyUser, overwriteRequested, expectedSourceIdentity, request.postAction, copyOptions);
         }
 
         // Every proxy edit is expected to have a replayable recipe. Never let an
@@ -65917,7 +68980,10 @@ void RefreshUiFeedbackTicker() {
             IsEditableExtension(source),
             IsAlphaCapableEditableExtension(source),
             alpha,
-            fasticc::policy::kSavePreviewBesideSource});
+            fasticc::policy::kSavePreviewBesideSource,
+            settings_.saveOpaqueAsJpeg,
+            fasticc::SaveFormatFromExtension(source),
+            settings_.editDefaultSaveFormat});
 
         const std::shared_ptr<DecodedImage> preDiskImage = CurrentDiskBaselineImage();
         if (imageLoad_.CurrentGeneration() != synchronousViewGeneration ||
@@ -65981,18 +69047,45 @@ void RefreshUiFeedbackTicker() {
                 return false;
             }
 
-            const bool png = decision.format == fasticc::SaveFormat::Png;
-            const wchar_t* extension = png ? L".png" : L".jpg";
-            const GUID container = png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
-            const wchar_t* suffix = decision.formatConversion
+            const bool explicitCopy = copyOptions.explicitChoice && !overwriteRequested;
+            fasticc::SaveFormat targetFormat = explicitCopy ? copyOptions.format : decision.format;
+            if (fasticc::FindSaveCopyFormatInfo(targetFormat) == nullptr) {
+                targetFormat = alpha ? fasticc::SaveFormat::Png : fasticc::SaveFormat::Jpeg;
+            }
+            const wchar_t* extension = fasticc::SaveFormatExtension(targetFormat);
+            GUID container = GUID_ContainerFormatJpeg;
+            if (!ResolveSaveFormatContainer(targetFormat, container)) {
+                ShowCenteredMessageBox(hwnd_, L"所选输出格式不受支持。", L"Qiewer", MB_OK | MB_ICONERROR);
+                return false;
+            }
+            const int effectiveJpegQuality = explicitCopy
+                ? std::clamp(copyOptions.jpegQuality, 60, 100)
+                : std::clamp(settings_.cropJpegQuality, 60, 100);
+            const bool formatConversion = !explicitCopy && decision.formatConversion;
+            const wchar_t* defaultCopySuffix =
+                (kind == fasticc::SaveSourceKind::RawPreview || kind == fasticc::SaveSourceKind::PsdPreview)
+                    ? L"_preview"
+                    : ((kind == fasticc::SaveSourceKind::AnimatedImage || kind == fasticc::SaveSourceKind::SequenceFrame)
+                        ? L"_frame" : L"_edited");
+            const wchar_t* suffix = formatConversion
                 ? L""
                 : (cropOutput ? L"_crop"
-                    : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str()));
-            output = BuildUniqueEditedPath(
-                folder.wstring(), source, suffix, extension);
-            const std::wstring metadataSource = kind == fasticc::SaveSourceKind::StaticRaster
+                    : (explicitCopy
+                        ? defaultCopySuffix
+                        : (decision.suffix.empty() ? L"_edited" : decision.suffix.c_str())));
+            if (explicitCopy && !copyOptions.customBaseName.empty()) {
+                output = BuildUniquePathForBaseName(
+                    folder.wstring(), copyOptions.customBaseName, extension, source);
+            } else {
+                output = BuildUniqueEditedPath(
+                    folder.wstring(), source, suffix, extension);
+            }
+            const bool containerSupportsMetadata =
+                !IsEqualGUID(container, GUID_ContainerFormatGif) &&
+                !IsEqualGUID(container, GUID_ContainerFormatBmp);
+            const std::wstring metadataSource = (kind == fasticc::SaveSourceKind::StaticRaster && containerSupportsMetadata)
                 ? source : std::wstring{};
-            if (decision.formatConversion && overwriteRequested &&
+            if (formatConversion && overwriteRequested &&
                 settings_.replaceSourceAfterFormatChange &&
                 fasticc::OperationGate::NativeRecycleAvailable()) {
                 FileIdentityRecord backupIdentity{};
@@ -66004,8 +69097,26 @@ void RefreshUiFeedbackTicker() {
                     expectedSourceIdentity = backupIdentity;
                 }
             }
+            BatchNativeColorInput cmykNative{};
+            const BatchNativeColorInput* nativePtr = nullptr;
+            if (explicitCopy &&
+                copyOptions.colorSpace == fasticc::SaveCopyColorSpace::Cmyk &&
+                fasticc::SaveFormatSupportsCmyk(targetFormat)) {
+                BatchNativeColorModel srcModel = BatchNativeColorModel::Unsupported;
+                std::vector<BYTE> srcIcc;
+                ReadSourceColorProfileForSave(wicFactory_, source, srcModel, srcIcc);
+                const HRESULT cmykHr = ConvertRenderedSrgbToNativeColorInput(
+                    wicFactory_, *saveImage, BatchNativeColorModel::Cmyk, srcIcc, {}, cmykNative);
+                if (FAILED(cmykHr)) {
+                    ShowCenteredMessageBox(hwnd_, L"无法转换为 CMYK 色彩空间，保存副本已取消。",
+                        L"Qiewer", MB_OK | MB_ICONERROR);
+                    return false;
+                }
+                nativePtr = &cmykNative;
+            }
             saved = SaveImageToChosenPath(*saveImage, output, container, metadataSource,
-                nullptr, nullptr, nullptr, {}, nullptr, -1, false, 0u, {}, &committedIdentity);
+                nullptr, nullptr, nullptr, {}, nullptr, effectiveJpegQuality, false, 0u, {},
+                &committedIdentity, nativePtr);
         }
         if (!saved) return false;
 
@@ -66020,7 +69131,7 @@ void RefreshUiFeedbackTicker() {
             displayedSourceIdentityPath_ = source;
             InvalidateCachedPath(source);
             StoreCachedImage(source, currentImage_);
-        } else if (decision.formatConversion && !output.empty()) {
+        } else if (!copyOptions.explicitChoice && decision.formatConversion && !output.empty()) {
             // The edited image now belongs to the new alpha-capable file. Make
             // the browsing session follow it immediately; a subsequent folder
             // scan reconciles the source being kept or moved to the recycle bin.
@@ -71976,6 +75087,11 @@ void RefreshUiFeedbackTicker() {
 
     void ShowOperationsMenu() {
         if (!operationsButton_ || workspaceMode_ != WorkspaceMode::Normal) return;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) &&
+            contextPopupOwnerButton_ == operationsButton_) {
+            CloseContextPopup();
+            return;
+        }
         std::vector<ContextPopupItem> items;
         items.reserve(14u);
         const auto add = [&](UINT id, const wchar_t* text) {
@@ -71995,6 +75111,7 @@ void RefreshUiFeedbackTicker() {
         RECT button{};
         GetWindowRect(operationsButton_, &button);
         ShowRoundedContextPopup(std::move(items), button.left, button.top, true, true);
+        if (contextPopupWindow_) contextPopupOwnerButton_ = operationsButton_;
     }
 
     void SwapCompareRoleContentForPromotion(CompareRole firstRole, CompareRole secondRole) {
@@ -77742,6 +80859,7 @@ private:
     std::shared_ptr<ShootingInfoRead> shootingInfoRead_;
     bool shootingInfoReadPending_ = false;
     bool fileDetailsHidden_ = false;
+    bool editFileDetailsVisible_ = false;
     bool fileDetailsToggleKeyDown_ = false;
     WPARAM fileDetailsActiveKey_ = 0;
     bool currentImageInfoExpansionAnimating_ = false;
@@ -78282,6 +81400,52 @@ private:
     HWND cropPixelWidthEdit_ = nullptr;
     HWND cropAspectLockButton_ = nullptr;
     HWND cropPixelHeightEdit_ = nullptr;
+    unsigned int editSourceDpi_ = 72u;
+    TransformSizeUnit editorTransformUnit_ = TransformSizeUnit::Pixels;
+    fasticc::CropTransformSubMode editorTransformSubMode_ = fasticc::CropTransformSubMode::Crop;
+    fasticc::CanvasResizeFitMode editorTransformResizeFitMode_ = fasticc::CanvasResizeFitMode::Contain;
+    bool editorTransformResizeLocked_ = true;
+    bool editorTransformPreviewActive_ = false;
+    bool editorTransformUpdatingInputs_ = false;
+    bool editorTransformDefaultOpaqueWhite_ = true;
+    bool editorTransformLastLayoutNeedsFitChoice_ = false;
+    bool editorTransformInstantApplyArmed_ = false;
+    const wchar_t* editorTransformPendingApplyLabel_ = nullptr;
+    UINT editorTransformResizeWidthPx_ = 0u;
+    UINT editorTransformResizeHeightPx_ = 0u;
+    bool editorTransformResizeBgEnabled_ = true;
+    std::uint32_t editorTransformResizeBgRgb_ = 0xFFFFFFu;
+    UINT editorTransformExpandLeftPx_ = 0u;
+    UINT editorTransformExpandTopPx_ = 0u;
+    UINT editorTransformExpandRightPx_ = 0u;
+    UINT editorTransformExpandBottomPx_ = 0u;
+    bool editorTransformExpandBgEnabled_ = true;
+    std::uint32_t editorTransformExpandBgRgb_ = 0xFFFFFFu;
+    unsigned int editorTransformDpi_ = 72u;
+    TransformPresetKind editorTransformPreset_ = TransformPresetKind::Custom;
+    HWND transformTabCropButton_ = nullptr;
+    HWND transformTabFixedSizeButton_ = nullptr;
+    HWND transformTabExpandButton_ = nullptr;
+    HWND transformUnitButton_ = nullptr;
+    HWND transformDpiEdit_ = nullptr;
+    HWND transformPresetButton_ = nullptr;
+    HWND transformSwapOrientationButton_ = nullptr;
+    HWND transformResizeWidthEdit_ = nullptr;
+    HWND transformResizeLockButton_ = nullptr;
+    HWND transformResizeHeightEdit_ = nullptr;
+    HWND transformFitContainButton_ = nullptr;
+    HWND transformFitCoverButton_ = nullptr;
+    HWND transformExpandWidthEdit_ = nullptr;
+    HWND transformExpandHeightEdit_ = nullptr;
+    HWND transformExpandTopEdit_ = nullptr;
+    HWND transformExpandBottomEdit_ = nullptr;
+    HWND transformExpandLeftEdit_ = nullptr;
+    HWND transformExpandRightEdit_ = nullptr;
+    HWND transformExpandBgTransparentButton_ = nullptr;
+    HWND transformExpandBgWhiteButton_ = nullptr;
+    HWND transformExpandBgColorButton_ = nullptr;
+    HWND transformResetButton_ = nullptr;
+    HWND transformApplyButton_ = nullptr;
     HWND cropAspectFreeButton_ = nullptr;
     HWND cropAspectSquareButton_ = nullptr;
     HWND cropAspectFourThreeButton_ = nullptr;
@@ -78415,6 +81579,8 @@ private:
     HWND previewResetButton_ = nullptr;
     HWND previewEnvironmentButton_ = nullptr;
     HWND previewWireframeButton_ = nullptr;
+    HWND previewOptimizeButton_ = nullptr;
+    fasticc::ModelOptimizePanel modelOptimizePanel_;
     HWND previewToggle360Button_ = nullptr;
     HWND previewSphereButton_ = nullptr;
     HWND previewPlaneButton_ = nullptr;
@@ -78448,7 +81614,8 @@ private:
     HWND chromaConnectivityScrubButton_ = nullptr;
     HWND chromaConnectivityEdit_ = nullptr;
     HWND chromaSwatchButton_ = nullptr;
-    HWND chromaBackgroundButton_ = nullptr;
+    HWND chromaBackgroundTransparentButton_ = nullptr;
+    HWND chromaBackgroundColorButton_ = nullptr;
     HFONT buttonFont_ = nullptr;
     HFONT controlFont_ = nullptr;
     HBRUSH panelControlBrush_ = nullptr;
@@ -78529,12 +81696,19 @@ private:
     std::uint64_t editWorkspacePresentationEpoch_ = 0u;
     // Once this session overwrites the source, keep the pre-commit disk image
     // as the immutable full-resolution Original until the workspace exits.
-    EditorParameterKind pendingEditorParameterClickKind_ = EditorParameterKind::None;
-    ULONGLONG pendingEditorParameterClickDeadline_ = 0u;
-    EditorParameterKind lastTitleToggleKind_ = EditorParameterKind::None;
-    ULONGLONG lastTitleToggleAt_ = 0u;
-    bool lastTitleTogglePrevExpanded_ = false;
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
+    D2D1_RECT_F cropScrubStartRect_{};
+    bool cropScrubStartHasSelection_ = false;
+    fasticc::CropTransformState editorTransformScrubStartCrop_{};
+    unsigned int editorTransformScrubStartDpi_ = 72u;
+    UINT editorTransformScrubStartResizeW_ = 0u;
+    UINT editorTransformScrubStartResizeH_ = 0u;
+    UINT editorTransformScrubStartExpandLeft_ = 0u;
+    UINT editorTransformScrubStartExpandTop_ = 0u;
+    UINT editorTransformScrubStartExpandRight_ = 0u;
+    UINT editorTransformScrubStartExpandBottom_ = 0u;
+    TransformPresetKind editorTransformScrubStartPreset_ = TransformPresetKind::Custom;
+    bool preserveFocusedTransformEditDuringSync_ = false;
     static constexpr std::size_t kEditorParameterCount = fasticc::kEditorParameterKindCount;
     static constexpr UINT kEditorParameterValueBase = 2700;
     static constexpr UINT kEditorParameterSliderBase = 2740;
@@ -78553,11 +81727,8 @@ private:
 
     std::array<EditorParameterWidgets, kEditorParameterCount> editorParameterWidgets_{};
     bool editorParameterInputCommitting_ = false;
-    int editorParameterScrubStartX_ = 0;
     float editorParameterScrubStartValue_ = 0.0f;
     bool editorParameterScrubChanged_ = false;
-    bool editorParameterPointerPress_ = false;
-    bool editorParameterPressMoved_ = false;
     bool editorParameterPreviewTimerArmed_ = false;
     bool editorParameterPreviewDirty_ = false;
     bool editorAnnotationMoveMode_ = false;
@@ -78796,6 +81967,7 @@ private:
     std::atomic_bool controlledPrefetchAliasPause_{false};
     std::atomic_bool controlledPrefetchAliasPaused_{false};
     std::function<HRESULT(int&, BOOL&)> controlledSaveWritePrompt_;
+    std::function<bool(const fasticc::SaveCopyDialogInput&, fasticc::SaveCopyDialogResult&)> controlledSaveCopyOptionsPrompt_;
     SessionUnsavedEditsDefault sessionUnsavedEditsDefault_ = SessionUnsavedEditsDefault::Ask;
     std::function<HRESULT(int&, BOOL&)> controlledUnsavedEditsPrompt_;
     bool controlledRestoreCaptureSave_ = false;
@@ -78818,15 +81990,11 @@ private:
     ChromaToolMode chromaToolMode_ = ChromaToolMode::None;
     ChromaCombineMode chromaCombineMode_ = ChromaCombineMode::Replace;
     ChromaCombineMode chromaLastCombineMode_ = ChromaCombineMode::Replace;
-    ChromaBackgroundMode chromaBackgroundMode_ = ChromaBackgroundMode::Transparent;
+    bool chromaMatteChanged_ = false;
+    bool chromaPickerPreviewActive_ = false;
+    std::uint32_t chromaPickerPreviewRgb_ = 0xffffffu;
     int chromaTolerance_ = 30;
-    bool chromaToleranceScrubbing_ = false;
-    int chromaToleranceScrubStartX_ = 0;
-    int chromaToleranceScrubStartValue_ = 30;
     int chromaConnectivityStrictness_ = 50;
-    bool chromaConnectivityScrubbing_ = false;
-    int chromaConnectivityScrubStartX_ = 0;
-    int chromaConnectivityScrubStartValue_ = 50;
     std::atomic<uint64_t> chromaGeneration_{0};
     bool chromaBusy_ = false;
     bool chromaCommitPending_ = false;
@@ -79021,6 +82189,8 @@ private:
     bool psdQuickEditPendingReady_ = false;
 
     HWND contextPopupWindow_ = nullptr;
+    HWND contextPopupOwnerButton_ = nullptr;
+    fasticc::PopupButtonToggleGuard popupToggleGuard_{};
     ULONGLONG contextPopupFadeStartedAt_ = 0u;
     std::vector<ContextPopupItem> contextPopupItems_;
     int contextPopupHover_ = -1;

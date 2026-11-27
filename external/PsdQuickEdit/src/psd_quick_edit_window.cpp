@@ -16,6 +16,7 @@
 #include "psd_output_stage.h"
 #include "../../../src/file_commit_transaction.h"
 #include "../../../src/diagnostics.h"
+#include "../../../src/ui/popup_toggle_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -272,6 +273,7 @@ RECT g_rightPropertiesRect{};
 RECT g_canvasRect{};
 HWND g_propertyScrollBar = nullptr;
 HWND g_moreCommandsButton = nullptr;
+fasticc::PopupButtonToggleGuard g_popupToggleGuard{};
 int g_propertyScroll = 0;
 int g_propertyScrollMaximum = 0;
 constexpr int IDC_PROPERTY_SCROLL = 1490;
@@ -7782,6 +7784,10 @@ void SetHoveredOwnerDrawButton(HWND button) noexcept {
 
 LRESULT CALLBACK OwnerDrawButtonHoverSubclassProc(
     HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP) &&
+        g_popupToggleGuard.HandleButtonMouseMessage(hwnd, msg)) {
+        return 0;
+    }
     switch (msg) {
         case WM_MOUSEMOVE: {
             TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -8459,6 +8465,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_CREATE: {
             g_hwnd = hwnd;
             g_propertyScrollBar = nullptr; g_moreCommandsButton = nullptr; g_propertyScroll = 0;
+            g_popupToggleGuard.Clear();
             g_imagePreviewZOrderInitialized = false;
             DragAcceptFiles(hwnd, TRUE);
 
@@ -9161,7 +9168,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"文件");
                 AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"编辑");
                 RECT r{};GetWindowRect(g_moreCommandsButton,&r);
-                const UINT command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.right,r.top,hwnd,nullptr);
+                const UINT command=fasticc::TrackTogglePopupMenuEx(
+                    menu, 0u, r.right, r.top, hwnd, g_moreCommandsButton, g_popupToggleGuard);
                 DestroyMenu(menu);if (command) SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(command,BN_CLICKED),0);return 0;
             }
 

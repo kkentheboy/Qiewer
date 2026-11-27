@@ -134,7 +134,9 @@ assert 'editWorkspaceRuntime_.Session().Revision() == result->recipeRevision' in
 assert '!editWorkspaceRuntime_.Session().HasUnsavedChanges()' in ready
 assert 'commitRequest.undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary' in ready
 assert 'InstallDiskCommitUndoBoundary(' in ready
-assert 'case kEditorSaveCopy:' in MAIN and 'QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());' in MAIN
+assert 'case kEditorSaveCopy:' in MAIN and 'PromptAndQueueEditSaveCopy();' in MAIN
+prompt_save_copy = body('bool PromptAndQueueEditSaveCopy()', 'fasticc::EditCommitRequest MakeSessionSaveCommitRequest(')
+assert 'fasticc::EditCommitRequest::SaveCopy()' in prompt_save_copy and 'QueueEditCommit(request)' in prompt_save_copy
 
 # Mask/annotation use original-image coordinates and remain editable objects.
 mouse = body('void HandleLeftButtonDown(', 'void HandleMouseMove(')

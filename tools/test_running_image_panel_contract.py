@@ -44,8 +44,9 @@ start = MAIN.index('RECT ImageCanvasRect()')
 end = MAIN.index('\n    }', start) + 6
 assert 'RunningImagePanel' not in MAIN[start:end]
 # All mouse/gesture paths that could operate the image must isolate the panel.
+main_mouse_start = MAIN.index('case WM_MOUSEHWHEEL:')
 for case in ('case WM_MOUSEHWHEEL:', 'case WM_RBUTTONDOWN:', 'case WM_RBUTTONUP:', 'case WM_LBUTTONDBLCLK:', 'case WM_GESTURE:'):
-    pos = MAIN.index(case)
+    pos = MAIN.index(case, main_mouse_start)
     block = MAIN[pos:pos+4200]
     assert 'RunningImagePanelContainsPoint' in block, case
 context = MAIN[MAIN.index('case WM_CONTEXTMENU:'):MAIN.index('case WM_MENUSELECT:')]

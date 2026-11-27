@@ -135,6 +135,16 @@ enum class EditorCardId : unsigned char {
     RedactionStyle = 13,
     BrushSize = 14,
     CropFlip = 15,
+    TransformUnitDpi = 16,
+    CropModule = 17,
+    CanvasTransformModule = 18,
+    TransformModeTabs = 19,
+};
+
+enum class CropTransformSubMode : unsigned char {
+    Crop = 0,
+    FixedSize = 1,
+    ExpandMargins = 2,
 };
 
 enum class EditorInspectorActionId : unsigned char {
@@ -156,7 +166,8 @@ enum class EditorInspectorActionId : unsigned char {
     MaskSubtract = 15,
     MaskTolerance = 16,
     MaskConnectivity = 17,
-    MaskBackground = 18,
+    MaskBackgroundTransparent = 18,
+    MaskBackgroundColor = 29,
     MaskReset = 19,
     AnnotationRect = 20,
     AnnotationLasso = 21,
@@ -167,6 +178,35 @@ enum class EditorInspectorActionId : unsigned char {
     AnnotationDeleteLast = 26,
     CropFlipHorizontal = 27,
     CropFlipVertical = 28,
+    TransformCurrentInfo = 30,
+    TransformUnit = 31,
+    TransformDpi = 32,
+    TransformModeResize = 33,
+    TransformModeExpand = 34,
+    TransformPreset = 35,
+    TransformSwapOrientation = 36,
+    TransformResizeWidth = 37,
+    TransformResizeLock = 38,
+    TransformResizeHeight = 39,
+    TransformExpandWidth = 40,
+    TransformExpandHeight = 41,
+    TransformExpandTop = 42,
+    TransformExpandBottom = 43,
+    TransformExpandLeft = 44,
+    TransformExpandRight = 45,
+    TransformExpandBgTransparent = 46,
+    TransformExpandBgColor = 47,
+    TransformOutputHint = 48,
+    TransformReset = 49,
+    TransformApply = 50,
+    TransformTabCrop = 51,
+    TransformTabFixedSize = 52,
+    TransformTabExpand = 53,
+    TransformFitContain = 54,
+    TransformFitCover = 55,
+    TransformExpandBgWhite = 56,
+    MaskToleranceValue = 57,
+    MaskConnectivityValue = 58,
 };
 
 struct EditorInspectorLayoutInput {
@@ -179,6 +219,9 @@ struct EditorInspectorLayoutInput {
     std::array<bool, kEditorParameterKindCount> expandedParameters{};
     bool annotationBrushActive = false;
     bool annotationMoveMode = false;
+    CropTransformSubMode cropTransformMode = CropTransformSubMode::Crop;
+    bool cropTransformResizeNeedsFitChoice = false;
+    bool cropTransformResizeContain = true;
     float contentMarginDip = 14.0f;
     float rowHeightDip = 34.0f;
 };
@@ -219,6 +262,13 @@ struct EditorInspectorActionLayout {
     bool visible = false;
 };
 
+struct EditorInspectorFieldLabelLayout {
+    EditorCardId cardId = EditorCardId::None;
+    ToolbarRectF bounds{};
+    const wchar_t* text = L"";
+    bool visible = false;
+};
+
 struct EditorInspectorLayout {
     ToolbarRectF viewport{};
     ToolbarRectF content{};
@@ -235,6 +285,7 @@ struct EditorInspectorLayout {
     // Flattened control slots in visual order. cardId is None for action rows
     // after the final card.
     std::vector<EditorInspectorActionLayout> actions;
+    std::vector<EditorInspectorFieldLabelLayout> fieldLabels;
 };
 
 EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInput& input);

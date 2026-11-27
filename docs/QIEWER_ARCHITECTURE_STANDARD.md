@@ -343,7 +343,7 @@ Process isolation is an execution boundary, not a business-state boundary.
 - RAW: the existing RAW worker owns decode execution; after LibRaw unpack, supported Bayer files in the Full profile use production RawCore, with guarded legacy fallback. Sony ARW currently stays on the mature LibRaw production path after real-machine ARW visual acceptance exposed model-dependent colour corruption in RawCore; re-enabling RawCore for ARW requires an ARW-specific visual/reference corpus. RawCore bitmap orientation comes from LibRaw `sizes.flip`; `dcraw_make_mem_image` output is already oriented and must not be rotated a second time. CUDA acceleration is optional, with the frozen CPU math retained as fallback.
 - Main 2D presentation (`ViewerApp`): uses Direct2D 1.1 `ID2D1DeviceContext` over a DXGI Flip-Model swap chain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with high-quality cubic / nearest-neighbor (>=3x) / interactive linear interpolation and opt-in 10/16-bit FP16 HDR output (`QIEWER_HDR_SWAPCHAIN=1`). Setting `QIEWER_LEGACY_D2D_HWND_RT=1` forces the legacy `ID2D1HwndRenderTarget` rollback path.
 - Media & Restore workers (`QiewerMediaWorker.exe`, `QiewerRestoreWorker.exe`): execution-only child processes isolating LibRaw/RAW decode + PNG quantization (`QiewerMediaWorker`) and OpenCV image restoration (`QiewerRestoreWorker`) over overlapped named pipes and shared memory without taking over `ViewerApp`, `ImageLoadRuntime`, or `EditWorkspaceRuntime` ownership.
-- 3D and 2D HDR/EXR/DDS: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/`QiewerModelWorker.exe` (protocol 1.4, including `--browse2d-only` 2D HDR/EXR/DDS isolation) execute heavy model/HDR decode and render work and return leased shared surfaces.
+- 3D and 2D HDR/EXR/DDS: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/`QiewerModelWorker.exe` (protocol 1.5, including `--browse2d-only` 2D HDR/EXR/DDS isolation and Model3D mesh cleanup, adaptive retopology, untextured UV/bake fast-path skip, unlit texture transfer, non-destructive variant switching, and multi-format export) execute heavy model/HDR decode, optimization and render work and return leased shared surfaces.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; `QiewerPdfWorker.exe` (protocol 1.4) executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work, including `SourceRect` high-zoom viewport region rendering (`RenderPreviewRegion`) when displayed page edges exceed 4096 px while retaining the full-page base bitmap.
 - AI / PSD editors: `AiElementEdit` retains PDFium/native recovery as its object import/edit backend (never the ordinary PDF backend) and accelerates its edit canvas via Direct2D 1.1 (`ID2D1HwndRenderTarget` + `ID2D1DeviceContext` + `ID2D1GdiInteropRenderTarget` with GDI fallback); `PsdQuickEdit` upgrades its existing Direct2D preview target to `ID2D1DeviceContext` with high-quality cubic / nearest / linear interpolation and 1:1 pixel alignment.
 
@@ -374,6 +374,18 @@ viewer. When visible, the HUD shows source triangles, quads and polygons with
 five or more corners, source file bytes and the focal length projected from
 accepted lens commands. The preview triangulates internally for rendering.
 Model3D opens its shading menu on a right click and orbits on a right drag.
+Model3D also exposes an optimize/retopology entry on its bottom floating toolbar
+that opens a right-centered owned floating presentation panel (`ModelOptimizePanel`).
+The panel is pure Win32 presentation over `ViewerApp` and owns no mesh, session,
+generation or export authority: it groups Mesh Cleanup, Retopology (Triangles or
+Quad-Dominant, target face budget, optional X/Y/Z symmetry, sharp-edge/border locks)
+and Texture Baking (automatically grayed out and skipped in the pipeline when
+`hasAnyTexture == 0`; when textured, supports xatlas UV rebuild + unlit PBR texture
+transfer with edge padding and anti-bleed normal filtering). All optimization,
+Original/Optimized camera-preserving variant switches, and explicit `.glb`/`.obj`/`.stl`
+exports flow through `AdvancedPreviewHost` -> `ModelWorkerPreviewBridge` ->
+`QiewerModelWorker.exe` and publish disk outputs only through host-authorized
+`FileCommitTransaction` staging without silently overwriting the source file.
 
 Expanding the ordinary image metadata HUD requests the current JPEG or RAW
 source's shooting parameters. ViewerApp owns the visible result and binds it

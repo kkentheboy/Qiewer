@@ -49,6 +49,52 @@
             oldPdfPageEditWndProc_ = reinterpret_cast<WNDPROC>(
                 SetWindowLongPtrW(pdfPageEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfPageEditSubclassProc)));
             fasticc::MakeEditControlVerticallyCentered(pdfPageEdit_);
+            fasticc::numeric_scrub::NumericScrubCallbacks cb;
+            cb.unfocusTarget = hwnd_;
+            cb.forwardWheelToParent = false;
+            cb.canInteract = [this] {
+                return pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    pdfRuntime_.Document().PageCount() > 0u && IsWindowEnabled(pdfPageEdit_) != FALSE;
+            };
+            cb.getSpec = [this] {
+                fasticc::numeric_scrub::NumericScrubStepSpec spec{};
+                spec.minValue = 1.0;
+                spec.maxValue = static_cast<double>(std::max<std::uint32_t>(1u, pdfRuntime_.Document().PageCount()));
+                spec.defaultValue = 1.0;
+                spec.normalStep = 1.0;
+                spec.normalPixelsPerStepDip = 6.0;
+                spec.shiftStep = 10.0;
+                spec.shiftPixelsPerStepDip = 14.0;
+                spec.ctrlStep = 1.0;
+                spec.ctrlPixelsPerStepDip = 16.0;
+                return spec;
+            };
+            cb.getValue = [this] {
+                return static_cast<double>(pdfRuntime_.PageIndex() + 1u);
+            };
+            cb.onScrubValue = [this](double val, fasticc::numeric_scrub::ScrubModifier) {
+                const std::uint32_t pageCount = std::max<std::uint32_t>(1u, pdfRuntime_.Document().PageCount());
+                const std::uint32_t target = static_cast<std::uint32_t>(
+                    std::clamp<long long>(std::llround(val), 1ll, static_cast<long long>(pageCount)));
+                SetControlTextIfChanged(pdfPageEdit_, std::to_wstring(target));
+                RedrawWindow(pdfPageEdit_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+            };
+            cb.onEndScrub = [this](bool commit, bool changed, double) {
+                if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u) return;
+                if (!commit && changed) {
+                    SetControlTextIfChanged(pdfPageEdit_, std::to_wstring(pdfRuntime_.PageIndex() + 1u));
+                    return;
+                }
+                if (commit && changed) {
+                    CommitPdfPageEdit();
+                }
+            };
+            cb.onReset = [this] {
+                if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u) return;
+                if (pdfRuntime_.PageIndex() != 0u) RequestPdfPage(0u);
+                SetControlTextIfChanged(pdfPageEdit_, L"1");
+            };
+            fasticc::numeric_scrub::AttachNumericScrubEdit(pdfPageEdit_, std::move(cb));
         }
         pdfPageTotalLabel_ = CreateWindowExW(
             0, L"STATIC", L"/ 1",
