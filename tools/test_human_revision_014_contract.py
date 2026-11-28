@@ -24,8 +24,10 @@ require(CENTER, "FillRect(dc, &strip, brush);", "non-client padding fill")
 # routing, so the padding automatically matches gray/orange search state and
 # white crop edit state without duplicating color state inside the helper.
 require(MAIN, "fasticc::MakeEditControlVerticallyCentered(thumbnailSearchEdit_);", "search centering helper")
-require(MAIN, "fasticc::MakeEditControlVerticallyCentered(cropPixelWidthEdit_);", "crop width centering helper")
-require(MAIN, "fasticc::MakeEditControlVerticallyCentered(cropPixelHeightEdit_);", "crop height centering helper")
+transform_edit_helper = MAIN[MAIN.index("HWND CreateTransformEditControl("):MAIN.index("void EnsureCustomCropControls()")]
+require(transform_edit_helper, "fasticc::MakeEditControlVerticallyCentered(edit);", "transform edit centering helper")
+require(MAIN, "cropPixelWidthEdit_ = CreateTransformEditControl(", "crop width centering helper")
+require(MAIN, "cropPixelHeightEdit_ = CreateTransformEditControl(", "crop height centering helper")
 require(MAIN, "thumbnailSearchActiveBrush_", "applied-search orange brush")
 require(MAIN, "editControlBrush_", "crop white brush")
 

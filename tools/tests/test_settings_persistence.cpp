@@ -84,6 +84,28 @@ int main() {
     const AppSettings defaultShortcuts;
     CHECK(defaultShortcuts.rawJpegGroupBrowse);
     CHECK(defaultShortcuts.preferRasterCompanion);
+    CHECK(defaultShortcuts.saveOpaqueAsJpeg);
+    CHECK(defaultShortcuts.editDefaultSaveFormat == 0);
+    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"Editing", L"SaveOpaqueAsJpeg") == L"1");
+    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"Editing", L"EditDefaultSaveFormat") == L"0");
+    {
+        const AppSettings customSave = DecodeSettingsIni(ParseSettingsIni(
+            L"[Editing]\nSaveOpaqueAsJpeg=0\nEditDefaultSaveFormat=4\n"));
+        CHECK(!customSave.saveOpaqueAsJpeg);
+        CHECK(customSave.editDefaultSaveFormat == 4);
+        const AppSettings clampedSave = DecodeSettingsIni(ParseSettingsIni(
+            L"[Editing]\nSaveOpaqueAsJpeg=1\nEditDefaultSaveFormat=99\n"));
+        CHECK(clampedSave.saveOpaqueAsJpeg);
+        CHECK(clampedSave.editDefaultSaveFormat == 5);
+        AppSettings baselineSave = defaultShortcuts;
+        AppSettings diskSave = defaultShortcuts;
+        diskSave.saveOpaqueAsJpeg = false;
+        AppSettings currentSave = defaultShortcuts;
+        currentSave.editDefaultSaveFormat = 3;
+        const AppSettings mergedSave = MergeSettings(currentSave, &baselineSave, diskSave);
+        CHECK(!mergedSave.saveOpaqueAsJpeg);
+        CHECK(mergedSave.editDefaultSaveFormat == 3);
+    }
     CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"General", L"RawJpegGroupBrowse") == L"1");
     CHECK(DecodeSettingsIni(ParseSettingsIni(L"[General]\nRawJpegGroupBrowse=0\nDefaultsRevision=530\n")).rawJpegGroupBrowse);
     CHECK(!DecodeSettingsIni(ParseSettingsIni(L"[General]\nRawJpegGroupBrowse=0\nDefaultsRevision=540\n")).rawJpegGroupBrowse);

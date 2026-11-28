@@ -2805,6 +2805,41 @@
             SetToolbarAutoHideStateImmediate(false, false);
             settings_.toolbarAutoHideEnabled = false;
         }
+        // Verify button-triggered popup toggle semantics: clicking once opens,
+        // clicking outside or clicking the trigger button again dismisses cleanly.
+        {
+            normal();
+            CloseContextPopup();
+            LayoutToolbarButtons();
+            UpdateToolbarState();
+            ShowOperationsMenu();
+            check(contextPopupWindow_ != nullptr && IsWindowVisible(contextPopupWindow_) &&
+                contextPopupOwnerButton_ == operationsButton_,
+                L"ShowOperationsMenu opens popup and records trigger button owner");
+            ShowOperationsMenu();
+            check(contextPopupWindow_ == nullptr && contextPopupOwnerButton_ == nullptr,
+                L"second ShowOperationsMenu call while open toggles closed");
+
+            ShowOperationsMenu();
+            check(contextPopupWindow_ != nullptr && contextPopupOwnerButton_ == operationsButton_,
+                L"ShowOperationsMenu reopens cleanly after toggle close");
+            SendMessageW(contextPopupWindow_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(-20, -20));
+            check(contextPopupWindow_ == nullptr && contextPopupOwnerButton_ == nullptr,
+                L"clicking outside rounded popup closes it immediately on mouse down");
+
+            ShowOperationsMenu();
+            check(contextPopupWindow_ != nullptr && contextPopupOwnerButton_ == operationsButton_,
+                L"ShowOperationsMenu opens before button-press toggle check");
+            if (operationsButton_) {
+                SendMessageW(operationsButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+                check(contextPopupWindow_ == nullptr && contextPopupOwnerButton_ == nullptr,
+                    L"clicking trigger button while popup open dismisses popup on mouse down");
+                SendMessageW(operationsButton_, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+                check(contextPopupWindow_ == nullptr,
+                    L"trigger button release after toggle-close does not reopen popup");
+            }
+            CloseContextPopup();
+        }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.
         normal();

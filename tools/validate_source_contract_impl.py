@@ -651,7 +651,7 @@ def main() -> int:
         "sequenceSession_.UpdateBufferUi(", "ApplyConfiguredInitialView",
         "settings_.autoSaveEdits", "MovePathToRecycleBin", "VerifySavedImageFile",
         "RememberCurrentPathForNextSession", "EnterChromaMode", "StartChromaPreview",
-        "ApplyChromaKey", "ChromaBackgroundMode", "TrackPopupMenu"), failures)
+        "ApplyChromaKey", "MatteBackgroundState", "TrackPopupMenu"), failures)
     require_tokens("sequence session", sequence_session_h, (
         "ResolveSequencePlaybackMode", "DropFrameWarmup", "RequestPlaybackWarmup",
         "StartBufferedPlayback", "StopPlayback", "ReconcilePlayback"), failures)
@@ -792,9 +792,10 @@ def main() -> int:
         if token not in buffer_ui:
             failures.append(f"stable sequence buffer UI regression: missing {token}")
 
-    chroma_background = extract_function(main_cpp, "void CycleChromaBackground()")
-    for token in ("CreatePopupMenu", "TrackPopupMenu", "ChromaBackgroundMode::Transparent", "ChromaBackgroundMode::Red"):
-        if token not in chroma_background:
+    chroma_background_transparent = extract_function(main_cpp, "void SetChromaBackgroundTransparent()")
+    chroma_background_color = extract_function(main_cpp, "void OpenChromaBackgroundColorPicker()")
+    for token in ("ApplyChromaBackgroundState", "MatteBackgroundState", "ShowHslColorPicker"):
+        if token not in (chroma_background_transparent + chroma_background_color):
             failures.append(f"chroma background selector regression: missing {token}")
 
     chroma_start = extract_function(main_cpp, "void StartChromaPreview(")
@@ -1860,8 +1861,9 @@ def main() -> int:
                 residues.append(path)
         if residues:
             failures.append("4.5.21 legacy product name remains outside migration: " + ", ".join(residues))
-    for token in ('L"连通限制"', 'L"预览："', 'L"撤销"', 'L"应用"', 'L"全图同色"', 'L"相连区域"', 'L"移除"',
-                  "kButtonChromaCancelSample", "kButtonChromaApplySample"):
+    for token in ('L"连通限制"', 'L"透明"', 'L"颜色"', 'L"撤销"', 'L"应用"', 'L"全图同色"', 'L"相连区域"', 'L"移除"',
+                  "kButtonChromaCancelSample", "kButtonChromaApplySample",
+                  "kButtonChromaBackgroundTransparent", "kButtonChromaBackgroundColor"):
         if token not in main_cpp:
             failures.append(f"4.5.21 chroma interaction wording/control missing: {token}")
     if 'chromaSample_.valid ? L"取消" : L"退出"' in main_cpp or 'chromaSample_.valid ? L"确认" : L"完成"' in main_cpp:

@@ -10,6 +10,8 @@ enum class TooltipId {
     AutoOptimize,
     SettingsJpegQuality,
     SettingsOverwriteOriginal,
+    SettingsSaveOpaqueAsJpeg,
+    SettingsEditDefaultSaveFormat,
     SettingsAutoSave,
     SettingsRecycleAfterConvert,
     SettingsPreferRaster,

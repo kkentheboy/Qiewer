@@ -464,6 +464,8 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.rawJpegGroupBrowse = defaultsRevision < 540 ||
         document.GetInt(L"General", L"RawJpegGroupBrowse", 1) != 0;
     settings.overwriteOriginal = document.GetInt(L"Editing", L"OverwriteOriginal", 0) != 0;
+    settings.saveOpaqueAsJpeg = document.GetInt(L"Editing", L"SaveOpaqueAsJpeg", 1) != 0;
+    settings.editDefaultSaveFormat = ClampInt(document, L"Editing", L"EditDefaultSaveFormat", 0, 0, 5);
     settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
     settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
     settings.fileDetailsHidden = document.GetInt(L"Viewing", L"FileDetailsHidden", 0) != 0;
@@ -569,6 +571,8 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     QIEWER_STORE(L"Compression", L"QuickJpegQuality", quickJpegQuality);
     QIEWER_STORE(L"Compression", L"QuickPngQuality", quickPngQuality);
     document.Set(L"Editing", L"OverwriteOriginal", settings.overwriteOriginal ? L"1" : L"0");
+    document.Set(L"Editing", L"SaveOpaqueAsJpeg", settings.saveOpaqueAsJpeg ? L"1" : L"0");
+    QIEWER_STORE(L"Editing", L"EditDefaultSaveFormat", editDefaultSaveFormat);
     document.Set(L"Editing", L"RotateAutoSave", settings.rotateAutoSave ? L"1" : L"0");
     document.Set(L"Viewing", L"AutoFit", settings.autoFit ? L"1" : L"0");
     document.Set(L"Viewing", L"FileDetailsHidden", settings.fileDetailsHidden ? L"1" : L"0");
@@ -628,7 +632,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     AppSettings merged = baseline ? disk : current;
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
-    QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(rawJpegGroupBrowse); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
+    QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(rawJpegGroupBrowse); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(saveOpaqueAsJpeg); QIEWER_MERGE_FIELD(editDefaultSaveFormat); QIEWER_MERGE_FIELD(rotateAutoSave);
     QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode); QIEWER_MERGE_FIELD(thumbnailSizeMode); QIEWER_MERGE_FIELD(thumbnailCustomCellDip);
     QIEWER_MERGE_FIELD(thumbnailRecentFolders); QIEWER_MERGE_FIELD(thumbnailFrequentFolders); QIEWER_MERGE_FIELD(thumbnailFavoriteFolders); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);

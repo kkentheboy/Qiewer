@@ -345,20 +345,27 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(autoStrength != nullptr && autoStrength->sliderVisible);
 
     input.tool = fasticc::EditTool::CropTransform;
+    input.cropTransformMode = fasticc::CropTransformSubMode::Crop;
     const auto crop = fasticc::BuildEditorInspectorLayout(input);
     CHECK(crop.cards.size() == 3u);
-    CHECK(crop.cards[0].id == fasticc::EditorCardId::CropAspect);
-    CHECK(crop.cards[1].id == fasticc::EditorCardId::CropDimensions);
-    CHECK(crop.cards[2].id == fasticc::EditorCardId::CropFlip);
-    CHECK(crop.cards[2].canReset);
+    CHECK(crop.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
+    CHECK(crop.cards[1].id == fasticc::EditorCardId::CropModule);
+    CHECK(crop.cards[2].id == fasticc::EditorCardId::TransformUnitDpi);
+    CHECK(!crop.cards[0].canReset && crop.cards[1].canReset && !crop.cards[2].canReset);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabCrop) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabFixedSize) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabExpand) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformCurrentInfo) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformUnit) != nullptr);
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformDpi) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspect) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropWidth) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspectLock) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropHeight) != nullptr);
     const auto* cropFlipH = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropFlipHorizontal);
     const auto* cropFlipV = FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropFlipVertical);
-    CHECK(cropFlipH != nullptr && cropFlipH->visible && cropFlipH->cardId == fasticc::EditorCardId::CropFlip);
-    CHECK(cropFlipV != nullptr && cropFlipV->visible && cropFlipV->cardId == fasticc::EditorCardId::CropFlip);
+    CHECK(cropFlipH != nullptr && cropFlipH->visible && cropFlipH->cardId == fasticc::EditorCardId::CropModule);
+    CHECK(cropFlipV != nullptr && cropFlipV->visible && cropFlipV->cardId == fasticc::EditorCardId::CropModule);
     if (cropFlipH && cropFlipV) {
         CHECK(NearlyEqual(cropFlipH->bounds.top, cropFlipV->bounds.top));
         CHECK(cropFlipH->bounds.right < cropFlipV->bounds.left);
@@ -367,6 +374,68 @@ void TestEditorInspectorGeometryAndStableIds() {
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm)->visible);
+    CHECK(!crop.fieldLabels.empty());
+
+    input.cropTransformMode = fasticc::CropTransformSubMode::FixedSize;
+    input.cropTransformResizeNeedsFitChoice = false;
+    input.cropTransformResizeContain = true;
+    const auto cropFixedExact = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(cropFixedExact.cards.size() == 3u);
+    CHECK(cropFixedExact.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
+    CHECK(cropFixedExact.cards[1].id == fasticc::EditorCardId::TransformUnitDpi);
+    CHECK(cropFixedExact.cards[2].id == fasticc::EditorCardId::CanvasTransformModule);
+    CHECK(std::wstring(cropFixedExact.cards[2].title) == L"指定尺寸");
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformPreset) != nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeWidth) != nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeLock) != nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeHeight) != nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformFitContain) == nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformFitCover) == nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformExpandBgTransparent) == nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformExpandBgWhite) == nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformExpandBgColor) == nullptr);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformReset) != nullptr &&
+        FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformReset)->visible);
+    CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply) == nullptr);
+
+    input.cropTransformResizeNeedsFitChoice = true;
+    input.cropTransformResizeContain = true;
+    const auto cropFixedContain = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(cropFixedContain.cards.size() == 3u);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitCover) != nullptr);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformExpandBgTransparent) != nullptr);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformExpandBgWhite) != nullptr);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformExpandBgColor) != nullptr);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformReset) != nullptr &&
+        FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformReset)->visible);
+    CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformApply) == nullptr);
+
+    input.cropTransformResizeContain = false;
+    const auto cropFixedCover = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(cropFixedCover.cards.size() == 3u);
+    CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
+    CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformExpandBgWhite) == nullptr);
+    CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformReset) != nullptr &&
+        FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformReset)->visible);
+    CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformApply) == nullptr);
+
+    input.cropTransformMode = fasticc::CropTransformSubMode::ExpandMargins;
+    const auto cropExpand = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(cropExpand.cards.size() == 3u);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformResizeWidth) == nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandWidth) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandHeight) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandTop) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandBottom) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandLeft) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandRight) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandBgTransparent) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandBgWhite) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandBgColor) != nullptr);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformReset) != nullptr &&
+        FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformReset)->visible);
+    CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply) == nullptr);
     // Constant right scrollbar gutter reservation: non-overflowing tools keep
     // the exact same card right boundary (viewport.right - 20 DIP) as overflowing
     // tools so scrollbars never trigger horizontal reflow.
@@ -381,7 +450,26 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(mask.cards[0].id == fasticc::EditorCardId::MaskSampling);
     CHECK(mask.cards[1].id == fasticc::EditorCardId::MaskRefinement);
     CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskGlobal) != nullptr);
-    CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskConnectivity) != nullptr);
+    const auto* maskTolerance = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskTolerance);
+    const auto* maskToleranceValue = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskToleranceValue);
+    const auto* maskConnectivity = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskConnectivity);
+    const auto* maskConnectivityValue = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskConnectivityValue);
+    CHECK(maskTolerance != nullptr && maskTolerance->visible &&
+          maskToleranceValue != nullptr && maskToleranceValue->visible &&
+          maskTolerance->bounds.right < maskToleranceValue->bounds.left);
+    CHECK(maskConnectivity != nullptr && maskConnectivity->visible &&
+          maskConnectivityValue != nullptr && maskConnectivityValue->visible &&
+          maskConnectivity->bounds.right < maskConnectivityValue->bounds.left);
+    const auto* maskBgTransparent = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskBackgroundTransparent);
+    const auto* maskBgColor = FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskBackgroundColor);
+    CHECK(maskBgTransparent != nullptr && maskBgTransparent->visible &&
+          maskBgTransparent->cardId == fasticc::EditorCardId::MaskRefinement);
+    CHECK(maskBgColor != nullptr && maskBgColor->visible &&
+          maskBgColor->cardId == fasticc::EditorCardId::MaskRefinement);
+    if (maskBgTransparent && maskBgColor) {
+        CHECK(NearlyEqual(maskBgTransparent->bounds.top, maskBgColor->bounds.top));
+        CHECK(maskBgTransparent->bounds.right < maskBgColor->bounds.left);
+    }
     CHECK(FindInspectorAction(mask, fasticc::EditorInspectorActionId::MaskReset) != nullptr);
 
     input.tool = fasticc::EditTool::Annotation;

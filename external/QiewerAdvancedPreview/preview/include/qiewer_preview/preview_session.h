@@ -1,6 +1,7 @@
 #pragma once
 
 #include <qiewer_preview/asset_loaders.h>
+#include <qiewer_preview/optimize/model_optimize_types.h>
 #include <qiewer_preview/preview_probe.h>
 #include <qiewer_preview/preview_renderer.h>
 #include <qiewer_preview/pbr/pbr_generator.h>
@@ -40,6 +41,7 @@ struct PreparedPreview {
     std::shared_ptr<pbr::Result> resolvedPbr;
     std::wstring pbrProjectName;
     PreviewShape pbrShape = PreviewShape::Sphere;
+    optimize::ModelTextureSummary textureSummary{};
 
     PreparedPreview() = default;
     PreparedPreview(PreparedPreview&&) noexcept = default;
@@ -93,6 +95,11 @@ public:
                          bool deferModelGpuUpload = false) const;
     bool RealizeDeferredModel(PreparedPreview& prepared, std::wstring& error,
                               const pbr::CancelFn& cancelled = {}) const;
+    bool PrepareModelFromData(const ModelData& model, std::uint64_t generation,
+                              const std::wstring& sourcePath, PreparedPreview& out,
+                              std::wstring& error) const;
+    bool ReplaceModelPreservingView(PreparedPreview&& prepared, std::uint64_t currentGeneration,
+                                    const std::wstring& currentPath);
     bool PrepareEnvironment(const std::wstring& sourcePath, std::uint64_t generation,
                             PreparedPreview& out, std::wstring& error,
                             const pbr::CancelFn& cancelled = {}) const;

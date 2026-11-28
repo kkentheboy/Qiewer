@@ -262,7 +262,22 @@ static void TestRetainedCacheBudgetAndEviction() {
     std::cout << "PASS: TestRetainedCacheBudgetAndEviction\n";
 }
 
+static bool HasInteractiveWindowStation() {
+    HWINSTA station = GetProcessWindowStation();
+    if (!station) return false;
+    USEROBJECTFLAGS flags{};
+    DWORD needed = 0u;
+    if (!GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), &needed)) {
+        return false;
+    }
+    return (flags.dwFlags & WSF_VISIBLE) != 0u;
+}
+
 static void TestSurfaceZOrderAboveBackdrop() {
+    if (!HasInteractiveWindowStation()) {
+        std::cout << "SKIP: TestSurfaceZOrderAboveBackdrop (non-interactive window station has no DWM/DXGI flip-model surface)\n";
+        return;
+    }
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     constexpr wchar_t kOwnerClass[] = L"QiewerDeferredPreview2DTestOwner";
     WNDCLASSEXW wc{};

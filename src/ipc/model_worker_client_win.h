@@ -54,6 +54,17 @@ struct SurfaceReply final {
     std::uint64_t quadCount = 0u;
     std::uint64_t ngonCount = 0u;
     std::uint64_t sourceBytes = 0u;
+    std::uint64_t originalTriangleCount = 0u;
+    std::uint32_t maxTextureEdge = 0u;
+    std::uint32_t materialCount = 0u;
+    std::uint32_t uvChartCount = 0u;
+    std::uint32_t bakedTextureEdge = 0u;
+    std::uint8_t hasAnyTexture = 0u;
+    std::uint8_t textureChannelMask = 0u;
+    std::uint8_t hasAlphaMaterial = 0u;
+    std::uint8_t activeVariant = 0u;
+    std::uint8_t hasOptimizedVariant = 0u;
+    std::uint8_t skippedUvAndBake = 0u;
     UniqueWinHandle transferredHandle{};
 };
 
@@ -62,6 +73,7 @@ public:
     static constexpr DWORD kConnectTimeoutMs = 10000u;
     static constexpr DWORD kControlTimeoutMs = 15000u;
     static constexpr DWORD kLoadTimeoutMs = 60000u;
+    static constexpr DWORD kOptimizeTimeoutMs = 300000u;
 
     explicit ModelWorkerClient(bool browse2dOnly = false)
         : browse2dOnly_(browse2dOnly),
@@ -286,6 +298,116 @@ public:
         }
         const ResponseOutcome outcome =
             ReadResultLocked(generation, requestId, kLoadTimeoutMs, shouldCancel, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
+    bool OptimizeModel(
+        std::uint64_t generation,
+        const OptimizeModelPayload& payload,
+        SurfaceReply& surface,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (shouldCancel && shouldCancel()) {
+            error = L"模型优化已取消。";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!WorkerAliveLocked() || !pipe_) {
+            error = L"3D 模型工作进程未就绪。";
+            return false;
+        }
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(
+                MessageType::OptimizeModel, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome =
+            ReadSurfaceLocked(generation, requestId, &surface, kOptimizeTimeoutMs, shouldCancel, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
+    bool SwitchModelVariant(
+        std::uint64_t generation,
+        bool showOptimized,
+        SurfaceReply& surface,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (shouldCancel && shouldCancel()) {
+            error = L"视图切换已取消。";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!WorkerAliveLocked() || !pipe_) {
+            error = L"3D 模型工作进程未就绪。";
+            return false;
+        }
+        SwitchModelVariantPayload payload{};
+        payload.variant = showOptimized ? 1u : 0u;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(
+                MessageType::SwitchModelVariant, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome =
+            ReadSurfaceLocked(generation, requestId, &surface, kLoadTimeoutMs, shouldCancel, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
+    bool ExportOptimizedModel(
+        std::uint64_t generation,
+        const std::wstring& outputPath,
+        std::uint8_t format,
+        std::wstring& error,
+        const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (shouldCancel && shouldCancel()) {
+            error = L"导出已取消。";
+            return false;
+        }
+        ResetCancelEventLocked();
+        if (!WorkerAliveLocked() || !pipe_) {
+            error = L"3D 模型工作进程未就绪。";
+            return false;
+        }
+        ExportOptimizedModelPayload payload{};
+        payload.pathChars = static_cast<std::uint32_t>(outputPath.size());
+        payload.format = format;
+        if (payload.pathChars == 0u || payload.pathChars > kMaxPathChars) {
+            error = L"导出路径无效。";
+            return false;
+        }
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendPathMessageLocked(
+                MessageType::ExportOptimizedModel, generation, payload, outputPath, requestId,
+                kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome =
+            ReadResultLocked(generation, requestId, kOptimizeTimeoutMs, shouldCancel, error);
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -725,6 +847,17 @@ private:
         surface->quadCount = payload.quadCount;
         surface->ngonCount = payload.ngonCount;
         surface->sourceBytes = payload.sourceBytes;
+        surface->originalTriangleCount = payload.originalTriangleCount;
+        surface->maxTextureEdge = payload.maxTextureEdge;
+        surface->materialCount = payload.materialCount;
+        surface->uvChartCount = payload.uvChartCount;
+        surface->bakedTextureEdge = payload.bakedTextureEdge;
+        surface->hasAnyTexture = payload.hasAnyTexture;
+        surface->textureChannelMask = payload.textureChannelMask;
+        surface->hasAlphaMaterial = payload.hasAlphaMaterial;
+        surface->activeVariant = payload.activeVariant;
+        surface->hasOptimizedVariant = payload.hasOptimizedVariant;
+        surface->skippedUvAndBake = payload.skippedUvAndBake;
         surface->transferredHandle.Reset(localHandle);
         return ResponseOutcome::Success;
     }

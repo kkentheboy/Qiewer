@@ -97,6 +97,11 @@ struct MaskState {
     std::uint64_t ContentId() const noexcept { return contentId; }
 };
 
+enum class CanvasResizeFitMode : std::uint8_t {
+    Contain = 0,
+    Cover = 1
+};
+
 struct CropTransformState {
     bool enabled = false;
     float left = 0.0f;
@@ -109,11 +114,58 @@ struct CropTransformState {
     int quarterTurns = 0;
     bool flipHorizontal = false;
     bool flipVertical = false;
+    // Canvas size transforms applied after Crop/Rotate/Flip in order:
+    // Resize (Contain or Cover) -> Expand (additive margins + bg).
+    bool resizeEnabled = false;
+    std::uint32_t resizeWidthPx = 0u;
+    std::uint32_t resizeHeightPx = 0u;
+    CanvasResizeFitMode resizeFitMode = CanvasResizeFitMode::Contain;
+    bool resizeBackgroundEnabled = false;
+    std::uint32_t resizeBackgroundRgb = 0xffffffu;
+    bool expandEnabled = false;
+    std::uint32_t expandLeftPx = 0u;
+    std::uint32_t expandTopPx = 0u;
+    std::uint32_t expandRightPx = 0u;
+    std::uint32_t expandBottomPx = 0u;
+    bool expandBackgroundEnabled = false;
+    std::uint32_t expandBackgroundRgb = 0xffffffu;
+    // 0 keeps source / default 72 DPI; non-zero overrides output metadata DPI.
+    std::uint32_t outputDpi = 0u;
 
+    bool HasResize() const noexcept {
+        return resizeEnabled && resizeWidthPx > 0u && resizeHeightPx > 0u;
+    }
+    bool HasExpand() const noexcept {
+        return expandEnabled &&
+            (expandLeftPx > 0u || expandTopPx > 0u || expandRightPx > 0u || expandBottomPx > 0u);
+    }
     bool IsIdentity() const noexcept;
     void RotateQuarterTurn(bool clockwise) noexcept;
     void Reset() noexcept;
 };
+
+RecipeDimensions ResolveCropBaseDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept;
+
+RecipeDimensions ResolveCropResizeDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept;
+
+RecipeDimensions ResolveCropOutputDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept;
+
+bool CanvasResizeNeedsFitChoice(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    std::uint32_t targetWidth,
+    std::uint32_t targetHeight) noexcept;
+
+bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept;
 
 struct AnnotationObject {
     std::uint64_t id = 0u;
@@ -135,6 +187,15 @@ struct AnnotationState {
     bool Remove(std::uint64_t id);
 };
 
+// Solid matte applied after Mask replay (top-level state only). Disabled keeps
+// transparency; enabled flattens the render over rgb (0xRRGGBB), so preview,
+// export and history all share this single state.
+struct MatteBackgroundState {
+    bool enabled = false;
+    std::uint32_t rgb = 0xffffffu;
+};
+bool MatteBackgroundEqual(const MatteBackgroundState& a, const MatteBackgroundState& b) noexcept;
+
 // Raster edit payload retained during PR07 so render/save behavior remains
 // unchanged while the session authority is generalized. PSD migration is PR08.
 struct EditSessionState {
@@ -145,6 +206,7 @@ struct EditSessionState {
     AutoOptimizeState autoOptimize{};
     ColorAdjustmentState color{};
     MaskState mask{};
+    MatteBackgroundState matte{};
     CropTransformState crop{};
     AnnotationState annotation{};
 };

@@ -200,6 +200,7 @@ bool RestoreRuntimeStateEquivalent(
     return sameBase &&
         AutoStateIntentEqualIgnoringRestoreRuntime(a.autoOptimize, b.autoOptimize) &&
         ColorStateEqual(a.color, b.color) && MaskStateEqual(a.mask, b.mask) &&
+        MatteBackgroundEqual(a.matte, b.matte) &&
         CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
 }
 
@@ -1188,6 +1189,34 @@ std::shared_ptr<DecodedImage> ApplyMaskState(
     return output;
 }
 
+std::shared_ptr<DecodedImage> ApplyMatteBackground(
+    const DecodedImage& source,
+    const MatteBackgroundState& matte,
+    const std::function<bool()>& shouldCancel) {
+    if (!matte.enabled) return CloneImage(source);
+    const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
+    if (source.srgbPixels.size() < count * 4u) return {};
+    auto output = CloneImage(source);
+    if (!output) return {};
+    // srgbPixels is premultiplied BGRA: out = src + (1 - a) * bg, alpha = 255.
+    const unsigned bgR = (matte.rgb >> 16) & 0xffu;
+    const unsigned bgG = (matte.rgb >> 8) & 0xffu;
+    const unsigned bgB = matte.rgb & 0xffu;
+    auto& px = output->srgbPixels;
+    for (std::size_t i = 0u; i < count; ++i) {
+        if ((i & 0xffffu) == 0u && shouldCancel && shouldCancel()) return {};
+        std::uint8_t* p = &px[i * 4u];
+        const unsigned inv = 255u - p[3];
+        if (inv == 0u) continue;
+        p[0] = static_cast<std::uint8_t>(std::min(255u, p[0] + (bgB * inv + 127u) / 255u));
+        p[1] = static_cast<std::uint8_t>(std::min(255u, p[1] + (bgG * inv + 127u) / 255u));
+        p[2] = static_cast<std::uint8_t>(std::min(255u, p[2] + (bgR * inv + 127u) / 255u));
+        p[3] = 255u;
+    }
+    output->displayPixels.clear();
+    return output;
+}
+
 std::shared_ptr<DecodedImage> ApplyAnnotations(
     const DecodedImage& source,
     const AnnotationState& annotations,
@@ -1209,13 +1238,7 @@ std::shared_ptr<DecodedImage> ApplyAnnotations(
     return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
 }
 
-std::shared_ptr<DecodedImage> ApplyCropTransform(
-    const DecodedImage& source,
-    const CropTransformState& crop,
-    const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage,
-    bool applyCrop = true) {
-    if (crop.IsIdentity()) return CloneImage(source);
+EditRecipe BuildCropBaseRecipe(const CropTransformState& crop, bool applyCrop) {
     EditRecipe recipe;
     if (crop.quarterTurns % 4 != 0) {
         EditOperation rotate;
@@ -1249,14 +1272,315 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
         scale.scaleFactor = crop.scale;
         recipe.Append(scale);
     }
-    auto output = ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
-    if (output) {
-        const auto dimensions = ResolveEditRecipeDimensions(
-            source.outputWidth ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width),
-            source.outputHeight ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height), recipe);
-        output->outputWidth = dimensions.width;
-        output->outputHeight = dimensions.height;
+    return recipe;
+}
+
+std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
+    const DecodedImage& source,
+    const CropTransformState& crop,
+    bool isFullResolution,
+    std::uint32_t& logicalW,
+    std::uint32_t& logicalH,
+    const std::function<bool()>& shouldCancel,
+    std::wstring* errorMessage) {
+    if (!crop.HasResize()) return CloneImage(source);
+    std::shared_ptr<DecodedImage> input = CloneImage(source);
+    if (!input) return {};
+
+    std::uint32_t targetW = crop.resizeWidthPx;
+    std::uint32_t targetH = crop.resizeHeightPx;
+    if (!isFullResolution) {
+        const std::uint32_t maxProxyEdge = std::max<std::uint32_t>(
+            2560u, std::max(source.width, source.height));
+        const std::uint32_t maxTargetEdge = std::max(targetW, targetH);
+        if (maxTargetEdge > maxProxyEdge) {
+            const double k = static_cast<double>(maxProxyEdge) / static_cast<double>(maxTargetEdge);
+            targetW = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(std::llround(targetW * k)));
+            targetH = std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(std::llround(targetH * k)));
+        }
     }
+
+    const std::uint32_t curW = input->width;
+    const std::uint32_t curH = input->height;
+    const bool ratioMatches = !CanvasResizeNeedsFitChoice(
+        curW, curH, crop.resizeWidthPx, crop.resizeHeightPx);
+
+    if (!ratioMatches && crop.resizeFitMode == CanvasResizeFitMode::Contain) {
+        const double scale = std::min(
+            static_cast<double>(targetW) / static_cast<double>(curW),
+            static_cast<double>(targetH) / static_cast<double>(curH));
+        const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(curW) * scale), 1ll, static_cast<long long>(targetW)));
+        const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(curH) * scale), 1ll, static_cast<long long>(targetH)));
+
+        ImageScaleOptions fitScaleOpts{};
+        fitScaleOpts.produceDisplayPixels = false;
+        fitScaleOpts.lightDering = (fitW > curW || fitH > curH);
+        fitScaleOpts.sharpenAmount = fitScaleOpts.lightDering ? 0.60f : 0.0f;
+        auto fitted = (fitW == curW && fitH == curH)
+            ? std::move(input)
+            : ScaleImageToDimensions(*input, fitW, fitH, fitScaleOpts, errorMessage, shouldCancel);
+        if (!fitted) return {};
+
+        const std::uint64_t outPixels = static_cast<std::uint64_t>(targetW) * static_cast<std::uint64_t>(targetH);
+        if (outPixels == 0ull ||
+            outPixels > static_cast<std::uint64_t>(fitScaleOpts.maximumOutputPixels) ||
+            outPixels > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 4u)) {
+            if (errorMessage) *errorMessage = L"目标画布尺寸超过安全限制。";
+            return {};
+        }
+
+        auto canvas = std::make_shared<DecodedImage>();
+        canvas->width = targetW;
+        canvas->height = targetH;
+        CopyMetadata(*fitted, *canvas);
+        const std::size_t totalBytes = static_cast<std::size_t>(outPixels) * 4u;
+        canvas->srgbPixels.resize(totalBytes, 0u);
+
+        const std::uint8_t bgB = static_cast<std::uint8_t>(crop.resizeBackgroundRgb & 0xffu);
+        const std::uint8_t bgG = static_cast<std::uint8_t>((crop.resizeBackgroundRgb >> 8) & 0xffu);
+        const std::uint8_t bgR = static_cast<std::uint8_t>((crop.resizeBackgroundRgb >> 16) & 0xffu);
+        if (crop.resizeBackgroundEnabled) {
+            for (std::size_t off = 0u; off + 3u < totalBytes; off += 4u) {
+                canvas->srgbPixels[off + 0u] = bgB;
+                canvas->srgbPixels[off + 1u] = bgG;
+                canvas->srgbPixels[off + 2u] = bgR;
+                canvas->srgbPixels[off + 3u] = 255u;
+            }
+        }
+
+        const std::uint32_t offX = (targetW - fitW) / 2u;
+        const std::uint32_t offY = (targetH - fitH) / 2u;
+        const std::size_t fitRowBytes = static_cast<std::size_t>(fitW) * 4u;
+        for (std::uint32_t y = 0u; y < fitH; ++y) {
+            if ((y & 63u) == 0u && shouldCancel && shouldCancel()) return {};
+            const std::uint8_t* srcRow = fitted->srgbPixels.data() + static_cast<std::size_t>(y) * fitRowBytes;
+            std::uint8_t* dstRow = canvas->srgbPixels.data() +
+                (static_cast<std::size_t>(offY + y) * targetW + offX) * 4u;
+            if (!crop.resizeBackgroundEnabled) {
+                std::memcpy(dstRow, srcRow, fitRowBytes);
+            } else {
+                for (std::uint32_t x = 0u; x < fitW; ++x) {
+                    const std::size_t off = static_cast<std::size_t>(x) * 4u;
+                    const unsigned alpha = srcRow[off + 3u];
+                    const unsigned inv = 255u - alpha;
+                    if (inv == 0u) {
+                        dstRow[off + 0u] = srcRow[off + 0u];
+                        dstRow[off + 1u] = srcRow[off + 1u];
+                        dstRow[off + 2u] = srcRow[off + 2u];
+                        dstRow[off + 3u] = 255u;
+                    } else {
+                        dstRow[off + 0u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 0u] + (bgB * inv + 127u) / 255u));
+                        dstRow[off + 1u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 1u] + (bgG * inv + 127u) / 255u));
+                        dstRow[off + 2u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 2u] + (bgR * inv + 127u) / 255u));
+                        dstRow[off + 3u] = 255u;
+                    }
+                }
+            }
+        }
+        logicalW = crop.resizeWidthPx;
+        logicalH = crop.resizeHeightPx;
+        return canvas;
+    }
+
+    if (!ratioMatches && curW > 0u && curH > 0u) {
+        const double srcRatio = static_cast<double>(curW) / static_cast<double>(curH);
+        const double dstRatio = static_cast<double>(crop.resizeWidthPx) / static_cast<double>(crop.resizeHeightPx);
+        std::uint32_t cropX = 0u, cropY = 0u, cropW = curW, cropH = curH;
+        if (srcRatio > dstRatio) {
+            cropW = static_cast<std::uint32_t>(std::clamp<long long>(
+                std::llround(static_cast<double>(curH) * dstRatio), 1ll, static_cast<long long>(curW)));
+            cropX = (curW - cropW) / 2u;
+        } else {
+            cropH = static_cast<std::uint32_t>(std::clamp<long long>(
+                std::llround(static_cast<double>(curW) / dstRatio), 1ll, static_cast<long long>(curH)));
+            cropY = (curH - cropH) / 2u;
+        }
+        if (cropW < curW || cropH < curH) {
+            auto cropped = std::make_shared<DecodedImage>();
+            cropped->width = cropW;
+            cropped->height = cropH;
+            CopyMetadata(*input, *cropped);
+            const std::size_t rowBytes = static_cast<std::size_t>(cropW) * 4u;
+            cropped->srgbPixels.resize(static_cast<std::size_t>(cropH) * rowBytes);
+            for (std::uint32_t y = 0u; y < cropH; ++y) {
+                if ((y & 63u) == 0u && shouldCancel && shouldCancel()) return {};
+                const std::size_t srcOff = (static_cast<std::size_t>(cropY + y) * curW + cropX) * 4u;
+                std::memcpy(
+                    cropped->srgbPixels.data() + static_cast<std::size_t>(y) * rowBytes,
+                    input->srgbPixels.data() + srcOff,
+                    rowBytes);
+            }
+            input = std::move(cropped);
+        }
+    }
+
+    ImageScaleOptions scaleOpts{};
+    scaleOpts.produceDisplayPixels = false;
+    scaleOpts.lightDering = (targetW > input->width || targetH > input->height);
+    scaleOpts.sharpenAmount = scaleOpts.lightDering ? 0.60f : 0.0f;
+    auto scaled = ScaleImageToDimensions(*input, targetW, targetH, scaleOpts, errorMessage, shouldCancel);
+    if (!scaled) return {};
+    logicalW = crop.resizeWidthPx;
+    logicalH = crop.resizeHeightPx;
+    return scaled;
+}
+
+std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
+    const DecodedImage& source,
+    const CropTransformState& crop,
+    bool isFullResolution,
+    std::uint32_t& logicalW,
+    std::uint32_t& logicalH,
+    const std::function<bool()>& shouldCancel,
+    std::wstring* errorMessage) {
+    if (!crop.HasExpand()) return CloneImage(source);
+    std::shared_ptr<DecodedImage> inner = CloneImage(source);
+    if (!inner) return {};
+
+    std::uint32_t padL = crop.expandLeftPx;
+    std::uint32_t padT = crop.expandTopPx;
+    std::uint32_t padR = crop.expandRightPx;
+    std::uint32_t padB = crop.expandBottomPx;
+    if (!isFullResolution || inner->width != logicalW || inner->height != logicalH) {
+        const double scaleX = static_cast<double>(inner->width) / static_cast<double>(std::max<std::uint32_t>(1u, logicalW));
+        const double scaleY = static_cast<double>(inner->height) / static_cast<double>(std::max<std::uint32_t>(1u, logicalH));
+        padL = static_cast<std::uint32_t>(std::llround(static_cast<double>(crop.expandLeftPx) * scaleX));
+        padT = static_cast<std::uint32_t>(std::llround(static_cast<double>(crop.expandTopPx) * scaleY));
+        padR = static_cast<std::uint32_t>(std::llround(static_cast<double>(crop.expandRightPx) * scaleX));
+        padB = static_cast<std::uint32_t>(std::llround(static_cast<double>(crop.expandBottomPx) * scaleY));
+        const std::uint64_t rawW = static_cast<std::uint64_t>(inner->width) + padL + padR;
+        const std::uint64_t rawH = static_cast<std::uint64_t>(inner->height) + padT + padB;
+        const std::uint64_t maxEdge = std::max(rawW, rawH);
+        if (maxEdge > 4096ull) {
+            const double k = 4096.0 / static_cast<double>(maxEdge);
+            const std::uint32_t scaledInnerW = std::max<std::uint32_t>(
+                1u, static_cast<std::uint32_t>(std::llround(static_cast<double>(inner->width) * k)));
+            const std::uint32_t scaledInnerH = std::max<std::uint32_t>(
+                1u, static_cast<std::uint32_t>(std::llround(static_cast<double>(inner->height) * k)));
+            ImageScaleOptions previewScale{};
+            previewScale.produceDisplayPixels = false;
+            previewScale.lightDering = false;
+            previewScale.sharpenAmount = 0.0f;
+            inner = ScaleImageToDimensions(*inner, scaledInnerW, scaledInnerH, previewScale, errorMessage, shouldCancel);
+            if (!inner) return {};
+            padL = static_cast<std::uint32_t>(std::llround(static_cast<double>(padL) * k));
+            padT = static_cast<std::uint32_t>(std::llround(static_cast<double>(padT) * k));
+            padR = static_cast<std::uint32_t>(std::llround(static_cast<double>(padR) * k));
+            padB = static_cast<std::uint32_t>(std::llround(static_cast<double>(padB) * k));
+        }
+    }
+
+    const std::uint64_t outW64 = static_cast<std::uint64_t>(inner->width) + padL + padR;
+    const std::uint64_t outH64 = static_cast<std::uint64_t>(inner->height) + padT + padB;
+    const ImageScaleOptions limits{};
+    if (outW64 == 0ull || outH64 == 0ull ||
+        outW64 > limits.maximumDimension || outH64 > limits.maximumDimension ||
+        outW64 * outH64 > static_cast<std::uint64_t>(limits.maximumOutputPixels) ||
+        outW64 * outH64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 4u)) {
+        if (errorMessage) *errorMessage = L"扩展后的画布尺寸超过安全限制。";
+        return {};
+    }
+
+    const std::uint32_t outW = static_cast<std::uint32_t>(outW64);
+    const std::uint32_t outH = static_cast<std::uint32_t>(outH64);
+    auto expanded = std::make_shared<DecodedImage>();
+    expanded->width = outW;
+    expanded->height = outH;
+    CopyMetadata(*inner, *expanded);
+    const std::size_t totalBytes = static_cast<std::size_t>(outW) * static_cast<std::size_t>(outH) * 4u;
+    expanded->srgbPixels.resize(totalBytes, 0u);
+
+    const std::uint8_t bgB = static_cast<std::uint8_t>(crop.expandBackgroundRgb & 0xffu);
+    const std::uint8_t bgG = static_cast<std::uint8_t>((crop.expandBackgroundRgb >> 8) & 0xffu);
+    const std::uint8_t bgR = static_cast<std::uint8_t>((crop.expandBackgroundRgb >> 16) & 0xffu);
+    if (crop.expandBackgroundEnabled) {
+        for (std::size_t off = 0u; off + 3u < totalBytes; off += 4u) {
+            expanded->srgbPixels[off + 0u] = bgB;
+            expanded->srgbPixels[off + 1u] = bgG;
+            expanded->srgbPixels[off + 2u] = bgR;
+            expanded->srgbPixels[off + 3u] = 255u;
+        }
+    }
+
+    const std::uint32_t innerW = inner->width;
+    const std::uint32_t innerH = inner->height;
+    const std::size_t innerRowBytes = static_cast<std::size_t>(innerW) * 4u;
+    for (std::uint32_t y = 0u; y < innerH; ++y) {
+        if ((y & 63u) == 0u && shouldCancel && shouldCancel()) return {};
+        const std::uint8_t* srcRow = inner->srgbPixels.data() + static_cast<std::size_t>(y) * innerRowBytes;
+        std::uint8_t* dstRow = expanded->srgbPixels.data() +
+            (static_cast<std::size_t>(padT + y) * outW + padL) * 4u;
+        if (!crop.expandBackgroundEnabled) {
+            std::memcpy(dstRow, srcRow, innerRowBytes);
+        } else {
+            for (std::uint32_t x = 0u; x < innerW; ++x) {
+                const std::size_t off = static_cast<std::size_t>(x) * 4u;
+                const unsigned alpha = srcRow[off + 3u];
+                const unsigned inv = 255u - alpha;
+                if (inv == 0u) {
+                    dstRow[off + 0u] = srcRow[off + 0u];
+                    dstRow[off + 1u] = srcRow[off + 1u];
+                    dstRow[off + 2u] = srcRow[off + 2u];
+                    dstRow[off + 3u] = 255u;
+                } else {
+                    dstRow[off + 0u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 0u] + (bgB * inv + 127u) / 255u));
+                    dstRow[off + 1u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 1u] + (bgG * inv + 127u) / 255u));
+                    dstRow[off + 2u] = static_cast<std::uint8_t>(std::min(255u, srcRow[off + 2u] + (bgR * inv + 127u) / 255u));
+                    dstRow[off + 3u] = 255u;
+                }
+            }
+        }
+    }
+
+    const std::uint64_t nextLogicalW = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
+    const std::uint64_t nextLogicalH = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
+    logicalW = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalW, std::numeric_limits<std::uint32_t>::max()));
+    logicalH = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalH, std::numeric_limits<std::uint32_t>::max()));
+    return expanded;
+}
+
+std::shared_ptr<DecodedImage> ApplyCropTransform(
+    const DecodedImage& source,
+    const CropTransformState& crop,
+    const std::function<bool()>& shouldCancel,
+    std::wstring* errorMessage,
+    bool applyCrop = true) {
+    if (crop.IsIdentity()) return CloneImage(source);
+    const EditRecipe recipe = BuildCropBaseRecipe(crop, applyCrop);
+    std::shared_ptr<DecodedImage> output = recipe.Empty()
+        ? CloneImage(source)
+        : ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    if (!output) return {};
+
+    const std::uint32_t sourceLogicalW = source.outputWidth
+        ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width);
+    const std::uint32_t sourceLogicalH = source.outputHeight
+        ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height);
+    const auto baseDims = ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    std::uint32_t logicalW = baseDims.width ? baseDims.width : output->width;
+    std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
+    const bool isFullResolution =
+        (source.sourceWidth == 0u || source.width == source.sourceWidth) &&
+        (source.sourceHeight == 0u || source.height == source.sourceHeight) &&
+        !source.displayProxy;
+
+    if (applyCrop && crop.HasResize()) {
+        output = ApplyCanvasResizeTransform(
+            *output, crop, isFullResolution, logicalW, logicalH, shouldCancel, errorMessage);
+        if (!output) return {};
+    }
+    if (applyCrop && crop.HasExpand()) {
+        output = ApplyCanvasExpandTransform(
+            *output, crop, isFullResolution, logicalW, logicalH, shouldCancel, errorMessage);
+        if (!output) return {};
+    }
+
+    output->outputWidth = logicalW;
+    output->outputHeight = logicalH;
+    output->displayProxy = (output->width < logicalW || output->height < logicalH);
+    output->displayPixels.clear();
     return output;
 }
 
@@ -1346,7 +1670,10 @@ void MaskState::Reset() noexcept {
 }
 
 bool CropTransformState::IsIdentity() const noexcept {
-    if (quarterTurns % 4 != 0 || flipHorizontal || flipVertical) return false;
+    if (quarterTurns % 4 != 0 || flipHorizontal || flipVertical ||
+        HasResize() || HasExpand() || outputDpi != 0u) {
+        return false;
+    }
     return !enabled || (NearlyEqual(left, 0.0f) && NearlyEqual(top, 0.0f) &&
         NearlyEqual(right, 1.0f) && NearlyEqual(bottom, 1.0f) &&
         NearlyEqual(scale, 1.0) && NearlyEqual(rotationDegrees, 0.0f));
@@ -1367,6 +1694,61 @@ void CropTransformState::RotateQuarterTurn(bool clockwise) noexcept {
 }
 
 void CropTransformState::Reset() noexcept { *this = {}; }
+
+RecipeDimensions ResolveCropBaseDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept {
+    if (sourceWidth == 0u || sourceHeight == 0u) return {};
+    return ResolveEditRecipeDimensions(sourceWidth, sourceHeight, BuildCropBaseRecipe(crop, true));
+}
+
+RecipeDimensions ResolveCropResizeDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept {
+    const auto base = ResolveCropBaseDimensions(sourceWidth, sourceHeight, crop);
+    if (base.width == 0u || base.height == 0u) return {};
+    if (crop.HasResize()) return {crop.resizeWidthPx, crop.resizeHeightPx};
+    return base;
+}
+
+RecipeDimensions ResolveCropOutputDimensions(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    const CropTransformState& crop) noexcept {
+    const auto resized = ResolveCropResizeDimensions(sourceWidth, sourceHeight, crop);
+    if (resized.width == 0u || resized.height == 0u) return {};
+    if (!crop.HasExpand()) return resized;
+    const std::uint64_t w = static_cast<std::uint64_t>(resized.width) + crop.expandLeftPx + crop.expandRightPx;
+    const std::uint64_t h = static_cast<std::uint64_t>(resized.height) + crop.expandTopPx + crop.expandBottomPx;
+    return {
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(w, std::numeric_limits<std::uint32_t>::max())),
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(h, std::numeric_limits<std::uint32_t>::max()))};
+}
+
+bool CanvasResizeNeedsFitChoice(
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight,
+    std::uint32_t targetWidth,
+    std::uint32_t targetHeight) noexcept {
+    if (sourceWidth == 0u || sourceHeight == 0u || targetWidth == 0u || targetHeight == 0u) {
+        return false;
+    }
+    const double srcRatio = static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight);
+    const double dstRatio = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+    if (std::fabs(srcRatio - dstRatio) / std::max(srcRatio, dstRatio) <= 1.0e-4) {
+        return false;
+    }
+    const double scale = std::min(
+        static_cast<double>(targetWidth) / static_cast<double>(sourceWidth),
+        static_cast<double>(targetHeight) / static_cast<double>(sourceHeight));
+    const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
+        std::llround(static_cast<double>(sourceWidth) * scale), 1ll, static_cast<long long>(targetWidth)));
+    const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
+        std::llround(static_cast<double>(sourceHeight) * scale), 1ll, static_cast<long long>(targetHeight)));
+    return fitW < targetWidth || fitH < targetHeight;
+}
 
 void AnnotationState::Reset() noexcept {
     objects.clear();
@@ -1432,6 +1814,10 @@ bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
     return true;
 }
 
+bool MatteBackgroundEqual(const MatteBackgroundState& a, const MatteBackgroundState& b) noexcept {
+    return a.enabled == b.enabled && (!a.enabled || a.rgb == b.rgb);
+}
+
 bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
     // A full-frame crop with no rotation/flip/scale has the same rendered and
     // persistent meaning as the default state, regardless of the legacy
@@ -1444,6 +1830,29 @@ bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) no
     if (aIdentity || bIdentity) return aIdentity && bIdentity;
     if ((a.quarterTurns % 4 + 4) % 4 != (b.quarterTurns % 4 + 4) % 4) return false;
     if (a.flipHorizontal != b.flipHorizontal || a.flipVertical != b.flipVertical) return false;
+    if (a.outputDpi != b.outputDpi) return false;
+    if (a.HasResize() != b.HasResize()) return false;
+    if (a.HasResize()) {
+        if (a.resizeWidthPx != b.resizeWidthPx || a.resizeHeightPx != b.resizeHeightPx ||
+            a.resizeFitMode != b.resizeFitMode ||
+            a.resizeBackgroundEnabled != b.resizeBackgroundEnabled) {
+            return false;
+        }
+        if (a.resizeBackgroundEnabled && a.resizeBackgroundRgb != b.resizeBackgroundRgb) {
+            return false;
+        }
+    }
+    if (a.HasExpand() != b.HasExpand()) return false;
+    if (a.HasExpand()) {
+        if (a.expandLeftPx != b.expandLeftPx || a.expandTopPx != b.expandTopPx ||
+            a.expandRightPx != b.expandRightPx || a.expandBottomPx != b.expandBottomPx ||
+            a.expandBackgroundEnabled != b.expandBackgroundEnabled) {
+            return false;
+        }
+        if (a.expandBackgroundEnabled && a.expandBackgroundRgb != b.expandBackgroundRgb) {
+            return false;
+        }
+    }
     if (a.enabled != b.enabled) return false;
     return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
         NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
@@ -1454,8 +1863,8 @@ bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noe
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && HistoryEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
-        MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
-        AnnotationStateEqual(a.annotation, b.annotation);
+        MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
+        CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
 }
 
 bool HasSessionMasks(const EditSessionState& state) noexcept {
@@ -1465,6 +1874,7 @@ bool HasSessionMasks(const EditSessionState& state) noexcept {
 
 void ClearSessionMasks(EditSessionState& state) {
     state.mask = {};
+    state.matte = {};
     if (state.renderBaseState) {
         auto base = std::make_shared<EditSessionState>(*state.renderBaseState);
         ClearSessionMasks(*base);
@@ -1495,8 +1905,8 @@ bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) 
     const bool sameBase = a.renderBaseState == b.renderBaseState ||
         (a.renderBaseState && b.renderBaseState && PersistentEquivalent(*a.renderBaseState, *b.renderBaseState));
     return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
-        MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
-        AnnotationStateEqual(a.annotation, b.annotation);
+        MaskStateEqual(a.mask, b.mask) && MatteBackgroundEqual(a.matte, b.matte) &&
+        CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
 }
 
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept {
@@ -1754,6 +2164,13 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     if (!current) {
         if (errorMessage) *errorMessage = L"无法生成抠像 Mask 状态。";
         return {};
+    }
+    if (state.matte.enabled) {
+        current = ApplyMatteBackground(*current, state.matte, shouldCancel);
+        if (!current) {
+            if (errorMessage) *errorMessage = L"无法生成抠像背景。";
+            return {};
+        }
     }
 
     if (options.applyAnnotations) {

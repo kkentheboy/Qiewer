@@ -45,6 +45,7 @@ struct RecipeSaveAsyncResult {
     bool notifyUser = true;
     bool cropOutput = false;
     bool overwriteRequested = false;
+    SaveCopyOptions copyOptions{};
     bool diskSaveAttempted = false;
     bool diskSaved = false;
     bool completionUndelivered = false;
@@ -66,6 +67,7 @@ struct FailedRecipeSaveSnapshot {
     FileIdentityRecord sourceFileIdentity{};
     bool cropOutput = false;
     bool overwriteRequested = false;
+    SaveCopyOptions copyOptions{};
     bool editSessionSave = false;
     std::wstring renderSourcePath;
     EditSessionState editSessionState{};
@@ -801,6 +803,7 @@ public:
             result->sourceFileIdentity = snapshot.sourceFileIdentity;
             result->cropOutput = snapshot.cropOutput;
             result->overwriteRequested = snapshot.overwriteRequested;
+            result->copyOptions = snapshot.copyOptions;
             if (snapshot.hasSaveSettings) {
                 result->saveSettings = snapshot.saveSettings;
                 result->saveSettings.overwriteOriginal = snapshot.overwriteRequested;

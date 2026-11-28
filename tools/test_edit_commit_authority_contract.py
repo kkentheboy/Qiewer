@@ -23,7 +23,10 @@ for retired in ('QueueEditSessionSave(', 'RequestExitAfterSave', 'CancelExitAfte
     assert retired not in MAIN + RUNTIME_H + RECIPE_H, retired
 
 assert 'QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave())' in MAIN
-assert 'QueueEditCommit(fasticc::EditCommitRequest::SaveCopy())' in MAIN
+save_copy_prompt = MAIN[MAIN.index('bool PromptAndQueueEditSaveCopy()'):MAIN.index('MakeSessionSaveCommitRequest')]
+assert 'fasticc::EditCommitRequest::SaveCopy()' in save_copy_prompt
+assert 'request.copyOptions = copyOptions;' in save_copy_prompt
+assert 'QueueEditCommit(request)' in save_copy_prompt
 assert 'QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())' in MAIN
 assert 'result->editCommitRequest = request;' in MAIN
 assert 'result->editCommitId = ticket.id;' in MAIN

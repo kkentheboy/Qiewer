@@ -37,7 +37,7 @@ require("normalThumbnailRecursiveSearchPending_", "recursive no-result readiness
 
 # 013-04: crop width/height edits use the same full option-row height and a real
 # opaque white edit-control background rather than a short hollow-looking band.
-require("if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_)", "crop edit color routing")
+require("if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_", "crop edit color routing")
 require("SetBkColor(dc, RGB(255, 255, 255));", "crop edit white background")
 require("place(control, left, top, right - left, bottom - top);", "editor native slots retain full layout height")
 require("placeInspectorControl(EditorControlForInspectorAction(action.id), action.bounds, action.visible)",

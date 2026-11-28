@@ -217,6 +217,8 @@ struct AppSettings {
     bool preferRasterCompanion = true;
     bool rawJpegGroupBrowse = true;
     bool overwriteOriginal = false;
+    bool saveOpaqueAsJpeg = true;
+    int editDefaultSaveFormat = 0;   // 0=Auto, 1=JPG, 2=PNG, 3=GIF, 4=TIFF, 5=BMP
     bool rotateAutoSave = false;
     bool autoFit = true;
     bool fileDetailsHidden = false;

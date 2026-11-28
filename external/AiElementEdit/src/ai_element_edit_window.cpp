@@ -15,6 +15,7 @@
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/file_identity.h"
 #include "../../../src/performance_metrics.h"
+#include "../../../src/ui/popup_toggle_guard.h"
 
 #include <algorithm>
 #include <atomic>
@@ -363,6 +364,7 @@ struct WorkspaceState {
     HWND propertyScrollBar = nullptr;
     HWND moreCommandsButton = nullptr;
     HWND hoveredOwnerDrawButton = nullptr;
+    fasticc::PopupButtonToggleGuard popupToggleGuard{};
     editorshell::InspectorSplit inspectorSplit{};
     int historyHeight = editorshell::kHistoryHeight;
     int historyScroll = 0;
@@ -3438,6 +3440,10 @@ LRESULT CALLBACK OwnerDrawButtonHoverSubclassProc(
     HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
     auto* s = State(GetParent(hwnd));
     if (s) {
+        if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK || message == WM_LBUTTONUP) &&
+            s->popupToggleGuard.HandleButtonMouseMessage(hwnd, message)) {
+            return 0;
+        }
         switch (message) {
             case WM_MOUSEMOVE: {
                 TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -4121,7 +4127,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"编辑");
                     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(view),L"视图");
                     RECT r{};GetWindowRect(s->moreCommandsButton,&r);
-                    const UINT command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.right,r.top,hwnd,nullptr);
+                    const UINT command=fasticc::TrackTogglePopupMenuEx(
+                        menu, 0u, r.right, r.top, hwnd, s->moreCommandsButton, s->popupToggleGuard);
                     DestroyMenu(menu);if (command) SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(command,BN_CLICKED),0);return 0;
                 }
                 case kIdClose: SendMessageW(hwnd,WM_CLOSE,0,0);return 0;

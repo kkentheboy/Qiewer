@@ -449,6 +449,21 @@ bool ResolveScaledDimensions(
 
 }  // namespace
 
+bool CanScaleImageToDimensions(
+    unsigned int targetWidth,
+    unsigned int targetHeight,
+    const ImageScaleOptions& options) noexcept {
+    if (targetWidth == 0u || targetHeight == 0u ||
+        targetWidth > options.maximumDimension ||
+        targetHeight > options.maximumDimension) {
+        return false;
+    }
+    const std::uint64_t outputPixels =
+        static_cast<std::uint64_t>(targetWidth) * static_cast<std::uint64_t>(targetHeight);
+    return outputPixels <= static_cast<std::uint64_t>(options.maximumOutputPixels) &&
+        outputPixels <= static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / 4u);
+}
+
 bool CanScaleImage(
     unsigned int width,
     unsigned int height,
@@ -469,6 +484,64 @@ bool CanScaleImage(
         static_cast<std::uint64_t>(source.displayPixels.size()) >= required;
 }
 
+std::shared_ptr<DecodedImage> ScaleImageToDimensions(
+    const DecodedImage& source,
+    unsigned int targetWidth,
+    unsigned int targetHeight,
+    const ImageScaleOptions& options,
+    std::wstring* errorMessage,
+    const std::function<bool()>& shouldCancel) {
+    if (errorMessage) errorMessage->clear();
+    if (Cancelled(shouldCancel)) {
+        if (errorMessage) *errorMessage = L"操作已取消。";
+        return nullptr;
+    }
+    if (source.IsAnimated() || source.width == 0u || source.height == 0u ||
+        !CanScaleImageToDimensions(targetWidth, targetHeight, options)) {
+        if (errorMessage) *errorMessage = L"缩放后的图片超过安全尺寸或内存限制。";
+        return nullptr;
+    }
+    const std::uint64_t required = static_cast<std::uint64_t>(source.width) * source.height * 4u;
+    const bool hasSrgb = static_cast<std::uint64_t>(source.srgbPixels.size()) >= required;
+    const bool hasDisplay = static_cast<std::uint64_t>(source.displayPixels.size()) >= required;
+    if (!hasSrgb && !hasDisplay) {
+        if (errorMessage) *errorMessage = L"缩放后的图片超过安全尺寸或内存限制。";
+        return nullptr;
+    }
+    if (targetWidth == source.width && targetHeight == source.height) {
+        auto copy = std::make_shared<DecodedImage>(source);
+        if (copy->srgbPixels.empty() && hasDisplay) copy->srgbPixels = copy->displayPixels;
+        if (!options.produceDisplayPixels) copy->displayPixels.clear();
+        else if (copy->displayPixels.empty()) copy->displayPixels = copy->srgbPixels;
+        return copy;
+    }
+
+    const auto& sourcePixels = hasSrgb ? source.srgbPixels : source.displayPixels;
+    auto output = std::make_shared<DecodedImage>();
+    output->width = targetWidth;
+    output->height = targetHeight;
+    output->sourceWidth = targetWidth;
+    output->sourceHeight = targetHeight;
+    output->outputWidth = targetWidth;
+    output->outputHeight = targetHeight;
+    output->usedEmbeddedIcc = source.usedEmbeddedIcc;
+    output->ignoredBrokenIcc = source.ignoredBrokenIcc;
+    output->sourceCmyk = source.sourceCmyk;
+    output->fromRawPreview = source.fromRawPreview;
+    output->fromPsdPreview = source.fromPsdPreview;
+
+    if (!ScalePixels(sourcePixels, source.width, source.height, targetWidth, targetHeight,
+            output->srgbPixels, options, shouldCancel)) {
+        if (errorMessage) {
+            *errorMessage = Cancelled(shouldCancel) ? L"操作已取消。" : L"无法缩放图片像素。";
+        }
+        return nullptr;
+    }
+    if (options.produceDisplayPixels) output->displayPixels = output->srgbPixels;
+    else output->displayPixels.clear();
+    return output;
+}
+
 std::shared_ptr<DecodedImage> ScaleImage(
     const DecodedImage& source,
     double scaleFactor,
@@ -487,35 +560,7 @@ std::shared_ptr<DecodedImage> ScaleImage(
         if (errorMessage) *errorMessage = L"缩放后的图片超过安全尺寸或内存限制。";
         return nullptr;
     }
-    if (targetWidth == source.width && targetHeight == source.height) {
-        auto copy = std::make_shared<DecodedImage>(source);
-        if (!options.produceDisplayPixels) copy->displayPixels.clear();
-        return copy;
-    }
-
-    const auto& sourcePixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
-    auto output = std::make_shared<DecodedImage>();
-    output->width = targetWidth;
-    output->height = targetHeight;
-    output->sourceWidth = targetWidth;
-    output->sourceHeight = targetHeight;
-    output->outputWidth = targetWidth;
-    output->outputHeight = targetHeight;
-    output->usedEmbeddedIcc = source.usedEmbeddedIcc;
-    output->ignoredBrokenIcc = source.ignoredBrokenIcc;
-    output->fromRawPreview = source.fromRawPreview;
-    output->fromPsdPreview = source.fromPsdPreview;
-
-    if (!ScalePixels(sourcePixels, source.width, source.height, targetWidth, targetHeight,
-            output->srgbPixels, options, shouldCancel)) {
-        if (errorMessage) {
-            *errorMessage = Cancelled(shouldCancel) ? L"操作已取消。" : L"无法缩放图片像素。";
-        }
-        return nullptr;
-    }
-    if (options.produceDisplayPixels) output->displayPixels = output->srgbPixels;
-    else output->displayPixels.clear();
-    return output;
+    return ScaleImageToDimensions(source, targetWidth, targetHeight, options, errorMessage, shouldCancel);
 }
 
 }  // namespace fasticc

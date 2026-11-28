@@ -111,7 +111,7 @@ assert 'resumeGifAfterMinimize_' in wm_size
 assert 'resumeSequenceAfterMinimize_' in wm_size
 
 # EditWorkspace parameter wheel adjustments are session-local edits, not persisted legacy settings.
-wheel = section(MAIN, 'void StepEditorParameter(HWND control, int direction)', 'void ResetEditorParameter(HWND control)')
+wheel = section(MAIN, 'void BeginEditorParameterScrubSession(', 'void BeginPdfZoomScrub(')
 assert 'SetEditorParameterValue' in wheel
 assert 'Session().Checkpoint' in wheel
 assert 'QueueSettingsSave()' not in wheel

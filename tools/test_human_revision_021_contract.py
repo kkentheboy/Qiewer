@@ -37,7 +37,7 @@ assert 'recipeSave_.TakePostAction(' in MAIN
 assert 'EditCommitPostActionKind::OpenExternalEditor' in MAIN
 assert 'EditCommitPostActionKind::DeleteSource' in MAIN
 assert 'MakePostCommitAction(' in MAIN
-assert 'QueueRecipeSave(\n                notifyUser, overwriteRequested, expectedSourceIdentity, request.postAction)' in MAIN.replace('\r\n', '\n')
+assert 'QueueRecipeSave(\n                notifyUser, overwriteRequested, expectedSourceIdentity, request.postAction, copyOptions)' in MAIN.replace('\r\n', '\n')
 
 # Save completion is token + authority gated before any follow-up can fire.
 normalized = MAIN.replace('\r\n', '\n')

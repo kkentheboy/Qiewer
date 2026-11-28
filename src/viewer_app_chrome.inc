@@ -51,6 +51,7 @@
             }
         }
         contextPopupWindow_ = nullptr;
+        contextPopupOwnerButton_ = nullptr;
         if (popup && GetCapture() == popup) {
             ReleaseCapture();
         }

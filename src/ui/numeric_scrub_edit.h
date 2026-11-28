@@ -1,0 +1,410 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#endif
+
+namespace fasticc::numeric_scrub {
+
+enum class ScrubModifier : unsigned char {
+    Normal = 0,
+    ShiftCoarse = 1,
+    CtrlFine = 2,
+};
+
+struct NumericScrubStepSpec {
+    double minValue = 0.0;
+    double maxValue = 100.0;
+    double defaultValue = 0.0;
+    double normalStep = 1.0;
+    double normalPixelsPerStepDip = 3.0;
+    double shiftStep = 10.0;
+    double shiftPixelsPerStepDip = 12.0;
+    double ctrlStep = 1.0;
+    double ctrlPixelsPerStepDip = 12.0;
+    bool shiftSnapToMultiple = true;
+};
+
+struct NumericScrubAccumulator {
+    double value = 0.0;
+    double pixelRemainder = 0.0;
+    ScrubModifier lastModifier = ScrubModifier::Normal;
+
+    void Reset(double initialValue) noexcept {
+        value = std::isfinite(initialValue) ? initialValue : 0.0;
+        pixelRemainder = 0.0;
+        lastModifier = ScrubModifier::Normal;
+    }
+
+    bool Advance(
+        int deltaPx,
+        double dpiScale,
+        ScrubModifier modifier,
+        const NumericScrubStepSpec& spec,
+        double* outValue = nullptr) noexcept {
+        if (modifier != lastModifier) {
+            pixelRemainder = 0.0;
+            lastModifier = modifier;
+        }
+        const double low = std::min(spec.minValue, spec.maxValue);
+        const double high = std::max(spec.minValue, spec.maxValue);
+        value = std::clamp(value, low, high);
+
+        double step = spec.normalStep;
+        double pxPerStepDip = spec.normalPixelsPerStepDip;
+        if (modifier == ScrubModifier::CtrlFine) {
+            step = spec.ctrlStep;
+            pxPerStepDip = spec.ctrlPixelsPerStepDip;
+        } else if (modifier == ScrubModifier::ShiftCoarse) {
+            step = spec.shiftStep;
+            pxPerStepDip = spec.shiftPixelsPerStepDip;
+        }
+        if (!(step > 0.0) || !std::isfinite(step)) {
+            if (outValue) *outValue = value;
+            return false;
+        }
+
+        const double scale = std::max(1.0, std::isfinite(dpiScale) ? dpiScale : 1.0);
+        const double pxPerStep = std::max(1.0, pxPerStepDip * scale);
+        const double initial = value;
+        pixelRemainder += static_cast<double>(deltaPx);
+
+        while (std::fabs(pixelRemainder) >= pxPerStep) {
+            const int dir = pixelRemainder > 0.0 ? 1 : -1;
+            pixelRemainder -= static_cast<double>(dir) * pxPerStep;
+
+            double next = value;
+            if (modifier == ScrubModifier::ShiftCoarse && spec.shiftSnapToMultiple) {
+                const double eps = step * 1e-4;
+                if (dir > 0) {
+                    next = std::floor((value + eps) / step + 1.0) * step;
+                } else {
+                    next = std::ceil((value - eps) / step - 1.0) * step;
+                }
+            } else {
+                next = value + static_cast<double>(dir) * step;
+            }
+
+            if (std::fabs(next) < 1e-7) next = 0.0;
+            const double clamped = std::clamp(next, low, high);
+            if (clamped == value && ((dir > 0 && value >= high) || (dir < 0 && value <= low))) {
+                pixelRemainder = 0.0;
+                break;
+            }
+            value = clamped;
+        }
+
+        if (std::fabs(value) < 1e-7) value = 0.0;
+        if (outValue) *outValue = value;
+        return std::fabs(value - initial) > 1e-9;
+    }
+};
+
+#ifdef _WIN32
+
+inline constexpr UINT_PTR kNumericScrubEditSubclassId = 0x4E534352u; // 'NSCR'
+
+struct NumericScrubCallbacks {
+    std::function<bool()> canInteract;
+    std::function<NumericScrubStepSpec()> getSpec;
+    std::function<double()> getValue;
+    std::function<void()> onBeginScrub;
+    std::function<void(double value, ScrubModifier modifier)> onScrubValue;
+    std::function<void(bool commit, bool changed, double startValue)> onEndScrub;
+    std::function<void()> onReset;
+    std::function<void(HWND)> onEnterInsertEdit;
+    HWND unfocusTarget = nullptr;
+    bool forwardWheelToParent = true;
+};
+
+namespace detail {
+
+struct NumericScrubEditState {
+    NumericScrubCallbacks callbacks{};
+    NumericScrubAccumulator accumulator{};
+    bool pointerDown = false;
+    bool dragging = false;
+    bool scrubChanged = false;
+    bool suppressNextUp = false;
+    bool editDirtySinceClick = false;
+    POINT pressPt{};
+    POINT enteredEditPt{};
+    int lastX = 0;
+    double startValue = 0.0;
+    ULONGLONG enteredEditAt = 0u;
+};
+
+inline bool CanInteract(HWND hwnd, const NumericScrubEditState& state) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowEnabled(hwnd)) return false;
+    if (state.callbacks.canInteract) return state.callbacks.canInteract();
+    return true;
+}
+
+inline void FinishDrag(HWND hwnd, NumericScrubEditState& state, bool commit, bool releaseCapture) {
+    const bool wasDragging = state.dragging;
+    const bool changed = state.scrubChanged;
+    const double startValue = state.startValue;
+    state.pointerDown = false;
+    state.dragging = false;
+    state.scrubChanged = false;
+    if (releaseCapture && GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+    if (wasDragging && state.callbacks.onEndScrub) {
+        state.callbacks.onEndScrub(commit, changed, startValue);
+    }
+    SetCursor(LoadCursor(nullptr, GetFocus() == hwnd ? IDC_IBEAM : IDC_ARROW));
+}
+
+inline void PlaceInsertCaretAtPoint(HWND hwnd, POINT pt) {
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    const int textLen = GetWindowTextLengthW(hwnd);
+    int charIndex = 0;
+    if (pt.x >= client.right) {
+        charIndex = textLen;
+    } else if (pt.x <= client.left) {
+        charIndex = 0;
+    } else {
+        const LONG cx = std::clamp<LONG>(pt.x, client.left, std::max<LONG>(client.left, client.right - 1));
+        const LONG cy = std::clamp<LONG>(pt.y, client.top, std::max<LONG>(client.top, client.bottom - 1));
+        const LRESULT pos = SendMessageW(hwnd, EM_CHARFROMPOS, 0, MAKELPARAM(cx, cy));
+        charIndex = static_cast<int>(LOWORD(pos));
+    }
+    charIndex = std::clamp(charIndex, 0, textLen);
+    SendMessageW(hwnd, EM_SETSEL, static_cast<WPARAM>(charIndex), static_cast<LPARAM>(charIndex));
+}
+
+inline LRESULT CALLBACK NumericScrubEditSubclassProc(
+    HWND hwnd,
+    UINT message,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR subclassId,
+    DWORD_PTR data) {
+    auto* state = reinterpret_cast<NumericScrubEditState*>(data);
+    if (!state) return DefSubclassProc(hwnd, message, wParam, lParam);
+
+    switch (message) {
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT && CanInteract(hwnd, *state) &&
+                (GetFocus() != hwnd || state->dragging)) {
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_MOUSEWHEEL: {
+            if (state->callbacks.forwardWheelToParent) {
+                HWND parent = GetParent(hwnd);
+                if (parent && IsWindow(parent)) {
+                    return SendMessageW(parent, message, wParam, lParam);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            state->suppressNextUp = false;
+            if (!CanInteract(hwnd, *state)) {
+                return 0;
+            }
+            if (GetFocus() == hwnd) {
+                const ULONGLONG now = GetTickCount64();
+                if (state->enteredEditAt == 0u ||
+                    (now - state->enteredEditAt) > static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u) {
+                    state->enteredEditAt = 0u;
+                }
+                break;
+            }
+            state->pointerDown = true;
+            state->dragging = false;
+            state->scrubChanged = false;
+            state->pressPt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            state->lastX = state->pressPt.x;
+            SetCapture(hwnd);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!state->pointerDown) break;
+            if (!CanInteract(hwnd, *state)) {
+                FinishDrag(hwnd, *state, false, true);
+                return 0;
+            }
+            const int curX = GET_X_LPARAM(lParam);
+            const UINT dpi = GetDpiForWindow(hwnd);
+            const double dpiScale = static_cast<double>(dpi > 0u ? dpi : 96u) / 96.0;
+            const int deadzone = std::max(3, static_cast<int>(std::lround(4.0 * dpiScale)));
+            if (!state->dragging) {
+                if (std::abs(curX - state->pressPt.x) < deadzone) return 0;
+                state->dragging = true;
+                state->scrubChanged = false;
+                state->startValue = state->callbacks.getValue ? state->callbacks.getValue() : 0.0;
+                state->accumulator.Reset(state->startValue);
+                state->lastX = state->pressPt.x + (curX > state->pressPt.x ? deadzone : -deadzone);
+                if (state->callbacks.onBeginScrub) state->callbacks.onBeginScrub();
+                SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            }
+            const int dx = curX - state->lastX;
+            state->lastX = curX;
+            if (dx == 0) return 0;
+            const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const ScrubModifier mod = ctrlDown ? ScrubModifier::CtrlFine
+                : (shiftDown ? ScrubModifier::ShiftCoarse : ScrubModifier::Normal);
+            const NumericScrubStepSpec spec = state->callbacks.getSpec
+                ? state->callbacks.getSpec() : NumericScrubStepSpec{};
+            double nextValue = state->accumulator.value;
+            if (state->accumulator.Advance(dx, dpiScale, mod, spec, &nextValue)) {
+                state->scrubChanged = true;
+                if (state->callbacks.onScrubValue) state->callbacks.onScrubValue(nextValue, mod);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (state->suppressNextUp) {
+                state->suppressNextUp = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            if (!state->pointerDown) break;
+            if (state->dragging) {
+                FinishDrag(hwnd, *state, true, true);
+                return 0;
+            }
+            state->pointerDown = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (!CanInteract(hwnd, *state)) return 0;
+            SetFocus(hwnd);
+            state->enteredEditAt = GetTickCount64();
+            state->enteredEditPt = state->pressPt;
+            state->editDirtySinceClick = false;
+            PlaceInsertCaretAtPoint(hwnd, state->pressPt);
+            if (state->callbacks.onEnterInsertEdit) state->callbacks.onEnterInsertEdit(hwnd);
+            SetCursor(LoadCursor(nullptr, IDC_IBEAM));
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            if (!CanInteract(hwnd, *state)) return 0;
+            const bool unfocused = GetFocus() != hwnd;
+            const ULONGLONG now = GetTickCount64();
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            const int tolX = GetSystemMetrics(SM_CXDOUBLECLK) + 4;
+            const int tolY = GetSystemMetrics(SM_CYDOUBLECLK) + 4;
+            const bool withinGrace = !unfocused && state->enteredEditAt != 0u &&
+                !state->editDirtySinceClick &&
+                (now - state->enteredEditAt) <= static_cast<ULONGLONG>(GetDoubleClickTime()) + 60u &&
+                std::abs(x - state->enteredEditPt.x) <= tolX &&
+                std::abs(y - state->enteredEditPt.y) <= tolY;
+            if (unfocused || withinGrace) {
+                state->pointerDown = false;
+                state->dragging = false;
+                state->scrubChanged = false;
+                state->enteredEditAt = 0u;
+                state->editDirtySinceClick = false;
+                state->suppressNextUp = true;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (state->callbacks.onReset) state->callbacks.onReset();
+                if (GetFocus() == hwnd) {
+                    HWND target = (state->callbacks.unfocusTarget && IsWindow(state->callbacks.unfocusTarget))
+                        ? state->callbacks.unfocusTarget : GetParent(hwnd);
+                    if (target && IsWindow(target)) SetFocus(target);
+                }
+                return 0;
+            }
+            state->enteredEditAt = 0u;
+            break;
+        }
+        case WM_CAPTURECHANGED: {
+            if (state->pointerDown || state->dragging) {
+                FinishDrag(hwnd, *state, false, false);
+            }
+            break;
+        }
+        case WM_KEYDOWN: {
+            if (wParam == VK_ESCAPE && (state->pointerDown || state->dragging)) {
+                FinishDrag(hwnd, *state, false, true);
+                return 0;
+            }
+            if (wParam == VK_BACK || wParam == VK_DELETE) {
+                state->editDirtySinceClick = true;
+                state->enteredEditAt = 0u;
+            }
+            break;
+        }
+        case WM_CHAR:
+        case WM_PASTE:
+        case WM_CUT: {
+            state->editDirtySinceClick = true;
+            state->enteredEditAt = 0u;
+            break;
+        }
+        case WM_KILLFOCUS: {
+            state->enteredEditAt = 0u;
+            state->editDirtySinceClick = false;
+            break;
+        }
+        case WM_NCDESTROY: {
+            RemoveWindowSubclass(hwnd, NumericScrubEditSubclassProc, subclassId);
+            delete state;
+            return DefSubclassProc(hwnd, message, wParam, lParam);
+        }
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+}  // namespace detail
+
+inline bool AttachNumericScrubEdit(HWND hwnd, NumericScrubCallbacks callbacks) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD_PTR existing = 0;
+    if (GetWindowSubclass(hwnd, detail::NumericScrubEditSubclassProc, kNumericScrubEditSubclassId, &existing) && existing) {
+        auto* state = reinterpret_cast<detail::NumericScrubEditState*>(existing);
+        state->callbacks = std::move(callbacks);
+        return true;
+    }
+    auto* state = new detail::NumericScrubEditState();
+    state->callbacks = std::move(callbacks);
+    if (!SetWindowSubclass(hwnd, detail::NumericScrubEditSubclassProc,
+            kNumericScrubEditSubclassId, reinterpret_cast<DWORD_PTR>(state))) {
+        delete state;
+        return false;
+    }
+    return true;
+}
+
+inline bool IsNumericScrubDragging(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass(hwnd, detail::NumericScrubEditSubclassProc, kNumericScrubEditSubclassId, &data) || !data) {
+        return false;
+    }
+    const auto* state = reinterpret_cast<const detail::NumericScrubEditState*>(data);
+    return state->dragging;
+}
+
+inline bool CancelActiveNumericScrub(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass(hwnd, detail::NumericScrubEditSubclassProc, kNumericScrubEditSubclassId, &data) || !data) {
+        return false;
+    }
+    auto* state = reinterpret_cast<detail::NumericScrubEditState*>(data);
+    if (!state->pointerDown && !state->dragging) return false;
+    detail::FinishDrag(hwnd, *state, false, true);
+    return true;
+}
+
+#endif  // _WIN32
+
+}  // namespace fasticc::numeric_scrub

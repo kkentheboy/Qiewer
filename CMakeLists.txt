@@ -351,6 +351,9 @@ if(WIN32)
         src/context_popup_layout.cpp
         src/toolbar_layout.cpp
         src/ui/editor_inspector_paint.cpp
+        src/ui/hsl_color_picker_popup.cpp
+        src/ui/model_optimize_panel.cpp
+        src/ui/save_copy_dialog.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
         src/input_route_policy.cpp
@@ -1091,6 +1094,7 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/png_perceptual.cpp
     src/performance_metrics.cpp
     src/thumbnail_handler_state.cpp
+    src/ui/hsl_color_picker_popup.cpp
 )
 target_compile_features(QiewerCoreTests PRIVATE cxx_std_17)
 target_include_directories(QiewerCoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1121,6 +1125,7 @@ if(WIN32)
         ENVIRONMENT
             "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
     add_dependencies(QiewerCoreTests QiewerStageRestoreSdkRuntime QiewerRestoreWorker)
+    target_link_libraries(QiewerCoreTests PRIVATE dwmapi)
 endif()
 
 add_executable(QiewerPathUtilsTests
@@ -2125,6 +2130,7 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerModelWorkerTests
     QiewerModelWorkerHostCrashTests
     QiewerModelWorkerSoakTests
+    QiewerModelOptimizeTests
     QiewerPsdQuickEditTests
     QiewerPsdBackendBoundaryTests
     QiewerAiElementEditTests

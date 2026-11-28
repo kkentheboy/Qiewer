@@ -1,0 +1,1158 @@
+#include "mesh_cleanup_internal.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstddef>
+#include <map>
+#include <numeric>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
+
+using namespace DirectX;
+
+namespace qiewer::preview::optimize::detail {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+
+inline XMFLOAT3 Sub3(const XMFLOAT3& a, const XMFLOAT3& b) noexcept {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+inline XMFLOAT3 Add3(const XMFLOAT3& a, const XMFLOAT3& b) noexcept {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+inline XMFLOAT3 Mul3(const XMFLOAT3& a, float s) noexcept {
+    return {a.x * s, a.y * s, a.z * s};
+}
+inline XMFLOAT3 Cross3(const XMFLOAT3& a, const XMFLOAT3& b) noexcept {
+    return {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    };
+}
+inline float Dot3(const XMFLOAT3& a, const XMFLOAT3& b) noexcept {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+inline float LenSq3(const XMFLOAT3& a) noexcept {
+    return Dot3(a, a);
+}
+inline float Len3(const XMFLOAT3& a) noexcept {
+    return std::sqrt(LenSq3(a));
+}
+inline XMFLOAT3 Normalize3(const XMFLOAT3& a) noexcept {
+    const float len = Len3(a);
+    if (len < 1.0e-12f) return {0.0f, 1.0f, 0.0f};
+    const float inv = 1.0f / len;
+    return {a.x * inv, a.y * inv, a.z * inv};
+}
+
+inline std::uint64_t PackUndirectedEdge(std::uint32_t a, std::uint32_t b) noexcept {
+    const std::uint32_t lo = a < b ? a : b;
+    const std::uint32_t hi = a < b ? b : a;
+    return (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
+}
+
+inline std::uint64_t PackDirectedEdge(std::uint32_t a, std::uint32_t b) noexcept {
+    return (static_cast<std::uint64_t>(a) << 32u) | static_cast<std::uint64_t>(b);
+}
+
+struct SpatialKey final {
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    std::int64_t z = 0;
+    std::int64_t u = 0;
+    std::int64_t v = 0;
+    bool operator==(const SpatialKey& o) const noexcept {
+        return x == o.x && y == o.y && z == o.z && u == o.u && v == o.v;
+    }
+};
+
+struct SpatialKeyHash final {
+    std::size_t operator()(const SpatialKey& k) const noexcept {
+        std::uint64_t h = 14695981039346656037ull;
+        auto mix = [&](std::int64_t val) {
+            h ^= static_cast<std::uint64_t>(val);
+            h *= 1099511628211ull;
+        };
+        mix(k.x);
+        mix(k.y);
+        mix(k.z);
+        mix(k.u);
+        mix(k.v);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+struct TriKey final {
+    std::uint32_t a = 0u;
+    std::uint32_t b = 0u;
+    std::uint32_t c = 0u;
+    bool operator==(const TriKey& o) const noexcept {
+        return a == o.a && b == o.b && c == o.c;
+    }
+};
+
+struct TriKeyHash final {
+    std::size_t operator()(const TriKey& k) const noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(k.a) * 73856093ull ^
+                          static_cast<std::uint64_t>(k.b) * 19349663ull ^
+                          static_cast<std::uint64_t>(k.c) * 83492791ull;
+        return static_cast<std::size_t>(h);
+    }
+};
+
+float GetAxis(const XMFLOAT3& p, OptimizeSymmetryAxis axis) noexcept {
+    switch (axis) {
+    case OptimizeSymmetryAxis::X: return p.x;
+    case OptimizeSymmetryAxis::Y: return p.y;
+    case OptimizeSymmetryAxis::Z: return p.z;
+    default: return 0.0f;
+    }
+}
+
+void SetAxis(XMFLOAT3& p, OptimizeSymmetryAxis axis, float val) noexcept {
+    switch (axis) {
+    case OptimizeSymmetryAxis::X: p.x = val; break;
+    case OptimizeSymmetryAxis::Y: p.y = val; break;
+    case OptimizeSymmetryAxis::Z: p.z = val; break;
+    default: break;
+    }
+}
+
+void CompactUnusedVertices(WorkingMesh& mesh) {
+    const std::size_t vCount = mesh.positions.size();
+    std::vector<std::uint32_t> remap(vCount, UINT32_MAX);
+    std::vector<XMFLOAT3> newPos;
+    std::vector<XMFLOAT3> newNorm;
+    std::vector<XMFLOAT2> newUv;
+    std::vector<std::uint8_t> newLock;
+    newPos.reserve(vCount);
+    newNorm.reserve(vCount);
+    if (!mesh.uvs.empty()) newUv.reserve(vCount);
+    if (!mesh.vertexLocks.empty()) newLock.reserve(vCount);
+
+    for (std::uint32_t& idx : mesh.indices) {
+        if (idx >= vCount) continue;
+        if (remap[idx] == UINT32_MAX) {
+            const std::uint32_t next = static_cast<std::uint32_t>(newPos.size());
+            remap[idx] = next;
+            newPos.push_back(mesh.positions[idx]);
+            newNorm.push_back(idx < mesh.normals.size() ? mesh.normals[idx] : XMFLOAT3{0.0f, 1.0f, 0.0f});
+            if (!mesh.uvs.empty()) {
+                newUv.push_back(idx < mesh.uvs.size() ? mesh.uvs[idx] : XMFLOAT2{0.0f, 0.0f});
+            }
+            if (!mesh.vertexLocks.empty()) {
+                newLock.push_back(idx < mesh.vertexLocks.size() ? mesh.vertexLocks[idx] : 0u);
+            }
+        }
+        idx = remap[idx];
+    }
+
+    mesh.positions = std::move(newPos);
+    mesh.normals = std::move(newNorm);
+    if (!mesh.uvs.empty()) mesh.uvs = std::move(newUv);
+    if (!mesh.vertexLocks.empty()) mesh.vertexLocks = std::move(newLock);
+}
+
+void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint64_t& outWelded) {
+    if (mesh.positions.empty()) return;
+    const float invEps = eps > 1.0e-10f ? (1.0f / eps) : 1.0e5f;
+    const std::size_t oldCount = mesh.positions.size();
+
+    std::unordered_map<SpatialKey, std::uint32_t, SpatialKeyHash> table;
+    table.reserve(oldCount);
+    std::vector<std::uint32_t> remap(oldCount, 0u);
+    std::vector<XMFLOAT3> newPos;
+    std::vector<XMFLOAT3> newNorm;
+    std::vector<XMFLOAT2> newUv;
+    std::vector<std::uint8_t> newLock;
+    newPos.reserve(oldCount);
+    newNorm.reserve(oldCount);
+    if (!mesh.uvs.empty()) newUv.reserve(oldCount);
+    if (!mesh.vertexLocks.empty()) newLock.reserve(oldCount);
+
+    for (std::size_t i = 0; i < oldCount; ++i) {
+        const XMFLOAT3& p = mesh.positions[i];
+        SpatialKey key{};
+        key.x = static_cast<std::int64_t>(std::llround(static_cast<double>(p.x) * invEps));
+        key.y = static_cast<std::int64_t>(std::llround(static_cast<double>(p.y) * invEps));
+        key.z = static_cast<std::int64_t>(std::llround(static_cast<double>(p.z) * invEps));
+        if (keepUvSeams && i < mesh.uvs.size()) {
+            key.u = static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].x) * 10000.0));
+            key.v = static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].y) * 10000.0));
+        }
+        auto [it, inserted] = table.emplace(key, static_cast<std::uint32_t>(newPos.size()));
+        if (inserted) {
+            newPos.push_back(p);
+            newNorm.push_back(i < mesh.normals.size() ? mesh.normals[i] : XMFLOAT3{0.0f, 1.0f, 0.0f});
+            if (!mesh.uvs.empty()) newUv.push_back(i < mesh.uvs.size() ? mesh.uvs[i] : XMFLOAT2{0.0f, 0.0f});
+            if (!mesh.vertexLocks.empty()) newLock.push_back(i < mesh.vertexLocks.size() ? mesh.vertexLocks[i] : 0u);
+        } else if (!mesh.vertexLocks.empty() && i < mesh.vertexLocks.size()) {
+            newLock[it->second] = static_cast<std::uint8_t>(newLock[it->second] | mesh.vertexLocks[i]);
+        }
+        remap[i] = it->second;
+    }
+
+    for (std::uint32_t& idx : mesh.indices) {
+        if (idx < oldCount) idx = remap[idx];
+    }
+
+    outWelded += (oldCount >= newPos.size()) ? static_cast<std::uint64_t>(oldCount - newPos.size()) : 0u;
+    mesh.positions = std::move(newPos);
+    mesh.normals = std::move(newNorm);
+    if (!mesh.uvs.empty()) mesh.uvs = std::move(newUv);
+    if (!mesh.vertexLocks.empty()) mesh.vertexLocks = std::move(newLock);
+}
+
+void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, float areaEpsSq, std::uint64_t& outRemoved) {
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    std::vector<std::uint32_t> newIndices;
+    std::vector<std::uint32_t> newMats;
+    newIndices.reserve(mesh.indices.size());
+    newMats.reserve(triCount);
+
+    std::unordered_set<TriKey, TriKeyHash> seen;
+    seen.reserve(triCount);
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u];
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u];
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u];
+        if (i0 == i1 || i1 == i2 || i2 == i0 ||
+            i0 >= mesh.positions.size() || i1 >= mesh.positions.size() || i2 >= mesh.positions.size()) {
+            ++outRemoved;
+            continue;
+        }
+        const XMFLOAT3 e1 = Sub3(mesh.positions[i1], mesh.positions[i0]);
+        const XMFLOAT3 e2 = Sub3(mesh.positions[i2], mesh.positions[i0]);
+        const float doubleAreaSq = LenSq3(Cross3(e1, e2));
+        if (!std::isfinite(doubleAreaSq) || doubleAreaSq < areaEpsSq) {
+            ++outRemoved;
+            continue;
+        }
+        std::uint32_t s[3] = {i0, i1, i2};
+        std::sort(s, s + 3);
+        TriKey key{s[0], s[1], s[2]};
+        if (!seen.insert(key).second) {
+            ++outRemoved;
+            continue;
+        }
+        newIndices.push_back(i0);
+        newIndices.push_back(i1);
+        newIndices.push_back(i2);
+        newMats.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+    }
+
+    mesh.indices = std::move(newIndices);
+    mesh.triMaterials = std::move(newMats);
+    CompactUnusedVertices(mesh);
+}
+
+void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::uint64_t& outRemovedTris) {
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (triCount < 16u) return;
+
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> edgeTris;
+    edgeTris.reserve(triCount * 2u);
+    std::vector<double> triArea(triCount, 0.0);
+    double totalArea = 0.0;
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u];
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u];
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u];
+        const double area = 0.5 * static_cast<double>(Len3(Cross3(
+            Sub3(mesh.positions[i1], mesh.positions[i0]),
+            Sub3(mesh.positions[i2], mesh.positions[i0]))));
+        triArea[t] = area;
+        totalArea += area;
+        edgeTris[PackUndirectedEdge(i0, i1)].push_back(static_cast<std::uint32_t>(t));
+        edgeTris[PackUndirectedEdge(i1, i2)].push_back(static_cast<std::uint32_t>(t));
+        edgeTris[PackUndirectedEdge(i2, i0)].push_back(static_cast<std::uint32_t>(t));
+    }
+    if (totalArea <= 1.0e-12) return;
+
+    std::vector<std::int32_t> compId(triCount, -1);
+    std::vector<double> compArea;
+    std::vector<std::uint32_t> compTriCount;
+    std::vector<std::uint32_t> stack;
+    stack.reserve(1024u);
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        if (compId[t] >= 0) continue;
+        const std::int32_t cid = static_cast<std::int32_t>(compArea.size());
+        double areaSum = 0.0;
+        std::uint32_t count = 0u;
+        compId[t] = cid;
+        stack.push_back(static_cast<std::uint32_t>(t));
+        while (!stack.empty()) {
+            const std::uint32_t cur = stack.back();
+            stack.pop_back();
+            areaSum += triArea[cur];
+            ++count;
+            const std::uint32_t v[3] = {
+                mesh.indices[cur * 3u + 0u],
+                mesh.indices[cur * 3u + 1u],
+                mesh.indices[cur * 3u + 2u],
+            };
+            for (int e = 0; e < 3; ++e) {
+                const auto it = edgeTris.find(PackUndirectedEdge(v[e], v[(e + 1) % 3]));
+                if (it == edgeTris.end()) continue;
+                for (std::uint32_t nb : it->second) {
+                    if (compId[nb] < 0) {
+                        compId[nb] = cid;
+                        stack.push_back(nb);
+                    }
+                }
+            }
+        }
+        compArea.push_back(areaSum);
+        compTriCount.push_back(count);
+    }
+
+    if (compArea.size() <= 1u) return;
+
+    const std::int32_t largest = static_cast<std::int32_t>(
+        std::max_element(compArea.begin(), compArea.end()) - compArea.begin());
+    std::vector<std::uint32_t> newIndices;
+    std::vector<std::uint32_t> newMats;
+    newIndices.reserve(mesh.indices.size());
+    newMats.reserve(triCount);
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::int32_t cid = compId[t];
+        const bool keep = (cid == largest) ||
+                          (compArea[static_cast<std::size_t>(cid)] >= totalArea * static_cast<double>(minAreaRatio));
+        if (keep) {
+            newIndices.push_back(mesh.indices[t * 3u + 0u]);
+            newIndices.push_back(mesh.indices[t * 3u + 1u]);
+            newIndices.push_back(mesh.indices[t * 3u + 2u]);
+            newMats.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+        } else {
+            ++outRemovedTris;
+        }
+    }
+
+    if (outRemovedTris > 0u) {
+        mesh.indices = std::move(newIndices);
+        mesh.triMaterials = std::move(newMats);
+        CompactUnusedVertices(mesh);
+    }
+}
+
+void UnifyWindingPass(WorkingMesh& mesh) {
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (triCount == 0u) return;
+
+    struct EdgeUse final {
+        std::uint32_t tri = 0u;
+        std::uint32_t from = 0u;
+        std::uint32_t to = 0u;
+    };
+
+    std::unordered_map<std::uint64_t, std::vector<EdgeUse>> edgeMap;
+    edgeMap.reserve(triCount * 2u);
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t v[3] = {
+            mesh.indices[t * 3u + 0u],
+            mesh.indices[t * 3u + 1u],
+            mesh.indices[t * 3u + 2u],
+        };
+        for (int e = 0; e < 3; ++e) {
+            edgeMap[PackUndirectedEdge(v[e], v[(e + 1) % 3])].push_back(
+                {static_cast<std::uint32_t>(t), v[e], v[(e + 1) % 3]});
+        }
+    }
+
+    std::vector<std::uint8_t> visited(triCount, 0u);
+    std::vector<std::uint32_t> compTris;
+    std::queue<std::uint32_t> q;
+
+    for (std::size_t seed = 0; seed < triCount; ++seed) {
+        if (visited[seed]) continue;
+        compTris.clear();
+        visited[seed] = 1u;
+        q.push(static_cast<std::uint32_t>(seed));
+
+        bool closedComponent = true;
+        while (!q.empty()) {
+            const std::uint32_t cur = q.front();
+            q.pop();
+            compTris.push_back(cur);
+            const std::uint32_t v[3] = {
+                mesh.indices[cur * 3u + 0u],
+                mesh.indices[cur * 3u + 1u],
+                mesh.indices[cur * 3u + 2u],
+            };
+            for (int e = 0; e < 3; ++e) {
+                const auto it = edgeMap.find(PackUndirectedEdge(v[e], v[(e + 1) % 3]));
+                if (it == edgeMap.end()) continue;
+                if (it->second.size() != 2u) {
+                    closedComponent = false;
+                    continue;
+                }
+                for (const EdgeUse& use : it->second) {
+                    if (use.tri == cur || visited[use.tri]) continue;
+                    // Consistent orientation across a manifold edge requires opposite directed half-edges.
+                    const std::uint32_t nv[3] = {
+                        mesh.indices[use.tri * 3u + 0u],
+                        mesh.indices[use.tri * 3u + 1u],
+                        mesh.indices[use.tri * 3u + 2u],
+                    };
+                    bool sameDir = false;
+                    for (int ne = 0; ne < 3; ++ne) {
+                        if (nv[ne] == v[e] && nv[(ne + 1) % 3] == v[(e + 1) % 3]) {
+                            sameDir = true;
+                            break;
+                        }
+                    }
+                    if (sameDir) {
+                        std::swap(mesh.indices[use.tri * 3u + 1u], mesh.indices[use.tri * 3u + 2u]);
+                    }
+                    visited[use.tri] = 1u;
+                    q.push(use.tri);
+                }
+            }
+        }
+
+        // For closed manifold shells, verify signed volume > 0 so normals point outward.
+        if (closedComponent && compTris.size() >= 4u) {
+            double signedVol6 = 0.0;
+            for (std::uint32_t t : compTris) {
+                const XMFLOAT3& p0 = mesh.positions[mesh.indices[t * 3u + 0u]];
+                const XMFLOAT3& p1 = mesh.positions[mesh.indices[t * 3u + 1u]];
+                const XMFLOAT3& p2 = mesh.positions[mesh.indices[t * 3u + 2u]];
+                signedVol6 += static_cast<double>(Dot3(p0, Cross3(p1, p2)));
+            }
+            if (signedVol6 < -1.0e-9) {
+                for (std::uint32_t t : compTris) {
+                    std::swap(mesh.indices[t * 3u + 1u], mesh.indices[t * 3u + 2u]);
+                }
+            }
+        }
+    }
+}
+
+void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t maxSides, std::uint64_t& outFilledTris) {
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (triCount == 0u) return;
+
+    struct HalfEdgeInfo final {
+        std::uint32_t count = 0u;
+        std::uint32_t from = 0u;
+        std::uint32_t to = 0u;
+        std::uint32_t mat = 0u;
+    };
+
+    std::unordered_map<std::uint64_t, HalfEdgeInfo> edgeCounts;
+    edgeCounts.reserve(triCount * 2u);
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t v[3] = {
+            mesh.indices[t * 3u + 0u],
+            mesh.indices[t * 3u + 1u],
+            mesh.indices[t * 3u + 2u],
+        };
+        const std::uint32_t mat = t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u;
+        for (int e = 0; e < 3; ++e) {
+            auto& info = edgeCounts[PackUndirectedEdge(v[e], v[(e + 1) % 3])];
+            ++info.count;
+            info.from = v[e];
+            info.to = v[(e + 1) % 3];
+            info.mat = mat;
+        }
+    }
+
+    // Boundary half-edge for hole filling goes opposite to existing triangle winding: to -> from.
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> nextBoundary;
+    for (const auto& kv : edgeCounts) {
+        if (kv.second.count != 1u) continue;
+        // Skip ambiguous non-manifold boundary junctions (multiple outgoing boundary edges)
+        if (nextBoundary.find(kv.second.to) != nextBoundary.end()) {
+            nextBoundary[kv.second.to] = {UINT32_MAX, 0u};
+        } else {
+            nextBoundary[kv.second.to] = {kv.second.from, kv.second.mat};
+        }
+    }
+
+    std::unordered_set<std::uint32_t> visitedVerts;
+    for (const auto& kv : nextBoundary) {
+        const std::uint32_t start = kv.first;
+        if (visitedVerts.count(start) || kv.second.first == UINT32_MAX) continue;
+
+        std::vector<std::uint32_t> loop;
+        std::uint32_t mat = kv.second.second;
+        std::uint32_t cur = start;
+        float perimeter = 0.0f;
+        bool closed = false;
+        while (loop.size() <= maxSides) {
+            if (!visitedVerts.insert(cur).second) {
+                closed = (cur == start && loop.size() >= 3u);
+                break;
+            }
+            loop.push_back(cur);
+            const auto it = nextBoundary.find(cur);
+            if (it == nextBoundary.end() || it->second.first == UINT32_MAX) break;
+            const std::uint32_t nxt = it->second.first;
+            perimeter += Len3(Sub3(mesh.positions[nxt], mesh.positions[cur]));
+            cur = nxt;
+            if (cur == start && loop.size() >= 3u) {
+                closed = true;
+                break;
+            }
+        }
+        if (!closed || loop.size() < 3u || loop.size() > maxSides || perimeter > maxPerimeter) continue;
+
+        // Minimum-angle greedy ear clipping to fill the hole loop cleanly
+        while (loop.size() > 3u) {
+            std::size_t bestIdx = 0u;
+            float bestScore = -FLT_MAX;
+            const std::size_t n = loop.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                const XMFLOAT3& prev = mesh.positions[loop[(i + n - 1u) % n]];
+                const XMFLOAT3& curr = mesh.positions[loop[i]];
+                const XMFLOAT3& next = mesh.positions[loop[(i + 1u) % n]];
+                const XMFLOAT3 a = Normalize3(Sub3(prev, curr));
+                const XMFLOAT3 b = Normalize3(Sub3(next, curr));
+                const float cosAngle = Dot3(a, b);
+                if (cosAngle > bestScore) {
+                    bestScore = cosAngle;
+                    bestIdx = i;
+                }
+            }
+            const std::uint32_t i0 = loop[(bestIdx + n - 1u) % n];
+            const std::uint32_t i1 = loop[bestIdx];
+            const std::uint32_t i2 = loop[(bestIdx + 1u) % n];
+            mesh.indices.push_back(i0);
+            mesh.indices.push_back(i1);
+            mesh.indices.push_back(i2);
+            mesh.triMaterials.push_back(mat);
+            ++outFilledTris;
+            loop.erase(loop.begin() + static_cast<std::ptrdiff_t>(bestIdx));
+        }
+        if (loop.size() == 3u) {
+            mesh.indices.push_back(loop[0]);
+            mesh.indices.push_back(loop[1]);
+            mesh.indices.push_back(loop[2]);
+            mesh.triMaterials.push_back(mat);
+            ++outFilledTris;
+        }
+    }
+}
+
+void TaubinSmoothPass(WorkingMesh& mesh, std::uint32_t iterations, bool preserveBorders) {
+    if (iterations == 0u || mesh.positions.empty() || mesh.indices.size() < 3u) return;
+    const std::size_t vCount = mesh.positions.size();
+    const std::size_t triCount = mesh.indices.size() / 3u;
+
+    std::vector<std::vector<std::uint32_t>> adj(vCount);
+    std::unordered_map<std::uint64_t, std::uint32_t> edgeCount;
+    edgeCount.reserve(triCount * 2u);
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t v[3] = {
+            mesh.indices[t * 3u + 0u],
+            mesh.indices[t * 3u + 1u],
+            mesh.indices[t * 3u + 2u],
+        };
+        for (int e = 0; e < 3; ++e) {
+            const std::uint32_t a = v[e];
+            const std::uint32_t b = v[(e + 1) % 3];
+            adj[a].push_back(b);
+            adj[b].push_back(a);
+            ++edgeCount[PackUndirectedEdge(a, b)];
+        }
+    }
+    for (auto& nb : adj) {
+        std::sort(nb.begin(), nb.end());
+        nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+    }
+
+    std::vector<std::uint8_t> pinned(vCount, 0u);
+    if (preserveBorders) {
+        for (const auto& kv : edgeCount) {
+            if (kv.second == 1u) {
+                pinned[static_cast<std::uint32_t>(kv.first >> 32u)] = 1u;
+                pinned[static_cast<std::uint32_t>(kv.first & 0xFFFFFFFFu)] = 1u;
+            }
+        }
+    }
+
+    std::vector<XMFLOAT3> nextPos(vCount);
+    auto step = [&](float factor) {
+        for (std::size_t i = 0; i < vCount; ++i) {
+            if (pinned[i] || adj[i].empty()) {
+                nextPos[i] = mesh.positions[i];
+                continue;
+            }
+            XMFLOAT3 avg{0.0f, 0.0f, 0.0f};
+            for (std::uint32_t nb : adj[i]) avg = Add3(avg, mesh.positions[nb]);
+            avg = Mul3(avg, 1.0f / static_cast<float>(adj[i].size()));
+            const XMFLOAT3 delta = Sub3(avg, mesh.positions[i]);
+            nextPos[i] = Add3(mesh.positions[i], Mul3(delta, factor));
+        }
+        mesh.positions.swap(nextPos);
+    };
+
+    const std::uint32_t clampedIters = std::min<std::uint32_t>(iterations, 10u);
+    for (std::uint32_t it = 0; it < clampedIters; ++it) {
+        step(0.5f);    // shrink pass (lambda)
+        step(-0.53f);  // inflate pass (mu) -> volume-preserving Taubin filter
+    }
+}
+
+} // namespace
+
+float ComputeBoundingDiagonal(const std::vector<XMFLOAT3>& positions,
+                              XMFLOAT3* outMin,
+                              XMFLOAT3* outMax) noexcept {
+    if (positions.empty()) {
+        if (outMin) *outMin = {};
+        if (outMax) *outMax = {};
+        return 1.0f;
+    }
+    XMFLOAT3 mn{FLT_MAX, FLT_MAX, FLT_MAX};
+    XMFLOAT3 mx{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto& p : positions) {
+        mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+        mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+    }
+    if (outMin) *outMin = mn;
+    if (outMax) *outMax = mx;
+    const float diag = Len3(Sub3(mx, mn));
+    return diag > 1.0e-6f ? diag : 1.0f;
+}
+
+WorkingMesh BuildWorkingMeshFromModel(const ModelData& source) {
+    WorkingMesh mesh{};
+    const std::size_t vCount = source.vertices.size();
+    mesh.positions.resize(vCount);
+    mesh.normals.resize(vCount);
+    mesh.uvs.resize(vCount);
+    bool anyNonZeroUv = false;
+    for (std::size_t i = 0; i < vCount; ++i) {
+        mesh.positions[i] = source.vertices[i].position;
+        mesh.normals[i] = source.vertices[i].normal;
+        mesh.uvs[i] = source.vertices[i].uv0;
+        if (std::abs(mesh.uvs[i].x) > 1.0e-6f || std::abs(mesh.uvs[i].y) > 1.0e-6f) {
+            anyNonZeroUv = true;
+        }
+    }
+    mesh.hasValidUvs = anyNonZeroUv;
+
+    if (!source.submeshes.empty()) {
+        mesh.indices.reserve(source.indices.size());
+        mesh.triMaterials.reserve(source.indices.size() / 3u);
+        for (const auto& sm : source.submeshes) {
+            const std::size_t start = static_cast<std::size_t>(sm.indexStart);
+            const std::size_t end = std::min<std::size_t>(source.indices.size(), start + sm.indexCount);
+            for (std::size_t i = start; i + 2u < end; i += 3u) {
+                mesh.indices.push_back(source.indices[i + 0u]);
+                mesh.indices.push_back(source.indices[i + 1u]);
+                mesh.indices.push_back(source.indices[i + 2u]);
+                mesh.triMaterials.push_back(sm.materialIndex);
+            }
+        }
+    } else {
+        const std::size_t triCount = source.indices.size() / 3u;
+        mesh.indices.assign(source.indices.begin(), source.indices.begin() + static_cast<std::ptrdiff_t>(triCount * 3u));
+        mesh.triMaterials.assign(triCount, 0u);
+    }
+    return mesh;
+}
+
+void CleanupWorkingMesh(
+    WorkingMesh& mesh,
+    const ModelOptimizeOptions& options,
+    bool keepUvSeamsSeparated,
+    CleanupResult& outStats,
+    const OptimizeCancelFn& cancelled) {
+    outStats = {};
+    if (!options.enableCleanup || mesh.positions.empty() || mesh.indices.size() < 3u) return;
+
+    const float diag = ComputeBoundingDiagonal(mesh.positions);
+
+    if (options.weldVertices) {
+        if (cancelled && cancelled()) return;
+        WeldVerticesPass(mesh, diag * 1.0e-5f, keepUvSeamsSeparated, outStats.weldedVertices);
+    }
+    if (options.cleanDegenerate) {
+        if (cancelled && cancelled()) return;
+        const float eps = diag * 1.0e-6f;
+        CleanDegenerateAndDuplicateTriangles(mesh, eps * eps, outStats.removedDegenerateTriangles);
+    }
+    if (options.removeTinyIslands) {
+        if (cancelled && cancelled()) return;
+        RemoveTinyFloatingIslandsPass(mesh, 0.0005f, outStats.removedIslandTriangles);
+    }
+    if (options.unifyNormals) {
+        if (cancelled && cancelled()) return;
+        UnifyWindingPass(mesh);
+    }
+    if (options.fillSmallHoles) {
+        if (cancelled && cancelled()) return;
+        FillSmallHolesPass(mesh, diag * 0.25f, 64u, outStats.filledHoleTriangles);
+    }
+    if (options.taubinSmooth) {
+        if (cancelled && cancelled()) return;
+        TaubinSmoothPass(mesh, options.taubinIterations, options.preserveBorders);
+    }
+}
+
+bool SliceMeshForSymmetry(
+    WorkingMesh& mesh,
+    OptimizeSymmetryAxis axis,
+    OptimizeSymmetryCenter centerMode,
+    float& outPlaneCoord) {
+    if (axis == OptimizeSymmetryAxis::None || mesh.positions.empty() || mesh.indices.size() < 3u) {
+        return false;
+    }
+
+    XMFLOAT3 bmin{}, bmax{};
+    const float diag = ComputeBoundingDiagonal(mesh.positions, &bmin, &bmax);
+    const XMFLOAT3 center = Mul3(Add3(bmin, bmax), 0.5f);
+    outPlaneCoord = (centerMode == OptimizeSymmetryCenter::BoundsCenter)
+        ? GetAxis(center, axis)
+        : 0.0f;
+
+    const float snapEps = diag * 1.0e-4f;
+    std::vector<XMFLOAT3> newPos = mesh.positions;
+    std::vector<XMFLOAT3> newNorm = mesh.normals;
+    std::vector<XMFLOAT2> newUv = mesh.uvs;
+    std::vector<std::uint8_t> newLock(mesh.positions.size(), 0u);
+    std::vector<std::uint32_t> newIndices;
+    std::vector<std::uint32_t> newMats;
+    newIndices.reserve(mesh.indices.size() / 2u + 64u);
+    newMats.reserve(mesh.triMaterials.size() / 2u + 64u);
+
+    auto getOrClipEdge = [&](std::uint32_t ia, std::uint32_t ib, float da, float db) -> std::uint32_t {
+        const float denom = da - db;
+        const float t = std::abs(denom) > 1.0e-12f ? std::clamp(da / denom, 0.0f, 1.0f) : 0.5f;
+        XMFLOAT3 p = Add3(Mul3(newPos[ia], 1.0f - t), Mul3(newPos[ib], t));
+        SetAxis(p, axis, outPlaneCoord);
+        const XMFLOAT3 n = Normalize3(Add3(Mul3(newNorm[ia], 1.0f - t), Mul3(newNorm[ib], t)));
+        const std::uint32_t nid = static_cast<std::uint32_t>(newPos.size());
+        newPos.push_back(p);
+        newNorm.push_back(n);
+        if (!newUv.empty()) {
+            const XMFLOAT2 uv{
+                newUv[ia].x * (1.0f - t) + newUv[ib].x * t,
+                newUv[ia].y * (1.0f - t) + newUv[ib].y * t,
+            };
+            newUv.push_back(uv);
+        }
+        newLock.push_back(1u); // Lock cut vertex strictly onto the symmetry plane
+        return nid;
+    };
+
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t vi[3] = {
+            mesh.indices[t * 3u + 0u],
+            mesh.indices[t * 3u + 1u],
+            mesh.indices[t * 3u + 2u],
+        };
+        const std::uint32_t mat = t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u;
+        float d[3];
+        int posCount = 0;
+        for (int k = 0; k < 3; ++k) {
+            d[k] = GetAxis(newPos[vi[k]], axis) - outPlaneCoord;
+            if (std::abs(d[k]) <= snapEps) {
+                d[k] = 0.0f;
+                SetAxis(newPos[vi[k]], axis, outPlaneCoord);
+                newLock[vi[k]] = 1u;
+            }
+            if (d[k] >= 0.0f) ++posCount;
+        }
+        if (posCount == 0) continue;
+        if (posCount == 3) {
+            newIndices.insert(newIndices.end(), {vi[0], vi[1], vi[2]});
+            newMats.push_back(mat);
+            continue;
+        }
+        if (posCount == 1) {
+            int pIdx = (d[0] >= 0.0f) ? 0 : ((d[1] >= 0.0f) ? 1 : 2);
+            const int n1 = (pIdx + 1) % 3;
+            const int n2 = (pIdx + 2) % 3;
+            const std::uint32_t c1 = getOrClipEdge(vi[pIdx], vi[n1], d[pIdx], d[n1]);
+            const std::uint32_t c2 = getOrClipEdge(vi[pIdx], vi[n2], d[pIdx], d[n2]);
+            newIndices.insert(newIndices.end(), {vi[pIdx], c1, c2});
+            newMats.push_back(mat);
+        } else {
+            // posCount == 2: clip the single negative vertex into 2 triangles
+            int negIdx = (d[0] < 0.0f) ? 0 : ((d[1] < 0.0f) ? 1 : 2);
+            const int p1 = (negIdx + 1) % 3;
+            const int p2 = (negIdx + 2) % 3;
+            const std::uint32_t c1 = getOrClipEdge(vi[p1], vi[negIdx], d[p1], d[negIdx]);
+            const std::uint32_t c2 = getOrClipEdge(vi[p2], vi[negIdx], d[p2], d[negIdx]);
+            newIndices.insert(newIndices.end(), {vi[p1], vi[p2], c2});
+            newMats.push_back(mat);
+            newIndices.insert(newIndices.end(), {vi[p1], c2, c1});
+            newMats.push_back(mat);
+        }
+    }
+
+    if (newIndices.size() < 3u) return false;
+
+    mesh.positions = std::move(newPos);
+    mesh.normals = std::move(newNorm);
+    mesh.uvs = std::move(newUv);
+    mesh.vertexLocks = std::move(newLock);
+    mesh.indices = std::move(newIndices);
+    mesh.triMaterials = std::move(newMats);
+
+    std::uint64_t dummyWeld = 0u;
+    std::uint64_t dummyDeg = 0u;
+    WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
+    CleanDegenerateAndDuplicateTriangles(mesh, (diag * 1.0e-6f) * (diag * 1.0e-6f), dummyDeg);
+    return !mesh.indices.empty();
+}
+
+void MirrorAndWeldSymmetryMesh(
+    WorkingMesh& mesh,
+    OptimizeSymmetryAxis axis,
+    float planeCoord) {
+    if (axis == OptimizeSymmetryAxis::None || mesh.positions.empty() || mesh.indices.size() < 3u) return;
+
+    const float diag = ComputeBoundingDiagonal(mesh.positions);
+    const std::size_t origV = mesh.positions.size();
+    const std::size_t origTriCount = mesh.indices.size() / 3u;
+
+    mesh.positions.reserve(origV * 2u);
+    mesh.normals.reserve(origV * 2u);
+    if (!mesh.uvs.empty()) mesh.uvs.reserve(origV * 2u);
+    mesh.indices.reserve(origTriCount * 6u);
+    mesh.triMaterials.reserve(origTriCount * 2u);
+
+    for (std::size_t i = 0; i < origV; ++i) {
+        XMFLOAT3 p = mesh.positions[i];
+        const float v = GetAxis(p, axis);
+        SetAxis(p, axis, 2.0f * planeCoord - v);
+        mesh.positions.push_back(p);
+
+        XMFLOAT3 n = i < mesh.normals.size() ? mesh.normals[i] : XMFLOAT3{0.0f, 1.0f, 0.0f};
+        SetAxis(n, axis, -GetAxis(n, axis));
+        mesh.normals.push_back(n);
+
+        if (!mesh.uvs.empty()) mesh.uvs.push_back(mesh.uvs[i]);
+    }
+
+    for (std::size_t t = 0; t < origTriCount; ++t) {
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u] + static_cast<std::uint32_t>(origV);
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u] + static_cast<std::uint32_t>(origV);
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u] + static_cast<std::uint32_t>(origV);
+        // Flip winding on mirrored side to preserve outward orientation
+        mesh.indices.push_back(i0);
+        mesh.indices.push_back(i2);
+        mesh.indices.push_back(i1);
+        mesh.triMaterials.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+    }
+
+    mesh.vertexLocks.clear();
+    std::uint64_t dummyWeld = 0u;
+    std::uint64_t dummyDeg = 0u;
+    WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
+    CleanDegenerateAndDuplicateTriangles(mesh, (diag * 1.0e-6f) * (diag * 1.0e-6f), dummyDeg);
+}
+
+void ComputeSimplificationVertexLocks(
+    WorkingMesh& mesh,
+    bool preserveSharpEdges,
+    float sharpAngleDeg,
+    bool preserveBorders) {
+    const std::size_t vCount = mesh.positions.size();
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (mesh.vertexLocks.size() != vCount) {
+        mesh.vertexLocks.assign(vCount, 0u);
+    }
+    if (!preserveSharpEdges && !preserveBorders) return;
+
+    std::vector<XMFLOAT3> faceNormals(triCount);
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> edgeTris;
+    edgeTris.reserve(triCount * 2u);
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u];
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u];
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u];
+        faceNormals[t] = Normalize3(Cross3(
+            Sub3(mesh.positions[i1], mesh.positions[i0]),
+            Sub3(mesh.positions[i2], mesh.positions[i0])));
+        edgeTris[PackUndirectedEdge(i0, i1)].push_back(static_cast<std::uint32_t>(t));
+        edgeTris[PackUndirectedEdge(i1, i2)].push_back(static_cast<std::uint32_t>(t));
+        edgeTris[PackUndirectedEdge(i2, i0)].push_back(static_cast<std::uint32_t>(t));
+    }
+
+    const float cosSharp = std::cos(std::clamp(sharpAngleDeg, 10.0f, 175.0f) * (kPi / 180.0f));
+    std::vector<std::uint32_t> sharpEdgeDegree(vCount, 0u);
+
+    for (const auto& kv : edgeTris) {
+        const std::uint32_t a = static_cast<std::uint32_t>(kv.first >> 32u);
+        const std::uint32_t b = static_cast<std::uint32_t>(kv.first & 0xFFFFFFFFu);
+        const auto& tris = kv.second;
+        if (preserveBorders && tris.size() == 1u) {
+            mesh.vertexLocks[a] = 1u;
+            mesh.vertexLocks[b] = 1u;
+            continue;
+        }
+        if (preserveSharpEdges && tris.size() == 2u) {
+            const std::uint32_t t0 = tris[0];
+            const std::uint32_t t1 = tris[1];
+            const bool matBoundary =
+                t0 < mesh.triMaterials.size() && t1 < mesh.triMaterials.size() &&
+                mesh.triMaterials[t0] != mesh.triMaterials[t1];
+            const float d = Dot3(faceNormals[t0], faceNormals[t1]);
+            if (matBoundary || d < cosSharp) {
+                ++sharpEdgeDegree[a];
+                ++sharpEdgeDegree[b];
+            }
+        }
+    }
+
+    // Lock corner vertices where 3+ sharp creases meet (locking every vertex along a
+    // sharp edge would prevent simplifying long straight bevels; locking corners +
+    // letting QEM preserve plane intersections keeps hard edges crisp while reducing).
+    if (preserveSharpEdges) {
+        for (std::size_t i = 0; i < vCount; ++i) {
+            if (sharpEdgeDegree[i] >= 3u) {
+                mesh.vertexLocks[i] = 1u;
+            }
+        }
+    }
+}
+
+void RecomputeSmoothNormals(WorkingMesh& mesh) {
+    const std::size_t vCount = mesh.positions.size();
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    mesh.normals.assign(vCount, XMFLOAT3{0.0f, 0.0f, 0.0f});
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u];
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u];
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u];
+        if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+        // Area-weighted face normal (Cross product length = 2 * area)
+        const XMFLOAT3 fn = Cross3(
+            Sub3(mesh.positions[i1], mesh.positions[i0]),
+            Sub3(mesh.positions[i2], mesh.positions[i0]));
+        mesh.normals[i0] = Add3(mesh.normals[i0], fn);
+        mesh.normals[i1] = Add3(mesh.normals[i1], fn);
+        mesh.normals[i2] = Add3(mesh.normals[i2], fn);
+    }
+    for (auto& n : mesh.normals) {
+        n = Normalize3(n);
+    }
+}
+
+void BuildQuadDominantTopology(
+    WorkingMesh& mesh,
+    std::vector<std::array<std::uint32_t, 4>>& outQuads,
+    std::vector<std::array<std::uint32_t, 3>>& outTris,
+    float maxDihedralDeg) {
+    outQuads.clear();
+    outTris.clear();
+
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (triCount == 0u) return;
+
+    struct AdjRef final {
+        std::uint32_t tri = 0u;
+        std::uint32_t opp = 0u;
+        std::uint32_t e0 = 0u;
+        std::uint32_t e1 = 0u;
+    };
+
+    std::vector<XMFLOAT3> faceNormals(triCount);
+    std::unordered_map<std::uint64_t, std::vector<AdjRef>> edgeMap;
+    edgeMap.reserve(triCount * 2u);
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        const std::uint32_t v[3] = {
+            mesh.indices[t * 3u + 0u],
+            mesh.indices[t * 3u + 1u],
+            mesh.indices[t * 3u + 2u],
+        };
+        faceNormals[t] = Normalize3(Cross3(
+            Sub3(mesh.positions[v[1]], mesh.positions[v[0]]),
+            Sub3(mesh.positions[v[2]], mesh.positions[v[0]])));
+        for (int e = 0; e < 3; ++e) {
+            const std::uint32_t a = v[e];
+            const std::uint32_t b = v[(e + 1) % 3];
+            const std::uint32_t opp = v[(e + 2) % 3];
+            edgeMap[PackUndirectedEdge(a, b)].push_back({static_cast<std::uint32_t>(t), opp, a, b});
+        }
+    }
+
+    const float cosLimit = std::cos(std::clamp(maxDihedralDeg, 5.0f, 80.0f) * (kPi / 180.0f));
+
+    struct QuadCandidate final {
+        float score = 0.0f;
+        std::uint32_t t0 = 0u;
+        std::uint32_t t1 = 0u;
+        std::array<std::uint32_t, 4> q{};
+    };
+    std::vector<QuadCandidate> candidates;
+    candidates.reserve(triCount);
+
+    for (const auto& kv : edgeMap) {
+        if (kv.second.size() != 2u) continue;
+        const AdjRef& r0 = kv.second[0];
+        const AdjRef& r1 = kv.second[1];
+        if (r0.tri == r1.tri) continue;
+        const std::uint32_t m0 = r0.tri < mesh.triMaterials.size() ? mesh.triMaterials[r0.tri] : 0u;
+        const std::uint32_t m1 = r1.tri < mesh.triMaterials.size() ? mesh.triMaterials[r1.tri] : 0u;
+        if (m0 != m1) continue;
+        // Require consistent opposing half-edges for manifold quad orientation
+        if (r0.e0 != r1.e1 || r0.e1 != r1.e0) continue;
+
+        const float dotN = Dot3(faceNormals[r0.tri], faceNormals[r1.tri]);
+        if (dotN < cosLimit) continue;
+
+        // Quad winding: r0.e0 -> r1.opp -> r0.e1 -> r0.opp
+        const std::array<std::uint32_t, 4> q = {r0.e0, r1.opp, r0.e1, r0.opp};
+        if (q[1] == q[3]) continue;
+
+        const XMFLOAT3& p0 = mesh.positions[q[0]];
+        const XMFLOAT3& p1 = mesh.positions[q[1]];
+        const XMFLOAT3& p2 = mesh.positions[q[2]];
+        const XMFLOAT3& p3 = mesh.positions[q[3]];
+        const XMFLOAT3 avgN = Normalize3(Add3(faceNormals[r0.tri], faceNormals[r1.tri]));
+
+        // Verify convexity & reasonable interior angles (all corners < ~155 deg)
+        bool convex = true;
+        float minCornerScore = 1.0f;
+        const XMFLOAT3 pts[4] = {p0, p1, p2, p3};
+        for (int k = 0; k < 4; ++k) {
+            const XMFLOAT3 ePrev = Normalize3(Sub3(pts[(k + 3) % 4], pts[k]));
+            const XMFLOAT3 eNext = Normalize3(Sub3(pts[(k + 1) % 4], pts[k]));
+            const XMFLOAT3 c = Cross3(eNext, ePrev);
+            if (Dot3(c, avgN) <= 0.05f) {
+                convex = false;
+                break;
+            }
+            const float ortho = 1.0f - std::abs(Dot3(ePrev, eNext)); // 1.0 = perfect 90 deg
+            minCornerScore = std::min(minCornerScore, ortho);
+        }
+        if (!convex || minCornerScore < 0.15f) continue;
+
+        // Prefer flat, rectangular quads
+        const float score = dotN * 0.65f + minCornerScore * 0.35f;
+        candidates.push_back({score, r0.tri, r1.tri, q});
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const QuadCandidate& a, const QuadCandidate& b) {
+        return a.score > b.score;
+    });
+
+    std::vector<std::uint8_t> used(triCount, 0u);
+    std::vector<std::uint32_t> newIndices;
+    std::vector<std::uint32_t> newMats;
+    newIndices.reserve(mesh.indices.size());
+    newMats.reserve(triCount);
+
+    for (const auto& c : candidates) {
+        if (used[c.t0] || used[c.t1]) continue;
+        used[c.t0] = 1u;
+        used[c.t1] = 1u;
+        outQuads.push_back(c.q);
+        const std::uint32_t mat = c.t0 < mesh.triMaterials.size() ? mesh.triMaterials[c.t0] : 0u;
+        // Split quad consistently along diagonal (q0, q2)
+        newIndices.insert(newIndices.end(), {c.q[0], c.q[1], c.q[2], c.q[0], c.q[2], c.q[3]});
+        newMats.push_back(mat);
+        newMats.push_back(mat);
+    }
+
+    for (std::size_t t = 0; t < triCount; ++t) {
+        if (used[t]) continue;
+        const std::uint32_t i0 = mesh.indices[t * 3u + 0u];
+        const std::uint32_t i1 = mesh.indices[t * 3u + 1u];
+        const std::uint32_t i2 = mesh.indices[t * 3u + 2u];
+        outTris.push_back({i0, i1, i2});
+        newIndices.insert(newIndices.end(), {i0, i1, i2});
+        newMats.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+    }
+
+    mesh.indices = std::move(newIndices);
+    mesh.triMaterials = std::move(newMats);
+}
+
+void ComputeModelBoundsAndTangents(ModelData& model) {
+    if (model.vertices.empty()) {
+        model.boundsMin = {};
+        model.boundsMax = {};
+        return;
+    }
+    XMFLOAT3 mn{FLT_MAX, FLT_MAX, FLT_MAX};
+    XMFLOAT3 mx{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (const auto& v : model.vertices) {
+        mn.x = std::min(mn.x, v.position.x); mn.y = std::min(mn.y, v.position.y); mn.z = std::min(mn.z, v.position.z);
+        mx.x = std::max(mx.x, v.position.x); mx.y = std::max(mx.y, v.position.y); mx.z = std::max(mx.z, v.position.z);
+    }
+    model.boundsMin = mn;
+    model.boundsMax = mx;
+    if (model.materials.empty()) model.materials.push_back({});
+    if (model.submeshes.empty() && !model.indices.empty()) {
+        model.submeshes.push_back({0u, static_cast<std::uint32_t>(model.indices.size()), 0u, {}});
+    }
+    for (auto& sm : model.submeshes) {
+        XMVECTOR sum = XMVectorZero();
+        std::uint64_t count = 0u;
+        const std::size_t endIx = std::min<std::size_t>(
+            model.indices.size(), static_cast<std::size_t>(sm.indexStart) + sm.indexCount);
+        for (std::size_t ii = sm.indexStart; ii < endIx; ++ii) {
+            const std::uint32_t vi = model.indices[ii];
+            if (vi >= model.vertices.size()) continue;
+            sum = XMVectorAdd(sum, XMLoadFloat3(&model.vertices[vi].position));
+            ++count;
+        }
+        if (count > 0u) XMStoreFloat3(&sm.center, XMVectorScale(sum, 1.0f / static_cast<float>(count)));
+    }
+
+    // MikkTSpace-compatible tangent basis (matches asset_loaders.cpp:115-151)
+    std::vector<XMFLOAT3> tan1(model.vertices.size(), {});
+    std::vector<XMFLOAT3> tan2(model.vertices.size(), {});
+    for (std::size_t ii = 0; ii + 2u < model.indices.size(); ii += 3u) {
+        const std::uint32_t i0 = model.indices[ii + 0u];
+        const std::uint32_t i1 = model.indices[ii + 1u];
+        const std::uint32_t i2 = model.indices[ii + 2u];
+        if (i0 >= model.vertices.size() || i1 >= model.vertices.size() || i2 >= model.vertices.size()) continue;
+        const Vertex& a = model.vertices[i0];
+        const Vertex& b = model.vertices[i1];
+        const Vertex& c = model.vertices[i2];
+        const float x1 = b.position.x - a.position.x, x2 = c.position.x - a.position.x;
+        const float y1 = b.position.y - a.position.y, y2 = c.position.y - a.position.y;
+        const float z1 = b.position.z - a.position.z, z2 = c.position.z - a.position.z;
+        const float s1 = b.uv0.x - a.uv0.x, s2 = c.uv0.x - a.uv0.x;
+        const float t1 = b.uv0.y - a.uv0.y, t2 = c.uv0.y - a.uv0.y;
+        const float det = s1 * t2 - s2 * t1;
+        if (std::abs(det) < 1.0e-12f) continue;
+        const float r = 1.0f / det;
+        const XMFLOAT3 sdir{(t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r};
+        const XMFLOAT3 tdir{(s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r};
+        for (std::uint32_t ix : {i0, i1, i2}) {
+            tan1[ix] = Add3(tan1[ix], sdir);
+            tan2[ix] = Add3(tan2[ix], tdir);
+        }
+    }
+    for (std::size_t i = 0; i < model.vertices.size(); ++i) {
+        const XMVECTOR n = XMLoadFloat3(&model.vertices[i].normal);
+        XMVECTOR t = XMLoadFloat3(&tan1[i]);
+        if (XMVectorGetX(XMVector3LengthSq(t)) < 1.0e-16f) {
+            const XMVECTOR axis = std::abs(model.vertices[i].normal.y) < 0.95f
+                ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
+                : XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+            t = XMVector3Normalize(XMVector3Cross(axis, n));
+        } else {
+            t = XMVector3Normalize(XMVectorSubtract(t, XMVectorScale(n, XMVectorGetX(XMVector3Dot(n, t)))));
+        }
+        const XMVECTOR b = XMVector3Cross(n, t);
+        const float hand = XMVectorGetX(XMVector3Dot(b, XMLoadFloat3(&tan2[i]))) < 0.0f ? -1.0f : 1.0f;
+        XMFLOAT3 tf{};
+        XMStoreFloat3(&tf, t);
+        model.vertices[i].tangent = {tf.x, tf.y, tf.z, hand};
+    }
+}
+
+} // namespace qiewer::preview::optimize::detail
