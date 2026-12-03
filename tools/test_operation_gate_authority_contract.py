@@ -55,8 +55,10 @@ assert '.CanStartExternalEdit()' in block('void EditCurrentImage(bool)', 'void H
 assert '.CanStartAutoImageExport()' in block('bool StartAutoImageExport(', 'void EditCurrentImage(bool)')
 assert '.CanStartAutoImageExport()' in block('void ShowImageContextMenu(', 'void ToggleFullscreen()')
 assert '.CanStartAutoImageExport()' in block('void ShowComparePaneContextMenu(', 'void DeleteCompareContextPane()')
-assert '.CanStartAutoImageExport()' in block('bool ShowNormalThumbnailBrowserContextMenu(', 'void UpdateNormalThumbnailBrowserHover(')
-assert '.CanStartAutoImageExport()' in block('bool ShowCompareThumbnailBrowserContextMenu(', 'void UpdateCompareThumbnailBrowserHover(')
+shared_thumb_menu = block('bool ShowThumbnailBrowserContextMenu(', 'bool ShowNormalThumbnailBrowserContextMenu(')
+assert '.CanStartAutoImageExport()' in shared_thumb_menu
+assert 'ShowThumbnailBrowserContextMenu(' in block('bool ShowNormalThumbnailBrowserContextMenu(', 'void UpdateNormalThumbnailBrowserHover(')
+assert 'ShowThumbnailBrowserContextMenu(' in block('bool ShowCompareThumbnailBrowserContextMenu(', 'void UpdateCompareThumbnailBrowserHover(')
 assert '.CanMutateImage()' in block('void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
 assert '.CanMutateImage()' in block('void FlipCurrent(bool horizontal)', 'void EnterChromaMode()')
 assert '.CanMutateImage()' in block('void EnterChromaMode()', 'void FinishChromaMode(')

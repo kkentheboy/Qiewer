@@ -42,12 +42,14 @@ require('filenameQuery.empty()' in children and 'kNoSearchFolders' in children,
         'folders must never participate in filename search results')
 chrome = block(MAIN, 'struct NormalThumbnailBrowserChromeLayout', 'float ThumbnailSidebarVisibilityProgress()')
 require('searchRecursiveToggle' in chrome, 'search field needs an include-subfolders toggle')
+shared_click = block(MAIN, 'bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
 normal_click = block(MAIN, 'bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
 compare_click = block(MAIN, 'bool HitCompareEmptyPicker(', 'bool HandleCompareEmptyPickerWheel(')
-for where, name in ((normal_click, 'normal'), (compare_click, 'compare')):
-    require('hitChrome(chrome.searchRecursiveToggle)' in where and
-            'ToggleThumbnailSearchSubfolders();' in where,
-            f'{name} search scope switch must use the shared immediate re-search authority')
+require('hitChrome(chrome.searchRecursiveToggle)' in shared_click and
+        'ToggleThumbnailSearchSubfolders();' in shared_click,
+        'shared search scope switch must use the shared immediate re-search authority')
+require('HandleThumbnailBrowserClick(-1,' in normal_click and 'HandleThumbnailBrowserClick(pane,' in compare_click,
+        'normal and compare click handlers must delegate to HandleThumbnailBrowserClick')
 scope_toggle = block(MAIN, 'void ToggleThumbnailSearchSubfolders()', 'bool ThumbnailSearchApplied() const noexcept')
 require('thumbnailSearchIncludeSubfoldersDraft_ = !thumbnailSearchIncludeSubfoldersDraft_;' in scope_toggle and
         'CancelThumbnailSearchDebounce();' in scope_toggle and
@@ -99,10 +101,10 @@ history = block(MAIN, 'bool NavigateThumbnailBrowserHistory(bool forward)',
 for token in ('ThumbnailForwardFolder()', 'ThumbnailBackFolder()', 'SyncThumbnailSidebarToDirectory(*target);',
               'PersistThumbnailFolderLists();', 'QueueThumbnailDirectoryScan(*target, false, true);'):
     require(token in history, f'navigation history path missing: {token}')
-require('NavigateThumbnailBrowserHistory(false);' in normal_click and
-        'NavigateThumbnailBrowserHistory(true);' in normal_click and
-        'NavigateThumbnailBrowserHistory(false);' in compare_click and
-        'NavigateThumbnailBrowserHistory(true);' in compare_click,
+require('NavigateThumbnailBrowserHistory(false);' in shared_click and
+        'NavigateThumbnailBrowserHistory(true);' in shared_click and
+        'HandleThumbnailBrowserClick(-1,' in normal_click and
+        'HandleThumbnailBrowserClick(pane,' in compare_click,
         'Normal and Compare back/forward buttons must use the same real history authority')
 
 # Crop top-bar failure from the screenshot: Confirm/Cancel IDs must actually enter owner drawing,

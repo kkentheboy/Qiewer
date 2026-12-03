@@ -583,20 +583,21 @@
         InvalidateImageViewport();
     }
 
-// PR01_MOVED: CanCopyOriginalFile
-    bool CanCopyOriginalFile() const {
-        const std::wstring path = CurrentSourcePath();
+    bool CanCopyFileAtPath(const std::wstring& path) const {
         if (path.empty()) return false;
         const DWORD attributes = GetFileAttributesW(path.c_str());
         return attributes != INVALID_FILE_ATTRIBUTES &&
             (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
     }
 
-// PR01_MOVED: CopyOriginalFileToClipboard
-    bool CopyOriginalFileToClipboard() {
-        if (!CanCopyOriginalFile() || !OpenClipboardWithRetry()) return false;
+// PR01_MOVED: CanCopyOriginalFile
+    bool CanCopyOriginalFile() const {
+        return CanCopyFileAtPath(CurrentSourcePath());
+    }
+
+    bool CopyOriginalFileToClipboardForPath(const std::wstring& path) {
+        if (!CanCopyFileAtPath(path) || !OpenClipboardWithRetry()) return false;
         bool copied = false;
-        const std::wstring path = CurrentSourcePath();
         const SIZE_T pathBytes = (path.size() + 2u) * sizeof(wchar_t);
         const SIZE_T totalBytes = sizeof(DROPFILES) + pathBytes;
         if (EmptyClipboard()) {
@@ -620,6 +621,11 @@
         }
         CloseClipboard();
         return copied;
+    }
+
+// PR01_MOVED: CopyOriginalFileToClipboard
+    bool CopyOriginalFileToClipboard() {
+        return CopyOriginalFileToClipboardForPath(CurrentSourcePath());
     }
 
 // PR01_MOVED: CopyTextToClipboard

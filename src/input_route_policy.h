@@ -19,6 +19,7 @@ enum class KeyRouteOwner : unsigned char {
     EditWorkspace,         // 非破坏性编辑工作区（EditSession）
     ThumbnailBrowser,      // 缩略图浏览器模式
     SplitMode,             // 分割模式
+    CollageMode,           // 拼合图片模式
     RedactMode,            // 涂抹模式
     CropMode,              // 裁剪模式
     ChromaMode,            // 绿幕抠图模式
@@ -51,6 +52,7 @@ struct KeyRouteContext {
     bool editWorkspaceActive = false;
     bool thumbnailBrowserVisible = false;
     bool splitActive = false;
+    bool collageActive = false;
     bool redactActive = false;
     bool cropActive = false;
     bool chromaActive = false;
@@ -87,6 +89,7 @@ enum class EscapeActionTarget : unsigned char {
     EditTool,              // 退出当前编辑工具
     EditWorkspace,         // 退出编辑工作区
     SplitMode,             // 取消分割模式
+    CollageMode,           // 取消拼合图片模式
     RedactMode,            // 取消涂抹模式
     CropMode,              // 取消裁剪模式
     ChromaPendingAction,   // 取消当前抠图预览
@@ -130,6 +133,7 @@ struct EscapeContext {
     bool thumbnailBrowserVisible = false;
 
     bool splitActive = false;
+    bool collageActive = false;
     bool redactActive = false;
     bool cropActive = false;
     bool chromaActive = false;
@@ -153,6 +157,7 @@ enum class EnterActionTarget : unsigned char {
     PdfDocumentOpen,       // 普通模式下选中 PDF 文件回车进入 PDF
     EditCropConfirm,       // 编辑工作区中确认裁剪
     SplitConfirm,          // 分割模式确认导出
+    CollageConfirm,        // 拼合模式确认导出
     RedactConfirm,         // 涂抹确认
     CropConfirm,           // 普通裁剪确认
     ChromaPendingConfirm,  // 应用当前抠图预览
@@ -168,6 +173,7 @@ struct EnterContext {
     bool editCropActiveWithSelection = false;
 
     bool splitActive = false;
+    bool collageActive = false;
     bool redactActive = false;
     bool cropActiveWithSelection = false;
     bool chromaActive = false;
@@ -183,6 +189,7 @@ EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept;
 enum class DeleteActionTarget : unsigned char {
     None,
     SplitBoundary, // 删除当前悬停或选中的分割切线
+    CollageSelection,      // 移除拼合模式中选中的图片
     ThumbnailSelection,    // 删除缩略图选中的文件
     NormalCurrentFile,     // 删除当前浏览的文件
 };
@@ -193,6 +200,8 @@ struct DeleteContext {
 
     bool splitActive = false;
     bool splitHasBoundaryTarget = false;
+    bool collageActive = false;
+    bool collageHasSelection = false;
     bool thumbnailBrowserVisible = false;
     bool thumbnailHasSelection = false;
 
@@ -231,9 +240,11 @@ enum class PointerInteractionOwner : unsigned char {
     SequenceScrub,
     CropDrag,
     SplitDrag,
+    CollageDrag,
     ViewportPan,
     BrowseSideButton,
     ThumbnailScrollbar,
+    CompareCandidateStrip,
 };
 
 constexpr bool IsPointerInteractionActive(PointerInteractionOwner owner) noexcept {

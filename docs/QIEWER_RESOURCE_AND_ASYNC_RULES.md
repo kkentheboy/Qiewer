@@ -142,6 +142,15 @@ and shutdown work remains retired by those owners.
 
 Status: **Current**.
 
+Model material preview intent belongs to AdvancedPreviewHost and uses its
+existing worker thread with one latest-wins pending material slot. This slot
+has a local request serial and carries the Host path/generation; it never
+increments the model generation. Same-source supersession drains in-flight
+IPC, while navigation/exit/shutdown invalidate the serial and cancel through
+the existing model client. The bridge updates the acknowledged preset only
+after validating the reply and current generation. Overrides change draw
+constants and allocate no replacement scene, texture cache or export data.
+
 FileCommitTransaction recovery discovery treats an absent optional Undo directory
 as an empty record set. It preserves diagnostics for access/I/O failures, invalid
 directory types, and malformed or genuine recovery artifacts. Viewer notification
@@ -1176,7 +1185,7 @@ Worker process/thread responsibilities are deliberately narrow:
 
 Workers do not own current file, page, zoom, selection, tool, mode, document dirty state or session generation.
 
-For 3D and 2D HDR/EXR/DDS browse isolation, `AdvancedPreviewHost` / `ViewerApp` remain path/generation/mode/presentation authorities (`QiewerModelWorker.exe` v1.5 is execution-only). Model3D optimization (`ModelOptimize`), camera-preserving Original/Optimized variant switching (`ModelSwitchVariant`), and explicit multi-format export (`ModelExport`) are admitted through `AdvancedPreviewHost` using the active file's path and generation, gated by host `modelOptimizeBusy_` / `exportBusy_` flags and verified by `CompletionStillCurrent` before presentation commit. User cancellation, file navigation, `LeaveAdvanced`, and shutdown increment `workSerial_`, signal `ModelWorkerClient::CancelPendingIo()`, clear `modelOptimizeBusy_`, and hide the presentation-only `ModelOptimizePanel`. Inside `QiewerModelWorker.exe`, transient `optimizedResult_` buffers exist only for the active Model3D scene and are released immediately on `ReleaseScene`, new model load, or shutdown so ordinary 3D browsing and soak memory budgets remain flat; untextured models skip UV unwrapping, BVH construction, and texture baking completely. Disk exports run on the host's export thread via a creator-owned staging file (`CreatePbrExportStage`) written by the worker, identity-verified (`SameStablePbrObject`), and atomically published through `FileCommitTransaction` (`PublishNew` / `ReplaceSource`) while rejecting source-file aliases. For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority (`QiewerPdfWorker.exe` v1.4 executes WinRT full-page and `SourceRect` region renders). `QiewerMediaWorker.exe` (RAW + PNG quantization) and `QiewerRestoreWorker.exe` (OpenCV restore) execute isolated compute over shared memory without owning Viewer/Edit generations, caches, or shutdown decisions.
+For 3D and 2D HDR/EXR/DDS browse isolation, `AdvancedPreviewHost` / `ViewerApp` remain path/generation/mode/presentation authorities (`QiewerModelWorker.exe` v1.6 is execution-only). Model3D optimization (`ModelOptimize`), camera-preserving Original/Optimized variant switching (`ModelSwitchVariant`), and explicit multi-format export (`ModelExport`) are admitted through `AdvancedPreviewHost` using the active file's path and generation, gated by host `modelOptimizeBusy_` / `exportBusy_` flags and verified by `CompletionStillCurrent` before presentation commit. User cancellation, file navigation, `LeaveAdvanced`, and shutdown increment `workSerial_`, signal `ModelWorkerClient::CancelPendingIo()`, clear `modelOptimizeBusy_`, and hide the presentation-only `ModelOptimizePanel`. Inside `QiewerModelWorker.exe`, transient `optimizedResult_` buffers exist only for the active Model3D scene and are released immediately on `ReleaseScene`, new model load, or shutdown so ordinary 3D browsing and soak memory budgets remain flat; untextured models skip UV unwrapping, BVH construction, and texture baking completely. Disk exports run on the host's export thread via a creator-owned staging file (`CreatePbrExportStage`) written by the worker, identity-verified (`SameStablePbrObject`), and atomically published through `FileCommitTransaction` (`PublishNew` / `ReplaceSource`) while rejecting source-file aliases. For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority (`QiewerPdfWorker.exe` v1.4 executes WinRT full-page and `SourceRect` region renders). `QiewerMediaWorker.exe` (RAW + PNG quantization) and `QiewerRestoreWorker.exe` (OpenCV restore) execute isolated compute over shared memory without owning Viewer/Edit generations, caches, or shutdown decisions.
 
 ## 7.1 Restore artifact memory and cache-miss boundary
 

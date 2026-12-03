@@ -10,6 +10,7 @@ enum class OperationGateBlock {
     WorkspaceMode,
     CompareMode,
     SplitWorkspace,
+    CollageWorkspace,
     CompressionWorkspace,
     CropMode,
     ChromaMode,
@@ -59,6 +60,7 @@ struct OperationGateState {
     bool compareMode = false;
     bool compareVisualMode = false;
     bool splitWorkspace = false;
+    bool collageWorkspace = false;
     bool compressionWorkspace = false;
     bool cropMode = false;
     bool chromaMode = false;

@@ -34,12 +34,13 @@ search_subclass = block(MAIN, 'static LRESULT CALLBACK ThumbnailSearchEditSubcla
                         'static LRESULT CALLBACK ToolbarButtonWndProc(')
 require('wParam == VK_RETURN' in search_subclass and 'app->CommitThumbnailSearchQuery();' in search_subclass,
         'Enter must execute the draft query')
+shared_click = block(MAIN, 'bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
 normal_click = block(MAIN, 'bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
 compare_click = block(MAIN, 'bool HitCompareEmptyPicker(', 'bool HandleCompareEmptyPickerWheel(')
-require('hitChrome(chrome.searchButton)' in normal_click and 'CommitThumbnailSearchQuery();' in normal_click,
-        'normal magnifier must execute search')
-require('hitChrome(chrome.searchButton)' in compare_click and 'CommitThumbnailSearchQuery();' in compare_click,
-        'compare magnifier must execute search')
+require('hitChrome(chrome.searchButton)' in shared_click and 'CommitThumbnailSearchQuery();' in shared_click,
+        'shared magnifier must execute search')
+require('HandleThumbnailBrowserClick(-1,' in normal_click and 'HandleThumbnailBrowserClick(pane,' in compare_click,
+        'normal and compare click handlers must delegate to shared click authority')
 
 # Applied filename query is visually highlighted in both grid-card and info-card text layouts.
 card_label = block(MAIN, 'void DrawThumbnailCardLabel(', 'void ClearThumbnailFilenameTooltip()')
@@ -69,7 +70,7 @@ require('CurrentThumbnailSidebarTreeRowCapacity()' in sync and '7u' not in sync 
         'sidebar current-path synchronization must use actual pixel capacity')
 capacity = block(MAIN, 'std::size_t ThumbnailSidebarTreeRowCapacityForLayout(',
                  'std::size_t ThumbnailSidebarListRowLimit()')
-require('chrome.sidebar.bottom - chrome.sidebar.top' in capacity and 'available /' in capacity,
+require('chrome.sidebarContent.bottom - chrome.sidebarContent.top' in capacity and 'available /' in capacity,
         'tree capacity must be derived from actual remaining sidebar pixels')
 
 # Refresh invalidates the current expanded-row child snapshot instead of leaving stale probe data visible.
@@ -93,12 +94,13 @@ require('MeasureThumbnailLabelLineCount(filename, textWidth, fontSize)' in info_
         'info-card height must be based on actual wrapped filename/content')
 require('five-line' in info_height and 'std::clamp(desired, minimum, maximum)' in info_height,
         'info-card height may be bounded only by real sidebar space, not a fixed card constant')
-normal_draw = block(MAIN, 'void DrawNormalThumbnailBrowser()', 'void OpenNormalThumbnailSelectionInCompare()')
+shared_chrome_draw = block(MAIN, 'void DrawThumbnailBrowserChrome(', 'void DrawNormalThumbnailBrowserChrome(')
+normal_draw = block(MAIN, 'void DrawNormalThumbnailBrowserChrome(', 'void OpenNormalThumbnailBrowserItem(')
 compare_draw = block(MAIN, 'void DrawCompareThumbnailBrowserChrome(', 'std::vector<std::size_t> CompareEmptyPickerCandidateIndices(')
-require('const float cardHeight=infoCardHeight;' in normal_draw and 'DrawThumbnailInfoFilename' in normal_draw,
-        'normal info card must use measured height and wrapped/highlightable filename drawing')
-require('const float cardHeight=infoCardHeight;' in compare_draw and 'DrawThumbnailInfoFilename' in compare_draw,
-        'compare info card must use the same measured-height rule')
+require('const float cardHeight = infoCardHeight;' in shared_chrome_draw and 'DrawThumbnailInfoFilename' in shared_chrome_draw,
+        'shared info card must use measured height and wrapped/highlightable filename drawing')
+require('DrawThumbnailBrowserChrome(' in normal_draw and 'DrawThumbnailBrowserChrome(' in compare_draw,
+        'normal and compare chrome painters must delegate to shared DrawThumbnailBrowserChrome')
 
 # 5. C and normal Save share one EditCommitCoordinator authority.
 require('class EditCommitCoordinator' in (ROOT / 'src/edit_commit_coordinator.h').read_text(encoding='utf-8'),

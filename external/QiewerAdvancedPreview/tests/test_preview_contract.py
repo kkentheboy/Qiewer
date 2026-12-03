@@ -168,6 +168,42 @@ if host_text:
 prep=text('tools/prepare_deps.ps1')
 for token in ["$OpenExrVersion = '3.3.12'","$ImathVersion = '3.1.12'","$UfbxRevision = 'fcc5d6ba444cfd3eb80677dba5e37e493941abe5'","$CgltfRevision = '85cd62382dfea638278962690cf515023f33ed00'"]:
     check(token in prep,f'Dependency pin missing: {token}')
+# Model material presets are presentation-only and select defaults from actual
+# referenced source resources, never from loader placeholder material slots.
+material_api=text('preview/include/qiewer_preview/preview_api.h')
+for token in ['enum class ModelMaterialPreset','Gray = 0','White = 1','Original = 2',
+              'Gold = 3','Silver = 4','Skin = 5','Clay = 6',
+              'DefaultModelMaterialPreset','EffectiveModelMaterialPreset']:
+    check(token in material_api,f'Model material preset API missing {token}')
+asset=text('preview/include/qiewer_preview/preview_asset.h')
+check('bool sourceAuthored = false;' in asset and
+      'AnalyzeModelMaterialAvailability' in asset and
+      'submesh.materialIndex >= model.materials.size()' in asset,
+      'Source material capability must ignore unused/default placeholder slots')
+loaders=text('preview/src/asset_loaders.cpp')
+check(loaders.count('md.sourceAuthored = true;') >= 2,
+      'Both supported model material loaders must mark authored material records')
+renderer_h=text('preview/include/qiewer_preview/preview_renderer.h')
+renderer_cpp=text('preview/src/preview_renderer.cpp')
+for token in ['SetModelMaterialPreview','HasOriginalModelMaterial','HasOriginalModelTexture']:
+    check(token in renderer_h,
+          f'Model material renderer API missing from its public header: {token}')
+check('SetModelMaterialPreview' in renderer_cpp,
+      'Model material renderer setter implementation is missing')
+check('DefaultModelMaterialPreset(hasOriginalModelTexture_)' in renderer_cpp and
+      'EffectiveModelMaterialPreset(preferredModelMaterialPreset_,hasOriginalModelMaterial_)' in renderer_cpp,
+      'Model preset default/capability must distinguish texture availability from authored materials')
+check('materialOverride' in renderer_cpp and 'ModelMaterialParameters(modelMaterialPreset_)' in renderer_cpp and
+      'if(materialOverride||mg.data.alphaMode!=AlphaMode::Blend)' in renderer_cpp,
+      'Non-original presets must override draw uniforms and use the opaque depth-write pass')
+check('if(shadingParams.y>0.0)' in renderer_cpp and 'float wrappedDiffuse=' in renderer_cpp and
+      'float terminatorBand=' in renderer_cpp and 'float backscatter=' in renderer_cpp and
+      'not volumetric SSS' in renderer_cpp,
+      'Skin preset must use its guarded warm terminator and thin-surface scattering approximation')
+session_h=text('preview/include/qiewer_preview/preview_session.h')
+check('SetModelMaterialPreview(ModelMaterialPreset preset)' in session_h and
+      'activeMode_ == AdvancedPreviewMode::Model3D' in session_h,
+      'PreviewSession must guard material controls to Model3D')
 # No legacy EXR-only public nomenclature after refactor.
 for p in list((ROOT/'preview/include').rglob('*.h'))+list((ROOT/'integration').rglob('*.h')):
     s=p.read_text(encoding='utf-8',errors='replace')

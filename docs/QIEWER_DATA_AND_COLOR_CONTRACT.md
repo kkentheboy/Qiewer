@@ -25,6 +25,25 @@ followed by a unified resolve and post-process pass:
 
 Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
 
+glTF/GLB primitives without a NORMAL attribute use geometric flat normals per
+triangle, calculated after node transformation and handedness/winding conversion.
+Their shared corners are expanded within the existing preview vertex/index
+budgets; UVs remain per corner and any supplied tangent is ignored as required
+for implicit flat normals. Authored normals retain their existing import path.
+This is preview asset preparation and does not modify the source file.
+For a visible back face of a double-sided surface, the renderer reverses the
+final shading normal after normal/height-map evaluation, in both smooth and
+flat display modes. Depth testing and source winding remain unchanged.
+
+Model3D material previews use the same scene-linear shading and display pass.
+`ModelMaterialPreset` and `ModelMaterialParameters` in `preview_api.h` define
+the preset constants. Gold and Silver use distinct roughness values; Skin adds
+a local backscatter approximation rather than a volumetric SSS simulation.
+Overrides bypass source texture sampling without rewriting imported materials
+or optimization/export inputs. Original reuses the current variant's materials.
+Models with usable source textures default to Original; otherwise they default
+to Gray. An unavailable Original choice is disabled in the toolbar menu.
+
 Running-image IPC transports only a maximum-160px premultiplied sRGB BGRA
 rendition sampled from an already accepted host image, not a file reread or an
 embedded thumbnail. The receiving existing panel worker applies its captured
@@ -261,7 +280,10 @@ Rules:
 
 The Model3D renderer adds its default camera-relative key, side fill and back
 lights in scene-linear shading before tone mapping. The side and back lights
-use lower intensity than the key. Shift-drag rotates the model light rig.
+use lower intensity than the key. Ordinary models use restrained fill and
+ambient illumination so the key shadow and changes in surface normal retain
+visible depth; their shadow receiver bias is smaller than material preview's.
+Shift-drag rotates the model light rig.
 PBR material preview retains its dedicated adjustable key and HDR controls.
 
 Raster Chroma results follow the same source/working direction. The bounded

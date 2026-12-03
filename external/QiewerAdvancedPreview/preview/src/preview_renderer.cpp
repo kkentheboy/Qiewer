@@ -181,6 +181,9 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
         float2 grad=(float2(hx-h0,hy-h0))*extraParams.x*120.0;Nt=normalize(float3(Nt.xy-grad,Nt.z));
     }
     N=normalize(T*Nt.x+B*Nt.y+N*Nt.z);
+    // Two-sided surfaces must light their visible back face with the reversed
+    // final shading normal, including normal/height-map perturbations.
+    if (!frontFace) N = -N;
     float3 V=normalize(cameraPos.xyz-i.worldPos);
     float NdotV=max(dot(N,V),0.0);
     float3 F0=lerp(float3(0.04,0.04,0.04),base.rgb,metallic);
@@ -191,6 +194,20 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
     if(environmentParams.w<0.5) {
         color+=directLight(N,V,sideLight.xyz,NdotV,base.rgb,F0,metallic,rough)*sideLight.w;
         color+=directLight(N,V,backLight.xyz,NdotV,base.rgb,F0,metallic,rough)*backLight.w;
+    }
+    // Warm wrapped diffuse softens the Skin preset's direct-light terminator.
+    // These angular terms are a real-time thin-surface approximation, not volumetric SSS.
+    if(shadingParams.y>0.0){
+        float skinStrength=saturate(shadingParams.y);
+        float nDotL=dot(N,Lkey);
+        float wrappedDiffuse=saturate((nDotL+0.62)/1.62);
+        float terminatorBand=smoothstep(-0.72,-0.08,nDotL)*(1.0-smoothstep(0.14,0.72,nDotL));
+        float3 warmTint=base.rgb*float3(1.28,0.74,0.48);
+        color+=warmTint*(0.26*wrappedDiffuse+0.95*terminatorBand)*skinStrength
+            *max(viewParams.w,0.0)*lerp(0.62,1.0,keyShadow);
+        float backscatter=pow(saturate(-nDotL),0.75)*pow(saturate(dot(N,V)),0.45);
+        float3 scatterTint=base.rgb*float3(1.42,0.72,0.50);
+        color+=scatterTint*backscatter*skinStrength*2.2*max(viewParams.w,0.0);
     }
 
     if(texFlags1.w>0.5){
@@ -210,9 +227,19 @@ float4 PSMain(VSOut i, bool frontFace : SV_IsFrontFace):SV_TARGET {
             color+=(kD*base.rgb*diffEnv*0.42 + specEnv*Fenv*0.65)*ao*max(environmentParams.y,0.0);
         }
     } else {
-        color+=base.rgb*(0.10+0.08*(1.0-rough))*ao;
+        // Keep the unlit side readable without filling in model cavities.
+        // Material preview retains its independently controlled lighting.
+        float ambient = environmentParams.w > 0.5
+            ? 0.10+0.08*(1.0-rough) : 0.03+0.025*(1.0-rough);
+        color+=base.rgb*ambient*ao;
     }
     return float4(max(color,0.0),alpha);
+}
+)";
+
+static const char* kWireLineShader = R"(
+float4 PSMain() : SV_TARGET {
+    return float4(0.06, 0.08, 0.11, 0.88);
 }
 )";
 
@@ -677,6 +704,10 @@ bool D3D11PreviewRenderer::InitializeCommonStates(bool isWarp,std::wstring& erro
     if(FAILED(device_->CreateRasterizerState(&rd,&wireRaster_))){error=L"创建线框 RasterizerState 失败。";return false;}
     rd.CullMode=D3D11_CULL_BACK;
     if(FAILED(device_->CreateRasterizerState(&rd,&wireRasterCull_))){error=L"创建线框背面剔除 RasterizerState 失败。";return false;}
+    rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthBias=2;rd.SlopeScaledDepthBias=1.5f;rd.DepthBiasClamp=0.005f;
+    if(FAILED(device_->CreateRasterizerState(&rd,&wireSolidRaster_))){error=L"创建实体线框偏移 RasterizerState 失败。";return false;}
+    rd.CullMode=D3D11_CULL_BACK;
+    if(FAILED(device_->CreateRasterizerState(&rd,&wireSolidRasterCull_))){error=L"创建实体线框背面偏移 RasterizerState 失败。";return false;}
     D3D11_RASTERIZER_DESC srd{};srd.FillMode=D3D11_FILL_SOLID;srd.CullMode=D3D11_CULL_NONE;srd.DepthClipEnable=TRUE;srd.DepthBias=1500;srd.SlopeScaledDepthBias=2.0f;srd.DepthBiasClamp=0.01f;
     if(FAILED(device_->CreateRasterizerState(&srd,&shadowRaster_))){error=L"创建阴影 RasterizerState 失败。";return false;}
 
@@ -684,6 +715,8 @@ bool D3D11PreviewRenderer::InitializeCommonStates(bool isWarp,std::wstring& erro
     if(FAILED(device_->CreateDepthStencilState(&dd,&depthWriteState_))){error=L"创建 DepthState 失败。";return false;}
     dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;
     if(FAILED(device_->CreateDepthStencilState(&dd,&depthReadState_))){error=L"创建透明 DepthState 失败。";return false;}
+    dd.DepthFunc=D3D11_COMPARISON_LESS_EQUAL;
+    if(FAILED(device_->CreateDepthStencilState(&dd,&depthReadLeState_))){error=L"创建线框 DepthState 失败。";return false;}
 
     D3D11_BLEND_DESC bl{};bl.RenderTarget[0].BlendEnable=TRUE;bl.RenderTarget[0].SrcBlend=D3D11_BLEND_SRC_ALPHA;bl.RenderTarget[0].DestBlend=D3D11_BLEND_INV_SRC_ALPHA;bl.RenderTarget[0].BlendOp=D3D11_BLEND_OP_ADD;bl.RenderTarget[0].SrcBlendAlpha=D3D11_BLEND_ONE;bl.RenderTarget[0].DestBlendAlpha=D3D11_BLEND_INV_SRC_ALPHA;bl.RenderTarget[0].BlendOpAlpha=D3D11_BLEND_OP_ADD;bl.RenderTarget[0].RenderTargetWriteMask=D3D11_COLOR_WRITE_ENABLE_ALL;
     if(FAILED(device_->CreateBlendState(&bl,&alphaBlendState_))){error=L"创建透明 BlendState 失败。";return false;}
@@ -725,6 +758,9 @@ bool D3D11PreviewRenderer::CreateShaders(std::wstring& error){
     ComPtr<ID3DBlob> vs,ps;
     if(!Compile(kModelShader,"VSMain","vs_5_0",vs,error)||!Compile(kModelShader,"PSMain","ps_5_0",ps,error))return false;
     if(FAILED(device_->CreateVertexShader(vs->GetBufferPointer(),vs->GetBufferSize(),nullptr,&modelVS_))||FAILED(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&modelPS_))){error=L"创建 PBR Shader 失败。";return false;}
+    ps.Reset();
+    if(!Compile(kWireLineShader,"PSMain","ps_5_0",ps,error))return false;
+    if(FAILED(device_->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&wireLinePS_))){error=L"创建四边线框 Shader 失败。";return false;}
     D3D11_INPUT_ELEMENT_DESC il[]={{"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},{"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},{"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,24,D3D11_INPUT_PER_VERTEX_DATA,0},{"TEXCOORD",1,DXGI_FORMAT_R32G32_FLOAT,0,32,D3D11_INPUT_PER_VERTEX_DATA,0},{"TANGENT",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,40,D3D11_INPUT_PER_VERTEX_DATA,0}};
     if(FAILED(device_->CreateInputLayout(il,5,vs->GetBufferPointer(),vs->GetBufferSize(),&modelLayout_))){error=L"创建模型 InputLayout 失败。";return false;}
     D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(ModelCB);bd.Usage=D3D11_USAGE_DYNAMIC;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;bd.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
@@ -1026,7 +1062,26 @@ bool D3D11PreviewRenderer::PrepareModel(const ModelData&m,PreparedModel&out,std:
     auto upload=[&](const TextureImagePtr&p,bool isSrgb){if(!p)return ComPtr<ID3D11ShaderResourceView>{};auto&map=isSrgb?srgb:linear;auto it=map.find(p.get());if(it!=map.end())return it->second;auto s=CreateLdrTexture(p,isSrgb);map[p.get()]=s;return s;};
     out.materials.reserve(m.materials.size());for(const auto&mat:m.materials){PreparedMaterial g{};g.data=mat;g.baseColor=upload(mat.baseColorTexture,true);g.normal=upload(mat.normalTexture,false);g.roughness=upload(mat.roughnessTexture,false);g.metallic=upload(mat.metallicTexture,false);g.ao=upload(mat.aoTexture,false);g.height=upload(mat.heightTexture,false);g.opacity=upload(mat.opacityTexture,false);g.data.baseColorTexture.reset();g.data.normalTexture.reset();g.data.roughnessTexture.reset();g.data.metallicTexture.reset();g.data.aoTexture.reset();g.data.heightTexture.reset();g.data.opacityTexture.reset();out.materials.push_back(std::move(g));}
     out.sourceFaces = m.sourceFaces;
-    if(out.materials.empty())out.materials.emplace_back();out.submeshes=m.submeshes;out.boundsMin=m.boundsMin;out.boundsMax=m.boundsMax;out.materialPreview=m.materialPreview;return true;
+    if(!m.wireframeEdgeIndices.empty()){
+        const uint64_t edgeBytes = static_cast<uint64_t>(m.wireframeEdgeIndices.size()) * sizeof(uint32_t);
+        if(edgeBytes <= std::numeric_limits<UINT>::max()){
+            D3D11_BUFFER_DESC ebd{};ebd.ByteWidth=static_cast<UINT>(edgeBytes);ebd.Usage=D3D11_USAGE_IMMUTABLE;ebd.BindFlags=D3D11_BIND_INDEX_BUFFER;
+            D3D11_SUBRESOURCE_DATA einit{};einit.pSysMem=m.wireframeEdgeIndices.data();
+            if(SUCCEEDED(device_->CreateBuffer(&ebd,&einit,&out.wireEdgeIb))){
+                out.wireEdgeIndexCount=static_cast<uint32_t>(m.wireframeEdgeIndices.size());
+            }
+        }
+    }
+    if(out.materials.empty())out.materials.emplace_back();out.submeshes=m.submeshes;out.boundsMin=m.boundsMin;out.boundsMax=m.boundsMax;out.materialPreview=m.materialPreview;
+    out.hasOriginalMaterial=AnalyzeModelMaterialAvailability(m).hasOriginalMaterial;
+    for(const auto&sm:out.submeshes){
+        if(sm.materialIndex>=out.materials.size())continue;
+        const auto&material=out.materials[sm.materialIndex];
+        const bool hasTexture=material.baseColor.Get()!=nullptr||material.normal.Get()!=nullptr||material.roughness.Get()!=nullptr||material.metallic.Get()!=nullptr||material.ao.Get()!=nullptr||material.height.Get()!=nullptr||material.opacity.Get()!=nullptr;
+        out.hasOriginalMaterial=out.hasOriginalMaterial||hasTexture;
+        out.hasOriginalTexture=out.hasOriginalTexture||hasTexture;
+    }
+    return true;
 }
 
 bool D3D11PreviewRenderer::PrepareHdr(const HdrImageData&img,bool buildMips,PreparedImage&out,std::wstring&error) const{out={};if(!CreateHdrTexture(img,buildMips,out.texture,out.srv,error))return false;out.width=img.width;out.height=img.height;out.equirectangular=img.explicitEquirectangular;out.suggestedEquirectangular=img.suggestedEquirectangular;out.hdrImage=true;return true;}
@@ -1039,21 +1094,24 @@ void D3D11PreviewRenderer::ReleaseModelContent(){
         ctx_->IASetVertexBuffers(0u,1u,&nullVertexBuffer,&zero,&zero);
         ctx_->IASetIndexBuffer(nullptr,DXGI_FORMAT_R32_UINT,0u);
     }
-    vb_.Reset();ib_.Reset();materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};
+    vb_.Reset();ib_.Reset();wireEdgeIb_.Reset();wireEdgeIndexCount_=0u;materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};
     sourceModelFaces_ = {};
     materials_.shrink_to_fit();submeshes_.shrink_to_fit();
 }
 void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;image2DPresentationRect_={};}
 
 void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){
+    modelMaterialPreset_=ModelMaterialPreset::Gray;
+    preferredModelMaterialPreset_=ModelMaterialPreset::Gray;
+    modelMaterialPresetCustomized_=false;
     ClearEnvironment();
     CommitModelPreservingViewAndEnvironment(std::move(m));
     smoothShading_ = true;
     environmentEnabled_ = true;
     ResetView();
 }
-void D3D11PreviewRenderer::CommitModelPreservingViewAndEnvironment(PreparedModel&&m){ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;sourceModelFaces_=m.sourceFaces;mode_=Mode::Model;}
-void D3D11PreviewRenderer::CommitImage(PreparedImage&&img){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();materialPreview_=false;imageTexture_=std::move(img.texture);imageSRV_=std::move(img.srv);imageWidth_=img.width;imageHeight_=img.height;imageSuggested360_=img.equirectangular||img.suggestedEquirectangular;image360_=false;imageHdr_=img.hdrImage;mode_=Mode::Image;environmentEnabled_=true;ResetView();}
+void D3D11PreviewRenderer::CommitModelPreservingViewAndEnvironment(PreparedModel&&m){ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);wireEdgeIb_=std::move(m.wireEdgeIb);wireEdgeIndexCount_=m.wireEdgeIndexCount;submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;hasOriginalModelMaterial_=m.hasOriginalMaterial;hasOriginalModelTexture_=m.hasOriginalTexture;if(!modelMaterialPresetCustomized_)preferredModelMaterialPreset_=DefaultModelMaterialPreset(hasOriginalModelTexture_);modelMaterialPreset_=EffectiveModelMaterialPreset(preferredModelMaterialPreset_,hasOriginalModelMaterial_);sourceModelFaces_=m.sourceFaces;mode_=Mode::Model;}
+void D3D11PreviewRenderer::CommitImage(PreparedImage&&img){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();materialPreview_=false;hasOriginalModelMaterial_=false;hasOriginalModelTexture_=false;modelMaterialPreset_=ModelMaterialPreset::Gray;preferredModelMaterialPreset_=ModelMaterialPreset::Gray;modelMaterialPresetCustomized_=false;imageTexture_=std::move(img.texture);imageSRV_=std::move(img.srv);imageWidth_=img.width;imageHeight_=img.height;imageSuggested360_=img.equirectangular||img.suggestedEquirectangular;image360_=false;imageHdr_=img.hdrImage;mode_=Mode::Image;environmentEnabled_=true;ResetView();}
 D3D11PreviewRenderer::FlatImagePresentation D3D11PreviewRenderer::CaptureFlatImage() const {
     if (mode_ != Mode::Image || image360_ || !imageSRV_) return {};
     return {{imageTexture_, imageSRV_, imageWidth_, imageHeight_, false, imageSuggested360_, imageHdr_},
@@ -1120,14 +1178,30 @@ void D3D11PreviewRenderer::ClearContent(){
     wireframe_=false;
     environmentEnabled_=true;
     materialPreview_=false;
+    modelMaterialPreset_=ModelMaterialPreset::Gray;
+    preferredModelMaterialPreset_=ModelMaterialPreset::Gray;
+    modelMaterialPresetCustomized_=false;
+    hasOriginalModelMaterial_=false;
+    hasOriginalModelTexture_=false;
+}
+
+bool D3D11PreviewRenderer::SetModelMaterialPreview(ModelMaterialPreset preset) noexcept {
+    if (mode_ != Mode::Model || materialPreview_ || !IsValidModelMaterialPreset(preset) ||
+        (preset == ModelMaterialPreset::Original && !hasOriginalModelMaterial_)) {
+        return false;
+    }
+    preferredModelMaterialPreset_ = preset;
+    modelMaterialPreset_ = preset;
+    modelMaterialPresetCustomized_ = true;
+    return true;
 }
 
 ID3D11SamplerState* D3D11PreviewRenderer::MaterialSampler(const TextureSamplingData&s) const{const size_t f=(size_t)s.filter,u=(size_t)s.wrapU,v=(size_t)s.wrapV;const size_t ix=std::min<size_t>(17,f*9+u*3+v);return materialSamplers_[ix].Get();}
 
 void D3D11PreviewRenderer::FitModel(){if(mode_!=Mode::Model)return;target_={(boundsMin_.x+boundsMax_.x)*0.5f,(boundsMin_.y+boundsMax_.y)*0.5f,(boundsMin_.z+boundsMax_.z)*0.5f};float dx=boundsMax_.x-boundsMin_.x,dy=boundsMax_.y-boundsMin_.y,dz=boundsMax_.z-boundsMin_.z;modelRadius_=std::max(0.001f,0.5f*std::sqrt(dx*dx+dy*dy+dz*dz));distance_=modelRadius_*2.8f*sinf(XM_PIDIV4*0.5f)/sinf(ModelVerticalFov()*0.5f);}
 void D3D11PreviewRenderer::ResetView(){if(mode_==Mode::Model){yaw_=0.65f;pitch_=0.35f;roll_=0.0f;modelFocalLengthMm_=kDefaultModelFocalLengthMm;FitModel();lightYaw_=materialPreview_?-2.1815f:0.0f;lightPitch_=materialPreview_?-1.0228175f:0.0f;}else if(mode_==Mode::Image){imageYaw_=0;imagePitch_=0;imageRoll_=0.0f;imageFov_=90.0f;imageZoom_=1.0f;imagePanX_=imagePanY_=0.0f;}}
-void D3D11PreviewRenderer::Orbit(float dx,float dy){if(mode_==Mode::Model){yaw_+=dx*0.008f;pitch_=std::clamp(pitch_-dy*0.008f,-1.50f,1.50f);}else if(mode_==Mode::Image&&image360_){imageYaw_+=dx*0.0035f;imagePitch_=std::clamp(imagePitch_+dy*0.0035f,-1.50f,1.50f);}}
-void D3D11PreviewRenderer::Roll(float dx){if(!std::isfinite(dx))return;if(mode_==Mode::Model){roll_=std::remainder(roll_-dx*0.008f,XM_2PI);}else if(mode_==Mode::Image&&image360_){imageRoll_=std::remainder(imageRoll_-dx*0.008f,XM_2PI);}}
+void D3D11PreviewRenderer::Orbit(float dx,float dy){if(mode_==Mode::Model){yaw_+=dx*0.0056f;pitch_=std::clamp(pitch_-dy*0.0056f,-1.50f,1.50f);}else if(mode_==Mode::Image&&image360_){imageYaw_+=dx*0.0035f;imagePitch_=std::clamp(imagePitch_+dy*0.0035f,-1.50f,1.50f);}}
+void D3D11PreviewRenderer::Roll(float dx){if(!std::isfinite(dx))return;if(mode_==Mode::Model){roll_=std::remainder(roll_-dx*0.0056f,XM_2PI);}else if(mode_==Mode::Image&&image360_){imageRoll_=std::remainder(imageRoll_-dx*0.008f,XM_2PI);}}
 void D3D11PreviewRenderer::ResetRoll() noexcept{if(mode_==Mode::Model)roll_=0.0f;else if(mode_==Mode::Image)imageRoll_=0.0f;}
 void D3D11PreviewRenderer::OrbitLight(float dx,float dy){if(mode_!=Mode::Model)return;lightYaw_+=dx*0.008f;lightPitch_=std::clamp(lightPitch_+dy*0.008f,-1.50f,1.50f);}
 float D3D11PreviewRenderer::ImageActualZoom() const noexcept {
@@ -1346,7 +1420,7 @@ void D3D11PreviewRenderer::RenderShadowPass(const XMFLOAT4& lightDir, XMMATRIX& 
     ctx_->VSSetConstantBuffers(0,1,shadowCB_.GetAddressOf());
     for(const auto&sm:submeshes_){
         const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();
-        if(mg.data.alphaMode!=AlphaMode::Blend)ctx_->DrawIndexed(sm.indexCount,sm.indexStart,0);
+        if((!materialPreview_&&modelMaterialPreset_!=ModelMaterialPreset::Original)||mg.data.alphaMode!=AlphaMode::Blend)ctx_->DrawIndexed(sm.indexCount,sm.indexStart,0);
     }
     ctx_->OMSetRenderTargets(0,nullptr,nullptr);
 }
@@ -1394,6 +1468,8 @@ void D3D11PreviewRenderer::Render(bool present){
     if(dsv_)ctx_->ClearDepthStencilView(dsv_.Get(),D3D11_CLEAR_DEPTH,1.0f,0);
     D3D11_VIEWPORT vp{};vp.Width=(float)width_;vp.Height=(float)height_;vp.MinDepth=0;vp.MaxDepth=1;ctx_->RSSetViewports(1,&vp);ctx_->RSSetState(raster_.Get());
     if(mode_==Mode::Model&&vb_&&ib_){
+        const bool materialOverride=!materialPreview_&&modelMaterialPreset_!=ModelMaterialPreset::Original;
+        const ModelMaterialPresetParameters presetParameters=ModelMaterialParameters(modelMaterialPreset_);
         XMMATRIX view,proj;XMVECTOR eye;ComputeCamera(view,proj,eye);
         XMFLOAT3 eye3{};
         XMStoreFloat3(&eye3, eye);
@@ -1413,8 +1489,8 @@ void D3D11PreviewRenderer::Render(bool present){
                 return result;
             };
             lightDir = light(0.55f, -0.78f, 0.72f, 0.0f);
-            sideLight = light(0.90f, 0.22f, -0.55f, 1.15f);
-            backLight = light(0.45f, 0.75f, 0.85f, 0.70f);
+            sideLight = light(0.90f, 0.22f, -0.55f, 0.30f);
+            backLight = light(0.45f, 0.75f, 0.85f, 0.40f);
         }
 
         XMMATRIX lightViewProj = XMMatrixIdentity();
@@ -1437,24 +1513,37 @@ void D3D11PreviewRenderer::Render(bool present){
         UINT stride=sizeof(Vertex),offset=0;
         ctx_->IASetInputLayout(modelLayout_.Get());ctx_->IASetVertexBuffers(0,1,vb_.GetAddressOf(),&stride,&offset);ctx_->IASetIndexBuffer(ib_.Get(),DXGI_FORMAT_R32_UINT,0);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(modelVS_.Get(),nullptr,0);ctx_->PSSetShader(modelPS_.Get(),nullptr,0);ctx_->VSSetConstantBuffers(0,1,modelCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,modelCB_.GetAddressOf());
 
+        const bool quadWireOverlay = wireframe_ && wireEdgeIb_ && wireEdgeIndexCount_ >= 2u && wireLinePS_ &&
+                                     wireSolidRaster_ && wireSolidRasterCull_ && depthReadLeState_;
         const bool iblReady = (irradianceSrv_ && prefilterSrv_ && brdfLutSrv_);
         auto draw=[&](const SubmeshData&sm){
             const PreparedMaterial&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();const auto&m=mg.data;
-            ctx_->RSSetState(wireframe_ ? (m.doubleSided?wireRaster_.Get():wireRasterCull_.Get()) : (m.doubleSided?raster_.Get():rasterCull_.Get()));
+            ID3D11RasterizerState* rsState = nullptr;
+            if (quadWireOverlay) {
+                rsState = m.doubleSided ? wireSolidRaster_.Get() : wireSolidRasterCull_.Get();
+            } else if (wireframe_) {
+                rsState = m.doubleSided ? wireRaster_.Get() : wireRasterCull_.Get();
+            } else {
+                rsState = m.doubleSided ? raster_.Get() : rasterCull_.Get();
+            }
+            ctx_->RSSetState(rsState);
             ModelCB cb{};XMStoreFloat4x4(&cb.viewProj,vpM);XMStoreFloat4x4(&cb.lightViewProj,lvpM);
-            cb.cameraPos={eye3.x,eye3.y,eye3.z,1};cb.lightDir=lightDir;cb.baseColorFactor=m.baseColor;
+            cb.cameraPos={eye3.x,eye3.y,eye3.z,1};cb.lightDir=lightDir;cb.baseColorFactor=materialOverride
+                ?XMFLOAT4{presetParameters.red,presetParameters.green,presetParameters.blue,1.0f}:m.baseColor;
             cb.sideLight=sideLight;cb.backLight=backLight;
             cb.shadingParams.x = (!materialPreview_ && !smoothShading_) ? 1.0f : 0.0f;
+            cb.shadingParams.y = materialOverride ? presetParameters.subsurface : 0.0f;
             cb.shadowParams = {
                 shadowActive ? 1.0f : 0.0f,
                 1.0f / static_cast<float>(std::max(1u, shadowMapSize_)),
-                0.0018f,
+                materialPreview_ ? 0.0018f : 0.00045f,
                 iblReady ? 1.0f : 0.0f
             };
-            const float metallicFactor=(materialPreview_&&!mg.metallic)?std::clamp(pbrPreviewState_.scalarMetallic,0.0f,1.0f):m.metallic;
-            cb.pbrParams={metallicFactor,m.roughness,m.ao,m.normalScale};cb.extraParams={m.heightScale,m.opacity,(float)m.alphaMode,m.alphaCutoff};
-            cb.texFlags0={mg.baseColor?1.0f:0.0f,mg.normal?1.0f:0.0f,mg.roughness?1.0f:0.0f,mg.metallic?1.0f:0.0f};
-            cb.texFlags1={mg.ao?1.0f:0.0f,mg.height?1.0f:0.0f,mg.opacity?1.0f:0.0f,(envSRV_&&environmentEnabled_)?1.0f:0.0f};
+            const float metallicFactor=materialOverride?presetParameters.metallic:(materialPreview_&&!mg.metallic?std::clamp(pbrPreviewState_.scalarMetallic,0.0f,1.0f):m.metallic);
+            cb.pbrParams=materialOverride?XMFLOAT4{metallicFactor,presetParameters.roughness,1.0f,0.0f}:XMFLOAT4{metallicFactor,m.roughness,m.ao,m.normalScale};
+            cb.extraParams=materialOverride?XMFLOAT4{0.0f,1.0f,static_cast<float>(AlphaMode::Opaque),0.5f}:XMFLOAT4{m.heightScale,m.opacity,static_cast<float>(m.alphaMode),m.alphaCutoff};
+            cb.texFlags0=materialOverride?XMFLOAT4{}:XMFLOAT4{mg.baseColor?1.0f:0.0f,mg.normal?1.0f:0.0f,mg.roughness?1.0f:0.0f,mg.metallic?1.0f:0.0f};
+            cb.texFlags1=materialOverride?XMFLOAT4{0.0f,0.0f,0.0f,(envSRV_&&environmentEnabled_)?1.0f:0.0f}:XMFLOAT4{mg.ao?1.0f:0.0f,mg.height?1.0f:0.0f,mg.opacity?1.0f:0.0f,(envSRV_&&environmentEnabled_)?1.0f:0.0f};
             const TextureSamplingData* sampling[7]={&m.baseColorSampling,&m.normalSampling,&m.roughnessSampling,&m.metallicSampling,&m.aoSampling,&m.heightSampling,&m.opacitySampling};
             for(int i=0;i<7;++i){const auto&sp=*sampling[i];cb.uvOS[i]={sp.offset.x,sp.offset.y,sp.scale.x,sp.scale.y};cb.uvRC[i]={cosf(sp.rotation),sinf(sp.rotation),(float)sp.texCoord,i==1?m.normalYSign:(float)sp.channel};}
             cb.viewParams={advancedColorOutput_?1.0f:0.0f,materialPreview_?static_cast<float>(pbrPreviewState_.viewMode):0.0f,materialPreview_?std::clamp(pbrPreviewState_.uvTiling,0.1f,32.0f):1.0f,materialPreview_?std::max(0.0f,pbrPreviewState_.lightIntensity):1.0f};
@@ -1467,8 +1556,27 @@ void D3D11PreviewRenderer::Render(bool present){
             ID3D11ShaderResourceView* vsHeight=mg.height.Get();ctx_->VSSetShaderResources(5,1,&vsHeight);ID3D11SamplerState* vsHeightSampler=MaterialSampler(m.heightSampling);ctx_->VSSetSamplers(5,1,&vsHeightSampler);
             ctx_->DrawIndexed(sm.indexCount,sm.indexStart,0);
         };
-        ctx_->OMSetDepthStencilState(depthWriteState_.Get(),0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode!=AlphaMode::Blend)draw(sm);}
-        std::vector<const SubmeshData*> transparent;for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode==AlphaMode::Blend)transparent.push_back(&sm);}std::sort(transparent.begin(),transparent.end(),[&](const SubmeshData*a,const SubmeshData*b){auto dist=[&](const SubmeshData*s){float x=s->center.x-eye3.x,y=s->center.y-eye3.y,z=s->center.z-eye3.z;return x*x+y*y+z*z;};return dist(a)>dist(b);});if(!transparent.empty()){const float blendFactor[4]={0,0,0,0};ctx_->OMSetDepthStencilState(depthReadState_.Get(),0);ctx_->OMSetBlendState(alphaBlendState_.Get(),blendFactor,0xffffffff);for(const auto*sm:transparent)draw(*sm);}
+        ctx_->OMSetDepthStencilState(depthWriteState_.Get(),0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(materialOverride||mg.data.alphaMode!=AlphaMode::Blend)draw(sm);}
+        std::vector<const SubmeshData*> transparent;if(!materialOverride){for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode==AlphaMode::Blend)transparent.push_back(&sm);}}std::sort(transparent.begin(),transparent.end(),[&](const SubmeshData*a,const SubmeshData*b){auto dist=[&](const SubmeshData*s){float x=s->center.x-eye3.x,y=s->center.y-eye3.y,z=s->center.z-eye3.z;return x*x+y*y+z*z;};return dist(a)>dist(b);});if(!transparent.empty()){const float blendFactor[4]={0,0,0,0};ctx_->OMSetDepthStencilState(depthReadState_.Get(),0);ctx_->OMSetBlendState(alphaBlendState_.Get(),blendFactor,0xffffffff);for(const auto*sm:transparent)draw(*sm);}
+        if (quadWireOverlay) {
+            ModelCB wireCb{};
+            XMStoreFloat4x4(&wireCb.viewProj, vpM);
+            XMStoreFloat4x4(&wireCb.lightViewProj, XMMatrixIdentity());
+            D3D11_MAPPED_SUBRESOURCE wmap{};
+            if (SUCCEEDED(ctx_->Map(modelCB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &wmap))) {
+                std::memcpy(wmap.pData, &wireCb, sizeof(wireCb));
+                ctx_->Unmap(modelCB_.Get(), 0);
+            }
+            const float blendFactor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            ctx_->RSSetState(raster_.Get());
+            ctx_->OMSetDepthStencilState(depthReadLeState_.Get(), 0);
+            ctx_->OMSetBlendState(alphaBlendState_.Get(), blendFactor, 0xffffffff);
+            ctx_->IASetIndexBuffer(wireEdgeIb_.Get(), DXGI_FORMAT_R32_UINT, 0);
+            ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+            ctx_->VSSetShader(modelVS_.Get(), nullptr, 0);
+            ctx_->PSSetShader(wireLinePS_.Get(), nullptr, 0);
+            ctx_->DrawIndexed(wireEdgeIndexCount_, 0u, 0);
+        }
         ID3D11ShaderResourceView*nulls[12]={};ctx_->PSSetShaderResources(0,12,nulls);ID3D11ShaderResourceView* nullVs=nullptr;ctx_->VSSetShaderResources(5,1,&nullVs);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);
         if(hdrColorRtv_) RenderPostProcess();
     } else if (mode_ == Mode::Image && imageSRV_) {

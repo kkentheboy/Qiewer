@@ -310,7 +310,8 @@ public:
                 (type == MessageType::LoadModel || type == MessageType::Resize ||
                  type == MessageType::ActivateStagedModel || type == MessageType::Environment ||
                  type == MessageType::Control || type == MessageType::OptimizeModel ||
-                 type == MessageType::SwitchModelVariant || type == MessageType::ExportOptimizedModel)) {
+                 type == MessageType::SwitchModelVariant || type == MessageType::ExportOptimizedModel ||
+                 type == MessageType::SetModelMaterialPreset)) {
                 if (header.payloadSize > 0u) {
                     std::vector<std::uint8_t> drain(header.payloadSize);
                     if (!ReadExact(pipe_.Get(), drain.data(), header.payloadSize)) {
@@ -345,6 +346,10 @@ public:
                 if (!HandleControl(header)) return 23;
                 continue;
             }
+            if (type == MessageType::SetModelMaterialPreset) {
+                if (!HandleModelMaterialPreset(header)) return 32;
+                continue;
+            }
             if (type == MessageType::OptimizeModel) {
                 if (!HandleOptimizeModel(header)) return 29;
                 continue;
@@ -377,7 +382,11 @@ private:
 
         const std::uint64_t generation = header.generation.Value();
         if (sharedTexture_ &&
-            (sharedDescriptor_.width != payload.width || sharedDescriptor_.height != payload.height)) {
+            (generation != currentGeneration_ || path != currentPath_ ||
+             sharedDescriptor_.width != payload.width || sharedDescriptor_.height != payload.height)) {
+            // The old host lease retains its last complete frame. A new scene
+            // needs a fresh producer even at the same size: a retired material
+            // or interaction frame may still hold the old mutex at key=1.
             ReleaseCommittedSurfaceOnly();
         }
         session_.Resize(payload.width, payload.height);
@@ -512,6 +521,25 @@ private:
         hasEnvironment_ = true;
         if (!RenderAndPublish(error)) return SendError(header, Status::RenderFailed, error);
         return SendResult(header, Status::Ok, {});
+    }
+
+    bool HandleModelMaterialPreset(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(ModelMaterialPresetPayload)) return false;
+        ModelMaterialPresetPayload payload{};
+        if (!ReadExact(pipe_.Get(), &payload, sizeof(payload))) return false;
+        if (payload.preset > 6u || payload.reserved[0] || payload.reserved[1] || payload.reserved[2])
+            return SendError(header, Status::InvalidPayload, L"Invalid model material preset.");
+        if (currentPath_.empty() || header.generation.Value() != currentGeneration_)
+            return SendError(header, Status::Cancelled, L"Model material request is no longer current.");
+        const auto prior = session_.ModelMaterialPreview();
+        if (!session_.SetModelMaterialPreview(static_cast<qiewer::preview::ModelMaterialPreset>(payload.preset)))
+            return SendError(header, Status::InvalidPayload, L"Model material is unavailable.");
+        std::wstring error;
+        if (!RenderAndPublish(error)) {
+            session_.SetModelMaterialPreview(prior);
+            return SendError(header, Status::RenderFailed, error);
+        }
+        return SendSurface(header);
     }
 
     bool HandleControl(const MessageHeader& header) {
@@ -809,6 +837,8 @@ private:
         payload.hasAlphaMaterial = originalTextureSummary_.hasAlphaMaterial;
         payload.activeVariant = activeVariant_;
         payload.hasOptimizedVariant = (optimizedResult_ && optimizedResult_->model) ? 1u : 0u;
+        payload.hasOriginalMaterial = session_.HasOriginalModelMaterial() ? 1u : 0u;
+        payload.materialPreset = static_cast<std::uint8_t>(session_.ModelMaterialPreview());
         if (optimizedResult_) {
             payload.uvChartCount = optimizedResult_->stats.uvChartCount;
             payload.bakedTextureEdge = optimizedResult_->stats.bakedTextureWidth;

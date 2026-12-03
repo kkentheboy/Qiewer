@@ -1,5 +1,6 @@
 #include <qiewer_preview/optimize/model_optimize_pipeline.h>
 
+#include "instant_remesher_internal.h"
 #include "mesh_cleanup_internal.h"
 #include "unlit_texture_transfer_internal.h"
 
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace DirectX;
@@ -185,6 +187,8 @@ bool UnwrapWithXatlas(
     std::uint32_t targetTexSize,
     std::uint32_t paddingPx,
     ModelData& outModel,
+    const std::vector<std::uint32_t>& inputTopology,
+    std::vector<std::uint32_t>& outputTopology,
     std::uint32_t& outChartCount,
     std::wstring& error,
     const OptimizeCancelFn& cancelled,
@@ -260,9 +264,17 @@ bool UnwrapWithXatlas(
     const float invH = 1.0f / static_cast<float>(atlas->height);
 
     outModel.vertices.resize(xm.vertexCount);
+    outputTopology.clear();
+    std::vector<std::uint32_t> firstTopologyVertex(mesh.positions.size(), UINT32_MAX);
+    if (!inputTopology.empty()) outputTopology.resize(xm.vertexCount);
     for (std::uint32_t i = 0u; i < xm.vertexCount; ++i) {
         const xatlas::Vertex& xv = xm.vertexArray[i];
         const std::uint32_t srcIdx = xv.xref < mesh.positions.size() ? xv.xref : 0u;
+        if (!inputTopology.empty()) {
+            const auto topology = inputTopology[srcIdx];
+            if (firstTopologyVertex[topology] == UINT32_MAX) firstTopologyVertex[topology] = i;
+            outputTopology[i] = firstTopologyVertex[topology];
+        }
         Vertex v{};
         v.position = mesh.positions[srcIdx];
         v.normal = srcIdx < mesh.normals.size() ? mesh.normals[srcIdx] : XMFLOAT3{0.0f, 1.0f, 0.0f};
@@ -305,7 +317,7 @@ bool RunModelOptimizePipeline(
     const bool hasTextures = (texSummary.hasAnyTexture != 0u);
     const bool runUvAndBake = hasTextures && options.enableBake &&
                               (options.uvStrategy == OptimizeUvStrategy::RebuildAndBake);
-    const bool preserveOriginalUv = hasTextures &&
+    const bool preserveOriginalUv = hasTextures && !options.enableRetopo &&
                                     (!options.enableBake || options.uvStrategy == OptimizeUvStrategy::PreserveOriginalUv);
     outResult.stats.skippedUvAndBake = !runUvAndBake;
 
@@ -331,14 +343,17 @@ bool RunModelOptimizePipeline(
     }
 
     // =========================================================================
-    // Stage 2: Retopology / Curvature-Adaptive Decimation + Symmetry + Quad
+    // Stage 2: Instant Field-Aligned Retopology (4-Sy Pure Quad / 6-Sy Triangles)
     // =========================================================================
     bool usedSymmetry = false;
     float symmetryPlaneCoord = 0.0f;
-    if (options.enableRetopo) {
-        EmitProgress(progress, ModelOptimizeStage::Retopo, 0.1f, L"② 正在分析曲率特征与对称轴…");
+    const bool buildQuads = options.enableRetopo && (options.faceType == OptimizeFaceType::QuadDominant);
+    bool usedInstantRemesh = false;
 
-        if (options.symmetryAxis != OptimizeSymmetryAxis::None && !preserveOriginalUv) {
+    if (options.enableRetopo) {
+        EmitProgress(progress, ModelOptimizeStage::Retopo, 0.05f, L"② 正在分析几何特征与对称轴…");
+
+        if (options.symmetryAxis != OptimizeSymmetryAxis::None) {
             usedSymmetry = detail::SliceMeshForSymmetry(
                 work, options.symmetryAxis, options.symmetryCenter, symmetryPlaneCoord);
         }
@@ -356,32 +371,100 @@ bool RunModelOptimizePipeline(
             targetTris = std::max<std::size_t>(4u, targetTris / 2u);
         }
 
-        detail::ComputeSimplificationVertexLocks(
-            work, options.preserveSharpEdges, options.sharpAngleDeg, options.preserveBorders);
+        detail::InstantRemeshOptions remeshOpts{};
+        remeshOpts.symmetry = buildQuads ? 4 : 6;
+        remeshOpts.targetTriangles = targetTris;
+        remeshOpts.pureQuadSubdivision = true;
+        remeshOpts.preserveSharpEdges = options.preserveSharpEdges;
+        remeshOpts.sharpAngleDeg = options.sharpAngleDeg;
+        remeshOpts.preserveBorders = options.preserveBorders;
+        remeshOpts.hasSymmetryPlane = usedSymmetry;
+        remeshOpts.symmetryAxis = options.symmetryAxis;
+        remeshOpts.symmetryPlaneCoord = symmetryPlaneCoord;
 
-        EmitProgress(progress, ModelOptimizeStage::Retopo, 0.45f, L"② 正在执行曲率自适应减面…");
-        const bool needLocks = usedSymmetry || options.preserveSharpEdges || options.preserveBorders;
-        if (!SimplifyWorkingMesh(work, targetTris * 3u, preserveOriginalUv, needLocks, cancelled)) {
+        detail::InstantRemeshOutput remeshOut{};
+        usedInstantRemesh = detail::RunInstantRemesh(
+            work, remeshOpts, remeshOut, cancelled, progress);
+        if (IsCancelled(cancelled)) {
             error = L"用户已取消优化。";
             return false;
         }
 
-        if (usedSymmetry) {
-            EmitProgress(progress, ModelOptimizeStage::Retopo, 0.75f, L"② 正在镜像缝合对称网格…");
-            detail::MirrorAndWeldSymmetryMesh(work, options.symmetryAxis, symmetryPlaneCoord);
+        if (usedInstantRemesh) {
+            work.positions = std::move(remeshOut.positions);
+            work.normals = std::move(remeshOut.normals);
+            work.indices = std::move(remeshOut.triIndices);
+            work.triMaterials.assign(work.indices.size() / 3u, 0u);
+            work.uvs.clear();
+            work.vertexLocks.clear();
+            work.hasValidUvs = false;
+
+            if (buildQuads) {
+                outResult.quadFaces = std::move(remeshOut.quadFaces);
+                outResult.triFaces = std::move(remeshOut.triFaces);
+                if (usedSymmetry) {
+                    EmitProgress(progress, ModelOptimizeStage::Retopo, 0.92f, L"② 正在镜像缝合对称四边形网格…");
+                    detail::MirrorAndWeldQuadTopology(
+                        work, outResult.quadFaces, outResult.triFaces,
+                        options.symmetryAxis, symmetryPlaneCoord);
+                }
+                outResult.stats.usedQuadDominant = true;
+            } else {
+                if (usedSymmetry) {
+                    EmitProgress(progress, ModelOptimizeStage::Retopo, 0.92f, L"② 正在镜像缝合对称三角网格…");
+                    detail::MirrorAndWeldSymmetryMesh(work, options.symmetryAxis, symmetryPlaneCoord);
+                    detail::RecomputeSmoothNormals(work);
+                }
+                const std::size_t tc = work.indices.size() / 3u;
+                outResult.triFaces.reserve(tc);
+                for (std::size_t t = 0; t < tc; ++t) {
+                    outResult.triFaces.push_back({
+                        work.indices[t * 3u + 0u],
+                        work.indices[t * 3u + 1u],
+                        work.indices[t * 3u + 2u],
+                    });
+                }
+            }
+            if (remeshOut.preservedSourceConnectivity && !detail::RebuildSourceRetopoShading(
+                    work, outResult.quadFaces, outResult.triFaces,
+                    options.preserveSharpEdges, options.sharpAngleDeg, outResult.topologyVertexRepresentatives, cancelled)) {
+                error = L"用户已取消优化。";
+                return false;
+            }
+        } else {
+            // Degenerate/pathological geometry safety fallback
+            detail::ComputeSimplificationVertexLocks(
+                work, options.preserveSharpEdges, options.sharpAngleDeg, options.preserveBorders);
+
+            EmitProgress(progress, ModelOptimizeStage::Retopo, 0.45f, L"② 正在执行保护性重拓扑回退…");
+            const bool needLocks = usedSymmetry || options.preserveSharpEdges || options.preserveBorders;
+            if (!SimplifyWorkingMesh(work, targetTris * 3u, false, needLocks, cancelled)) {
+                error = L"用户已取消优化。";
+                return false;
+            }
+            if (usedSymmetry) {
+                EmitProgress(progress, ModelOptimizeStage::Retopo, 0.75f, L"② 正在镜像缝合对称网格…");
+                detail::MirrorAndWeldSymmetryMesh(work, options.symmetryAxis, symmetryPlaneCoord);
+            }
+            detail::RecomputeSmoothNormals(work);
+            if (buildQuads) {
+                detail::BuildQuadDominantTopology(work, outResult.quadFaces, outResult.triFaces, 38.0f);
+                outResult.stats.usedQuadDominant = true;
+            } else {
+                const std::size_t tc = work.indices.size() / 3u;
+                outResult.triFaces.reserve(tc);
+                for (std::size_t t = 0; t < tc; ++t) {
+                    outResult.triFaces.push_back({
+                        work.indices[t * 3u + 0u],
+                        work.indices[t * 3u + 1u],
+                        work.indices[t * 3u + 2u],
+                    });
+                }
+            }
         }
         outResult.stats.usedSymmetry = usedSymmetry;
-    }
-
-    detail::RecomputeSmoothNormals(work);
-
-    // Optional Quad-Dominant conversion (retains exact vertices/silhouette, 0 holes)
-    const bool buildQuads = options.enableRetopo && (options.faceType == OptimizeFaceType::QuadDominant);
-    if (buildQuads) {
-        EmitProgress(progress, ModelOptimizeStage::Retopo, 0.9f, L"② 正在整理四边形主导拓扑…");
-        detail::BuildQuadDominantTopology(work, outResult.quadFaces, outResult.triFaces, 38.0f);
-        outResult.stats.usedQuadDominant = true;
     } else {
+        detail::RecomputeSmoothNormals(work);
         const std::size_t tc = work.indices.size() / 3u;
         outResult.triFaces.reserve(tc);
         for (std::size_t t = 0; t < tc; ++t) {
@@ -413,8 +496,10 @@ bool RunModelOptimizePipeline(
             ? options.targetTextureSize
             : (texSummary.maxTextureEdge > 0u ? std::min<std::uint32_t>(texSummary.maxTextureEdge, 4096u) : 2048u);
 
+        const auto inputTopology = outResult.topologyVertexRepresentatives;
         if (!UnwrapWithXatlas(
                 work, texTarget, options.edgePaddingPx, *outModel,
+                inputTopology, outResult.topologyVertexRepresentatives,
                 outResult.stats.uvChartCount, error, cancelled, progress)) {
             return false;
         }
@@ -454,7 +539,7 @@ bool RunModelOptimizePipeline(
             return false;
         }
     } else {
-        // Untextured Fast Path OR Preserve-Original-UV Path
+        // Untextured Fast Path OR Stage 3 Disabled / Rebuilt Topology Without Bake
         outModel->vertices.resize(work.positions.size());
         for (std::size_t i = 0; i < work.positions.size(); ++i) {
             Vertex v{};
@@ -467,11 +552,51 @@ bool RunModelOptimizePipeline(
             outModel->vertices[i] = v;
         }
         outModel->indices = std::move(work.indices);
-        outModel->materials = source.materials;
-        if (outModel->materials.empty()) outModel->materials.push_back({});
+        if (options.enableRetopo && hasTextures) {
+            // Rebuilt topology has no matching original UVs; strip invalid texture references
+            // and fall back to a clean neutral material so the mesh renders cleanly.
+            MaterialData neutralMat{};
+            if (!source.materials.empty()) {
+                neutralMat.roughness = source.materials[0].roughness;
+                neutralMat.metallic = source.materials[0].metallic;
+                neutralMat.doubleSided = source.materials[0].doubleSided;
+            }
+            outModel->materials.push_back(std::move(neutralMat));
+        } else {
+            outModel->materials = source.materials;
+            if (outModel->materials.empty()) outModel->materials.push_back({});
+        }
         outModel->submeshes.clear();
         outModel->submeshes.push_back({0u, static_cast<std::uint32_t>(outModel->indices.size()), 0u, {}});
         detail::ComputeModelBoundsAndTangents(*outModel);
+    }
+
+    // Populate clean quad/polygon boundary edges (no internal diagonals) for D3D11 wireframe preview
+    if (buildQuads && !outResult.quadFaces.empty()) {
+        std::unordered_set<std::uint64_t> seenEdges;
+        seenEdges.reserve(outResult.quadFaces.size() * 2u + outResult.triFaces.size());
+        outModel->wireframeEdgeIndices.reserve(outResult.quadFaces.size() * 4u);
+        auto addEdge = [&](std::uint32_t a, std::uint32_t b) {
+            if (a == b) return;
+            const std::uint32_t lo = a < b ? a : b;
+            const std::uint32_t hi = a < b ? b : a;
+            const std::uint64_t key = (static_cast<std::uint64_t>(lo) << 32u) | static_cast<std::uint64_t>(hi);
+            if (seenEdges.insert(key).second) {
+                outModel->wireframeEdgeIndices.push_back(a);
+                outModel->wireframeEdgeIndices.push_back(b);
+            }
+        };
+        for (const auto& q : outResult.quadFaces) {
+            addEdge(q[0], q[1]);
+            addEdge(q[1], q[2]);
+            addEdge(q[2], q[3]);
+            addEdge(q[3], q[0]);
+        }
+        for (const auto& tf : outResult.triFaces) {
+            addEdge(tf[0], tf[1]);
+            addEdge(tf[1], tf[2]);
+            addEdge(tf[2], tf[0]);
+        }
     }
 
     // Optimize vertex cache order when purely triangles (quad mode keeps adjacent quad pairs intact)

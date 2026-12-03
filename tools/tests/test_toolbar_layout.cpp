@@ -68,6 +68,12 @@ void TestProfiles() {
     input.pbrToolbar = true;
     layout = fasticc::BuildToolbarLayout(input);
     CheckPanel(layout, 210.0f, 744.0f, 990.0f, 788.0f);
+
+    input = DefaultInput();
+    input.mode = fasticc::ToolbarLayoutMode::Collage;
+    layout = fasticc::BuildToolbarLayout(input);
+    CheckPanel(layout, 340.0f, 668.0f, 860.0f, 788.0f);
+    CHECK(NearlyEqual(layout.height, 120.0f));
 }
 
 void TestQuickOverlayDoesNotReserveFullChrome() {
@@ -569,6 +575,7 @@ void TestMinimumWindowAcrossDpiProfiles() {
         fasticc::ToolbarLayoutMode::Chroma,
         fasticc::ToolbarLayoutMode::AdvancedPreview,
         fasticc::ToolbarLayoutMode::Split,
+        fasticc::ToolbarLayoutMode::Collage,
     };
     for (float scale : scales) {
         for (auto mode : modes) {

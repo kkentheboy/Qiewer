@@ -27,11 +27,18 @@ need("PrefixRuleActive()" not in MAIN[MAIN.index("std::wstring CompareRuleSuffix
      "pane suffix still depends on a version-group activation state")
 need("role = suffix.empty() ? paneLetter : paneLetter + L\"_\" + suffix;" in MAIN,
      "compare pane badge no longer exposes its own filename suffix")
-need("ExtractShellSelection(dataObject, paths, 4u, true)" in THUMBNAIL and
+need("ExtractShellSelection(dataObject, paths, 64u, true)" in THUMBNAIL and
      "paths.size() < maximumPaths" in (ROOT / "src/shell_integration/qiewer_shell_selection.cpp").read_text(encoding="utf-8"),
-     "Explorer Compare no longer respects the four-pane bound")
-for token in ("ComparePoolItem", "comparePoolItems_", "comparePoolSession_", "对比临时区"):
-    need(token not in MAIN and token not in SETTINGS, f"retired hidden compare pool returned: {token}")
+     "Explorer Compare no longer accepts up to 64 candidate images")
+for token in ("ComparePoolItem", "comparePoolItems_", "comparePoolSession_"):
+    need(token not in MAIN and token not in SETTINGS, f"retired legacy compare pool runtime returned: {token}")
+need("void DrawCompareCandidateStrip()" in MAIN and "compareSession_.VisibleCandidates()" in MAIN,
+     "visible compare temporary candidate strip must read directly from CompareSessionRuntime")
+need("compareCollageButton_" not in MAIN and "kButtonCompareCollage" not in MAIN,
+     "Compare-to-Collage button must live in the Compare candidate strip, not the Compare toolbar")
+need("D2D1_RECT_F collageButton{};" in MAIN and
+     "layout.collageButton" in MAIN[MAIN.index("void DrawCompareCandidateStrip()"):MAIN.index("void DrawCompareView()")],
+     "Compare candidate strip must expose and render the Compare-to-Collage action button")
 
 if fail:
     print("COMPARE VERSION RETIREMENT CONTRACT FAILED")

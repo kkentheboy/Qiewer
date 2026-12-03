@@ -11,16 +11,32 @@ def require(token: str, reason: str, source: str = MAIN) -> None:
 
 
 # Top controls expand/collapse in-place. Native popup menus are deliberately retired.
-require('const bool opening = !normalThumbnailFilterExpanded_' if False else 'const bool opening=!normalThumbnailFilterExpanded_', 'filter button must toggle its inline panel through centralized popup lifecycle')
-require('const bool opening=!normalThumbnailSortExpanded_', 'sort button must toggle its inline panel through centralized popup lifecycle')
+def fn_slice(start: str, end: str) -> str:
+    i = MAIN.index(start)
+    return MAIN[i:MAIN.index(end, i + len(start))]
+
+
+shared_click = fn_slice('bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
+normal_click = fn_slice('bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
+compare_click = fn_slice('bool HitCompareEmptyPicker(', 'bool HandleCompareEmptyPickerWheel(')
+shared_chrome_draw = fn_slice('void DrawThumbnailBrowserChrome(', 'void DrawNormalThumbnailBrowserChrome(')
+normal_chrome_draw = fn_slice('void DrawNormalThumbnailBrowserChrome(', 'void InvalidateNormalThumbnailBrowserCandidateCache()')
+compare_chrome_draw = fn_slice('void DrawCompareThumbnailBrowserChrome(', 'const std::vector<std::size_t>& CompareEmptyPickerCandidateIndices(')
+shared_grid_draw = fn_slice('void DrawThumbnailBrowserGrid(', 'void DrawNormalThumbnailBrowser()')
+normal_grid_draw = fn_slice('void DrawNormalThumbnailBrowser()', 'bool HandleThumbnailBrowserWheel(')
+compare_grid_draw = fn_slice('void DrawCompareEmptyPicker(', 'std::optional<std::wstring> OpenCompareThumbnailBrowserItem(')
+require('const bool opening = !normalThumbnailFilterExpanded_ || (compact && previousActivePane != comparePane);', 'filter button must toggle its inline panel through centralized popup lifecycle', shared_click)
+require('const bool opening = !normalThumbnailSortExpanded_ || (compact && previousActivePane != comparePane);', 'sort button must toggle its inline panel through centralized popup lifecycle', shared_click)
+require('HandleThumbnailBrowserClick(-1,', 'normal click handler must delegate to shared click authority', normal_click)
+require('HandleThumbnailBrowserClick(pane,', 'compare click handler must delegate to shared click authority', compare_click)
 require('CloseThumbnailPopupPanels(false);', 'filter/sort toggle must centrally retire native popup controls')
 require('D2D1_RECT_F searchButton{};', 'Explorer-style top search needs a dedicated submit target')
 require('layout.searchButton = D2D1::RectF', 'search button must be separate from the native search edit')
 require('LayoutThumbnailSearchEdit();', 'native top search edit must be laid out with the thumbnail chrome')
 if 'ShowThumbnailFilterMenu(' in MAIN or 'ShowThumbnailSortMenu(' in MAIN:
     raise AssertionError('thumbnail filter/sort must not fall back to native popup-menu helpers')
-require('DrawThumbnailFilterPanel(chrome,progress);', 'inline filter panel must be painted')
-require('DrawThumbnailSortPanel(chrome,progress);', 'inline sort panel must be painted')
+require('DrawThumbnailFilterPanel(chrome, progress);', 'inline filter panel must be painted', shared_chrome_draw)
+require('DrawThumbnailSortPanel(chrome, progress);', 'inline sort panel must be painted', shared_chrome_draw)
 
 # Photo metadata and the folder sidebar keep separate saved preferences.
 require('SetThumbnailSidebarExpanded(!settings_.thumbnailSidebarExpanded);', 'sidebar arrow must use its own saved preference')
@@ -34,7 +50,9 @@ require('(layout.canvas.bottom - contentTop - toggleHeight) * 0.5f', 'compare si
 
 # Hierarchy and pinned original-information card.
 require('D2D1_RECT_F addressBar{};', 'thumbnail chrome must expose an Explorer-style address bar')
-require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar', 'current path must move to the top address bar')
+require('DrawThumbnailAddressText(', 'current path must move to the top address bar', shared_chrome_draw)
+require('ThumbnailCommittedDirectory()', 'top address bar must read committed directory', shared_chrome_draw)
+require('chrome.addressBar', 'top address bar rect must be used', shared_chrome_draw)
 require('BuildThumbnailSidebarTreeRows', 'sidebar must build Explorer-like hierarchy rows')
 require('thumbnailTreeLevels', 'thumbnail worker must provide sibling levels for the active path')
 require('L"最近文件夹"', 'recent-folder heading is missing')
@@ -46,12 +64,13 @@ favorite_rows = MAIN[MAIN.index('std::vector<std::wstring> ThumbnailSidebarFavor
                       MAIN.index('std::vector<std::wstring> ThumbnailSidebarRecentRows(')]
 if 'ThumbnailFrequentFolders()' in favorite_rows:
     raise AssertionError('frequent folders must not be merged into the Favorites section')
-if MAIN.count('DrawThumbnailText(L"最近文件夹"') < 2:
-    raise AssertionError('normal and compare thumbnail sidebars must both render the recent-folder heading')
+require('DrawThumbnailText(L"最近文件夹"', 'shared chrome must render recent-folder heading', shared_chrome_draw)
+require('DrawThumbnailBrowserChrome(', 'normal chrome must delegate to shared chrome painter', normal_chrome_draw)
+require('DrawThumbnailBrowserChrome(', 'compare chrome must delegate to shared chrome painter', compare_chrome_draw)
 require('GetLogicalDriveStringsW', 'sidebar root level must enumerate sibling Windows drive roots')
 require('ThumbnailLogicalDriveRoots()', 'sidebar tree must use the logical-drive root list')
-require('const D2D1_RECT_F card=D2D1::RectF(chrome.sidebar.left+UiF(12),chrome.sidebar.bottom-cardHeight-UiF(12)',
-        'normal original-info card must stay pinned to sidebar bottom-left')
+require('chrome.sidebarContent.bottom - cardHeight - cardMargin',
+        'normal/compare original-info card must stay pinned to the toolbar-safe sidebar bottom-left', shared_chrome_draw)
 require('L"原图信息"', 'pinned original-image information title is missing')
 
 # Removed add-file tile. The browser now mixes real child folders and real image candidates.
@@ -68,8 +87,8 @@ require('const std::size_t totalItems = folders.size() + candidates.size();',
 # Breadcrumbs must not duplicate a drive/root entry, and current-image information must use already-loaded dimensions.
 require('if (parent.empty() || parent == current) break;', 'breadcrumb ascent must stop before duplicating a filesystem root')
 require('result.erase(std::unique(result.begin(), result.end()', 'breadcrumb list must de-duplicate equivalent paths')
-require('ThumbnailReferenceDimensions(infoPath)', 'normal info card must use loaded/source dimensions without a fake reading state')
-require('ThumbnailReferenceDimensions(infoPath, preferredImage)', 'compare info card must use its loaded pane image dimensions')
+require('ThumbnailReferenceDimensions(infoPath, preferredImage)', 'normal/compare info cards must share loaded/source dimension helper', shared_chrome_draw)
+require('compareSession_.PaneImage()', 'compare info card must use loaded pane image dimensions', shared_chrome_draw)
 if '分辨率读取中' in MAIN:
     raise AssertionError('visible info card must not show a misleading resolution-reading placeholder for an already loaded image')
 
@@ -92,15 +111,16 @@ require('compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap
 # Hover feedback is required across chrome, popup choices, folder rows and grid cards.
 require('bool ThumbnailChromeHovered(const D2D1_RECT_F& rect) const', 'shared thumbnail hover authority is missing')
 require('ThumbnailPopupHovered(r)', 'filter/sort popup choices need popup-owned hover feedback')
-require('const bool hovered = !normalThumbnailBrowserState_.closing', 'normal thumbnail cards need hover feedback')
-require('compareThumbnailBrowserStates_[roleIndex].hoverItem && *compareThumbnailBrowserStates_[roleIndex].hoverItem==item', 'compare thumbnail cards need hover feedback')
+require('!state.closing && state.hoverItem && *state.hoverItem == item', 'normal/compare thumbnail cards must share hover feedback', shared_grid_draw)
+require('DrawThumbnailBrowserGrid(', 'normal thumbnail grid must delegate to shared grid painter', normal_grid_draw)
+require('DrawThumbnailBrowserGrid(', 'compare thumbnail grid must delegate to shared grid painter', compare_grid_draw)
 
 # Compare thumbnail browsers use the same chrome and only one pane owns an expanded popup/search surface.
 require('BuildCompareThumbnailBrowserChromeLayout(int pane)', 'compare thumbnail mode needs matching chrome')
 require('DrawCompareThumbnailBrowserChrome(int pane, float progress)', 'compare thumbnail chrome painter is missing')
 require('thumbnailChromeActiveComparePane_', 'compare popup/search ownership is missing')
-require('const bool ownsExpandedChrome = thumbnailChromeActiveComparePane_ == pane;',
-        'compare popup/search must belong to one pane instead of duplicating in every pane')
+require('const bool ownsExpandedChrome = !compact || thumbnailChromeActiveComparePane_ == comparePane;',
+        'compare popup/search must belong to one pane instead of duplicating in every pane', shared_chrome_draw)
 require('const auto& folders = ThumbnailBrowserChildFolders();', 'compare thumbnail grid/sidebar must share child-folder data')
 require('NavigateThumbnailBrowserToFolder(folders[item], true);', 'compare thumbnail folder cells must be navigable')
 require('PrepareThumbnailBrowserForSource(panePath.empty()', 'opening a Compare picker must prepare its pane source directory')
@@ -139,8 +159,8 @@ if 'const std::wstring prefix=treeRow.expanded?L"⌄  ":L"›  ";' in MAIN:
 
 # The pinned file-info card is deliberately compact, and similarity progress is a thin progress bar.
 require('ThumbnailSidebarInfoCardHeightForLayout', 'original-info card height must be content-aware')
-require('const float cardHeight=infoCardHeight;', 'normal/compare original-info cards must use the measured dynamic height')
-require('const float ratio=source.empty()?0.0f', 'normal similarity progress needs a compact progress-bar ratio')
+require('const float cardHeight = infoCardHeight;', 'normal/compare original-info cards must use the measured dynamic height', shared_chrome_draw)
+require('const float ratio = source.empty() ? 0.0f', 'normal/compare similarity progress needs a compact progress-bar ratio', shared_chrome_draw)
 require('QueueCompareThumbnailSimilarityWork(pane)', 'compare similarity progress must remain asynchronously hydrated')
 
 # Folder navigation remembers per-directory scroll position rather than always throwing the user to row zero.

@@ -25,6 +25,7 @@ enum class MessageType : std::uint16_t {
     OptimizeModel = 0x0109,
     SwitchModelVariant = 0x010a,
     ExportOptimizedModel = 0x010b,
+    SetModelMaterialPreset = 0x010c,
     Result = 0x0180,
     SurfaceReady = 0x0181,
     Error = 0x0182,
@@ -64,7 +65,7 @@ enum class Status : std::uint32_t {
 constexpr std::uint32_t kMaxPathChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSurfaceEdge = 16384u;
-constexpr ProtocolVersion kModelProtocolVersion{1u, 5u};
+constexpr ProtocolVersion kModelProtocolVersion{1u, 6u};
 
 constexpr std::uint64_t kMaxBrowse2DPayloadBytes = 512ull * 1024ull * 1024ull;
 
@@ -174,6 +175,11 @@ struct SwitchModelVariantPayload final {
     std::uint8_t reserved[3]{};
 };
 
+struct ModelMaterialPresetPayload final {
+    std::uint8_t preset = 0u; // ModelMaterialPreset, Gray through Clay.
+    std::uint8_t reserved[3]{};
+};
+
 struct ExportOptimizedModelPayload final {
     std::uint32_t pathChars = 0u;
     std::uint8_t format = 0u; // 0=Auto, 1=Glb, 2=Stl, 3=Obj
@@ -199,7 +205,8 @@ struct SurfaceReadyPayload final {
     std::uint8_t activeVariant = 0u;        // 0=Original, 1=Optimized
     std::uint8_t hasOptimizedVariant = 0u;
     std::uint8_t skippedUvAndBake = 0u;
-    std::uint8_t reservedOpt[2]{};
+    std::uint8_t hasOriginalMaterial = 0u;
+    std::uint8_t materialPreset = 0u;
 };
 
 static_assert(std::is_standard_layout_v<LoadModelPayload> && std::is_trivially_copyable_v<LoadModelPayload>);
@@ -243,6 +250,7 @@ constexpr bool IsKnownMessageType(MessageType type) noexcept {
     case MessageType::OptimizeModel:
     case MessageType::SwitchModelVariant:
     case MessageType::ExportOptimizedModel:
+    case MessageType::SetModelMaterialPreset:
     case MessageType::Result:
     case MessageType::SurfaceReady:
     case MessageType::Error:
@@ -336,7 +344,9 @@ inline ErrorCode ValidateSurfacePayload(const SurfaceReadyPayload& payload, std:
     }
     if (payload.hasAnyTexture > 1u || payload.hasAlphaMaterial > 1u ||
         payload.activeVariant > 1u || payload.hasOptimizedVariant > 1u ||
-        payload.skippedUvAndBake > 1u) {
+        payload.skippedUvAndBake > 1u || payload.hasOriginalMaterial > 1u ||
+        payload.materialPreset > 6u ||
+        (payload.materialPreset == 2u && payload.hasOriginalMaterial == 0u)) {
         return ErrorCode::InvalidHeader;
     }
     return ErrorCode::None;

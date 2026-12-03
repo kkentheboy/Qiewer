@@ -232,6 +232,15 @@ public:
     bool SubmitModelOrbit(float dx, float dy) { return bridge_.SubmitModelOrbit(dx, dy); }
     bool SubmitModelRoll(float dx) { return bridge_.SubmitModelRoll(dx); }
     auto CurrentModelInfo() const { return bridge_.CurrentModelInfo(); }
+    bool HasOriginalModelMaterial() const {
+        return ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D &&
+            bridge_.CurrentModelInfo().hasOriginalMaterial;
+    }
+    qiewer::preview::ModelMaterialPreset ModelMaterialPreview() const {
+        return ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D
+            ? bridge_.CurrentModelInfo().materialPreset : qiewer::preview::ModelMaterialPreset::Gray;
+    }
+    bool SetModelMaterialPreview(qiewer::preview::ModelMaterialPreset preset);
     bool ModelOrbitFramePending() const noexcept { return bridge_.ModelOrbitFramePending(); }
     void PollModelOrbitFrame() { bridge_.PollModelOrbitFrame(); }
     void OrbitLight(float dx, float dy);
@@ -269,6 +278,8 @@ private:
         std::uint32_t viewportHeight = 0u;
         qiewer::preview::optimize::ModelOptimizeOptions optimizeOptions{};
         bool showOptimizedVariant = true;
+        qiewer::preview::ModelMaterialPreset materialPreset = qiewer::preview::ModelMaterialPreset::Gray;
+        std::uint64_t materialSerial = 0u;
     };
 
     void TrimRetained2DLocked();
@@ -323,6 +334,8 @@ private:
     mutable std::mutex workMutex_;
     std::condition_variable workCv_;
     std::optional<WorkRequest> pending_;
+    std::optional<WorkRequest> pendingMaterial_;
+    std::atomic<std::uint64_t> materialSerial_{0u};
     std::optional<Completion> retainedWorkCompletion_;
     bool pendingResizeWork_ = false; // existing executor, coalesced independently of navigation work
     // Protected by workMutex_. Prevent the 180 ms settled timer from restarting

@@ -3,6 +3,7 @@
 #include <array>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,7 @@
 
 #include "ipc/model_worker_protocol.h"
 #include "ipc/shared_surface_win.h"
+#include "../preview/include/qiewer_preview/preview_api.h"
 #define private public
 #include "ipc/model_worker_client_win.h"
 #undef private
@@ -33,8 +35,12 @@ using fasticc::ipc::ErrorCode;
 using fasticc::ipc::MessageHeader;
 using fasticc::ipc::model3d::MessageType;
 using fasticc::ipc::model3d::ModelWorkerClient;
+using fasticc::ipc::model3d::OptimizeModelPayload;
 using fasticc::ipc::model3d::ResizePayload;
 using fasticc::ipc::model3d::SurfaceReply;
+
+static_assert(sizeof(fasticc::ipc::model3d::ModelMaterialPresetPayload) == 4u,
+              "Model material preset wire payload size changed");
 
 namespace {
 
@@ -438,6 +444,27 @@ bool WriteBytes(const fs::path& path, const std::vector<std::uint8_t>& bytes) {
     return static_cast<bool>(file);
 }
 
+bool WriteTexturedModelFixture(const TempTree& temp, fs::path& modelPath) {
+    const fs::path sourceTexture = temp.projectRoot / L"tools" / L"test_assets" / L"pbr_fixture" / L"Fixture_BaseColor.png";
+    const fs::path texturePath = temp.root / L"material_preview_texture.png";
+    const fs::path materialPath = temp.root / L"material_preview.mtl";
+    modelPath = temp.root / L"material_preview.obj";
+    if (!fs::is_regular_file(sourceTexture)) return false;
+    std::error_code ec;
+    fs::copy_file(sourceTexture, texturePath, fs::copy_options::none, ec);
+    if (ec) return false;
+    if (!WriteText(materialPath,
+            "newmtl PreviewMaterial\nKd 1 1 1\nmap_Kd material_preview_texture.png\n")) return false;
+    return WriteText(modelPath,
+        "mtllib material_preview.mtl\n"
+        "o MaterialPreview\n"
+        "usemtl PreviewMaterial\n"
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+        "vt 0 0\nvt 1 0\nvt 0 1\n"
+        "vn 0 0 1\n"
+        "f 1/1/1 2/2/1 3/3/1\n");
+}
+
 void AppendU32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value & 0xffu));
     bytes.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xffu));
@@ -627,6 +654,313 @@ bool OpenAndConsumeSharedSurface(const SurfaceReply& reply, bool checkNeutralGra
     return pixelsOk && released;
 }
 
+double MeanAbsolutePixelError(const std::vector<std::uint8_t>& a,
+                              const std::vector<std::uint8_t>& b) {
+    if (a.empty() || a.size() != b.size()) return (std::numeric_limits<double>::infinity)();
+    std::uint64_t difference = 0u;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        difference += static_cast<std::uint64_t>(std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i])));
+    }
+    return static_cast<double>(difference) / static_cast<double>(a.size());
+}
+
+bool TestModelMaterialPresetWorker(ModelWorkerClient& client, const fs::path& texturedModel,
+                                   const fs::path& untexturedModel, std::uint64_t& generation) {
+    using qiewer::preview::ModelMaterialPreset;
+    const std::uint64_t materialGeneration = generation++;
+    SurfaceReply frame;
+    std::wstring error;
+    if (!Check(client.LoadModel(texturedModel.wstring(), materialGeneration, 320u, 240u, false, &frame, error),
+               "worker failed to load a real textured material fixture")) {
+        PrintError(error);
+        return false;
+    }
+    if (!Check(frame.hasOriginalMaterial == 1u &&
+               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Original),
+               "textured model must report Original availability and default to Original")) return false;
+    if (!Check(OpenAndConsumeSharedSurface(frame),
+               "initial textured model surface was not consumable")) return false;
+
+    std::vector<std::uint8_t> goldPixels, silverPixels;
+    const std::array<ModelMaterialPreset, 7> presets{{
+        ModelMaterialPreset::Gray, ModelMaterialPreset::White, ModelMaterialPreset::Original,
+        ModelMaterialPreset::Gold, ModelMaterialPreset::Silver, ModelMaterialPreset::Skin,
+        ModelMaterialPreset::Clay}};
+    for (const auto preset : presets) {
+        error.clear();
+        SurfaceReply changed;
+        if (!Check(client.SetModelMaterialPreset(
+                       materialGeneration, static_cast<std::uint8_t>(preset), changed, error),
+                   "model material preset request did not return its correlated surface ack")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(changed.hasOriginalMaterial == 1u &&
+                   changed.materialPreset == static_cast<std::uint8_t>(preset),
+                   "material preset ack did not report current capability and preset")) return false;
+        std::vector<std::uint8_t> pixels;
+        if (!Check(OpenAndConsumeSharedSurface(changed, false, nullptr, &pixels),
+                   "material preset did not publish a consumable shared frame")) return false;
+        if (preset == ModelMaterialPreset::Gold) goldPixels = std::move(pixels);
+        if (preset == ModelMaterialPreset::Silver) silverPixels = std::move(pixels);
+        if (preset == ModelMaterialPreset::Gray) {
+            // Regular controls remain one-way. A following preset ack must still
+            // correlate to its own response and not consume a stale control reply.
+            if (!Check(client.TryControl(fasticc::ipc::model3d::ControlCommand::Reset, materialGeneration) &&
+                       OpenAndConsumeSharedSurface(changed),
+                       "ordinary one-way control polluted the material preset response stream")) return false;
+        }
+    }
+    if (!Check(MeanAbsolutePixelError(goldPixels, silverPixels) > 0.1,
+               "Gold and Silver presets did not produce distinct rendered pixels")) return false;
+
+    // The presentation choice belongs to the worker renderer and survives the
+    // host-authorized optimize/original variant swap without changing the model.
+    OptimizeModelPayload optimize{};
+    error.clear();
+    if (!Check(client.OptimizeModel(materialGeneration, optimize, frame, error) &&
+               frame.activeVariant == 1u &&
+               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
+               OpenAndConsumeSharedSurface(frame),
+               "optimized variant did not retain the selected material preview")) {
+        PrintError(error);
+        return false;
+    }
+    error.clear();
+    if (!Check(client.SwitchModelVariant(materialGeneration, false, frame, error) &&
+               frame.activeVariant == 0u &&
+               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
+               OpenAndConsumeSharedSurface(frame),
+               "Original variant did not retain the selected material preview")) {
+        PrintError(error);
+        return false;
+    }
+    error.clear();
+    if (!Check(client.SwitchModelVariant(materialGeneration, true, frame, error) &&
+               frame.activeVariant == 1u &&
+               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Clay) &&
+               OpenAndConsumeSharedSurface(frame),
+               "returning to the optimized variant lost the selected material preview")) {
+        PrintError(error);
+        return false;
+    }
+
+    const std::uint64_t plainGeneration = generation++;
+    error.clear();
+    if (!Check(client.LoadModel(untexturedModel.wstring(), plainGeneration, 320u, 240u, false, &frame, error) &&
+               frame.hasOriginalMaterial == 0u &&
+               frame.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Gray),
+               "placeholder-only model must default to Gray with Original unavailable")) {
+        PrintError(error);
+        return false;
+    }
+    if (!Check(OpenAndConsumeSharedSurface(frame),
+               "initial placeholder-only model surface was not consumable")) return false;
+    SurfaceReply rejected;
+    error.clear();
+    if (!Check(!client.SetModelMaterialPreset(
+                   plainGeneration, static_cast<std::uint8_t>(ModelMaterialPreset::Original), rejected, error) &&
+               client.WorkerAlive() && !error.empty(),
+               "Original request without a material must fail without retiring the worker")) return false;
+    error.clear();
+    if (!Check(!client.SetModelMaterialPreset(plainGeneration, 7u, rejected, error) &&
+               client.WorkerAlive(),
+               "out-of-range material preset must be rejected before transport")) return false;
+    error.clear();
+    if (!Check(!client.SetModelMaterialPreset(
+                   plainGeneration - 1u, static_cast<std::uint8_t>(ModelMaterialPreset::Gray), rejected, error) &&
+               client.WorkerAlive() && !error.empty(),
+               "stale material preset request must be rejected without retiring the worker")) return false;
+    SurfaceReply afterRejected;
+    error.clear();
+    if (!Check(client.ResizeModel(plainGeneration, 320u, 240u, afterRejected, error) &&
+               afterRejected.hasOriginalMaterial == 0u &&
+               afterRejected.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Gray) &&
+               OpenAndConsumeSharedSurface(afterRejected),
+               "rejected Original request changed the active preview preset")) {
+        PrintError(error);
+        return false;
+    }
+    // Navigation can retire a successful ack after its shared frame reached
+    // key=1. Exercise the recovery used by the bridge without presenting that
+    // retired frame, then load another model at the exact same surface size.
+    SurfaceReply retiredFrame;
+    if (!Check(client.SetModelMaterialPreset(plainGeneration,
+            static_cast<std::uint8_t>(ModelMaterialPreset::Skin), retiredFrame, error),
+            "failed to prepare the unconsumed retired material frame")) return false;
+    const DWORD warmPid = GetProcessId(client.process_.Get());
+    if (!Check(client.TryReleaseSceneWarmOrCancel(plainGeneration),
+            "idle material navigation did not release the warm scene")) return false;
+    const std::uint64_t warmGeneration = generation++;
+    SurfaceReply warmReplacement;
+    if (!Check(client.LoadModel(untexturedModel.wstring(), warmGeneration, 320u, 240u, false,
+            &warmReplacement, error) && OpenAndConsumeSharedSurface(warmReplacement) &&
+            GetProcessId(client.process_.Get()) == warmPid,
+            "warm same-size navigation reused an unconsumed retired material frame")) return false;
+    if (!Check(client.SetModelMaterialPreset(warmGeneration,
+            static_cast<std::uint8_t>(ModelMaterialPreset::Skin), retiredFrame, error),
+            "failed to prepare a material frame retired after its ack")) return false;
+    client.ResetForNavigation();
+    if (!Check(!client.WorkerAlive(), "retired material frame producer was not reset")) return false;
+    SurfaceReply replacement;
+    if (!Check(client.LoadModel(untexturedModel.wstring(), generation++, 320u, 240u, false, &replacement, error) &&
+            replacement.materialPreset == static_cast<std::uint8_t>(ModelMaterialPreset::Gray) &&
+            OpenAndConsumeSharedSurface(replacement),
+            "same-size navigation retained an unconsumed retired material frame")) return false;
+    return true;
+}
+
+bool GrayForegroundPercentiles(const std::vector<std::uint8_t>& redPixels,
+                               std::uint8_t& p10, std::uint8_t& p90) {
+    std::vector<std::uint8_t> foreground;
+    foreground.reserve(redPixels.size() / 6u);
+    for (const std::uint8_t value : redPixels) {
+        // The neutral model background peaks below this level; keep the gray
+        // panels, including their dark face, in the lighting distribution.
+        if (value > 35u) foreground.push_back(value);
+    }
+    if (foreground.size() < 500u) return false;
+    std::sort(foreground.begin(), foreground.end());
+    p10 = foreground[(foreground.size() - 1u) * 10u / 100u];
+    p90 = foreground[(foreground.size() - 1u) * 90u / 100u];
+    return true;
+}
+
+bool PairedPanelMedians(const std::vector<std::uint8_t>& redPixels, unsigned width, unsigned height,
+                        std::uint8_t& leftMedian, std::uint8_t& rightMedian) {
+    if (width == 0u || height == 0u ||
+        redPixels.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) return false;
+    std::vector<std::uint8_t> left, right;
+    left.reserve(redPixels.size() / 12u);
+    right.reserve(redPixels.size() / 12u);
+    for (unsigned y = 0u; y < height; ++y) {
+        for (unsigned x = 0u; x < width; ++x) {
+            const std::uint8_t value = redPixels[static_cast<std::size_t>(y) * width + x];
+            if (value <= 35u) continue; // Exclude the neutral background.
+            (x < width / 2u ? left : right).push_back(value);
+        }
+    }
+    if (left.size() < 200u || right.size() < 200u) return false;
+    std::sort(left.begin(), left.end());
+    std::sort(right.begin(), right.end());
+    leftMedian = left[left.size() / 2u];
+    rightMedian = right[right.size() / 2u];
+    return true;
+}
+
+struct LightingTestVec3 final { float x = 0.0f, y = 0.0f, z = 0.0f; };
+
+LightingTestVec3 Add(LightingTestVec3 a, LightingTestVec3 b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+
+LightingTestVec3 Scale(LightingTestVec3 value, float scale) {
+    return {value.x * scale, value.y * scale, value.z * scale};
+}
+
+LightingTestVec3 Cross(LightingTestVec3 a, LightingTestVec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+LightingTestVec3 Normalize(LightingTestVec3 value) {
+    const float length = std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+    if (length <= 1.0e-6f) return {};
+    return Scale(value, 1.0f / length);
+}
+
+bool WriteGrayLightingFixture(const fs::path& path) {
+    // A camera-relative triptych with known face normals: one camera-facing
+    // panel and two grazing panels on opposite sides. STL preserves these
+    // normals and coordinates without importing material or texture state.
+    constexpr float yaw = 0.65f;
+    constexpr float pitch = 0.35f;
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const LightingTestVec3 cameraDirection{cp * sy, sp, cp * cy};
+    const LightingTestVec3 cameraRight{cy, 0.0f, -sy};
+    const LightingTestVec3 cameraUp = Normalize(Cross(cameraDirection, cameraRight));
+    const LightingTestVec3 towardCamera = Scale(cameraDirection, -1.0f);
+    const std::array<LightingTestVec3, 3> normals{
+        Normalize(Add(towardCamera, Scale(cameraRight, 2.85f))),
+        towardCamera,
+        Normalize(Add(towardCamera, Scale(cameraRight, -2.85f)))
+    };
+    constexpr float centerOffsets[] = {-1.4f, 0.0f, 1.4f};
+    constexpr float halfExtent = 0.72f;
+    std::string stl = "solid gray_lighting_panels\n";
+    const auto vectorText = [](LightingTestVec3 value) {
+        return std::to_string(value.x) + " " + std::to_string(value.y) + " " + std::to_string(value.z);
+    };
+    const auto emitTriangle = [&](LightingTestVec3 normal, LightingTestVec3 a,
+                                  LightingTestVec3 b, LightingTestVec3 c) {
+        stl += " facet normal " + vectorText(normal) + "\n  outer loop\n";
+        stl += "   vertex " + vectorText(a) + "\n";
+        stl += "   vertex " + vectorText(b) + "\n";
+        stl += "   vertex " + vectorText(c) + "\n";
+        stl += "  endloop\n endfacet\n";
+    };
+    for (std::size_t panel = 0; panel < normals.size(); ++panel) {
+        const LightingTestVec3 normal = normals[panel];
+        const LightingTestVec3 panelRight = Normalize(Cross(cameraUp, normal));
+        const LightingTestVec3 center = Scale(cameraRight, centerOffsets[panel]);
+        const LightingTestVec3 horizontal = Scale(panelRight, halfExtent);
+        const LightingTestVec3 vertical = Scale(cameraUp, halfExtent);
+        const LightingTestVec3 p0 = Add(Add(center, Scale(horizontal, -1.0f)), Scale(vertical, -1.0f));
+        const LightingTestVec3 p1 = Add(Add(center, horizontal), Scale(vertical, -1.0f));
+        const LightingTestVec3 p2 = Add(Add(center, horizontal), vertical);
+        const LightingTestVec3 p3 = Add(Add(center, Scale(horizontal, -1.0f)), vertical);
+        emitTriangle(normal, p0, p1, p2);
+        emitTriangle(normal, p0, p2, p3);
+    }
+    stl += "endsolid gray_lighting_panels\n";
+    return WriteText(path, stl);
+}
+
+bool WriteOppositeWindingLightingFixture(const fs::path& path) {
+    // The two panels occupy the same camera-facing plane and share the same
+    // visible-side normal. The right panel reverses both its winding and its
+    // authored facet normal, so it is rasterized as a backface of a two-sided
+    // gray surface and should receive the same lighting after normal flipping.
+    constexpr float yaw = 0.65f;
+    constexpr float pitch = 0.35f;
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const LightingTestVec3 cameraDirection{cp * sy, sp, cp * cy};
+    const LightingTestVec3 cameraRight{cy, 0.0f, -sy};
+    const LightingTestVec3 cameraUp = Normalize(Cross(cameraDirection, cameraRight));
+    const LightingTestVec3 towardCamera = Scale(cameraDirection, -1.0f);
+    const std::array<LightingTestVec3, 2> normals{towardCamera, Scale(towardCamera, -1.0f)};
+    constexpr float centerOffsets[] = {-1.05f, 1.05f};
+    constexpr float halfExtent = 0.68f;
+    std::string stl = "solid opposite_winding_panels\n";
+    const auto vectorText = [](LightingTestVec3 value) {
+        return std::to_string(value.x) + " " + std::to_string(value.y) + " " + std::to_string(value.z);
+    };
+    const auto emitTriangle = [&](LightingTestVec3 normal, LightingTestVec3 a,
+                                  LightingTestVec3 b, LightingTestVec3 c) {
+        stl += " facet normal " + vectorText(normal) + "\n  outer loop\n";
+        stl += "   vertex " + vectorText(a) + "\n";
+        stl += "   vertex " + vectorText(b) + "\n";
+        stl += "   vertex " + vectorText(c) + "\n";
+        stl += "  endloop\n endfacet\n";
+    };
+    for (std::size_t panel = 0; panel < normals.size(); ++panel) {
+        const LightingTestVec3 normal = normals[panel];
+        const LightingTestVec3 panelRight = Normalize(Cross(cameraUp, normal));
+        const LightingTestVec3 center = Scale(cameraRight, centerOffsets[panel]);
+        const LightingTestVec3 horizontal = Scale(panelRight, halfExtent);
+        const LightingTestVec3 vertical = Scale(cameraUp, halfExtent);
+        const LightingTestVec3 p0 = Add(Add(center, Scale(horizontal, -1.0f)), Scale(vertical, -1.0f));
+        const LightingTestVec3 p1 = Add(Add(center, horizontal), Scale(vertical, -1.0f));
+        const LightingTestVec3 p2 = Add(Add(center, horizontal), vertical);
+        const LightingTestVec3 p3 = Add(Add(center, Scale(horizontal, -1.0f)), vertical);
+        emitTriangle(normal, p0, p1, p2);
+        emitTriangle(normal, p0, p2, p3);
+    }
+    stl += "endsolid opposite_winding_panels\n";
+    return WriteText(path, stl);
+}
+
 bool WriteEnvironmentHdr(const fs::path& path) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     if (!file) return false;
@@ -731,6 +1065,9 @@ int wmain(int argc, wchar_t** argv) {
     fs::path environmentHdr;
     if (!Check(BuildFixtures(temp, models, texturedObj, badObj, hugeGltf, environmentHdr),
                "failed to build model fixtures")) return 1;
+    fs::path realMaterialObj;
+    if (!Check(WriteTexturedModelFixture(temp, realMaterialObj),
+               "failed to build a real textured material fixture")) return 1;
 
     // Protocol fault injection stays at the contract boundary: malformed version,
     // oversized control payload, and unknown type must all be rejected before allocation.
@@ -770,6 +1107,9 @@ int wmain(int argc, wchar_t** argv) {
     ModelWorkerClient client;
     std::wstring error;
     std::uint64_t generation = 10u;
+
+    std::cerr << "PHASE material preset worker\n";
+    if (!TestModelMaterialPresetWorker(client, realMaterialObj, models.front(), generation)) return 1;
 
     // OBJ / FBX / glTF / GLB all traverse the actual worker PreviewCore loader.
     for (const auto& model : models) {
@@ -885,6 +1225,32 @@ int wmain(int argc, wchar_t** argv) {
                EqualRect(&rolledReset, &initialModel),
                "model reset did not restore original framing after pan and roll")) return 1;
 
+    // A full-screen orbit turn is about 1122 px at the requested 0.0056 rad/px
+    // sensitivity (30% below the previous 0.008). The model and camera-relative
+    // light rig should return to the same pixels after one complete turn.
+    std::vector<std::uint8_t> orbitBaseline, orbitFullTurn, rollFullTurn, turnReset;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, nullptr, &orbitBaseline),
+               "could not capture the reset model frame for rotation sensitivity")) return 1;
+    constexpr float kFullTurnRadians = 6.28318530717958647692f;
+    const float fullTurnPixels = kFullTurnRadians / 0.0056f;
+    if (!Check(client.TryControl(ControlCommand::Orbit, loadedGeneration, fullTurnPixels, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, nullptr, &orbitFullTurn) &&
+               MeanAbsolutePixelError(orbitBaseline, orbitFullTurn) <= 1.5,
+               "one full camera orbit turn did not return to the original composition at 0.0056 rad/px")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, nullptr, &turnReset) &&
+               MeanAbsolutePixelError(orbitBaseline, turnReset) <= 1.5,
+               "camera reset did not restore the rotation sensitivity baseline")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Roll, loadedGeneration, fullTurnPixels, 0.0f) &&
+               OpenAndConsumeSharedSurface(frame, false, nullptr, &rollFullTurn) &&
+               MeanAbsolutePixelError(orbitBaseline, rollFullTurn) <= 1.5,
+               "one full camera roll turn did not return to the original composition at 0.0056 rad/px")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, loadedGeneration) &&
+               OpenAndConsumeSharedSurface(frame, false, nullptr, &turnReset) &&
+               MeanAbsolutePixelError(orbitBaseline, turnReset) <= 1.5,
+               "camera reset did not restore composition after a full roll turn")) return 1;
+
     // Resize is a host-generation-tagged worker request. A successful resize
     // returns a distinct descriptor/lease while the old frame remains valid
     // until the host adopts the new reply; stale generations are rejected
@@ -943,6 +1309,79 @@ int wmain(int argc, wchar_t** argv) {
         PrintError(error);
         return 1;
     }
+
+    const fs::path grayLightingModel = temp.root / L"gray-lighting-panels.stl";
+    if (!Check(WriteGrayLightingFixture(grayLightingModel),
+               "could not create known-normal gray lighting fixture")) return 1;
+    std::cerr << "PHASE gray model lighting\n";
+    SurfaceReply grayLightingFrame;
+    const std::uint64_t grayLightingGeneration = generation++;
+    error.clear();
+    if (!Check(client.LoadModel(grayLightingModel.wstring(), grayLightingGeneration,
+                                320u, 240u, false, &grayLightingFrame, error),
+               "worker failed to render the known-normal gray lighting fixture")) {
+        PrintError(error);
+        return 1;
+    }
+    std::vector<std::uint8_t> grayLightingPixels, rotatedLightPixels, resetLightPixels;
+    std::uint8_t p10 = 0u, p90 = 0u;
+    if (!Check(OpenAndConsumeSharedSurface(grayLightingFrame, false, nullptr, &grayLightingPixels) &&
+               GrayForegroundPercentiles(grayLightingPixels, p10, p90),
+               "could not measure gray model foreground lighting")) return 1;
+    std::cerr << "Gray lighting foreground P10=" << static_cast<unsigned>(p10)
+              << " P90=" << static_cast<unsigned>(p90) << '\n';
+    // The grazing panel receives fill, rather than being completely unlit.
+    // Leave room for that fill while rejecting the old washed-out rig
+    // (P10=163, P90=190 on this fixture).
+    if (!Check(p10 <= 125u,
+               "ordinary gray shading left the fill-lit panel too bright; check fill and ambient")) return 1;
+    if (!Check(p90 < 230u && static_cast<unsigned>(p90 - p10) >= 60u,
+               "ordinary gray shading lost midtone headroom or directional form contrast")) return 1;
+    if (!Check(client.TryControl(ControlCommand::OrbitLight, grayLightingGeneration, 110.0f, 35.0f) &&
+               OpenAndConsumeSharedSurface(grayLightingFrame, false, nullptr, &rotatedLightPixels) &&
+               MeanAbsolutePixelError(grayLightingPixels, rotatedLightPixels) > 1.5,
+               "rotating the ordinary gray model light rig did not change the rendered frame")) return 1;
+    if (!Check(client.TryControl(ControlCommand::Reset, grayLightingGeneration) &&
+               OpenAndConsumeSharedSurface(grayLightingFrame, false, nullptr, &resetLightPixels) &&
+               MeanAbsolutePixelError(grayLightingPixels, resetLightPixels) <= 1.5,
+               "reset did not restore the default ordinary gray model lighting")) return 1;
+
+    const fs::path oppositeWindingModel = temp.root / L"opposite-winding-panels.stl";
+    if (!Check(WriteOppositeWindingLightingFixture(oppositeWindingModel),
+               "could not create opposite-winding double-sided lighting fixture")) return 1;
+    std::cerr << "PHASE double-sided front/back lighting\n";
+    SurfaceReply oppositeWindingFrame;
+    const std::uint64_t oppositeWindingGeneration = generation++;
+    error.clear();
+    if (!Check(client.LoadModel(oppositeWindingModel.wstring(), oppositeWindingGeneration,
+                                320u, 240u, false, &oppositeWindingFrame, error),
+               "worker failed to render the opposite-winding lighting fixture")) {
+        PrintError(error);
+        return 1;
+    }
+    constexpr unsigned kLightingSurfaceWidth = 320u;
+    constexpr unsigned kLightingSurfaceHeight = 240u;
+    std::vector<std::uint8_t> smoothBackfacePixels, flatBackfacePixels;
+    std::uint8_t smoothFrontMedian = 0u, smoothBackMedian = 0u;
+    if (!Check(OpenAndConsumeSharedSurface(oppositeWindingFrame, false, nullptr, &smoothBackfacePixels) &&
+               PairedPanelMedians(smoothBackfacePixels, kLightingSurfaceWidth, kLightingSurfaceHeight,
+                                  smoothFrontMedian, smoothBackMedian),
+               "could not read paired front/back panels in smooth shading")) return 1;
+    std::cerr << "Double-sided smooth medians: front=" << static_cast<unsigned>(smoothFrontMedian)
+              << " back=" << static_cast<unsigned>(smoothBackMedian) << '\n';
+    if (!Check(std::abs(static_cast<int>(smoothFrontMedian) - static_cast<int>(smoothBackMedian)) <= 4,
+               "smooth double-sided shading did not flip backface normals before lighting")) return 1;
+    if (!Check(client.TryControl(ControlCommand::ToggleSmoothShading, oppositeWindingGeneration) &&
+               OpenAndConsumeSharedSurface(oppositeWindingFrame, false, nullptr, &flatBackfacePixels),
+               "flat-shading toggle did not publish the double-sided test frame")) return 1;
+    std::uint8_t flatFrontMedian = 0u, flatBackMedian = 0u;
+    if (!Check(PairedPanelMedians(flatBackfacePixels, kLightingSurfaceWidth, kLightingSurfaceHeight,
+                                  flatFrontMedian, flatBackMedian),
+               "could not read paired front/back panels in flat shading")) return 1;
+    std::cerr << "Double-sided flat medians: front=" << static_cast<unsigned>(flatFrontMedian)
+              << " back=" << static_cast<unsigned>(flatBackMedian) << '\n';
+    if (!Check(std::abs(static_cast<int>(flatFrontMedian) - static_cast<int>(flatBackMedian)) <= 4,
+               "flat double-sided shading did not flip backface normals before lighting")) return 1;
 
     // Protocol 1.5: Model3D optimization, untextured UV/bake fast-path skip,
     // original/optimized variant toggle, and out-of-process export.

@@ -62,6 +62,9 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.splitActive) {
         return KeyRouteOwner::SplitMode;
     }
+    if (ctx.collageActive) {
+        return KeyRouteOwner::CollageMode;
+    }
     if (ctx.redactActive) {
         return KeyRouteOwner::RedactMode;
     }
@@ -127,6 +130,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.advancedPreviewActive) return EscapeActionTarget::AdvancedPreviewExit;
     if (ctx.advancedBrowse2DActive) return EscapeActionTarget::AdvancedBrowse2D;
     if (ctx.splitActive) return EscapeActionTarget::SplitMode;
+    if (ctx.collageActive) return EscapeActionTarget::CollageMode;
     if (ctx.redactActive) return EscapeActionTarget::RedactMode;
     if (ctx.cropActive) return EscapeActionTarget::CropMode;
     if (ctx.chromaActive) {
@@ -156,6 +160,9 @@ EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept {
     if (ctx.splitActive) {
         return EnterActionTarget::SplitConfirm;
     }
+    if (ctx.collageActive) {
+        return EnterActionTarget::CollageConfirm;
+    }
     if (ctx.redactActive) {
         return EnterActionTarget::RedactConfirm;
     }
@@ -183,6 +190,11 @@ DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept {
         // With no valid line target, Delete never falls through to the source.
         return ctx.splitHasBoundaryTarget
             ? DeleteActionTarget::SplitBoundary
+            : DeleteActionTarget::None;
+    }
+    if (ctx.collageActive) {
+        return ctx.collageHasSelection
+            ? DeleteActionTarget::CollageSelection
             : DeleteActionTarget::None;
     }
     if (ctx.thumbnailBrowserVisible) {
@@ -227,9 +239,11 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::SequenceScrub: return "SequenceScrub";
         case PointerInteractionOwner::CropDrag: return "CropDrag";
         case PointerInteractionOwner::SplitDrag: return "SplitDrag";
+        case PointerInteractionOwner::CollageDrag: return "CollageDrag";
         case PointerInteractionOwner::ViewportPan: return "ViewportPan";
         case PointerInteractionOwner::BrowseSideButton: return "BrowseSideButton";
         case PointerInteractionOwner::ThumbnailScrollbar: return "ThumbnailScrollbar";
+        case PointerInteractionOwner::CompareCandidateStrip: return "CompareCandidateStrip";
     }
     return "Unknown";
 }

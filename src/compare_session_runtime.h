@@ -144,6 +144,35 @@ public:
     }
     const std::vector<std::wstring>& CandidatePool() const noexcept { return candidatePool_; }
     void ClearCandidatePool() noexcept { candidatePool_.clear(); excludedCandidateKeys_.clear(); }
+    bool RemoveCandidate(const std::wstring& path) {
+        const std::wstring key = CandidateKey(path);
+        if (key.empty()) return false;
+        excludedCandidateKeys_.erase(key);
+        const auto oldSize = candidatePool_.size();
+        candidatePool_.erase(
+            std::remove_if(candidatePool_.begin(), candidatePool_.end(), [&](const std::wstring& item) {
+                return CandidateKey(item) == key;
+            }),
+            candidatePool_.end());
+        return candidatePool_.size() != oldSize;
+    }
+    bool RestoreOrAppendCandidate(const std::wstring& path) {
+        const std::wstring key = CandidateKey(path);
+        if (key.empty()) return false;
+        excludedCandidateKeys_.erase(key);
+        return AppendCandidate(path);
+    }
+    std::vector<std::wstring> VisibleCandidates() const {
+        std::vector<std::wstring> result;
+        result.reserve(candidatePool_.size());
+        for (const auto& candidate : candidatePool_) {
+            const std::wstring key = CandidateKey(candidate);
+            if (!key.empty() && excludedCandidateKeys_.count(key) == 0u) {
+                result.push_back(candidate);
+            }
+        }
+        return result;
+    }
 
     // Layout bookkeeping belongs to the Compare session; ViewerApp may only request layout actions.
     CompareLayout Layout() const noexcept { return layout_; }

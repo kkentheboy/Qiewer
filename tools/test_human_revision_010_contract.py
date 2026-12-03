@@ -20,14 +20,15 @@ def block(text, start, end):
 
 # 1. Sidebar tree height is derived from real remaining pixels; no 12/7 row display cap.
 capacity = block(MAIN, 'std::size_t ThumbnailSidebarTreeRowCapacityForLayout(', 'std::size_t ThumbnailSidebarListRowLimit()')
-require('chrome.sidebar.bottom - chrome.sidebar.top' in capacity and 'available /' in capacity,
+require('chrome.sidebarContent.bottom - chrome.sidebarContent.top' in capacity and 'available /' in capacity,
         'sidebar tree capacity must be pixel-derived from the actual sidebar height')
-normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserClick(')
+shared_wheel = block(MAIN, 'bool HandleThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserWheel(')
+normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleThumbnailBrowserClick(')
 compare_wheel = block(MAIN, 'bool HandleCompareEmptyPickerWheel(', 'void DrawCompareView()')
-require('CurrentThumbnailSidebarTreeRowCapacity()' in normal_wheel and '12u' not in normal_wheel,
-        'normal sidebar wheel must not use the legacy 12-row limit')
-require('CurrentThumbnailSidebarTreeRowCapacity()' in compare_wheel and '7u' not in compare_wheel,
-        'compare sidebar wheel must not use the legacy 7-row limit')
+require('CurrentThumbnailSidebarTreeRowCapacity()' in shared_wheel and '12u' not in shared_wheel and '7u' not in shared_wheel,
+        'shared sidebar wheel must use the pixel-derived tree limit without legacy 12/7 caps')
+require('HandleThumbnailBrowserWheel(-1,' in normal_wheel and 'HandleThumbnailBrowserWheel(pane,' in compare_wheel,
+        'normal and compare sidebar wheels must delegate to shared wheel authority')
 
 # 2. Search is one integrated control, stays focused while typing, and native HWND is retired on browser exit.
 search_create = block(MAIN, 'void EnsureThumbnailSearchEdit()', 'void EnsureThumbnailCustomFilterEdit()')
@@ -46,24 +47,26 @@ require('CloseThumbnailPopupPanels(false);' in MAIN and 'HideThumbnailSearchEdit
         'switching out of thumbnail browsing must synchronously retire native search/popup controls')
 
 # 3. Current/original image uses a blue outline; multi-selection may retain the accent colour.
+shared_draw = block(MAIN, 'void DrawThumbnailBrowserGrid(', 'void DrawNormalThumbnailBrowser()')
 normal_draw = block(MAIN, 'void DrawNormalThumbnailBrowser()', 'void OpenNormalThumbnailSelectionInCompare()')
-require('currentOutline' in normal_draw and '0.45f, 0.72f, 0.95f' in normal_draw,
-        'normal current-source outline must be light blue')
 compare_draw = block(MAIN, 'void DrawCompareEmptyPicker(', 'std::optional<std::wstring> OpenCompareThumbnailBrowserItem')
-require('currentOutline' in compare_draw and '0.45f,0.72f,0.95f' in compare_draw,
-        'compare current-source outline must be light blue')
+require('currentOutline' in shared_draw and '0.45f, 0.72f, 0.95f' in shared_draw,
+        'shared current-source outline must be light blue')
+require('DrawThumbnailBrowserGrid(' in normal_draw and 'DrawThumbnailBrowserGrid(' in compare_draw,
+        'normal and compare grid painters must share DrawThumbnailBrowserGrid')
 
 # 4. Grid folders navigate only through the existing double-click Open* path.
+shared_click = block(MAIN, 'bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
 normal_click = block(MAIN, 'bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
-folder_click = block(normal_click, 'if (item < folders.size()) {', 'ClearThumbnailFilenameTooltip();')
+folder_click = block(shared_click, 'if (item < folders.size()) {', 'ClearThumbnailFilenameTooltip();')
 require('NavigateThumbnailBrowserToFolder' not in folder_click,
-        'normal grid single-click must not enter a folder')
+        'grid single-click must not enter a folder')
 normal_open = block(MAIN, 'void OpenNormalThumbnailBrowserItem(', 'void OpenNormalThumbnailSelectionInCompare()')
 require('if (item < folders.size())' in normal_open and 'NavigateThumbnailBrowserToFolder(folders[item], true);' in normal_open,
         'normal grid double-click path must still enter folders')
 compare_click = block(MAIN, 'bool HitCompareEmptyPicker(', 'bool HandleCompareEmptyPickerWheel(')
-require('if(*item<folders.size()) { ClearThumbnailFilenameTooltip(); return true; }' in compare_click,
-        'compare grid single-click must not enter folders')
+require('HandleThumbnailBrowserClick(-1,' in normal_click and 'HandleThumbnailBrowserClick(pane,' in compare_click,
+        'normal and compare click paths must share HandleThumbnailBrowserClick')
 compare_open = block(MAIN, 'std::optional<std::wstring> OpenCompareThumbnailBrowserItem(', 'bool HitCompareEmptyPicker(')
 require('NavigateThumbnailBrowserToFolder(folders[item], true);' in compare_open,
         'compare grid double-click path must still enter folders')
@@ -79,12 +82,13 @@ for token in ('UpgradeInFlightCount()', 'PendingUpgradeQueueCount()', 'HasPendin
     require(token in ready, f'thumbnail close must wait for quality-settle authority: {token}')
 
 # 7. Blank/folder background context requests are consumed inside thumbnail mode.
+shared_context = block(MAIN, 'bool ShowThumbnailBrowserContextMenu(', 'bool ShowNormalThumbnailBrowserContextMenu(')
 normal_context = block(MAIN, 'bool ShowNormalThumbnailBrowserContextMenu(', 'void UpdateNormalThumbnailBrowserHover(')
 compare_context = block(MAIN, 'bool ShowCompareThumbnailBrowserContextMenu(', 'void UpdateCompareThumbnailBrowserHover(')
-require('if (!item) return true;' in normal_context and normal_context.rstrip().endswith('return true;\n    }'),
-        'normal thumbnail blank/folder context must not fall through to image menu')
-require('if(!item) return true;' in compare_context and compare_context.rstrip().endswith('return true;\n    }'),
-        'compare thumbnail blank/folder context must not fall through to image menu')
+require('if (!item) return true;' in shared_context and shared_context.rstrip().endswith('return true;\n    }'),
+        'thumbnail blank/folder context must not fall through to image menu')
+require('ShowThumbnailBrowserContextMenu(-1,' in normal_context and 'ShowThumbnailBrowserContextMenu(pane,' in compare_context,
+        'normal and compare context menus must delegate to shared context authority')
 
 # 8/11. Expanded popup owns hover, and closing it hides the native custom-filter edit.
 require('bool ThumbnailPointerInsideExpandedPopup() const' in MAIN and
@@ -93,12 +97,9 @@ require('bool ThumbnailPointerInsideExpandedPopup() const' in MAIN and
 close_popup = block(MAIN, 'void CloseThumbnailPopupPanels(', 'void LayoutThumbnailSearchEdit()')
 require('HideThumbnailCustomFilterEdit();' in close_popup,
         'closing a filter/sort popup must hide its native edit and prevent residue')
-require('if (normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_)' in normal_click and
-        'CloseThumbnailPopupPanels(true);' in normal_click,
-        'clicking outside the normal popup must close it before underlying actions')
-require('if (normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_)' in compare_click and
-        'CloseThumbnailPopupPanels(true);' in compare_click,
-        'clicking outside the compare popup must close it before underlying actions')
+require(('normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_') in shared_click and
+        'CloseThumbnailPopupPanels(true);' in shared_click,
+        'clicking outside the popup must close it before underlying actions')
 
 # 9/10. Preset filter/sort clicks apply immediately; direction is two mutually-exclusive buttons and disabled for Explorer order.
 filter_click = block(MAIN, 'bool HandleThumbnailFilterPanelClick(', 'struct ThumbnailSortVisualChoice')

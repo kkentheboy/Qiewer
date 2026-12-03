@@ -233,6 +233,28 @@ int RunSelectionErrorTests() {
     if (parsed) LocalFree(parsed);
     manyData->Release();
 
+    const std::vector<std::wstring> mixedSixPaths = {
+        L"C:\\selection-errors\\img1.jpg",
+        L"C:\\selection-errors\\img2.png",
+        L"C:\\selection-errors\\img3.gif",
+        L"C:\\selection-errors\\img4.webp",
+        L"C:\\selection-errors\\notes.txt",
+        L"C:\\selection-errors\\img5.exr",
+        L"C:\\selection-errors\\img6.arw"
+    };
+    auto* sixImagesData = new SyntheticHdropDataObject(mixedSixPaths);
+    extracted.clear();
+    const HRESULT sixHr = ExtractShellSelection(sixImagesData, extracted, 64u, true, &error);
+    check(sixHr == S_OK && extracted.size() == 6u &&
+        extracted[0] == mixedSixPaths[0] &&
+        extracted[1] == mixedSixPaths[1] &&
+        extracted[2] == mixedSixPaths[2] &&
+        extracted[3] == mixedSixPaths[3] &&
+        extracted[4] == mixedSixPaths[5] &&
+        extracted[5] == mixedSixPaths[6],
+        "open shell selection retains >4 supported images up to 64 and filters unsupported paths");
+    sixImagesData->Release();
+
     std::cout << (passed ? "PASS" : "FAIL")
         << ": --selection-errors CF_HDROP extraction/command boundary\n";
     return passed ? 0 : 1;

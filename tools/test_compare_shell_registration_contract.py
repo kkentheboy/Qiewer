@@ -48,9 +48,9 @@ if 'command += L" --compare-files";' not in implementation:
 if 'bool IsUnifiedOpenShellPathSupported' not in implementation or 'std::array<std::wstring_view, 64>' not in implementation:
     print('FAIL: QiewerOpen DropTarget does not recognize every registered QiewerOpen format')
     sys.exit(1)
-if 'ExtractShellSelection(dataObject, paths, 4u, true)' not in implementation or \
+if 'ExtractShellSelection(dataObject, paths, 64u, true)' not in implementation or \
    'filterUnsupportedPaths && !IsUnifiedOpenShellPathSupported(path)' not in implementation:
-    print('FAIL: QiewerOpen selection guard no longer preserves its four-file supported-format behavior')
+    print('FAIL: QiewerOpen selection guard no longer preserves its 64-file supported-format behavior')
     sys.exit(1)
 
 # The installer command rows are the participation authority; verify that the

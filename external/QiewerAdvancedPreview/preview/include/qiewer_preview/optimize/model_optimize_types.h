@@ -133,6 +133,9 @@ struct OptimizedModelResult final {
     // and quad wireframe diagnostics. Each index refers to model->vertices.
     std::vector<std::array<std::uint32_t, 4>> quadFaces;
     std::vector<std::array<std::uint32_t, 3>> triFaces;
+    // Optional render-vertex -> coincident topological representative mapping.
+    // Derived only from explicit shading/UV splits; never from proximity welding.
+    std::vector<std::uint32_t> topologyVertexRepresentatives;
     ModelTextureSummary textureSummary{};
     ModelOptimizeStats stats{};
 };

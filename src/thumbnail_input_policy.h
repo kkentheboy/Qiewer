@@ -181,6 +181,7 @@ enum class ThumbnailChromeHitAction {
     ClosePopups,
     SimilarityToggle,
     CompareButton,
+    CollageButton,
     SizeLarge,
     SizeMedium,
     SizeSmall,
@@ -220,6 +221,7 @@ ThumbnailChromeHitAction HandleThumbnailChromeClick(
     if (state.filterExpanded || state.sortExpanded) return ThumbnailChromeHitAction::ClosePopups;
     if (hit(chrome.similarityButton)) return ThumbnailChromeHitAction::SimilarityToggle;
     if (hit(chrome.compareButton)) return ThumbnailChromeHitAction::CompareButton;
+    if (hit(chrome.collageButton)) return ThumbnailChromeHitAction::CollageButton;
     if (hit(chrome.sizeLargeButton)) return ThumbnailChromeHitAction::SizeLarge;
     if (hit(chrome.sizeMediumButton)) return ThumbnailChromeHitAction::SizeMedium;
     if (hit(chrome.sizeSmallButton)) return ThumbnailChromeHitAction::SizeSmall;

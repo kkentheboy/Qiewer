@@ -8,6 +8,15 @@ a measured power-loss guarantee for the filesystem or storage hardware.
 
 Status: **Current**.
 
+Collage exports capture target authorization when the save dialog returns.
+An existing target must have a stable identity and cannot be any file input
+or its physical alias. The executor carries that snapshot into the existing
+FileCommitTransaction path; it cannot authorize a later replacement by querying
+the target again. New targets retain PublishNew collision handling. Every
+layout cell must decode and scale from complete sRGB source pixels before
+publication; preview proxies, display-prepared pixels and missing cells cannot
+be silently exported as a successful composition.
+
 The existing native PSD image-edit synchronizer preserves content-transform-only
 changes (scale, offset and rotation) in its image-layer dirty projection. Reading
 controls before export or Save Copy cannot erase that pending transform. Export

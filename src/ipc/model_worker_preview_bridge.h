@@ -54,11 +54,43 @@ public:
         bool hasOptimizedVariant = false;
         bool showingOptimized = false;
         bool skippedUvAndBake = false;
+        bool hasOriginalMaterial = false;
+        qiewer::preview::ModelMaterialPreset materialPreset = qiewer::preview::ModelMaterialPreset::Gray;
     };
 
     ModelInfo CurrentModelInfo() const {
         std::lock_guard<std::mutex> lock(externalMutex_);
         return currentModelInfo_;
+    }
+
+    bool SetModelMaterialPreview(qiewer::preview::ModelMaterialPreset preset,
+        std::uint64_t generation, std::wstring& error, const std::function<bool()>& cancelled) {
+        if (!externalActive_.load(std::memory_order_acquire) ||
+            currentGeneration_.load(std::memory_order_acquire) != generation ||
+            !qiewer::preview::IsValidModelMaterialPreset(preset) || (cancelled && cancelled())) return false;
+        SurfaceReply reply;
+        if (!client_.SetModelMaterialPreset(generation, static_cast<std::uint8_t>(preset), reply, error, cancelled)) return false;
+        std::unique_lock<std::mutex> lock(externalMutex_);
+        if (!externalActive_.load(std::memory_order_acquire) ||
+            currentGeneration_.load(std::memory_order_acquire) != generation || (cancelled && cancelled())) {
+            // The acknowledged texture is already at key=1, but belongs to a
+            // retired scene and must never be presented. Drop the transport's
+            // producer before this executor accepts the next same-size load.
+            lock.unlock();
+            client_.ResetForNavigation();
+            return false;
+        }
+        currentModelInfo_.hasOriginalMaterial = reply.hasOriginalMaterial != 0u;
+        currentModelInfo_.materialPreset = static_cast<qiewer::preview::ModelMaterialPreset>(reply.materialPreset);
+        // A variant/resize may already have prepared this same leased surface
+        // while its UI handoff is pending. Do not restore an older preset when
+        // that surface is adopted after this acknowledged command.
+        if (pendingResourceId_ == reply.lease.resourceId) {
+            pendingModelInfo_.hasOriginalMaterial = currentModelInfo_.hasOriginalMaterial;
+            pendingModelInfo_.materialPreset = currentModelInfo_.materialPreset;
+        }
+        NoteExternalFrameRequested(true);
+        return true;
     }
 
     ModelWorkerPreviewBridge() = default;
@@ -917,6 +949,8 @@ private:
         info.hasOptimizedVariant = (reply.hasOptimizedVariant != 0u);
         info.showingOptimized = (reply.activeVariant != 0u);
         info.skippedUvAndBake = (reply.skippedUvAndBake != 0u);
+        info.hasOriginalMaterial = reply.hasOriginalMaterial != 0u;
+        info.materialPreset = static_cast<qiewer::preview::ModelMaterialPreset>(reply.materialPreset);
         pendingModelInfo_ = info;
         return true;
     }

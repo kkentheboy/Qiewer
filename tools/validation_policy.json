@@ -9,7 +9,7 @@
     "Fingerprint": "Print current long-gate scope fingerprint"
   },
   "groups": {
-    "docs": ["AGENTS.md", "docs/**", "README.md"],
+    "docs": ["AGENTS.md", "docs/**", "README.md", "\u7ed1\u5b9a\u6307\u4ee4.txt"],
     "validation": ["build_release.bat", "build_release_core.bat", "tools/*.py", "tools/*.ps1", "tools/*.bat", "tools/*.json", ".github/workflows/**", "_PACKAGE_METADATA/**"],
     "png": ["src/png_*", "src/compression_runtime*", "src/ipc/media_worker_*", "tools/media_worker.cpp", "tools/tests/test_media_worker.cpp", "tools/test_png_worker.py"],
     "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
@@ -32,6 +32,14 @@
     }
   },
   "tooling_tests": [
+    {
+      "paths": ["tools/bind_dev_default_apps.ps1"],
+      "tests": [{"path": "tools/bind_dev_default_apps.ps1", "args": ["-Mode", "Plan"]}]
+    },
+    {
+      "paths": ["tools/test_source_provenance_contract.py"],
+      "tests": ["tools/test_source_provenance_contract.py"]
+    },
     {
       "paths": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"],
       "tests": ["tools/test_final_architecture_acceptance_contract.py", "tools/test_direct_native_benchmark_contract.py", "tools/test_fixall_cache_animation_contract.py", "tools/test_edit_workspace_contract.py", "tools/test_viewer_app_physical_split_contract.py"]
@@ -221,8 +229,8 @@
       "tests": ["tools/tests/test_dev_conversion_preview.ps1"]
     },
     {
-      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"],
-      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"]
+      "paths": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_010_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"],
+      "tests": ["tools/test_ui_interaction_contract.py", "tools/test_ui_state_cleanup_regression_contract.py", "tools/test_human_revision_010_contract.py", "tools/test_human_revision_011_contract.py", "tools/test_human_revision_012_contract.py", "tools/test_human_revision_013_contract.py", "tools/test_human_revision_015_contract.py", "tools/test_human_revision_019_contract.py", "tools/test_human_revision_019_r1_contract.py"]
     },
     {
       "paths": ["tools/test_split_mode_contract.py"],

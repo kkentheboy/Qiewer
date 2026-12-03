@@ -32,21 +32,41 @@ def parse_kv(text: str) -> dict[str, str]:
 
 
 def run(*args: str, cwd: Path) -> None:
-    subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    result = subprocess.run(args, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode:
+        # Report incomplete inherited Git configuration without echoing values,
+        # which may contain transport credentials supplied by the caller.
+        count = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+        missing = [i for i in range(count) if f"GIT_CONFIG_VALUE_{i}" not in os.environ]
+        if missing:
+            print(f"Git fixture has missing inherited configuration slots: {missing}")
+        result.check_returncode()
 
 
 @contextmanager
 def fixture_git_context():
     # The archive Candidate's G0 check can use a task-local Git index. Its
     # environment must not make this synthetic fixture resolve that index.
-    names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    # CTest's environment restoration can remove an inherited empty
+    # GIT_CONFIG_VALUE_n while keeping GIT_CONFIG_COUNT/key_n. The fixture is
+    # an independent repository: neither runtime transport configuration nor
+    # a user's global hooks/signing settings belong to its synthetic commits.
+    names = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+             "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT"}
+    names.update(name for name in os.environ if name.startswith("GIT_CONFIG_KEY_") or
+                 name.startswith("GIT_CONFIG_VALUE_"))
     saved = {name: os.environ.pop(name, None) for name in names}
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+    os.environ["GIT_CONFIG_COUNT"] = "0"
     try:
         yield
     finally:
         for name, value in saved.items():
             if value is not None:
                 os.environ[name] = value
+            else:
+                os.environ.pop(name, None)
 
 
 spec = importlib.util.spec_from_file_location("qiewer_pack_source", PACKER_PATH)

@@ -25,12 +25,15 @@ require('VisibleThumbnailSidebarTreeRows' in MAIN and 'const auto allRows = Buil
         'sidebar must build a complete tree before clipping to visible rows')
 require('thumbnailSidebarTreeScrollRow_' in MAIN and 'ScrollThumbnailSidebarTree' in MAIN,
         'expanded trees need independent sidebar scrolling rather than dropping later drive roots')
-normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserClick(')
-require('CurrentThumbnailSidebarTreeRowCapacity()' in normal_wheel,
-        'normal sidebar wheel must use the actual pixel-derived tree capacity')
+shared_wheel = block(MAIN, 'bool HandleThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserWheel(')
+normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleThumbnailBrowserClick(')
 compare_wheel = block(MAIN, 'bool HandleCompareEmptyPickerWheel(', 'void DrawCompareView()')
-require('CurrentThumbnailSidebarTreeRowCapacity()' in compare_wheel,
-        'compare sidebar wheel must use the pane height rather than a fixed row cap')
+require('CurrentThumbnailSidebarTreeRowCapacity()' in shared_wheel,
+        'shared sidebar wheel must use the actual pixel-derived tree capacity')
+require('HandleThumbnailBrowserWheel(-1,' in normal_wheel,
+        'normal sidebar wheel must delegate to shared sidebar wheel')
+require('HandleThumbnailBrowserWheel(pane,' in compare_wheel,
+        'compare sidebar wheel must delegate to shared sidebar wheel')
 require('void SyncThumbnailSidebarToDirectory(' in MAIN and 'RevealThumbnailSidebarBranch(directory);' in MAIN,
         'sidebar needs one two-way path synchronisation helper')
 require(MAIN.count('SyncThumbnailSidebarToDirectory(') >= 5,
@@ -88,9 +91,12 @@ require('fieldHeight' in search_layout and
         'search edit must fill the search field while the centered-edit subclass owns text padding')
 require('layout.searchButton = D2D1::RectF' in MAIN and 'DrawThumbnailSearchIcon(chrome.searchButton' in MAIN,
         'search submit target must be an icon integrated into the search field')
+shared_click = block(MAIN, 'bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
 normal_click = block(MAIN, 'bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
-require('hitChrome(chrome.searchButton)' in normal_click and 'CommitThumbnailSearchQuery();' in normal_click,
+require('hitChrome(chrome.searchButton)' in shared_click and 'CommitThumbnailSearchQuery();' in shared_click,
         'Search button must execute/apply the current query')
+require('HandleThumbnailBrowserClick(-1,' in normal_click,
+        'Normal click must delegate to shared thumbnail click authority')
 
 # 9. Frequent folders are ranked by actual image opens from first open; no >=3 gate or alphabetical reorder.
 frequent = block(FOLDER, 'std::vector<std::wstring> ThumbnailFrequentFolders()', 'void RecordThumbnailFolderFileOpen(')
