@@ -2988,7 +2988,7 @@ public:
         // A null COM argument is not a user selection and must not launch UI.
         if (!dataObject) return E_INVALIDARG;
         std::vector<std::wstring> paths;
-        HRESULT hr = ExtractShellSelection(dataObject, paths, 4u, true);
+        HRESULT hr = ExtractShellSelection(dataObject, paths, 64u, true);
         if (hr == S_OK) hr = LaunchQiewerForShellSelection(paths);
         if (hr != S_OK) {
             if (FAILED(hr)) (void)qiewer::shell_integration::NotifyShellSelectionError(

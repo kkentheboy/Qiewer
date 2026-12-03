@@ -21,6 +21,14 @@ struct WorkingMesh final {
     bool hasValidUvs = false;
 };
 
+// A high-confidence fit to an ordered, closed, planar circular feature.
+struct SourceCircleFit final {
+    DirectX::XMFLOAT3 center{}, normal{};
+    float radius = 0.0f;
+};
+bool FitSourceCircle(const std::vector<DirectX::XMFLOAT3>& points,
+                     float planeTolerance, float relativeRadialTolerance, SourceCircleFit& out);
+
 struct CleanupResult final {
     std::uint64_t weldedVertices = 0u;
     std::uint64_t removedDegenerateTriangles = 0u;

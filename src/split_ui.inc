@@ -931,7 +931,7 @@
         AddToolbarTooltip(splitColsEdit_, L"当前识别的列数；修改后可按填写的行 × 列重新识别");
         AddToolbarTooltip(splitRedetectButton_, L"按照填写的行 × 列重新生成手动等分切线");
         AddToolbarTooltip(splitUndoButton_, L"撤销上一次切线新增、删除、移动或重新识别（Ctrl+Z）");
-        AddToolbarTooltip(splitCancelButton_, L"取消切割拼图并返回浏览（Esc）");
+        AddToolbarTooltip(splitCancelButton_, L"取消切割图片并返回浏览（Esc）");
         AddToolbarTooltip(splitConfirmButton_, L"按编号顺序导出切片；输出阶段四边统一安全内缩 1px（Enter）");
     }
 
@@ -1053,7 +1053,7 @@
                     }
                     if (SUCCEEDED(result->result) && source && !cancelled()) {
                         if (source->displayProxy && needFullDecode) {
-                            result->error = L"当前格式只能提供预览分辨率，无法进入精确切割拼图。";
+                            result->error = L"当前格式只能提供预览分辨率，无法进入精确切割图片。";
                             result->result = E_FAIL;
                         } else {
                             const auto& pixels = source->srgbPixels.empty() ? source->displayPixels : source->srgbPixels;
@@ -1146,7 +1146,7 @@
             result->loadGeneration != imageLoad_.CurrentGeneration() || !SamePath(result->path, CurrentSourcePath())) return;
         if (FAILED(result->result) || !result->image) {
             const std::wstring message = result->error.empty() ? L"无法识别当前图片的切割结构。" : result->error;
-            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
+            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割图片", MB_OK | MB_ICONWARNING);
             CancelSplitMode();
             return;
         }
@@ -1335,7 +1335,7 @@
         config.hwndParent = hwnd_;
         config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
         config.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-        config.pszWindowTitle = L"切割拼图";
+        config.pszWindowTitle = L"切割图片";
         config.pszMainInstruction = L"切割后是否保留原图？";
         config.pszContent = content.c_str();
         config.cButtons = static_cast<UINT>(std::size(buttons));
@@ -1481,8 +1481,8 @@
         if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_) return;
         const std::wstring sourcePath = CurrentSourcePath();
         if (sourcePath.empty()) {
-            ShowCenteredMessageBox(hwnd_, L"剪贴板图片没有源目录。请先保存为文件，再使用切割拼图。",
-                L"切割拼图", MB_OK | MB_ICONINFORMATION);
+            ShowCenteredMessageBox(hwnd_, L"剪贴板图片没有源目录。请先保存为文件，再使用切割图片。",
+                L"切割图片", MB_OK | MB_ICONINFORMATION);
             return;
         }
         // The session geometry is the WYSIWYG authority. Automatic long-image
@@ -1503,7 +1503,7 @@
                 }
             }
             message += L"。请调整已标红的切片/切线后重试。";
-            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
+            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割图片", MB_OK | MB_ICONWARNING);
             return;
         }
         const auto sourceGeneration = splitGeneration_.load();
@@ -1828,7 +1828,7 @@
                 L" 张切片，已保留这些文件和原图。" +
                 (result->outputs.empty() ? std::wstring{} : L"\n输出目录：" +
                     std::filesystem::path(result->outputs.front()).parent_path().wstring());
-            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
+            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割图片", MB_OK | MB_ICONWARNING);
             UpdateToolbarState();
             InvalidateImageViewport();
             return;

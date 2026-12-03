@@ -35,11 +35,13 @@ require("RDW_ALLCHILDREN | RDW_UPDATENOW" in refresh and "RDW_FRAME | RDW_UPDATE
 
 # 019-03: subfolder scope is a standalone switch to the right of the search box,
 # not a text button inside the orange search surface.
+shared_layout = block(MAIN, "NormalThumbnailBrowserChromeLayout BuildThumbnailBrowserChromeLayout(", "NormalThumbnailBrowserChromeLayout BuildNormalThumbnailBrowserChromeLayout() const")
 normal_layout = block(MAIN, "NormalThumbnailBrowserChromeLayout BuildNormalThumbnailBrowserChromeLayout() const", "D2D1_RECT_F NormalThumbnailBrowserGridRect() const")
 compare_layout = block(MAIN, "NormalThumbnailBrowserChromeLayout BuildCompareThumbnailBrowserChromeLayout(int pane) const", "D2D1_RECT_F CompareThumbnailBrowserGridRect")
-for where, label in ((normal_layout, "normal"), (compare_layout, "compare")):
-    require("searchRight" in where and "searchRecursiveToggle = D2D1::RectF(searchRight + searchScopeGap" in where,
-            f"{label} subfolder switch must live outside searchField")
+require("searchRight" in shared_layout and "searchRecursiveToggle = D2D1::RectF(searchRight + searchScopeGap" in shared_layout,
+        "shared subfolder switch must live outside searchField")
+require("BuildThumbnailBrowserChromeLayout(" in normal_layout and "BuildThumbnailBrowserChromeLayout(" in compare_layout,
+        "normal/compare chrome layouts must delegate to shared BuildThumbnailBrowserChromeLayout")
 require("void DrawThumbnailSearchScopeSwitch(" in MAIN, "standalone switch renderer missing")
 require('DrawThumbnailText(L"子目录",chrome.searchRecursiveToggle' not in MAIN,
         "old textual subfolder button must be retired")
@@ -53,16 +55,20 @@ for token in (
     "RefreshThumbnailSearchVisuals();",
 ):
     require(token in toggle, f"scope switch missing immediate re-search step: {token}")
+shared_click = block(MAIN, "bool HandleThumbnailBrowserClick(", "bool HandleNormalThumbnailBrowserClick(")
 normal_click = block(MAIN, "bool HandleNormalThumbnailBrowserClick(", "void ToggleViewportThumbnailBrowserAtCursor(")
 compare_click = block(MAIN, "bool HitCompareEmptyPicker(", "bool HandleCompareEmptyPickerWheel(")
-require("ToggleThumbnailSearchSubfolders();" in normal_click and "ToggleThumbnailSearchSubfolders();" in compare_click,
+require("ToggleThumbnailSearchSubfolders();" in shared_click and "HandleThumbnailBrowserClick(-1," in normal_click and "HandleThumbnailBrowserClick(pane," in compare_click,
         "normal/compare scope switches must share immediate re-search authority")
 
 # 019-05: partial root results are explicitly marked incomplete while recursive
 # discovery is pending; failure/interruption returns to the existing result set.
 require('L"正在搜索子目录…"' in MAIN, "recursive search pending feedback missing")
-require("DrawThumbnailRecursiveSearchStatus(side, progress);" in MAIN and
-        "DrawThumbnailRecursiveSearchStatus(grid, progress);" in MAIN,
+shared_grid = block(MAIN, "void DrawThumbnailBrowserGrid(", "void DrawNormalThumbnailBrowser()")
+normal_grid = block(MAIN, "void DrawNormalThumbnailBrowser()", "void OpenNormalThumbnailSelectionInCompare()")
+compare_grid = block(MAIN, "void DrawCompareEmptyPicker(", "std::optional<std::wstring> OpenCompareThumbnailBrowserItem(")
+require("DrawThumbnailRecursiveSearchStatus(grid, progress);" in shared_grid and
+        "DrawThumbnailBrowserGrid(" in normal_grid and "DrawThumbnailBrowserGrid(" in compare_grid,
         "pending feedback must cover normal and Compare thumbnail grids")
 require('L"子目录搜索中断，当前显示已有结果"' in MAIN and
         'L"子目录搜索失败，当前显示已有结果"' in MAIN,

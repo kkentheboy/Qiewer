@@ -65,6 +65,8 @@ struct SurfaceReply final {
     std::uint8_t activeVariant = 0u;
     std::uint8_t hasOptimizedVariant = 0u;
     std::uint8_t skippedUvAndBake = 0u;
+    std::uint8_t hasOriginalMaterial = 0u;
+    std::uint8_t materialPreset = 0u;
     UniqueWinHandle transferredHandle{};
 };
 
@@ -408,6 +410,39 @@ public:
         }
         const ResponseOutcome outcome =
             ReadResultLocked(generation, requestId, kOptimizeTimeoutMs, shouldCancel, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
+    }
+
+    bool SetModelMaterialPreset(std::uint64_t generation, std::uint8_t preset,
+        SurfaceReply& surface, std::wstring& error, const std::function<bool()>& shouldCancel = {}) {
+        std::lock_guard<std::mutex> lock(ioMutex_);
+        if (preset > 6u || (shouldCancel && shouldCancel())) return false;
+        ResetCancelEventLocked();
+        if (!WorkerAliveLocked() || !pipe_) {
+            error = L"3D 模型工作进程未就绪。";
+            return false;
+        }
+        ModelMaterialPresetPayload payload{};
+        payload.preset = preset;
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(MessageType::SetModelMaterialPreset, generation, sizeof(payload), requestId,
+                kControlTimeoutMs, shouldCancel, error) ||
+            !WriteExactLocked(&payload, sizeof(payload), kControlTimeoutMs, shouldCancel, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+            return false;
+        }
+        const ResponseOutcome outcome = ReadSurfaceLocked(
+            generation, requestId, &surface, kControlTimeoutMs, shouldCancel, error);
+        if (outcome == ResponseOutcome::Success && surface.materialPreset != preset) {
+            error = L"3D worker acknowledged a different material preset.";
+            ResetWorkerLocked();
+            return false;
+        }
         if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
             if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
@@ -858,6 +893,8 @@ private:
         surface->activeVariant = payload.activeVariant;
         surface->hasOptimizedVariant = payload.hasOptimizedVariant;
         surface->skippedUvAndBake = payload.skippedUvAndBake;
+        surface->hasOriginalMaterial = payload.hasOriginalMaterial;
+        surface->materialPreset = payload.materialPreset;
         surface->transferredHandle.Reset(localHandle);
         return ResponseOutcome::Success;
     }

@@ -429,6 +429,7 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
         if (!mat) return 0;
         auto it = matMap.find(mat); if (it != matMap.end()) return it->second;
         MaterialData md{};
+        md.sourceAuthored = true;
         const auto& pbr = mat->pbr;
         const auto& fbx = mat->fbx;
         if (pbr.base_color.has_value) {
@@ -462,6 +463,18 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
 
         uint32_t ix = (uint32_t)out.materials.size();
         out.materials.push_back(std::move(md)); matMap[mat] = ix; return ix;
+    };
+
+    std::unordered_set<uint64_t> seenPolyEdges;
+    auto recordPolyEdge = [&](uint32_t a, uint32_t b) {
+        if (a == b || out.wireframeEdgeIndices.size() + 2u > kMaxPreviewIndices * 2u) return;
+        const uint32_t lo = a < b ? a : b;
+        const uint32_t hi = a < b ? b : a;
+        const uint64_t key = (static_cast<uint64_t>(lo) << 32u) | static_cast<uint64_t>(hi);
+        if (seenPolyEdges.insert(key).second) {
+            out.wireframeEdgeIndices.push_back(a);
+            out.wireframeEdgeIndices.push_back(b);
+        }
     };
 
     for (size_t ni = 0; ni < scene->nodes.count; ++ni) {
@@ -505,6 +518,21 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
                 if (budgetExceeded) return;
                 out.indices.push_back(vi);
             }
+            if (face.num_indices >= 3 && face.index_begin + face.num_indices <= mesh->num_indices) {
+                uint32_t firstV = 0u;
+                uint32_t prevV = 0u;
+                for (uint32_t fi = 0; fi < face.num_indices; ++fi) {
+                    const uint32_t vi = getVertex(face.index_begin + fi);
+                    if (budgetExceeded) return;
+                    if (fi == 0u) {
+                        firstV = vi;
+                    } else {
+                        recordPolyEdge(prevV, vi);
+                    }
+                    prevV = vi;
+                }
+                if (face.num_indices >= 3u) recordPolyEdge(prevV, firstV);
+            }
             if (face.num_indices == 3) ++out.sourceFaces.triangles;
             else if (face.num_indices == 4) ++out.sourceFaces.quads;
             else ++out.sourceFaces.ngons;
@@ -534,6 +562,10 @@ static bool LoadUfbxModel(const std::wstring& path, ModelData& out, std::wstring
     ufbx_free_scene(scene);
     if (budgetExceeded) { out = {}; error = L"模型几何/材质/纹理超过预览安全预算。"; return false; }
     if (out.empty()) { error = L"文件里没有可显示的三角网格。"; return false; }
+    if (out.sourceFaces.quads == 0u && out.sourceFaces.ngons == 0u) {
+        out.wireframeEdgeIndices.clear();
+        out.wireframeEdgeIndices.shrink_to_fit();
+    }
     FinalizeBounds(out); return true;
 }
 
@@ -666,6 +698,7 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
         if (!mat) return 0;
         auto it = matMap.find(mat); if (it != matMap.end()) return it->second;
         MaterialData md{};
+        md.sourceAuthored = true;
         if (mat->has_pbr_metallic_roughness) {
             const auto& p = mat->pbr_metallic_roughness;
             md.baseColor = {p.base_color_factor[0],p.base_color_factor[1],p.base_color_factor[2],p.base_color_factor[3]};
@@ -721,31 +754,55 @@ static bool LoadGltfModel(const std::wstring& path, ModelData& out, std::wstring
                 else if (a.type==cgltf_attribute_type_tangent && a.index==0) tan=a.data;
             }
             if (!pos) continue;
-            const std::uint64_t addVertices = static_cast<std::uint64_t>(pos->count);
             const std::uint64_t addIndices = static_cast<std::uint64_t>(prim.indices ? prim.indices->count : pos->count);
+            // glTF without NORMAL has implicit flat normals. A shared corner
+            // may belong to different face normals, so account for expansion
+            // before allocating, within the same preview geometry budget.
+            const std::uint64_t addVertices = nor
+                ? static_cast<std::uint64_t>(pos->count) : (addIndices / 3u) * 3u;
             if (addVertices > kMaxPreviewVertices - std::min<std::uint64_t>(kMaxPreviewVertices, out.vertices.size()) ||
                 addIndices > kMaxPreviewIndices - std::min<std::uint64_t>(kMaxPreviewIndices, out.indices.size())) {
                 budgetExceeded = true; break;
             }
             uint32_t base = (uint32_t)out.vertices.size();
-            for (cgltf_size vi=0; vi<pos->count; ++vi) {
+            const auto readVertex = [&](cgltf_size vi) {
                 float p[3]={0,0,0}, n[3]={0,1,0}, t0[2]={0,0}, t1[2]={0,0}, tg[4]={1,0,0,1};
                 cgltf_accessor_read_float(pos,vi,p,3); if (nor) cgltf_accessor_read_float(nor,vi,n,3);
                 if (uv0) cgltf_accessor_read_float(uv0,vi,t0,2); if (uv1) cgltf_accessor_read_float(uv1,vi,t1,2); else {t1[0]=t0[0];t1[1]=t0[1];}
-                if (tan) cgltf_accessor_read_float(tan,vi,tg,4);
+                if (nor && tan) cgltf_accessor_read_float(tan,vi,tg,4);
                 Vertex v{}; v.position=TransformPoint(world,{p[0],p[1],p[2]}); v.normal=TransformNormal(world,{n[0],n[1],n[2]});
                 v.uv0={t0[0],t0[1]}; v.uv1={t1[0],t1[1]};
-                if (tan) { XMFLOAT3 tt=TransformDirection(world,{tg[0],tg[1],tg[2]}); v.tangent={tt.x,tt.y,tt.z,tg[3]*tangentHandednessScale}; }
-                out.vertices.push_back(v);
+                if (nor && tan) { XMFLOAT3 tt=TransformDirection(world,{tg[0],tg[1],tg[2]}); v.tangent={tt.x,tt.y,tt.z,tg[3]*tangentHandednessScale}; }
+                return v;
+            };
+            if (nor) {
+                for (cgltf_size vi=0; vi<pos->count; ++vi) out.vertices.push_back(readVertex(vi));
             }
             uint32_t start=(uint32_t)out.indices.size();
-            auto pushTri=[&](uint32_t a,uint32_t b,uint32_t c){ if(reverseWinding){out.indices.push_back(a);out.indices.push_back(c);out.indices.push_back(b);}else{out.indices.push_back(a);out.indices.push_back(b);out.indices.push_back(c);} };
+            auto pushTri=[&](uint32_t a,uint32_t b,uint32_t c){
+                if (reverseWinding) std::swap(b, c);
+                if (nor) {
+                    out.indices.push_back(base+a);out.indices.push_back(base+b);out.indices.push_back(base+c);
+                } else {
+                    Vertex face[3] = {readVertex(a), readVertex(b), readVertex(c)};
+                    XMFLOAT3 normal{};
+                    XMStoreFloat3(&normal, XMVector3Cross(
+                        XMLoadFloat3(&face[1].position)-XMLoadFloat3(&face[0].position),
+                        XMLoadFloat3(&face[2].position)-XMLoadFloat3(&face[0].position)));
+                    normal = Normalize3(normal);
+                    for (auto& corner : face) {
+                        corner.normal = normal;
+                        out.indices.push_back(static_cast<uint32_t>(out.vertices.size()));
+                        out.vertices.push_back(corner);
+                    }
+                }
+            };
             if (prim.indices) {
                 for (cgltf_size ii=0; ii+2<prim.indices->count; ii+=3) {
-                    pushTri(base+(uint32_t)cgltf_accessor_read_index(prim.indices,ii),base+(uint32_t)cgltf_accessor_read_index(prim.indices,ii+1),base+(uint32_t)cgltf_accessor_read_index(prim.indices,ii+2));
+                    pushTri((uint32_t)cgltf_accessor_read_index(prim.indices,ii),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+1),(uint32_t)cgltf_accessor_read_index(prim.indices,ii+2));
                 }
             } else {
-                for (cgltf_size ii=0; ii+2<pos->count; ii+=3) pushTri(base+(uint32_t)ii,base+(uint32_t)ii+1,base+(uint32_t)ii+2);
+                for (cgltf_size ii=0; ii+2<pos->count; ii+=3) pushTri((uint32_t)ii,(uint32_t)ii+1,(uint32_t)ii+2);
             }
             uint32_t count=(uint32_t)out.indices.size()-start;
             if (count) out.submeshes.push_back({start,count,getMat(prim.material),{}});

@@ -231,6 +231,10 @@ void TestResolveEscapeAction() {
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompareMode);
     ctx.compareActive = false;
 
+    ctx.collageActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CollageMode);
+    ctx.collageActive = false;
+
     ctx.overscrollActive = true;
     ctx.fullscreen = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::NormalOverscroll);
@@ -284,6 +288,10 @@ void TestResolveEnterAction() {
     ctx.chromaHasPendingAction = false;
     CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::ChromaFinish);
     ctx.chromaActive = false;
+
+    ctx.collageActive = true;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::CollageConfirm);
+    ctx.collageActive = false;
 
     // Normal enter PDF
     ctx.normalActive = true;

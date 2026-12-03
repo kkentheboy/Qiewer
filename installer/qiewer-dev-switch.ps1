@@ -1,5 +1,6 @@
 ﻿param(
-    [Parameter(Mandatory=$true)][ValidateSet('Enable','Disable','Status')][string]$Mode
+    [Parameter(Mandatory=$true)][ValidateSet('Enable','Disable','Status')][string]$Mode,
+    [string[]]$ExcludeProgIds = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,25 @@ $formalProgIds = @(
     'Qiewer.EXR',
     'Qiewer.PIC'
 )
+
+$formalProgIdSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($id in $formalProgIds) {
+    [void]$formalProgIdSet.Add($id)
+}
+
+$excludedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($rawExclude in @($ExcludeProgIds)) {
+    if ($null -eq $rawExclude) { continue }
+    $trimmed = $rawExclude.Trim()
+    if (-not $trimmed) { continue }
+    if (-not $formalProgIdSet.Contains($trimmed)) {
+        throw "Unknown ProgID in -ExcludeProgIds: $trimmed"
+    }
+    [void]$excludedSet.Add($trimmed)
+}
+
+$targetProgIds = @($formalProgIds | Where-Object { -not $excludedSet.Contains($_) })
+$skippedProgIds = @($formalProgIds | Where-Object { $excludedSet.Contains($_) })
 
 $devRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\QiewerDev'))
 $devExe = Join-Path $devRoot 'Qiewer.exe'
@@ -56,11 +76,31 @@ function Get-ProgIdState([string]$ProgId) {
     }
 }
 
+function Remove-DevDefaultRegistryValue([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if (-not $Path.StartsWith('HKCU:\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to modify non-HKCU registry path: $Path"
+    }
+    $subKey = $Path.Substring(6)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+    if ($null -eq $key) { throw "Cannot open registry key for write: $Path" }
+    try {
+        $key.DeleteValue('', $false)
+    } finally {
+        $key.Close()
+    }
+}
+
 # Prune only empty nodes. External values and subkeys are never ours to remove.
 function Remove-EmptyDevRegistryKey([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     $key = Get-Item -LiteralPath $Path -ErrorAction Stop
-    if (@($key.GetValueNames()).Count -eq 0 -and
+    try {
+        $valueCount = @($key.GetValueNames()).Count
+    } finally {
+        if ($key -is [IDisposable]) { $key.Dispose() }
+    }
+    if ($valueCount -eq 0 -and
         @(Get-ChildItem -LiteralPath $Path -ErrorAction Stop).Count -eq 0) {
         Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
     }
@@ -80,7 +120,7 @@ function Restore-DevProgIdEntry($Entry) {
     if ($Entry.CommandExisted) {
         Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value ([string]$Entry.OriginalCommand) -Type String -ErrorAction Stop
     } else {
-        Remove-ItemProperty -LiteralPath $cmdKey -Name '(default)' -ErrorAction Stop
+        Remove-DevDefaultRegistryValue $cmdKey
         Remove-EmptyDevRegistryKey $cmdKey
         if (-not $Entry.OpenExisted) { Remove-EmptyDevRegistryKey $openKey }
         if (-not $Entry.ShellExisted) { Remove-EmptyDevRegistryKey $shellKey }
@@ -136,15 +176,6 @@ if ($Mode -eq 'Enable') {
         throw "Cannot enable development runtime: $devExe does not exist. Run dev_run.ps1 -Mode Deploy first."
     }
 
-    $allAlreadyDev = $true
-    foreach ($id in $formalProgIds) {
-        $state = Get-ProgIdState $id
-        if (-not $state.IsDevOverride) {
-            $allAlreadyDev = $false
-            break
-        }
-    }
-
     if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf)) {
         $backup = [pscustomobject]@{
             Schema = 1
@@ -185,20 +216,73 @@ if ($Mode -eq 'Enable') {
         [IO.File]::WriteAllText($backupPath, $json, [Text.Encoding]::UTF8)
     }
 
-    if ($allAlreadyDev) {
-        Write-Output "Qiewer Development Runtime is already fully enabled ($($formalProgIds.Count)/$($formalProgIds.Count)). Preserved existing backup."
+    $backupByProgId = @{}
+    if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
+        $loadedBackup = Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json
+        foreach ($entry in @($loadedBackup.Entries)) {
+            if ($entry -and $entry.ProgId) {
+                $backupByProgId[[string]$entry.ProgId] = $entry
+            }
+        }
+    }
+
+    $alreadyDesiredState = $true
+    foreach ($id in $targetProgIds) {
+        $state = Get-ProgIdState $id
+        if (-not $state.IsDevOverride) {
+            $alreadyDesiredState = $false
+            break
+        }
+    }
+    if ($alreadyDesiredState) {
+        foreach ($id in $skippedProgIds) {
+            $state = Get-ProgIdState $id
+            if ($state.IsDevOverride) {
+                $alreadyDesiredState = $false
+                break
+            }
+        }
+    }
+
+    if ($alreadyDesiredState) {
+        if ($skippedProgIds.Count -gt 0) {
+            Write-Output "Qiewer Development Runtime is already enabled for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs (excluded: $($skippedProgIds -join ', ')). Preserved existing backup."
+        } else {
+            Write-Output "Qiewer Development Runtime is already fully enabled ($($formalProgIds.Count)/$($formalProgIds.Count)). Preserved existing backup."
+        }
         exit 0
     }
 
-    foreach ($id in $formalProgIds) {
+    foreach ($id in $targetProgIds) {
         $cmdKey = "HKCU:\Software\Classes\$id\shell\open\command"
         if (-not (Test-Path -LiteralPath $cmdKey)) {
             New-Item -Path $cmdKey -Force | Out-Null
         }
         Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value $openCommand -Type String
     }
+
+    foreach ($id in $skippedProgIds) {
+        $state = Get-ProgIdState $id
+        if (-not $state.IsDevOverride) { continue }
+        if ($backupByProgId.ContainsKey($id)) {
+            Restore-DevProgIdEntry $backupByProgId[$id]
+        } else {
+            $cmdKey = "HKCU:\Software\Classes\$id\shell\open\command"
+            if (Test-Path -LiteralPath $cmdKey) {
+                $cmdVal = [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction Stop).'(default)'
+                if ($cmdVal.Equals($openCommand, [StringComparison]::Ordinal)) {
+                    Remove-DevDefaultRegistryValue $cmdKey
+                }
+            }
+        }
+    }
+
     Refresh-Shell
-    Write-Output "Enabled Qiewer Development Runtime for $($formalProgIds.Count) formal ProgIDs -> $devExe"
+    if ($skippedProgIds.Count -gt 0) {
+        Write-Output "Enabled Qiewer Development Runtime for $($targetProgIds.Count)/$($formalProgIds.Count) formal ProgIDs -> $devExe (excluded: $($skippedProgIds -join ', '))"
+    } else {
+        Write-Output "Enabled Qiewer Development Runtime for $($formalProgIds.Count) formal ProgIDs -> $devExe"
+    }
     exit 0
 }
 
@@ -218,7 +302,7 @@ if ($Mode -eq 'Disable') {
             if (Test-Path -LiteralPath $cmdKey) {
                 $cmdVal = [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction Stop).'(default)'
                 if ($cmdVal.Equals($openCommand, [StringComparison]::Ordinal)) {
-                    Remove-ItemProperty -LiteralPath $cmdKey -Name '(default)' -ErrorAction Stop
+                    Remove-DevDefaultRegistryValue $cmdKey
                 }
             }
         }

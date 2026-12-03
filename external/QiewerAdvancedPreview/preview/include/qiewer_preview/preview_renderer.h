@@ -35,10 +35,14 @@ public:
     struct PreparedModel {
         Microsoft::WRL::ComPtr<ID3D11Buffer> vb;
         Microsoft::WRL::ComPtr<ID3D11Buffer> ib;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb;
+        uint32_t wireEdgeIndexCount = 0u;
         std::vector<SubmeshData> submeshes;
         std::vector<PreparedMaterial> materials;
         DirectX::XMFLOAT3 boundsMin{}, boundsMax{};
         bool materialPreview = false;
+        bool hasOriginalMaterial = false;
+        bool hasOriginalTexture = false;
         ModelFaceCounts sourceFaces{};
         bool empty() const { return !vb || !ib; }
     };
@@ -266,6 +270,10 @@ public:
     void ToggleSmoothShading() noexcept { smoothShading_ = !smoothShading_; }
     void SetEnvironmentEnabled(bool enabled) noexcept { environmentEnabled_ = enabled; }
     bool EnvironmentEnabled() const noexcept { return environmentEnabled_; }
+    bool SetModelMaterialPreview(ModelMaterialPreset preset) noexcept;
+    ModelMaterialPreset ModelMaterialPreview() const noexcept { return modelMaterialPreset_; }
+    bool HasOriginalModelMaterial() const noexcept { return hasOriginalModelMaterial_; }
+    bool HasOriginalModelTexture() const noexcept { return hasOriginalModelTexture_; }
 
     bool IsModel() const noexcept { return mode_ == Mode::Model; }
     bool IsImage() const noexcept { return mode_ == Mode::Image; }
@@ -334,9 +342,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterCull_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> wireRaster_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> wireRasterCull_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> wireSolidRaster_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> wireSolidRasterCull_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> shadowRaster_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthWriteState_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthReadState_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthReadLeState_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> alphaBlendState_;
     std::array<Microsoft::WRL::ComPtr<ID3D11SamplerState>, 18> materialSamplers_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> environmentSampler_;
@@ -346,6 +357,7 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D11VertexShader> modelVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> modelPS_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> wireLinePS_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> shadowVS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> postPS_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> depthResolvePS_;
@@ -368,6 +380,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shadowSrv_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> vb_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> ib_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> wireEdgeIb_;
+    uint32_t wireEdgeIndexCount_ = 0u;
     std::vector<SubmeshData> submeshes_;
     std::vector<PreparedMaterial> materials_;
     DirectX::XMFLOAT3 boundsMin_{}, boundsMax_{};
@@ -409,6 +423,11 @@ private:
     ModelFaceCounts sourceModelFaces_{};
     bool environmentEnabled_ = true;
     bool materialPreview_ = false;
+    ModelMaterialPreset modelMaterialPreset_ = ModelMaterialPreset::Gray;
+    ModelMaterialPreset preferredModelMaterialPreset_ = ModelMaterialPreset::Gray;
+    bool modelMaterialPresetCustomized_ = false;
+    bool hasOriginalModelMaterial_ = false;
+    bool hasOriginalModelTexture_ = false;
     pbr::PreviewState pbrPreviewState_ = pbr::DefaultPreviewState();
 };
 

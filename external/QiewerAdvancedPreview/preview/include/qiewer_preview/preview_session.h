@@ -177,6 +177,16 @@ public:
     bool ChangeShape(PreviewShape shape, std::wstring& error);
     void ApplyPbrPreviewState(const pbr::PreviewState& state) { pbrPreviewState_ = state; renderer_.ApplyPbrPreviewState(state); }
     const pbr::PreviewState& PbrPreviewState() const noexcept { return pbrPreviewState_; }
+    bool SetModelMaterialPreview(ModelMaterialPreset preset) noexcept {
+        return activeMode_ == AdvancedPreviewMode::Model3D && renderer_.SetModelMaterialPreview(preset);
+    }
+    ModelMaterialPreset ModelMaterialPreview() const noexcept { return renderer_.ModelMaterialPreview(); }
+    bool HasOriginalModelMaterial() const noexcept {
+        return activeMode_ == AdvancedPreviewMode::Model3D && renderer_.HasOriginalModelMaterial();
+    }
+    bool HasOriginalModelTexture() const noexcept {
+        return activeMode_ == AdvancedPreviewMode::Model3D && renderer_.HasOriginalModelTexture();
+    }
     pbr::Params PbrGeneratorParams() const;
     void SetPbrGeneratorParams(const pbr::Params& params);
     const std::shared_ptr<pbr::Result>& ResolvedPbr() const noexcept { return resolvedPbr_; }

@@ -165,7 +165,15 @@
         const auto source = CurrentSourcePath();
         const auto root = std::filesystem::path(source).parent_path();
         const auto second = (root / L"drop-second.png").wstring();
-        if (!SaveImageToChosenPath(*currentImage_, second, GUID_ContainerFormatPng, {})) return -1;
+        const auto third = (root / L"drop-third.png").wstring();
+        const auto fourth = (root / L"drop-fourth.png").wstring();
+        const auto fifth = (root / L"drop-fifth.png").wstring();
+        if (!SaveImageToChosenPath(*currentImage_, second, GUID_ContainerFormatPng, {}) ||
+            !SaveImageToChosenPath(*currentImage_, third, GUID_ContainerFormatPng, {}) ||
+            !SaveImageToChosenPath(*currentImage_, fourth, GUID_ContainerFormatPng, {}) ||
+            !SaveImageToChosenPath(*currentImage_, fifth, GUID_ContainerFormatPng, {})) {
+            return -1;
+        }
         int failures = 0;
         const auto check = [&](bool ok, const wchar_t* label) {
             if (!ok) ++failures;
@@ -182,6 +190,13 @@
             }
             return predicate();
         };
+        const auto returnToNormal = [&]() {
+            if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+            return pumpUntil([&] {
+                return workspaceMode_ == WorkspaceMode::Normal && currentImage_ && bitmap_ &&
+                    SamePath(CurrentSourcePath(), source);
+            });
+        };
         const auto makeDrop = [&](const std::vector<std::wstring>& paths) {
             std::wstring names;
             for (const auto& path : paths) { names += path; names.push_back(L'\0'); }
@@ -196,6 +211,7 @@
             GlobalUnlock(memory);
             return reinterpret_cast<HDROP>(memory);
         };
+
         PIDLIST_ABSOLUTE folderPidl = ILCreateFromPathW(root.c_str());
         PIDLIST_ABSOLUTE firstPidl = ILCreateFromPathW(second.c_str());
         PIDLIST_ABSOLUTE secondPidl = ILCreateFromPathW(source.c_str());
@@ -215,42 +231,104 @@
             POINT center{client.right / 2, client.bottom / 2}; ClientToScreen(hwnd_, &center);
             DWORD effect = DROPEFFECT_COPY;
             HandleOleDrop(oleInput, 0u, POINTL{center.x, center.y}, &effect);
-            check(effect == DROPEFFECT_COPY && pumpUntil([&] { return folderBrowse_.ExplicitInputSource() == ordered; }),
-                L"real OLE Drop commits the source through the existing resolver");
+            check(effect == DROPEFFECT_COPY &&
+                pumpUntil([&] {
+                    return workspaceMode_ == WorkspaceMode::Compare &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second);
+                }) &&
+                compareSession_.Layout() == CompareLayout::TwoVertical &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)], source) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                !folderBrowse_.HasExplicitInputSource(),
+                L"real OLE Drop deduplicates current image + dropped selection into 2-pane Compare");
             oleInput->Release();
-            folderBrowse_.ClearExplicitInputSource();
+            check(returnToNormal(), L"exit Compare returns cleanly to Normal mode");
         } else check(false, L"OLE fixture must be available");
         if (folderPidl) CoTaskMemFree(folderPidl);
         if (firstPidl) CoTaskMemFree(firstPidl);
         if (secondPidl) CoTaskMemFree(secondPidl);
-        for (const auto count : {2u, 4u, 20u, 100u}) {
-            std::vector<std::wstring> paths{second, source};
-            while (paths.size() < count) paths.push_back(second);
-            HDROP drop = makeDrop(paths);
-            check(drop && ExtractDroppedImagePaths(drop) == paths, L"shared HDROP extraction retains transport order and count");
+
+        {
+            HDROP drop = makeDrop({second, third});
+            check(drop != nullptr, L"3-image HDROP fixture created");
             HandleDropFiles(drop);
-            check(pumpUntil([&] { return folderBrowse_.HasExplicitInputSource() &&
-                folderBrowse_.ExplicitInputSource() == std::vector<std::wstring>{second, source}; }),
-                L"real WM_DROPFILES handler and resolver install deduplicated ordered source");
-            check(files_ == folderBrowse_.ExplicitInputSource() && !folderBrowse_.FolderScanPending(),
-                L"navigation is the owner projection and directory expansion is retired");
-            // Ensure a following iteration must observe a new request commit.
-            if (count != 100u) folderBrowse_.ClearExplicitInputSource();
+            check(pumpUntil([&] {
+                    return workspaceMode_ == WorkspaceMode::Compare &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare2)], third);
+                }) &&
+                compareSession_.Layout() == CompareLayout::ThreeColumns &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)], source) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare2)], third) &&
+                !folderBrowse_.HasExplicitInputSource(),
+                L"WM_DROPFILES with 2 dropped + 1 current enters ThreeColumns Compare");
+            check(returnToNormal(), L"exit ThreeColumns Compare returns cleanly to Normal mode");
         }
-        StartInitialPathResolve(source, {source, second, source,
-            (root / L"absent.png").wstring(), (root / L"separate.pdf").wstring()}, 6u);
+
+        {
+            HDROP drop = makeDrop({second, third, fourth});
+            check(drop != nullptr, L"4-image HDROP fixture created");
+            HandleDropFiles(drop);
+            check(pumpUntil([&] {
+                    return workspaceMode_ == WorkspaceMode::Compare &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare2)], third) &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare3)], fourth);
+                }) &&
+                compareSession_.Layout() == CompareLayout::FourGrid &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)], source) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare2)], third) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare3)], fourth),
+                L"WM_DROPFILES with 3 dropped + 1 current enters FourGrid Compare");
+            check(returnToNormal(), L"exit FourGrid Compare returns cleanly to Normal mode");
+        }
+
+        {
+            HDROP drop = makeDrop({source, second, third, fourth, fifth});
+            check(drop != nullptr, L"5-image HDROP fixture created");
+            HandleDropFiles(drop);
+            check(pumpUntil([&] { return workspaceMode_ == WorkspaceMode::Compare; }) &&
+                compareSession_.Layout() == CompareLayout::FourGrid &&
+                CompareCandidateStripVisible() && !compareCandidateStripCollapsed_ &&
+                compareSession_.VisibleCandidates().size() == 5u &&
+                !folderBrowse_.HasExplicitInputSource(),
+                L"WM_DROPFILES with 5 unique images (including current) enters FourGrid + candidate strip without duplicating current");
+            check(returnToNormal(), L"exit 5-image Compare returns cleanly to Normal mode");
+        }
+
+        {
+            toastText_.clear();
+            HDROP drop = makeDrop({source, source});
+            check(drop != nullptr, L"duplicate-current HDROP fixture created");
+            HandleDropFiles(drop);
+            check(workspaceMode_ == WorkspaceMode::Normal &&
+                !folderBrowse_.HasExplicitInputSource() &&
+                toastText_.find(L"至少需要 2 张不同图片") != std::wstring::npos,
+                L"dropping only duplicates of current image stays in Normal with explicit toast");
+        }
+
+        {
+            HDROP drop = makeDrop({second, (root / L"absent.png").wstring(), (root / L"separate.pdf").wstring()});
+            check(drop != nullptr, L"mixed HDROP fixture created");
+            HandleDropFiles(drop);
+            check(pumpUntil([&] {
+                    return workspaceMode_ == WorkspaceMode::Compare &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second);
+                }) &&
+                compareSession_.Layout() == CompareLayout::TwoVertical &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)], source) &&
+                SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], second) &&
+                !folderBrowse_.HasExplicitInputSource(),
+                L"mixed drop filters missing/standalone entries and enters Compare with valid 2D pairs");
+            check(returnToNormal(), L"exit mixed-drop Compare returns cleanly to Normal mode");
+        }
+
+        StartInitialPathResolve(source, {source, second}, 2u);
         check(pumpUntil([&] { return folderBrowse_.ExplicitInputSource() == std::vector<std::wstring>{source, second}; }),
-            L"mixed input filters duplicate, missing, standalone and unsupported entries without extra windows");
-        check(toastText_.find(L"接纳 2") != std::wstring::npos && toastText_.find(L"重复 1") != std::wstring::npos &&
-            toastText_.find(L"路径/读取失败 1") != std::wstring::npos && toastText_.find(L"独立格式 1") != std::wstring::npos,
-            L"accepted and rejected input counts have explicit reasons");
+            L"explicit resolver source primitive still works when directly invoked");
         const auto preserved = files_;
-        Navigate(1);
-        check(pumpUntil([&] { return SamePath(CurrentSourcePath(), second) && currentImageMatchesSource_; }) && files_ == preserved,
-            L"production Next remains inside the accepted ordered collection");
-        Navigate(-1);
-        check(pumpUntil([&] { return SamePath(CurrentSourcePath(), source) && currentImageMatchesSource_; }) && files_ == preserved,
-            L"production Previous returns within the same collection");
         const auto oldCapture = gControlledFileSafetyDialogCapture;
         gControlledFileSafetyDialogCapture = true;
         dirty_ = true;
@@ -431,13 +509,30 @@
         };
         const auto compare = [&]() {
             SetWorkspaceMode(WorkspaceMode::Compare);
-            compareSession_.CommitPaneFilePreview(0u, a, currentImage_, 0u, false);
-            compareSession_.CommitPaneFilePreview(1u, b, currentImage_, 0u, false);
+            compareSession_.ConfigureLayout(CompareLayout::TwoVertical,
+                {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+            compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Original), a, currentImage_, 0u, false);
+            compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare1), b, currentImage_, 0u, false);
             compareSession_.SetActivePane(1);
             compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = true;
             compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = true;
             LayoutToolbarButtons();
         };
+        normal();
+        const auto modelMaterialMenu = BuildModelMaterialMenuItems();
+        check(workspaceMode_ == WorkspaceMode::Normal && !advancedPreviewHost_.AdvancedActive() &&
+            advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D &&
+            modelMaterialMenu.size() == 7u && modelMaterialMenu[0].id == kModelMaterialMenuFirst &&
+            modelMaterialMenu[0].text.find(L"✓") == 0u && modelMaterialMenu[0].text.find(L"灰模") != std::wstring::npos &&
+            modelMaterialMenu[2].id == kModelMaterialMenuFirst + 2u &&
+            modelMaterialMenu[2].text.find(L"原始材质") != std::wstring::npos && !modelMaterialMenu[2].enabled &&
+            advancedPreviewHost_.ModelMaterialPreview() == qiewer::preview::ModelMaterialPreset::Gray,
+            L"ordinary 2D model-material menu has seven entries, disables Original and selects Gray");
+        const auto materialBeforeNon3dCommand = advancedPreviewHost_.ModelMaterialPreview();
+        check(HandleModelMaterialCommand(kModelMaterialMenuFirst + 3u) &&
+            advancedPreviewHost_.ModelMaterialPreview() == materialBeforeNon3dCommand,
+            L"model-material command is consumed without changing host material outside 3D");
         for (int context = 0; context < 2; ++context) {
             for (int focusKind = 0; focusKind < 3; ++focusKind) {
                 normal(); if (context) compare();
@@ -1217,15 +1312,146 @@
         key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
 
-        normal(); compare();
+        normal();
+        settings_.thumbnailSidebarExpanded = false;
+        CompareEntryRequest compareTreeEntry;
+        compareTreeEntry.autoFill = CompareEntryAutoFillPolicy::None;
+        compareTreeEntry.directRecallSession = false;
+        compareTreeEntry.initialLayout = CompareLayout::TwoVertical;
+        compareTreeEntry.roleMru = {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
+        compareTreeEntry.roleOrder = BuildCompareLayoutRoles(CompareLayout::TwoVertical);
+        check(EnterCompareWorkspace(compareTreeEntry), L"production Compare entry accepts the thumbnail-tree scenario");
         const int emptyPane = ComparePaneForRole(CompareRole::Compare1);
         ClearCompareRoleContent(CompareRole::Compare1);
+        compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Original)].visible = false;
         compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare1)].Reset(true);
         compareSession_.SetActivePane(emptyPane);
         settings_.shortcutPrevious = fasticc::AppSettings{}.shortcutPrevious;
         settings_.shortcutThumbnail = fasticc::AppSettings{}.shortcutThumbnail;
         check(ComparePaneShowsThumbnailBrowser(emptyPane) && !ComparePaneExplicitThumbnailBrowser(emptyPane),
             L"empty Compare pane starts with an automatic picker");
+        check(settings_.thumbnailSidebarExpanded,
+            L"production Compare entry expands the shared folder tree from a persisted collapsed state");
+        {
+            const bool savedSidebarExpanded = settings_.thumbnailSidebarExpanded;
+            const auto defaultCompareChrome = BuildCompareThumbnailBrowserChromeLayout(emptyPane);
+            const std::size_t defaultTreeCapacity = CurrentThumbnailSidebarTreeRowCapacity();
+            check(settings_.thumbnailSidebarExpanded && ThumbnailSidebarVisibilityProgress() >= 0.99f &&
+                defaultCompareChrome.sidebar.right - defaultCompareChrome.sidebar.left > UiF(140.0f) &&
+                !VisibleThumbnailSidebarTreeRows(defaultTreeCapacity).empty(),
+                L"Compare thumbnail view defaults to an expanded left folder tree");
+            SetThumbnailSidebarExpanded(false);
+            check(!settings_.thumbnailSidebarExpanded && ThumbnailSidebarVisibilityProgress() <= 0.01f,
+                L"Compare thumbnail view can be manually collapsed after entry");
+            ToggleCompareThumbnailBrowser(emptyPane);
+            check(ComparePaneExplicitThumbnailBrowser(emptyPane) && settings_.thumbnailSidebarExpanded,
+                L"reopening the Compare picker restores the default expanded folder tree");
+            CloseCompareThumbnailBrowser(emptyPane, true);
+            SetThumbnailSidebarExpanded(false);
+            check(ViewportThumbnailBrowserActive() && ThumbnailInputActive(),
+                L"automatic Compare empty picker activates thumbnail browser and sidebar toggle");
+            SetThumbnailSidebarExpanded(false);
+            const auto collapsedChrome = BuildCompareThumbnailBrowserChromeLayout(emptyPane);
+            check(collapsedChrome.sidebar.right <= collapsedChrome.sidebar.left + UiF(1.0f) &&
+                collapsedChrome.sidebarToggle.left >= collapsedChrome.canvas.left &&
+                collapsedChrome.sidebarToggle.right > collapsedChrome.sidebarToggle.left,
+                L"collapsed Compare sidebar toggle sits cleanly inside the pane left edge");
+            std::wstring ignoredSidebarClickPath;
+            const int toggleCx = static_cast<int>(std::lround(
+                (collapsedChrome.sidebarToggle.left + collapsedChrome.sidebarToggle.right) * 0.5f));
+            const int toggleCy = static_cast<int>(std::lround(
+                (collapsedChrome.sidebarToggle.top + collapsedChrome.sidebarToggle.bottom) * 0.5f));
+            check(HitCompareEmptyPicker(emptyPane, toggleCx, toggleCy, ignoredSidebarClickPath) &&
+                settings_.thumbnailSidebarExpanded,
+                L"clicking collapsed Compare sidebar toggle expands the sidebar");
+            const auto expandedChrome = BuildCompareThumbnailBrowserChromeLayout(emptyPane);
+            check(expandedChrome.sidebar.right - expandedChrome.sidebar.left > UiF(140.0f),
+                L"expanded Compare sidebar exposes full folder sidebar width");
+            const int expandedToggleCx = static_cast<int>(std::lround(
+                (expandedChrome.sidebarToggle.left + expandedChrome.sidebarToggle.right) * 0.5f));
+            const int expandedToggleCy = static_cast<int>(std::lround(
+                (expandedChrome.sidebarToggle.top + expandedChrome.sidebarToggle.bottom) * 0.5f));
+            check(HitCompareEmptyPicker(emptyPane, expandedToggleCx, expandedToggleCy, ignoredSidebarClickPath) &&
+                !settings_.thumbnailSidebarExpanded,
+                L"clicking expanded Compare sidebar toggle collapses the sidebar");
+            const int originalPane = ComparePaneForRole(CompareRole::Original);
+            compareSession_.SetActivePane(originalPane);
+            check(!ThumbnailInputActive(),
+                L"active loaded Compare pane keeps image shortcuts even when peer pane is an empty picker");
+            SetThumbnailSidebarExpanded(true);
+            RECT sidebarWindowRect{};
+            const bool haveSidebarWindowRect = GetWindowRect(hwnd_, &sidebarWindowRect) != FALSE;
+            const int sidebarTestWindowWidth = static_cast<int>(std::ceil(UiF(1400.0f)));
+            const int sidebarTestWindowHeight = static_cast<int>(std::ceil(UiF(950.0f)));
+            const bool sidebarTestWindowResized = haveSidebarWindowRect && SetWindowPos(hwnd_, nullptr,
+                sidebarWindowRect.left, sidebarWindowRect.top, sidebarTestWindowWidth, sidebarTestWindowHeight,
+                SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+            check(sidebarTestWindowResized,
+                L"Compare sidebar edge regression establishes a wide controlled client geometry");
+            if (sidebarTestWindowResized) {
+                LayoutToolbarButtons();
+                UpdateWindow(hwnd_);
+            }
+            compareSession_.ConfigureLayout(CompareLayout::FourGrid,
+                {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+            ClearCompareRoleContent(CompareRole::Compare2);
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRole::Compare2)].Reset(true);
+            const int bottomLeftPane = ComparePaneForRole(CompareRole::Compare2);
+            const auto fourGridChrome = BuildCompareThumbnailBrowserChromeLayout(bottomLeftPane);
+            const std::wstring longInfoName = (root / L"very_long_wrapped_compare_reference_filename_for_sidebar_tree_budget_check_2026.png").wstring();
+            const float infoCardH = ThumbnailSidebarInfoCardHeightForLayout(fourGridChrome, true, longInfoName);
+            const std::size_t sectionLimit = ThumbnailSidebarFavoriteRowLimitForLayout(fourGridChrome, true, infoCardH);
+            const auto favorites = ThumbnailSidebarFavoriteRows(sectionLimit);
+            const auto recent = ThumbnailSidebarRecentRows(sectionLimit);
+            const std::size_t treeCapacity = ThumbnailSidebarTreeRowCapacityForLayout(
+                fourGridChrome, true, favorites.size(), recent.size(), infoCardH);
+            check(treeCapacity >= 2u && !VisibleThumbnailSidebarTreeRows(treeCapacity).empty(),
+                L"compact four-way Compare sidebar keeps folder tree rows visible even with a long wrapped filename");
+            if (sidebarTestWindowResized) {
+                const int bottomRightPane = ComparePaneForRole(CompareRole::Compare3);
+                const auto bottomRightChrome = BuildCompareThumbnailBrowserChromeLayout(bottomRightPane);
+                const D2D1_RECT_F toolbar = ToolbarPanelBaseRect();
+                const bool bottomLeftSidebarClear = !RectsIntersect(fourGridChrome.sidebar, toolbar);
+                const bool bottomRightSidebarOverlapsToolbar = RectsIntersect(bottomRightChrome.sidebar, toolbar);
+                const float expectedRightContentBottom = std::clamp(
+                    toolbar.top - UiF(8.0f), bottomRightChrome.sidebar.top, bottomRightChrome.sidebar.bottom);
+                check(std::fabs(fourGridChrome.sidebar.bottom - fourGridChrome.canvas.bottom) <= UiF(1.0f) &&
+                    std::fabs(bottomRightChrome.sidebar.bottom - bottomRightChrome.canvas.bottom) <= UiF(1.0f),
+                    L"both bottom Compare thumbnail sidebars paint through their pane bottoms");
+                check(bottomLeftSidebarClear &&
+                    std::fabs(fourGridChrome.sidebarContent.bottom - fourGridChrome.canvas.bottom) <= UiF(1.0f),
+                    L"bottom-left Compare sidebar content reaches the pane bottom when it misses the toolbar");
+                check(bottomRightSidebarOverlapsToolbar &&
+                    std::fabs(bottomRightChrome.sidebarContent.bottom - expectedRightContentBottom) <= UiF(1.0f) &&
+                    bottomRightChrome.sidebarContent.bottom < bottomRightChrome.sidebar.bottom,
+                    L"bottom-right Compare sidebar content ends above its overlapping toolbar");
+                const float cardBottom = bottomRightChrome.sidebarContent.bottom - UiF(9.0f);
+                const float cardHeight = ThumbnailSidebarInfoCardHeightForLayout(
+                    bottomRightChrome, true, ThumbnailBrowserSidebarInfoPath(bottomRightPane));
+                const D2D1_RECT_F card = D2D1::RectF(
+                    bottomRightChrome.sidebar.left + UiF(9.0f), cardBottom - cardHeight,
+                    bottomRightChrome.sidebar.right - UiF(9.0f), cardBottom);
+                check(cardHeight > 0.0f && !RectsIntersect(card, toolbar),
+                    L"bottom-right Compare source-information card avoids the floating toolbar");
+                check(std::fabs(fourGridChrome.grid.bottom - ThumbnailBrowserContentBottom(fourGridChrome.canvas)) <= UiF(1.0f) &&
+                    std::fabs(bottomRightChrome.grid.bottom - ThumbnailBrowserContentBottom(bottomRightChrome.canvas)) <= UiF(1.0f),
+                    L"four-way Compare thumbnail grids retain the toolbar-safe bottom footprint");
+            }
+            compareSession_.ConfigureLayout(CompareLayout::TwoVertical,
+                {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+            compareSession_.SetActivePane(emptyPane);
+            if (haveSidebarWindowRect) {
+                SetWindowPos(hwnd_, nullptr, sidebarWindowRect.left, sidebarWindowRect.top,
+                    sidebarWindowRect.right - sidebarWindowRect.left,
+                    sidebarWindowRect.bottom - sidebarWindowRect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+                LayoutToolbarButtons();
+                UpdateWindow(hwnd_);
+            }
+            SetThumbnailSidebarExpanded(savedSidebarExpanded);
+        }
         key(hwnd_, 'F');
         check(ComparePaneExplicitThumbnailBrowser(emptyPane), L"F opens the explicit wall from the automatic picker");
         key(hwnd_, VK_ESCAPE);
@@ -2839,6 +3065,367 @@
                     L"trigger button release after toggle-close does not reopen popup");
             }
             CloseContextPopup();
+        }
+        // Verify PDF toolbar page edit retains focus on click/EN_SETFOCUS/EN_CHANGE and types digits.
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            const auto pdfMockPath = (root / L"page-edit-input.pdf").wstring();
+            pdfRuntime_.BeginDocumentOpen(pdfMockPath, 0u);
+            fasticc::PdfDocumentDescriptor pdfDoc;
+            pdfDoc.path = pdfMockPath;
+            pdfDoc.pages.assign(5u, fasticc::PdfPageDescriptor{600.0f, 800.0f});
+            pdfRuntime_.CompleteDocumentOpen(nullptr, std::move(pdfDoc), 0u);
+            LayoutToolbarButtons();
+            UpdateToolbarState();
+            check(pdfPageEdit_ && IsWindow(pdfPageEdit_), L"PDF toolbar page edit control exists");
+            if (pdfPageEdit_) {
+                EnableWindow(pdfPageEdit_, TRUE);
+                ShowWindow(pdfPageEdit_, SW_SHOW);
+                SendMessageW(pdfPageEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+                SendMessageW(pdfPageEdit_, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+                check(GetFocus() == pdfPageEdit_,
+                    L"clicking PDF page edit enters insert focus without EN_SETFOCUS focus theft");
+                SetWindowTextW(pdfPageEdit_, L"");
+                SendMessageW(pdfPageEdit_, WM_CHAR, L'4', 0);
+                wchar_t pageBuf[16]{};
+                GetWindowTextW(pdfPageEdit_, pageBuf, static_cast<int>(std::size(pageBuf)));
+                check(std::wstring(pageBuf) == L"4" && GetFocus() == pdfPageEdit_,
+                    L"PDF page edit accepts typed digits and preserves focus across EN_CHANGE");
+                SendMessageW(pdfPageEdit_, WM_KEYDOWN, VK_RETURN, 0);
+                check(GetFocus() == hwnd_, L"PDF page edit Return commits and returns focus to viewer");
+            }
+            pdfRuntime_.ExitDocumentSession();
+        }
+        // Verify Compare top-right file info card hit-testing, downward per-pane expansion, and H isolation.
+        {
+            normal();
+            compare();
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+            fileDetailsHidden_ = false;
+            fileDetailsToggleKeyDown_ = false;
+            compareInfoExpanded_ = {};
+            ClearCompareCandidateStripState();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            UpdateWindow(hwnd_);
+            const std::size_t idx0 = CompareStorageIndexForPane(0);
+            const std::size_t idx1 = CompareStorageIndexForPane(1);
+            const D2D1_RECT_F pane0 = ComparePaneRects()[0];
+            const D2D1_RECT_F infoRect0 = compareInfoHitRects_[idx0];
+            const D2D1_RECT_F badgeRect0 = compareFormatBadgeRects_[idx0];
+            check(infoRect0.right > infoRect0.left && infoRect0.bottom > infoRect0.top &&
+                infoRect0.top <= pane0.top + UiF(20.0f) &&
+                badgeRect0.right >= pane0.right - UiF(20.0f) &&
+                std::fabs(badgeRect0.top - infoRect0.top) <= 1.0f,
+                L"Compare pane top-right info card renders anchored to pane top-right");
+            if (infoRect0.right > infoRect0.left && infoRect0.bottom > infoRect0.top) {
+                const int cx = static_cast<int>(std::lround((infoRect0.left + infoRect0.right) * 0.5f));
+                const int cy = static_cast<int>(std::lround((infoRect0.top + infoRect0.bottom) * 0.5f));
+                check(ComparePaneInfoContainsPoint(cx, cy) == 0,
+                    L"ComparePaneInfoContainsPoint hits loaded pane 0 top-right card");
+                SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                UpdateWindow(hwnd_);
+                const D2D1_RECT_F expandedRect0 = compareInfoHitRects_[idx0];
+                const D2D1_RECT_F expandedBadge0 = compareFormatBadgeRects_[idx0];
+                check(compareInfoExpanded_[idx0] && !compareInfoExpanded_[idx1] &&
+                    std::fabs(expandedRect0.top - infoRect0.top) <= 1.0f &&
+                    expandedRect0.bottom > infoRect0.bottom + UiF(12.0f) &&
+                    std::fabs(expandedBadge0.top - badgeRect0.top) <= 1.0f,
+                    L"clicking Compare pane info pill expands downward while keeping top-right edge and badge stationary");
+            }
+            ToggleCompareCandidateStrip();
+            check(CompareCandidateStripVisible(),
+                L"ToggleCompareCandidateStrip opens Compare temporary candidate strip");
+            ToggleDetailsPresentationFallback();
+            fileDetailsToggleKeyDown_ = false;
+            check(fileDetailsHidden_ && !compareInfoExpanded_[idx0] && CompareCandidateStripVisible(),
+                L"pressing H hides Compare file details without closing the Compare candidate strip");
+            ToggleDetailsPresentationFallback();
+            fileDetailsToggleKeyDown_ = false;
+            check(!fileDetailsHidden_, L"pressing H again restores Compare file details");
+        }
+        // Verify Compare temporary candidate strip add, double-click load, remove, and clear.
+        {
+            normal();
+            compare();
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+            ClearCompareCandidateStripState();
+            ToggleCompareCandidateStrip();
+            const auto initialLayout = BuildCompareCandidateStripLayout();
+            check(CompareCandidateStripVisible() &&
+                compareSession_.VisibleCandidates().size() >= 2u &&
+                initialLayout.cells.size() >= 2u,
+                L"Compare candidate strip seeds loaded panes and builds visible cell rects");
+            AddPathToCompareCandidateStrip(c);
+            const auto afterAdd = compareSession_.VisibleCandidates();
+            const auto addedIt = std::find_if(afterAdd.begin(), afterAdd.end(),
+                [&](const std::wstring& p) { return SamePath(p, c); });
+            check(addedIt != afterAdd.end(), L"AddPathToCompareCandidateStrip appends candidate path");
+            const auto addedLayout = BuildCompareCandidateStripLayout();
+            const bool collageInsidePanel =
+                addedLayout.collageButton.right > addedLayout.collageButton.left &&
+                addedLayout.collageButton.bottom > addedLayout.collageButton.top &&
+                addedLayout.collageButton.left >= addedLayout.panel.left &&
+                addedLayout.collageButton.right <= addedLayout.collapseButton.left &&
+                addedLayout.collageButton.top >= addedLayout.panel.top &&
+                addedLayout.collageButton.bottom <= addedLayout.panel.bottom;
+            check(collageInsidePanel,
+                L"Compare candidate strip places Collage button cleanly inside panel without overlapping rail buttons");
+            if (addedIt != afterAdd.end()) {
+                const std::size_t addedIdx = static_cast<std::size_t>(addedIt - afterAdd.begin());
+                if (addedIdx >= addedLayout.firstIndex &&
+                    (addedIdx - addedLayout.firstIndex) < addedLayout.cells.size()) {
+                    const D2D1_RECT_F cell = addedLayout.cells[addedIdx - addedLayout.firstIndex];
+                    const int cx = static_cast<int>(std::lround((cell.left + cell.right) * 0.5f));
+                    const int cy = static_cast<int>(std::lround((cell.top + cell.bottom) * 0.5f));
+                    compareSession_.SetActivePane(0);
+                    const std::size_t idx0 = CompareStorageIndexForPane(0);
+                    check(HandleCompareCandidateStripDoubleClick(cx, cy) &&
+                        (SamePath(compareSession_.PanePath()[idx0], c) ||
+                         (compareSession_.PendingSourceByRole()[idx0] &&
+                          SamePath(compareSession_.PendingSourceByRole()[idx0]->path, c))),
+                        L"double-clicking Compare candidate strip cell loads image into active pane");
+                }
+            }
+            if (collageInsidePanel) {
+                const auto stripBeforeCollage = BuildCompareCandidateStripLayout();
+                const int bx = static_cast<int>(std::lround(
+                    (stripBeforeCollage.collageButton.left + stripBeforeCollage.collageButton.right) * 0.5f));
+                const int by = static_cast<int>(std::lround(
+                    (stripBeforeCollage.collageButton.top + stripBeforeCollage.collageButton.bottom) * 0.5f));
+                SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(bx, by));
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(bx, by));
+                check(workspaceMode_ == WorkspaceMode::Collage && collageSession_.ItemCount() >= 2u,
+                    L"clicking Compare candidate strip Collage button enters Collage with Compare items");
+                if (workspaceMode_ == WorkspaceMode::Collage) {
+                    check(collageSession_.Style().backgroundKind == fasticc::CollageBackgroundKind::White,
+                        L"Collage mode defaults to white background");
+                    {
+                        DecodedImage proxyPixels{};
+                        proxyPixels.width = proxyPixels.height = 1u;
+                        proxyPixels.maximumDecodedEdge = 1u;
+                        proxyPixels.displayProxy = true;
+                        proxyPixels.srgbPixels.assign(4u, 255u);
+                        check(!CollageHasFullResolutionSrgbPixels(proxyPixels),
+                            L"Collage export rejects a decoded display proxy even when it has pixels");
+
+                        DecodedImage displayOnly{};
+                        displayOnly.width = displayOnly.height = 1u;
+                        displayOnly.displayPixels.assign(4u, 255u);
+                        check(!CollageHasFullResolutionSrgbPixels(displayOnly),
+                            L"Collage export rejects display-only pixels without full sRGB pixels");
+
+                        DecodedImage fullSrgb{};
+                        fullSrgb.width = fullSrgb.height = 1u;
+                        fullSrgb.srgbPixels.assign(4u, 255u);
+                        check(CollageHasFullResolutionSrgbPixels(fullSrgb),
+                            L"Collage export accepts full-resolution sRGB pixels");
+                    }
+                    {
+                        fasticc::CollageSourceItem input{};
+                        input.id = 1u;
+                        input.path = a;
+                        input.displayName = L"A.png";
+                        const std::vector<fasticc::CollageSourceItem> inputs{input};
+
+                        CollageExportAuthorization samePathAuthorization{};
+                        std::wstring authorizationError;
+                        check(!CaptureCollageExportAuthorization(
+                                a, inputs, samePathAuthorization, authorizationError) &&
+                                !authorizationError.empty(),
+                            L"Collage export rejects selecting an input path as its output");
+
+                        const std::wstring hardlinkPath = (root / L"collage-input-hardlink.png").wstring();
+                        const BOOL hardlinkCreated = CreateHardLinkW(hardlinkPath.c_str(), a.c_str(), nullptr);
+                        check(hardlinkCreated != FALSE,
+                            L"Collage export physical-alias regression creates a hard-link fixture");
+                        if (hardlinkCreated) {
+                            CollageExportAuthorization aliasAuthorization{};
+                            authorizationError.clear();
+                            check(!CaptureCollageExportAuthorization(
+                                    hardlinkPath, inputs, aliasAuthorization, authorizationError) &&
+                                    !authorizationError.empty(),
+                                L"Collage export rejects an existing hard-link alias of an input");
+                            const auto aliasIdentity = fasticc::QueryFileIdentity(
+                                hardlinkPath, fasticc::FileIdentityQuerySite::Ui, false);
+                            check(aliasIdentity.valid &&
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(hardlinkPath, aliasIdentity),
+                                L"Collage export hard-link regression removes only its owned alias fixture");
+                        }
+
+                        const std::wstring targetPath = (root / L"collage-authorized-target.png").wstring();
+                        std::wstring saveError;
+                        const bool createdTarget = SaveImageToChosenPath(
+                            *currentImage_, targetPath, GUID_ContainerFormatPng, {}, &saveError,
+                            wicFactory_, nullptr, {}, nullptr, 100, true);
+                        check(createdTarget, L"Collage export stale-authorization target fixture is created");
+                        if (createdTarget) {
+                            CollageExportAuthorization targetAuthorization{};
+                            authorizationError.clear();
+                            const bool targetAuthorized = CaptureCollageExportAuthorization(
+                                targetPath, inputs, targetAuthorization, authorizationError);
+                            check(targetAuthorized && targetAuthorization.targetExists &&
+                                    targetAuthorization.targetIdentity.valid &&
+                                    targetAuthorization.targetIdentity.hasStableFileId,
+                                L"Collage export captures the confirmed target identity on the UI thread");
+                            if (targetAuthorized) {
+                                constexpr char changedBytes[] = "changed after Collage overwrite authorization";
+                                bool changedTarget = false;
+                                {
+                                    std::ofstream mutation(
+                                        targetPath, std::ios::binary | std::ios::trunc);
+                                    mutation.write(changedBytes, sizeof(changedBytes) - 1u);
+                                    changedTarget = mutation.good();
+                                }
+                                const auto changedIdentity = fasticc::QueryFileIdentity(
+                                    targetPath, fasticc::FileIdentityQuerySite::Ui, false);
+                                check(changedTarget && changedIdentity.valid &&
+                                        !fasticc::SameFileIdentity(
+                                            targetAuthorization.targetIdentity, changedIdentity),
+                                    L"Collage overwrite target changes after authorization in the race fixture");
+                                saveError.clear();
+                                const bool staleWrite = SaveImageToChosenPath(
+                                    *currentImage_, targetPath, GUID_ContainerFormatPng, {}, &saveError,
+                                    wicFactory_, nullptr, {}, &targetAuthorization.targetIdentity,
+                                    100, true);
+                                std::array<char, sizeof(changedBytes) - 1u> retainedBytes{};
+                                bool retainedTargetBytes = false;
+                                {
+                                    std::ifstream verify(targetPath, std::ios::binary);
+                                    verify.read(retainedBytes.data(),
+                                        static_cast<std::streamsize>(retainedBytes.size()));
+                                    retainedTargetBytes = verify.gcount() ==
+                                        static_cast<std::streamsize>(retainedBytes.size()) &&
+                                        std::memcmp(retainedBytes.data(), changedBytes, retainedBytes.size()) == 0;
+                                }
+                                check(!staleWrite && retainedTargetBytes,
+                                    L"Collage worker's captured identity rejects and preserves a changed overwrite target");
+                            }
+                        }
+                        if (createdTarget) {
+                            const auto remainingTarget = fasticc::QueryFileIdentity(
+                                targetPath, fasticc::FileIdentityQuerySite::Ui, false);
+                            if (remainingTarget.valid) {
+                                check(fasticc::FileCommitTransaction::DeleteOwnedFile(targetPath, remainingTarget),
+                                    L"Collage export removes only its owned authorization fixture");
+                            }
+                        }
+                    }
+                    SetToolbarAutoHideStateImmediate(false, false);
+                    const auto rectOf = [this](HWND ctrl) {
+                        RECT r{};
+                        if (ctrl && IsWindow(ctrl)) {
+                            GetWindowRect(ctrl, &r);
+                            MapWindowPoints(HWND_DESKTOP, hwnd_, reinterpret_cast<POINT*>(&r), 2);
+                        }
+                        return r;
+                    };
+                    const auto sameRect = [](const RECT& a, const RECT& b) {
+                        return a.left == b.left && a.top == b.top &&
+                            a.right == b.right && a.bottom == b.bottom;
+                    };
+                    const std::array<RECT, 4> baseModeRects{
+                        rectOf(collageSmartButton_),
+                        rectOf(collageGridButton_),
+                        rectOf(collageLongButton_),
+                        rectOf(collageWideButton_)
+                    };
+                    const std::array<std::pair<fasticc::CollageLayoutKind, UINT>, 5> modeTransitions{{
+                        {fasticc::CollageLayoutKind::Grid, kButtonCollageGrid},
+                        {fasticc::CollageLayoutKind::LongImage, kButtonCollageLong},
+                        {fasticc::CollageLayoutKind::WideImage, kButtonCollageWide},
+                        {fasticc::CollageLayoutKind::Smart, kButtonCollageSmart},
+                        {fasticc::CollageLayoutKind::Grid, kButtonCollageGrid}
+                    }};
+                    for (const auto& [kind, activeId] : modeTransitions) {
+                        collageSession_.SetLayoutKind(kind);
+                        SyncCollageControlsAfterSessionChange(true);
+                        const std::array<RECT, 4> modeRects{
+                            rectOf(collageSmartButton_),
+                            rectOf(collageGridButton_),
+                            rectOf(collageLongButton_),
+                            rectOf(collageWideButton_)
+                        };
+                        const RECT row2Rect = rectOf(collageOutputWidthEdit_);
+                        const RECT row3Rect = rectOf(collageExportButton_);
+                        const RECT dirtyToolbar = ToolbarPanelInvalidationRect();
+                        const D2D1_RECT_F collagePanel = ToolbarPanelBaseRect();
+                        bool modeButtonsFixed = true;
+                        bool modeButtonsInsideDirty = dirtyToolbar.top <= static_cast<LONG>(std::floor(collagePanel.top));
+                        for (std::size_t mi = 0u; mi < 4u; ++mi) {
+                            if (!sameRect(baseModeRects[mi], modeRects[mi])) {
+                                modeButtonsFixed = false;
+                            }
+                            if (dirtyToolbar.top > modeRects[mi].top || dirtyToolbar.bottom < modeRects[mi].bottom) {
+                                modeButtonsInsideDirty = false;
+                            }
+                        }
+                        bool checkedProjectionExclusive = true;
+                        for (const UINT modeBtnId : {kButtonCollageSmart, kButtonCollageGrid, kButtonCollageLong, kButtonCollageWide}) {
+                            const auto it = appliedToolbarCheckedState_.find(modeBtnId);
+                            const bool recordedChecked = it != appliedToolbarCheckedState_.end() && it->second;
+                            if (recordedChecked != (modeBtnId == activeId)) {
+                                checkedProjectionExclusive = false;
+                            }
+                        }
+                        const bool threeRowsOrdered =
+                            modeRects[0].bottom <= row2Rect.top &&
+                            row2Rect.bottom <= row3Rect.top;
+                        check(modeButtonsFixed && threeRowsOrdered,
+                            L"Collage 3-row toolbar keeps the 4 mode buttons fixed on row 1 across mode switches");
+                        check(modeButtonsInsideDirty,
+                            L"ToolbarPanelInvalidationRect covers row 1 mode buttons and top chrome in Collage mode");
+                        check(checkedProjectionExclusive,
+                            L"Collage mode switch clears stale owner-draw checked state on previous mode button");
+                        check(!toolbarLastLayoutUsedHandoff_,
+                            L"Collage in-place mode switch updates without spawning a full-toolbar handoff frame");
+                    }
+                }
+                CancelCollageMode();
+                check(workspaceMode_ == WorkspaceMode::Normal,
+                    L"CancelCollageMode exits back to Normal mode cleanly");
+            }
+            // Verify >4 external compare appends auto-open and populate the Compare candidate strip.
+            {
+                normal();
+                compare();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                const std::wstring d = (root / L"D.png").wstring();
+                const std::wstring e = (root / L"E.png").wstring();
+                const std::wstring f = (root / L"F.png").wstring();
+                compareSession_.ConfigureLayout(CompareLayout::FourGrid,
+                    {CompareRole::Compare3, CompareRole::Compare2, CompareRole::Compare1},
+                    {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, currentImage_, 0u, false);
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare3), d, currentImage_, 0u, false);
+                ClearCompareCandidateStripState();
+                check(AppendExternalPathToCompareSession(e) &&
+                    AppendExternalPathToCompareSession(f) &&
+                    CompareCandidateStripVisible() && !compareCandidateStripCollapsed_ &&
+                    compareSession_.VisibleCandidates().size() == 6u,
+                    L"appending 5th and 6th Compare paths auto-opens candidate strip with all 6 images");
+                if (bitmap_) {
+                    const std::size_t idx3 = CompareRoleIndex(CompareRole::Compare3);
+                    ID2D1Bitmap* previousPaneBmp = compareSession_.PaneBitmap()[idx3];
+                    compareSession_.PaneBitmap()[idx3] = bitmap_;
+                    check(CompareCandidateStripBitmapForPath(d) == bitmap_,
+                        L"Compare candidate strip reuses already-loaded Compare pane GPU bitmap directly");
+                    compareSession_.PaneBitmap()[idx3] = previousPaneBmp;
+                }
+            }
+            RemovePathFromCompareCandidateStrip(c);
+            const auto afterRemove = compareSession_.VisibleCandidates();
+            check(std::none_of(afterRemove.begin(), afterRemove.end(),
+                    [&](const std::wstring& p) { return SamePath(p, c); }),
+                L"RemovePathFromCompareCandidateStrip removes candidate from strip");
+            ClearComparePanes();
+            check(!CompareCandidateStripVisible(),
+                L"ClearComparePanes resets Compare candidate strip state");
         }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.

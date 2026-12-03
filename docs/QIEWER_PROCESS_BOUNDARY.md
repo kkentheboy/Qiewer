@@ -83,7 +83,7 @@ real Shell registration.
 The DEV preview uses `QiewerShellDropHost.exe`, a single-use out-of-process
 IDropTarget server with a separate LocalServer32 CLSID. Both adapters delegate
 CF_HDROP parsing and process launch to `src/shell_integration/qiewer_shell_selection.cpp`;
-the installed Open verb retains its four-supported-file bound. The DEV server
+the installed Open verb retains its bounded 64-file selection admission. The DEV server
 owns only COM transport lifetime, releases activation after one request, and
 exits after clients release it (or after 30 seconds without a client). It never
 owns conversion jobs, persistence, UI or registration. The installer-side DEV
@@ -214,8 +214,13 @@ foreground request. Shutdown and a newer queued request release obsolete payload
 Worker side:
 
 - `QiewerModelWorker.exe` executes heavy model/scene/render/optimization/export work and 2D HDR/EXR/DDS decoding;
-- model protocol **1.5** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`; protocol 1.4 added `--browse2d-only` 2D HDR/EXR/DDS decode isolation (draining/rejecting 3D scene requests in browse-only mode) routed through `ViewerApp::DecodePreviewCoreHdrRaster` and `ModelWorkerPreviewBridge`; protocol 1.5 adds `OptimizeModel` (`0x0109`), `SwitchModelVariant` (`0x010a`), and `ExportOptimizedModel` (`0x010b`) plus texture-channel and optimization metadata fields on `SurfaceReadyPayload`;
+- model protocol **1.6** (`src/ipc/model_worker_protocol.h`) uses an execution-only Overlapped Named Pipe (`src/ipc/overlapped_pipe_win.h`, current-user-only SID DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, zero inherited handles, no parent `PROCESS_DUP_HANDLE` granted to the child) with bounded timeouts and lock-free `cancelEvent_` wakeup so UI navigation never contends for `ioMutex_`; protocol 1.4 added `--browse2d-only` 2D HDR/EXR/DDS decode isolation (draining/rejecting 3D scene requests in browse-only mode) routed through `ViewerApp::DecodePreviewCoreHdrRaster` and `ModelWorkerPreviewBridge`; protocol 1.5 adds `OptimizeModel` (`0x0109`), `SwitchModelVariant` (`0x010a`), and `ExportOptimizedModel` (`0x010b`) plus texture-channel and optimization metadata fields on `SurfaceReadyPayload`;
 - model protocol supports load/stage/activate, environment, control, resize, optimize, variant-switch, export, release and shutdown;
+- protocol 1.6 adds the bounded `SetModelMaterialPreset` request (`0x010c`).
+  It returns `SurfaceReady` after rendering, including the effective preset and
+  current variant's Original-material availability in the former reserved bytes.
+  The client validates the exact request/generation and surface before adopting
+  the acknowledgment. Ordinary one-way controls retain their existing wire path.
 - rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease` using the **pull-handle model**: the worker retains its local DXGI shared handle and transmits only its numeric handle value; the host validates the complete response envelope/payload before pulling the handle via `DuplicateHandle(workerProcess, ...)` into local RAII ownership;
 - Model3D optimization keeps the transient `optimizedResult_` (optimized `ModelData`, optional native quad/tri lists for OBJ export, and baked unlit PBR textures when present) strictly inside `QiewerModelWorker.exe` for the active scene only, clearing it on `ReleaseScene` or any new `LoadModel`; `SwitchModelVariant` swaps between original and optimized GPU buffers via `ReplaceModelPreservingView` without resetting camera, wireframe or HDRI state; `ExportOptimizedModel` writes only to a host-created staging path and never authorizes or commits final user destinations—`AdvancedPreviewHost` captures target authorization before dialog return, rejects source-file aliases, verifies staging file identity after worker write, and publishes via `FileCommitTransaction`;
 - normal navigation (`OnCurrentFileChanged` / `LeaveAdvanced` / `ClearForNavigation`) signals `CancelPendingIo()` and sends non-blocking `ReleaseScene` when idle to keep the D3D11 device and compiled shaders warm across 3D switches (with a 200-scene bridge rotation cap and 45-second idle auto-exit when no scene is loaded); hard process reset is reserved for transport/protocol faults, timeout, crash, cancellation during an active I/O, or shutdown;
@@ -233,6 +238,21 @@ The Model3D smooth-shading command uses the existing generation-tagged control
 route and frame ticker. The renderer defaults to interpolated vertex normals
 for each loaded model. Flat shading uses geometric triangle normals in the
 shader, without rebuilding the mesh or modifying the source file.
+
+The Host material menu uses a separate coalesced slot on its existing worker,
+without advancing the scene generation or cancelling environment/optimization
+work. Repeated same-source choices drain each accepted reply before applying
+the next choice. Navigation, leaving Advanced preview and shutdown retire the
+slot and its serial. Only an acknowledged, still-current response updates the
+bridge's presentation metadata. Unavailable choices and worker failures retain
+the previous acknowledged choice; source models and exported materials are untouched.
+Every successful same-scene material acknowledgment wakes frame consumption,
+including superseded choices, so the shared keyed mutex returns to its producer.
+If navigation retires a response after it was read, the bridge resets that
+producer before the next load rather than reusing an unconsumed retired frame.
+New path/generation loads also retire the previous shared-output producer at
+the same dimensions. The Host's existing lease retains its last complete frame;
+the warm D3D device survives and the next scene receives a fresh keyed surface.
 
 An Environment toolbar command deferred during static-to-realtime activation
 returns through the same ViewerApp dispatch as a command in an active preview.

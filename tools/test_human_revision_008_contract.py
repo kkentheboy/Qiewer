@@ -50,7 +50,7 @@ require('SyncThumbnailSidebarToDirectory(directory' in navigate,
 # 3. Explorer-style top address/search; sidebar no longer owns the current-path line.
 require('D2D1_RECT_F addressBar{};' in MAIN and 'D2D1_RECT_F searchField{};' in MAIN,
         'top chrome needs address and search fields')
-require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar' in MAIN,
+require('DrawThumbnailAddressText(ThumbnailCommittedDirectory(), D2D1::RectF(' in MAIN,
         'current folder path must render in top address bar')
 require('EM_SETCUEBANNER' in MAIN and '搜索当前文件夹' in MAIN,
         'top search needs a current-folder cue')
@@ -103,13 +103,19 @@ require('FILE_ATTRIBUTE_HIDDEN' in probe,
 require('IsPointInsideRect(thumbnailChrome.popupPanel' in MAIN and 'normalThumbnailBrowserState_.hoverItem.reset();' in MAIN and
         'compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();' in MAIN,
         'popup hover must suppress thumbnail hover beneath it')
+shared_click = block(MAIN, 'bool HandleThumbnailBrowserClick(', 'bool HandleNormalThumbnailBrowserClick(')
 normal_click = block(MAIN, 'bool HandleNormalThumbnailBrowserClick(', 'void ToggleViewportThumbnailBrowserAtCursor(')
-require('normalThumbnailFilterExpanded_ && hitChrome(chrome.popupPanel)' in normal_click and
-        'normalThumbnailSortExpanded_ && hitChrome(chrome.popupPanel)' in normal_click,
+require('normalThumbnailFilterExpanded_ && hitChrome(chrome.popupPanel)' in shared_click and
+        'normalThumbnailSortExpanded_ && hitChrome(chrome.popupPanel)' in shared_click,
         'popup click must be consumed before grid hit testing')
-normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserClick(')
-require('IsPointInsideRect(chrome.popupPanel' in normal_wheel and 'return true;' in normal_wheel,
+require('HandleThumbnailBrowserClick(-1,' in normal_click,
+        'normal click must delegate to shared thumbnail click authority')
+shared_wheel = block(MAIN, 'bool HandleThumbnailBrowserWheel(', 'bool HandleNormalThumbnailBrowserWheel(')
+normal_wheel = block(MAIN, 'bool HandleNormalThumbnailBrowserWheel(', 'bool HandleThumbnailBrowserClick(')
+require('IsPointInsideRect(chrome.popupPanel' in shared_wheel and 'return true;' in shared_wheel,
         'popup wheel must not scroll the thumbnail grid underneath')
+require('HandleThumbnailBrowserWheel(-1,' in normal_wheel,
+        'normal wheel must delegate to shared thumbnail wheel authority')
 
 # 8. Edit entry/exit chrome uses one prepared layout + shared transition clock, no delayed rail holes.
 enter = block(MAIN, 'bool EnterEditWorkspace(bool quickOverlay = false)', 'void ExitEditWorkspace')

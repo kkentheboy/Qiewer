@@ -27,7 +27,8 @@ def body(signature: str, next_signature: str | None = None) -> str:
 assert 'operationsButton_ = CreateOwnerButton(L"工具", kButtonOperations' in MAIN
 assert 'autoOptimizeButton_ = CreateOwnerButton(L"编辑", kButtonAutoOptimize' in MAIN
 ops = body('void ShowOperationsMenu()', 'void ShowComparePaneContextMenu(')
-for token in ('add(kOperationCompare, L"对比")', 'add(kOperationSplit, L"切割拼图")',
+for token in ('add(kOperationCompare, L"对比")', 'add(kOperationSplit, L"切割图片")',
+              'add(kOperationCollage, L"拼合图片")',
               'add(kOperationCompress, L"快速压缩")', 'ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false}',
               'add(kOperationOcr, L"文字识别")'):
     assert token in ops, token

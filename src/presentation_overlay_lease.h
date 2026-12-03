@@ -25,6 +25,7 @@ enum class OverlayLeaseKind : std::uint32_t {
     PdfAction,
     PsdEditPrepare,
     SliceExport,
+    CollageExport,
     WebpConvert,
     ClipboardPaste,
     EditorDetection,
@@ -43,6 +44,7 @@ inline int OverlayLeasePriority(OverlayLeaseKind kind) noexcept {
     case OverlayLeaseKind::PdfAction:
     case OverlayLeaseKind::PsdEditPrepare:
     case OverlayLeaseKind::SliceExport:
+    case OverlayLeaseKind::CollageExport:
     case OverlayLeaseKind::WebpConvert:
     case OverlayLeaseKind::ClipboardPaste:
     case OverlayLeaseKind::EditorDetection:

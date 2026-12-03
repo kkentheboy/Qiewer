@@ -30,9 +30,15 @@
 // PR01_MOVED: CloseContextPopup
     void CloseContextPopup(
         bool preserveGestureSelection = false,
-        bool preservePendingContextExport = false) {
+        bool preservePendingContextExport = false,
+        bool preservePendingCompareContext = false) {
         if (!preservePendingContextExport) {
             pendingContextExport_ = {};
+        }
+        if (!preservePendingCompareContext) {
+            pendingCompareContextTarget_ = {};
+            compareContextPane_ = -1;
+            contextMenuTargetRole_.reset();
         }
         HWND popup = contextPopupWindow_;
         const bool wasGestureLoopPopup = contextPopupGestureLoopMode_;

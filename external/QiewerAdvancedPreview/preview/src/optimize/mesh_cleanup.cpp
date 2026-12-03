@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <map>
 #include <numeric>
@@ -158,7 +159,8 @@ void CompactUnusedVertices(WorkingMesh& mesh) {
     if (!mesh.vertexLocks.empty()) mesh.vertexLocks = std::move(newLock);
 }
 
-void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint64_t& outWelded) {
+void WeldVerticesMappedPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint64_t& outWelded,
+                            bool exact, const std::vector<std::uint8_t>* boundary = nullptr) {
     if (mesh.positions.empty()) return;
     const float invEps = eps > 1.0e-10f ? (1.0f / eps) : 1.0e5f;
     const std::size_t oldCount = mesh.positions.size();
@@ -178,23 +180,42 @@ void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint6
     for (std::size_t i = 0; i < oldCount; ++i) {
         const XMFLOAT3& p = mesh.positions[i];
         SpatialKey key{};
-        key.x = static_cast<std::int64_t>(std::llround(static_cast<double>(p.x) * invEps));
-        key.y = static_cast<std::int64_t>(std::llround(static_cast<double>(p.y) * invEps));
-        key.z = static_cast<std::int64_t>(std::llround(static_cast<double>(p.z) * invEps));
+        const auto bits = [](float value) -> std::int64_t {
+            if (value == 0.0f) value = 0.0f;
+            std::uint32_t result = 0u;
+            std::memcpy(&result, &value, sizeof(result));
+            return result;
+        };
+        key.x = exact ? bits(p.x) : static_cast<std::int64_t>(std::llround(static_cast<double>(p.x) * invEps));
+        key.y = exact ? bits(p.y) : static_cast<std::int64_t>(std::llround(static_cast<double>(p.y) * invEps));
+        key.z = exact ? bits(p.z) : static_cast<std::int64_t>(std::llround(static_cast<double>(p.z) * invEps));
         if (keepUvSeams && i < mesh.uvs.size()) {
-            key.u = static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].x) * 10000.0));
-            key.v = static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].y) * 10000.0));
+            key.u = exact ? bits(mesh.uvs[i].x) : static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].x) * 10000.0));
+            key.v = exact ? bits(mesh.uvs[i].y) : static_cast<std::int64_t>(std::llround(static_cast<double>(mesh.uvs[i].y) * 10000.0));
         }
-        auto [it, inserted] = table.emplace(key, static_cast<std::uint32_t>(newPos.size()));
+        std::uint32_t target = static_cast<std::uint32_t>(newPos.size());
+        bool inserted = true;
+        if (!boundary || (*boundary)[i]) {
+            const auto entry = table.emplace(key, target);
+            target = entry.first->second;
+            inserted = entry.second;
+            if (!inserted && !exact) {
+                const auto delta = Sub3(p, newPos[target]);
+                const bool tooFar = Dot3(delta, delta) > eps * eps;
+                const bool opposing = i < mesh.normals.size() &&
+                    Dot3(Normalize3(mesh.normals[i]), Normalize3(newNorm[target])) < -0.1f;
+                if (tooFar || opposing) { target = static_cast<std::uint32_t>(newPos.size()); inserted = true; }
+            }
+        }
         if (inserted) {
             newPos.push_back(p);
             newNorm.push_back(i < mesh.normals.size() ? mesh.normals[i] : XMFLOAT3{0.0f, 1.0f, 0.0f});
             if (!mesh.uvs.empty()) newUv.push_back(i < mesh.uvs.size() ? mesh.uvs[i] : XMFLOAT2{0.0f, 0.0f});
             if (!mesh.vertexLocks.empty()) newLock.push_back(i < mesh.vertexLocks.size() ? mesh.vertexLocks[i] : 0u);
         } else if (!mesh.vertexLocks.empty() && i < mesh.vertexLocks.size()) {
-            newLock[it->second] = static_cast<std::uint8_t>(newLock[it->second] | mesh.vertexLocks[i]);
+            newLock[target] = static_cast<std::uint8_t>(newLock[target] | mesh.vertexLocks[i]);
         }
-        remap[i] = it->second;
+        remap[i] = target;
     }
 
     for (std::uint32_t& idx : mesh.indices) {
@@ -208,7 +229,53 @@ void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint6
     if (!mesh.vertexLocks.empty()) mesh.vertexLocks = std::move(newLock);
 }
 
-void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, float areaEpsSq, std::uint64_t& outRemoved) {
+// Exact duplicate attributes are safe to identify first. Proximity welding
+// is only a boundary repair: it must not collapse a face, introduce a bad
+// edge or disturb a mesh that is already closed.
+void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint64_t& outWelded) {
+    WeldVerticesMappedPass(mesh, eps, keepUvSeams, outWelded, true);
+    struct Connectivity final { std::size_t open = 0u, bad = 0u, collapsed = 0u; };
+    auto inspect = [](const WorkingMesh& input, std::vector<std::uint8_t>* boundary) {
+        struct Edge final { std::uint32_t count = 0u; int balance = 0; };
+        std::unordered_map<std::uint64_t, Edge> edges;
+        Connectivity state{};
+        if (boundary) boundary->assign(input.positions.size(), 0u);
+        for (std::size_t i = 0u; i + 2u < input.indices.size(); i += 3u) {
+            const auto a = input.indices[i], b = input.indices[i + 1u], c = input.indices[i + 2u];
+            if (a == b || b == c || c == a || a >= input.positions.size() ||
+                b >= input.positions.size() || c >= input.positions.size()) { ++state.collapsed; continue; }
+            const std::uint32_t corners[3]{a, b, c};
+            for (int k = 0; k < 3; ++k) {
+                const auto u = corners[k], v = corners[(k + 1) % 3];
+                auto& edge = edges[PackUndirectedEdge(u, v)];
+                ++edge.count; edge.balance += u < v ? 1 : -1;
+            }
+        }
+        for (const auto& entry : edges) {
+            if (entry.second.count == 1u) {
+                ++state.open;
+                if (boundary) {
+                    (*boundary)[static_cast<std::uint32_t>(entry.first >> 32u)] = 1u;
+                    (*boundary)[static_cast<std::uint32_t>(entry.first)] = 1u;
+                }
+            } else if (entry.second.count != 2u || entry.second.balance != 0) ++state.bad;
+        }
+        return state;
+    };
+    std::vector<std::uint8_t> boundary;
+    const auto before = inspect(mesh, &boundary);
+    if (before.open == 0u || before.bad != 0u) return;
+    WorkingMesh candidate = mesh;
+    std::uint64_t merged = 0u;
+    WeldVerticesMappedPass(candidate, eps, keepUvSeams, merged, false, &boundary);
+    if (merged == 0u) return;
+    const auto after = inspect(candidate, nullptr);
+    if (after.bad != 0u || after.collapsed != before.collapsed || after.open >= before.open) return;
+    mesh = std::move(candidate);
+    outWelded += merged;
+}
+
+void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, double minDoubleAreaSq, std::uint64_t& outRemoved) {
     const std::size_t triCount = mesh.indices.size() / 3u;
     std::vector<std::uint32_t> newIndices;
     std::vector<std::uint32_t> newMats;
@@ -227,10 +294,17 @@ void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, float areaEpsSq, st
             ++outRemoved;
             continue;
         }
-        const XMFLOAT3 e1 = Sub3(mesh.positions[i1], mesh.positions[i0]);
-        const XMFLOAT3 e2 = Sub3(mesh.positions[i2], mesh.positions[i0]);
-        const float doubleAreaSq = LenSq3(Cross3(e1, e2));
-        if (!std::isfinite(doubleAreaSq) || doubleAreaSq < areaEpsSq) {
+        const double e1x = static_cast<double>(mesh.positions[i1].x) - mesh.positions[i0].x;
+        const double e1y = static_cast<double>(mesh.positions[i1].y) - mesh.positions[i0].y;
+        const double e1z = static_cast<double>(mesh.positions[i1].z) - mesh.positions[i0].z;
+        const double e2x = static_cast<double>(mesh.positions[i2].x) - mesh.positions[i0].x;
+        const double e2y = static_cast<double>(mesh.positions[i2].y) - mesh.positions[i0].y;
+        const double e2z = static_cast<double>(mesh.positions[i2].z) - mesh.positions[i0].z;
+        const double cx = e1y * e2z - e1z * e2y;
+        const double cy = e1z * e2x - e1x * e2z;
+        const double cz = e1x * e2y - e1y * e2x;
+        const double doubleAreaSq = cx * cx + cy * cy + cz * cz;
+        if (!std::isfinite(doubleAreaSq) || doubleAreaSq <= minDoubleAreaSq) {
             ++outRemoved;
             continue;
         }
@@ -437,7 +511,7 @@ void UnifyWindingPass(WorkingMesh& mesh) {
     }
 }
 
-void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t maxSides, std::uint64_t& outFilledTris) {
+void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t maxSides, std::uint64_t& outFilledTris, bool preserveCircularHoles) {
     const std::size_t triCount = mesh.indices.size() / 3u;
     if (triCount == 0u) return;
 
@@ -506,6 +580,12 @@ void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t max
         }
         if (!closed || loop.size() < 3u || loop.size() > maxSides || perimeter > maxPerimeter) continue;
 
+        if (preserveCircularHoles) {
+            std::vector<XMFLOAT3> points;
+            for (const auto vertex : loop) points.push_back(mesh.positions[vertex]);
+            SourceCircleFit circle{};
+            if (FitSourceCircle(points, maxPerimeter * 4.0e-6f, 0.001f, circle)) continue;
+        }
         // Minimum-angle greedy ear clipping to fill the hole loop cleanly
         while (loop.size() > 3u) {
             std::size_t bestIdx = 0u;
@@ -605,6 +685,98 @@ void TaubinSmoothPass(WorkingMesh& mesh, std::uint32_t iterations, bool preserve
 
 } // namespace
 
+bool FitSourceCircle(const std::vector<XMFLOAT3>& points, float planeTolerance,
+                     float relativeRadialTolerance, SourceCircleFit& out) {
+    out = {};
+    if (points.size() < 8u || !std::isfinite(planeTolerance) || planeTolerance <= 0.0f ||
+        !std::isfinite(relativeRadialTolerance) || relativeRadialTolerance <= 0.0f) return false;
+    using Point = std::array<double, 3>;
+    const auto subtract = [](const Point& a, const Point& b) -> Point { return {a[0]-b[0], a[1]-b[1], a[2]-b[2]}; };
+    const auto dot = [](const Point& a, const Point& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
+    const auto cross = [](const Point& a, const Point& b) -> Point {
+        return {a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]};
+    };
+    Point mean{};
+    std::vector<Point> vertices;
+    vertices.reserve(points.size());
+    for (const auto& p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+        vertices.push_back({p.x, p.y, p.z});
+        for (int k=0;k<3;++k) mean[k] += vertices.back()[k] / points.size();
+    }
+    Point normal{};
+    double scaleSq = 0.0;
+    for (std::size_t i=0;i<vertices.size();++i) {
+        const auto a=subtract(vertices[i],mean), b=subtract(vertices[(i+1u)%vertices.size()],mean);
+        const auto c=cross(a,b);
+        for(int k=0;k<3;++k) normal[k]+=c[k];
+        scaleSq += dot(a,a) / vertices.size();
+    }
+    const double length=std::sqrt(dot(normal,normal));
+    if (!(scaleSq > 0.0) || !std::isfinite(length) || length <= scaleSq*1.0e-6) return false;
+    for(auto& value:normal) value/=length;
+    Point axis=subtract(vertices[0],mean);
+    const double axial=dot(axis,normal);
+    for(int k=0;k<3;++k) axis[k]-=normal[k]*axial;
+    const double axisLength=std::sqrt(dot(axis,axis));
+    if (axisLength <= std::sqrt(scaleSq)*1.0e-6) return false;
+    for(auto& value:axis) value/=axisLength;
+    const auto second=cross(normal,axis);
+    const double scale=std::sqrt(scaleSq);
+    double system[3][4]{};
+    std::vector<std::array<double,2>> projected;
+    projected.reserve(vertices.size());
+    for(const auto& p:vertices) {
+        const auto delta=subtract(p,mean);
+        if (std::abs(dot(delta,normal)) > planeTolerance) return false;
+        const double x=dot(delta,axis)/scale, y=dot(delta,second)/scale;
+        projected.push_back({x,y});
+        const double row[3]{x,y,1.0}, value=x*x+y*y;
+        for(int a=0;a<3;++a) {
+            for(int b=0;b<3;++b) system[a][b]+=row[a]*row[b];
+            system[a][3]+=row[a]*value;
+        }
+    }
+    for(int column=0;column<3;++column) {
+        int pivot=column;
+        for(int row=column+1;row<3;++row) if(std::abs(system[row][column])>std::abs(system[pivot][column])) pivot=row;
+        if(std::abs(system[pivot][column]) <= points.size()*1.0e-12) return false;
+        if(pivot!=column) for(int k=column;k<4;++k) std::swap(system[pivot][k],system[column][k]);
+        const double divisor=system[column][column];
+        for(int k=column;k<4;++k) system[column][k]/=divisor;
+        for(int row=0;row<3;++row) if(row!=column) {
+            const double multiplier=system[row][column];
+            for(int k=column;k<4;++k) system[row][k]-=multiplier*system[column][k];
+        }
+    }
+    const double cx=system[0][3]*0.5, cy=system[1][3]*0.5;
+    const double radiusSq=system[2][3]+cx*cx+cy*cy;
+    if (!(radiusSq > 0.0) || !std::isfinite(radiusSq)) return false;
+    const double radius=std::sqrt(radiusSq)*scale;
+    if(radius <= planeTolerance*4.0) return false;
+    double winding=0.0;
+    int direction=0;
+    std::size_t steps=0u;
+    for(std::size_t i=0;i<projected.size();++i) {
+        const auto a=projected[i], b=projected[(i+1u)%projected.size()];
+        if(std::abs(std::hypot(a[0]-cx,a[1]-cy)*scale-radius)>radius*relativeRadialTolerance) return false;
+        const double turn=std::atan2((a[0]-cx)*(b[1]-cy)-(a[1]-cy)*(b[0]-cx),
+                                     (a[0]-cx)*(b[0]-cx)+(a[1]-cy)*(b[1]-cy));
+        if(std::abs(turn)<1.0e-8) continue;
+        if(std::abs(turn)>1.5707963267948966+1.0e-6) return false;
+        const int sign=turn>0.0?1:-1;
+        if(direction!=0 && direction!=sign) return false;
+        direction=sign; winding+=turn; ++steps;
+    }
+    if(steps<8u || std::abs(std::abs(winding)-6.2831853071795865)>1.0e-4) return false;
+    Point center=mean;
+    for(int k=0;k<3;++k) center[k]+=scale*(axis[k]*cx+second[k]*cy);
+    out.center={static_cast<float>(center[0]),static_cast<float>(center[1]),static_cast<float>(center[2])};
+    out.normal={static_cast<float>(normal[0]),static_cast<float>(normal[1]),static_cast<float>(normal[2])};
+    out.radius=static_cast<float>(radius);
+    return std::isfinite(out.radius);
+}
+
 float ComputeBoundingDiagonal(const std::vector<XMFLOAT3>& positions,
                               XMFLOAT3* outMin,
                               XMFLOAT3* outMax) noexcept {
@@ -680,8 +852,8 @@ void CleanupWorkingMesh(
     }
     if (options.cleanDegenerate) {
         if (cancelled && cancelled()) return;
-        const float eps = diag * 1.0e-6f;
-        CleanDegenerateAndDuplicateTriangles(mesh, eps * eps, outStats.removedDegenerateTriangles);
+        const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
+        CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, outStats.removedDegenerateTriangles);
     }
     if (options.removeTinyIslands) {
         if (cancelled && cancelled()) return;
@@ -693,7 +865,7 @@ void CleanupWorkingMesh(
     }
     if (options.fillSmallHoles) {
         if (cancelled && cancelled()) return;
-        FillSmallHolesPass(mesh, diag * 0.25f, 64u, outStats.filledHoleTriangles);
+        FillSmallHolesPass(mesh, diag * 0.25f, 64u, outStats.filledHoleTriangles, options.enableRetopo && options.preserveBorders);
     }
     if (options.taubinSmooth) {
         if (cancelled && cancelled()) return;
@@ -806,7 +978,8 @@ bool SliceMeshForSymmetry(
     std::uint64_t dummyWeld = 0u;
     std::uint64_t dummyDeg = 0u;
     WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
-    CleanDegenerateAndDuplicateTriangles(mesh, (diag * 1.0e-6f) * (diag * 1.0e-6f), dummyDeg);
+    const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
+    CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, dummyDeg);
     return !mesh.indices.empty();
 }
 
@@ -854,7 +1027,8 @@ void MirrorAndWeldSymmetryMesh(
     std::uint64_t dummyWeld = 0u;
     std::uint64_t dummyDeg = 0u;
     WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
-    CleanDegenerateAndDuplicateTriangles(mesh, (diag * 1.0e-6f) * (diag * 1.0e-6f), dummyDeg);
+    const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
+    CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, dummyDeg);
 }
 
 void ComputeSimplificationVertexLocks(

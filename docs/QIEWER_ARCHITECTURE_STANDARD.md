@@ -41,6 +41,7 @@ Principal production owners are:
 - ordinary load/generation lifecycle: `ImageLoadRuntime`;
 - ordinary browse CPU/GPU cache policy: `ImageCacheRuntime`;
 - Compare session/panes: `CompareSessionRuntime`;
+- multi-image Collage composition (`WorkspaceMode::Collage`): `CollageSession` (`src/collage_session.*`, layout/composite helpers in `src/collage_layout.*`);
 - Sequence playback/session: `SequenceSessionRuntime`;
 - PDF page/search/gallery/zoom/selection/generation: `PdfSessionRuntime`;
 - raster workspace lifecycle: `EditWorkspaceRuntime`;
@@ -94,7 +95,9 @@ Forbidden architecture shapes include:
 
 ## 3. ViewerApp physical shape
 
-`ViewerApp` remains one class and one composition root. Its private implementation is physically split into fragments such as `viewer_app_chrome.inc`, `viewer_app_edit.inc`, `viewer_app_pdf.inc`, and `viewer_app_sequence.inc`. Those files are not independent controllers and must not acquire duplicated state.
+`ViewerApp` remains one class and one composition root. Its private implementation is physically split into fragments such as `viewer_app_chrome.inc`, `viewer_app_edit.inc`, `viewer_app_pdf.inc`, `viewer_app_sequence.inc`, `split_ui.inc`, and `collage_ui.inc`. Those files are not independent controllers and must not acquire duplicated state.
+
+Collage Mode (`WorkspaceMode::Collage`) keeps `CollageSession` as its sole writable authority (items, style, Smart slice-tree variants, divider weight overrides, per-item crop pan, selection, and Undo). Compare-to-Collage handoff snapshots visible Compare panes plus non-excluded `CompareSessionRuntime::CandidatePool()` entries before `ExitCompareWorkspace()` clears Compare state. Collage UI renders bounded 1024px preview proxies retained locally inside `ViewerApp` (`collagePreviewImages_` / `collagePreviewBitmaps_`) rather than writing into `ImageCacheRuntime`, and final export decodes full sources on a `collageGeneration_`-gated worker through `SaveImageToChosenPath` / `FileCommitTransaction`.
 
 Raster Full Editor and QuickOverlay retain their source through the active
 EditWorkspaceRuntime. The existing OperationGate rejects ordinary navigation
@@ -104,8 +107,11 @@ workspace presentation enum does not authorize a different browse source.
 Physical file size is not the architecture metric. Ownership and dependency direction are.
 
 Two-dimensional browser chrome reserves the existing floating toolbar's base
-footprint in both shown and hidden states, so thumbnail grids and source cards
-do not move during toolbar auto-hide. Short Compare panes use a compact source
+footprint in both shown and hidden states, so thumbnail grids and ordinary source cards
+do not move during toolbar auto-hide. Compare folder sidebars extend to their pane's
+bottom edge independently of the grid's toolbar reservation; only a sidebar that
+actually intersects that footprint reserves space for its tree and source card.
+Short Compare panes use a compact source
 card; address ellipsis, empty-picker guidance and compression dimensions are
 presentation projections only. Normal and Compare picker opening reuse
 FolderBrowseRuntime's navigation and bounded scan. A same-directory ordinary
@@ -115,6 +121,9 @@ request a directory snapshot for the current picker target. A ready snapshot
 or in-flight directory request is reused for the matching directory. A
 superseded request cannot publish over the current target. Directory changes
 retain the committed address and directory rows until the current scan succeeds.
+Entering Compare or opening its thumbnail picker expands the existing shared
+folder sidebar by default, even when it was previously collapsed. The existing
+sidebar toggle remains available within that view.
 Compression role badges and the output summary occupy separate rows; source
 identity, cancellation and publication authority remain unchanged.
 
@@ -343,7 +352,7 @@ Process isolation is an execution boundary, not a business-state boundary.
 - RAW: the existing RAW worker owns decode execution; after LibRaw unpack, supported Bayer files in the Full profile use production RawCore, with guarded legacy fallback. Sony ARW currently stays on the mature LibRaw production path after real-machine ARW visual acceptance exposed model-dependent colour corruption in RawCore; re-enabling RawCore for ARW requires an ARW-specific visual/reference corpus. RawCore bitmap orientation comes from LibRaw `sizes.flip`; `dcraw_make_mem_image` output is already oriented and must not be rotated a second time. CUDA acceleration is optional, with the frozen CPU math retained as fallback.
 - Main 2D presentation (`ViewerApp`): uses Direct2D 1.1 `ID2D1DeviceContext` over a DXGI Flip-Model swap chain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`) with high-quality cubic / nearest-neighbor (>=3x) / interactive linear interpolation and opt-in 10/16-bit FP16 HDR output (`QIEWER_HDR_SWAPCHAIN=1`). Setting `QIEWER_LEGACY_D2D_HWND_RT=1` forces the legacy `ID2D1HwndRenderTarget` rollback path.
 - Media & Restore workers (`QiewerMediaWorker.exe`, `QiewerRestoreWorker.exe`): execution-only child processes isolating LibRaw/RAW decode + PNG quantization (`QiewerMediaWorker`) and OpenCV image restoration (`QiewerRestoreWorker`) over overlapped named pipes and shared memory without taking over `ViewerApp`, `ImageLoadRuntime`, or `EditWorkspaceRuntime` ownership.
-- 3D and 2D HDR/EXR/DDS: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/`QiewerModelWorker.exe` (protocol 1.5, including `--browse2d-only` 2D HDR/EXR/DDS isolation and Model3D mesh cleanup, adaptive retopology, untextured UV/bake fast-path skip, unlit texture transfer, non-destructive variant switching, and multi-format export) execute heavy model/HDR decode, optimization and render work and return leased shared surfaces.
+- 3D and 2D HDR/EXR/DDS: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/`QiewerModelWorker.exe` (protocol 1.6, including `--browse2d-only` 2D HDR/EXR/DDS isolation and Model3D mesh cleanup, adaptive retopology, untextured UV/bake fast-path skip, unlit texture transfer, non-destructive variant switching, and multi-format export) execute heavy model/HDR decode, optimization and render work and return leased shared surfaces.
 - ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; `QiewerPdfWorker.exe` (protocol 1.4) executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work, including `SourceRect` high-zoom viewport region rendering (`RenderPreviewRegion`) when displayed page edges exceed 4096 px while retaining the full-page base bitmap.
 - AI / PSD editors: `AiElementEdit` retains PDFium/native recovery as its object import/edit backend (never the ordinary PDF backend) and accelerates its edit canvas via Direct2D 1.1 (`ID2D1HwndRenderTarget` + `ID2D1DeviceContext` + `ID2D1GdiInteropRenderTarget` with GDI fallback); `PsdQuickEdit` upgrades its existing Direct2D preview target to `ID2D1DeviceContext` with high-quality cubic / nearest / linear interpolation and 1:1 pixel alignment.
 
@@ -361,6 +370,9 @@ floating toolbar. Model3D uses the existing toolbar idle, hide and reveal
 behavior and restores native controls when reveal ends. During orbit, ViewerApp accumulates pointer
 deltas and keeps them when the model transport is busy. The existing
 presentation ticker uses the display cadence while motion or a frame is pending.
+PreviewCore generates per-triangle flat normals for glTF/GLB primitives without
+authored normals, within its existing bounded asset preparation. Node transforms,
+handedness and per-corner texture coordinates stay in that import path.
 The current preview host owns camera execution and frame presentation. Navigation
 and a failed activation discard pending motion.
 Model3D Ctrl+wheel changes the virtual focal length and compensates camera
@@ -374,6 +386,9 @@ viewer. When visible, the HUD shows source triangles, quads and polygons with
 five or more corners, source file bytes and the focal length projected from
 accepted lens commands. The preview triangulates internally for rendering.
 Model3D opens its shading menu on a right click and orbits on a right drag.
+Model orbit and viewport roll use 0.0056 radians per input pixel (70 percent
+of the former speed); HDR panorama and light-rig rotation retain their own
+sensitivity. Camera execution stays in the existing preview renderer.
 Model3D also exposes an optimize/retopology entry on its bottom floating toolbar
 that opens a right-centered owned floating presentation panel (`ModelOptimizePanel`).
 The panel is pure Win32 presentation over `ViewerApp` and owns no mesh, session,
@@ -386,6 +401,57 @@ Original/Optimized camera-preserving variant switches, and explicit `.glb`/`.obj
 exports flow through `AdvancedPreviewHost` -> `ModelWorkerPreviewBridge` ->
 `QiewerModelWorker.exe` and publish disk outputs only through host-authorized
 `FileCommitTransaction` staging without silently overwriting the source file.
+
+Model material presets are presentation intent owned by `AdvancedPreviewHost`.
+The bottom toolbar's material menu sends Gray, White, Original, Gold, Silver,
+Skin or Clay through that same model worker path. Overrides affect renderer
+constants only; source materials, optimization input and exported material data
+remain unchanged. A new source restores its texture-dependent default, while
+Original/Optimized variant changes retain the chosen preview where available.
+
+The retopology execution stays inside the existing optimize pipeline and its
+SurfaceContraction geometry owner. Cleanup first merges exact position/UV
+matches (canonicalizing signed zero); an already closed mesh skips proximity
+welding. Open-boundary proximity candidates must reduce the boundary without
+adding bad edges or collapsed-index faces and must reject opposing sheets.
+Topology eligibility, independent of the thin-surface heuristic, selects source
+contraction for consistently wound manifold edge/vertex fans, including genuine
+open boundaries when border preservation is enabled. Source contact fans are
+separated through unambiguous opposite halfedges, without deleting surfaces.
+
+Each contraction checks the full simplicial link, original normal cone, signed
+orientation against immutable source face references, source-local projection
+and current-surface triangle-interior collisions. Connected plane patches use
+double-precision fits and conservative geometric/support checks. Hard-edge and
+boundary chains retain source membership; intersections remain pinned. Only
+verified, planar, high-confidence near-circular closed chains receive circle
+constraints. Ellipses, irregular chains and open arcs retain their polylines.
+With retopology and border preservation, the same stateless circle fit protects
+verified circular holes from small-hole filling; it does not protect arbitrary
+non-circular damage from the existing fill option.
+
+Local coarsening, tangential quality moves and two-face edge flips all retain
+the source-fit, orientation and collision admission. Flips preserve feature
+edges, require an absent replacement diagonal and improve the pair's minimum
+angle or its valence without reducing that angle. Each new facet independently
+queries unchanged faces; only the two replaced face IDs are excluded. Original
+member vertices and incident source-face centroids check coverage within
+0.05 rho; proposed facets check centroids, midpoints and quarter-interior samples
+against the source with the same allowance and orientation checks. These finite
+samples are an approximation check, not a global Hausdorff guarantee. Admission
+completes before connectivity, incidence and spatial cells are updated; canceled
+execution cannot publish a partially optimized result through the Host.
+
+The face budget is a soft target: preserving features and thin walls can retain
+additional faces, included in actual output counts. Both 6-Sy triangles and
+4-Sy Quad-Dominant use this source route. Pairing retains triangles where a quad
+would damage a feature; source output does not use pure-quad quarter-resolution
+subdivision. After symmetry, planar and crease shading fans are rebuilt without
+moving triangle corners. Explicit render-to-topology representatives survive
+normal seams and xatlas references; coincident source contacts are never merged
+by position for this mapping. Curved unsplit fans retain source-interpolated
+normals. The existing AdvancedPreviewHost request, generation, cancellation,
+staging and final export authority remain unchanged.
 
 Expanding the ordinary image metadata HUD requests the current JPEG or RAW
 source's shooting parameters. ViewerApp owns the visible result and binds it
@@ -442,15 +508,17 @@ recovery checks, including manual-delete change review and native-recycle eviden
 
 ## 8. Color authority and fast-path protection
 
-External multi-file drops reuse FolderBrowseRuntime's initial-path request and
-scan authority. After the existing dirty confirmation accepts a resolved input,
-FolderBrowseRuntime owns its explicit ordered source; ViewerApp's existing file
-vector is a navigation/presentation projection. Installing it cancels old scan
-tickets and deferred Explorer/folder work. It does not create another load
-generation or automatically expand the collection into its containing directory.
-An accepted ordinary Open switches back to the existing folder source.
-Compare retains its existing pane/role admission; additional dropped files are
-explicitly reported instead of replacing other panes or spawning many windows.
+External multi-file drops in Normal mode combine the current compare-eligible 2D
+image (if any) with the deduplicated dropped 2D images (counting the current
+image once if it is also in the dropped selection) and enter `CompareSessionRuntime`
+via `EnterExplicitMultiFileCompare` (mapping count to layout and populating the
+session candidate pool/strip when >4 items, or queuing startup multi-file
+compare on a blank window). Drops on Compare panes or the candidate strip retain
+their existing pane/role and candidate admission rules without replacing other
+panes or spawning many windows. `FolderBrowseRuntime` retains its explicit
+ordered input primitive (`InstallExplicitInputSource`) as an internal browse
+projection when explicitly invoked by resolver/file-operation callers, without
+creating a second load generation or expanding into the containing directory.
 Recent notifications are bounded, window-local display records only; transaction
 recovery, Undo and save currentness retain their existing authorities.
 

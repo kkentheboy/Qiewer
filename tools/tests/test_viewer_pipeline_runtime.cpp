@@ -215,6 +215,7 @@ void TestThumbnailSharedMechanics() {
         SimpleRect searchField{70, 0, 100, 10};
         SimpleRect addressBar{100, 0, 200, 10};
         SimpleRect compareButton{200, 0, 210, 10};
+        SimpleRect collageButton{};
         SimpleRect filterButton{210, 0, 220, 10};
         SimpleRect filterResetButton{220, 0, 230, 10};
         SimpleRect sortButton{230, 0, 240, 10};

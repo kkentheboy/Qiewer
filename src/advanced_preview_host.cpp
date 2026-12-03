@@ -479,11 +479,13 @@ void AdvancedPreviewHost::SetBackdropWindow(HWND backdrop) noexcept {
 }
 
 void AdvancedPreviewHost::RequestStop() noexcept {
+    materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
     stop_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
+        pendingMaterial_.reset();
         retainedWorkCompletion_.reset();
         pendingResizeWork_ = false;
     }
@@ -535,6 +537,11 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
     const std::wstring& path,
     std::uint64_t generation,
     bool preserveVisibleSurface) {
+    materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pendingMaterial_.reset();
+    }
     const LogicalPathKey key = MakeKey(path);
     // An EXR neighbour may already be almost finished on this same PreviewCore
     // worker. Preserve that exact-target stage across the logical navigation
@@ -1053,20 +1060,48 @@ void AdvancedPreviewHost::RequestEnvironmentFile(const std::wstring& sourcePath,
     Queue(std::move(request));
 }
 
+bool AdvancedPreviewHost::SetModelMaterialPreview(qiewer::preview::ModelMaterialPreset preset) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) || ModelOptimizeBusy() ||
+        ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D ||
+        !qiewer::preview::IsValidModelMaterialPreset(preset) ||
+        (preset == qiewer::preview::ModelMaterialPreset::Original && !HasOriginalModelMaterial())) return false;
+    if (!EnsureWorker()) return false;
+    WorkRequest request;
+    {
+        std::lock_guard<std::mutex> lock(currentStateMutex_);
+        request.path = currentPath_;
+        request.generation = currentGeneration_;
+    }
+    request.materialPreset = preset;
+    request.materialSerial = materialSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pendingMaterial_ = std::move(request);
+    }
+    workCv_.notify_one();
+    return true;
+}
+
 void AdvancedPreviewHost::WorkerMain() {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         WorkRequest request;
         bool resizeOnly = false;
+        bool materialOnly = false;
         {
             std::unique_lock<std::mutex> lock(workMutex_);
             workCv_.wait(lock, [this]() {
-                return stop_.load(std::memory_order_acquire) || pending_.has_value() || pendingResizeWork_;
+                return stop_.load(std::memory_order_acquire) || pending_.has_value() ||
+                    pendingMaterial_.has_value() || pendingResizeWork_;
             });
             if (stop_.load(std::memory_order_acquire)) break;
             if (pending_) {
                 request = std::move(*pending_);
                 pending_.reset();
+            } else if (pendingMaterial_) {
+                request = std::move(*pendingMaterial_);
+                pendingMaterial_.reset();
+                materialOnly = true;
             } else {
                 pendingResizeWork_ = false;
                 resizeOnly = true;
@@ -1074,6 +1109,43 @@ void AdvancedPreviewHost::WorkerMain() {
             if (request.kind == WorkKind::Browse2D && request.stageOnly) {
                 activeBrowse2DStagePath_ = NormalizePath(request.path);
             }
+        }
+
+        if (materialOnly) {
+            // A newer material intent coalesces independently of scene/environment
+            // work. Never cancel a complete in-flight response to supersede a preset.
+            const auto obsolete = [this, &request]() {
+                return stop_.load(std::memory_order_acquire) ||
+                    materialSerial_.load(std::memory_order_acquire) != request.materialSerial ||
+                    !SameCurrent(request.path, request.generation);
+            };
+            if (obsolete()) continue;
+            std::wstring error;
+            // Only navigation/shutdown cancel pipe I/O. A newer preset must drain
+            // its predecessor's response so the warm channel remains synchronized.
+            const auto cancelled = [this, &request]() {
+                return stop_.load(std::memory_order_acquire) || !SameCurrent(request.path, request.generation);
+            };
+            bool applied = false;
+            try {
+                applied = bridge_.SetModelMaterialPreview(
+                    request.materialPreset, request.generation, error, cancelled);
+            } catch (...) {
+                fasticc::AppendDiagnosticLog(L"MODEL_MATERIAL", L"event=failed exception");
+            }
+            if (!obsolete()) {
+                fasticc::AppendDiagnosticLog(L"MODEL_MATERIAL", applied
+                    ? L"event=applied preset=" + std::to_wstring(static_cast<unsigned>(request.materialPreset))
+                    : L"event=failed error=" + error);
+            } else if (applied && !cancelled()) {
+                fasticc::AppendDiagnosticLog(L"MODEL_MATERIAL", L"event=ack-superseded");
+            }
+            // Consume every acknowledged same-scene frame, including a choice
+            // superseded while its response was in flight. Its keyed texture
+            // must reach key=0 before the next material can publish a frame.
+            if (applied && !cancelled() && owner_ && completionMessage_)
+                PostMessageW(owner_, completionMessage_, 1u, 0);
+            continue;
         }
 
         if (resizeOnly) {
@@ -1827,6 +1899,7 @@ void AdvancedPreviewHost::HideSurface() {
 }
 
 void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
+    materialSerial_.fetch_add(1u, std::memory_order_acq_rel);
     // Exit is a hard presentation boundary. Invalidate any environment/preview
     // preparation still running for the same file so a late completion cannot
     // resurrect the D3D child after the user has already left realtime mode.
@@ -1836,6 +1909,7 @@ void AdvancedPreviewHost::LeaveAdvanced(bool restoreHdrBrowse2D) {
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
+        pendingMaterial_.reset();
     }
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     stagedAdvanced_.reset();

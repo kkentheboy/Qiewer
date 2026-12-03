@@ -58,12 +58,13 @@ ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept {
             desiredWidthDip = 390.0f;
             break;
         case ToolbarLayoutMode::Sequence: desiredWidthDip = 760.0f; break;
+        case ToolbarLayoutMode::Collage: desiredWidthDip = 520.0f; break;
+        case ToolbarLayoutMode::Compare: desiredWidthDip = 780.0f; break;
         case ToolbarLayoutMode::Chroma: desiredWidthDip = 720.0f; break;
         case ToolbarLayoutMode::AdvancedPreview:
             desiredWidthDip = input.pbrToolbar ? 780.0f : 700.0f;
             break;
         case ToolbarLayoutMode::Normal:
-        case ToolbarLayoutMode::Compare:
         case ToolbarLayoutMode::PdfReading:
         case ToolbarLayoutMode::PdfPageSelection:
         case ToolbarLayoutMode::Ocr:
@@ -79,8 +80,10 @@ ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept {
     const float desiredWidth = Scale(desiredWidthDip, uiScale);
     const float viewportWidth = std::max(Scale(1.0f, uiScale), availableWidth - Scale(24.0f, uiScale));
     const float width = std::floor(std::min(desiredWidth, viewportWidth));
+    const bool collageThreeRows = input.mode == ToolbarLayoutMode::Collage;
     const bool expanded = sequenceActive || input.chromaParametersVisible || input.pdfUsesTwoRows;
-    const float height = std::floor(Scale(expanded ? 82.0f : 44.0f, uiScale));
+    const float heightDip = collageThreeRows ? 120.0f : (expanded ? 82.0f : 44.0f);
+    const float height = std::floor(Scale(heightDip, uiScale));
     const float left = std::floor((input.client.left + input.client.right) * 0.5f - width * 0.5f);
     const float bottom = std::floor(input.client.bottom - Scale(kToolbarPanelMarginDip, uiScale));
 

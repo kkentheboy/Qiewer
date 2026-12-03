@@ -1,4 +1,5 @@
 #include <qiewer_preview/asset_loaders.h>
+#include <qiewer_preview/preview_api.h>
 #include <filesystem>
 #include <ImfOutputFile.h>
 #include <ImfHeader.h>
@@ -10,7 +11,9 @@
 #include <qiewer_preview/pbr/pbr_preview_state.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -99,6 +102,290 @@ static void TestExrBoundedScanlines() {
     std::filesystem::remove(path);
 }
 
+struct GltfFixtureFiles {
+    std::filesystem::path assetPath;
+    std::filesystem::path externalBufferPath;
+};
+
+struct GltfFixtureBufferView {
+    std::uint32_t offset = 0u;
+    std::uint32_t length = 0u;
+    std::uint32_t target = 0u;
+};
+
+struct GltfFixtureAccessor {
+    std::uint32_t view = 0u;
+    std::uint32_t componentType = 0u;
+    std::uint32_t count = 0u;
+    const char* type = "";
+    std::string bounds;
+};
+
+template <typename T, std::size_t N>
+static std::uint32_t AppendGltfFixtureArray(
+    std::vector<std::uint8_t>& bytes, const std::array<T, N>& values) {
+    const std::uint32_t offset = static_cast<std::uint32_t>(bytes.size());
+    const auto* begin = reinterpret_cast<const std::uint8_t*>(values.data());
+    bytes.insert(bytes.end(), begin, begin + sizeof(T) * N);
+    return offset;
+}
+
+static void AppendGlbFixtureU32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    bytes.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xffu));
+    bytes.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xffu));
+    bytes.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xffu));
+}
+
+static GltfFixtureFiles WriteGltfCornerFixture(
+    const std::string& stem, bool binaryContainer, bool includeNormals) {
+    const std::array<float, 12> positions{{
+        0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f
+    }};
+    const std::array<float, 12> normals{{
+        1.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 1.0f,
+        0.0f, -1.0f, 0.0f
+    }};
+    const std::array<float, 8> uv0{{
+        0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f
+    }};
+    const std::array<float, 8> uv1{{
+        0.05f, 0.15f, 0.25f, 0.35f, 0.45f, 0.55f, 0.65f, 0.75f
+    }};
+    const std::array<std::uint16_t, 6> indices{{0u, 1u, 2u, 0u, 3u, 1u}};
+
+    std::vector<std::uint8_t> binary;
+    std::vector<GltfFixtureBufferView> views;
+    std::vector<GltfFixtureAccessor> accessors;
+    const auto addAccessor = [&](std::uint32_t offset, std::uint32_t length, std::uint32_t target,
+                                 std::uint32_t componentType, std::uint32_t count, const char* type,
+                                 const std::string& bounds) {
+        const std::uint32_t view = static_cast<std::uint32_t>(views.size());
+        views.push_back({offset, length, target});
+        const std::uint32_t accessor = static_cast<std::uint32_t>(accessors.size());
+        accessors.push_back({view, componentType, count, type, bounds});
+        return accessor;
+    };
+
+    const std::uint32_t positionAccessor = addAccessor(
+        AppendGltfFixtureArray(binary, positions), sizeof(positions), 34962u, 5126u, 4u, "VEC3",
+        ",\"min\":[0,0,0],\"max\":[1,1,1]");
+    std::uint32_t normalAccessor = 0u;
+    if (includeNormals) {
+        normalAccessor = addAccessor(AppendGltfFixtureArray(binary, normals), sizeof(normals),
+            34962u, 5126u, 4u, "VEC3", "");
+    }
+    const std::uint32_t uv0Accessor = addAccessor(
+        AppendGltfFixtureArray(binary, uv0), sizeof(uv0), 34962u, 5126u, 4u, "VEC2", "");
+    const std::uint32_t uv1Accessor = addAccessor(
+        AppendGltfFixtureArray(binary, uv1), sizeof(uv1), 34962u, 5126u, 4u, "VEC2", "");
+    const std::uint32_t indexAccessor = addAccessor(
+        AppendGltfFixtureArray(binary, indices), sizeof(indices), 34963u, 5123u, 6u, "SCALAR", "");
+
+    std::string json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":" +
+        std::to_string(binary.size());
+    if (!binaryContainer) json += ",\"uri\":\"" + stem + ".bin\"";
+    json += "}],\"bufferViews\":[";
+    for (std::size_t i = 0u; i < views.size(); ++i) {
+        if (i != 0u) json += ",";
+        const auto& view = views[i];
+        json += "{\"buffer\":0,\"byteOffset\":" + std::to_string(view.offset) +
+            ",\"byteLength\":" + std::to_string(view.length) +
+            ",\"target\":" + std::to_string(view.target) + "}";
+    }
+    json += "],\"accessors\":[";
+    for (std::size_t i = 0u; i < accessors.size(); ++i) {
+        if (i != 0u) json += ",";
+        const auto& accessor = accessors[i];
+        json += "{\"bufferView\":" + std::to_string(accessor.view) +
+            ",\"componentType\":" + std::to_string(accessor.componentType) +
+            ",\"count\":" + std::to_string(accessor.count) +
+            ",\"type\":\"" + accessor.type + "\"" + accessor.bounds + "}";
+    }
+    std::string attributes = "\"POSITION\":" + std::to_string(positionAccessor);
+    if (includeNormals) attributes += ",\"NORMAL\":" + std::to_string(normalAccessor);
+    attributes += ",\"TEXCOORD_0\":" + std::to_string(uv0Accessor) +
+        ",\"TEXCOORD_1\":" + std::to_string(uv1Accessor);
+    json += "],\"meshes\":[{\"primitives\":[{\"attributes\":{" + attributes +
+        "},\"indices\":" + std::to_string(indexAccessor) +
+        "}]}],\"nodes\":[{\"mesh\":0,\"scale\":[-2,3,4]}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}";
+
+    GltfFixtureFiles fixture;
+    fixture.assetPath = stem + (binaryContainer ? ".glb" : ".gltf");
+    if (binaryContainer) {
+        while ((json.size() & 3u) != 0u) json.push_back(' ');
+        std::vector<std::uint8_t> paddedBinary = binary;
+        while ((paddedBinary.size() & 3u) != 0u) paddedBinary.push_back(0u);
+        std::vector<std::uint8_t> glb;
+        const std::uint32_t totalLength = static_cast<std::uint32_t>(
+            12u + 8u + json.size() + 8u + paddedBinary.size());
+        AppendGlbFixtureU32(glb, 0x46546c67u);
+        AppendGlbFixtureU32(glb, 2u);
+        AppendGlbFixtureU32(glb, totalLength);
+        AppendGlbFixtureU32(glb, static_cast<std::uint32_t>(json.size()));
+        AppendGlbFixtureU32(glb, 0x4e4f534au);
+        glb.insert(glb.end(), json.begin(), json.end());
+        AppendGlbFixtureU32(glb, static_cast<std::uint32_t>(paddedBinary.size()));
+        AppendGlbFixtureU32(glb, 0x004e4942u);
+        glb.insert(glb.end(), paddedBinary.begin(), paddedBinary.end());
+        std::ofstream file(fixture.assetPath, std::ios::binary);
+        assert(file.is_open());
+        file.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+        assert(file.good());
+    } else {
+        fixture.externalBufferPath = stem + ".bin";
+        std::ofstream binaryFile(fixture.externalBufferPath, std::ios::binary);
+        assert(binaryFile.is_open());
+        binaryFile.write(reinterpret_cast<const char*>(binary.data()), static_cast<std::streamsize>(binary.size()));
+        assert(binaryFile.good());
+        std::ofstream jsonFile(fixture.assetPath, std::ios::binary);
+        assert(jsonFile.is_open());
+        jsonFile.write(json.data(), static_cast<std::streamsize>(json.size()));
+        assert(jsonFile.good());
+    }
+    return fixture;
+}
+
+static bool Near(float actual, float expected, float tolerance = 0.0001f) {
+    return std::fabs(actual - expected) <= tolerance;
+}
+
+static bool Near3(const DirectX::XMFLOAT3& actual, const DirectX::XMFLOAT3& expected) {
+    return Near(actual.x, expected.x) && Near(actual.y, expected.y) && Near(actual.z, expected.z);
+}
+
+struct ExpectedGltfCorner {
+    DirectX::XMFLOAT3 position;
+    DirectX::XMFLOAT2 uv0;
+    DirectX::XMFLOAT2 uv1;
+};
+
+static std::size_t FindExpectedGltfCorner(const DirectX::XMFLOAT3& position) {
+    const std::array<ExpectedGltfCorner, 4> expected{{
+        {{0.0f, 0.0f, 0.0f}, {0.125f, 0.25f}, {0.05f, 0.15f}},
+        {{-2.0f, 0.0f, 0.0f}, {0.375f, 0.5f}, {0.25f, 0.35f}},
+        {{0.0f, 3.0f, 0.0f}, {0.625f, 0.75f}, {0.45f, 0.55f}},
+        {{0.0f, 0.0f, -4.0f}, {0.875f, 1.0f}, {0.65f, 0.75f}}
+    }};
+    for (std::size_t i = 0u; i < expected.size(); ++i) {
+        if (Near3(position, expected[i].position)) return i;
+    }
+    return expected.size();
+}
+
+static void AssertGltfFixtureUvs(const qiewer::preview::ModelData& model) {
+    const std::array<ExpectedGltfCorner, 4> expected{{
+        {{0.0f, 0.0f, 0.0f}, {0.125f, 0.25f}, {0.05f, 0.15f}},
+        {{-2.0f, 0.0f, 0.0f}, {0.375f, 0.5f}, {0.25f, 0.35f}},
+        {{0.0f, 3.0f, 0.0f}, {0.625f, 0.75f}, {0.45f, 0.55f}},
+        {{0.0f, 0.0f, -4.0f}, {0.875f, 1.0f}, {0.65f, 0.75f}}
+    }};
+    for (const auto& vertex : model.vertices) {
+        const std::size_t source = FindExpectedGltfCorner(vertex.position);
+        assert(source < expected.size());
+        assert(Near(vertex.uv0.x, expected[source].uv0.x) && Near(vertex.uv0.y, expected[source].uv0.y));
+        assert(Near(vertex.uv1.x, expected[source].uv1.x) && Near(vertex.uv1.y, expected[source].uv1.y));
+    }
+}
+
+static DirectX::XMFLOAT3 GltfFaceNormal(
+    const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b, const DirectX::XMFLOAT3& c) {
+    const float abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    const float acx = c.x - a.x, acy = c.y - a.y, acz = c.z - a.z;
+    const float nx = aby * acz - abz * acy;
+    const float ny = abz * acx - abx * acz;
+    const float nz = abx * acy - aby * acx;
+    const float length = std::sqrt(nx * nx + ny * ny + nz * nz);
+    assert(length > 0.0f);
+    return {nx / length, ny / length, nz / length};
+}
+
+static void AssertGltfNegativeNonUniformScale(const qiewer::preview::ModelData& model) {
+    assert(Near(model.boundsMin.x, -2.0f) && Near(model.boundsMax.x, 0.0f));
+    assert(Near(model.boundsMin.y, 0.0f) && Near(model.boundsMax.y, 3.0f));
+    assert(Near(model.boundsMin.z, -4.0f) && Near(model.boundsMax.z, 0.0f));
+}
+
+static void TestGltfMissingNormalsUseFlatCornerNormals() {
+    using namespace qiewer::preview;
+    for (const bool binaryContainer : {false, true}) {
+        auto fixture = WriteGltfCornerFixture(
+            binaryContainer ? "pbr_missing_normal_glb_fixture" : "pbr_missing_normal_gltf_fixture",
+            binaryContainer, false);
+        ModelData model;
+        std::wstring error;
+        assert(LoadModelAsset(fixture.assetPath.wstring(), model, error));
+        assert(model.vertices.size() == 6u && model.indices.size() == 6u);
+        AssertGltfNegativeNonUniformScale(model);
+        AssertGltfFixtureUvs(model);
+
+        for (std::size_t i = 0u; i < 3u; ++i) {
+            for (std::size_t j = 3u; j < 6u; ++j) assert(model.indices[i] != model.indices[j]);
+        }
+        std::size_t sharedCornerPairs = 0u;
+        DirectX::XMFLOAT3 faceNormals[2]{};
+        for (std::size_t triangle = 0u; triangle < 2u; ++triangle) {
+            const std::size_t first = triangle * 3u;
+            const auto& a = model.vertices[model.indices[first]].position;
+            const auto& b = model.vertices[model.indices[first + 1u]].position;
+            const auto& c = model.vertices[model.indices[first + 2u]].position;
+            faceNormals[triangle] = GltfFaceNormal(a, b, c);
+            for (std::size_t corner = 0u; corner < 3u; ++corner) {
+                const auto& vertex = model.vertices[model.indices[first + corner]];
+                assert(Near3(vertex.normal, faceNormals[triangle]));
+            }
+        }
+        assert(!Near3(faceNormals[0], faceNormals[1]));
+        for (std::size_t i = 0u; i < 3u; ++i) {
+            const auto& left = model.vertices[model.indices[i]];
+            for (std::size_t j = 3u; j < 6u; ++j) {
+                const auto& right = model.vertices[model.indices[j]];
+                if (!Near3(left.position, right.position)) continue;
+                ++sharedCornerPairs;
+                assert(!Near3(left.normal, right.normal));
+                assert(Near(left.uv0.x, right.uv0.x) && Near(left.uv0.y, right.uv0.y));
+                assert(Near(left.uv1.x, right.uv1.x) && Near(left.uv1.y, right.uv1.y));
+            }
+        }
+        assert(sharedCornerPairs == 2u);
+
+        std::filesystem::remove(fixture.assetPath);
+        if (!fixture.externalBufferPath.empty()) std::filesystem::remove(fixture.externalBufferPath);
+    }
+}
+
+static void TestGltfExplicitNormalsRemainIndexed() {
+    using namespace qiewer::preview;
+    auto fixture = WriteGltfCornerFixture("pbr_explicit_normal_glb_fixture", true, true);
+    ModelData model;
+    std::wstring error;
+    assert(LoadModelAsset(fixture.assetPath.wstring(), model, error));
+    assert(model.vertices.size() == 4u && model.indices.size() == 6u);
+    AssertGltfNegativeNonUniformScale(model);
+    AssertGltfFixtureUvs(model);
+
+    const std::array<DirectX::XMFLOAT3, 4> expectedNormals{{
+        {1.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}
+    }};
+    for (const auto& vertex : model.vertices) {
+        const std::size_t source = FindExpectedGltfCorner(vertex.position);
+        assert(source < expectedNormals.size());
+        assert(Near3(vertex.normal, expectedNormals[source]));
+    }
+    const auto geometricNormal = GltfFaceNormal(
+        model.vertices[model.indices[0]].position,
+        model.vertices[model.indices[1]].position,
+        model.vertices[model.indices[2]].position);
+    assert(!Near3(model.vertices[model.indices[0]].normal, geometricNormal));
+    std::filesystem::remove(fixture.assetPath);
+}
+
 static std::vector<std::uint8_t> MakeGradient(std::uint32_t w, std::uint32_t h) {
     std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4u, 255u);
     for (std::uint32_t y = 0; y < h; ++y) {
@@ -124,6 +411,49 @@ static std::vector<std::uint8_t> MakeChecker(std::uint32_t w, std::uint32_t h) {
 }
 
 int main() {
+    {
+        using namespace qiewer::preview;
+        assert(DefaultModelMaterialPreset(false) == ModelMaterialPreset::Gray);
+        assert(DefaultModelMaterialPreset(true) == ModelMaterialPreset::Original);
+        assert(EffectiveModelMaterialPreset(ModelMaterialPreset::Original, false) == ModelMaterialPreset::Gray);
+        assert(EffectiveModelMaterialPreset(ModelMaterialPreset::Gold, false) == ModelMaterialPreset::Gold);
+        assert(EffectiveModelMaterialPreset(ModelMaterialPreset::Original, true) == ModelMaterialPreset::Original);
+        assert(!IsValidModelMaterialPreset(static_cast<ModelMaterialPreset>(7u)));
+
+        const auto gray = ModelMaterialParameters(ModelMaterialPreset::Gray);
+        const auto white = ModelMaterialParameters(ModelMaterialPreset::White);
+        const auto gold = ModelMaterialParameters(ModelMaterialPreset::Gold);
+        const auto silver = ModelMaterialParameters(ModelMaterialPreset::Silver);
+        const auto skin = ModelMaterialParameters(ModelMaterialPreset::Skin);
+        assert(gray.red == 0.52f && gray.green == 0.54f && gray.blue == 0.57f && gray.roughness == 0.78f);
+        assert(white.red == 0.82f && white.green == 0.82f && white.blue == 0.82f &&
+               white.roughness == 0.68f && white.red > gray.red);
+        assert(gold.metallic == 1.0f && silver.metallic == 1.0f && gold.roughness != silver.roughness);
+        assert(skin.subsurface > 0.0f);
+
+        ModelData model;
+        model.materials.push_back({}); // loader placeholder
+        MaterialData unusedAuthored{};
+        unusedAuthored.sourceAuthored = true;
+        model.materials.push_back(unusedAuthored);
+        model.submeshes.push_back({0u, 3u, 0u, {}});
+        assert(!AnalyzeModelMaterialAvailability(model).hasOriginalMaterial);
+        model.submeshes.back().materialIndex = 1u;
+        assert(AnalyzeModelMaterialAvailability(model).hasOriginalMaterial);
+
+        model.materials[1].sourceAuthored = false;
+        auto texture = std::make_shared<TextureImageData>();
+        texture->width = 1;
+        texture->height = 1;
+        texture->rgba8 = {255u, 255u, 255u, 255u};
+        model.materials[1].baseColorTexture = texture;
+        const auto textured = AnalyzeModelMaterialAvailability(model);
+        assert(textured.hasOriginalMaterial && textured.hasSourceTexture);
+        model.submeshes.back().materialIndex = 0u;
+        assert(!AnalyzeModelMaterialAvailability(model).hasOriginalMaterial);
+    }
+    TestGltfMissingNormalsUseFlatCornerNormals();
+    TestGltfExplicitNormalsRemainIndexed();
     TestRadianceBoundedStream();
     TestExrBoundedScanlines();
     constexpr std::uint32_t w = 64u, h = 32u;

@@ -56,6 +56,55 @@ enum class PreviewShape : std::uint8_t {
     Cylinder = 4,
 };
 
+// Interactive Model3D-only shading override. Presets affect presentation and
+// never rewrite ModelData, optimization results, or exported materials.
+enum class ModelMaterialPreset : std::uint8_t {
+    Gray = 0,
+    White = 1,
+    Original = 2,
+    Gold = 3,
+    Silver = 4,
+    Skin = 5,
+    Clay = 6,
+};
+
+struct ModelMaterialPresetParameters final {
+    float red = 0.0f;
+    float green = 0.0f;
+    float blue = 0.0f;
+    float metallic = 0.0f;
+    float roughness = 0.0f;
+    float subsurface = 0.0f;
+};
+
+constexpr bool IsValidModelMaterialPreset(ModelMaterialPreset preset) noexcept {
+    return static_cast<std::uint8_t>(preset) <= static_cast<std::uint8_t>(ModelMaterialPreset::Clay);
+}
+
+constexpr ModelMaterialPreset DefaultModelMaterialPreset(bool hasOriginalTexture) noexcept {
+    return hasOriginalTexture ? ModelMaterialPreset::Original : ModelMaterialPreset::Gray;
+}
+
+constexpr ModelMaterialPreset EffectiveModelMaterialPreset(
+    ModelMaterialPreset preferred, bool hasOriginalMaterial) noexcept {
+    if (!IsValidModelMaterialPreset(preferred)) return ModelMaterialPreset::Gray;
+    return preferred == ModelMaterialPreset::Original && !hasOriginalMaterial
+        ? ModelMaterialPreset::Gray : preferred;
+}
+
+constexpr ModelMaterialPresetParameters ModelMaterialParameters(ModelMaterialPreset preset) noexcept {
+    switch (preset) {
+    case ModelMaterialPreset::White: return {0.82f, 0.82f, 0.82f, 0.0f, 0.68f, 0.0f};
+    case ModelMaterialPreset::Gold: return {0.78f, 0.47f, 0.16f, 1.0f, 0.24f, 0.0f};
+    case ModelMaterialPreset::Silver: return {0.73f, 0.76f, 0.81f, 1.0f, 0.11f, 0.0f};
+    case ModelMaterialPreset::Skin: return {0.76f, 0.38f, 0.29f, 0.0f, 0.48f, 0.42f};
+    case ModelMaterialPreset::Clay: return {0.62f, 0.40f, 0.29f, 0.0f, 0.86f, 0.0f};
+    case ModelMaterialPreset::Gray: return {0.52f, 0.54f, 0.57f, 0.0f, 0.78f, 0.0f};
+    case ModelMaterialPreset::Original:
+    default: return {0.78f, 0.78f, 0.80f, 0.0f, 0.55f, 0.0f};
+    }
+}
+
 enum class PreviewToolbarProfile : std::uint8_t {
     None,
     Model,

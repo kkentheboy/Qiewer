@@ -310,7 +310,7 @@ require('workspaceMode_ == WorkspaceMode::Normal' in viewport_browser and
         'advancedPreviewHost_.AdvancedActive()' in viewport_browser and 'SequenceActive()' in viewport_browser,
         'viewport thumbnail browser direct-entry guards are incomplete')
 left_down = block(main, 'void HandleLeftButtonDown(int x, int y)', 'void HandleLeftButtonUp')
-require('ComparePaneExplicitThumbnailBrowser(browserPane)' in left_down and
+require('ComparePaneShowsThumbnailBrowser(browserPane)' in left_down and
         'StartCompareLoad(selectedPath, browserPane, CompareLoadReason::Thumbnail)' in left_down,
         'compare viewport thumbnail click does not fill the pane under the pointer')
 
@@ -996,24 +996,28 @@ require('RunAutoImageExportDialog(' in start_auto_export and
 for menu_fn, next_fn in (
         ('    void ShowImageContextMenu(', '    void ToggleFullscreen()'),
         ('    void ShowComparePaneContextMenu(', '    void DeleteCompareContextPane()'),
-        ('    bool ShowNormalThumbnailBrowserContextMenu(', '    void UpdateNormalThumbnailBrowserHover('),
-        ('    bool ShowCompareThumbnailBrowserContextMenu(', '    void UpdateCompareThumbnailBrowserHover(')):
+        ('    bool ShowThumbnailBrowserContextMenu(', '    bool ShowNormalThumbnailBrowserContextMenu(')):
     menu_block = block(main, menu_fn, next_fn)
     require('IsAutoExportImageExtension(' in menu_block and '导出图片' in menu_block,
             f'{menu_fn.strip()} must query shared IsAutoExportImageExtension for 导出图片')
+require('ShowThumbnailBrowserContextMenu(-1,' in block(main, '    bool ShowNormalThumbnailBrowserContextMenu(', '    void UpdateNormalThumbnailBrowserHover(') and
+        'ShowThumbnailBrowserContextMenu(pane,' in block(main, '    bool ShowCompareThumbnailBrowserContextMenu(', '    void UpdateCompareThumbnailBrowserHover('),
+        'Normal and Compare thumbnail context menus must delegate to ShowThumbnailBrowserContextMenu')
 
 compare_pane_menu = block(main, '    void ShowComparePaneContextMenu(', '    void DeleteCompareContextPane()')
+compare_handle_cmd = block(main, '    bool HandleCompareCommand(', '    bool HandleSequenceCommand(')
 require('const std::wstring capturedPanePath = compareSession_.PanePath()[index];' in compare_pane_menu and
-        compare_pane_menu.find('capturedPanePath') < compare_pane_menu.find('TrackPopupMenu(') and
-        'StartAutoImageExport({capturedPanePath}' in compare_pane_menu and
+        compare_pane_menu.find('capturedPanePath') < compare_pane_menu.find('ShowRoundedContextPopup(') and
+        'target.path = capturedPanePath;' in compare_pane_menu and
+        'StartAutoImageExport({captured.path}' in compare_handle_cmd and
         'CurrentSourcePath()' not in compare_pane_menu and
-        'ActivePane()' not in compare_pane_menu[compare_pane_menu.find('TrackPopupMenu('):],
-        'ShowComparePaneContextMenu must freeze capturedPanePath before TrackPopupMenu and never read CurrentSourcePath/ActivePane')
+        'ActivePane()' not in compare_pane_menu[compare_pane_menu.find('ShowRoundedContextPopup('):],
+        'ShowComparePaneContextMenu must freeze capturedPanePath before ShowRoundedContextPopup and never read CurrentSourcePath/ActivePane')
 
-normal_thumb_menu = block(main, '    bool ShowNormalThumbnailBrowserContextMenu(', '    void UpdateNormalThumbnailBrowserHover(')
-require('target.path = *path;' in normal_thumb_menu and
-        'target.path = normalThumbnailSelection_' not in normal_thumb_menu,
-        'ShowNormalThumbnailBrowserContextMenu must export only the clicked thumbnail path, not the multi-selection')
+shared_thumb_menu = block(main, '    bool ShowThumbnailBrowserContextMenu(', '    bool ShowNormalThumbnailBrowserContextMenu(')
+require('target.path = *path;' in shared_thumb_menu and
+        'target.path = normalThumbnailSelection_' not in shared_thumb_menu,
+        'ShowThumbnailBrowserContextMenu must export only the clicked thumbnail path, not the multi-selection')
 
 close_popup = (ROOT / 'src/viewer_app_chrome.inc').read_text(encoding='utf-8')
 close_popup_fn = block(close_popup, '    void CloseContextPopup(', '    void RecreateTimelineTextFormat(')

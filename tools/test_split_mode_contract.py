@@ -31,9 +31,10 @@ need("itemCount - 1u" in browse and ": 0u;" in browse,
      "browse wrap helper is incomplete")
 
 first_group = '''        add(kOperationCompare, L"对比");
-        add(kOperationSplit, L"切割拼图");
+        add(kOperationSplit, L"切割图片");
+        add(kOperationCollage, L"拼合图片");
         items.push_back(ContextPopupItem{0u, L"", false, true});'''
-need(first_group in main, "切割拼图 is not in the approved 工具 workflow group")
+need(first_group in main, "切割图片 is not in the approved 工具 workflow group")
 need('editorToolCropButton_ = CreateOwnerButton(L"裁剪"' in main,
      "裁剪 is missing from the independent 编辑 workspace")
 need("WorkspaceMode::Split" in main and '#include "split_ui.inc"' in main,

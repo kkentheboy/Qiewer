@@ -92,6 +92,9 @@ struct MaterialData {
     TextureSamplingData aoSampling;
     TextureSamplingData heightSampling;
     TextureSamplingData opacitySampling;
+    // True only when this material came from an authored source material record.
+    // Kept last so existing aggregate initializers retain their field order.
+    bool sourceAuthored = false;
 };
 
 struct SubmeshData {
@@ -110,6 +113,9 @@ struct ModelFaceCounts {
 struct ModelData {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
+    // Optional polygon-boundary wireframe edge list (2 indices per edge, no internal
+    // quad/n-gon diagonals). Empty for pure-triangle meshes.
+    std::vector<uint32_t> wireframeEdgeIndices;
     std::vector<MaterialData> materials;
     std::vector<SubmeshData> submeshes;
     DirectX::XMFLOAT3 boundsMin{};
@@ -122,6 +128,29 @@ struct ModelData {
 
     bool empty() const { return vertices.empty() || indices.empty(); }
 };
+
+struct ModelMaterialAvailability final {
+    bool hasOriginalMaterial = false;
+    bool hasSourceTexture = false;
+};
+
+inline ModelMaterialAvailability AnalyzeModelMaterialAvailability(const ModelData& model) noexcept {
+    ModelMaterialAvailability availability{};
+    for (const auto& submesh : model.submeshes) {
+        if (submesh.materialIndex >= model.materials.size()) continue;
+        const auto& material = model.materials[submesh.materialIndex];
+        const auto hasTexture = [](const TextureImagePtr& image) {
+            return image && !image->empty();
+        };
+        const bool textured = hasTexture(material.baseColorTexture) ||
+            hasTexture(material.normalTexture) || hasTexture(material.roughnessTexture) ||
+            hasTexture(material.metallicTexture) || hasTexture(material.aoTexture) ||
+            hasTexture(material.heightTexture) || hasTexture(material.opacityTexture);
+        availability.hasOriginalMaterial = availability.hasOriginalMaterial || material.sourceAuthored || textured;
+        availability.hasSourceTexture = availability.hasSourceTexture || textured;
+    }
+    return availability;
+}
 
 struct HdrImageData {
     int width = 0;

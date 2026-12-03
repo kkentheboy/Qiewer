@@ -51,6 +51,7 @@ add_library(QiewerPreviewCore STATIC
     preview/src/pbr/pbr_generator.cpp
     preview/src/pbr/pbr_export.cpp
     preview/src/optimize/mesh_cleanup.cpp
+    preview/src/optimize/instant_remesher.cpp
     preview/src/optimize/mesh_optimize_pipeline.cpp
     preview/src/optimize/unlit_texture_transfer.cpp
     preview/src/optimize/model_exporter.cpp

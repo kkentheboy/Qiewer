@@ -211,6 +211,7 @@ int main() {
         checkBlocked([](auto& s) { s.normalWorkspace = false; }, OperationGateBlock::WorkspaceMode);
         checkBlocked([](auto& s) { s.editWorkspaceActive = true; }, OperationGateBlock::WorkspaceMode);
         checkBlocked([](auto& s) { s.splitWorkspace = true; }, OperationGateBlock::SplitWorkspace);
+        checkBlocked([](auto& s) { s.collageWorkspace = true; }, OperationGateBlock::CollageWorkspace);
         checkBlocked([](auto& s) { s.compressionWorkspace = true; }, OperationGateBlock::CompressionWorkspace);
         checkBlocked([](auto& s) { s.cropMode = true; }, OperationGateBlock::CropMode);
         checkBlocked([](auto& s) { s.chromaMode = true; }, OperationGateBlock::ChromaMode);

@@ -81,6 +81,7 @@ OperationGateDecision OperationGate::CanReplaceSource() const noexcept {
     if (state_.clipboardPasteBusy) return Block(OperationGateBlock::ClipboardPasteBusy);
     if (state_.ocrSplitWorkspace) return Block(OperationGateBlock::OcrSplitWorkspace);
     if (state_.splitWorkspace) return Block(OperationGateBlock::SplitWorkspace);
+    if (state_.collageWorkspace) return Block(OperationGateBlock::CollageWorkspace);
     if (state_.compressionWorkspace) return Block(OperationGateBlock::CompressionWorkspace);
     if (state_.compareMode || state_.compareVisualMode) return Block(OperationGateBlock::CompareMode);
     if (state_.cropMode) return Block(OperationGateBlock::CropMode);
@@ -164,6 +165,7 @@ OperationGateDecision OperationGate::CanOpenImageOutputDialog(bool requireSettle
     if (!state_.normalWorkspace && !state_.compareMode) return Block(OperationGateBlock::WorkspaceMode);
     if (state_.editWorkspaceActive) return Block(OperationGateBlock::WorkspaceMode);
     if (state_.splitWorkspace) return Block(OperationGateBlock::SplitWorkspace);
+    if (state_.collageWorkspace) return Block(OperationGateBlock::CollageWorkspace);
     if (state_.compressionWorkspace) return Block(OperationGateBlock::CompressionWorkspace);
     if (state_.cropMode) return Block(OperationGateBlock::CropMode);
     if (state_.chromaMode) return Block(OperationGateBlock::ChromaMode);

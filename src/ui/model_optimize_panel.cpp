@@ -665,8 +665,8 @@ struct ModelOptimizePanel::Impl final {
                             bodyEn ? kTextSecondary : kTextDisabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 cy += labelH + labelGap;
                 DrawSegmentedRow(dc, ix, cy, iw, segH, {
-                    {ControlId::FaceTri, L"三角形（通用）", opt.faceType == qiewer::preview::optimize::OptimizeFaceType::Triangles, true},
-                    {ControlId::FaceQuad, L"四边形优先", opt.faceType == qiewer::preview::optimize::OptimizeFaceType::QuadDominant, true},
+                    {ControlId::FaceTri, L"均匀三角形", opt.faceType == qiewer::preview::optimize::OptimizeFaceType::Triangles, true},
+                    {ControlId::FaceQuad, L"四边主导", opt.faceType == qiewer::preview::optimize::OptimizeFaceType::QuadDominant, true},
                 }, bodyEn, kBgCard);
                 cy += segH + groupGap;
 

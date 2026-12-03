@@ -31,6 +31,7 @@ enum class ToolbarLayoutMode {
     Ocr,
     Compression,
     Split,
+    Collage,
     Redact,
     Crop,
 };

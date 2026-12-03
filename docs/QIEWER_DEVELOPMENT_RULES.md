@@ -30,6 +30,10 @@ Model preview routes middle-button pan and Ctrl-wheel focal length through the
 existing preview host. The renderer owns the lens angle and resets it with the
 view. Regular wheel still changes camera distance. Photo information visibility
 and thumbnail folder-sidebar expansion use their own existing Viewing preferences.
+Model material choices remain Host presentation intent. Menus project acknowledged
+model metadata, while renderer overrides leave source/optimization/export material
+data intact. Retired shared frames cannot carry a keyed-mutex dependency into the
+next scene's lease.
 19. **RawCore color boundary stays Working.** CUDA is optional acceleration with CPU fallback; neither path owns monitor ICC/UI state.
 20. **Interface change => whole-repo old-reference search.** Include `src`, `external`, tests/contracts, CMake/workflow, audits and generators.
 21. **Do targeted validation before the full Gate.** Do not use self-hosted CI as a one-error-at-a-time syntax debugger.

@@ -651,7 +651,7 @@ def main() -> int:
         "sequenceSession_.UpdateBufferUi(", "ApplyConfiguredInitialView",
         "settings_.autoSaveEdits", "MovePathToRecycleBin", "VerifySavedImageFile",
         "RememberCurrentPathForNextSession", "EnterChromaMode", "StartChromaPreview",
-        "ApplyChromaKey", "MatteBackgroundState", "TrackPopupMenu"), failures)
+        "ApplyChromaKey", "MatteBackgroundState", "ShowRoundedContextPopup"), failures)
     require_tokens("sequence session", sequence_session_h, (
         "ResolveSequencePlaybackMode", "DropFrameWarmup", "RequestPlaybackWarmup",
         "StartBufferedPlayback", "StopPlayback", "ReconcilePlayback"), failures)
@@ -2426,7 +2426,8 @@ def main() -> int:
     operation_menu_4533 = extract_function(main_cpp, "void ShowOperationsMenu()")
     expected_operation_order = (
         'add(kOperationCompare, L"对比")',
-        'add(kOperationSplit, L"切割拼图")',
+        'add(kOperationSplit, L"切割图片")',
+        'add(kOperationCollage, L"拼合图片")',
         'add(kOperationCompress, L"快速压缩")',
         'ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false}',
         'add(kOperationOcr, L"文字识别")')
@@ -2434,7 +2435,8 @@ def main() -> int:
     if any(position < 0 for position in positions) or positions != sorted(positions):
         failures.append("operations menu labels/order do not match the approved information architecture")
     expected_menu_sequence = '''        add(kOperationCompare, L"对比");
-        add(kOperationSplit, L"切割拼图");
+        add(kOperationSplit, L"切割图片");
+        add(kOperationCollage, L"拼合图片");
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationCompress, L"快速压缩");
         items.push_back(ContextPopupItem{kOperationBatchConvert, L"转换磁盘文件", true, false});

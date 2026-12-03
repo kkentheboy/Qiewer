@@ -319,6 +319,8 @@ if(WIN32)
         src/viewer_app_pdf.inc
         src/viewer_app_sequence.inc
         src/viewer_app_batch_conversion.inc
+        src/split_ui.inc
+        src/collage_ui.inc
         PROPERTIES HEADER_FILE_ONLY TRUE)
 
     add_executable(Qiewer WIN32
@@ -399,8 +401,11 @@ if(WIN32)
         src/compare_async_runtime.cpp
         src/split_detector.cpp
         src/split_session.cpp
+        src/collage_layout.cpp
+        src/collage_session.cpp
         src/oklch_preview.cpp
         src/split_ui.inc
+        src/collage_ui.inc
         src/compression_runtime.cpp
         src/batch_conversion_ui.cpp
         src/tooltip_catalog.cpp
@@ -1732,6 +1737,22 @@ else()
 endif()
 add_test(NAME QiewerToolbarLayoutTests COMMAND QiewerToolbarLayoutTests)
 
+add_executable(QiewerCollageTests
+    tools/tests/test_collage_layout.cpp
+    src/collage_layout.cpp
+    src/collage_session.cpp
+)
+target_compile_features(QiewerCollageTests PRIVATE cxx_std_17)
+target_include_directories(QiewerCollageTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerCollageTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerCollageTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerCollageTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerCollageTests COMMAND QiewerCollageTests)
+
 add_executable(QiewerViewportGeometryTests
     tools/tests/test_viewport_geometry.cpp
     src/viewport_geometry.cpp
@@ -2082,6 +2103,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerInputRoutePolicyTests
     QiewerSplitGeometryTests
     QiewerSplitDetectorTests
+    QiewerCollageTests
     QiewerEditHistoryTests
     QiewerDocumentTests
     QiewerCompareSessionRuntimeTests

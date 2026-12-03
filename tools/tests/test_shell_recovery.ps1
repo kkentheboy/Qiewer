@@ -246,6 +246,10 @@ function Remove-ItemProperty {
     $key.Values.Remove($Name)
 }
 
+function Remove-DevDefaultRegistryValue([string]$Path) {
+    Remove-ItemProperty -LiteralPath $Path -Name '(default)' -ErrorAction Stop
+}
+
 function Remove-Item {
     [CmdletBinding()]
     param(
@@ -521,6 +525,18 @@ function Test-F18RestoreFailureRetainsBackupByTopLevelOrdering {
     Assert-True ($removeTail -match '-Force\s+-ErrorAction\s+Stop') 'Backup removal must stop on failure so the backup remains retryable'
 }
 
+function Test-F18DefaultValueDeletionUsesRegistryApi {
+    $sourceText = [IO.File]::ReadAllText($devSwitchScript, [Text.Encoding]::UTF8)
+    Assert-True (-not ($sourceText -match "Remove-ItemProperty\b[^\r\n]*-Name\s+['""]\(default\)['""]")) `
+        'Remove-ItemProperty -Name "(default)" fails on Windows PowerShell 5.1 Registry provider'
+    Assert-True ($sourceText -match 'function\s+Remove-DevDefaultRegistryValue') `
+        'Remove-DevDefaultRegistryValue helper must exist'
+    Assert-True ($sourceText.Contains('[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)')) `
+        'Remove-DevDefaultRegistryValue must open HKCU subkey via .NET RegistryKey'
+    Assert-True ($sourceText.Contains(".DeleteValue('', `$false)")) `
+        'Remove-DevDefaultRegistryValue must delete the unnamed default value via DeleteValue'
+}
+
 Test-F16GetCurrentChoice
 Test-RawOnlyUpgradePreservesUncheckedAssociations
 Test-F18ExternalCommandRetained
@@ -528,4 +544,5 @@ Test-F18OriginalCommandRestored
 Test-F18OwnedDefaultRemovalAndKeyOwnership
 Test-F18ExternalValuesAndSubkeysRetained
 Test-F18RestoreFailureRetainsBackupByTopLevelOrdering
+Test-F18DefaultValueDeletionUsesRegistryApi
 Write-Output 'PASS: shell recovery isolated fake-registry tests'
