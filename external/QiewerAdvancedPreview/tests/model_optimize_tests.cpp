@@ -3,6 +3,10 @@
 #include <qiewer_preview/optimize/model_optimize_pipeline.h>
 
 #include "../preview/src/optimize/instant_remesher_internal.h"
+#include "../preview/src/optimize/mesh_cleanup_internal.h"
+#if defined(QIEWER_PREVIEW_ENABLE_QUADWILD)
+#include "../preview/src/optimize/quadwild/quadwild_core_internal.h"
+#endif
 
 #include <Windows.h>
 #include <objbase.h>
@@ -1765,6 +1769,10 @@ int TestThinWallBenchmark(const std::wstring& realPath, const std::filesystem::p
 }
 
 #include "model_feature_geometry_tests.inc"
+#include "model_source_provenance_tests.inc"
+#if defined(QIEWER_PREVIEW_ENABLE_QUADWILD)
+#include "model_quadwild_core_tests.inc"
+#endif
 
 } // namespace
 
@@ -1774,11 +1782,29 @@ int wmain(int argc, wchar_t** argv) {
     std::error_code ec;
     std::filesystem::create_directories(tmpDir, ec);
 
+    for (int i = 1; i < argc; ++i) if (std::wstring(argv[i]) == L"--quadwild-core-only") {
+#if defined(QIEWER_PREVIEW_ENABLE_QUADWILD)
+        const int coreResult = TestQuadWildCoreRegressions();
+#else
+        std::cerr << "[FAIL] QuadWild core requires QIEWER_PREVIEW_ENABLE_QUADWILD=ON\n";
+        const int coreResult = 1;
+#endif
+        std::filesystem::remove_all(tmpDir, ec);
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return coreResult;
+    }
+
     for (int i=1;i<argc;++i) if(std::wstring(argv[i])==L"--feature-geometry") {
         const int featureResult=TestFeatureGeometryRegressions();
         std::filesystem::remove_all(tmpDir,ec);
         if(SUCCEEDED(coHr)) CoUninitialize();
         return featureResult;
+    }
+    for (int i=1;i<argc;++i) if(std::wstring(argv[i])==L"--source-provenance-only") {
+        const int provenanceResult=TestSourceProvenanceRegressions();
+        std::filesystem::remove_all(tmpDir,ec);
+        if(SUCCEEDED(coHr)) CoUninitialize();
+        return provenanceResult;
     }
     bool hasBenchOutputDir = false;
     std::filesystem::path relativeBenchOutputDir;
@@ -1855,6 +1881,10 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     int rc = 0;
+#if defined(QIEWER_PREVIEW_ENABLE_QUADWILD)
+    if (TestQuadWildCoreRegressions() != 0) rc = 1;
+#endif
+    if (TestSourceProvenanceRegressions() != 0) rc = 1;
     if (TestFeatureGeometryRegressions() != 0) rc = 1;
     if (rc == 0 && TestUntexturedFastPathAndFormats(tmpDir) != 0) rc = 1;
     if (rc == 0 && TestTexturedUnlitTransferAndExport(tmpDir) != 0) rc = 1;

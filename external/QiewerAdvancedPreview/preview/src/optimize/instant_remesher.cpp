@@ -4316,6 +4316,7 @@ bool InstantRemeshImproveQualityForTesting(
     if (indices.size() != surface.liveFaces * 3u || (cancelled && cancelled())) return false;
     mesh.positions.swap(positions);
     mesh.indices.swap(indices);
+    InvalidateSourceCorrespondence(mesh);
     return true;
 }
 
@@ -4401,6 +4402,8 @@ void MirrorAndWeldQuadTopology(
     mesh.triMaterials.assign(mesh.indices.size() / 3u, 0u);
     mesh.uvs.clear();
     mesh.hasValidUvs = false;
+    // Reflected geometry needs an independent mapping to the original sheet.
+    InvalidateSourceCorrespondence(mesh);
     RecomputeSmoothNormals(mesh);
 }
 

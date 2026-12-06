@@ -66,6 +66,7 @@ enum class ShortcutAction : std::uint8_t {
     PdfSearch,
     ModelRollHold,
     ModelResetRoll,
+    LockZoom,
 };
 
 enum class ShortcutContext : std::uint8_t {
@@ -216,6 +217,8 @@ struct AppSettings {
     bool sequenceAutoLoop = true;
     bool preferRasterCompanion = true;
     bool rawJpegGroupBrowse = true;
+    bool openPreferredRawJpegMember = true;
+    bool rawJpegPreviewNoticeShown = false;
     bool overwriteOriginal = false;
     bool saveOpaqueAsJpeg = true;
     int editDefaultSaveFormat = 0;   // 0=Auto, 1=JPG, 2=PNG, 3=GIF, 4=TIFF, 5=BMP
@@ -263,6 +266,7 @@ struct AppSettings {
     std::uint16_t shortcutRotateRight = MakeShortcutBinding(VK_DOWN);
     std::uint16_t shortcutZoomIn = MakeShortcutBinding(VK_ADD);
     std::uint16_t shortcutZoomOut = MakeShortcutBinding(VK_SUBTRACT);
+    std::uint16_t shortcutLockZoom = MakeShortcutBinding('L');
     std::uint16_t shortcutThumbnail = MakeShortcutBinding('F');
     std::uint16_t shortcutFileDetails = MakeShortcutBinding('H');
     std::uint16_t shortcutQuickCrop = MakeShortcutBinding('C');
@@ -325,7 +329,7 @@ struct ShortcutDefinition {
     ShortcutGroup group = ShortcutGroup::FileAndEdit;
     ShortcutScopeMask scopeMask = kShortcutScopeNormal;
 };
-inline constexpr std::array<ShortcutDefinition, 37> kShortcutDefinitions = {{
+inline constexpr std::array<ShortcutDefinition, 38> kShortcutDefinitions = {{
     {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal},
     {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeEdit},
     {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片", false, false, ShortcutGroup::FileAndEdit, kShortcutScopeNormal | kShortcutScopeCompare},
@@ -363,6 +367,7 @@ inline constexpr std::array<ShortcutDefinition, 37> kShortcutDefinitions = {{
     {ShortcutAction::PdfSearch, &AppSettings::shortcutPdfSearch, L"PdfSearch", L"PDF 文本搜索", true, false, ShortcutGroup::ModeSpecific, kShortcutScopePdf},
     {ShortcutAction::ModelRollHold, &AppSettings::shortcutModelRollHold, L"ModelRollHold", L"3D 旋转镜头（按住）", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
     {ShortcutAction::ModelResetRoll, &AppSettings::shortcutModelResetRoll, L"ModelResetRoll", L"3D 重置旋转角", true, false, ShortcutGroup::ModeSpecific, kShortcutScopeModel3D},
+    {ShortcutAction::LockZoom, &AppSettings::shortcutLockZoom, L"LockZoom", L"锁定当前比例", true, false, ShortcutGroup::ViewAndNav, kShortcutScopeNormal},
 }};
 
 inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept {
@@ -588,6 +593,7 @@ std::wstring SettingsFilePath();
 AppSettings LoadSettings();
 bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
+bool ClaimRawJpegPreviewNotice(AppSettings& settings);
 // The most recent failed settings save may be queued again only when its
 // failure occurred before physical publication was submitted.
 bool SettingsSaveCanRetry() noexcept;
@@ -603,7 +609,8 @@ SettingsDialogResult ShowSettingsDialog(
     HINSTANCE instance,
     AppSettings& settings,
     OcrConfigFocus focus = OcrConfigFocus::None,
-    SettingsSection initialSection = SettingsSection::General);
+    SettingsSection initialSection = SettingsSection::General,
+    bool focusRawJpegOpen = false);
 bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExtensionMask);
 // Repairs stale per-user associations created from a development build so Explorer
 // no longer watches build\vscode\Qiewer.exe as an icon source. This is silent and

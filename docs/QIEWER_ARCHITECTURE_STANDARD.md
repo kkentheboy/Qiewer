@@ -409,6 +409,30 @@ constants only; source materials, optimization input and exported material data
 remain unchanged. A new source restores its texture-dependent default, while
 Original/Optimized variant changes retain the chosen preview where available.
 
+Mesh preparation also has an opt-in, task-local source-correspondence path in
+the existing optimize helpers. WorkingMesh owns its per-triangle corner references
+and shares an immutable snapshot of the original vertices, triangle order and
+material assignments. Source face IDs refer to the original index stream, not
+cleanup order. Tracked preparation retains the input connectivity and reports
+skipped position-based welding rather than guessing sheet identity. Its validator
+checks preprocessing subtriangles of one original face; retopo faces spanning
+multiple source faces require a later piecewise correspondence. Supported
+filtering, winding and symmetry-plane clipping transport
+the corner barycentrics; artificial faces and operations without a valid source
+mapping remain explicitly synthetic or unmapped and fail strict validation.
+This preparation path does not select a new remesher or change the Host/worker
+ownership boundary. The legacy production remesher remains selected below;
+its replacement geometry cannot retain a stale source correspondence.
+
+The optional `QIEWER_PREVIEW_ENABLE_QUADWILD` numerical core extends this same
+execution layer in `preview/src/optimize/quadwild/`. Its task-local helpers build
+indexed halfedge topology and constrained cross-fields, solve shared arc integer
+counts, and construct conforming polygon templates. The numerical packages are
+prepared explicitly with `prepare_deps.ps1 -QuadWild`; ordinary builds keep the
+option off. These helpers introduce no Session, worker, generation or cache owner.
+They are foundations for later streamline layout and surface mapping, and do not
+select a replacement algorithm in the production dispatch.
+
 The retopology execution stays inside the existing optimize pipeline and its
 SurfaceContraction geometry owner. Cleanup first merges exact position/UV
 matches (canonicalizing signed zero); an already closed mesh skips proximity
@@ -481,8 +505,8 @@ cancellation and the normal complete Fit result. For the same verified
 thumbnail presentation, a foreground JPEG Fit proxy may count the unchanged
 view time since the thumbnail's first full paint toward a 170 ms
 stable-presentation window and use the existing cooperative upload slot.
-View interaction uses the normal 400 ms timing, with a 200 ms quiet period
-from the last wheel zoom for ordinary non-CMYK JPEG quality replacement.
+View interaction uses the normal 400 ms timing, with a 100 ms quiet period
+from the last wheel zoom for ordinary raster quality replacement (including JPEG, PNG and RAW).
 Active manipulation still blocks upload turns and the swap. The same
 authority and atomic presentation checks govern the swap.
 During ordinary JPEG navigation, wheel zoom accepted before the selected
@@ -499,6 +523,11 @@ eligibility; a bounded Explorer view can group only members whose order is known
 within that view. Member selection opens the real source through the existing
 load path. The single-line format HUD is a switch button only for a proven pair.
 The HUD, menu and configured browse shortcut use the same member-switch command.
+The independent direct-open preference defaults on. Turning it off preserves
+the explicitly opened RAW or JPG through initial resolution and scan acceptance
+while leaving grouped navigation and its format switch available. On the first
+direct RAW open that paints the paired JPG, ViewerApp offers a shortcut to the
+exact toggle. The settings store persists the one-time acknowledgement.
 When a quick-edit preview still belongs to the displayed source, switching uses
 the ordinary navigation confirmation. Cancel keeps the edit and the session choice.
 JPG is the initial representative and an accepted switch shares the RAW/JPG
@@ -507,6 +536,19 @@ operations retain source identity and transaction/
 recovery checks, including manual-delete change review and native-recycle evidence.
 
 ## 8. Color authority and fast-path protection
+
+Cold ordinary JPEG startup can publish a geometry-verified embedded preview
+through its existing initial-path result before the normal Fit rendition.
+The resolver carries its verified file identity into the existing UI commit;
+CMYK, unavailable/ambiguous previews and failed preparation use the normal decoder.
+The same load and cache owners retain subsequent quality promotion.
+
+ImageLoadRuntime retains the latest accepted Native-upgrade request through
+worker execution and UI handoff. An equivalent explicit zoom demand reuses
+that request and promotes its task priority instead of cancelling and decoding
+the source again. Foreground Fit work remains independent so useful clarity
+is not delayed behind Native. A late same-version, same-display-context Fit
+cannot replace an already-presented complete Native raster.
 
 External multi-file drops in Normal mode combine the current compare-eligible 2D
 image (if any) with the deduplicated dropped 2D images (counting the current

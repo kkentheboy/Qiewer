@@ -5944,7 +5944,9 @@
                     MeasureSingleLineTextWidth(normalChrome.searchScopeLabel) - UiF(0.5f) &&
                 (normalChrome.sortButton.right - normalChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(normalChrome.sortLabel) - UiF(0.5f) &&
-                normalChrome.customFilterField.left >= normalChrome.popupPanel.left + UiF(88.0f),
+                normalChrome.customFilterResetButton.left >= normalChrome.popupPanel.left + UiF(12.0f) &&
+                normalChrome.customFilterApplyButton.left > normalChrome.customFilterResetButton.right &&
+                normalChrome.customFilterApplyButton.right <= normalChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: normal thumbnail browser & filter popup avoid wrapping and overlap");
 
             const auto compareChrome = BuildCompareThumbnailBrowserChromeLayout(0);
@@ -5953,7 +5955,10 @@
                     MeasureSingleLineTextWidth(compareChrome.searchScopeLabel) - UiF(0.5f) &&
                 (compareChrome.sortButton.right - compareChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(compareChrome.sortLabel) - UiF(0.5f) &&
-                compareChrome.customFilterField.left >= compareChrome.popupPanel.left + UiF(88.0f),
+                !compareChrome.showQuickFilterPills &&
+                compareChrome.customFilterResetButton.left >= compareChrome.popupPanel.left + UiF(12.0f) &&
+                compareChrome.customFilterApplyButton.left > compareChrome.customFilterResetButton.right &&
+                compareChrome.customFilterApplyButton.right <= compareChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: compare thumbnail browser & filter popup avoid wrapping and overlap");
 
             normalThumbnailFilterExpanded_ = savedFilterExpanded;

@@ -101,11 +101,14 @@ require(('normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_') in sh
         'CloseThumbnailPopupPanels(true);' in shared_click,
         'clicking outside the popup must close it before underlying actions')
 
-# 9/10. Preset filter/sort clicks apply immediately; direction is two mutually-exclusive buttons and disabled for Explorer order.
-filter_click = block(MAIN, 'bool HandleThumbnailFilterPanelClick(', 'struct ThumbnailSortVisualChoice')
+# 9/10. Quick filter dropdowns & sort criterion clicks apply immediately; two-column filter panel commits draft on Apply; direction is two mutually-exclusive buttons and disabled for Explorer order.
+filter_click = block(MAIN, 'bool HandleThumbnailFilterPanelClick(', 'struct ThumbnailQuickFilterOption')
+quick_filter_click = block(MAIN, 'bool HandleThumbnailQuickFilterPanelClick(', 'struct ThumbnailSortVisualChoice')
 sort_click = block(MAIN, 'bool HandleThumbnailSortPanelClick(', 'void DrawNormalThumbnailBrowserChrome(')
-require('if(command) ApplyThumbnailFilterCommand(command);' in filter_click and 'ApplyThumbnailFilterMutation();' in MAIN,
-        'preset filter clicks must apply immediately')
+require('CommitThumbnailFilterDraft();' in filter_click and 'ApplyThumbnailFilterCommandToState(' in filter_click and 'ApplyThumbnailFilterMutation();' in MAIN,
+        'two-column filter panel must mutate draft and commit via Apply')
+require('ApplyThumbnailFilterCommand(' in quick_filter_click and 'CloseThumbnailPopupPanels(true);' in quick_filter_click,
+        'quick filter dropdown clicks must apply immediately and close dropdown')
 require('SetThumbnailSortModeAndRefresh' in sort_click,
         'sort criterion clicks must apply immediately')
 require('D2D1_RECT_F sortAscendingButton{};' in MAIN and 'D2D1_RECT_F sortDescendingButton{};' in MAIN,

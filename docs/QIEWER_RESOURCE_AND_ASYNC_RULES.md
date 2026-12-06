@@ -38,7 +38,11 @@ Paired RAW/JPEG startup resolution carries the existing initial-path ticket,
 cancellation and captured session preference. It reuses FolderBrowseRuntime's
 complete one-to-one projection and leaves ambiguous/failed/cancelled probes on
 the requested source. Accepted full scans reconcile the preferred member only
-outside dirty edits, using the existing load authority. The format button uses
+with automatic direct-open selection enabled and outside dirty edits, using the
+existing load authority. A RAW-to-JPG result carries notice eligibility through
+the existing initial-path acceptance. The UI requests the notice after the
+first paint, rechecks the presented source, and claims the acknowledgement via
+the settings transaction before presenting it. The format button uses
 normal operation admission and dirty-edit confirmation; a cancelled navigation
 cannot publish a new preference. A successful switch affects later navigation
 and opens in all attached hosts. Ordinary Recipe and detached/attached Session saves prepare a private
@@ -431,8 +435,8 @@ the whole set is ready. Native CPU cache eligibility is unchanged and the
 marker stays out of the single-bitmap GPU cache.
 View changes retain reusable pixels and ordinarily restart the 400 ms stable-view
 window; a fully uploaded bitmap still waits for that qualification. Wheel
-input normally extends a separate 400 ms leeway even if damping has already
-stopped. The ordinary JPEG wheel policy below shares one 200 ms deadline.
+input uses the shared 100 ms quiet deadline below even if damping has already
+stopped. Other view changes retain the normal 400 ms window.
 Quality replacement distinguishes three presentation tiers within `ViewerApp`:
 (A) first effective display (`fastBrowseFeedback`, `progressiveDraft`,
 `firstFrameOnly`, `psdEmbeddedResource`, or an unready bounded display proxy);
@@ -445,7 +449,7 @@ without starting a redundant 400 ms settle wait (keeping 2 MiB cooperative
 slicing for `>= 32 MiB` or tiled uploads), and skips duplicate equal-or-smaller
 `psd-embedded` uploads once a clean first frame of equal or larger size is
 already on screen. Stage C Native/detail and `RecipePreview` measure their
-400 ms / 200 ms stable window from the last real user view/interaction change
+400 ms / 100 ms stable window from the last real user view/interaction change
 rather than restarting from zero on every background decode arrival.
 A bounded timer wakes retained quality work without a new input event.
 Newly active interaction pauses quality GPU copies and the final
@@ -724,6 +728,14 @@ Shell-only proxy dimensions stay provisional; payload width/height cannot
 establish source dimensions. Cache identity/epoch and original request ownership
 remain unchanged, with no extra decoder or metadata scheduler.
 
+Visible Normal and Compare thumbnail requests take precedence over a queued
+speculative rendition of the same path. One existing thumbnail-capable worker
+can continue filling visible cells while foreground or detail work blocks
+speculative decoding. A committed Normal raster handoff can uncover the image
+through the thumbnail close transition while its scheduling fence is still
+held. The first actual raster paint still retires that fence. An expired
+thumbnail transition keeps its feedback tick until its endpoint is repainted.
+
 Temporary-group persistence distinguishes loaded (including valid empty),
 missing, busy, read-error, corrupt and unsupported stores. Only loaded or
 missing results permit mutation. Failed reads preserve the UI's last valid
@@ -835,6 +847,17 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - Zoom-detail in-flight state starts only after its existing upgrade lane accepts
   the request. Memory or worker-start admission failure leaves that demand
   retryable under the same image generation, without weakening the peak budget.
+- An accepted Native request remains reusable while queued, decoding or awaiting
+  its UI receipt. Reuse requires the same load generation, content revision,
+  source path, monitor profile, decode flags and viewport/edge intent, plus the
+  current upgrade epoch and pipeline ticket. Explicit demand can promote an idle
+  request without restarting its source read, and checks completed Native CPU
+  residency before dispatching another decode. Worker discard/failure to deliver
+  and UI receipt retire only that exact snapshot; cancellation and shutdown clear
+  it. The decoder's existing before/after source-identity checks remain required.
+  Foreground Fit is not unconditionally cancelled or serialized behind Native.
+  A same-version, same-display-context late foreground proxy cannot downgrade an
+  already-presented complete Native raster, including at the atomic upload swap.
 - HEIC/HEIF/AVIF and other existing bounded/specialized foreground routes remain on that route until format-specific Direct-Native A/B evidence validates a change. MP alone is not routing authority.
 - These policies do not mint generation/tickets and do not create a Global CacheManager or Global Decode Scheduler.
 
@@ -890,7 +913,7 @@ diagnostics are enabled. Numeric-context helpers skip formatting without a sink;
 the timing scope takes a non-owning string view and catches its context-copy
 failure internally, so diagnostic allocation cannot fail an editor operation.
 
-Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
+Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. JPEG_TRACE may also sample wall and thread CPU time at whole-decode and decode-body boundaries; their difference includes scheduling and I/O waits and is not a disk-read measurement. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
 
 ## 6.4 PDF local page residency
 
@@ -1311,6 +1334,14 @@ Cancellation remains cooperative and does not promise to interrupt arbitrary I/O
 
 ### Progressive draft transport
 
+Cold ordinary JPEG initial-path requests explicitly carry first-frame intent.
+The existing resolver may return a geometry-verified embedded preview, after
+normal monitor preparation and matching before/after file identities. Its
+existing UI commit checks that captured identity again; a changed source goes
+through LoadCurrent. Missing/ambiguous thumbnails, CMYK and preparation failures
+retain DecodePath. The preview remains a proxy and the normal post-paint Fit
+promotion continues; startup/loading deadlines and request authority are unchanged.
+
 `ViewerApp` owns a narrow `UiPayloadMailbox<AsyncLoadResult>` for progressive
 drafts. It retains each unique payload before nonblocking `PostMessageW` and
 sends only a monotonic nonzero transport id. A rejected foreground ticket never
@@ -1352,13 +1383,13 @@ navigation serial, content revision and target path at commit. A superseding
 navigation or terminal decode failure drops it. Applying the transform
 starts wheel protection from the target frame's commit.
 
-For an ordinary non-CMYK JPEG quality result, the latest wheel zoom starts
-a 200 ms quiet period bound to the same load generation and view-interaction
+For an ordinary raster quality result (including JPEG, PNG and RAW), the latest wheel zoom starts
+a 100 ms quiet period bound to the same load generation and view-interaction
 revision. A later pan, resize or other view interaction uses the usual 400 ms
 timing. An active zoom animation or other direct interaction blocks the
 upload and swap even after the wheel quiet period expires. An eligible result
 that arrives after the view has settled can stage without a second quiet
-period. JPEG wheel quality uploads use bounded 2 MiB row slices and continue
+period. Ordinary raster wheel quality uploads use bounded 2 MiB row slices and continue
 through the existing cooperative presentation slot with the original ticket.
 
 After close/save protection permits actual window shutdown, the mailbox closes
@@ -1395,6 +1426,13 @@ retain the active document. WndProc, search/page Edit subclasses and toolbar foc
 forwarding use that operation after native IME and the actual inner PDF/OCR tool.
 
 ### Ordinary raster browse priorities and Explorer path windows
+
+Directory-result commits leave thumbnail candidates lazy when there is no
+selection to prune. Explorer/name thumbnail ordering reads sequence/path data
+without metadata lookups, and restoring the visible source uses the freshly
+committed FolderBrowseRuntime navigation index. Scan metadata reuses the captured
+logical key rather than normalizing each path again. These paths retain the existing
+logical-key, scan ticket and file-identity authorities.
 
 The current image reaches Viewport Ready first. While accepted navigation is still
 unsettled, Qiewer does not build a complete directional window for every passed

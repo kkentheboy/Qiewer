@@ -327,8 +327,8 @@ constexpr UINT kRunningImagePanelRefreshMs = 1500u;
 constexpr UINT kRunningImagePanelCloseReconcileMs = 450u;
 constexpr UINT kFullResolutionStableCommitMs = 400u;
 constexpr UINT kEmbeddedThumbnailFitStableCommitMs = 170u;
-constexpr UINT kWheelInteractionLeewayMs = 400u;
-constexpr UINT kJpegWheelStableCommitMs = 200u;
+constexpr UINT kWheelInteractionLeewayMs = 100u;
+constexpr UINT kWheelStableCommitMs = kWheelInteractionLeewayMs;
 constexpr UINT_PTR kEditorCardResetFeedbackTimerId = 143;
 constexpr UINT_PTR kEditorTransformInstantApplyTimerId = 144;
 constexpr UINT kEditorTransformInstantApplyMs = 250u;
@@ -722,8 +722,16 @@ constexpr UINT kContextTemporaryGroupCollage = 1116;
 constexpr UINT kContextPsdQuickEdit = 1117;
 constexpr UINT kContextRawJpegMember = 1818;
 constexpr UINT kContextModelSmoothShading = 1825;
+constexpr UINT kContextToggleViewLock = 1826;
 constexpr UINT kThumbnailSearchEdit = 1840;
 constexpr UINT kThumbnailCustomFilterEdit = 1844;
+constexpr UINT kThumbnailFilterDateStartEdit = 1860;
+constexpr UINT kThumbnailFilterDateEndEdit = 1861;
+constexpr UINT kThumbnailFilterSizeMinEdit = 1862;
+constexpr UINT kThumbnailFilterSizeMaxEdit = 1863;
+constexpr UINT kThumbnailFilterMinWidthEdit = 1864;
+constexpr UINT kThumbnailFilterMinHeightEdit = 1865;
+constexpr UINT kThumbnailFilterExcludeEdit = 1866;
 constexpr UINT kThumbnailContextCompareSelection = 1841;
 constexpr UINT kThumbnailContextCollageSelection = 1847;
 constexpr UINT kThumbnailContextPinFolder = 1842;
@@ -771,6 +779,7 @@ struct OperationMenuItemData {
     const wchar_t* text = nullptr;
     bool separator = false;
 };
+constexpr UINT kCompareLayoutSingleFlip = 1143;
 constexpr UINT kCompareLayoutTwoVertical = 1140;
 constexpr UINT kCompareLayoutTwoHorizontal = 1141;
 constexpr UINT kCompareLayoutThreeColumns = 1142;
@@ -861,6 +870,7 @@ constexpr UINT kMessageExplorerOrderReady = WM_APP + 78;
 constexpr UINT kMessageThumbnailReclaimIntent = WM_APP + 79;
 constexpr UINT kMessageCollagePreviewReady = WM_APP + 91;
 constexpr UINT kMessageCollageExportReady = WM_APP + 92;
+constexpr UINT kMessageRawJpegPreviewNotice = WM_APP + 93;
 constexpr UINT kMessagePostPaintBrowseHousekeeping = WM_APP + 80;
 constexpr UINT kMessageNavigationFirstFrameUnavailable = WM_APP + 81;
 // Clipboard, compression, and external-edit workers carry heap results through
@@ -1506,7 +1516,7 @@ struct RunningImageWindowSnapshot {
     std::shared_ptr<ID2D1Bitmap> previewBitmap;
 };
 
-enum class RunningImagePanelRequestKind : std::uint8_t { Refresh = 0, CloseOthers, CloseReconcile, Compare };
+enum class RunningImagePanelRequestKind : std::uint8_t { Refresh = 0, CloseOthers, CloseReconcile, Compare, Collage };
 
 struct RunningImagePanelAsyncResult {
     std::uint64_t generation = 0u;
@@ -1551,11 +1561,13 @@ struct InitialPathAsyncResult {
     // When a RAW launch is intentionally resolved to its same-stem raster
     // companion, retain the original camera path for the metadata HUD.
     std::wstring rawPath;
+    bool openedRawAsJpeg = false;
     // Direct 2D cold launch resolves the monitor profile on this same worker so
     // GetICMProfile cannot sit in front of the first UI message pump.
     std::wstring monitorProfilePath;
     std::wstring error;
     std::shared_ptr<DecodedImage> predecodedImage;
+    FileIdentityRecord predecodedIdentity;
     std::vector<std::wstring> orderedInputPaths;
     std::size_t inputCount = 0u;
     std::wstring inputSummary;
@@ -8860,6 +8872,8 @@ public:
         ClearEditHistory();
         ClearDeletedAssetUndoHistory();
         ResetBrowseWheelZoomGroup();
+        compareZoomAnimating_ = false;
+        compareZoomAnimRoles_ = {};
         StopSmoothZoomTicker();
         KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
         CancelTransformInstantApply();
@@ -8901,7 +8915,7 @@ public:
              chromaToleranceScrubButton_, chromaToleranceEdit_, chromaConnectivityScrubButton_,
              chromaConnectivityEdit_, chromaSwatchButton_, chromaBackgroundTransparentButton_, chromaBackgroundColorButton_, operationsButton_,
              compareExitButton_, compareSyncButton_, compareFollowButton_, compareCandidateStripButton_,
-             compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
+             compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
              compareLayoutFourGridButton_,
              compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
              cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
@@ -10183,6 +10197,8 @@ private:
                 Paint();
                 const bool completedFirstImageDraw =
                     wasWaitingForFirstImageDraw && !firstDrawPending_;
+                if (completedFirstImageDraw && !rawJpegPreviewNoticePath_.empty())
+                    PostMessageW(hwnd_, kMessageRawJpegPreviewNotice, 0, 0);
                 if (completedFirstImageDraw && postPaintBrowsePrefetchPending_) {
                     // Do not run browse housekeeping inside WM_PAINT. EndDraw/EndPaint
                     // has completed, but keeping this handler busy can still delay the
@@ -10220,6 +10236,10 @@ private:
                 }
                 return 0;
             }
+
+            case kMessageRawJpegPreviewNotice:
+                MaybeShowRawJpegPreviewNotice();
+                return 0;
 
             case kMessagePostPaintBrowseHousekeeping:
                 if (!postPaintBrowsePrefetchPending_ ||
@@ -10776,11 +10796,12 @@ private:
 
             case WM_SETCURSOR:
                 if (LOWORD(lParam) == HTCLIENT &&
-                    (workspaceMode_ == WorkspaceMode::Compare || CanSwitchImageFormatBadge())) {
+                    (workspaceMode_ == WorkspaceMode::Compare || CanSwitchImageFormatBadge() || normalViewLockActive_)) {
                     POINT point{};
                     GetCursorPos(&point);
                     ScreenToClient(hwnd_, &point);
                     if (CompareFormatButtonAtPoint(point.x, point.y) >= 0 ||
+                        NormalViewLockPillContainsPoint(point.x, point.y) ||
                         (CurrentImageInfoContainsPoint(point.x, point.y) &&
                          IsPointInsideRect(currentImageFormatBadgeRect_,
                              static_cast<float>(point.x), static_cast<float>(point.y)))) {
@@ -11103,6 +11124,7 @@ private:
                     zoomTarget_ = actualZoom_;
                     zoomAnimating_ = false;
                     zoomEaseInOut_ = false;
+                    CancelCompareSmoothZoom(false);
                     StopSmoothZoomTicker();
                     KillTimer(hwnd_, kViewportInteractionSettleTimerId);
                     return 0;
@@ -11153,7 +11175,7 @@ private:
                 if (restoring) {
                     // The stable-commit timer may have fired while minimized and
                     // intentionally stopped. Re-arm it only after the restored
-                    // viewport/layout is final so the next 200 ms measures the real view.
+                    // viewport/layout is final so stability measures the real view.
                     lastStableViewInteractionTime_ = GetTickCount64();
                     lastStableViewSnapshot_ = CaptureStableFullResolutionViewSnapshot();
                     RestartPendingFullResolutionStableCommit();
@@ -11349,7 +11371,8 @@ private:
                     return 0;
                 }
                 OpenResolvedPath(result->path, result->rawPath, std::move(result->predecodedImage),
-                    std::move(result->orderedInputPaths), result->inputSummary, &result->ticket);
+                    std::move(result->orderedInputPaths), result->inputSummary, &result->ticket,
+                    &result->predecodedIdentity, result->openedRawAsJpeg);
                 return 0;
             }
 
@@ -12459,7 +12482,9 @@ private:
                     !CurrentBrowseContentIsModel();
                 const auto sourcePath = normalBrowseWheel ? CurrentSourcePath() : std::wstring{};
                 const bool retainBrowseWheelAnchor = normalBrowseWheel && !fasticc::IsPdfDocumentPath(sourcePath);
-                const bool jpegWheelZoom = normalBrowseWheel && fasticc::IsJpegFamilyExtension(sourcePath);
+                const bool ordinaryWheelZoom = normalBrowseWheel &&
+                    qiewer::integration::DecideBrowseRoute(sourcePath, false).route ==
+                        qiewer::integration::BrowseRoute::QiewerRaster;
                 const bool ordinaryRasterWheelZoom = retainBrowseWheelAnchor && !sourcePath.empty() &&
                     qiewer::integration::DecideBrowseRoute(sourcePath, false).route ==
                         qiewer::integration::BrowseRoute::QiewerRaster;
@@ -12477,7 +12502,7 @@ private:
                 normalWheelRemainder_ = 0;
                 if (IsCompareVisualMode()) ZoomCompare(static_cast<short>(wheelDelta), point);
                 else StartSmoothZoom(static_cast<short>(wheelDelta), point,
-                    retainBrowseWheelAnchor, jpegWheelZoom,
+                    retainBrowseWheelAnchor, ordinaryWheelZoom,
                     ordinaryRasterWheelZoom
                         ? SmoothZoomIntent::OrdinaryRasterWheel
                         : SmoothZoomIntent::ExistingBehavior);
@@ -12627,6 +12652,7 @@ private:
                 }
                 if (GetTickCount64() <= suppressViewportDoubleClickUntil_) return 0;
                 if (CurrentImageInfoContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) ||
+                    NormalViewLockPillContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) ||
                     ComparePaneInfoContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)) >= 0) return 0;
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (normalThumbnailBrowserState_.visible) {
@@ -12637,7 +12663,7 @@ private:
                         const bool hitSidebarToggle = IsPointInsideRect(chrome.sidebarToggle, static_cast<float>(x), static_cast<float>(y));
                         const bool hitSidebar = ThumbnailSidebarVisibilityProgress() > 0.90f &&
                             IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y));
-                        if (((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                        if ((AnyThumbnailPopupExpanded() &&
                              IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) ||
                             y < static_cast<int>(chrome.topBar.bottom) || hitSidebarToggle || hitSidebar) {
                             HandleNormalThumbnailBrowserClick(x, y);
@@ -12657,7 +12683,7 @@ private:
                         const bool hitSidebarToggle = IsPointInsideRect(chrome.sidebarToggle, static_cast<float>(x), static_cast<float>(y));
                         const bool hitSidebar = ThumbnailSidebarVisibilityProgress() > 0.90f &&
                             IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y));
-                        if (((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                        if ((AnyThumbnailPopupExpanded() &&
                              thumbnailChromeActiveComparePane_ == pane &&
                              IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) ||
                             y < static_cast<int>(chrome.topBar.bottom) || hitSidebarToggle || hitSidebar) {
@@ -12807,7 +12833,7 @@ private:
                 if (IsCompareVisualMode()) {
                     const int pane = ComparePaneAtPoint(x, y);
                     if (pane >= 0) {
-                        ToggleCompareFitAndActual(pane);
+                        ToggleCompareFitAndActual(pane, x, y);
                         InvalidateVisibleComparePanes();
                     }
                 } else {
@@ -12973,7 +12999,7 @@ private:
                     HandleLeftButtonDown(x, y);
                     return 0;
                 }
-                if (HandleComparePaneInfoClick(x, y) || HandleCurrentImageInfoClick(x, y)) {
+                if (HandleComparePaneInfoClick(x, y) || HandleNormalViewLockPillClick(x, y) || HandleCurrentImageInfoClick(x, y)) {
                     imageInfoConsumedLeftDown_ = true;
                     SetFocus(hwnd_);
                     return 0;
@@ -13049,7 +13075,7 @@ private:
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
                     const auto thumbnailChrome = BuildNormalThumbnailBrowserChromeLayout();
-                    if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                    if (AnyThumbnailPopupExpanded() &&
                         IsPointInsideRect(thumbnailChrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
                         if (normalThumbnailBrowserState_.hoverItem) {
                             normalThumbnailBrowserState_.hoverItem.reset();
@@ -13071,7 +13097,7 @@ private:
                     const int browserPane = ComparePaneAtPoint(x, y);
                     if (browserPane >= 0 && ComparePaneShowsThumbnailBrowser(browserPane)) {
                         const auto chrome = BuildCompareThumbnailBrowserChromeLayout(browserPane);
-                        if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                        if (AnyThumbnailPopupExpanded() &&
                             thumbnailChromeActiveComparePane_ == browserPane &&
                             IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
                             const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(browserPane));
@@ -13105,6 +13131,10 @@ private:
                 if (rawJpegFormatButtonHovered_) {
                     rawJpegFormatButtonHovered_ = false;
                     InvalidateCurrentImageInfoArea();
+                }
+                if (normalViewLockPillHovered_) {
+                    normalViewLockPillHovered_ = false;
+                    InvalidateNormalViewLockPillArea();
                 }
                 if (ocrSplitDividerHovered_) {
                     ocrSplitDividerHovered_ = false;
@@ -13297,7 +13327,7 @@ private:
         for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
                 previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_, previewOptimizeButton_, previewMaterialButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
-                compareSyncButton_, compareFollowButton_, compareCandidateStripButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
+                compareSyncButton_, compareFollowButton_, compareCandidateStripButton_, compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
                 compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
                 cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
@@ -13386,18 +13416,20 @@ private:
     void EnsureCompareControls() {
         if (compareExitButton_) return;
         compareExitButton_ = CreateOwnerButton(L"退出", kButtonCompareExit, 50);
-        compareSyncButton_ = CreateOwnerButton(L"同步：开", kButtonCompareSync, 78);
-        compareFollowButton_ = CreateOwnerButton(L"跟随：开", kButtonCompareFollow, 78);
-        compareCandidateStripButton_ = CreateOwnerButton(L"临时区", kButtonCompareCandidateStrip, 66);
+        compareSyncButton_ = CreateOwnerButton(L"同步缩放", kButtonCompareSync, 72);
+        compareFollowButton_ = CreateOwnerButton(L"跟随", kButtonCompareFollow, 52);
+        compareCandidateStripButton_ = CreateOwnerButton(L"", kButtonCompareCandidateStrip, 34);
+        compareLayoutSingleFlipButton_ = CreateOwnerButton(L"", kCompareLayoutSingleFlip, 34);
         compareLayoutTwoVerticalButton_ = CreateOwnerButton(L"", kCompareLayoutTwoVertical, 34);
         compareLayoutTwoHorizontalButton_ = CreateOwnerButton(L"", kCompareLayoutTwoHorizontal, 34);
         compareLayoutThreeColumnsButton_ = CreateOwnerButton(L"", kCompareLayoutThreeColumns, 34);
         compareLayoutFourGridButton_ = CreateOwnerButton(L"", kCompareLayoutFourGrid, 34);
         ApplyToolbarFonts();
         AddToolbarTooltip(compareExitButton_, L"退出对比模式");
-        AddToolbarTooltip(compareSyncButton_, L"同步操作：开启时所有窗格同步缩放和拖动");
+        AddToolbarTooltip(compareSyncButton_, L"同步缩放：开启时所有窗格同步缩放和拖动");
         AddToolbarTooltip(compareFollowButton_, L"跟随切换：开启时切换原图会让其他版本窗格跟随到对应图片组");
         AddToolbarTooltip(compareCandidateStripButton_, L"显示或收起对比临时区（拖拽缩略图到任意分栏可替换）");
+        AddToolbarTooltip(compareLayoutSingleFlipButton_, L"单图叠看：仅在当前对比图片间切换，锁定缩放位置");
         AddToolbarTooltip(compareLayoutTwoVerticalButton_, L"左右平分，原图在左");
         AddToolbarTooltip(compareLayoutTwoHorizontalButton_, L"上下平分，原图在上");
         AddToolbarTooltip(compareLayoutThreeColumnsButton_, L"三图：水平并列，原图在最左");
@@ -13669,9 +13701,10 @@ private:
         AddToolbarTooltip(buttons_[3], rotateRightTooltipText_.c_str());
         AddToolbarTooltip(operationsButton_, operationsTooltipText_.c_str());
         AddToolbarTooltip(compareExitButton_, L"退出对比模式");
-        AddToolbarTooltip(compareSyncButton_, L"同步操作：开启时所有窗格同步缩放和拖动");
+        AddToolbarTooltip(compareSyncButton_, L"同步缩放：开启时所有窗格同步缩放和拖动");
         AddToolbarTooltip(compareFollowButton_, L"跟随切换：开启时切换原图会让其他版本窗格跟随到对应图片组");
         AddToolbarTooltip(compareCandidateStripButton_, L"显示或收起对比临时区（拖拽缩略图到任意分栏可替换）");
+        AddToolbarTooltip(compareLayoutSingleFlipButton_, L"单图叠看：仅在当前对比图片间切换，锁定缩放位置");
         AddToolbarTooltip(compareLayoutTwoVerticalButton_, L"左右平分，原图在左");
         AddToolbarTooltip(compareLayoutTwoHorizontalButton_, L"上下平分，原图在上");
         AddToolbarTooltip(compareLayoutThreeColumnsButton_, L"三图：水平并列，原图在最左");
@@ -14851,6 +14884,7 @@ private:
     struct RunningImagePanelLayout {
         D2D1_RECT_F panel{};
         D2D1_RECT_F cardViewport{};
+        D2D1_RECT_F collage{};
         D2D1_RECT_F closeOthers{};
         D2D1_RECT_F compare{};
         std::vector<D2D1_RECT_F> cards;
@@ -14872,16 +14906,23 @@ private:
         const float gap = UiF(7.0f);
         const float cardContent = cardWidth * static_cast<float>(runningImagePanelWindows_.size()) +
             gap * static_cast<float>(runningImagePanelWindows_.size() - 1u);
+        const float collageW = UiF(76.0f);
+        const float collageH = UiF(32.0f);
+        const float collageGap = UiF(10.0f);
         const float railWidth = UiF(42.0f);
-        const float baseWidth = UiF(10.0f) + cardContent + UiF(8.0f) + railWidth + UiF(4.0f);
+        const float baseWidth = UiF(10.0f) + collageW + collageGap + cardContent + UiF(8.0f) + railWidth + UiF(4.0f);
         const float panelWidth = std::min(available, baseWidth * 1.10f);
         const float left = static_cast<float>(client.left + client.right) * 0.5f - panelWidth * 0.5f;
         const float right = left + panelWidth;
         layout.panel = D2D1::RectF(left, bottom - panelHeight, right, bottom);
+        const float extraMargin = std::max(0.0f, (panelWidth - baseWidth) * 0.5f);
+        const float collageLeft = layout.panel.left + UiF(10.0f) + extraMargin;
+        const float collageTop = layout.panel.top + (panelHeight - collageH) * 0.5f;
+        layout.collage = D2D1::RectF(collageLeft, collageTop, collageLeft + collageW, collageTop + collageH);
         const float railLeft = layout.panel.right - UiF(4.0f) - railWidth;
-        const float contentLeft = layout.panel.left + UiF(10.0f) + baseWidth * 0.05f;
+        const float contentLeft = layout.collage.right + collageGap;
         layout.cardViewport = D2D1::RectF(contentLeft, layout.panel.top + UiF(11.0f),
-            railLeft - UiF(8.0f), layout.panel.bottom - UiF(11.0f));
+            std::max(contentLeft, railLeft - UiF(8.0f)), layout.panel.bottom - UiF(11.0f));
         const float buttonSize = UiF(26.0f);
         const float buttonLeft = railLeft + (railWidth - buttonSize) * 0.5f;
         layout.closeOthers = D2D1::RectF(buttonLeft, layout.panel.top + UiF(16.0f),
@@ -14934,6 +14975,19 @@ private:
         return distinctPaths.size() >= 2u && distinctPaths.size() <= kCompareCandidatePoolMaximumItems;
     }
 
+    bool RunningImagePanelCollageSnapshotEligible(
+        const std::vector<RunningImageWindowSnapshot>& windows) const {
+        if (windows.size() < 2u || !RunningImagePanelEligible()) return false;
+        std::vector<std::wstring> distinctPaths;
+        for (const auto& item : windows) {
+            if (item.path.empty() || !item.identity.valid || !IsCompareRasterPath(item.path)) continue;
+            if (std::none_of(distinctPaths.begin(), distinctPaths.end(),
+                    [&](const std::wstring& path) { return SamePath(path, item.path); }))
+                distinctPaths.push_back(item.path);
+        }
+        return distinctPaths.size() >= 2u;
+    }
+
     bool RunningImagePanelSelfSnapshotMatchesCurrent(
         const std::vector<RunningImageWindowSnapshot>& windows) const {
         if (windows.empty() || !windows.front().self || windows.front().hwnd != hwnd_ ||
@@ -14980,6 +15034,7 @@ private:
         }
         if (inside && IsPointInsideRect(layout.closeOthers, static_cast<float>(x), static_cast<float>(y))) nextAction = 1;
         if (inside && IsPointInsideRect(layout.compare, static_cast<float>(x), static_cast<float>(y))) nextAction = 2;
+        if (inside && IsPointInsideRect(layout.collage, static_cast<float>(x), static_cast<float>(y))) nextAction = 3;
         if (nextHover != runningImagePanelHoverIndex_ || nextAction != runningImagePanelHoverAction_) {
             runningImagePanelHoverIndex_ = nextHover;
             runningImagePanelHoverAction_ = nextAction;
@@ -14989,8 +15044,11 @@ private:
                     SetRunningImagePanelTooltip(runningImagePanelWindows_[*nextHover].path,
                         layout.cards[static_cast<std::size_t>(slot - layout.windowIndices.begin())]);
             } else if (nextAction != 0) {
-                SetRunningImagePanelTooltip(nextAction == 1 ? L"关闭其他图片窗口" : L"对比图片",
-                    nextAction == 1 ? layout.closeOthers : layout.compare);
+                const wchar_t* tip = nextAction == 1 ? L"关闭其他图片窗口"
+                    : (nextAction == 3 ? L"拼合图片" : L"对比图片");
+                const D2D1_RECT_F& tipRect = nextAction == 1 ? layout.closeOthers
+                    : (nextAction == 3 ? layout.collage : layout.compare);
+                SetRunningImagePanelTooltip(tip, tipRect);
             } else {
         ClearThumbnailFilenameTooltip();
             }
@@ -15026,6 +15084,41 @@ private:
         SafeRelease(shadow);
         SafeRelease(fill);
         SafeRelease(border);
+    }
+
+    void DrawDockCollageButton(const D2D1_RECT_F& rect, bool enabled, bool hovered, bool pressed) {
+        if (!renderTarget_ || rect.right <= rect.left || rect.bottom <= rect.top) return;
+        ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(
+            !enabled
+                ? D2D1::ColorF(0.93f, 0.92f, 0.90f, 0.72f)
+                : (pressed
+                    ? D2D1::ColorF(0.68f, 0.43f, 0.19f, 0.98f)
+                    : (hovered
+                        ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f)
+                        : D2D1::ColorF(0.95f, 0.92f, 0.88f, 0.98f))));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(
+            enabled ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f)
+                    : D2D1::ColorF(0.84f, 0.82f, 0.79f, 0.70f));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(
+            !enabled
+                ? D2D1::ColorF(0.55f, 0.55f, 0.56f, 0.75f)
+                : ((pressed || hovered)
+                    ? D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.98f)
+                    : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.96f)));
+        const auto rounded = D2D1::RoundedRect(rect, UiF(7.0f), UiF(7.0f));
+        if (bg) renderTarget_->FillRoundedRectangle(rounded, bg);
+        if (border) renderTarget_->DrawRoundedRectangle(rounded, border, UiF(1.1f));
+        if (text && imageInfoTextFormat_) {
+            const std::wstring label = L"拼合图片";
+            imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
+                imageInfoTextFormat_, rect, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        SafeRelease(text);
+        SafeRelease(border);
+        SafeRelease(bg);
     }
 
     void DrawRunningImagePanelButton(const D2D1_RECT_F& rect, bool enabled, bool closeOthers) {
@@ -15140,6 +15233,9 @@ private:
             separator, UiF(1.0f));
         SafeRelease(separator);
         const bool compareEnabled = RunningImagePanelCompareSnapshotEligible(runningImagePanelWindows_);
+        const bool collageEnabled = RunningImagePanelCollageSnapshotEligible(runningImagePanelWindows_);
+        DrawDockCollageButton(layout.collage, collageEnabled && !runningImagePanelActionBusy_,
+            collageEnabled && !runningImagePanelActionBusy_ && runningImagePanelHoverAction_ == 3, false);
         DrawRunningImagePanelButton(layout.closeOthers, !runningImagePanelActionBusy_, true);
         DrawRunningImagePanelButton(layout.compare, compareEnabled && !runningImagePanelActionBusy_, false);
     }
@@ -15155,6 +15251,9 @@ private:
     bool HandleRunningImagePanelLeftButtonDown(int x, int y) {
         if (!RunningImagePanelContainsPoint(x, y)) return false;
         const auto layout = BuildRunningImagePanelLayout();
+        if (IsPointInsideRect(layout.collage, static_cast<float>(x), static_cast<float>(y))) {
+            StartRunningImagePanelAction(RunningImagePanelRequestKind::Collage); return true;
+        }
         if (IsPointInsideRect(layout.closeOthers, static_cast<float>(x), static_cast<float>(y))) {
             StartRunningImagePanelAction(RunningImagePanelRequestKind::CloseOthers); return true;
         }
@@ -15482,6 +15581,56 @@ private:
             ScheduleRunningImagePanelRefresh();
             return;
         }
+        if (result->kind == RunningImagePanelRequestKind::Collage) {
+            if (!RunningImagePanelCollageSnapshotEligible(result->windows)) {
+                ShowToast(L"拼合要求至少 2 张不同的 2D 图片");
+                ScheduleRunningImagePanelRefresh();
+                return;
+            }
+            std::vector<std::size_t> order(result->windows.size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                const auto& left = result->windows[a];
+                const auto& right = result->windows[b];
+                if (left.pid != right.pid) return left.pid < right.pid;
+                return reinterpret_cast<UINT_PTR>(left.hwnd) < reinterpret_cast<UINT_PTR>(right.hwnd);
+            });
+            std::vector<fasticc::CollageSourceItem> items;
+            std::unordered_map<std::uint64_t, std::shared_ptr<DecodedImage>> previews;
+            std::unordered_set<LogicalPathKey> seen;
+            for (std::size_t idx : order) {
+                const auto& win = result->windows[idx];
+                if (win.path.empty() || !win.identity.valid || !IsCompareRasterPath(win.path)) continue;
+                if (!seen.insert(LogicalCacheKey(win.path)).second) continue;
+                fasticc::CollageSourceItem item;
+                item.id = collageSession_.AllocateItemId();
+                item.path = win.path;
+                try { item.displayName = std::filesystem::path(win.path).filename().wstring(); } catch (...) {}
+                if (item.displayName.empty()) item.displayName = win.path;
+                if (win.self && currentImage_ && currentImage_->width > 0u && currentImage_->height > 0u) {
+                    item.width = currentImage_->sourceWidth > 0u ? currentImage_->sourceWidth : currentImage_->width;
+                    item.height = currentImage_->sourceHeight > 0u ? currentImage_->sourceHeight : currentImage_->height;
+                    item.dimensionsReady = true;
+                    previews[item.id] = currentImage_;
+                }
+                items.push_back(std::move(item));
+            }
+            if (items.size() < 2u) {
+                ShowToast(L"拼合要求至少 2 张不同的 2D 图片");
+                ScheduleRunningImagePanelRefresh();
+                return;
+            }
+            CloseModeGuidancePopup();
+            CancelEditWorkspacePreparation();
+            if (normalThumbnailBrowserState_.visible) {
+                normalThumbnailBrowserState_.visible = false;
+                normalThumbnailBrowserState_.closing = false;
+                CloseThumbnailPopupPanels(false);
+                HideThumbnailSearchEdit();
+            }
+            EnterCollageModeWithItems(std::move(items), std::move(previews));
+            return;
+        }
         // Closing a clean Normal image window does not require Compare transfer
         // eligibility. WM_CLOSE still follows the ordinary save/close protection.
         const bool othersSafe = std::all_of(result->windows.begin() + 1, result->windows.end(),
@@ -15757,9 +15906,41 @@ private:
         }
     }
 
+    void InvalidateNormalViewLockPillArea() {
+        if (!hwnd_) return;
+        RECT client{};
+        GetClientRect(hwnd_, &client);
+        LONG rightBound = client.right;
+        LONG bottomBound = client.bottom;
+        LONG leftBound = client.left;
+        LONG topBound = client.top;
+        if (FullEditorVisible()) {
+            const auto safe = CurrentEditorShellLayout().safeCanvas;
+            if (safe.right > safe.left && safe.bottom > safe.top) {
+                leftBound = static_cast<LONG>(std::floor(safe.left));
+                topBound = static_cast<LONG>(std::floor(safe.top));
+                rightBound = static_cast<LONG>(std::ceil(safe.right));
+                bottomBound = static_cast<LONG>(std::ceil(safe.bottom));
+            }
+        }
+        RECT dirty{
+            leftBound,
+            std::max<LONG>(topBound, bottomBound - Ui(120)),
+            std::min<LONG>(rightBound, leftBound + Ui(220)),
+            bottomBound};
+        if (!IsRectEmpty(&dirty)) {
+            if (usingFlipModelPipeline_) {
+                RedrawWindow(hwnd_, &dirty, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN);
+            } else {
+                InvalidateRect(hwnd_, &dirty, FALSE);
+            }
+        }
+    }
+
     void InvalidateImagePresentation() {
         InvalidateImageViewport();
         InvalidateCurrentImageInfoArea();
+        InvalidateNormalViewLockPillArea();
     }
 
     void CaptureNormalWindowPlacement(bool persistNow) {
@@ -15910,6 +16091,11 @@ private:
         return false;
     }
 
+    bool EdgeCompareExternalFeedbackCanAnimate() const noexcept {
+        return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_) &&
+            (edgeCompareDragTracking_ || edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_);
+    }
+
     bool HasCenteredProcessingStatus() const {
         if (ocrBusy_ || chromaBusy_) return true;
         // Compare panes already show their own precise "正在加载 …" HUD in the
@@ -15994,7 +16180,9 @@ private:
             NavigationFeedbackNeedsTicks() ||
             pdfSelectionTransitionActive_ ||
             PdfScrollIndicatorNeedsTicks() ||
-            CompareThumbnailBrowserTransitionAnimating() || NormalThumbnailBrowserTransitionAnimating() ||
+            normalThumbnailBrowserState_.transitionStartedAt != 0u ||
+            std::any_of(compareThumbnailBrowserStates_.begin(), compareThumbnailBrowserStates_.end(),
+                [](const ThumbnailBrowserState& state) { return state.transitionStartedAt != 0u; }) ||
             rotationVisualActive_ || flipVisualActive_ || normalRectVisualActive_ ||
             deleteVisualState_ == DeleteVisualState::AcceptedPulse || deleteVisualState_ == DeleteVisualState::ExitAnimating ||
             overscrollState_ == OverscrollState::Arming || overscrollState_ == OverscrollState::Rearming ||
@@ -16062,7 +16250,8 @@ private:
     void StopUiFeedbackTickerIfIdle() {
         if (!hwnd_) return;
         if (!shuttingDown_.load(std::memory_order_acquire) &&
-            UiFeedbackNeedsTicks() && (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_)) {
+            UiFeedbackNeedsTicks() &&
+            (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_ || EdgeCompareExternalFeedbackCanAnimate())) {
             return;
         }
         uiFeedbackTicker_.Stop();
@@ -16081,7 +16270,8 @@ void EnsureUiFeedbackTickerRunning() {
             return;
         }
         FinalizeExpiredNavigationFeedback();
-        if (!UiFeedbackNeedsTicks() || (!WindowCanAnimateUiFeedback() && !editWorkspaceExitVisualActive_)) {
+        if (!UiFeedbackNeedsTicks() ||
+            (!WindowCanAnimateUiFeedback() && !editWorkspaceExitVisualActive_ && !EdgeCompareExternalFeedbackCanAnimate())) {
             StopUiFeedbackTickerIfIdle();
             return;
         }
@@ -16107,7 +16297,8 @@ void EnsureUiFeedbackTickerRunning() {
 void RefreshUiFeedbackTicker() {
         if (!hwnd_) return;
         if (!shuttingDown_.load(std::memory_order_acquire) &&
-            UiFeedbackNeedsTicks() && (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_)) {
+            UiFeedbackNeedsTicks() &&
+            (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_ || EdgeCompareExternalFeedbackCanAnimate())) {
             EnsureUiFeedbackTickerRunning();
         } else {
             StopUiFeedbackTickerIfIdle();
@@ -17093,7 +17284,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (normalThumbnailBrowserState_.visible && normalThumbnailBrowserState_.closing &&
             normalThumbnailBrowserState_.transitionStartedAt == 0u) {
-            FinalizeNormalThumbnailBrowserCloseIfReady(false);
+            FinalizeNormalThumbnailBrowserCloseIfReady();
         }
         for (std::size_t roleIndex = 0u; roleIndex < compareThumbnailBrowserStates_.size(); ++roleIndex) {
             const ULONGLONG started = compareThumbnailBrowserStates_[roleIndex].transitionStartedAt;
@@ -17173,7 +17364,7 @@ void RefreshUiFeedbackTicker() {
             pdfScrollIndicatorLastActivityAt_ = 0u;
             InvalidatePdfScrollIndicator();
         }
-        if (!WindowCanAnimateUiFeedback()) {
+        if (!WindowCanAnimateUiFeedback() && !EdgeCompareExternalFeedbackCanAnimate()) {
             RefreshUiFeedbackTicker();
             return;
         }
@@ -17186,9 +17377,11 @@ void RefreshUiFeedbackTicker() {
         // that ACK, ambient ticks must leave native input room to run. Forcing
         // every ribbon tick can saturate the pump with vsynced paints, while
         // yielding to every queued key can indefinitely starve target paints.
-        if ((navigationHeldKey_ != 0 || navigationState_.fast) &&
-            (navigationVisualAckPending_ ||
-             (navigationTargetVisualAckPending_ && CurrentRasterMatchesNavigationTarget())) &&
+        if ((((navigationHeldKey_ != 0 || navigationState_.fast) &&
+              (navigationVisualAckPending_ ||
+               (navigationTargetVisualAckPending_ && CurrentRasterMatchesNavigationTarget()))) ||
+             (EdgeCompareExternalFeedbackCanAnimate() &&
+              (edgeComparePreviewAnimating_ || edgeCompareCommitFadeActive_))) &&
             GetUpdateRect(hwnd_, nullptr, FALSE)) {
             UpdateWindow(hwnd_);
         }
@@ -20147,7 +20340,7 @@ void RefreshUiFeedbackTicker() {
         const std::size_t target = ThumbnailCacheTarget();
         const std::size_t totalBudget = MaximumCacheBytes();
         const std::size_t byteLimit = std::clamp<std::size_t>(
-            totalBudget / 25u, 4u * 1024u * 1024u, 40u * 1024u * 1024u);
+            totalBudget / 8u, 16u * 1024u * 1024u, 128u * 1024u * 1024u);
         std::size_t bytes = 0u;
         for (const auto& item : thumbnailImageCache_) bytes += DecodedImageByteSize(item.second.image);
         while (thumbnailImageCache_.size() > target || bytes > byteLimit) {
@@ -20194,7 +20387,7 @@ void RefreshUiFeedbackTicker() {
         const std::size_t target = ThumbnailCacheTarget();
         const std::size_t totalBudget = MaximumCacheBytes();
         const std::size_t byteLimit = std::clamp<std::size_t>(
-            totalBudget / 25u, 4u * 1024u * 1024u, 40u * 1024u * 1024u);
+            totalBudget / 8u, 16u * 1024u * 1024u, 128u * 1024u * 1024u);
         const auto bitmapBytes = [](ID2D1Bitmap* bitmap) -> std::size_t {
             return DirectBitmapBytes(bitmap);
         };
@@ -20238,7 +20431,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     std::wstring RawViewportJpegCompanionPath(const std::wstring& rawPath) const {
-        if (settings_.rawJpegGroupBrowse && workspaceMode_ == WorkspaceMode::Normal) return {};
+        if (workspaceMode_ == WorkspaceMode::Normal &&
+            (settings_.rawJpegGroupBrowse || !settings_.openPreferredRawJpegMember)) return {};
         if (!IsRawExtension(rawPath)) return {};
         const std::filesystem::path value(rawPath);
         const auto stem = LogicalCacheKey((value.parent_path() / value.stem()).wstring());
@@ -20315,6 +20509,10 @@ void RefreshUiFeedbackTicker() {
         const bool thumbAlreadyBadged = thumbnail.alreadyBadged;
         if (!thumb || thumb->width == 0u || thumb->height == 0u) return nullptr;
         if (windowMinimized_ || imageCache_.IsViewportPrefetchPaused() || zoomAnimating_ || panning_) {
+            if (!windowMinimized_) {
+                thumbnailGpuPromotionRetryNeeded_ = true;
+                RefreshUiFeedbackTicker();
+            }
             return nullptr;
         }
 
@@ -20322,7 +20520,7 @@ void RefreshUiFeedbackTicker() {
         // from WM_PAINT. Cap uploads per paint so opening/scrolling a strip cannot
         // queue a dozen texture uploads into one visible frame. Remaining items are
         // promoted over subsequent paints.
-        constexpr std::size_t kThumbnailGpuUploadsPerPaint = 2u;
+        constexpr std::size_t kThumbnailGpuUploadsPerPaint = 8u;
         if (thumbnailBitmapUploadPaintActive_ &&
             thumbnailBitmapCreatesThisPaint_ >= kThumbnailGpuUploadsPerPaint) {
             RequestThumbnailGpuPromotionContinuation();
@@ -20510,6 +20708,8 @@ void RefreshUiFeedbackTicker() {
             RefreshCompareInspectionStateAfterMutation();
             if (ViewportThumbnailBrowserActive()) EnsureThumbnailSearchEdit();
             LayoutThumbnailSearchEdit();
+            const int rolePane = ComparePaneForRole(role);
+            if (rolePane >= 0) InvalidateSiblingCompareThumbnailBrowsers(rolePane);
         }
     }
 
@@ -21063,7 +21263,7 @@ void RefreshUiFeedbackTicker() {
                 previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_,
                 operationsButton_, autoOptimizeButton_,
                 compareExitButton_, compareSyncButton_, compareFollowButton_, compareCandidateStripButton_,
-                compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
+                compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
                 compareLayoutFourGridButton_,
                 compressionSaveButton_, compressionCopyButton_, compressionCancelButton_, customCropConfirmButton_, customCropCancelButton_,
                 cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_, cropPixelHeightEdit_,
@@ -21604,26 +21804,22 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (compareWorkspace) {
-            for (HWND control : {compareExitButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
-                    compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_, compareSyncButton_, compareFollowButton_,
-                    thumbnailListButton_, compareCandidateStripButton_}) show(control, true);
-            SetControlTextIfChanged(compareSyncButton_, compareSession_.SyncOperations() ? L"同步：开" : L"同步：关");
-            SetControlTextIfChanged(compareFollowButton_, compareSession_.FollowNavigation() ? L"跟随：开" : L"跟随：关");
-            const std::size_t candidateCount = compareSession_.VisibleCandidates().size();
-            const std::wstring stripLabel = candidateCount > 0u
-                ? (L"临时区·" + std::to_wstring(candidateCount)) : std::wstring(L"临时区");
-            SetControlTextIfChanged(compareCandidateStripButton_, stripLabel);
+            for (HWND control : {compareExitButton_, compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_,
+                    compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_,
+                    compareSyncButton_, compareFollowButton_, thumbnailListButton_, compareCandidateStripButton_}) show(control, true);
+            SetControlTextIfChanged(compareSyncButton_, L"同步缩放");
+            SetControlTextIfChanged(compareFollowButton_, L"跟随");
+            SetControlTextIfChanged(compareCandidateStripButton_, L"");
             const int layoutWidth = buttonSize;
             const int exitWidth = Ui(50);
-            const int syncWidth = (std::max)({Ui(78), MeasureControlButtonTextWidth(L"同步：开") + Ui(16),
-                MeasureControlButtonTextWidth(L"跟随：开") + Ui(16)});
-            const int followWidth = syncWidth;
-            const int stripWidth = std::max(Ui(66), MeasureControlButtonTextWidth(stripLabel) + Ui(14));
-            const int rowWidth = exitWidth + layoutWidth * 5 + syncWidth + followWidth + stripWidth + gap * 8;
+            const int syncWidth = std::max(Ui(68), MeasureControlButtonTextWidth(L"同步缩放") + Ui(16));
+            const int followWidth = std::max(Ui(46), MeasureControlButtonTextWidth(L"跟随") + Ui(16));
+            const int stripWidth = buttonSize;
+            const int rowWidth = exitWidth + layoutWidth * 6 + syncWidth + followWidth + stripWidth + gap * 9;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(compareExitButton_, x, rowY, exitWidth, buttonSize); x += exitWidth + gap;
-            for (HWND control : {compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
-                    compareLayoutFourGridButton_}) {
+            for (HWND control : {compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
+                    compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_}) {
                 place(control, x, rowY, layoutWidth, buttonSize); x += layoutWidth + gap;
             }
             place(compareSyncButton_, x, rowY, syncWidth, buttonSize); x += syncWidth + gap;
@@ -22209,12 +22405,13 @@ void RefreshUiFeedbackTicker() {
 
             case fasticc::ToolbarLayoutMode::Compare:
                 add(kButtonCompareExit);
-                add(kButtonCompareSync, true, compareSession_.SyncOperations());
-                add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
+                add(kCompareLayoutSingleFlip, !autoCompareTransferActive_);
                 add(kCompareLayoutTwoVertical, !autoCompareTransferActive_);
                 add(kCompareLayoutTwoHorizontal, !autoCompareTransferActive_);
                 add(kCompareLayoutThreeColumns, !autoCompareTransferActive_);
                 add(kCompareLayoutFourGrid, !autoCompareTransferActive_);
+                add(kButtonCompareSync, true, compareSession_.SyncOperations());
+                add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
                 add(kButtonCompareCandidateStrip, !autoCompareTransferActive_,
                     compareCandidateStripOpen_ && !compareCandidateStripCollapsed_);
                 break;
@@ -23546,6 +23743,19 @@ void RefreshUiFeedbackTicker() {
                     thumbnailCustomFilterExpression_ = std::move(value);
                 }
                 return true;
+            case kThumbnailFilterDateStartEdit:
+            case kThumbnailFilterDateEndEdit:
+            case kThumbnailFilterSizeMinEdit:
+            case kThumbnailFilterSizeMaxEdit:
+            case kThumbnailFilterMinWidthEdit:
+            case kThumbnailFilterMinHeightEdit:
+                if (notification == EN_CHANGE && !thumbnailFilterSyncingControls_ && normalThumbnailFilterExpanded_) {
+                    ParseThumbnailFilterDraftFieldsFromControls(id);
+                    InvalidateImageViewport();
+                }
+                return true;
+            case kThumbnailFilterExcludeEdit:
+                return true;
             case kThumbnailSearchEdit:
                 if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
                     const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
@@ -23797,10 +24007,26 @@ void RefreshUiFeedbackTicker() {
                     InvalidateRect(compareFollowButton_, nullptr, FALSE);
                 }
                 return true;
-            case kCompareLayoutTwoVertical: SetCompareLayout(CompareLayout::TwoVertical); return true;
-            case kCompareLayoutTwoHorizontal: SetCompareLayout(CompareLayout::TwoHorizontal); return true;
-            case kCompareLayoutThreeColumns: SetCompareLayout(CompareLayout::ThreeColumns); return true;
-            case kCompareLayoutFourGrid: SetCompareLayout(CompareLayout::FourGrid); return true;
+            case kCompareLayoutSingleFlip:
+                SetCompareLayout(CompareLayout::SingleFlip);
+                if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+                return true;
+            case kCompareLayoutTwoVertical:
+                SetCompareLayout(CompareLayout::TwoVertical);
+                if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+                return true;
+            case kCompareLayoutTwoHorizontal:
+                SetCompareLayout(CompareLayout::TwoHorizontal);
+                if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+                return true;
+            case kCompareLayoutThreeColumns:
+                SetCompareLayout(CompareLayout::ThreeColumns);
+                if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+                return true;
+            case kCompareLayoutFourGrid:
+                SetCompareLayout(CompareLayout::FourGrid);
+                if (hwnd_ && GetFocus() != hwnd_) SetFocus(hwnd_);
+                return true;
             case kButtonCompareCandidateStrip:
                 ToggleCompareCandidateStrip();
                 return true;
@@ -23809,13 +24035,16 @@ void RefreshUiFeedbackTicker() {
                 pendingCompareContextTarget_ = {};
                 compareContextPane_ = -1;
                 contextMenuTargetRole_.reset();
-                if (workspaceMode_ == WorkspaceMode::Compare) {
+                if (workspaceMode_ == WorkspaceMode::Compare &&
+                    compareSession_.Layout() != CompareLayout::SingleFlip) {
                     compareCurtainActive_ = true;
                     compareCurtainVertical_ = (id == kCompareCurtainVertical);
                     compareCurtainPosition_ = 0.5f;
                     compareSession_.SetPanning(false);
                     ScheduleNextCompareNativeWarmup();
                     InvalidateImagePresentation();
+                } else if (workspaceMode_ == WorkspaceMode::Compare) {
+                    ShowToast(L"单图叠看模式下请切换分栏后使用幕帘");
                 }
                 return true;
             case kCompareCurtainExit:
@@ -24691,6 +24920,9 @@ void RefreshUiFeedbackTicker() {
             case kContextFitToWindow:
                 SetFitMode();
                 return true;
+            case kContextToggleViewLock:
+                ToggleNormalViewLock();
+                return true;
             case kContextFlipHorizontal:
                 FlipCurrent(true);
                 return true;
@@ -24763,7 +24995,7 @@ void RefreshUiFeedbackTicker() {
             id != kEditCollageRows && id != kEditCollageCols &&
             id != kEditCollageOutputWidth && id != kEditCollageOutputHeight &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo && id != kPdfEditPage &&
-            id != kThumbnailSearchEdit && id != kThumbnailCustomFilterEdit) {
+            id != kThumbnailSearchEdit && id != kThumbnailCustomFilterEdit && !IsThumbnailFilterEditId(id)) {
             SetFocus(hwnd_);
         }
     }
@@ -25507,7 +25739,7 @@ void RefreshUiFeedbackTicker() {
         if (TemporaryGroupPanelContainsPoint(point.x, point.y)) return EdgeCompareDropZone::None;
         const float width = static_cast<float>(std::max<LONG>(1, viewport.right - viewport.left));
         const float height = static_cast<float>(std::max<LONG>(1, viewport.bottom - viewport.top));
-        const float bandX = std::clamp(width * 0.10f, UiF(72.0f), UiF(150.0f));
+        const float bandX = std::min(width * 0.45f, std::max(width * 0.20f, UiF(72.0f)));
         const float bandY = std::clamp(height * 0.105f, UiF(62.0f), UiF(122.0f));
         const float left = static_cast<float>(point.x - viewport.left);
         const float right = static_cast<float>(viewport.right - point.x);
@@ -25630,7 +25862,34 @@ void RefreshUiFeedbackTicker() {
         edgeCompareCommitFadeStartedAt_ = 0u;
         edgeComparePreviewFrom_ = D2D1::RectF();
         edgeComparePreviewTo_ = D2D1::RectF();
+        edgeReplaceDropPreviewActive_ = false;
         RefreshUiFeedbackTicker();
+    }
+
+    void SetEdgeReplaceDropPreview(bool active) {
+        if ((!currentImage_ || !bitmap_) && !CurrentStaticPreview2D()) active = false;
+        if (normalThumbnailBrowserState_.visible) active = false;
+        if (active == edgeReplaceDropPreviewActive_) return;
+        edgeReplaceDropPreviewActive_ = active;
+        InvalidateImageViewportOnly();
+    }
+
+    D2D1_RECT_F EdgeCompareReplaceOverlayRect() const {
+        if (normalThumbnailBrowserState_.visible) return D2D1::RectF();
+        if ((!currentImage_ || !bitmap_) && !CurrentStaticPreview2D()) return D2D1::RectF();
+        const D2D1_RECT_F imageRect = EdgeComparePreviewDestination();
+        const RECT clip = ocrOverlay_.UsesSplitWorkspace()
+            ? OcrWorkspaceImageViewportRect()
+            : ImageCanvasRect();
+        const D2D1_RECT_F clipped = D2D1::RectF(
+            std::max(imageRect.left, static_cast<float>(clip.left)),
+            std::max(imageRect.top, static_cast<float>(clip.top)),
+            std::min(imageRect.right, static_cast<float>(clip.right)),
+            std::min(imageRect.bottom, static_cast<float>(clip.bottom)));
+        if (clipped.right <= clipped.left || clipped.bottom <= clipped.top) {
+            return D2D1::RectF();
+        }
+        return clipped;
     }
 
     void SetEdgeComparePreviewZone(EdgeCompareDropZone zone) {
@@ -25644,6 +25903,15 @@ void RefreshUiFeedbackTicker() {
         edgeComparePreviewFrom_ = current;
         edgeComparePreviewTo_ = zone == EdgeCompareDropZone::None
             ? EdgeCompareBrowseDestination() : EdgeCompareOriginalTargetRect(zone);
+        if (!settings_.uiAnimations) {
+            edgeComparePreviewAnimating_ = false;
+            edgeComparePreviewStartedAt_ = 0u;
+            edgeComparePreviewFrom_ = edgeComparePreviewTo_;
+            if (zone == EdgeCompareDropZone::None) edgeComparePreviewLastZone_ = EdgeCompareDropZone::None;
+            RefreshUiFeedbackTicker();
+            InvalidateImageViewportOnly();
+            return;
+        }
         edgeComparePreviewStartedAt_ = UiMotionNowMs();
         edgeComparePreviewAnimating_ = true;
         StartEdgeCompareTicker();
@@ -25679,94 +25947,165 @@ void RefreshUiFeedbackTicker() {
 
     void DrawEdgeCompareDropPreview(ID2D1RenderTarget* paintTarget) {
         if (!paintTarget || workspaceMode_ != WorkspaceMode::Normal ||
-            (!edgeCompareDragTracking_ && !edgeCompareGestureTracking_)) return;
+            (!edgeCompareDragTracking_ && !edgeCompareGestureTracking_ && !edgeComparePreviewAnimating_)) return;
         const EdgeCompareDropZone visualZone = edgeComparePreviewZone_ != EdgeCompareDropZone::None
             ? edgeComparePreviewZone_ : edgeComparePreviewLastZone_;
-        if (visualZone == EdgeCompareDropZone::None) return;
-        if (edgeComparePreviewZone_ == EdgeCompareDropZone::None && !edgeComparePreviewAnimating_) return;
+        if (visualZone != EdgeCompareDropZone::None &&
+            (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_)) {
+            const D2D1_RECT_F target = EdgeCompareSideRect(visualZone, true);
+            const float progress = EdgeComparePreviewProgress();
+            const float reveal = edgeComparePreviewZone_ == EdgeCompareDropZone::None
+                ? (1.0f - progress) : progress;
+            if (reveal > 0.001f) {
+                D2D1_RECT_F collapsed = target;
+                const float edge = UiF(2.0f);
+                switch (visualZone) {
+                    case EdgeCompareDropZone::Left:
+                        collapsed.right = std::min(target.right, target.left + edge);
+                        break;
+                    case EdgeCompareDropZone::Right:
+                        collapsed.left = std::max(target.left, target.right - edge);
+                        break;
+                    case EdgeCompareDropZone::Top:
+                        collapsed.bottom = std::min(target.bottom, target.top + edge);
+                        break;
+                    case EdgeCompareDropZone::Bottom:
+                        collapsed.top = std::max(target.top, target.bottom - edge);
+                        break;
+                    default:
+                        break;
+                }
+                const D2D1_RECT_F preview = LerpRect(collapsed, target, EaseOutCubic(reveal));
+                // Shared cached brushes are mutable Direct2D state objects. Use one
+                // accent brush sequentially and restore its baseline opacity after every
+                // draw so fill/stroke users can never alias different opacity states.
+                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget,
+                    D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
+                if (accent) {
+                    accent->SetOpacity(std::clamp(0.10f * reveal, 0.0f, 1.0f));
+                    paintTarget->FillRectangle(preview, accent);
 
-        const D2D1_RECT_F target = EdgeCompareSideRect(visualZone, true);
-        const float progress = EdgeComparePreviewProgress();
-        const float reveal = edgeComparePreviewZone_ == EdgeCompareDropZone::None
-            ? (1.0f - progress) : progress;
-        if (reveal <= 0.001f) return;
+                    accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
+                    const float stroke = UiF(2.0f);
+                    switch (visualZone) {
+                        case EdgeCompareDropZone::Left:
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.right - stroke, preview.top, preview.right, preview.bottom), accent);
+                            break;
+                        case EdgeCompareDropZone::Right:
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.top, preview.left + stroke, preview.bottom), accent);
+                            break;
+                        case EdgeCompareDropZone::Top:
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.bottom - stroke, preview.right, preview.bottom), accent);
+                            break;
+                        case EdgeCompareDropZone::Bottom:
+                            paintTarget->FillRectangle(
+                                D2D1::RectF(preview.left, preview.top, preview.right, preview.top + stroke), accent);
+                            break;
+                        default:
+                            break;
+                    }
+                    accent->SetOpacity(1.0f);
+                }
 
-        D2D1_RECT_F collapsed = target;
-        const float edge = UiF(2.0f);
-        switch (visualZone) {
-            case EdgeCompareDropZone::Left:
-                collapsed.right = std::min(target.right, target.left + edge);
-                break;
-            case EdgeCompareDropZone::Right:
-                collapsed.left = std::max(target.left, target.right - edge);
-                break;
-            case EdgeCompareDropZone::Top:
-                collapsed.bottom = std::min(target.bottom, target.top + edge);
-                break;
-            case EdgeCompareDropZone::Bottom:
-                collapsed.top = std::max(target.top, target.bottom - edge);
-                break;
-            default:
-                break;
-        }
-        const D2D1_RECT_F preview = LerpRect(collapsed, target, EaseOutCubic(reveal));
-        // Shared cached brushes are mutable Direct2D state objects. Use one
-        // accent brush sequentially and restore its baseline opacity after every
-        // draw so fill/stroke users can never alias different opacity states.
-        ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget,
-            D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
-        if (accent) {
-            accent->SetOpacity(std::clamp(0.10f * reveal, 0.0f, 1.0f));
-            paintTarget->FillRectangle(preview, accent);
-
-            accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
-            const float stroke = UiF(2.0f);
-            switch (visualZone) {
-                case EdgeCompareDropZone::Left:
-                    paintTarget->FillRectangle(
-                        D2D1::RectF(preview.right - stroke, preview.top, preview.right, preview.bottom), accent);
-                    break;
-                case EdgeCompareDropZone::Right:
-                    paintTarget->FillRectangle(
-                        D2D1::RectF(preview.left, preview.top, preview.left + stroke, preview.bottom), accent);
-                    break;
-                case EdgeCompareDropZone::Top:
-                    paintTarget->FillRectangle(
-                        D2D1::RectF(preview.left, preview.bottom - stroke, preview.right, preview.bottom), accent);
-                    break;
-                case EdgeCompareDropZone::Bottom:
-                    paintTarget->FillRectangle(
-                        D2D1::RectF(preview.left, preview.top, preview.right, preview.top + stroke), accent);
-                    break;
-                default:
-                    break;
+                if (edgeComparePreviewZone_ != EdgeCompareDropZone::None && reveal > 0.58f &&
+                    timelineTextFormat_ && accent) {
+                    std::wstring hint = L"松开进入对比";
+                    if (edgeCompareGestureTracking_) {
+                        hint = RightCompareGestureCommitReady(temporaryGroupPointer_.x, temporaryGroupPointer_.y)
+                            ? L"松开进入对比" : L"继续右拖";
+                    } else {
+                        switch (visualZone) {
+                            case EdgeCompareDropZone::Left: hint = L"松开左侧对比"; break;
+                            case EdgeCompareDropZone::Right: hint = L"松开右侧对比"; break;
+                            case EdgeCompareDropZone::Top: hint = L"松开上方对比"; break;
+                            case EdgeCompareDropZone::Bottom: hint = L"松开下方对比"; break;
+                            default: break;
+                        }
+                    }
+                    const float cx = (target.left + target.right) * 0.5f;
+                    const float cy = (target.top + target.bottom) * 0.5f;
+                    const D2D1_RECT_F box = D2D1::RectF(
+                        cx - UiF(72.0f), cy - UiF(17.0f), cx + UiF(72.0f), cy + UiF(17.0f));
+                    ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
+                        D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.70f * reveal);
+                    if (bg) paintTarget->FillRoundedRectangle(
+                        D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
+                    timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
+                    paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
+                        timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    accent->SetOpacity(1.0f);
+                    SafeRelease(bg);
+                }
+                if (accent) accent->SetOpacity(1.0f);
+                SafeRelease(accent);
             }
-            accent->SetOpacity(1.0f);
         }
 
-        if (edgeComparePreviewZone_ != EdgeCompareDropZone::None && reveal > 0.58f &&
-            timelineTextFormat_ && accent) {
-            const std::wstring hint = edgeCompareGestureTracking_ &&
-                !RightCompareGestureCommitReady(temporaryGroupPointer_.x, temporaryGroupPointer_.y)
-                ? L"继续右拖" : L"松开进入对比";
-            const float cx = (target.left + target.right) * 0.5f;
-            const float cy = (target.top + target.bottom) * 0.5f;
-            const D2D1_RECT_F box = D2D1::RectF(
-                cx - UiF(72.0f), cy - UiF(17.0f), cx + UiF(72.0f), cy + UiF(17.0f));
-            ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
-                D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.70f * reveal);
-            if (bg) paintTarget->FillRoundedRectangle(
-                D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            accent->SetOpacity(std::clamp(0.90f * reveal, 0.0f, 1.0f));
-            paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            accent->SetOpacity(1.0f);
-            SafeRelease(bg);
+        if (edgeCompareDragTracking_ && !edgeCompareGestureTracking_ &&
+            edgeReplaceDropPreviewActive_ && edgeComparePreviewZone_ == EdgeCompareDropZone::None) {
+            const D2D1_RECT_F imageRect = EdgeCompareReplaceOverlayRect();
+            const float replaceReveal = edgeComparePreviewAnimating_
+                ? EaseOutCubic(EdgeComparePreviewProgress()) : 1.0f;
+            if (imageRect.right > imageRect.left && imageRect.bottom > imageRect.top &&
+                replaceReveal > 0.001f) {
+                ID2D1SolidColorBrush* accent = GestureVisualBrush(paintTarget,
+                    D2D1::ColorF(0.75f, 0.49f, 0.24f, 1.0f));
+                if (accent) {
+                    // Semi-transparent orange strictly on the center image rect, never on the background.
+                    accent->SetOpacity(std::clamp(0.18f * replaceReveal, 0.0f, 1.0f));
+                    paintTarget->FillRectangle(imageRect, accent);
+
+                    const float stroke = UiF(2.0f);
+                    if (imageRect.right - imageRect.left >= stroke * 2.0f &&
+                        imageRect.bottom - imageRect.top >= stroke * 2.0f) {
+                        const float half = stroke * 0.5f;
+                        accent->SetOpacity(std::clamp(0.90f * replaceReveal, 0.0f, 1.0f));
+                        paintTarget->DrawRectangle(
+                            D2D1::RectF(
+                                imageRect.left + half,
+                                imageRect.top + half,
+                                imageRect.right - half,
+                                imageRect.bottom - half),
+                            accent, stroke);
+                    }
+                    accent->SetOpacity(1.0f);
+
+                    if (replaceReveal > 0.45f && timelineTextFormat_) {
+                        const RECT viewport = ImageViewportRect();
+                        const D2D1_RECT_F anchor = D2D1::RectF(
+                            std::max(imageRect.left, static_cast<float>(viewport.left)),
+                            std::max(imageRect.top, static_cast<float>(viewport.top)),
+                            std::min(imageRect.right, static_cast<float>(viewport.right)),
+                            std::min(imageRect.bottom, static_cast<float>(viewport.bottom)));
+                        const D2D1_RECT_F pillRegion = (anchor.right > anchor.left && anchor.bottom > anchor.top)
+                            ? anchor : imageRect;
+                        const float cx = (pillRegion.left + pillRegion.right) * 0.5f;
+                        const float cy = (pillRegion.top + pillRegion.bottom) * 0.5f;
+                        const D2D1_RECT_F box = D2D1::RectF(
+                            cx - UiF(84.0f), cy - UiF(17.0f), cx + UiF(84.0f), cy + UiF(17.0f));
+                        ID2D1SolidColorBrush* bg = GestureVisualBrush(paintTarget,
+                            D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), 0.72f * replaceReveal);
+                        if (bg) paintTarget->FillRoundedRectangle(
+                            D2D1::RoundedRect(box, UiF(7.0f), UiF(7.0f)), bg);
+                        timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        accent->SetOpacity(std::clamp(0.92f * replaceReveal, 0.0f, 1.0f));
+                        const std::wstring hint = L"松开替换当前图片";
+                        paintTarget->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
+                            timelineTextFormat_, box, accent, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        accent->SetOpacity(1.0f);
+                        SafeRelease(bg);
+                    }
+                    accent->SetOpacity(1.0f);
+                    SafeRelease(accent);
+                }
+            }
         }
-        if (accent) accent->SetOpacity(1.0f);
-        SafeRelease(accent);
     }
 
     void BeginEdgeCompareIncomingFade(CompareRole role) {
@@ -25960,9 +26299,17 @@ void RefreshUiFeedbackTicker() {
         compareSession_.SetActivePane(0);
 
         const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
-        const FileIdentityRecord originalIdentity = originalPath.empty() ? FileIdentityRecord{} :
+        FileIdentityRecord originalIdentity = originalPath.empty() ? FileIdentityRecord{} :
             (displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, originalPath)
                 ? displayedSourceIdentity_ : CachedFolderIdentity(originalPath));
+        if (!originalPath.empty() &&
+            originalIdentity.creationTime.dwLowDateTime == 0u &&
+            originalIdentity.creationTime.dwHighDateTime == 0u &&
+            SamePath(originalPath, currentSourceInfoPath_) &&
+            (currentSourceCreationTime_.dwLowDateTime != 0u || currentSourceCreationTime_.dwHighDateTime != 0u)) {
+            originalIdentity.creationTime = currentSourceCreationTime_;
+            originalIdentity.valid = true;
+        }
         const bool deferOriginalToCompareDecode = preview2D || request.decodeOriginalInCompare;
         compareSession_.CommitPaneSource(
             originalIndex,
@@ -26117,7 +26464,7 @@ void RefreshUiFeedbackTicker() {
             request.entrySourceRect = *entrySourceRect;
         }
         request.initialLayout = initialLayout;
-        request.roleOrder = BuildCompareLayoutRoles(initialLayout);
+        request.roleOrder = {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
         request.roleMru = initialMru;
         request.candidatePoolPaths = paths;
         request.partnerSources.reserve(compareCount);
@@ -26149,6 +26496,7 @@ void RefreshUiFeedbackTicker() {
         StopEdgeComparePreviewAnimation();
         edgeCompareDragTracking_ = false;
         edgeComparePreviewZone_ = EdgeCompareDropZone::None;
+        edgeReplaceDropPreviewActive_ = false;
 
         const CompareLayout edgeLayout = (zone == EdgeCompareDropZone::Left || zone == EdgeCompareDropZone::Right)
             ? CompareLayout::TwoVertical : CompareLayout::TwoHorizontal;
@@ -26387,6 +26735,7 @@ void RefreshUiFeedbackTicker() {
         POINT clientPoint{point.x, point.y};
         ScreenToClient(hwnd_, &clientPoint);
         if (IsCollageMode()) {
+            SetEdgeReplaceDropPreview(false);
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
@@ -26396,6 +26745,7 @@ void RefreshUiFeedbackTicker() {
             return S_OK;
         }
         if (ShouldOpenPathInNewWindow(edgeOleDropPath_)) {
+            SetEdgeReplaceDropPreview(false);
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
@@ -26403,6 +26753,7 @@ void RefreshUiFeedbackTicker() {
             return S_OK;
         }
         if (workspaceMode_ == WorkspaceMode::Compare) {
+            SetEdgeReplaceDropPreview(false);
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
@@ -26414,9 +26765,13 @@ void RefreshUiFeedbackTicker() {
             }
             return S_OK;
         }
-        if (workspaceMode_ != WorkspaceMode::Normal) return S_OK;
+        if (workspaceMode_ != WorkspaceMode::Normal) {
+            SetEdgeReplaceDropPreview(false);
+            return S_OK;
+        }
 
         if (edgeOleDropFileCount_ > 1u) {
+            SetEdgeReplaceDropPreview(false);
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
@@ -26433,12 +26788,19 @@ void RefreshUiFeedbackTicker() {
             qiewer::integration::DecideBrowseRoute(edgeOleDropPath_, false).route != qiewer::integration::BrowseRoute::ModelPlaceholder;
         const EdgeCompareDropZone zone = canEdgeCompare ? EdgeCompareZoneAtPoint(clientPoint) : EdgeCompareDropZone::None;
         if (zone != edgeComparePreviewZone_) SetEdgeComparePreviewZone(zone);
+        else if (edgeComparePreviewAnimating_) {
+            AdvanceEdgeCompareAnimations();
+            RefreshUiFeedbackTicker();
+        }
         if (zone != EdgeCompareDropZone::None) {
+            SetEdgeReplaceDropPreview(false);
             *effect = DROPEFFECT_COPY;
             return S_OK;
         }
         std::wstring reason;
-        if (CanReplaceCurrentSource(&reason)) *effect = DROPEFFECT_COPY;
+        const bool canReplace = CanReplaceCurrentSource(&reason);
+        SetEdgeReplaceDropPreview(canReplace);
+        if (canReplace) *effect = DROPEFFECT_COPY;
         return S_OK;
     }
 
@@ -26446,6 +26808,7 @@ void RefreshUiFeedbackTicker() {
         edgeCompareDragTracking_ = false;
         edgeOleDropPath_.clear();
         edgeOleDropFileCount_ = 0u;
+        SetEdgeReplaceDropPreview(false);
         if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
             SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
         }
@@ -26514,6 +26877,7 @@ void RefreshUiFeedbackTicker() {
         edgeOleDropPath_.clear();
         edgeOleDropFileCount_ = 0u;
         edgeComparePreviewZone_ = EdgeCompareDropZone::None;
+        edgeReplaceDropPreviewActive_ = false;
         StopEdgeComparePreviewAnimation();
         if (!accepted) {
             *effect = DROPEFFECT_NONE;
@@ -26568,10 +26932,12 @@ void RefreshUiFeedbackTicker() {
             case kButtonPreviewCylinder: icon = Icon::Cylinder; break;
             case kButtonPreviewPbrControls: icon = Icon::SlidersHorizontal; break;
             case kButtonThumbnailList: icon = Icon::GalleryHorizontalEnd; break;
+            case kCompareLayoutSingleFlip: icon = Icon::Copy; break;
             case kCompareLayoutTwoVertical: icon = Icon::Columns2; break;
             case kCompareLayoutTwoHorizontal: icon = Icon::Rows2; break;
             case kCompareLayoutThreeColumns: icon = Icon::Columns3; break;
             case kCompareLayoutFourGrid: icon = Icon::Grid2x2; break;
+            case kButtonCompareCandidateStrip: icon = Icon::Images; break;
             case kButtonSave: icon = Icon::Save; break;
             case kButtonOperations: icon = Icon::TableOfContents; break;
             case kButtonAutoOptimize: icon = Icon::SquarePen; break;
@@ -26723,8 +27089,8 @@ void RefreshUiFeedbackTicker() {
             id == kButtonChromaSwatch || id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
             id == kButtonOperations || id == kButtonCompareExit || id == kButtonCompareSync || id == kButtonCompareFollow ||
             id == kButtonCompareCandidateStrip ||
-            id == kCompareLayoutTwoVertical || id == kCompareLayoutTwoHorizontal || id == kCompareLayoutThreeColumns ||
-            id == kCompareLayoutFourGrid ||
+            id == kCompareLayoutSingleFlip || id == kCompareLayoutTwoVertical || id == kCompareLayoutTwoHorizontal ||
+            id == kCompareLayoutThreeColumns || id == kCompareLayoutFourGrid ||
             id == kButtonCompressionSave || id == kButtonCompressionCopy || id == kButtonCompressionCancel ||
             id == kButtonCustomCropConfirm || id == kButtonCustomCropCancel ||
             id == kButtonCropAspectMenu || id == kButtonCropAspectLock ||
@@ -26782,6 +27148,7 @@ void RefreshUiFeedbackTicker() {
             (id == kButtonCompareFollow && compareSession_.FollowNavigation()) ||
             (id == kButtonCompareCandidateStrip && workspaceMode_ == WorkspaceMode::Compare &&
                 compareCandidateStripOpen_ && !compareCandidateStripCollapsed_) ||
+            (id == kCompareLayoutSingleFlip && compareSession_.Layout() == CompareLayout::SingleFlip) ||
             (id == kCompareLayoutTwoVertical && compareSession_.Layout() == CompareLayout::TwoVertical) ||
             (id == kCompareLayoutTwoHorizontal && compareSession_.Layout() == CompareLayout::TwoHorizontal) ||
             (id == kCompareLayoutThreeColumns && compareSession_.Layout() == CompareLayout::ThreeColumns) ||
@@ -29337,6 +29704,7 @@ void RefreshUiFeedbackTicker() {
     int ComparePaneCount() const noexcept {
         if (workspaceMode_ == WorkspaceMode::CompressionCompare) return 2;
         switch (compareSession_.Layout()) {
+            case CompareLayout::SingleFlip: return 1;
             case CompareLayout::ThreeColumns: return 3;
             case CompareLayout::FourGrid: return 4;
             case CompareLayout::TwoVertical:
@@ -29351,11 +29719,17 @@ void RefreshUiFeedbackTicker() {
 
     std::array<CompareRole, 4> BuildCompareLayoutRoles(CompareLayout layout) const noexcept {
         switch (layout) {
+            case CompareLayout::SingleFlip:
+                return compareSession_.RoleOrder();
             case CompareLayout::TwoVertical:
             case CompareLayout::TwoHorizontal:
                 return {CompareRole::Original, compareSession_.RoleMru()[0], compareSession_.RoleMru()[1], compareSession_.RoleMru()[2]};
-            case CompareLayout::ThreeColumns:
-                return {CompareRole::Original, compareSession_.RoleMru()[0], compareSession_.RoleMru()[1], compareSession_.RoleMru()[2]};
+            case CompareLayout::ThreeColumns: {
+                CompareRole first = compareSession_.RoleMru()[0];
+                CompareRole second = compareSession_.RoleMru()[1];
+                if (CompareRoleIndex(first) > CompareRoleIndex(second)) std::swap(first, second);
+                return {CompareRole::Original, first, second, compareSession_.RoleMru()[2]};
+            }
             case CompareLayout::FourGrid:
                 // Stable A/B/C/D geometry. MRU selects roles only when reducing to 2/3 panes.
                 return {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3};
@@ -29410,7 +29784,9 @@ void RefreshUiFeedbackTicker() {
         const float l = static_cast<float>(v.left), t = static_cast<float>(v.top);
         const float r = static_cast<float>(v.right), b = static_cast<float>(v.bottom);
         const float mx = (l + r) * 0.5f, my = (t + b) * 0.5f;
-        if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::ThreeColumns) {
+        if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::SingleFlip) {
+            rects[0] = D2D1::RectF(l, t, r, b);
+        } else if (workspaceMode_ != WorkspaceMode::CompressionCompare && compareSession_.Layout() == CompareLayout::ThreeColumns) {
             const float oneThird = l + (r - l) / 3.0f;
             const float twoThirds = l + (r - l) * 2.0f / 3.0f;
             rects[0] = D2D1::RectF(l, t, oneThird, b);
@@ -29821,13 +30197,23 @@ void RefreshUiFeedbackTicker() {
         }
         const float right = std::max(roleBox.right, infoLeft - UiF(6.0f));
         const float contentWidth = right - roleBox.right - gap * 2.0f;
-        if (contentWidth > padding * 2.0f) {
+        const auto& identity = compareSession_.PaneIdentity()[index];
+        const std::wstring creationTimeText = hasRealFile
+            ? FormatCreationHourMinute(identity.creationTime, identity.valid)
+            : std::wstring{};
+        const float timeWidth = !creationTimeText.empty()
+            ? (MeasureCompareInfoTextWidth(creationTimeText, false) + padding * 2.0f)
+            : 0.0f;
+        const bool showTimePill = timeWidth > 0.0f &&
+            contentWidth > timeWidth + gap + padding * 2.0f + UiF(24.0f);
+        const float nameBudget = contentWidth - (showTimePill ? (timeWidth + gap) : 0.0f);
+        if (nameBudget > padding * 2.0f) {
             const bool duplicate = ComparePaneHasDuplicateSource(pane);
             auto* background = GetCachedSolidColorBrush(duplicate
                 ? D2D1::ColorF(0.82f, 0.45f, 0.16f, 0.94f)
                 : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.58f));
             auto* textBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.15f, 0.15f, 0.15f, 0.95f));
-            const float nameLimit = std::min(UiF(340.0f), contentWidth);
+            const float nameLimit = std::min(UiF(340.0f), nameBudget);
             const auto compact = BuildCompareFilenamePresentation(displayName, nameLimit - padding * 2.0f);
             const float nameWidth = std::min(nameLimit,
                 MeasureCompareInfoTextWidth(compact, true) + padding * 2.0f);
@@ -29842,6 +30228,27 @@ void RefreshUiFeedbackTicker() {
                     renderTarget_->DrawTextLayout(D2D1::Point2F(left + padding, roleBox.top),
                         layout, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
+            }
+            if (showTimePill) {
+                const float timeLeft = nameBox.right + gap;
+                const auto timeBox = D2D1::RectF(timeLeft, roleBox.top, timeLeft + timeWidth, roleBox.bottom);
+                auto* timeBackground = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.58f));
+                if (timeBackground) renderTarget_->FillRoundedRectangle(
+                    D2D1::RoundedRect(timeBox, UiF(5.0f), UiF(5.0f)), timeBackground);
+                SafeRelease(timeBackground);
+                IDWriteTextLayout* timeLayout = nullptr;
+                if (textBrush && dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                        creationTimeText.c_str(), static_cast<UINT32>(creationTimeText.size()),
+                        imageInfoTextFormat_, std::max(UiF(1.0f), timeWidth - padding * 2.0f),
+                        roleBox.bottom - roleBox.top, &timeLayout)) && timeLayout) {
+                    timeLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    timeLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    timeLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                    timeLayout->SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, {0u, static_cast<UINT32>(creationTimeText.size())});
+                    renderTarget_->DrawTextLayout(D2D1::Point2F(timeLeft + padding, roleBox.top),
+                        timeLayout, textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+                SafeRelease(timeLayout);
             }
             SafeRelease(textBrush);
             SafeRelease(background);
@@ -30585,6 +30992,31 @@ void RefreshUiFeedbackTicker() {
         return !CompareFamilyLookupPendingForPane(pane) && ComparePaneIsEmptyReplaceable(pane);
     }
 
+    bool IsPathDisplayedInOtherComparePane(int comparePane, const std::wstring& path) const noexcept {
+        if (workspaceMode_ != WorkspaceMode::Compare || comparePane < 0 || path.empty()) return false;
+        const int paneCount = ComparePaneCount();
+        for (int otherPane = 0; otherPane < paneCount; ++otherPane) {
+            if (otherPane == comparePane) continue;
+            if (ComparePaneShowsThumbnailBrowser(otherPane)) continue;
+            const std::size_t otherStorage = CompareStorageIndexForPane(otherPane);
+            if (compareSession_.PaneSourceKind()[otherStorage] != ImageLoadSourceKind::File) continue;
+            const std::wstring& otherPath = compareSession_.PanePath()[otherStorage];
+            if (otherPath.empty()) continue;
+            if (!compareSession_.PaneImage()[otherStorage] && !compareSession_.PaneBitmap()[otherStorage]) continue;
+            if (SamePath(otherPath, path)) return true;
+        }
+        return false;
+    }
+
+    void InvalidateSiblingCompareThumbnailBrowsers(int changedPane) {
+        if (workspaceMode_ != WorkspaceMode::Compare) return;
+        const int paneCount = ComparePaneCount();
+        for (int otherPane = 0; otherPane < paneCount; ++otherPane) {
+            if (otherPane == changedPane) continue;
+            if (ComparePaneShowsThumbnailBrowser(otherPane)) InvalidateComparePane(otherPane);
+        }
+    }
+
     bool CompareThumbnailBrowserTransitionAnimating(int pane = -1) const noexcept {
         if (pane >= 0 && pane < ComparePaneCount()) {
             const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(pane));
@@ -30665,6 +31097,7 @@ void RefreshUiFeedbackTicker() {
         if (invalidate) {
             UpdateToolbarState();
             InvalidateComparePane(pane);
+            InvalidateSiblingCompareThumbnailBrowsers(pane);
         }
         RefreshUiFeedbackTicker();
         return true;
@@ -30696,6 +31129,7 @@ void RefreshUiFeedbackTicker() {
                 FinalizeCompareThumbnailBrowserCloseIfReady(pane, false);
             }
             InvalidateComparePane(pane);
+            InvalidateSiblingCompareThumbnailBrowsers(pane);
             UpdateToolbarState();
             return;
         }
@@ -30718,6 +31152,7 @@ void RefreshUiFeedbackTicker() {
         if (!closing) QueueCompareEmptyPickerPrefetch(pane);
         RefreshUiFeedbackTicker();
         InvalidateComparePane(pane);
+        InvalidateSiblingCompareThumbnailBrowsers(pane);
         UpdateToolbarState();
     }
 
@@ -30736,6 +31171,7 @@ void RefreshUiFeedbackTicker() {
                 RefreshUiFeedbackTicker();
                 UpdateToolbarState();
                 InvalidateComparePane(pane);
+                InvalidateSiblingCompareThumbnailBrowsers(pane);
                 return;
             }
             const auto& folders = ThumbnailBrowserChildFolders();
@@ -30776,6 +31212,7 @@ void RefreshUiFeedbackTicker() {
             suppressViewportDoubleClickUntil_ = GetTickCount64() +
                 static_cast<ULONGLONG>(GetDoubleClickTime()) + 80u;
             InvalidateComparePane(pane);
+            InvalidateSiblingCompareThumbnailBrowsers(pane);
         } else {
             SetThumbnailSidebarExpanded(true);
             ResetThumbnailPrefetchFailuresForNewBrowserSession();
@@ -30888,6 +31325,7 @@ void RefreshUiFeedbackTicker() {
         RefreshUiFeedbackTicker();
         UpdateToolbarState();
         InvalidateComparePane(pane);
+        InvalidateSiblingCompareThumbnailBrowsers(pane);
     }
 
     bool NormalThumbnailBrowserTransitionAnimating() const noexcept {
@@ -30965,7 +31403,12 @@ void RefreshUiFeedbackTicker() {
             // until the selected source has actually settled.  Exposing the first
             // committed preview while a native/detail upgrade is still in flight
             // produces the visible zoom -> flash -> final-image sequence.
-            if (imageLoad_.IsForegroundActive() || imageLoad_.UpgradeInFlightCount() > 0u ||
+            // An accepted prefetch handoff releases its scheduling fence after
+            // the raster paint. The browser has to uncover that paint first.
+            const bool foregroundStillPreparing =
+                imageLoad_.HasForegroundDecodeOwner() || imageLoad_.HasForegroundPresentationOwner() ||
+                (imageLoad_.SchedulingFenceActive() && !postPaintReleaseHandoffFencePending_);
+            if (foregroundStillPreparing || imageLoad_.UpgradeInFlightCount() > 0u ||
                 imageLoad_.PendingUpgradeQueueCount() > 0u || imageLoad_.HasPendingFullUpgrade() ||
                 HasPendingStableFullResolutionCommit()) {
                 return false;
@@ -31220,6 +31663,9 @@ void RefreshUiFeedbackTicker() {
         D2D1_RECT_F addressBar{};
         D2D1_RECT_F compareButton{};
         D2D1_RECT_F collageButton{};
+        D2D1_RECT_F quickTimeButton{};
+        D2D1_RECT_F quickSizeButton{};
+        D2D1_RECT_F quickResButton{};
         D2D1_RECT_F filterButton{};
         D2D1_RECT_F filterResetButton{};
         D2D1_RECT_F sortButton{};
@@ -31238,6 +31684,9 @@ void RefreshUiFeedbackTicker() {
         D2D1_RECT_F customFilterResetButton{};
         D2D1_RECT_F customFilterApplyButton{};
         std::wstring searchScopeLabel;
+        std::wstring quickTimeLabel;
+        std::wstring quickSizeLabel;
+        std::wstring quickResLabel;
         std::wstring filterLabel;
         std::wstring filterResetLabel;
         std::wstring sortLabel;
@@ -31245,7 +31694,9 @@ void RefreshUiFeedbackTicker() {
         std::wstring compareLabel;
         std::wstring collageLabel;
         std::wstring resultCountLabel;
+        bool showQuickFilterPills = false;
         bool sortDirectionIconOnly = false;
+        bool popupCompact = false;
     };
 
     float ThumbnailSidebarVisibilityProgress() const noexcept {
@@ -31300,160 +31751,666 @@ void RefreshUiFeedbackTicker() {
         D2D1_RECT_F rect{};
     };
 
+    struct ThumbnailFilterTextSlot {
+        UINT command = 0u;
+        std::wstring label;
+        D2D1_RECT_F rect{};
+        bool active = false;
+        int extraInt = 0;
+    };
+
+    struct ThumbnailFilterRectLabel {
+        std::wstring label;
+        D2D1_RECT_F rect{};
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
+        bool muted = true;
+        bool bold = false;
+    };
+
     struct ThumbnailFilterPopupLayout {
+        D2D1_RECT_F headerRect{};
+        D2D1_RECT_F headerTitleRect{};
+        D2D1_RECT_F headerPreviewRect{};
+        D2D1_RECT_F headerCancelRect{};
         D2D1_RECT_F scrollArea{};
+        D2D1_RECT_F footerRect{};
+        D2D1_RECT_F footerResetRect{};
+        D2D1_RECT_F footerApplyRect{};
         D2D1_RECT_F timeModeModifiedRect{};
         D2D1_RECT_F timeModeCreatedRect{};
+        D2D1_RECT_F dateStartRect{};
+        D2D1_RECT_F dateEndRect{};
+        D2D1_RECT_F sizeMinRect{};
+        D2D1_RECT_F sizeMaxRect{};
+        D2D1_RECT_F minWidthRect{};
+        D2D1_RECT_F minHeightRect{};
+        D2D1_RECT_F excludeInputRect{};
+        D2D1_RECT_F advancedExtToggleRect{};
+        D2D1_RECT_F advancedExtBoxRect{};
         std::vector<ThumbnailFilterGroupHeading> headings;
+        std::vector<ThumbnailFilterRectLabel> labels;
+        std::vector<std::pair<D2D1_POINT_2F, D2D1_POINT_2F>> dashedLines;
         std::vector<ThumbnailFilterChipSlot> chips;
+        std::vector<ThumbnailFilterTextSlot> quickLinks;
+        std::vector<ThumbnailFilterTextSlot> excludeTags;
+        std::vector<ThumbnailFilterTextSlot> exactExtChips;
+        std::vector<ThumbnailFilterChipSlot> orientChips;
+        std::wstring previewLabel;
+        std::wstring applyLabel;
+        std::wstring excludeCounterLabel;
+        bool twoColumn = true;
         float contentHeight = 0.0f;
         float panelBottom = 0.0f;
         float maxScroll = 0.0f;
         float scrollOffset = 0.0f;
     };
 
+    static bool ParseThumbnailFilterDateYyyyMmDd(const std::wstring& raw, bool endOfDay, std::uint64_t& outUtcFileTime) {
+        std::wstring text = raw;
+        while (!text.empty() && std::iswspace(text.front())) text.erase(text.begin());
+        while (!text.empty() && std::iswspace(text.back())) text.pop_back();
+        if (text.empty()) return false;
+        for (wchar_t& ch : text) {
+            if (ch == L'/' || ch == L'.') ch = L'-';
+        }
+        int y = 0, m = 0, d = 0;
+        wchar_t extra = 0;
+        if (swscanf_s(text.c_str(), L"%d-%d-%d%lc", &y, &m, &d, &extra, 1u) != 3) return false;
+        if (y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+        SYSTEMTIME st{};
+        st.wYear = static_cast<WORD>(y);
+        st.wMonth = static_cast<WORD>(m);
+        st.wDay = static_cast<WORD>(d);
+        st.wHour = endOfDay ? 23 : 0;
+        st.wMinute = endOfDay ? 59 : 0;
+        st.wSecond = endOfDay ? 59 : 0;
+        st.wMilliseconds = endOfDay ? 999 : 0;
+        FILETIME localFt{};
+        if (!SystemTimeToFileTime(&st, &localFt)) return false;
+        SYSTEMTIME roundTrip{};
+        if (!FileTimeToSystemTime(&localFt, &roundTrip) ||
+            roundTrip.wYear != st.wYear || roundTrip.wMonth != st.wMonth || roundTrip.wDay != st.wDay) {
+            return false;
+        }
+        FILETIME utcFt{};
+        if (!LocalFileTimeToFileTime(&localFt, &utcFt)) return false;
+        ULARGE_INTEGER u{};
+        u.LowPart = utcFt.dwLowDateTime;
+        u.HighPart = utcFt.dwHighDateTime;
+        outUtcFileTime = u.QuadPart;
+        return true;
+    }
+
+    static std::wstring FormatThumbnailFilterDateYyyyMmDd(std::uint64_t utcFileTime) {
+        if (utcFileTime == 0u) return {};
+        ULARGE_INTEGER u{};
+        u.QuadPart = utcFileTime;
+        FILETIME utcFt{};
+        utcFt.dwLowDateTime = u.LowPart;
+        utcFt.dwHighDateTime = u.HighPart;
+        FILETIME localFt{};
+        SYSTEMTIME st{};
+        if (!FileTimeToLocalFileTime(&utcFt, &localFt) || !FileTimeToSystemTime(&localFt, &st)) return {};
+        wchar_t buf[32]{};
+        swprintf_s(buf, L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+        return buf;
+    }
+
+    static std::uint64_t ThumbnailFilterDaysAgoStartUtcFileTime(int days) {
+        if (days <= 0) return 0u;
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        ULARGE_INTEGER u{};
+        u.LowPart = nowFt.dwLowDateTime;
+        u.HighPart = nowFt.dwHighDateTime;
+        const std::uint64_t span = static_cast<std::uint64_t>(days) * 24ull * 60ull * 60ull * 10000000ull;
+        return u.QuadPart > span ? (u.QuadPart - span) : 0u;
+    }
+
+    static std::uint64_t ThumbnailFilterTodayUtcFileTime() {
+        FILETIME nowFt{};
+        GetSystemTimeAsFileTime(&nowFt);
+        ULARGE_INTEGER u{};
+        u.LowPart = nowFt.dwLowDateTime;
+        u.HighPart = nowFt.dwHighDateTime;
+        return u.QuadPart;
+    }
+
     std::uint32_t ThumbnailPresentTypeMask() const {
         const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
         if (sourceFiles.empty()) return 0u;
         std::uint32_t mask = 0u;
         for (const auto& path : sourceFiles) {
-            const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
-            if (fasticc::IsJpegFamilyExtension(ext)) mask |= fasticc::kThumbnailTypeMaskJpg;
-            else if (ext == L".png") mask |= fasticc::kThumbnailTypeMaskPng;
-            else if (ext == L".webp") mask |= fasticc::kThumbnailTypeMaskWebp;
-            else if (ext == L".gif" || ext == L".apng") mask |= fasticc::kThumbnailTypeMaskGif;
-            else if (ext == L".tif" || ext == L".tiff") mask |= fasticc::kThumbnailTypeMaskTiff;
-            else if (fasticc::IsPsdExtension(ext)) mask |= fasticc::kThumbnailTypeMaskPsd;
-            else if (IsRawExtension(path)) mask |= fasticc::kThumbnailTypeMaskRaw;
-            else if (ext == L".hdr" || ext == L".exr" || ext == L".pic") mask |= fasticc::kThumbnailTypeMaskHdr;
-            else if (ext == L".ai" || ext == L".svg") mask |= fasticc::kThumbnailTypeMaskVec;
-            if (mask == 0x1FFu) break;
+            const BrowseContentKind kind = BrowseContentKindForPath(path);
+            if (kind == BrowseContentKind::Model3D) {
+                mask |= fasticc::kThumbnailTypeMask3d;
+            } else if (kind == BrowseContentKind::PdfDocument) {
+                mask |= fasticc::kThumbnailTypeMaskPdf;
+            } else {
+                const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
+                if (fasticc::IsJpegFamilyExtension(ext)) mask |= fasticc::kThumbnailTypeMaskJpg;
+                else if (ext == L".png") mask |= fasticc::kThumbnailTypeMaskPng;
+                else if (ext == L".webp") mask |= fasticc::kThumbnailTypeMaskWebp;
+                else if (ext == L".gif" || ext == L".apng") mask |= fasticc::kThumbnailTypeMaskGif;
+                else if (ext == L".tif" || ext == L".tiff") mask |= fasticc::kThumbnailTypeMaskTiff;
+                else if (fasticc::IsPsdExtension(ext)) mask |= fasticc::kThumbnailTypeMaskPsd;
+                else if (IsRawExtension(path)) mask |= fasticc::kThumbnailTypeMaskRaw;
+                else if (ext == L".hdr" || ext == L".exr" || ext == L".pic") mask |= fasticc::kThumbnailTypeMaskHdr;
+                else if (ext == L".ai" || ext == L".svg") mask |= fasticc::kThumbnailTypeMaskVec;
+            }
+            if (mask == 0x7FFu) break;
         }
         return mask;
     }
 
+    std::vector<std::wstring> ThumbnailPresentExactExtensions() const {
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        std::unordered_set<std::wstring> seen;
+        std::vector<std::wstring> exts;
+        for (const auto& path : sourceFiles) {
+            const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
+            if (ext.empty()) continue;
+            if (seen.insert(ext).second) exts.push_back(ext);
+        }
+        std::sort(exts.begin(), exts.end());
+        return exts;
+    }
+
+    static bool ThumbnailFilterTimeUsesCreatedForState(
+        const fasticc::ThumbnailFilterState& f, bool fallbackUseCreated) noexcept {
+        if ((f.createdWithinDays > 0 || f.createdAfterFileTime || f.createdBeforeFileTime) &&
+            f.modifiedWithinDays == 0 && !f.modifiedAfterFileTime && !f.modifiedBeforeFileTime) {
+            return true;
+        }
+        if ((f.modifiedWithinDays > 0 || f.modifiedAfterFileTime || f.modifiedBeforeFileTime) &&
+            f.createdWithinDays == 0 && !f.createdAfterFileTime && !f.createdBeforeFileTime) {
+            return false;
+        }
+        return fallbackUseCreated;
+    }
+
     bool ThumbnailFilterTimeUsesCreated() const noexcept {
+        return ThumbnailFilterTimeUsesCreatedForState(folderBrowse_.ThumbnailFilter(), thumbnailFilterTimeUseCreated_);
+    }
+
+    bool ThumbnailFilterDraftTimeUsesCreated() const noexcept {
+        return ThumbnailFilterTimeUsesCreatedForState(thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_);
+    }
+
+    int ThumbnailActiveFilterCountForState(const fasticc::ThumbnailFilterState& f) const noexcept {
+        int count = 0;
+        if (!f.extension.empty() || f.typeMask != 0u || !f.exactExtensions.empty()) ++count;
+        if (f.createdWithinDays || f.modifiedWithinDays ||
+            f.createdAfterFileTime || f.createdBeforeFileTime ||
+            f.modifiedAfterFileTime || f.modifiedBeforeFileTime) ++count;
+        if (f.minimumBytes || f.maximumBytes) ++count;
+        if (f.minimumWidth || f.maximumWidth || f.minimumHeight || f.maximumHeight ||
+            f.minimumLongEdge || f.maximumLongEdge || f.minimumPixels || f.maximumPixels) ++count;
+        if (!f.excludeKeywords.empty()) ++count;
+        if (f.orientation != fasticc::ThumbnailOrientationFilter::Any || f.aspectClass) ++count;
+        return count;
+    }
+
+    std::pair<std::size_t, std::size_t> CountThumbnailMatchesForFilterState(
+        const fasticc::ThumbnailFilterState& filter, bool compact) const {
+        const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+        std::size_t total = 0u, matched = 0u;
+        if (compact) {
+            const std::wstring originalPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
+            for (const auto& path : sourceFiles) {
+                if (!IsCompareRasterPath(path)) continue;
+                if (!originalPath.empty() && SamePath(path, originalPath)) continue;
+                ++total;
+                if (ThumbnailMetadataPassesFilterState(path, filter)) ++matched;
+            }
+        } else {
+            total = sourceFiles.size();
+            for (const auto& path : sourceFiles) {
+                if (ThumbnailMetadataPassesFilterState(path, filter)) ++matched;
+            }
+        }
+        return {matched, total};
+    }
+
+    std::wstring ThumbnailQuickTimeLabel() const {
         const auto& f = folderBrowse_.ThumbnailFilter();
-        if (f.createdWithinDays > 0 && f.modifiedWithinDays == 0) return true;
-        if (f.modifiedWithinDays > 0 && f.createdWithinDays == 0) return false;
-        return thumbnailFilterTimeUseCreated_;
+        const bool hasCreatedRange = f.createdAfterFileTime != 0u || f.createdBeforeFileTime != 0u;
+        const bool hasModifiedRange = f.modifiedAfterFileTime != 0u || f.modifiedBeforeFileTime != 0u;
+        if (!hasCreatedRange && !hasModifiedRange && f.modifiedWithinDays == 0) {
+            if (f.createdWithinDays == 1) return L"最近一天";
+            if (f.createdWithinDays == 7) return L"最近一周";
+            if (f.createdWithinDays == 30) return L"最近一月";
+            if (f.createdWithinDays == 365) return L"最近一年";
+        }
+        if (!hasCreatedRange && !hasModifiedRange && f.createdWithinDays == 0) {
+            if (f.modifiedWithinDays == 1) return L"修改：1天";
+            if (f.modifiedWithinDays == 7) return L"修改：7天";
+            if (f.modifiedWithinDays == 30) return L"修改：30天";
+            if (f.modifiedWithinDays == 365) return L"修改：1年";
+        }
+        if (f.createdWithinDays > 0 || f.modifiedWithinDays > 0 || hasCreatedRange || hasModifiedRange) {
+            return L"自定义日期";
+        }
+        return L"不限时间";
+    }
+
+    std::wstring ThumbnailQuickSizeLabel() const {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        constexpr std::uint64_t kMB = 1024ull * 1024ull;
+        if (!f.minimumBytes && !f.maximumBytes) return L"不限大小";
+        if (!f.minimumBytes && (f.maximumBytes == kMB || f.maximumBytes == kMB - 1ull)) return L"1 MB 以下";
+        if (f.minimumBytes == kMB && f.maximumBytes == 10ull * kMB) return L"1 – 10 MB";
+        if ((f.minimumBytes == 10ull * kMB || f.minimumBytes == 10ull * kMB + 1ull) &&
+            f.maximumBytes == 50ull * kMB) return L"10 – 50 MB";
+        if ((f.minimumBytes == 50ull * kMB || f.minimumBytes == 50ull * kMB + 1ull) && !f.maximumBytes) return L"50 MB 以上";
+        if (f.minimumBytes == 10ull * kMB + 1ull && !f.maximumBytes) return L">10 MB";
+        return L"自定义大小";
+    }
+
+    std::wstring ThumbnailQuickResLabel() const {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        const bool hasOtherRes = f.minimumWidth || f.maximumWidth || f.minimumHeight ||
+            f.maximumHeight || f.minimumPixels || f.maximumPixels;
+        if (!hasOtherRes && !f.minimumLongEdge && !f.maximumLongEdge) return L"不限分辨率";
+        if (!hasOtherRes && !f.minimumLongEdge && f.maximumLongEdge == 511u) return L"小于 0.5K";
+        if (!hasOtherRes && !f.minimumLongEdge && f.maximumLongEdge == 1023u) return L"小于 1K";
+        if (!hasOtherRes && !f.minimumLongEdge && f.maximumLongEdge == 2047u) return L"小于 2K";
+        if (!hasOtherRes && !f.minimumLongEdge && f.maximumLongEdge == 3839u) return L"小于 4K";
+        if (!hasOtherRes && f.minimumLongEdge == 3840u && !f.maximumLongEdge) return L"4K 及以上";
+        return L"自定义分辨率";
+    }
+
+    bool ThumbnailQuickTimeActive() const noexcept {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        return f.createdWithinDays > 0 || f.modifiedWithinDays > 0 ||
+            f.createdAfterFileTime != 0u || f.createdBeforeFileTime != 0u ||
+            f.modifiedAfterFileTime != 0u || f.modifiedBeforeFileTime != 0u;
+    }
+
+    bool ThumbnailQuickSizeActive() const noexcept {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        return f.minimumBytes != 0u || f.maximumBytes != 0u;
+    }
+
+    bool ThumbnailQuickResActive() const noexcept {
+        const auto& f = folderBrowse_.ThumbnailFilter();
+        return f.minimumWidth || f.maximumWidth || f.minimumHeight || f.maximumHeight ||
+            f.minimumLongEdge || f.maximumLongEdge || f.minimumPixels || f.maximumPixels;
     }
 
     ThumbnailFilterPopupLayout BuildThumbnailFilterPopupLayout(
-        float left, float top, float right, float maxBottom, float customBarHeight, float scrollOffset) const {
+        float left, float top, float right, float maxBottom, float scrollOffset, bool compact) const {
         ThumbnailFilterPopupLayout out{};
-        const float padX = UiF(14.0f);
-        const float padTop = UiF(12.0f);
-        const float labelW = UiF(56.0f);
-        const float chipH = UiF(26.0f);
-        const float chipGap = UiF(6.0f);
-        const float lineGap = UiF(5.0f);
-        const float rowGap = UiF(8.0f);
-        const float chipsLeft = left + padX + labelW;
-        const float chipsRight = std::max(chipsLeft + UiF(40.0f), right - padX);
+        const float width = std::max(UiF(240.0f), right - left);
+        out.twoColumn = width >= UiF(560.0f);
+        const float headerH = UiF(40.0f);
+        const float footerH = UiF(48.0f);
+        const float padX = UiF(out.twoColumn ? 18.0f : 14.0f);
+        const float padTop = UiF(14.0f);
+        const float colGap = UiF(24.0f);
+        const float colW = out.twoColumn
+            ? std::max(UiF(180.0f), (width - padX * 2.0f - colGap) * 0.5f)
+            : std::max(UiF(180.0f), width - padX * 2.0f);
+        const float col1Left = left + padX;
+        const float col1Right = col1Left + colW;
+        const float col2Left = out.twoColumn ? (col1Right + colGap) : col1Left;
+        const float col2Right = out.twoColumn ? (right - padX) : col1Right;
+
+        const auto& draft = thumbnailFilterDraft_;
+        const auto counts = CountThumbnailMatchesForFilterState(draft, compact);
+        out.previewLabel = L"预计匹配 " + std::to_wstring(counts.first) + L" / " + std::to_wstring(counts.second) + L" 项";
+        out.applyLabel = L"应用筛选（" + std::to_wstring(counts.first) + L" 项）";
+        out.excludeCounterLabel = std::to_wstring(draft.excludeKeywords.size()) + L"/5";
+
+        out.headerRect = D2D1::RectF(left, top, right, top + headerH);
+        const float titleW = std::ceil(MeasureSingleLineTextWidth(L"筛选条件")) + UiF(8.0f);
+        out.headerTitleRect = D2D1::RectF(left + padX, top, left + padX + titleW, top + headerH);
+        const float cancelW = UiF(44.0f);
+        out.headerCancelRect = D2D1::RectF(right - padX - cancelW, top + UiF(7.0f), right - padX, top + headerH - UiF(7.0f));
+        const float previewW = std::min(
+            std::max(UiF(96.0f), out.headerCancelRect.left - out.headerTitleRect.right - UiF(14.0f)),
+            std::ceil(MeasureSingleLineTextWidth(out.previewLabel)) + UiF(18.0f));
+        if (previewW >= UiF(88.0f)) {
+            out.headerPreviewRect = D2D1::RectF(
+                out.headerTitleRect.right + UiF(6.0f), top + UiF(9.0f),
+                out.headerTitleRect.right + UiF(6.0f) + previewW, top + headerH - UiF(9.0f));
+        }
+
+        const float bodyStartY = top + headerH + padTop;
         const std::uint32_t presentMask = ThumbnailPresentTypeMask();
+        const bool useCreated = ThumbnailFilterDraftTimeUsesCreated();
 
-        float y = top + padTop;
-        auto addChipFlow = [&](const wchar_t* heading,
-            std::initializer_list<std::tuple<UINT, const wchar_t*, std::uint32_t, bool>> items,
-            float startX = -1.0f) {
+        // ---- Left column: Time / Size / Resolution ----
+        float y1 = bodyStartY;
+        {
             out.headings.push_back(ThumbnailFilterGroupHeading{
-                heading, D2D1::RectF(left + padX, y, chipsLeft - UiF(6.0f), y + chipH)});
-            float x = startX >= 0.0f ? startX : chipsLeft;
-            for (const auto& [cmd, label, typeBit, divBefore] : items) {
-                const float chipW = std::min(
-                    chipsRight - chipsLeft,
-                    std::max(UiF(42.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(20.0f)));
-                float divX = 0.0f;
-                bool drawDiv = false;
-                if (divBefore) {
-                    const float divExtra = UiF(11.0f);
-                    if (x > chipsLeft && x + divExtra + chipW <= chipsRight) {
-                        divX = x + UiF(2.5f);
-                        drawDiv = true;
-                        x += divExtra;
-                    } else if (x > chipsLeft) {
-                        x = chipsLeft;
-                        y += chipH + lineGap;
-                    }
-                } else if (x > chipsLeft && x + chipW > chipsRight) {
-                    x = chipsLeft;
-                    y += chipH + lineGap;
+                L"时间范围", D2D1::RectF(col1Left, y1, col1Left + UiF(80.0f), y1 + UiF(24.0f))});
+            const float segW = UiF(112.0f);
+            const float segH = UiF(24.0f);
+            out.timeModeCreatedRect = D2D1::RectF(col1Right - segW, y1, col1Right - segW * 0.5f, y1 + segH);
+            out.timeModeModifiedRect = D2D1::RectF(col1Right - segW * 0.5f, y1, col1Right, y1 + segH);
+            y1 += UiF(30.0f);
+
+            const float dashW = UiF(16.0f);
+            const float boxW = std::max(UiF(60.0f), (colW - dashW) * 0.5f);
+            const float boxH = UiF(28.0f);
+            out.dateStartRect = D2D1::RectF(col1Left, y1, col1Left + boxW, y1 + boxH);
+            out.labels.push_back({L"–", D2D1::RectF(col1Left + boxW, y1, col1Left + boxW + dashW, y1 + boxH), DWRITE_TEXT_ALIGNMENT_CENTER, true, false});
+            out.dateEndRect = D2D1::RectF(col1Left + boxW + dashW, y1, col1Right, y1 + boxH);
+            y1 += boxH + UiF(6.0f);
+
+            float lx = col1Left;
+            const auto addTimeLink = [&](UINT cmd, const wchar_t* text) {
+                const float w = std::ceil(MeasureSingleLineTextWidth(text)) + UiF(6.0f);
+                out.quickLinks.push_back({cmd, text, D2D1::RectF(lx, y1, lx + w, y1 + UiF(20.0f)),
+                    ThumbnailFilterCommandActiveInState(cmd, draft), 0});
+                lx += w + UiF(10.0f);
+            };
+            addTimeLink(useCreated ? ThumbnailFilterCreated1 : ThumbnailFilterModified1, L"最近一天");
+            addTimeLink(useCreated ? ThumbnailFilterCreated7 : ThumbnailFilterModified7, L"最近一周");
+            addTimeLink(useCreated ? ThumbnailFilterCreated30 : ThumbnailFilterModified30, L"最近一月");
+            addTimeLink(useCreated ? ThumbnailFilterCreated365 : ThumbnailFilterModified365, L"最近一年");
+            y1 += UiF(26.0f);
+        }
+
+        out.dashedLines.push_back({D2D1::Point2F(col1Left, y1), D2D1::Point2F(col1Right, y1)});
+        y1 += UiF(12.0f);
+
+        {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                L"文件大小", D2D1::RectF(col1Left, y1, col1Left + UiF(80.0f), y1 + UiF(22.0f))});
+            out.labels.push_back({L"单位 MB", D2D1::RectF(col1Right - UiF(72.0f), y1, col1Right, y1 + UiF(22.0f)), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y1 += UiF(26.0f);
+
+            const float dashW = UiF(16.0f);
+            const float boxW = std::max(UiF(60.0f), (colW - dashW) * 0.5f);
+            const float boxH = UiF(28.0f);
+            out.sizeMinRect = D2D1::RectF(col1Left, y1, col1Left + boxW, y1 + boxH);
+            out.labels.push_back({L"–", D2D1::RectF(col1Left + boxW, y1, col1Left + boxW + dashW, y1 + boxH), DWRITE_TEXT_ALIGNMENT_CENTER, true, false});
+            out.sizeMaxRect = D2D1::RectF(col1Left + boxW + dashW, y1, col1Right, y1 + boxH);
+            out.labels.push_back({L"MB", D2D1::RectF(out.sizeMinRect.right - UiF(28.0f), y1, out.sizeMinRect.right - UiF(6.0f), y1 + boxH), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            out.labels.push_back({L"MB", D2D1::RectF(out.sizeMaxRect.right - UiF(28.0f), y1, out.sizeMaxRect.right - UiF(6.0f), y1 + boxH), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y1 += boxH + UiF(6.0f);
+
+            float lx = col1Left;
+            const auto addSizeLink = [&](UINT cmd, const wchar_t* text) {
+                const float w = std::ceil(MeasureSingleLineTextWidth(text)) + UiF(6.0f);
+                out.quickLinks.push_back({cmd, text, D2D1::RectF(lx, y1, lx + w, y1 + UiF(20.0f)),
+                    ThumbnailFilterCommandActiveInState(cmd, draft), 0});
+                lx += w + UiF(10.0f);
+            };
+            addSizeLink(ThumbnailFilterSizeLt1, L"<1MB");
+            addSizeLink(ThumbnailFilterSize1to10, L"1–10MB");
+            addSizeLink(ThumbnailFilterSize10to50, L"10–50MB");
+            addSizeLink(ThumbnailFilterSizeGt50, L">50MB");
+            y1 += UiF(26.0f);
+        }
+
+        out.dashedLines.push_back({D2D1::Point2F(col1Left, y1), D2D1::Point2F(col1Right, y1)});
+        y1 += UiF(12.0f);
+
+        {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                L"分辨率", D2D1::RectF(col1Left, y1, col1Left + UiF(80.0f), y1 + UiF(22.0f))});
+            out.labels.push_back({L"按长边 / 留空不限", D2D1::RectF(col1Right - UiF(130.0f), y1, col1Right, y1 + UiF(22.0f)), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y1 += UiF(26.0f);
+
+            const float chipH = UiF(25.0f);
+            const float chipGap = UiF(6.0f);
+            const float lineGap = UiF(6.0f);
+            float cx = col1Left;
+            for (const auto& [cmd, label] : std::initializer_list<std::pair<UINT, const wchar_t*>>{
+                {ThumbnailFilterResLt05k, L"小于 0.5K"},
+                {ThumbnailFilterResLt1k, L"小于 1K"},
+                {ThumbnailFilterResLt2k, L"小于 2K"},
+                {ThumbnailFilterResLt4k, L"小于 4K"},
+                {ThumbnailFilterResGe4k, L"4K 及以上"}
+            }) {
+                const float chipW = std::min(colW, std::max(UiF(52.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(18.0f)));
+                if (cx > col1Left && cx + chipW > col1Right) {
+                    cx = col1Left;
+                    y1 += chipH + lineGap;
                 }
-                const bool avail = typeBit == 0u || presentMask == 0u || (presentMask & typeBit) != 0u;
                 out.chips.push_back(ThumbnailFilterChipSlot{
-                    cmd, label, D2D1::RectF(x, y, std::min(chipsRight, x + chipW), y + chipH),
-                    avail, drawDiv, divX, y + UiF(4.0f), y + chipH - UiF(4.0f)});
-                x += chipW + chipGap;
+                    cmd, label, D2D1::RectF(cx, y1, std::min(col1Right, cx + chipW), y1 + chipH),
+                    true, false, 0.0f, 0.0f, 0.0f});
+                cx += chipW + chipGap;
             }
-            y += chipH + rowGap;
-        };
+            y1 += chipH + UiF(8.0f);
 
-        addChipFlow(L"格式", {
-            {ThumbnailFilterTypeJpg, L"JPG", fasticc::kThumbnailTypeMaskJpg, false},
-            {ThumbnailFilterTypePng, L"PNG", fasticc::kThumbnailTypeMaskPng, false},
-            {ThumbnailFilterTypeWebp, L"WEBP", fasticc::kThumbnailTypeMaskWebp, false},
-            {ThumbnailFilterTypeGif, L"GIF", fasticc::kThumbnailTypeMaskGif, false},
-            {ThumbnailFilterTypeTiff, L"TIFF", fasticc::kThumbnailTypeMaskTiff, false},
-            {ThumbnailFilterTypePsd, L"PSD", fasticc::kThumbnailTypeMaskPsd, false},
-            {ThumbnailFilterTypeRaw, L"RAW", fasticc::kThumbnailTypeMaskRaw, false},
-            {ThumbnailFilterTypeHdr, L"HDR", fasticc::kThumbnailTypeMaskHdr, false},
-            {ThumbnailFilterTypeVec, L"矢量", fasticc::kThumbnailTypeMaskVec, false}
-        });
+            const float mulW = UiF(16.0f);
+            const float boxW = std::max(UiF(60.0f), (colW - mulW) * 0.5f);
+            const float boxH = UiF(28.0f);
+            out.minWidthRect = D2D1::RectF(col1Left, y1, col1Left + boxW, y1 + boxH);
+            out.labels.push_back({L"×", D2D1::RectF(col1Left + boxW, y1, col1Left + boxW + mulW, y1 + boxH), DWRITE_TEXT_ALIGNMENT_CENTER, true, false});
+            out.minHeightRect = D2D1::RectF(col1Left + boxW + mulW, y1, col1Right, y1 + boxH);
+            out.labels.push_back({L"px", D2D1::RectF(out.minWidthRect.right - UiF(24.0f), y1, out.minWidthRect.right - UiF(6.0f), y1 + boxH), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            out.labels.push_back({L"px", D2D1::RectF(out.minHeightRect.right - UiF(24.0f), y1, out.minHeightRect.right - UiF(6.0f), y1 + boxH), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y1 += boxH + UiF(8.0f);
+        }
 
-        const bool useCreated = ThumbnailFilterTimeUsesCreated();
-        const float toggleHalfW = UiF(38.0f);
-        out.timeModeModifiedRect = D2D1::RectF(chipsLeft, y, chipsLeft + toggleHalfW, y + chipH);
-        out.timeModeCreatedRect = D2D1::RectF(chipsLeft + toggleHalfW, y, chipsLeft + toggleHalfW * 2.0f, y + chipH);
-        const float timeChipsStartX = out.timeModeCreatedRect.right + UiF(10.0f);
-        addChipFlow(L"时间", {
-            {useCreated ? ThumbnailFilterCreated7 : ThumbnailFilterModified7, L"7天", 0u, false},
-            {useCreated ? ThumbnailFilterCreated30 : ThumbnailFilterModified30, L"30天", 0u, false},
-            {useCreated ? ThumbnailFilterCreated365 : ThumbnailFilterModified365, L"1年", 0u, false}
-        }, timeChipsStartX);
+        // ---- Right column: Exclude / Formats / Composition ----
+        float y2 = out.twoColumn ? bodyStartY : (y1 + UiF(4.0f));
+        if (!out.twoColumn) {
+            out.dashedLines.push_back({D2D1::Point2F(col2Left, y2), D2D1::Point2F(col2Right, y2)});
+            y2 += UiF(12.0f);
+        }
+        {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                L"排除关键词", D2D1::RectF(col2Left, y2, col2Left + UiF(100.0f), y2 + UiF(24.0f))});
+            out.labels.push_back({out.excludeCounterLabel, D2D1::RectF(col2Right - UiF(40.0f), y2, col2Right, y2 + UiF(24.0f)), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y2 += UiF(30.0f);
 
-        addChipFlow(L"大小", {
-            {ThumbnailFilterSizeSmall, L"<1MB", 0u, false},
-            {ThumbnailFilterSizeMedium, L"1–10MB", 0u, false},
-            {ThumbnailFilterSizeLarge, L">10MB", 0u, false}
-        });
+            const float boxH = UiF(28.0f);
+            out.excludeInputRect = D2D1::RectF(col2Left, y2, col2Right, y2 + boxH);
+            y2 += boxH + UiF(5.0f);
 
-        addChipFlow(L"分辨率", {
-            {ThumbnailFilterHeight1080, L"≥1080p", 0u, false},
-            {ThumbnailFilterWidth3840, L"≥4K", 0u, false},
-            {ThumbnailFilterPixelsSmall, L"<2MP", 0u, false},
-            {ThumbnailFilterPixelsMedium, L"2–12MP", 0u, false},
-            {ThumbnailFilterPixelsLarge, L">12MP", 0u, false}
-        });
+            if (!draft.excludeKeywords.empty()) {
+                const float tagH = UiF(22.0f);
+                const float tagGap = UiF(5.0f);
+                float tx = col2Left;
+                for (std::size_t i = 0; i < draft.excludeKeywords.size(); ++i) {
+                    const std::wstring text = draft.excludeKeywords[i] + L"  ×";
+                    const float tagW = std::min(colW, std::max(UiF(42.0f), std::ceil(MeasureSingleLineTextWidth(text)) + UiF(16.0f)));
+                    if (tx > col2Left && tx + tagW > col2Right) {
+                        tx = col2Left;
+                        y2 += tagH + UiF(5.0f);
+                    }
+                    out.excludeTags.push_back({0u, text, D2D1::RectF(tx, y2, std::min(col2Right, tx + tagW), y2 + tagH), true, static_cast<int>(i)});
+                    tx += tagW + tagGap;
+                }
+                y2 += tagH + UiF(5.0f);
+            }
+            out.labels.push_back({L"命中任意排除词的文件将被隐藏。", D2D1::RectF(col2Left, y2, col2Right, y2 + UiF(18.0f)), DWRITE_TEXT_ALIGNMENT_LEADING, true, false});
+            y2 += UiF(22.0f);
+        }
 
-        addChipFlow(L"构图", {
-            {ThumbnailFilterOrientLandscape, L"横向", 0u, false},
-            {ThumbnailFilterOrientPortrait, L"纵向", 0u, false},
-            {ThumbnailFilterOrientSquare, L"方形", 0u, false},
-            {ThumbnailFilterRatio11, L"1:1", 0u, true},
-            {ThumbnailFilterRatio43, L"4:3", 0u, false},
-            {ThumbnailFilterRatio32, L"3:2", 0u, false},
-            {ThumbnailFilterRatio169, L"16:9", 0u, false}
-        });
+        out.dashedLines.push_back({D2D1::Point2F(col2Left, y2), D2D1::Point2F(col2Right, y2)});
+        y2 += UiF(12.0f);
 
-        out.contentHeight = (y - rowGap) - (top + padTop) + padTop * 2.0f;
-        const float desiredBottom = top + out.contentHeight + customBarHeight;
-        out.panelBottom = std::max(top + customBarHeight + UiF(40.0f), std::min(maxBottom, desiredBottom));
-        out.scrollArea = D2D1::RectF(left + UiF(1.0f), top + UiF(4.0f),
-            right - UiF(1.0f), std::max(top + UiF(4.0f), out.panelBottom - customBarHeight - UiF(2.0f)));
+        {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                L"包含文件格式", D2D1::RectF(col2Left, y2, col2Left + UiF(110.0f), y2 + UiF(22.0f))});
+            out.labels.push_back({L"可多选", D2D1::RectF(col2Right - UiF(60.0f), y2, col2Right, y2 + UiF(22.0f)), DWRITE_TEXT_ALIGNMENT_TRAILING, true, false});
+            y2 += UiF(26.0f);
+
+            const float chipH = UiF(25.0f);
+            const float chipGap = UiF(6.0f);
+            const float lineGap = UiF(5.0f);
+            float cx = col2Left;
+            for (const auto& [cmd, label, typeBit] : std::initializer_list<std::tuple<UINT, const wchar_t*, std::uint32_t>>{
+                {ThumbnailFilterTypeJpg, L"JPG", fasticc::kThumbnailTypeMaskJpg},
+                {ThumbnailFilterTypePng, L"PNG", fasticc::kThumbnailTypeMaskPng},
+                {ThumbnailFilterTypeWebp, L"WEBP", fasticc::kThumbnailTypeMaskWebp},
+                {ThumbnailFilterTypeGif, L"GIF", fasticc::kThumbnailTypeMaskGif},
+                {ThumbnailFilterTypeTiff, L"TIFF", fasticc::kThumbnailTypeMaskTiff},
+                {ThumbnailFilterTypePsd, L"PSD", fasticc::kThumbnailTypeMaskPsd},
+                {ThumbnailFilterTypeRaw, L"RAW", fasticc::kThumbnailTypeMaskRaw},
+                {ThumbnailFilterTypeHdr, L"HDR", fasticc::kThumbnailTypeMaskHdr},
+                {ThumbnailFilterTypeVec, L"矢量", fasticc::kThumbnailTypeMaskVec},
+                {ThumbnailFilterType3d, L"3D", fasticc::kThumbnailTypeMask3d},
+                {ThumbnailFilterTypePdf, L"PDF", fasticc::kThumbnailTypeMaskPdf}
+            }) {
+                const float chipW = std::min(colW, std::max(UiF(38.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(18.0f)));
+                if (cx > col2Left && cx + chipW > col2Right) {
+                    cx = col2Left;
+                    y2 += chipH + lineGap;
+                }
+                const bool avail = presentMask == 0u || (presentMask & typeBit) != 0u;
+                out.chips.push_back(ThumbnailFilterChipSlot{
+                    cmd, label, D2D1::RectF(cx, y2, std::min(col2Right, cx + chipW), y2 + chipH),
+                    avail, false, 0.0f, 0.0f, 0.0f});
+                cx += chipW + chipGap;
+            }
+            y2 += chipH + UiF(6.0f);
+
+            const std::wstring toggleText = thumbnailFilterAdvancedExtExpanded_
+                ? L"▾ 按具体扩展名筛选（高级）"
+                : L"▸ 按具体扩展名筛选（高级）";
+            out.advancedExtToggleRect = D2D1::RectF(col2Left, y2, col2Right, y2 + UiF(22.0f));
+            y2 += UiF(24.0f);
+
+            if (thumbnailFilterAdvancedExtExpanded_) {
+                const auto presentExts = ThumbnailPresentExactExtensions();
+                const float boxPad = UiF(8.0f);
+                const float boxTop = y2;
+                float exY = boxTop + boxPad;
+                if (presentExts.empty()) {
+                    exY += UiF(22.0f);
+                } else {
+                    float exX = col2Left + boxPad;
+                    const float exMaxX = col2Right - boxPad;
+                    const float exH = UiF(22.0f);
+                    for (std::size_t i = 0; i < presentExts.size(); ++i) {
+                        const std::wstring& ext = presentExts[i];
+                        const float extW = std::min(colW - boxPad * 2.0f,
+                            std::max(UiF(38.0f), std::ceil(MeasureSingleLineTextWidth(ext)) + UiF(14.0f)));
+                        if (exX > col2Left + boxPad && exX + extW > exMaxX) {
+                            exX = col2Left + boxPad;
+                            exY += exH + UiF(5.0f);
+                        }
+                        const bool activeExt = std::any_of(draft.exactExtensions.begin(), draft.exactExtensions.end(),
+                            [&](const std::wstring& item) { return _wcsicmp(item.c_str(), ext.c_str()) == 0; });
+                        out.exactExtChips.push_back({0u, ext, D2D1::RectF(exX, exY, std::min(exMaxX, exX + extW), exY + exH), activeExt, static_cast<int>(i)});
+                        exX += extW + UiF(5.0f);
+                    }
+                    exY += exH;
+                }
+                const float boxBottom = exY + boxPad;
+                out.advancedExtBoxRect = D2D1::RectF(col2Left, boxTop, col2Right, boxBottom);
+                y2 = boxBottom + UiF(8.0f);
+            }
+            (void)toggleText;
+        }
+
+        out.dashedLines.push_back({D2D1::Point2F(col2Left, y2), D2D1::Point2F(col2Right, y2)});
+        y2 += UiF(12.0f);
+
+        {
+            out.headings.push_back(ThumbnailFilterGroupHeading{
+                L"构图与比例", D2D1::RectF(col2Left, y2, col2Left + UiF(100.0f), y2 + UiF(22.0f))});
+            y2 += UiF(26.0f);
+
+            const float segH = UiF(26.0f);
+            const float segW = colW * 0.25f;
+            float sx = col2Left;
+            for (const auto& [cmd, label] : std::initializer_list<std::pair<UINT, const wchar_t*>>{
+                {ThumbnailFilterOrientAny, L"不限"},
+                {ThumbnailFilterOrientLandscape, L"横向"},
+                {ThumbnailFilterOrientPortrait, L"纵向"},
+                {ThumbnailFilterOrientSquare, L"方形"}
+            }) {
+                out.orientChips.push_back(ThumbnailFilterChipSlot{
+                    cmd, label, D2D1::RectF(sx, y2, sx + segW, y2 + segH), true, false, 0.0f, 0.0f, 0.0f});
+                sx += segW;
+            }
+            y2 += segH + UiF(8.0f);
+
+            const float ratioLabelW = UiF(58.0f);
+            const float chipH = UiF(24.0f);
+            out.labels.push_back({L"常用比例", D2D1::RectF(col2Left, y2, col2Left + ratioLabelW, y2 + chipH), DWRITE_TEXT_ALIGNMENT_LEADING, true, false});
+            float rx = col2Left + ratioLabelW;
+            for (const auto& [cmd, label] : std::initializer_list<std::pair<UINT, const wchar_t*>>{
+                {ThumbnailFilterRatio11, L"1:1"},
+                {ThumbnailFilterRatio43, L"4:3"},
+                {ThumbnailFilterRatio32, L"3:2"},
+                {ThumbnailFilterRatio169, L"16:9"}
+            }) {
+                const float chipW = std::min(col2Right - rx, std::max(UiF(36.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(16.0f)));
+                if (chipW <= UiF(10.0f)) break;
+                out.chips.push_back(ThumbnailFilterChipSlot{
+                    cmd, label, D2D1::RectF(rx, y2, rx + chipW, y2 + chipH), true, false, 0.0f, 0.0f, 0.0f});
+                rx += chipW + UiF(6.0f);
+            }
+            y2 += chipH + UiF(8.0f);
+        }
+
+        const float maxBodyBottom = std::max(y1, y2);
+        out.contentHeight = (maxBodyBottom - bodyStartY) + padTop * 2.0f;
+        const float desiredBottom = top + headerH + out.contentHeight + footerH;
+        out.panelBottom = std::max(top + headerH + footerH + UiF(60.0f), std::min(maxBottom, desiredBottom));
+        out.footerRect = D2D1::RectF(left, out.panelBottom - footerH, right, out.panelBottom);
+        const float resetW = UiF(out.twoColumn ? 112.0f : 84.0f);
+        const float btnTop = out.footerRect.top + UiF(8.0f);
+        const float btnBottom = out.footerRect.bottom - UiF(8.0f);
+        out.footerResetRect = D2D1::RectF(left + padX, btnTop, left + padX + resetW, btnBottom);
+        out.footerApplyRect = D2D1::RectF(out.footerResetRect.right + UiF(10.0f), btnTop, right - padX, btnBottom);
+
+        out.scrollArea = D2D1::RectF(left + UiF(1.0f), top + headerH + UiF(1.0f),
+            right - UiF(1.0f), std::max(top + headerH + UiF(1.0f), out.footerRect.top - UiF(1.0f)));
         const float visibleH = std::max(0.0f, out.scrollArea.bottom - out.scrollArea.top);
-        out.maxScroll = std::max(0.0f, out.contentHeight - visibleH - UiF(4.0f));
+        out.maxScroll = std::max(0.0f, out.contentHeight - visibleH);
         out.scrollOffset = std::clamp(scrollOffset, 0.0f, out.maxScroll);
         if (out.scrollOffset > 0.0f) {
-            for (auto& h : out.headings) { h.rect.top -= out.scrollOffset; h.rect.bottom -= out.scrollOffset; }
+            const auto shiftRect = [&](D2D1_RECT_F& r) { r.top -= out.scrollOffset; r.bottom -= out.scrollOffset; };
+            for (auto& h : out.headings) shiftRect(h.rect);
+            for (auto& l : out.labels) shiftRect(l.rect);
+            for (auto& line : out.dashedLines) { line.first.y -= out.scrollOffset; line.second.y -= out.scrollOffset; }
             for (auto& c : out.chips) {
-                c.rect.top -= out.scrollOffset; c.rect.bottom -= out.scrollOffset;
+                shiftRect(c.rect);
                 c.dividerTop -= out.scrollOffset; c.dividerBottom -= out.scrollOffset;
             }
-            out.timeModeModifiedRect.top -= out.scrollOffset; out.timeModeModifiedRect.bottom -= out.scrollOffset;
-            out.timeModeCreatedRect.top -= out.scrollOffset; out.timeModeCreatedRect.bottom -= out.scrollOffset;
+            for (auto& q : out.quickLinks) shiftRect(q.rect);
+            for (auto& t : out.excludeTags) shiftRect(t.rect);
+            for (auto& e : out.exactExtChips) shiftRect(e.rect);
+            for (auto& o : out.orientChips) shiftRect(o.rect);
+            shiftRect(out.timeModeModifiedRect);
+            shiftRect(out.timeModeCreatedRect);
+            shiftRect(out.dateStartRect);
+            shiftRect(out.dateEndRect);
+            shiftRect(out.sizeMinRect);
+            shiftRect(out.sizeMaxRect);
+            shiftRect(out.minWidthRect);
+            shiftRect(out.minHeightRect);
+            shiftRect(out.excludeInputRect);
+            shiftRect(out.advancedExtToggleRect);
+            shiftRect(out.advancedExtBoxRect);
         }
         return out;
+    }
+
+    enum class ThumbnailQuickFilterPopup : std::uint8_t { None = 0, Time, Size, Resolution };
+
+    D2D1_RECT_F BuildThumbnailQuickFilterPopupRect(
+        const NormalThumbnailBrowserChromeLayout& layout, ThumbnailQuickFilterPopup kind, bool compact) const {
+        D2D1_RECT_F anchor = layout.filterButton;
+        if (kind == ThumbnailQuickFilterPopup::Time && layout.quickTimeButton.right > layout.quickTimeButton.left) {
+            anchor = layout.quickTimeButton;
+        } else if (kind == ThumbnailQuickFilterPopup::Size && layout.quickSizeButton.right > layout.quickSizeButton.left) {
+            anchor = layout.quickSizeButton;
+        } else if (kind == ThumbnailQuickFilterPopup::Resolution && layout.quickResButton.right > layout.quickResButton.left) {
+            anchor = layout.quickResButton;
+        }
+        const float margin = UiF(compact ? 6.0f : 12.0f);
+        const float width = UiF(186.0f);
+        const float left = std::max(layout.canvas.left + margin,
+            std::min(anchor.left, layout.canvas.right - margin - width));
+        const float right = std::min(layout.canvas.right - margin, left + width);
+        const float top = layout.topBar.bottom + UiF(compact ? 5.0f : 6.0f);
+        const int rowCount = (kind == ThumbnailQuickFilterPopup::Resolution) ? 6 : 5;
+        const float height = UiF(32.0f) + static_cast<float>(rowCount) * UiF(28.0f) + UiF(8.0f) + UiF(32.0f) + UiF(8.0f);
+        const float bottom = std::min(layout.canvas.bottom - UiF(compact ? 8.0f : 12.0f), top + height);
+        return D2D1::RectF(left, top, right, bottom);
     }
 
     float ThumbnailBrowserContentBottom(const D2D1_RECT_F& canvas) const {
@@ -31536,7 +32493,10 @@ void RefreshUiFeedbackTicker() {
         const float cmdRightLimit = layout.canvas.right - edgePad;
         const float cmdAvailable = std::max(UiF(compact ? 140.0f : 160.0f), cmdRightLimit - x);
         const int filterCount = ThumbnailActiveFilterCount();
-        layout.filterLabel = filterCount ? L"筛选 · " + std::to_wstring(filterCount) : L"筛选";
+        layout.quickTimeLabel = ThumbnailQuickTimeLabel();
+        layout.quickSizeLabel = ThumbnailQuickSizeLabel();
+        layout.quickResLabel = ThumbnailQuickResLabel();
+        layout.filterLabel = filterCount ? L"筛选条件 · " + std::to_wstring(filterCount) : L"筛选条件";
         layout.filterResetLabel = filterCount ? L"重置" : L"";
         layout.sortLabel = ThumbnailSortLabel();
         layout.similarityLabel = compact ? L"相似度" : L"相似度匹配";
@@ -31546,6 +32506,9 @@ void RefreshUiFeedbackTicker() {
         layout.sortDirectionIconOnly = false;
         bool compactSizeSeg = false;
 
+        const auto measureQuickDropdownW = [&](const std::wstring& label) {
+            return std::max(UiF(72.0f), std::ceil(MeasureSingleLineTextWidth(label)) + UiF(28.0f));
+        };
         const auto measureDropdownW = [&](const std::wstring& label, float minW) {
             return std::max(minW, std::ceil(MeasureSingleLineTextWidth(label)) + UiF(24.0f) + UiF(18.0f) + UiF(compact ? 8.0f : 10.0f));
         };
@@ -31572,6 +32535,11 @@ void RefreshUiFeedbackTicker() {
         const float dirSimGap = gap + UiF(compact ? 1.0f : 2.0f);
         const float collageGap = compact ? 0.0f : gap;
         const float cmdGaps = resetGap + gap + sortDirGap + UiF(2.0f) + dirSimGap + gap + gap + collageGap + UiF(4.0f);
+        const float quickTimeW = measureQuickDropdownW(layout.quickTimeLabel);
+        const float quickSizeW = measureQuickDropdownW(layout.quickSizeLabel);
+        const float quickResW = measureQuickDropdownW(layout.quickResLabel);
+        const float quickClusterW = quickTimeW + quickSizeW + quickResW + gap * 3.0f;
+        layout.showQuickFilterPills = !compact && (cmdAvailable >= UiF(920.0f));
         auto computeWidths = [&](float& filterW, float& resetW, float& sortW, float& dirW, float& simW, float& cmpW, float& colW, float& sizeSegW) {
             filterW = measureDropdownW(layout.filterLabel, UiF(compact ? 68.0f : 78.0f));
             resetW = measureResetW();
@@ -31583,11 +32551,13 @@ void RefreshUiFeedbackTicker() {
             sizeSegW = compact
                 ? (compactSizeSeg ? UiF(22.0f) : UiF(28.0f))
                 : (compactSizeSeg ? UiF(24.0f) : UiF(32.0f));
-            return filterW + resetW + sortW + dirW * 2.0f + simW + cmpW + colW + sizeSegW * 3.0f + cmdGaps;
+            return (layout.showQuickFilterPills ? quickClusterW : 0.0f) +
+                filterW + resetW + sortW + dirW * 2.0f + simW + cmpW + colW + sizeSegW * 3.0f + cmdGaps;
         };
         float filterW = 0.0f, resetW = 0.0f, sortW = 0.0f, dirW = 0.0f, simW = 0.0f, cmpW = 0.0f, colW = 0.0f, sizeSegW = 0.0f;
         float totalCmdW = computeWidths(filterW, resetW, sortW, dirW, simW, cmpW, colW, sizeSegW);
         if (totalCmdW > cmdAvailable) {
+            layout.filterLabel = filterCount ? L"筛选 · " + std::to_wstring(filterCount) : L"筛选";
             layout.sortDirectionIconOnly = true;
             totalCmdW = computeWidths(filterW, resetW, sortW, dirW, simW, cmpW, colW, sizeSegW);
         }
@@ -31610,6 +32580,10 @@ void RefreshUiFeedbackTicker() {
             layout.similarityLabel = L"相似";
             totalCmdW = computeWidths(filterW, resetW, sortW, dirW, simW, cmpW, colW, sizeSegW);
         }
+        if (layout.showQuickFilterPills && totalCmdW > cmdAvailable) {
+            layout.showQuickFilterPills = false;
+            totalCmdW = computeWidths(filterW, resetW, sortW, dirW, simW, cmpW, colW, sizeSegW);
+        }
         if (totalCmdW > cmdAvailable && totalCmdW > cmdGaps + UiF(1.0f)) {
             const float scale = std::max(0.45f, (cmdAvailable - cmdGaps) / (totalCmdW - cmdGaps));
             filterW = std::floor(filterW * scale);
@@ -31620,6 +32594,14 @@ void RefreshUiFeedbackTicker() {
             cmpW = std::floor(cmpW * scale);
             colW = std::floor(colW * scale);
             sizeSegW = std::max(UiF(compact ? 18.0f : 20.0f), std::floor(sizeSegW * scale));
+        }
+        if (layout.showQuickFilterPills) {
+            layout.quickTimeButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + quickTimeW), commandBottom);
+            x = layout.quickTimeButton.right + gap;
+            layout.quickSizeButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + quickSizeW), commandBottom);
+            x = layout.quickSizeButton.right + gap;
+            layout.quickResButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + quickResW), commandBottom);
+            x = layout.quickResButton.right + gap;
         }
         layout.filterButton = D2D1::RectF(x, commandTop, std::min(cmdRightLimit, x + filterW), commandBottom);
         if (filterCount > 0 && resetW > UiF(1.0f)) {
@@ -31700,32 +32682,22 @@ void RefreshUiFeedbackTicker() {
         const bool ownsExpandedChrome = !compact || thumbnailChromeActiveComparePane_ == comparePane;
         if (normalThumbnailFilterExpanded_ && ownsExpandedChrome) {
             const float margin = edgePad;
-            const float width = compact
-                ? std::min(UiF(620.0f), std::max(UiF(430.0f), layout.canvas.right - layout.filterButton.left - margin))
-                : std::min(UiF(690.0f), std::max(UiF(560.0f), layout.canvas.right - layout.filterButton.left - UiF(14.0f)));
+            const float maxPanelW = std::max(UiF(240.0f), layout.canvas.right - layout.canvas.left - margin * 2.0f);
+            const float width = std::min(maxPanelW, compact ? UiF(620.0f) : UiF(690.0f));
+            layout.popupCompact = compact;
+            const float desiredLeft = layout.showQuickFilterPills ? layout.quickTimeButton.left : layout.filterButton.left;
             const float left = std::max(layout.canvas.left + margin,
-                std::min(layout.filterButton.left, layout.canvas.right - margin - width));
+                std::min(desiredLeft, layout.canvas.right - margin - width));
             const float top = layout.topBar.bottom + UiF(compact ? 5.0f : 6.0f);
             const float right = std::min(layout.canvas.right - margin, left + width);
             const float maxBottom = layout.canvas.bottom - UiF(compact ? 8.0f : 12.0f);
-            const float customBarHeight = UiF(compact ? 44.0f : 46.0f);
-            const auto popup = BuildThumbnailFilterPopupLayout(left, top, right, maxBottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+            const auto popup = BuildThumbnailFilterPopupLayout(left, top, right, maxBottom, thumbnailFilterPopupScrollOffset_, compact);
             layout.popupPanel = D2D1::RectF(left, top, right, popup.panelBottom);
-            const float customTop = layout.popupPanel.bottom - customBarHeight;
-            const float applyW = UiF(compact ? 56.0f : 60.0f);
-            const float applyMargin = UiF(compact ? 8.0f : 12.0f);
-            const float customResetW = UiF(compact ? 54.0f : 62.0f);
-            const float btnTop = customTop + UiF(compact ? 7.0f : 8.0f);
-            const float btnBottom = customTop + UiF(compact ? 35.0f : 36.0f);
-            layout.customFilterApplyButton = D2D1::RectF(
-                layout.popupPanel.right - applyMargin - applyW, btnTop,
-                layout.popupPanel.right - applyMargin, btnBottom);
-            layout.customFilterResetButton = D2D1::RectF(
-                layout.customFilterApplyButton.left - UiF(6.0f) - customResetW, btnTop,
-                layout.customFilterApplyButton.left - UiF(6.0f), btnBottom);
-            layout.customFilterField = D2D1::RectF(
-                layout.popupPanel.left + UiF(compact ? 68.0f : 70.0f), btnTop,
-                layout.customFilterResetButton.left - UiF(compact ? 6.0f : 8.0f), btnBottom);
+            layout.customFilterResetButton = popup.footerResetRect;
+            layout.customFilterApplyButton = popup.footerApplyRect;
+            layout.customFilterField = D2D1::RectF();
+        } else if (thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None && ownsExpandedChrome) {
+            layout.popupPanel = BuildThumbnailQuickFilterPopupRect(layout, thumbnailQuickFilterPopup_, compact);
         } else if (normalThumbnailSortExpanded_ && ownsExpandedChrome) {
             const float width = compact
                 ? std::min(UiF(210.0f), std::max(UiF(168.0f), layout.canvas.right - layout.sortButton.left - UiF(6.0f)))
@@ -32032,7 +33004,7 @@ void RefreshUiFeedbackTicker() {
     int ThumbnailInputComparePane() const noexcept {
         if (workspaceMode_ != WorkspaceMode::Compare || ComparePaneCount() == 0) return -1;
         const HWND focus = GetFocus();
-        if (focus && (focus == thumbnailSearchEdit_ || focus == thumbnailCustomFilterEdit_) &&
+        if (focus && (focus == thumbnailSearchEdit_ || IsThumbnailFilterEditHwnd(focus)) &&
             thumbnailChromeActiveComparePane_ >= 0 && thumbnailChromeActiveComparePane_ < ComparePaneCount() &&
             ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
         const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
@@ -32059,6 +33031,11 @@ void RefreshUiFeedbackTicker() {
         if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return true; }
         if (normalThumbnailSortExpanded_) {
             normalThumbnailSortExpanded_ = false;
+            InvalidateImageViewport();
+            return true;
+        }
+        if (thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None) {
+            thumbnailQuickFilterPopup_ = ThumbnailQuickFilterPopup::None;
             InvalidateImageViewport();
             return true;
         }
@@ -32112,6 +33089,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     void PruneThumbnailInputSelection() {
+        NavigationUiTrace uiTrace(L"PruneThumbnailInputSelection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
+        if (normalThumbnailSelection_.empty()) {
+            normalThumbnailSelectionAnchor_.reset();
+            return;
+        }
         const auto candidates = ThumbnailInputCandidates();
         normalThumbnailSelection_.erase(std::remove_if(normalThumbnailSelection_.begin(), normalThumbnailSelection_.end(),
             [&](const auto& path) {
@@ -32178,7 +33160,7 @@ void RefreshUiFeedbackTicker() {
         const bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const HWND focus = GetFocus();
-        const bool editFocused = (focus && (focus == thumbnailSearchEdit_ || focus == thumbnailCustomFilterEdit_));
+        const bool editFocused = (focus && (focus == thumbnailSearchEdit_ || IsThumbnailFilterEditHwnd(focus)));
         if (ctrlDown && (key == 'F' || key == 'f')) {
             EnsureThumbnailSearchEdit();
             LayoutThumbnailSearchEdit();
@@ -32191,7 +33173,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!editFocused && workspaceMode_ == WorkspaceMode::Normal &&
             normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing &&
-            !normalThumbnailFilterExpanded_ && !normalThumbnailSortExpanded_) {
+            !AnyThumbnailPopupExpanded()) {
             const auto& folders = ThumbnailBrowserChildFolders();
             const auto& candidates = NormalThumbnailBrowserCandidateIndices();
             const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
@@ -32371,20 +33353,261 @@ void RefreshUiFeedbackTicker() {
         return DefSubclassProc(edit, message, wParam, lParam);
     }
 
-    void EnsureThumbnailCustomFilterEdit() {
-        if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) return;
-        thumbnailCustomFilterEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
-            0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kThumbnailCustomFilterEdit)), instance_, nullptr);
-        if (thumbnailCustomFilterEdit_) {
-            SetWindowSubclass(thumbnailCustomFilterEdit_, ThumbnailCustomFilterEditSubclassProc,
-                kThumbnailCustomFilterEdit, reinterpret_cast<DWORD_PTR>(this));
-            SendMessageW(thumbnailCustomFilterEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
-            fasticc::MakeEditControlVerticallyCentered(thumbnailCustomFilterEdit_);
-            SendMessageW(thumbnailCustomFilterEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(8), Ui(8)));
-            SendMessageW(thumbnailCustomFilterEdit_, EM_SETCUEBANNER, TRUE,
-                reinterpret_cast<LPARAM>(L"例如：宽>=2560 高>=1440 大小>=5MB 修改<=14天"));
-            SetWindowTextW(thumbnailCustomFilterEdit_, thumbnailCustomFilterExpression_.c_str());
+    static LRESULT CALLBACK ThumbnailFilterPanelEditSubclassProc(
+        HWND edit, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR owner) {
+        auto* app = reinterpret_cast<ViewerApp*>(owner);
+        TrackEditImeComposition(edit, message);
+        if (message == WM_KEYDOWN && wParam == VK_ESCAPE && !EditImeComposing(edit)) {
+            app->CloseThumbnailPopupPanels(true);
+            return 0;
         }
+        if (message == WM_KEYDOWN && wParam == VK_RETURN && !EditImeComposing(edit)) {
+            if (id == kThumbnailFilterExcludeEdit) {
+                app->AddThumbnailFilterDraftExcludeKeywordFromControl();
+            } else {
+                app->CommitThumbnailFilterDraft();
+            }
+            return 0;
+        }
+        if (message == WM_CHAR && (wParam == L'\r' || wParam == VK_ESCAPE)) {
+            return 0;
+        }
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(edit, ThumbnailFilterPanelEditSubclassProc, id);
+        return DefSubclassProc(edit, message, wParam, lParam);
+    }
+
+    static std::wstring ReadEditWindowTextTrimmed(HWND edit) {
+        if (!edit || !IsWindow(edit)) return {};
+        const int length = GetWindowTextLengthW(edit);
+        std::wstring text(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+        if (length > 0) GetWindowTextW(edit, text.data(), length + 1);
+        text.resize(static_cast<std::size_t>(std::max(0, length)));
+        while (!text.empty() && std::iswspace(text.front())) text.erase(text.begin());
+        while (!text.empty() && std::iswspace(text.back())) text.pop_back();
+        return text;
+    }
+
+    void EnsureThumbnailFilterPanelEdits() {
+        auto ensureEdit = [&](HWND& handle, UINT id, const wchar_t* cue) {
+            if (handle && IsWindow(handle)) return;
+            handle = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
+            if (handle) {
+                SetWindowSubclass(handle, ThumbnailFilterPanelEditSubclassProc, id, reinterpret_cast<DWORD_PTR>(this));
+                SendMessageW(handle, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
+                fasticc::MakeEditControlVerticallyCentered(handle);
+                SendMessageW(handle, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(6), Ui(6)));
+                SendMessageW(handle, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+            }
+        };
+        ensureEdit(thumbnailFilterDateStartEdit_, kThumbnailFilterDateStartEdit, L"YYYY-MM-DD");
+        ensureEdit(thumbnailFilterDateEndEdit_, kThumbnailFilterDateEndEdit, L"YYYY-MM-DD");
+        ensureEdit(thumbnailFilterSizeMinEdit_, kThumbnailFilterSizeMinEdit, L"最小");
+        ensureEdit(thumbnailFilterSizeMaxEdit_, kThumbnailFilterSizeMaxEdit, L"最大");
+        ensureEdit(thumbnailFilterMinWidthEdit_, kThumbnailFilterMinWidthEdit, L"最小宽");
+        ensureEdit(thumbnailFilterMinHeightEdit_, kThumbnailFilterMinHeightEdit, L"最小高");
+        ensureEdit(thumbnailFilterExcludeEdit_, kThumbnailFilterExcludeEdit, L"输入后回车添加，如 _thumb");
+    }
+
+    void EnsureThumbnailCustomFilterEdit() {
+        if (!thumbnailCustomFilterEdit_ || !IsWindow(thumbnailCustomFilterEdit_)) {
+            thumbnailCustomFilterEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
+                0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kThumbnailCustomFilterEdit)), instance_, nullptr);
+            if (thumbnailCustomFilterEdit_) {
+                SetWindowSubclass(thumbnailCustomFilterEdit_, ThumbnailCustomFilterEditSubclassProc,
+                    kThumbnailCustomFilterEdit, reinterpret_cast<DWORD_PTR>(this));
+                SendMessageW(thumbnailCustomFilterEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
+                fasticc::MakeEditControlVerticallyCentered(thumbnailCustomFilterEdit_);
+                SendMessageW(thumbnailCustomFilterEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(8), Ui(8)));
+                SendMessageW(thumbnailCustomFilterEdit_, EM_SETCUEBANNER, TRUE,
+                    reinterpret_cast<LPARAM>(L"例如：宽>=2560 高>=1440 大小>=5MB 修改<=14天"));
+                SetWindowTextW(thumbnailCustomFilterEdit_, thumbnailCustomFilterExpression_.c_str());
+            }
+        }
+        EnsureThumbnailFilterPanelEdits();
+    }
+
+    static std::wstring FormatThumbnailMegabytesValue(std::uint64_t bytes) {
+        if (bytes == 0u) return {};
+        const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+        wchar_t buf[32]{};
+        if (std::fabs(mb - std::round(mb)) < 0.01) {
+            swprintf_s(buf, L"%llu", static_cast<unsigned long long>(std::llround(mb)));
+        } else {
+            swprintf_s(buf, L"%.2f", mb);
+            std::wstring s(buf);
+            while (!s.empty() && s.back() == L'0') s.pop_back();
+            if (!s.empty() && s.back() == L'.') s.pop_back();
+            return s;
+        }
+        return buf;
+    }
+
+    void SyncThumbnailFilterPanelControlsFromDraft() {
+        EnsureThumbnailFilterPanelEdits();
+        thumbnailFilterSyncingControls_ = true;
+        const auto& f = thumbnailFilterDraft_;
+        const bool useCreated = ThumbnailFilterDraftTimeUsesCreated();
+        std::wstring startDateText, endDateText;
+        if (useCreated) {
+            if (f.createdAfterFileTime || f.createdBeforeFileTime) {
+                startDateText = FormatThumbnailFilterDateYyyyMmDd(f.createdAfterFileTime);
+                endDateText = FormatThumbnailFilterDateYyyyMmDd(f.createdBeforeFileTime);
+            } else if (f.createdWithinDays > 0) {
+                startDateText = FormatThumbnailFilterDateYyyyMmDd(ThumbnailFilterDaysAgoStartUtcFileTime(f.createdWithinDays));
+                endDateText = FormatThumbnailFilterDateYyyyMmDd(ThumbnailFilterTodayUtcFileTime());
+            }
+        } else {
+            if (f.modifiedAfterFileTime || f.modifiedBeforeFileTime) {
+                startDateText = FormatThumbnailFilterDateYyyyMmDd(f.modifiedAfterFileTime);
+                endDateText = FormatThumbnailFilterDateYyyyMmDd(f.modifiedBeforeFileTime);
+            } else if (f.modifiedWithinDays > 0) {
+                startDateText = FormatThumbnailFilterDateYyyyMmDd(ThumbnailFilterDaysAgoStartUtcFileTime(f.modifiedWithinDays));
+                endDateText = FormatThumbnailFilterDateYyyyMmDd(ThumbnailFilterTodayUtcFileTime());
+            }
+        }
+        if (thumbnailFilterDateStartEdit_) SetWindowTextW(thumbnailFilterDateStartEdit_, startDateText.c_str());
+        if (thumbnailFilterDateEndEdit_) SetWindowTextW(thumbnailFilterDateEndEdit_, endDateText.c_str());
+
+        const std::wstring minSizeText = FormatThumbnailMegabytesValue(f.minimumBytes);
+        const std::wstring maxSizeText = FormatThumbnailMegabytesValue(f.maximumBytes);
+        if (thumbnailFilterSizeMinEdit_) SetWindowTextW(thumbnailFilterSizeMinEdit_, minSizeText.c_str());
+        if (thumbnailFilterSizeMaxEdit_) SetWindowTextW(thumbnailFilterSizeMaxEdit_, maxSizeText.c_str());
+
+        const std::wstring minWText = f.minimumWidth ? std::to_wstring(f.minimumWidth) : L"";
+        const std::wstring minHText = f.minimumHeight ? std::to_wstring(f.minimumHeight) : L"";
+        if (thumbnailFilterMinWidthEdit_) SetWindowTextW(thumbnailFilterMinWidthEdit_, minWText.c_str());
+        if (thumbnailFilterMinHeightEdit_) SetWindowTextW(thumbnailFilterMinHeightEdit_, minHText.c_str());
+        thumbnailFilterSyncingControls_ = false;
+    }
+
+    void ParseThumbnailFilterDraftFieldsFromControls(UINT changedId = 0u) {
+        auto& f = thumbnailFilterDraft_;
+        const bool useCreated = ThumbnailFilterDraftTimeUsesCreated();
+        if (changedId == 0u || changedId == kThumbnailFilterDateStartEdit || changedId == kThumbnailFilterDateEndEdit) {
+            const std::wstring startRaw = ReadEditWindowTextTrimmed(thumbnailFilterDateStartEdit_);
+            const std::wstring endRaw = ReadEditWindowTextTrimmed(thumbnailFilterDateEndEdit_);
+            std::uint64_t afterFt = 0u, beforeFt = 0u;
+            const bool startOk = ParseThumbnailFilterDateYyyyMmDd(startRaw, false, afterFt);
+            const bool endOk = ParseThumbnailFilterDateYyyyMmDd(endRaw, true, beforeFt);
+            if (startRaw.empty() && endRaw.empty()) {
+                f.createdWithinDays = 0;
+                f.modifiedWithinDays = 0;
+                f.createdAfterFileTime = f.createdBeforeFileTime = 0u;
+                f.modifiedAfterFileTime = f.modifiedBeforeFileTime = 0u;
+            } else if ((startRaw.empty() || startOk) && (endRaw.empty() || endOk)) {
+                f.createdWithinDays = 0;
+                f.modifiedWithinDays = 0;
+                if (useCreated) {
+                    f.createdAfterFileTime = startOk ? afterFt : 0u;
+                    f.createdBeforeFileTime = endOk ? beforeFt : 0u;
+                    f.modifiedAfterFileTime = f.modifiedBeforeFileTime = 0u;
+                } else {
+                    f.modifiedAfterFileTime = startOk ? afterFt : 0u;
+                    f.modifiedBeforeFileTime = endOk ? beforeFt : 0u;
+                    f.createdAfterFileTime = f.createdBeforeFileTime = 0u;
+                }
+            }
+        }
+        if (changedId == 0u || changedId == kThumbnailFilterSizeMinEdit || changedId == kThumbnailFilterSizeMaxEdit) {
+            const std::wstring minRaw = ReadEditWindowTextTrimmed(thumbnailFilterSizeMinEdit_);
+            const std::wstring maxRaw = ReadEditWindowTextTrimmed(thumbnailFilterSizeMaxEdit_);
+            double vMin = 0.0, vMax = 0.0;
+            if (minRaw.empty()) {
+                f.minimumBytes = 0u;
+            } else if (ParseThumbnailCustomScalar(minRaw, vMin)) {
+                f.minimumBytes = static_cast<std::uint64_t>(std::clamp(vMin * 1024.0 * 1024.0, 0.0, 9.0e18));
+            }
+            if (maxRaw.empty()) {
+                f.maximumBytes = 0u;
+            } else if (ParseThumbnailCustomScalar(maxRaw, vMax)) {
+                f.maximumBytes = static_cast<std::uint64_t>(std::clamp(vMax * 1024.0 * 1024.0, 0.0, 9.0e18));
+            }
+        }
+        if (changedId == 0u || changedId == kThumbnailFilterMinWidthEdit || changedId == kThumbnailFilterMinHeightEdit) {
+            const std::wstring wRaw = ReadEditWindowTextTrimmed(thumbnailFilterMinWidthEdit_);
+            const std::wstring hRaw = ReadEditWindowTextTrimmed(thumbnailFilterMinHeightEdit_);
+            double vw = 0.0, vh = 0.0;
+            if (wRaw.empty()) {
+                f.minimumWidth = 0u;
+            } else if (ParseThumbnailCustomScalar(wRaw, vw)) {
+                f.minimumWidth = static_cast<std::uint32_t>(std::clamp(vw, 0.0, 1000000.0));
+            }
+            if (hRaw.empty()) {
+                f.minimumHeight = 0u;
+            } else if (ParseThumbnailCustomScalar(hRaw, vh)) {
+                f.minimumHeight = static_cast<std::uint32_t>(std::clamp(vh, 0.0, 1000000.0));
+            }
+        }
+    }
+
+    void AddThumbnailFilterDraftExcludeKeywordFromControl() {
+        std::wstring kw = ReadEditWindowTextTrimmed(thumbnailFilterExcludeEdit_);
+        if (kw.empty()) return;
+        if (kw.size() > 20u) kw.resize(20u);
+        if (thumbnailFilterDraft_.excludeKeywords.size() >= 5u) {
+            ShowToast(L"排除关键词最多添加 5 个", fasticc::UiToastKind::WarningOrError);
+            return;
+        }
+        const bool exists = std::any_of(thumbnailFilterDraft_.excludeKeywords.begin(),
+            thumbnailFilterDraft_.excludeKeywords.end(),
+            [&](const std::wstring& existing) { return _wcsicmp(existing.c_str(), kw.c_str()) == 0; });
+        if (!exists) {
+            thumbnailFilterDraft_.excludeKeywords.push_back(std::move(kw));
+        }
+        if (thumbnailFilterExcludeEdit_ && IsWindow(thumbnailFilterExcludeEdit_)) {
+            SetWindowTextW(thumbnailFilterExcludeEdit_, L"");
+        }
+        InvalidateImageViewport();
+    }
+
+    void OpenThumbnailFilterPanelWithDraft(bool forceCreatedTime = false) {
+        thumbnailFilterDraft_ = folderBrowse_.ThumbnailFilter();
+        thumbnailFilterDraftTimeUseCreated_ = forceCreatedTime ? true : ThumbnailFilterTimeUsesCreated();
+        if (forceCreatedTime) {
+            if (thumbnailFilterDraft_.modifiedWithinDays > 0 && thumbnailFilterDraft_.createdWithinDays == 0) {
+                thumbnailFilterDraft_.createdWithinDays = thumbnailFilterDraft_.modifiedWithinDays;
+                thumbnailFilterDraft_.modifiedWithinDays = 0;
+            }
+            if ((thumbnailFilterDraft_.modifiedAfterFileTime || thumbnailFilterDraft_.modifiedBeforeFileTime) &&
+                !thumbnailFilterDraft_.createdAfterFileTime && !thumbnailFilterDraft_.createdBeforeFileTime) {
+                thumbnailFilterDraft_.createdAfterFileTime = thumbnailFilterDraft_.modifiedAfterFileTime;
+                thumbnailFilterDraft_.createdBeforeFileTime = thumbnailFilterDraft_.modifiedBeforeFileTime;
+                thumbnailFilterDraft_.modifiedAfterFileTime = thumbnailFilterDraft_.modifiedBeforeFileTime = 0u;
+            }
+        }
+        normalThumbnailFilterExpanded_ = true;
+        thumbnailFilterPopupScrollOffset_ = 0.0f;
+        SyncThumbnailFilterPanelControlsFromDraft();
+        if (thumbnailFilterExcludeEdit_ && IsWindow(thumbnailFilterExcludeEdit_)) {
+            SetWindowTextW(thumbnailFilterExcludeEdit_, L"");
+        }
+        LayoutThumbnailSearchEdit();
+    }
+
+    void CommitThumbnailFilterDraft() {
+        ParseThumbnailFilterDraftFieldsFromControls();
+        if (thumbnailFilterExcludeEdit_ && IsWindow(thumbnailFilterExcludeEdit_)) {
+            std::wstring pendingKw = ReadEditWindowTextTrimmed(thumbnailFilterExcludeEdit_);
+            if (!pendingKw.empty() && thumbnailFilterDraft_.excludeKeywords.size() < 5u) {
+                if (pendingKw.size() > 20u) pendingKw.resize(20u);
+                const bool exists = std::any_of(thumbnailFilterDraft_.excludeKeywords.begin(),
+                    thumbnailFilterDraft_.excludeKeywords.end(),
+                    [&](const std::wstring& existing) { return _wcsicmp(existing.c_str(), pendingKw.c_str()) == 0; });
+                if (!exists) thumbnailFilterDraft_.excludeKeywords.push_back(std::move(pendingKw));
+                SetWindowTextW(thumbnailFilterExcludeEdit_, L"");
+            }
+        }
+        const std::wstring preservedQuery = folderBrowse_.ThumbnailFilter().filenameQuery;
+        const bool preservedSim = folderBrowse_.ThumbnailFilter().similarityEnabled;
+        folderBrowse_.ThumbnailFilter() = thumbnailFilterDraft_;
+        folderBrowse_.ThumbnailFilter().filenameQuery = preservedQuery;
+        folderBrowse_.ThumbnailFilter().similarityEnabled = preservedSim;
+        thumbnailFilterTimeUseCreated_ = thumbnailFilterDraftTimeUseCreated_;
+        thumbnailCustomOwnedMask_ = 0u;
+        thumbnailCustomFilterExpression_.clear();
+        CloseThumbnailPopupPanels(false);
+        ApplyThumbnailFilterMutation();
     }
 
     static void ReplaceAllText(std::wstring& value, const std::wstring& from, const std::wstring& to) {
@@ -32663,11 +33886,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void LayoutThumbnailCustomFilterEdit() {
-        if (!thumbnailCustomFilterEdit_ || !IsWindow(thumbnailCustomFilterEdit_)) return;
-        if (!ViewportThumbnailBrowserActive() || !normalThumbnailFilterExpanded_) {
+        if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) {
             ShowWindow(thumbnailCustomFilterEdit_, SW_HIDE);
+        }
+        if (!ViewportThumbnailBrowserActive() || !normalThumbnailFilterExpanded_) {
+            HideThumbnailCustomFilterEdit();
             return;
         }
+        bool compact = false;
         NormalThumbnailBrowserChromeLayout chrome{};
         if (workspaceMode_ == WorkspaceMode::Normal &&
             normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing) {
@@ -32676,24 +33902,48 @@ void RefreshUiFeedbackTicker() {
             int pane = thumbnailChromeActiveComparePane_;
             if (pane < 0 || pane >= ComparePaneCount() || !ComparePaneShowsThumbnailBrowser(pane) ||
                 compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(pane))].closing) {
-                ShowWindow(thumbnailCustomFilterEdit_, SW_HIDE);
+                HideThumbnailCustomFilterEdit();
                 return;
             }
+            compact = true;
             chrome = BuildCompareThumbnailBrowserChromeLayout(pane);
         } else {
-            ShowWindow(thumbnailCustomFilterEdit_, SW_HIDE);
+            HideThumbnailCustomFilterEdit();
             return;
         }
-        if (chrome.customFilterField.right <= chrome.customFilterField.left) {
-            ShowWindow(thumbnailCustomFilterEdit_, SW_HIDE);
+        if (chrome.popupPanel.right <= chrome.popupPanel.left || chrome.popupPanel.bottom <= chrome.popupPanel.top) {
+            HideThumbnailCustomFilterEdit();
             return;
         }
-        SetWindowPos(thumbnailCustomFilterEdit_, HWND_TOP,
-            static_cast<int>(std::lround(chrome.customFilterField.left + UiF(1.0f))),
-            static_cast<int>(std::lround(chrome.customFilterField.top + UiF(1.0f))),
-            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.right - chrome.customFilterField.left - UiF(2.0f)))),
-            std::max(20, static_cast<int>(std::lround(chrome.customFilterField.bottom - chrome.customFilterField.top - UiF(2.0f)))),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+        EnsureThumbnailFilterPanelEdits();
+        const float maxBottom = chrome.canvas.bottom - UiF(compact ? 8.0f : 12.0f);
+        const auto popup = BuildThumbnailFilterPopupLayout(
+            chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
+            maxBottom, thumbnailFilterPopupScrollOffset_, compact);
+        const auto placeEdit = [&](HWND edit, const D2D1_RECT_F& rect, float rightInsetDip) {
+            if (!edit || !IsWindow(edit)) return;
+            const bool inside = rect.right > rect.left + UiF(8.0f) &&
+                rect.top >= popup.scrollArea.top - UiF(1.0f) &&
+                rect.bottom <= popup.scrollArea.bottom + UiF(1.0f);
+            if (!inside) {
+                ShowWindow(edit, SW_HIDE);
+                return;
+            }
+            const float rightInset = UiF(rightInsetDip);
+            SetWindowPos(edit, HWND_TOP,
+                static_cast<int>(std::lround(rect.left + UiF(1.5f))),
+                static_cast<int>(std::lround(rect.top + UiF(1.5f))),
+                std::max(20, static_cast<int>(std::lround(rect.right - rect.left - UiF(3.0f) - rightInset))),
+                std::max(18, static_cast<int>(std::lround(rect.bottom - rect.top - UiF(3.0f)))),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+        };
+        placeEdit(thumbnailFilterDateStartEdit_, popup.dateStartRect, 0.0f);
+        placeEdit(thumbnailFilterDateEndEdit_, popup.dateEndRect, 0.0f);
+        placeEdit(thumbnailFilterSizeMinEdit_, popup.sizeMinRect, 26.0f);
+        placeEdit(thumbnailFilterSizeMaxEdit_, popup.sizeMaxRect, 26.0f);
+        placeEdit(thumbnailFilterMinWidthEdit_, popup.minWidthRect, 22.0f);
+        placeEdit(thumbnailFilterMinHeightEdit_, popup.minHeightRect, 22.0f);
+        placeEdit(thumbnailFilterExcludeEdit_, popup.excludeInputRect, 0.0f);
     }
 
     void HideThumbnailSearchEdit() {
@@ -32702,13 +33952,25 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HideThumbnailCustomFilterEdit() {
-        if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) ShowWindow(thumbnailCustomFilterEdit_, SW_HIDE);
+        for (HWND edit : {
+            thumbnailCustomFilterEdit_,
+            thumbnailFilterDateStartEdit_,
+            thumbnailFilterDateEndEdit_,
+            thumbnailFilterSizeMinEdit_,
+            thumbnailFilterSizeMaxEdit_,
+            thumbnailFilterMinWidthEdit_,
+            thumbnailFilterMinHeightEdit_,
+            thumbnailFilterExcludeEdit_
+        }) {
+            if (edit && IsWindow(edit)) ShowWindow(edit, SW_HIDE);
+        }
     }
 
     void CloseThumbnailPopupPanels(bool invalidate = true) {
-        const bool changed = normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_;
+        const bool changed = AnyThumbnailPopupExpanded();
         normalThumbnailFilterExpanded_ = false;
         normalThumbnailSortExpanded_ = false;
+        thumbnailQuickFilterPopup_ = ThumbnailQuickFilterPopup::None;
         thumbnailFilterPopupScrollOffset_ = 0.0f;
         thumbnailSortPopupScrollOffset_ = 0.0f;
         HideThumbnailCustomFilterEdit();
@@ -32779,14 +34041,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     int ThumbnailActiveFilterCount() const noexcept {
-        const auto& f = folderBrowse_.ThumbnailFilter();
-        int count = 0;
-        if (!f.extension.empty() || f.typeMask != 0u) ++count;
-        if (f.createdWithinDays) ++count; if (f.modifiedWithinDays) ++count;
-        if (f.minimumBytes || f.maximumBytes) ++count; if (f.minimumWidth || f.maximumWidth) ++count;
-        if (f.minimumHeight || f.maximumHeight) ++count; if (f.minimumPixels || f.maximumPixels) ++count;
-        if (f.orientation != fasticc::ThumbnailOrientationFilter::Any) ++count; if (f.aspectClass) ++count;
-        return count;
+        return ThumbnailActiveFilterCountForState(folderBrowse_.ThumbnailFilter());
     }
 
     std::wstring ThumbnailSortKeyLabel() const {
@@ -33133,53 +34388,94 @@ void RefreshUiFeedbackTicker() {
         ThumbnailFilterReset=3100, ThumbnailFilterTypeAll, ThumbnailFilterTypeJpg, ThumbnailFilterTypePng,
         ThumbnailFilterTypeWebp, ThumbnailFilterTypeGif, ThumbnailFilterTypeTiff,
         ThumbnailFilterTypePsd, ThumbnailFilterTypeRaw, ThumbnailFilterTypeHdr, ThumbnailFilterTypeVec,
+        ThumbnailFilterType3d, ThumbnailFilterTypePdf,
         ThumbnailFilterTimeModeModified=3118, ThumbnailFilterTimeModeCreated=3119,
-        ThumbnailFilterCreatedAny=3120, ThumbnailFilterCreated7, ThumbnailFilterCreated30, ThumbnailFilterCreated365,
-        ThumbnailFilterModifiedAny=3130, ThumbnailFilterModified7, ThumbnailFilterModified30, ThumbnailFilterModified365,
+        ThumbnailFilterCreatedAny=3120, ThumbnailFilterCreated1, ThumbnailFilterCreated7, ThumbnailFilterCreated30, ThumbnailFilterCreated365,
+        ThumbnailFilterModifiedAny=3130, ThumbnailFilterModified1, ThumbnailFilterModified7, ThumbnailFilterModified30, ThumbnailFilterModified365,
         ThumbnailFilterSizeAny=3140, ThumbnailFilterSizeSmall, ThumbnailFilterSizeMedium, ThumbnailFilterSizeLarge,
+        ThumbnailFilterSizeLt1, ThumbnailFilterSize1to10, ThumbnailFilterSize10to50, ThumbnailFilterSizeGt50,
         ThumbnailFilterWidthAny=3150, ThumbnailFilterWidth1920, ThumbnailFilterWidth3840,
         ThumbnailFilterHeightAny=3160, ThumbnailFilterHeight1080, ThumbnailFilterHeight2160,
         ThumbnailFilterPixelsAny=3170, ThumbnailFilterPixelsSmall, ThumbnailFilterPixelsMedium, ThumbnailFilterPixelsLarge,
         ThumbnailFilterOrientAny=3180, ThumbnailFilterOrientLandscape, ThumbnailFilterOrientPortrait, ThumbnailFilterOrientSquare,
-        ThumbnailFilterRatioAny=3190, ThumbnailFilterRatio11, ThumbnailFilterRatio43, ThumbnailFilterRatio32, ThumbnailFilterRatio169
+        ThumbnailFilterRatioAny=3190, ThumbnailFilterRatio11, ThumbnailFilterRatio43, ThumbnailFilterRatio32, ThumbnailFilterRatio169,
+        ThumbnailFilterResAny=3200, ThumbnailFilterResLt05k, ThumbnailFilterResLt1k, ThumbnailFilterResLt2k, ThumbnailFilterResLt4k, ThumbnailFilterResGe4k
     };
 
-    bool ApplyThumbnailFilterCommand(UINT command) {
-        auto& filter = folderBrowse_.ThumbnailFilter();
+    bool ApplyThumbnailFilterCommandToState(UINT command, fasticc::ThumbnailFilterState& filter,
+                                            bool& useCreatedFlag, bool clearCustomOwned = false) {
         if (command == ThumbnailFilterTimeModeModified || command == ThumbnailFilterTimeModeCreated) {
             const bool nextCreated = (command == ThumbnailFilterTimeModeCreated);
-            if (thumbnailFilterTimeUseCreated_ != nextCreated) {
-                thumbnailFilterTimeUseCreated_ = nextCreated;
-                if (nextCreated && filter.modifiedWithinDays > 0 && filter.createdWithinDays == 0) {
-                    filter.createdWithinDays = filter.modifiedWithinDays;
-                    filter.modifiedWithinDays = 0;
-                    ApplyThumbnailFilterMutation();
-                } else if (!nextCreated && filter.createdWithinDays > 0 && filter.modifiedWithinDays == 0) {
-                    filter.modifiedWithinDays = filter.createdWithinDays;
-                    filter.createdWithinDays = 0;
-                    ApplyThumbnailFilterMutation();
+            if (useCreatedFlag != nextCreated) {
+                useCreatedFlag = nextCreated;
+                if (nextCreated) {
+                    if (filter.modifiedWithinDays > 0 && filter.createdWithinDays == 0) {
+                        filter.createdWithinDays = filter.modifiedWithinDays;
+                        filter.modifiedWithinDays = 0;
+                    }
+                    if ((filter.modifiedAfterFileTime || filter.modifiedBeforeFileTime) &&
+                        !filter.createdAfterFileTime && !filter.createdBeforeFileTime) {
+                        filter.createdAfterFileTime = filter.modifiedAfterFileTime;
+                        filter.createdBeforeFileTime = filter.modifiedBeforeFileTime;
+                        filter.modifiedAfterFileTime = filter.modifiedBeforeFileTime = 0u;
+                    }
                 } else {
-                    InvalidateImageViewport();
+                    if (filter.createdWithinDays > 0 && filter.modifiedWithinDays == 0) {
+                        filter.modifiedWithinDays = filter.createdWithinDays;
+                        filter.createdWithinDays = 0;
+                    }
+                    if ((filter.createdAfterFileTime || filter.createdBeforeFileTime) &&
+                        !filter.modifiedAfterFileTime && !filter.modifiedBeforeFileTime) {
+                        filter.modifiedAfterFileTime = filter.createdAfterFileTime;
+                        filter.modifiedBeforeFileTime = filter.createdBeforeFileTime;
+                        filter.createdAfterFileTime = filter.createdBeforeFileTime = 0u;
+                    }
                 }
             }
             return true;
         }
-        const bool wasActive = ThumbnailFilterCommandActive(command);
+        const bool wasActive = ThumbnailFilterCommandActiveInState(command, filter);
         bool changed = true;
         auto toggleTypeBit = [&](std::uint32_t bit) {
             filter.extension.clear();
             if ((filter.typeMask & bit) != 0u) filter.typeMask &= ~bit;
             else filter.typeMask |= bit;
-            thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType;
+            if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType;
         };
+        auto clearAllTimes = [&]() {
+            filter.createdWithinDays = 0;
+            filter.modifiedWithinDays = 0;
+            filter.createdAfterFileTime = filter.createdBeforeFileTime = 0u;
+            filter.modifiedAfterFileTime = filter.modifiedBeforeFileTime = 0u;
+        };
+        auto setCreatedDays = [&](int days) {
+            clearAllTimes();
+            filter.createdWithinDays = wasActive ? 0 : days;
+            useCreatedFlag = true;
+            if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~(kCustomFilterOwnedCreated | kCustomFilterOwnedModified);
+        };
+        auto setModifiedDays = [&](int days) {
+            clearAllTimes();
+            filter.modifiedWithinDays = wasActive ? 0 : days;
+            useCreatedFlag = false;
+            if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~(kCustomFilterOwnedCreated | kCustomFilterOwnedModified);
+        };
+        constexpr std::uint64_t kMB = 1024ull * 1024ull;
         switch (command) {
-            case ThumbnailFilterReset:
-                folderBrowse_.ClearThumbnailFilter();
-                thumbnailCustomOwnedMask_ = 0u;
-                thumbnailCustomFilterExpression_.clear();
-                if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) SetWindowTextW(thumbnailCustomFilterEdit_, L"");
+            case ThumbnailFilterReset: {
+                const std::wstring q = filter.filenameQuery;
+                const bool sim = filter.similarityEnabled;
+                filter = fasticc::ThumbnailFilterState{};
+                filter.filenameQuery = q;
+                filter.similarityEnabled = sim;
+                if (clearCustomOwned) {
+                    thumbnailCustomOwnedMask_ = 0u;
+                    thumbnailCustomFilterExpression_.clear();
+                    if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) SetWindowTextW(thumbnailCustomFilterEdit_, L"");
+                }
                 break;
-            case ThumbnailFilterTypeAll: filter.typeMask = 0u; filter.extension.clear(); thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType; break;
+            }
+            case ThumbnailFilterTypeAll: filter.typeMask = 0u; filter.extension.clear(); filter.exactExtensions.clear(); if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedType; break;
             case ThumbnailFilterTypeJpg: toggleTypeBit(fasticc::kThumbnailTypeMaskJpg); break;
             case ThumbnailFilterTypePng: toggleTypeBit(fasticc::kThumbnailTypeMaskPng); break;
             case ThumbnailFilterTypeWebp: toggleTypeBit(fasticc::kThumbnailTypeMaskWebp); break;
@@ -33189,67 +34485,125 @@ void RefreshUiFeedbackTicker() {
             case ThumbnailFilterTypeRaw: toggleTypeBit(fasticc::kThumbnailTypeMaskRaw); break;
             case ThumbnailFilterTypeHdr: toggleTypeBit(fasticc::kThumbnailTypeMaskHdr); break;
             case ThumbnailFilterTypeVec: toggleTypeBit(fasticc::kThumbnailTypeMaskVec); break;
-            case ThumbnailFilterCreatedAny: filter.createdWithinDays=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
-            case ThumbnailFilterCreated7: filter.createdWithinDays = wasActive ? 0 : 7; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
-            case ThumbnailFilterCreated30: filter.createdWithinDays = wasActive ? 0 : 30; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
-            case ThumbnailFilterCreated365: filter.createdWithinDays = wasActive ? 0 : 365; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
-            case ThumbnailFilterModifiedAny: filter.modifiedWithinDays=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
-            case ThumbnailFilterModified7: filter.modifiedWithinDays = wasActive ? 0 : 7; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
-            case ThumbnailFilterModified30: filter.modifiedWithinDays = wasActive ? 0 : 30; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
-            case ThumbnailFilterModified365: filter.modifiedWithinDays = wasActive ? 0 : 365; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
-            case ThumbnailFilterSizeAny: filter.minimumBytes=filter.maximumBytes=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes; break;
+            case ThumbnailFilterType3d: toggleTypeBit(fasticc::kThumbnailTypeMask3d); break;
+            case ThumbnailFilterTypePdf: toggleTypeBit(fasticc::kThumbnailTypeMaskPdf); break;
+            case ThumbnailFilterCreatedAny: filter.createdWithinDays = 0; filter.createdAfterFileTime = filter.createdBeforeFileTime = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedCreated; break;
+            case ThumbnailFilterCreated1: setCreatedDays(1); break;
+            case ThumbnailFilterCreated7: setCreatedDays(7); break;
+            case ThumbnailFilterCreated30: setCreatedDays(30); break;
+            case ThumbnailFilterCreated365: setCreatedDays(365); break;
+            case ThumbnailFilterModifiedAny: filter.modifiedWithinDays = 0; filter.modifiedAfterFileTime = filter.modifiedBeforeFileTime = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedModified; break;
+            case ThumbnailFilterModified1: setModifiedDays(1); break;
+            case ThumbnailFilterModified7: setModifiedDays(7); break;
+            case ThumbnailFilterModified30: setModifiedDays(30); break;
+            case ThumbnailFilterModified365: setModifiedDays(365); break;
+            case ThumbnailFilterSizeAny: filter.minimumBytes = filter.maximumBytes = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes; break;
             case ThumbnailFilterSizeSmall:
                 if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
-                else { filter.minimumBytes=0u; filter.maximumBytes=1024ull*1024ull-1u; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                else { filter.minimumBytes = 0u; filter.maximumBytes = kMB - 1ull; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterSizeLt1:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes = 0u; filter.maximumBytes = kMB; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
                 break;
             case ThumbnailFilterSizeMedium:
+            case ThumbnailFilterSize1to10:
                 if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
-                else { filter.minimumBytes=1024ull*1024ull; filter.maximumBytes=10ull*1024ull*1024ull; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                else { filter.minimumBytes = kMB; filter.maximumBytes = 10ull * kMB; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
                 break;
             case ThumbnailFilterSizeLarge:
                 if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
-                else { filter.minimumBytes=10ull*1024ull*1024ull+1u; filter.maximumBytes=0u; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                else { filter.minimumBytes = 10ull * kMB + 1ull; filter.maximumBytes = 0u; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
                 break;
-            case ThumbnailFilterWidthAny: filter.minimumWidth=filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
-            case ThumbnailFilterWidth1920: filter.minimumWidth = wasActive ? 0u : 1920u; filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
-            case ThumbnailFilterWidth3840: filter.minimumWidth = wasActive ? 0u : 3840u; filter.maximumWidth=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
-            case ThumbnailFilterHeightAny: filter.minimumHeight=filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
-            case ThumbnailFilterHeight1080: filter.minimumHeight = wasActive ? 0u : 1080u; filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
-            case ThumbnailFilterHeight2160: filter.minimumHeight = wasActive ? 0u : 2160u; filter.maximumHeight=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
-            case ThumbnailFilterPixelsAny: filter.minimumPixels=filter.maximumPixels=0u; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels; break;
+            case ThumbnailFilterSize10to50:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes = 10ull * kMB; filter.maximumBytes = 50ull * kMB; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterSizeGt50:
+                if (wasActive) { filter.minimumBytes = filter.maximumBytes = 0u; }
+                else { filter.minimumBytes = 50ull * kMB; filter.maximumBytes = 0u; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedBytes;
+                break;
+            case ThumbnailFilterWidthAny: filter.minimumWidth = filter.maximumWidth = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterWidth1920: filter.minimumWidth = wasActive ? 0u : 1920u; filter.maximumWidth = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterWidth3840: filter.minimumWidth = wasActive ? 0u : 3840u; filter.maximumWidth = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedWidth; break;
+            case ThumbnailFilterHeightAny: filter.minimumHeight = filter.maximumHeight = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterHeight1080: filter.minimumHeight = wasActive ? 0u : 1080u; filter.maximumHeight = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterHeight2160: filter.minimumHeight = wasActive ? 0u : 2160u; filter.maximumHeight = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedHeight; break;
+            case ThumbnailFilterPixelsAny: filter.minimumPixels = filter.maximumPixels = 0u; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels; break;
             case ThumbnailFilterPixelsSmall:
                 if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
-                else { filter.minimumPixels=0u; filter.maximumPixels=1999999u; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                else { filter.minimumPixels = 0u; filter.maximumPixels = 1999999u; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
                 break;
             case ThumbnailFilterPixelsMedium:
                 if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
-                else { filter.minimumPixels=2000000u; filter.maximumPixels=12000000u; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                else { filter.minimumPixels = 2000000u; filter.maximumPixels = 12000000u; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
                 break;
             case ThumbnailFilterPixelsLarge:
                 if (wasActive) { filter.minimumPixels = filter.maximumPixels = 0u; }
-                else { filter.minimumPixels=12000001u; filter.maximumPixels=0u; }
-                thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
+                else { filter.minimumPixels = 12000001u; filter.maximumPixels = 0u; }
+                if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedPixels;
                 break;
-            case ThumbnailFilterOrientAny: filter.orientation=fasticc::ThumbnailOrientationFilter::Any; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
-            case ThumbnailFilterOrientLandscape: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Landscape; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
-            case ThumbnailFilterOrientPortrait: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Portrait; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
-            case ThumbnailFilterOrientSquare: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Square; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
-            case ThumbnailFilterRatioAny: filter.aspectClass=0; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
-            case ThumbnailFilterRatio11: filter.aspectClass = wasActive ? 0 : 1; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
-            case ThumbnailFilterRatio43: filter.aspectClass = wasActive ? 0 : 2; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
-            case ThumbnailFilterRatio32: filter.aspectClass = wasActive ? 0 : 3; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
-            case ThumbnailFilterRatio169: filter.aspectClass = wasActive ? 0 : 4; thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
-            default: changed=false; break;
-        }
-        if (changed) {
-            ApplyThumbnailFilterMutation();
+            case ThumbnailFilterResAny:
+                filter.minimumLongEdge = filter.maximumLongEdge = 0u;
+                filter.minimumWidth = filter.maximumWidth = 0u;
+                filter.minimumHeight = filter.maximumHeight = 0u;
+                filter.minimumPixels = filter.maximumPixels = 0u;
+                break;
+            case ThumbnailFilterResLt05k:
+                filter.minimumLongEdge = 0u;
+                filter.maximumLongEdge = wasActive ? 0u : 511u;
+                break;
+            case ThumbnailFilterResLt1k:
+                filter.minimumLongEdge = 0u;
+                filter.maximumLongEdge = wasActive ? 0u : 1023u;
+                break;
+            case ThumbnailFilterResLt2k:
+                filter.minimumLongEdge = 0u;
+                filter.maximumLongEdge = wasActive ? 0u : 2047u;
+                break;
+            case ThumbnailFilterResLt4k:
+                filter.minimumLongEdge = 0u;
+                filter.maximumLongEdge = wasActive ? 0u : 3839u;
+                break;
+            case ThumbnailFilterResGe4k:
+                filter.maximumLongEdge = 0u;
+                filter.minimumLongEdge = wasActive ? 0u : 3840u;
+                break;
+            case ThumbnailFilterOrientAny: filter.orientation = fasticc::ThumbnailOrientationFilter::Any; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientLandscape: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Landscape; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientPortrait: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Portrait; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterOrientSquare: filter.orientation = wasActive ? fasticc::ThumbnailOrientationFilter::Any : fasticc::ThumbnailOrientationFilter::Square; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedOrientation; break;
+            case ThumbnailFilterRatioAny: filter.aspectClass = 0; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio11: filter.aspectClass = wasActive ? 0 : 1; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio43: filter.aspectClass = wasActive ? 0 : 2; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio32: filter.aspectClass = wasActive ? 0 : 3; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            case ThumbnailFilterRatio169: filter.aspectClass = wasActive ? 0 : 4; if (clearCustomOwned) thumbnailCustomOwnedMask_ &= ~kCustomFilterOwnedAspect; break;
+            default: changed = false; break;
         }
         return changed;
+    }
+
+    bool ApplyThumbnailFilterCommand(UINT command) {
+        auto& filter = folderBrowse_.ThumbnailFilter();
+        const bool prevCreated = thumbnailFilterTimeUseCreated_;
+        if (!ApplyThumbnailFilterCommandToState(command, filter, thumbnailFilterTimeUseCreated_, true)) {
+            return false;
+        }
+        if (command == ThumbnailFilterTimeModeModified || command == ThumbnailFilterTimeModeCreated) {
+            if (prevCreated != thumbnailFilterTimeUseCreated_) ApplyThumbnailFilterMutation();
+            else InvalidateImageViewport();
+            return true;
+        }
+        ApplyThumbnailFilterMutation();
+        return true;
     }
 
     struct ThumbnailSidebarTreeRow {
@@ -33523,7 +34877,7 @@ void RefreshUiFeedbackTicker() {
     bool ThumbnailSortOrFilterNeedsDimensions() const noexcept {
         const auto& f = folderBrowse_.ThumbnailFilter();
         if (f.minimumWidth || f.maximumWidth || f.minimumHeight || f.maximumHeight ||
-            f.minimumPixels || f.maximumPixels ||
+            f.minimumLongEdge || f.maximumLongEdge || f.minimumPixels || f.maximumPixels ||
             f.orientation != fasticc::ThumbnailOrientationFilter::Any || f.aspectClass != 0) {
             return true;
         }
@@ -33867,7 +35221,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool ThumbnailPointerInsideExpandedPopup() const {
-        if (!thumbnailChromePointerValid_ || (!normalThumbnailFilterExpanded_ && !normalThumbnailSortExpanded_)) return false;
+        if (!thumbnailChromePointerValid_ || !AnyThumbnailPopupExpanded()) return false;
         NormalThumbnailBrowserChromeLayout chrome{};
         if (normalThumbnailBrowserState_.visible && workspaceMode_ == WorkspaceMode::Normal) {
             chrome = BuildNormalThumbnailBrowserChromeLayout();
@@ -33910,7 +35264,7 @@ void RefreshUiFeedbackTicker() {
             overInteractive = IsPointInsideRect(chrome.topBar, fx, fy) ||
                 (ThumbnailSidebarVisibilityProgress() > 0.1f && IsPointInsideRect(chrome.sidebar, fx, fy)) ||
                 IsPointInsideRect(chrome.sidebarToggle, fx, fy) ||
-                ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                (AnyThumbnailPopupExpanded() &&
                  IsPointInsideRect(chrome.popupPanel, fx, fy));
             const std::size_t totalItems = NormalThumbnailBrowserDisplayItemCount();
             if (!overInteractive && totalItems == 0u && ThumbnailEmptyFilterOrSearchActive() &&
@@ -33928,7 +35282,7 @@ void RefreshUiFeedbackTicker() {
                 overInteractive = IsPointInsideRect(chrome.topBar, fx, fy) ||
                     (ThumbnailSidebarVisibilityProgress() > 0.1f && IsPointInsideRect(chrome.sidebar, fx, fy)) ||
                     IsPointInsideRect(chrome.sidebarToggle, fx, fy) ||
-                    ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+                    (AnyThumbnailPopupExpanded() &&
                      thumbnailChromeActiveComparePane_ == pane &&
                      IsPointInsideRect(chrome.popupPanel, fx, fy));
                 const std::size_t totalItems = ThumbnailBrowserChildFolders().size() + CompareEmptyPickerCandidateIndices(pane).size();
@@ -34253,7 +35607,7 @@ void RefreshUiFeedbackTicker() {
         float textLeft = rect.left + UiF(6.0f);
         const float textRight = rect.right - UiF(18.0f);
 
-        if (width >= UiF(76.0f) && fg) {
+        if (width >= UiF(76.0f) && fg && iconKind >= 0) {
             const float iconCx = rect.left + UiF(14.0f);
             if (iconKind == 0) {
                 // Funnel glyph for Filter
@@ -34288,6 +35642,8 @@ void RefreshUiFeedbackTicker() {
                     D2D1::Point2F(leftX + UiF(4.4f), cy + UiF(4.0f)), fg, UiF(1.4f), roundStyle);
             }
             textLeft = rect.left + UiF(24.0f);
+        } else if (iconKind < 0) {
+            textLeft = rect.left + UiF(8.0f);
         }
 
         if (textRight > textLeft) {
@@ -34465,11 +35821,11 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(stroke); SafeRelease(fill);
     }
 
-    bool ThumbnailFilterCommandActive(UINT command) const noexcept {
-        const auto& f = folderBrowse_.ThumbnailFilter();
+    static bool ThumbnailFilterCommandActiveInState(UINT command, const fasticc::ThumbnailFilterState& f) noexcept {
+        constexpr std::uint64_t kMB = 1024ull * 1024ull;
         switch (command) {
             case ThumbnailFilterReset: return !f.Active();
-            case ThumbnailFilterTypeAll: return f.typeMask == 0u && f.extension.empty();
+            case ThumbnailFilterTypeAll: return f.typeMask == 0u && f.extension.empty() && f.exactExtensions.empty();
             case ThumbnailFilterTypeJpg: return (f.typeMask & fasticc::kThumbnailTypeMaskJpg) != 0u || _wcsicmp(f.extension.c_str(), L".jpg") == 0;
             case ThumbnailFilterTypePng: return (f.typeMask & fasticc::kThumbnailTypeMaskPng) != 0u || _wcsicmp(f.extension.c_str(), L".png") == 0;
             case ThumbnailFilterTypeWebp: return (f.typeMask & fasticc::kThumbnailTypeMaskWebp) != 0u || _wcsicmp(f.extension.c_str(), L".webp") == 0;
@@ -34479,18 +35835,26 @@ void RefreshUiFeedbackTicker() {
             case ThumbnailFilterTypeRaw: return (f.typeMask & fasticc::kThumbnailTypeMaskRaw) != 0u || _wcsicmp(f.extension.c_str(), L".raw") == 0;
             case ThumbnailFilterTypeHdr: return (f.typeMask & fasticc::kThumbnailTypeMaskHdr) != 0u || _wcsicmp(f.extension.c_str(), L".hdr") == 0 || _wcsicmp(f.extension.c_str(), L".exr") == 0;
             case ThumbnailFilterTypeVec: return (f.typeMask & fasticc::kThumbnailTypeMaskVec) != 0u || _wcsicmp(f.extension.c_str(), L".ai") == 0 || _wcsicmp(f.extension.c_str(), L".svg") == 0;
-            case ThumbnailFilterCreatedAny: return f.createdWithinDays == 0;
+            case ThumbnailFilterType3d: return (f.typeMask & fasticc::kThumbnailTypeMask3d) != 0u;
+            case ThumbnailFilterTypePdf: return (f.typeMask & fasticc::kThumbnailTypeMaskPdf) != 0u;
+            case ThumbnailFilterCreatedAny: return f.createdWithinDays == 0 && !f.createdAfterFileTime && !f.createdBeforeFileTime;
+            case ThumbnailFilterCreated1: return f.createdWithinDays == 1;
             case ThumbnailFilterCreated7: return f.createdWithinDays == 7;
             case ThumbnailFilterCreated30: return f.createdWithinDays == 30;
             case ThumbnailFilterCreated365: return f.createdWithinDays == 365;
-            case ThumbnailFilterModifiedAny: return f.modifiedWithinDays == 0;
+            case ThumbnailFilterModifiedAny: return f.modifiedWithinDays == 0 && !f.modifiedAfterFileTime && !f.modifiedBeforeFileTime;
+            case ThumbnailFilterModified1: return f.modifiedWithinDays == 1;
             case ThumbnailFilterModified7: return f.modifiedWithinDays == 7;
             case ThumbnailFilterModified30: return f.modifiedWithinDays == 30;
             case ThumbnailFilterModified365: return f.modifiedWithinDays == 365;
             case ThumbnailFilterSizeAny: return !f.minimumBytes && !f.maximumBytes;
-            case ThumbnailFilterSizeSmall: return !f.minimumBytes && f.maximumBytes && f.maximumBytes < 1024ull*1024ull;
-            case ThumbnailFilterSizeMedium: return f.minimumBytes == 1024ull*1024ull && f.maximumBytes == 10ull*1024ull*1024ull;
-            case ThumbnailFilterSizeLarge: return f.minimumBytes > 10ull*1024ull*1024ull && !f.maximumBytes;
+            case ThumbnailFilterSizeSmall: return !f.minimumBytes && f.maximumBytes && f.maximumBytes < kMB;
+            case ThumbnailFilterSizeLt1: return !f.minimumBytes && (f.maximumBytes == kMB || f.maximumBytes == kMB - 1ull);
+            case ThumbnailFilterSizeMedium:
+            case ThumbnailFilterSize1to10: return f.minimumBytes == kMB && f.maximumBytes == 10ull * kMB;
+            case ThumbnailFilterSizeLarge: return f.minimumBytes > 10ull * kMB && !f.maximumBytes;
+            case ThumbnailFilterSize10to50: return (f.minimumBytes == 10ull * kMB || f.minimumBytes == 10ull * kMB + 1ull) && f.maximumBytes == 50ull * kMB;
+            case ThumbnailFilterSizeGt50: return (f.minimumBytes == 50ull * kMB || f.minimumBytes == 50ull * kMB + 1ull) && !f.maximumBytes;
             case ThumbnailFilterWidthAny: return !f.minimumWidth && !f.maximumWidth;
             case ThumbnailFilterWidth1920: return f.minimumWidth == 1920u;
             case ThumbnailFilterWidth3840: return f.minimumWidth == 3840u;
@@ -34501,6 +35865,12 @@ void RefreshUiFeedbackTicker() {
             case ThumbnailFilterPixelsSmall: return !f.minimumPixels && f.maximumPixels == 1999999u;
             case ThumbnailFilterPixelsMedium: return f.minimumPixels == 2000000u && f.maximumPixels == 12000000u;
             case ThumbnailFilterPixelsLarge: return f.minimumPixels == 12000001u && !f.maximumPixels;
+            case ThumbnailFilterResAny: return !f.minimumLongEdge && !f.maximumLongEdge && !f.minimumWidth && !f.maximumWidth && !f.minimumHeight && !f.maximumHeight && !f.minimumPixels && !f.maximumPixels;
+            case ThumbnailFilterResLt05k: return !f.minimumLongEdge && f.maximumLongEdge == 511u;
+            case ThumbnailFilterResLt1k: return !f.minimumLongEdge && f.maximumLongEdge == 1023u;
+            case ThumbnailFilterResLt2k: return !f.minimumLongEdge && f.maximumLongEdge == 2047u;
+            case ThumbnailFilterResLt4k: return !f.minimumLongEdge && f.maximumLongEdge == 3839u;
+            case ThumbnailFilterResGe4k: return f.minimumLongEdge == 3840u && !f.maximumLongEdge;
             case ThumbnailFilterOrientAny: return f.orientation == fasticc::ThumbnailOrientationFilter::Any;
             case ThumbnailFilterOrientLandscape: return f.orientation == fasticc::ThumbnailOrientationFilter::Landscape;
             case ThumbnailFilterOrientPortrait: return f.orientation == fasticc::ThumbnailOrientationFilter::Portrait;
@@ -34514,85 +35884,211 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
+    bool ThumbnailFilterCommandActive(UINT command) const noexcept {
+        return ThumbnailFilterCommandActiveInState(command, folderBrowse_.ThumbnailFilter());
+    }
+
     void DrawThumbnailFilterPanel(const NormalThumbnailBrowserChromeLayout& chrome, float progress) {
+        DrawThumbnailFilterPanel(chrome, progress, chrome.popupCompact);
+    }
+
+    void DrawThumbnailFilterPanel(const NormalThumbnailBrowserChromeLayout& chrome, float progress, bool compact) {
         if (!normalThumbnailFilterExpanded_ || chrome.popupPanel.right <= chrome.popupPanel.left) return;
-        const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
-            ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
-            : UiF(46.0f);
+        const float maxBottom = chrome.canvas.bottom - UiF(compact ? 8.0f : 12.0f);
         const auto popup = BuildThumbnailFilterPopupLayout(
             chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
-            chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
-        ID2D1SolidColorBrush* shadowOuter=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
-        ID2D1SolidColorBrush* shadowInner=GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
-        ID2D1SolidColorBrush* bg=GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
-        ID2D1SolidColorBrush* chipBg=GetCachedSolidColorBrush(D2D1::ColorF(0.952f,0.956f,0.962f,0.96f*progress));
-        ID2D1SolidColorBrush* chipBorder=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.48f,0.52f,0.18f*progress));
-        ID2D1SolidColorBrush* border=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
-        ID2D1SolidColorBrush* hairline=GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.16f*progress));
-        ID2D1SolidColorBrush* text=GetCachedSolidColorBrush(D2D1::ColorF(0.20f,0.20f,0.20f,0.94f*progress));
-        ID2D1SolidColorBrush* muted=GetCachedSolidColorBrush(D2D1::ColorF(0.38f,0.38f,0.38f,0.78f*progress));
-        ID2D1SolidColorBrush* dimText=GetCachedSolidColorBrush(D2D1::ColorF(0.48f,0.48f,0.48f,0.46f*progress));
-        ID2D1SolidColorBrush* active=GetCachedSolidColorBrush(D2D1::ColorF(0.965f,0.90f,0.82f,0.98f*progress));
-        ID2D1SolidColorBrush* accent=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
-        ID2D1SolidColorBrush* accentBorder=GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.42f*progress));
-        ID2D1SolidColorBrush* hover=GetCachedSolidColorBrush(D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress));
-        if(shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left-UiF(2.0f),chrome.popupPanel.top+UiF(2.0f),
-            chrome.popupPanel.right+UiF(2.0f),chrome.popupPanel.bottom+UiF(6.0f)),UiF(12),UiF(12)),shadowOuter);
-        if(shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
-            chrome.popupPanel.left-UiF(0.5f),chrome.popupPanel.top+UiF(1.0f),
-            chrome.popupPanel.right+UiF(0.5f),chrome.popupPanel.bottom+UiF(3.0f)),UiF(10.5f),UiF(10.5f)),shadowInner);
-        if(bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),bg);
-        if(border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel,UiF(10),UiF(10)),border,UiF(1));
+            maxBottom, thumbnailFilterPopupScrollOffset_, compact);
 
+        ID2D1SolidColorBrush* shadowOuter = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
+        ID2D1SolidColorBrush* shadowInner = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
+        ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
+        ID2D1SolidColorBrush* headerBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.996f*progress));
+        ID2D1SolidColorBrush* inputBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.99f*progress));
+        ID2D1SolidColorBrush* chipBg = GetCachedSolidColorBrush(D2D1::ColorF(0.952f,0.956f,0.962f,0.96f*progress));
+        ID2D1SolidColorBrush* chipBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.48f,0.52f,0.18f*progress));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
+        ID2D1SolidColorBrush* hairline = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.16f*progress));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(0.18f,0.18f,0.18f,0.95f*progress));
+        ID2D1SolidColorBrush* muted = GetCachedSolidColorBrush(D2D1::ColorF(0.40f,0.40f,0.40f,0.82f*progress));
+        ID2D1SolidColorBrush* dimText = GetCachedSolidColorBrush(D2D1::ColorF(0.48f,0.48f,0.48f,0.46f*progress));
+        ID2D1SolidColorBrush* active = GetCachedSolidColorBrush(D2D1::ColorF(0.965f,0.90f,0.82f,0.98f*progress));
+        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
+        ID2D1SolidColorBrush* accentBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.46f*progress));
+        ID2D1SolidColorBrush* primaryFill = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
+        ID2D1SolidColorBrush* primaryHover = GetCachedSolidColorBrush(D2D1::ColorF(0.68f,0.41f,0.16f,0.99f*progress));
+        ID2D1SolidColorBrush* whiteText = GetCachedSolidColorBrush(D2D1::ColorF(1.0f,1.0f,1.0f,0.98f*progress));
+        ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress));
+        ID2D1StrokeStyle* dashStyle = nullptr;
+        if (d2dFactory_) {
+            D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
+            props.dashStyle = D2D1_DASH_STYLE_DASH;
+            d2dFactory_->CreateStrokeStyle(&props, nullptr, 0u, &dashStyle);
+        }
+
+        if (shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+            chrome.popupPanel.left - UiF(2.0f), chrome.popupPanel.top + UiF(2.0f),
+            chrome.popupPanel.right + UiF(2.0f), chrome.popupPanel.bottom + UiF(6.0f)), UiF(14), UiF(14)), shadowOuter);
+        if (shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+            chrome.popupPanel.left - UiF(0.5f), chrome.popupPanel.top + UiF(1.0f),
+            chrome.popupPanel.right + UiF(0.5f), chrome.popupPanel.bottom + UiF(3.0f)), UiF(12.5f), UiF(12.5f)), shadowInner);
+        if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(12), UiF(12)), bg);
+
+        // Header
+        if (headerBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.headerRect, UiF(12), UiF(12)), headerBg);
+        if (headerBg) {
+            renderTarget_->FillRectangle(D2D1::RectF(popup.headerRect.left + UiF(1), popup.headerRect.top + UiF(14),
+                popup.headerRect.right - UiF(1), popup.headerRect.bottom), headerBg);
+        }
+        if (hairline) {
+            renderTarget_->DrawLine(D2D1::Point2F(popup.headerRect.left + UiF(1), popup.headerRect.bottom),
+                D2D1::Point2F(popup.headerRect.right - UiF(1), popup.headerRect.bottom), hairline, UiF(1.0f));
+        }
+        DrawThumbnailText(L"筛选条件", popup.headerTitleRect, text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (popup.headerPreviewRect.right > popup.headerPreviewRect.left) {
+            if (active) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.headerPreviewRect, UiF(9), UiF(9)), active);
+            DrawThumbnailText(popup.previewLabel, popup.headerPreviewRect, accent ? accent : text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if (ThumbnailPopupHovered(popup.headerCancelRect) && hover) {
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.headerCancelRect, UiF(5), UiF(5)), hover);
+        }
+        DrawThumbnailText(L"取消", popup.headerCancelRect, ThumbnailPopupHovered(popup.headerCancelRect) ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        // Scrollable Body
         if (popup.scrollArea.bottom > popup.scrollArea.top) {
             renderTarget_->PushAxisAlignedClip(popup.scrollArea, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            for (const auto& h : popup.headings) {
-                if (h.rect.bottom >= popup.scrollArea.top && h.rect.top <= popup.scrollArea.bottom) {
-                    DrawThumbnailText(h.label, h.rect, muted);
+            const auto inView = [&](const D2D1_RECT_F& r) {
+                return r.bottom >= popup.scrollArea.top && r.top <= popup.scrollArea.bottom;
+            };
+            for (const auto& line : popup.dashedLines) {
+                if (line.first.y >= popup.scrollArea.top && line.first.y <= popup.scrollArea.bottom && hairline) {
+                    renderTarget_->DrawLine(line.first, line.second, hairline, UiF(1.0f), dashStyle);
                 }
             }
+            // Input field frames (drawn before labels so MB/px suffixes render on top)
+            for (const D2D1_RECT_F& box : {popup.dateStartRect, popup.dateEndRect, popup.sizeMinRect, popup.sizeMaxRect,
+                                            popup.minWidthRect, popup.minHeightRect, popup.excludeInputRect}) {
+                if (!inView(box)) continue;
+                if (inputBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(box, UiF(6), UiF(6)), inputBg);
+                if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(box, UiF(6), UiF(6)), border, UiF(1.0f));
+            }
+            for (const auto& h : popup.headings) {
+                if (inView(h.rect)) DrawThumbnailText(h.label, h.rect, text);
+            }
+            for (const auto& l : popup.labels) {
+                if (inView(l.rect)) DrawThumbnailText(l.label, l.rect, l.muted ? muted : text, l.align);
+            }
+            // Time mode segmented switch (创建时间 | 修改时间)
             const D2D1_RECT_F timeGroupBox = D2D1::RectF(
-                popup.timeModeModifiedRect.left, popup.timeModeModifiedRect.top,
-                popup.timeModeCreatedRect.right, popup.timeModeCreatedRect.bottom);
-            if (timeGroupBox.bottom >= popup.scrollArea.top && timeGroupBox.top <= popup.scrollArea.bottom) {
-                const bool useCreated = ThumbnailFilterTimeUsesCreated();
+                popup.timeModeCreatedRect.left, popup.timeModeCreatedRect.top,
+                popup.timeModeModifiedRect.right, popup.timeModeModifiedRect.bottom);
+            if (inView(timeGroupBox)) {
+                const bool useCreated = ThumbnailFilterDraftTimeUsesCreated();
                 if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(timeGroupBox, UiF(6), UiF(6)), chipBg);
                 if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(timeGroupBox, UiF(6), UiF(6)), chipBorder, UiF(1));
                 const D2D1_RECT_F activeToggle = useCreated ? popup.timeModeCreatedRect : popup.timeModeModifiedRect;
                 const D2D1_RECT_F inactiveToggle = useCreated ? popup.timeModeModifiedRect : popup.timeModeCreatedRect;
-                if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
+                if (headerBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(
                     D2D1::RectF(activeToggle.left + UiF(1.5f), activeToggle.top + UiF(1.5f),
-                        activeToggle.right - UiF(1.5f), activeToggle.bottom - UiF(1.5f)), UiF(5), UiF(5)), bg);
+                        activeToggle.right - UiF(1.5f), activeToggle.bottom - UiF(1.5f)), UiF(5), UiF(5)), headerBg);
                 if (ThumbnailPopupHovered(inactiveToggle) && hover) {
                     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inactiveToggle, UiF(5), UiF(5)), hover);
                 }
-                DrawThumbnailText(L"修改", popup.timeModeModifiedRect, !useCreated ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                DrawThumbnailText(L"创建", popup.timeModeCreatedRect, useCreated ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawThumbnailText(L"创建时间", popup.timeModeCreatedRect, useCreated && accent ? accent : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawThumbnailText(L"修改时间", popup.timeModeModifiedRect, !useCreated && accent ? accent : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            for (const auto& slot : popup.chips) {
-                if (slot.rect.bottom < popup.scrollArea.top || slot.rect.top > popup.scrollArea.bottom) continue;
-                if (slot.dividerBefore && hairline) {
-                    renderTarget_->DrawLine(
-                        D2D1::Point2F(slot.dividerX, slot.dividerTop),
-                        D2D1::Point2F(slot.dividerX, slot.dividerBottom), hairline, UiF(1.0f));
+            // Quick text links (最近一天..一年, <1MB..>50MB)
+            for (const auto& q : popup.quickLinks) {
+                if (!inView(q.rect)) continue;
+                const bool qHover = ThumbnailPopupHovered(q.rect);
+                if (q.active && active) {
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(q.rect, UiF(4), UiF(4)), active);
                 }
+                DrawThumbnailText(q.label, q.rect, (q.active || qHover) && accent ? accent : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            // Exclude keyword tags
+            for (const auto& t : popup.excludeTags) {
+                if (!inView(t.rect)) continue;
+                const bool tHover = ThumbnailPopupHovered(t.rect);
+                if (tHover && hover) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(t.rect, UiF(11), UiF(11)), hover);
+                else if (active) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(t.rect, UiF(11), UiF(11)), active);
+                if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(t.rect, UiF(11), UiF(11)), accentBorder, UiF(1.0f));
+                DrawThumbnailText(t.label, t.rect, accent ? accent : text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            // Resolution + Format + Aspect Ratio chips
+            for (const auto& slot : popup.chips) {
+                if (!inView(slot.rect)) continue;
                 const D2D1_RECT_F& r = slot.rect;
-                const bool chipActive = ThumbnailFilterCommandActive(slot.command);
+                const bool chipActive = ThumbnailFilterCommandActiveInState(slot.command, thumbnailFilterDraft_);
                 const bool chipHover = ThumbnailPopupHovered(r);
                 if (chipActive && active) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), active);
-                    if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), accentBorder, UiF(1));
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), active);
+                    if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), accentBorder, UiF(1));
                 } else if (chipHover && hover) {
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), hover);
-                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBorder, UiF(1));
+                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), hover);
+                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), chipBorder, UiF(1));
                 } else {
-                    if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBg);
-                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(6), UiF(6)), chipBorder, UiF(1));
+                    if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), chipBg);
+                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, UiF(12), UiF(12)), chipBorder, UiF(1));
                 }
                 ID2D1SolidColorBrush* chipTextBrush = (chipActive && accent) ? accent : (slot.available || chipHover ? text : dimText);
                 DrawThumbnailText(slot.label, r, chipTextBrush, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
+            // Advanced exact extension toggle & drawer
+            if (inView(popup.advancedExtToggleRect)) {
+                const bool tHover = ThumbnailPopupHovered(popup.advancedExtToggleRect);
+                DrawThumbnailText(thumbnailFilterAdvancedExtExpanded_ ? L"▾ 按具体扩展名筛选（高级）" : L"▸ 按具体扩展名筛选（高级）",
+                    popup.advancedExtToggleRect, tHover && accent ? accent : muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            if (thumbnailFilterAdvancedExtExpanded_ && popup.advancedExtBoxRect.bottom > popup.advancedExtBoxRect.top &&
+                inView(popup.advancedExtBoxRect)) {
+                if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.advancedExtBoxRect, UiF(7), UiF(7)), chipBg);
+                if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(popup.advancedExtBoxRect, UiF(7), UiF(7)), chipBorder, UiF(1));
+                if (popup.exactExtChips.empty()) {
+                    DrawThumbnailText(L"当前目录暂无可筛选的扩展名",
+                        D2D1::RectF(popup.advancedExtBoxRect.left + UiF(8.0f), popup.advancedExtBoxRect.top + UiF(6.0f),
+                            popup.advancedExtBoxRect.right - UiF(8.0f), popup.advancedExtBoxRect.bottom - UiF(6.0f)),
+                        muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+                for (const auto& ex : popup.exactExtChips) {
+                    if (!inView(ex.rect)) continue;
+                    const bool exHover = ThumbnailPopupHovered(ex.rect);
+                    if (ex.active && active) {
+                        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), active);
+                        if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), accentBorder, UiF(1));
+                    } else if (exHover && hover) {
+                        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), hover);
+                        if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), chipBorder, UiF(1));
+                    } else {
+                        if (headerBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), headerBg);
+                        if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(ex.rect, UiF(5), UiF(5)), chipBorder, UiF(1));
+                    }
+                    DrawThumbnailText(ex.label, ex.rect, ex.active && accent ? accent : text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
+            // Orientation 4-way segmented bar
+            if (!popup.orientChips.empty()) {
+                const D2D1_RECT_F segBox = D2D1::RectF(
+                    popup.orientChips.front().rect.left, popup.orientChips.front().rect.top,
+                    popup.orientChips.back().rect.right, popup.orientChips.back().rect.bottom);
+                if (inView(segBox)) {
+                    if (chipBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(segBox, UiF(7), UiF(7)), chipBg);
+                    if (chipBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(segBox, UiF(7), UiF(7)), chipBorder, UiF(1));
+                    for (const auto& o : popup.orientChips) {
+                        const bool oActive = ThumbnailFilterCommandActiveInState(o.command, thumbnailFilterDraft_);
+                        const bool oHover = ThumbnailPopupHovered(o.rect);
+                        const D2D1_RECT_F pill = D2D1::RectF(o.rect.left + UiF(1.5f), o.rect.top + UiF(1.5f),
+                            o.rect.right - UiF(1.5f), o.rect.bottom - UiF(1.5f));
+                        if (oActive && headerBg) {
+                            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(pill, UiF(5.5f), UiF(5.5f)), headerBg);
+                            if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(pill, UiF(5.5f), UiF(5.5f)), accentBorder, UiF(0.8f));
+                        } else if (oHover && hover) {
+                            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(pill, UiF(5.5f), UiF(5.5f)), hover);
+                        }
+                        DrawThumbnailText(o.label, o.rect, oActive && accent ? accent : (oHover ? text : muted), DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                }
+            }
+            // Scrollbar
             if (popup.maxScroll > 0.5f && border) {
                 const float trackH = popup.scrollArea.bottom - popup.scrollArea.top - UiF(8.0f);
                 const float thumbH = std::max(UiF(18.0f), trackH * (trackH / std::max(1.0f, popup.contentHeight)));
@@ -34606,76 +36102,314 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->PopAxisAlignedClip();
         }
 
-        if (chrome.customFilterField.right > chrome.customFilterField.left) {
-            if (hairline) {
-                const float divY = popup.scrollArea.bottom + UiF(1.0f);
-                renderTarget_->DrawLine(
-                    D2D1::Point2F(chrome.popupPanel.left + UiF(10.0f), divY),
-                    D2D1::Point2F(chrome.popupPanel.right - UiF(10.0f), divY), hairline, UiF(1.0f));
-            }
-            DrawThumbnailText(L"自定义",D2D1::RectF(chrome.popupPanel.left+UiF(14),chrome.customFilterField.top,
-                chrome.customFilterField.left - UiF(6.0f),chrome.customFilterField.bottom),muted);
-            if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterField,UiF(6),UiF(6)),border,UiF(1));
-            const bool hasActive = ThumbnailActiveFilterCount() > 0 || !thumbnailCustomFilterExpression_.empty();
-            if (chrome.customFilterResetButton.right > chrome.customFilterResetButton.left) {
-                if (hasActive && hover && ThumbnailPopupHovered(chrome.customFilterResetButton))
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),hover);
-                else if (!hasActive && chipBg)
-                    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),chipBg);
-                if (hasActive && border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),border,UiF(1));
-                else if (hairline) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterResetButton,UiF(6),UiF(6)),hairline,UiF(1));
-                DrawThumbnailText(L"清空",chrome.customFilterResetButton,hasActive?text:dimText,DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
-            if (hover && ThumbnailPopupHovered(chrome.customFilterApplyButton))
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterApplyButton,UiF(6),UiF(6)),hover);
-            else if (active) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.customFilterApplyButton,UiF(6),UiF(6)),active);
-            if (accentBorder) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.customFilterApplyButton,UiF(6),UiF(6)),accentBorder,UiF(1));
-            DrawThumbnailText(L"应用",chrome.customFilterApplyButton,accent?accent:text,DWRITE_TEXT_ALIGNMENT_CENTER);
+        // Fixed Footer
+        if (headerBg) {
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.footerRect, UiF(12), UiF(12)), headerBg);
+            renderTarget_->FillRectangle(D2D1::RectF(popup.footerRect.left + UiF(1), popup.footerRect.top,
+                popup.footerRect.right - UiF(1), popup.footerRect.top + UiF(14)), headerBg);
         }
-        SafeRelease(hover); SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(active); SafeRelease(dimText); SafeRelease(muted); SafeRelease(text); SafeRelease(hairline); SafeRelease(border); SafeRelease(chipBorder); SafeRelease(chipBg); SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
+        if (hairline) {
+            renderTarget_->DrawLine(D2D1::Point2F(popup.footerRect.left + UiF(1), popup.footerRect.top),
+                D2D1::Point2F(popup.footerRect.right - UiF(1), popup.footerRect.top), hairline, UiF(1.0f));
+        }
+        const bool draftHasActive = ThumbnailActiveFilterCountForState(thumbnailFilterDraft_) > 0;
+        if (ThumbnailPopupHovered(popup.footerResetRect) && hover) {
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.footerResetRect, UiF(7), UiF(7)), hover);
+        } else if (chipBg) {
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.footerResetRect, UiF(7), UiF(7)), chipBg);
+        }
+        if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(popup.footerResetRect, UiF(7), UiF(7)), border, UiF(1));
+        DrawThumbnailText(L"重置", popup.footerResetRect, draftHasActive ? text : muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        ID2D1SolidColorBrush* applyBg = ThumbnailPopupHovered(popup.footerApplyRect) ? primaryHover : primaryFill;
+        if (applyBg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(popup.footerApplyRect, UiF(7), UiF(7)), applyBg);
+        DrawThumbnailText(popup.applyLabel, popup.footerApplyRect, whiteText ? whiteText : text, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(12), UiF(12)), border, UiF(1));
+
+        SafeRelease(dashStyle);
+        SafeRelease(hover); SafeRelease(whiteText); SafeRelease(primaryHover); SafeRelease(primaryFill);
+        SafeRelease(accentBorder); SafeRelease(accent); SafeRelease(active); SafeRelease(dimText);
+        SafeRelease(muted); SafeRelease(text); SafeRelease(hairline); SafeRelease(border);
+        SafeRelease(chipBorder); SafeRelease(chipBg); SafeRelease(inputBg); SafeRelease(headerBg);
+        SafeRelease(bg); SafeRelease(shadowInner); SafeRelease(shadowOuter);
     }
 
-    bool HandleThumbnailFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome,int x,int y) {
-        if(!normalThumbnailFilterExpanded_ || !IsPointInsideRect(chrome.popupPanel,static_cast<float>(x),static_cast<float>(y))) return false;
-        if (chrome.customFilterResetButton.right > chrome.customFilterResetButton.left &&
-            IsPointInsideRect(chrome.customFilterResetButton, static_cast<float>(x), static_cast<float>(y))) {
-            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
-            return true;
-        }
-        if (IsPointInsideRect(chrome.customFilterApplyButton, static_cast<float>(x), static_cast<float>(y))) {
-            ApplyThumbnailCustomFilterFromControl();
-            return true;
-        }
-        if (IsPointInsideRect(chrome.customFilterField, static_cast<float>(x), static_cast<float>(y))) {
-            EnsureThumbnailCustomFilterEdit(); LayoutThumbnailCustomFilterEdit();
-            if (thumbnailCustomFilterEdit_) SetFocus(thumbnailCustomFilterEdit_);
-            return true;
-        }
-        const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
-            ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
-            : UiF(46.0f);
+    bool HandleThumbnailFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome, int x, int y, bool compact) {
+        if (!normalThumbnailFilterExpanded_ || !IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) return false;
+        const float maxBottom = chrome.canvas.bottom - UiF(compact ? 8.0f : 12.0f);
         const auto popup = BuildThumbnailFilterPopupLayout(
             chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
-            chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+            maxBottom, thumbnailFilterPopupScrollOffset_, compact);
         const float fx = static_cast<float>(x);
         const float fy = static_cast<float>(y);
+
+        if (IsPointInsideRect(popup.headerCancelRect, fx, fy)) {
+            CloseThumbnailPopupPanels(true);
+            return true;
+        }
+        if (IsPointInsideRect(popup.footerResetRect, fx, fy)) {
+            ApplyThumbnailFilterCommandToState(ThumbnailFilterReset, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            SyncThumbnailFilterPanelControlsFromDraft();
+            if (thumbnailFilterExcludeEdit_ && IsWindow(thumbnailFilterExcludeEdit_)) SetWindowTextW(thumbnailFilterExcludeEdit_, L"");
+            InvalidateImageViewport();
+            return true;
+        }
+        if (IsPointInsideRect(popup.footerApplyRect, fx, fy)) {
+            CommitThumbnailFilterDraft();
+            return true;
+        }
         if (!IsPointInsideRect(popup.scrollArea, fx, fy)) return true;
+
+        auto focusEdit = [&](HWND edit) {
+            EnsureThumbnailFilterPanelEdits();
+            LayoutThumbnailCustomFilterEdit();
+            if (edit && IsWindow(edit)) SetFocus(edit);
+        };
+        if (IsPointInsideRect(popup.dateStartRect, fx, fy)) { focusEdit(thumbnailFilterDateStartEdit_); return true; }
+        if (IsPointInsideRect(popup.dateEndRect, fx, fy)) { focusEdit(thumbnailFilterDateEndEdit_); return true; }
+        if (IsPointInsideRect(popup.sizeMinRect, fx, fy)) { focusEdit(thumbnailFilterSizeMinEdit_); return true; }
+        if (IsPointInsideRect(popup.sizeMaxRect, fx, fy)) { focusEdit(thumbnailFilterSizeMaxEdit_); return true; }
+        if (IsPointInsideRect(popup.minWidthRect, fx, fy)) { focusEdit(thumbnailFilterMinWidthEdit_); return true; }
+        if (IsPointInsideRect(popup.minHeightRect, fx, fy)) { focusEdit(thumbnailFilterMinHeightEdit_); return true; }
+        if (IsPointInsideRect(popup.excludeInputRect, fx, fy)) { focusEdit(thumbnailFilterExcludeEdit_); return true; }
+
         if (IsPointInsideRect(popup.timeModeModifiedRect, fx, fy)) {
-            ApplyThumbnailFilterCommand(ThumbnailFilterTimeModeModified);
+            ApplyThumbnailFilterCommandToState(ThumbnailFilterTimeModeModified, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            SyncThumbnailFilterPanelControlsFromDraft();
+            InvalidateImageViewport();
             return true;
         }
         if (IsPointInsideRect(popup.timeModeCreatedRect, fx, fy)) {
-            ApplyThumbnailFilterCommand(ThumbnailFilterTimeModeCreated);
+            ApplyThumbnailFilterCommandToState(ThumbnailFilterTimeModeCreated, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            SyncThumbnailFilterPanelControlsFromDraft();
+            InvalidateImageViewport();
             return true;
         }
-        UINT command = 0;
+        for (const auto& q : popup.quickLinks) {
+            if (!IsPointInsideRect(q.rect, fx, fy)) continue;
+            ApplyThumbnailFilterCommandToState(q.command, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            SyncThumbnailFilterPanelControlsFromDraft();
+            InvalidateImageViewport();
+            return true;
+        }
+        for (const auto& t : popup.excludeTags) {
+            if (!IsPointInsideRect(t.rect, fx, fy)) continue;
+            const std::size_t idx = static_cast<std::size_t>(t.extraInt);
+            if (idx < thumbnailFilterDraft_.excludeKeywords.size()) {
+                thumbnailFilterDraft_.excludeKeywords.erase(
+                    thumbnailFilterDraft_.excludeKeywords.begin() + static_cast<std::ptrdiff_t>(idx));
+                LayoutThumbnailCustomFilterEdit();
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        if (IsPointInsideRect(popup.advancedExtToggleRect, fx, fy)) {
+            thumbnailFilterAdvancedExtExpanded_ = !thumbnailFilterAdvancedExtExpanded_;
+            LayoutThumbnailCustomFilterEdit();
+            InvalidateImageViewport();
+            return true;
+        }
+        for (const auto& ex : popup.exactExtChips) {
+            if (!IsPointInsideRect(ex.rect, fx, fy)) continue;
+            const auto presentExts = ThumbnailPresentExactExtensions();
+            const std::size_t idx = static_cast<std::size_t>(ex.extraInt);
+            if (idx < presentExts.size()) {
+                const std::wstring& target = presentExts[idx];
+                auto found = std::find_if(thumbnailFilterDraft_.exactExtensions.begin(),
+                    thumbnailFilterDraft_.exactExtensions.end(),
+                    [&](const std::wstring& item) { return _wcsicmp(item.c_str(), target.c_str()) == 0; });
+                if (found != thumbnailFilterDraft_.exactExtensions.end()) {
+                    thumbnailFilterDraft_.exactExtensions.erase(found);
+                } else {
+                    thumbnailFilterDraft_.exactExtensions.push_back(target);
+                }
+                LayoutThumbnailCustomFilterEdit();
+                InvalidateImageViewport();
+            }
+            return true;
+        }
+        UINT command = 0u;
         for (const auto& slot : popup.chips) {
-            if (IsPointInsideRect(slot.rect, fx, fy)) {
-                command = slot.command;
-                break;
+            if (IsPointInsideRect(slot.rect, fx, fy)) { command = slot.command; break; }
+        }
+        if (!command) {
+            for (const auto& o : popup.orientChips) {
+                if (IsPointInsideRect(o.rect, fx, fy)) { command = o.command; break; }
             }
         }
-        if(command) ApplyThumbnailFilterCommand(command);
+        if (command) {
+            ApplyThumbnailFilterCommandToState(command, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            SyncThumbnailFilterPanelControlsFromDraft();
+            LayoutThumbnailCustomFilterEdit();
+            InvalidateImageViewport();
+        }
+        return true;
+    }
+
+    struct ThumbnailQuickFilterOption {
+        UINT command = 0u;
+        const wchar_t* label = nullptr;
+    };
+
+    void DrawThumbnailQuickFilterPanel(const NormalThumbnailBrowserChromeLayout& chrome, float progress) {
+        if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::None ||
+            chrome.popupPanel.right <= chrome.popupPanel.left) return;
+        ID2D1SolidColorBrush* shadowOuter = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.06f*progress));
+        ID2D1SolidColorBrush* shadowInner = GetCachedSolidColorBrush(D2D1::ColorF(0.08f,0.10f,0.14f,0.11f*progress));
+        ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(D2D1::ColorF(0.988f,0.988f,0.988f,0.996f*progress));
+        ID2D1SolidColorBrush* border = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.28f*progress));
+        ID2D1SolidColorBrush* hairline = GetCachedSolidColorBrush(D2D1::ColorF(0.46f,0.46f,0.46f,0.16f*progress));
+        ID2D1SolidColorBrush* text = GetCachedSolidColorBrush(D2D1::ColorF(0.20f,0.20f,0.20f,0.94f*progress));
+        ID2D1SolidColorBrush* muted = GetCachedSolidColorBrush(D2D1::ColorF(0.38f,0.38f,0.38f,0.80f*progress));
+        ID2D1SolidColorBrush* active = GetCachedSolidColorBrush(D2D1::ColorF(0.965f,0.90f,0.82f,0.98f*progress));
+        ID2D1SolidColorBrush* hover = GetCachedSolidColorBrush(D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress));
+        ID2D1SolidColorBrush* accent = GetCachedSolidColorBrush(D2D1::ColorF(0.75f,0.47f,0.20f,0.98f*progress));
+
+        if (shadowOuter) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+            chrome.popupPanel.left - UiF(2.0f), chrome.popupPanel.top + UiF(2.0f),
+            chrome.popupPanel.right + UiF(2.0f), chrome.popupPanel.bottom + UiF(6.0f)), UiF(12), UiF(12)), shadowOuter);
+        if (shadowInner) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(
+            chrome.popupPanel.left - UiF(0.5f), chrome.popupPanel.top + UiF(1.0f),
+            chrome.popupPanel.right + UiF(0.5f), chrome.popupPanel.bottom + UiF(3.0f)), UiF(10.5f), UiF(10.5f)), shadowInner);
+        if (bg) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(10), UiF(10)), bg);
+        if (border) renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chrome.popupPanel, UiF(10), UiF(10)), border, UiF(1));
+
+        const float pad = UiF(8.0f);
+        const float headerH = UiF(28.0f);
+        const float rowH = UiF(28.0f);
+        const wchar_t* heading = L"按创建时间过滤";
+        const wchar_t* jumpLabel = L"自定义日期...";
+        std::vector<ThumbnailQuickFilterOption> options;
+        if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Time) {
+            options = {
+                {ThumbnailFilterCreatedAny, L"不限时间"},
+                {ThumbnailFilterCreated1, L"最近一天"},
+                {ThumbnailFilterCreated7, L"最近一周"},
+                {ThumbnailFilterCreated30, L"最近一月"},
+                {ThumbnailFilterCreated365, L"最近一年"}
+            };
+        } else if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Size) {
+            heading = L"按大小过滤";
+            jumpLabel = L"自定义区间...";
+            options = {
+                {ThumbnailFilterSizeAny, L"不限大小"},
+                {ThumbnailFilterSizeLt1, L"1 MB 以下"},
+                {ThumbnailFilterSize1to10, L"1 – 10 MB"},
+                {ThumbnailFilterSize10to50, L"10 – 50 MB"},
+                {ThumbnailFilterSizeGt50, L"50 MB 以上"}
+            };
+        } else {
+            heading = L"按分辨率过滤";
+            jumpLabel = L"自定义宽高...";
+            options = {
+                {ThumbnailFilterResAny, L"不限分辨率"},
+                {ThumbnailFilterResLt05k, L"小于 0.5K"},
+                {ThumbnailFilterResLt1k, L"小于 1K"},
+                {ThumbnailFilterResLt2k, L"小于 2K"},
+                {ThumbnailFilterResLt4k, L"小于 4K"},
+                {ThumbnailFilterResGe4k, L"4K 及以上"}
+            };
+        }
+
+        float y = chrome.popupPanel.top + UiF(6.0f);
+        DrawThumbnailText(heading, D2D1::RectF(chrome.popupPanel.left + UiF(12.0f), y,
+            chrome.popupPanel.right - UiF(12.0f), y + headerH), text);
+        y += headerH;
+        if (hairline) renderTarget_->DrawLine(D2D1::Point2F(chrome.popupPanel.left + pad, y),
+            D2D1::Point2F(chrome.popupPanel.right - pad, y), hairline, UiF(1.0f));
+        y += UiF(4.0f);
+
+        for (const auto& opt : options) {
+            const D2D1_RECT_F row = D2D1::RectF(chrome.popupPanel.left + pad, y, chrome.popupPanel.right - pad, y + rowH - UiF(2.0f));
+            bool optActive = ThumbnailFilterCommandActive(opt.command);
+            if (opt.command == ThumbnailFilterCreatedAny) {
+                optActive = !ThumbnailQuickTimeActive();
+            }
+            if (optActive && active) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6), UiF(6)), active);
+            } else if (ThumbnailPopupHovered(row) && hover) {
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(row, UiF(6), UiF(6)), hover);
+            }
+            DrawThumbnailText(opt.label, D2D1::RectF(row.left + UiF(8.0f), row.top, row.right - UiF(24.0f), row.bottom),
+                optActive && accent ? accent : text);
+            if (optActive) {
+                DrawThumbnailText(L"✓", D2D1::RectF(row.right - UiF(22.0f), row.top, row.right - UiF(6.0f), row.bottom),
+                    accent ? accent : text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            y += rowH;
+        }
+
+        if (hairline) renderTarget_->DrawLine(D2D1::Point2F(chrome.popupPanel.left + pad, y + UiF(2.0f)),
+            D2D1::Point2F(chrome.popupPanel.right - pad, y + UiF(2.0f)), hairline, UiF(1.0f));
+        const D2D1_RECT_F jumpRow = D2D1::RectF(chrome.popupPanel.left + pad, y + UiF(5.0f),
+            chrome.popupPanel.right - pad, y + UiF(5.0f) + rowH);
+        if (ThumbnailPopupHovered(jumpRow) && hover) {
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(jumpRow, UiF(6), UiF(6)), hover);
+        }
+        DrawThumbnailText(jumpLabel, D2D1::RectF(jumpRow.left + UiF(8.0f), jumpRow.top, jumpRow.right - UiF(8.0f), jumpRow.bottom),
+            ThumbnailPopupHovered(jumpRow) && accent ? accent : muted);
+
+        SafeRelease(accent); SafeRelease(hover); SafeRelease(active); SafeRelease(muted);
+        SafeRelease(text); SafeRelease(hairline); SafeRelease(border); SafeRelease(bg);
+        SafeRelease(shadowInner); SafeRelease(shadowOuter);
+    }
+
+    bool HandleThumbnailQuickFilterPanelClick(const NormalThumbnailBrowserChromeLayout& chrome, int x, int y) {
+        if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::None ||
+            !IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) return false;
+        const float pad = UiF(8.0f);
+        const float headerH = UiF(28.0f);
+        const float rowH = UiF(28.0f);
+        std::vector<UINT> commands;
+        if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Time) {
+            commands = {ThumbnailFilterCreatedAny, ThumbnailFilterCreated1, ThumbnailFilterCreated7, ThumbnailFilterCreated30, ThumbnailFilterCreated365};
+        } else if (thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Size) {
+            commands = {ThumbnailFilterSizeAny, ThumbnailFilterSizeLt1, ThumbnailFilterSize1to10, ThumbnailFilterSize10to50, ThumbnailFilterSizeGt50};
+        } else {
+            commands = {ThumbnailFilterResAny, ThumbnailFilterResLt05k, ThumbnailFilterResLt1k, ThumbnailFilterResLt2k, ThumbnailFilterResLt4k, ThumbnailFilterResGe4k};
+        }
+        float py = chrome.popupPanel.top + UiF(6.0f) + headerH + UiF(4.0f);
+        const float fx = static_cast<float>(x);
+        const float fy = static_cast<float>(y);
+        for (const UINT cmd : commands) {
+            const D2D1_RECT_F row = D2D1::RectF(chrome.popupPanel.left + pad, py, chrome.popupPanel.right - pad, py + rowH - UiF(2.0f));
+            if (IsPointInsideRect(row, fx, fy)) {
+                if (cmd == ThumbnailFilterCreatedAny) {
+                    auto& f = folderBrowse_.ThumbnailFilter();
+                    f.createdWithinDays = f.modifiedWithinDays = 0;
+                    f.createdAfterFileTime = f.createdBeforeFileTime = 0u;
+                    f.modifiedAfterFileTime = f.modifiedBeforeFileTime = 0u;
+                    ApplyThumbnailFilterMutation();
+                } else if (cmd == ThumbnailFilterCreated1 || cmd == ThumbnailFilterCreated7 ||
+                           cmd == ThumbnailFilterCreated30 || cmd == ThumbnailFilterCreated365) {
+                    auto& f = folderBrowse_.ThumbnailFilter();
+                    f.modifiedWithinDays = 0;
+                    f.createdAfterFileTime = f.createdBeforeFileTime = 0u;
+                    f.modifiedAfterFileTime = f.modifiedBeforeFileTime = 0u;
+                    ApplyThumbnailFilterCommand(cmd);
+                } else {
+                    ApplyThumbnailFilterCommand(cmd);
+                }
+                CloseThumbnailPopupPanels(true);
+                return true;
+            }
+            py += rowH;
+        }
+        const D2D1_RECT_F jumpRow = D2D1::RectF(chrome.popupPanel.left + pad, py + UiF(5.0f),
+            chrome.popupPanel.right - pad, py + UiF(5.0f) + rowH);
+        if (IsPointInsideRect(jumpRow, fx, fy)) {
+            const auto fromKind = thumbnailQuickFilterPopup_;
+            CloseThumbnailPopupPanels(false);
+            EnsureThumbnailCustomFilterEdit();
+            OpenThumbnailFilterPanelWithDraft(fromKind == ThumbnailQuickFilterPopup::Time);
+            LayoutThumbnailSearchEdit();
+            if (fromKind == ThumbnailQuickFilterPopup::Time && thumbnailFilterDateStartEdit_) SetFocus(thumbnailFilterDateStartEdit_);
+            else if (fromKind == ThumbnailQuickFilterPopup::Size && thumbnailFilterSizeMinEdit_) SetFocus(thumbnailFilterSizeMinEdit_);
+            else if (fromKind == ThumbnailQuickFilterPopup::Resolution && thumbnailFilterMinWidthEdit_) SetFocus(thumbnailFilterMinWidthEdit_);
+            InvalidateImageViewport();
+            return true;
+        }
         return true;
     }
 
@@ -34854,6 +36588,20 @@ void RefreshUiFeedbackTicker() {
         }
 
         const int filterCount = ThumbnailActiveFilterCount();
+        if (chrome.showQuickFilterPills) {
+            DrawThumbnailDropdownButton(chrome.quickTimeButton,
+                chrome.quickTimeLabel.empty() ? L"不限时间" : chrome.quickTimeLabel,
+                -1, ThumbnailQuickTimeActive(),
+                thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Time && ownsExpandedChrome, radius, progress);
+            DrawThumbnailDropdownButton(chrome.quickSizeButton,
+                chrome.quickSizeLabel.empty() ? L"不限大小" : chrome.quickSizeLabel,
+                -1, ThumbnailQuickSizeActive(),
+                thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Size && ownsExpandedChrome, radius, progress);
+            DrawThumbnailDropdownButton(chrome.quickResButton,
+                chrome.quickResLabel.empty() ? L"不限分辨率" : chrome.quickResLabel,
+                -1, ThumbnailQuickResActive(),
+                thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::Resolution && ownsExpandedChrome, radius, progress);
+        }
         DrawThumbnailDropdownButton(chrome.filterButton,
             chrome.filterLabel.empty() ? (filterCount ? (compactChrome ? L"筛选·" + std::to_wstring(filterCount) : L"筛选 · " + std::to_wstring(filterCount)) : L"筛选") : chrome.filterLabel,
             0, filterCount > 0, normalThumbnailFilterExpanded_ && ownsExpandedChrome, radius, progress);
@@ -35090,6 +36838,7 @@ void RefreshUiFeedbackTicker() {
 
         if (ownsExpandedChrome) {
             DrawThumbnailFilterPanel(chrome, progress);
+            DrawThumbnailQuickFilterPanel(chrome, progress);
             DrawThumbnailSortPanel(chrome, progress);
         }
         SafeRelease(infoBg); SafeRelease(accent); SafeRelease(muted); SafeRelease(text); SafeRelease(border); SafeRelease(buttonActive); SafeRelease(buttonHover); SafeRelease(buttonBg); SafeRelease(sideBg); SafeRelease(topBg);
@@ -35164,11 +36913,14 @@ void RefreshUiFeedbackTicker() {
         return logical != 0 ? logical : _wcsicmp(left.c_str(), right.c_str());
     }
 
-    bool ThumbnailMetadataPassesFilter(const std::wstring& path) const {
-        const auto& filter = folderBrowse_.ThumbnailFilter();
+    bool ThumbnailMetadataPassesFilterState(const std::wstring& path, const fasticc::ThumbnailFilterState& filter) const {
         const std::wstring filename = ToLower(std::filesystem::path(path).filename().wstring());
         if (!filter.filenameQuery.empty() && filename.find(ToLower(filter.filenameQuery)) == std::wstring::npos) return false;
+        for (const auto& kw : filter.excludeKeywords) {
+            if (!kw.empty() && filename.find(ToLower(kw)) != std::wstring::npos) return false;
+        }
         if (filter.typeMask != 0u) {
+            const BrowseContentKind kind = BrowseContentKindForPath(path);
             const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
             bool matched = false;
             if ((filter.typeMask & fasticc::kThumbnailTypeMaskJpg) && fasticc::IsJpegFamilyExtension(ext)) matched = true;
@@ -35180,6 +36932,14 @@ void RefreshUiFeedbackTicker() {
             if ((filter.typeMask & fasticc::kThumbnailTypeMaskRaw) && IsRawExtension(path)) matched = true;
             if ((filter.typeMask & fasticc::kThumbnailTypeMaskHdr) && (ext == L".hdr" || ext == L".exr" || ext == L".pic")) matched = true;
             if ((filter.typeMask & fasticc::kThumbnailTypeMaskVec) && (ext == L".ai" || ext == L".svg")) matched = true;
+            if ((filter.typeMask & fasticc::kThumbnailTypeMask3d) && kind == BrowseContentKind::Model3D) matched = true;
+            if ((filter.typeMask & fasticc::kThumbnailTypeMaskPdf) && kind == BrowseContentKind::PdfDocument) matched = true;
+            if (!matched) return false;
+        }
+        if (!filter.exactExtensions.empty()) {
+            const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
+            const bool matched = std::any_of(filter.exactExtensions.begin(), filter.exactExtensions.end(),
+                [&](const std::wstring& wanted) { return _wcsicmp(ext.c_str(), wanted.c_str()) == 0; });
             if (!matched) return false;
         }
         if (!filter.extension.empty()) {
@@ -35194,8 +36954,11 @@ void RefreshUiFeedbackTicker() {
         const auto metadata = folderBrowse_.FindThumbnailMetadata(path);
         if (!metadata) {
             return filter.createdWithinDays == 0 && filter.modifiedWithinDays == 0 &&
+                filter.createdAfterFileTime == 0u && filter.createdBeforeFileTime == 0u &&
+                filter.modifiedAfterFileTime == 0u && filter.modifiedBeforeFileTime == 0u &&
                 filter.minimumBytes == 0u && filter.maximumBytes == 0u && filter.minimumWidth == 0u &&
                 filter.maximumWidth == 0u && filter.minimumHeight == 0u && filter.maximumHeight == 0u &&
+                filter.minimumLongEdge == 0u && filter.maximumLongEdge == 0u &&
                 filter.minimumPixels == 0u && filter.maximumPixels == 0u &&
                 filter.orientation == fasticc::ThumbnailOrientationFilter::Any && filter.aspectClass == 0;
         }
@@ -35209,10 +36972,15 @@ void RefreshUiFeedbackTicker() {
         };
         if (!withinDays(metadata->created, filter.createdWithinDays) ||
             !withinDays(metadata->modified, filter.modifiedWithinDays)) return false;
+        if (filter.createdAfterFileTime && (metadata->created == 0u || metadata->created < filter.createdAfterFileTime)) return false;
+        if (filter.createdBeforeFileTime && (metadata->created == 0u || metadata->created > filter.createdBeforeFileTime)) return false;
+        if (filter.modifiedAfterFileTime && (metadata->modified == 0u || metadata->modified < filter.modifiedAfterFileTime)) return false;
+        if (filter.modifiedBeforeFileTime && (metadata->modified == 0u || metadata->modified > filter.modifiedBeforeFileTime)) return false;
         if (filter.minimumBytes && metadata->fileSize < filter.minimumBytes) return false;
         if (filter.maximumBytes && metadata->fileSize > filter.maximumBytes) return false;
         const bool needsDimensions = filter.minimumWidth || filter.maximumWidth || filter.minimumHeight ||
-            filter.maximumHeight || filter.minimumPixels || filter.maximumPixels ||
+            filter.maximumHeight || filter.minimumLongEdge || filter.maximumLongEdge ||
+            filter.minimumPixels || filter.maximumPixels ||
             filter.orientation != fasticc::ThumbnailOrientationFilter::Any || filter.aspectClass != 0;
         // Dimension metadata is hydrated from background header probes and the
         // thumbnail/proxy pipeline. Keep unprobed entries provisionally visible
@@ -35223,6 +36991,9 @@ void RefreshUiFeedbackTicker() {
         if (filter.maximumWidth && metadata->width > filter.maximumWidth) return false;
         if (filter.minimumHeight && metadata->height < filter.minimumHeight) return false;
         if (filter.maximumHeight && metadata->height > filter.maximumHeight) return false;
+        const std::uint32_t longEdge = std::max(metadata->width, metadata->height);
+        if (filter.minimumLongEdge && longEdge < filter.minimumLongEdge) return false;
+        if (filter.maximumLongEdge && longEdge > filter.maximumLongEdge) return false;
         const std::uint64_t pixels = static_cast<std::uint64_t>(metadata->width) * metadata->height;
         if (filter.minimumPixels && pixels < filter.minimumPixels) return false;
         if (filter.maximumPixels && pixels > filter.maximumPixels) return false;
@@ -35246,6 +37017,10 @@ void RefreshUiFeedbackTicker() {
             if (std::fabs(ratio - target) > 0.04) return false;
         }
         return true;
+    }
+
+    bool ThumbnailMetadataPassesFilter(const std::wstring& path) const {
+        return ThumbnailMetadataPassesFilterState(path, folderBrowse_.ThumbnailFilter());
     }
 
     static unsigned ThumbnailPopcount64(std::uint64_t value) noexcept {
@@ -35304,16 +37079,19 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& similarityReferencePath) const {
         const auto ordinaryLess = [&](std::size_t a, std::size_t b) {
             const auto& left = sourceFiles[a]; const auto& right = sourceFiles[b];
+            const auto sort = folderBrowse_.ThumbnailSort();
+            // These orders depend only on the source sequence/names. Avoid
+            // normalizing and looking up two metadata keys per comparison.
+            if (sort == fasticc::ThumbnailSortMode::Explorer) return a < b;
+            if (sort == fasticc::ThumbnailSortMode::NameAscending) return ThumbnailNaturalPathCompare(left, right) < 0;
+            if (sort == fasticc::ThumbnailSortMode::NameDescending) return ThumbnailNaturalPathCompare(left, right) > 0;
             const auto lm = folderBrowse_.FindThumbnailMetadata(left);
             const auto rm = folderBrowse_.FindThumbnailMetadata(right);
             const auto stable = [&] { return ThumbnailNaturalPathCompare(left, right) < 0; };
             const auto compareU64 = [&](std::uint64_t lv, std::uint64_t rv, bool asc) {
                 if (lv == rv) return stable(); return asc ? lv < rv : lv > rv;
             };
-            switch (folderBrowse_.ThumbnailSort()) {
-                case fasticc::ThumbnailSortMode::Explorer: return a < b;
-                case fasticc::ThumbnailSortMode::NameAscending: return stable();
-                case fasticc::ThumbnailSortMode::NameDescending: return ThumbnailNaturalPathCompare(left, right) > 0;
+            switch (sort) {
                 case fasticc::ThumbnailSortMode::CreatedDescending: return compareU64(lm ? lm->created : 0u, rm ? rm->created : 0u, false);
                 case fasticc::ThumbnailSortMode::CreatedAscending: return compareU64(lm ? lm->created : 0u, rm ? rm->created : 0u, true);
                 case fasticc::ThumbnailSortMode::ModifiedDescending: return compareU64(lm ? lm->modified : 0u, rm ? rm->modified : 0u, false);
@@ -35346,6 +37124,7 @@ void RefreshUiFeedbackTicker() {
                         ? (static_cast<std::uint64_t>(rm->width) * 1000000ull / rm->height) : 0ull;
                     return compareU64(lr, rr, folderBrowse_.ThumbnailSort() == fasticc::ThumbnailSortMode::AspectRatioAscending);
                 }
+                default: break;
             }
             return stable();
         };
@@ -35386,8 +37165,15 @@ void RefreshUiFeedbackTicker() {
         if (paths.empty()) return false;
         const std::uint64_t epoch = imageCache_.CurrentPrefetchEpoch();
         for (const auto& path : paths) {
+            const LogicalPathKey key = LogicalCacheKey(path);
+            const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
+            const auto gpuFound = thumbnailBitmaps_.find(key);
+            if (gpuFound != thumbnailBitmaps_.end() && gpuFound->second.bitmap != nullptr &&
+                SameFileIdentity(gpuFound->second.identity, currentIdentity)) {
+                continue;
+            }
             const bool hasCachedThumbnail =
-                LookupThumbnailImage(LogicalCacheKey(path), CachedFolderIdentity(path)).image != nullptr;
+                LookupThumbnailImage(key, currentIdentity).image != nullptr;
             if (hasCachedThumbnail) continue;
             // A real decode failure is terminal for this view epoch. Missing items
             // without a failure marker remain pending so a transient identity/stat
@@ -35435,7 +37221,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void QueueNormalThumbnailBrowserPrefetch() {
-        if (!normalThumbnailBrowserState_.visible || imageCache_.IsViewportPrefetchPaused()) {
+        if (!normalThumbnailBrowserState_.visible || normalThumbnailBrowserState_.closing ||
+            imageCache_.IsViewportPrefetchPaused()) {
             return;
         }
         if (RefreshVisibleThumbnailMetadataFromCache()) InvalidateNormalThumbnailBrowserCandidateCache();
@@ -35455,6 +37242,7 @@ void RefreshUiFeedbackTicker() {
             });
         if (!paths.empty()) EnqueuePrefetchCandidates(paths, false, kThumbnailPreviewEdge, false, true);
         normalThumbnailBrowserState_.prefetchPending = VisibleThumbnailPrefetchOutstanding(paths);
+        if (normalThumbnailBrowserState_.prefetchPending) RefreshUiFeedbackTicker();
         QueueMissingThumbnailDimensionsProbe();
         if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueVisibleThumbnailSimilarityWork();
     }
@@ -36089,6 +37877,8 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* currentOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.45f, 0.72f, 0.95f, 0.96f * progress));
         ID2D1SolidColorBrush* hoverOutline = GetCachedSolidColorBrush(D2D1::ColorF(0.40f, 0.43f, 0.47f, 0.62f * progress));
         ID2D1SolidColorBrush* browserTextBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.22f, 0.22f, 0.22f, 0.92f * progress));
+        ID2D1SolidColorBrush* displayedElsewhereMask = GetCachedSolidColorBrush(D2D1::ColorF(0.45f, 0.45f, 0.48f, 0.34f * progress));
+        ID2D1SolidColorBrush* dimmedTextBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.56f, 0.56f, 0.58f, 0.90f * progress));
         const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity);
         for (std::size_t item = layout.firstItem, visible = 0u; item < lastItem; ++item, ++visible) {
             D2D1_RECT_F cell = CompareEmptyPickerCellRect(layout, visible);
@@ -36138,7 +37928,14 @@ void RefreshUiFeedbackTicker() {
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(imageRect, UiF(5.0f), UiF(5.0f)), placeholderFill);
             }
             DrawThumbnailCellFormatBadge(imageRect, path, progress);
-            DrawThumbnailCardLabel(cell, ThumbnailFilename(path), browserTextBrush);
+            const bool displayedElsewhere = compact && IsPathDisplayedInOtherComparePane(comparePane, path);
+            if (displayedElsewhere && displayedElsewhereMask) {
+                renderTarget_->FillRoundedRectangle(
+                    D2D1::RoundedRect(cell, cardRadius, cardRadius), displayedElsewhereMask);
+            }
+            DrawThumbnailCardLabel(
+                cell, ThumbnailFilename(path),
+                (displayedElsewhere && dimmedTextBrush) ? dimmedTextBrush : browserTextBrush);
             if (NormalThumbnailSelectionContains(path) && accent) {
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, cardRadius, cardRadius), accent, UiF(3.0f));
             } else if (compact
@@ -36185,6 +37982,7 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->DrawRectangle(marquee, accent, UiF(1.2f));
             SafeRelease(marqueeFill);
         }
+        SafeRelease(dimmedTextBrush); SafeRelease(displayedElsewhereMask);
         SafeRelease(browserTextBrush); SafeRelease(hoverOutline); SafeRelease(currentOutline); SafeRelease(accent);
         SafeRelease(border); SafeRelease(hoverShadow); SafeRelease(placeholderFill); SafeRelease(tile);
         renderTarget_->SetTransform(previousTransform);
@@ -36290,20 +38088,22 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    bool HandleThumbnailPopupWheel(const NormalThumbnailBrowserChromeLayout& chrome, short delta) {
+    bool HandleThumbnailPopupWheel(const NormalThumbnailBrowserChromeLayout& chrome, short delta, bool compact) {
         const float step = (delta > 0 ? -1.0f : 1.0f) * UiF(32.0f);
         if (normalThumbnailFilterExpanded_) {
-            const float customBarHeight = chrome.customFilterField.right > chrome.customFilterField.left
-                ? std::max(UiF(40.0f), chrome.popupPanel.bottom - chrome.customFilterField.top + UiF(8.0f))
-                : UiF(46.0f);
+            const float maxBottom = chrome.canvas.bottom - UiF(compact ? 8.0f : 12.0f);
             const auto popup = BuildThumbnailFilterPopupLayout(
                 chrome.popupPanel.left, chrome.popupPanel.top, chrome.popupPanel.right,
-                chrome.popupPanel.bottom, customBarHeight, thumbnailFilterPopupScrollOffset_);
+                maxBottom, thumbnailFilterPopupScrollOffset_, compact);
             const float next = std::clamp(popup.scrollOffset + step, 0.0f, popup.maxScroll);
             if (std::fabs(next - thumbnailFilterPopupScrollOffset_) > 0.5f) {
                 thumbnailFilterPopupScrollOffset_ = next;
+                LayoutThumbnailCustomFilterEdit();
                 InvalidateImageViewport();
             }
+            return true;
+        }
+        if (thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None) {
             return true;
         }
         if (normalThumbnailSortExpanded_) {
@@ -36330,13 +38130,13 @@ void RefreshUiFeedbackTicker() {
         const auto chrome = compact
             ? BuildCompareThumbnailBrowserChromeLayout(comparePane)
             : BuildNormalThumbnailBrowserChromeLayout();
-        if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
+        if (AnyThumbnailPopupExpanded() &&
             (!compact || thumbnailChromeActiveComparePane_ == comparePane) &&
             chrome.popupPanel.right > chrome.popupPanel.left &&
             IsPointInsideRect(chrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
             // The popup owns pointer/wheel input while open. Never scroll or hover the
             // thumbnail grid through a visible menu surface.
-            return HandleThumbnailPopupWheel(chrome, delta);
+            return HandleThumbnailPopupWheel(chrome, delta, compact);
         }
         if (ThumbnailSidebarVisibilityProgress() > 0.90f &&
             IsPointInsideRect(chrome.sidebar, static_cast<float>(x), static_cast<float>(y))) {
@@ -36406,7 +38206,8 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailFilterExpanded_,
             normalThumbnailSortExpanded_,
             ThumbnailSidebarVisibilityProgress() > 0.90f,
-            ThumbnailActiveFilterCount() > 0
+            ThumbnailActiveFilterCount() > 0,
+            thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None
         };
         const fasticc::ThumbnailChromeHitAction action = fasticc::HandleThumbnailChromeClick(
             chrome, static_cast<float>(x), static_cast<float>(y), hitState, hitChrome);
@@ -36452,11 +38253,29 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             return true;
         }
+        if (action == fasticc::ThumbnailChromeHitAction::QuickTimeButton ||
+            action == fasticc::ThumbnailChromeHitAction::QuickSizeButton ||
+            action == fasticc::ThumbnailChromeHitAction::QuickResButton) {
+            const auto targetKind = action == fasticc::ThumbnailChromeHitAction::QuickTimeButton
+                ? ThumbnailQuickFilterPopup::Time
+                : (action == fasticc::ThumbnailChromeHitAction::QuickSizeButton
+                    ? ThumbnailQuickFilterPopup::Size
+                    : ThumbnailQuickFilterPopup::Resolution);
+            const bool opening = thumbnailQuickFilterPopup_ != targetKind || (compact && previousActivePane != comparePane);
+            CloseThumbnailPopupPanels(false);
+            if (opening) thumbnailQuickFilterPopup_ = targetKind;
+            SetFocus(hwnd_);
+            LayoutThumbnailSearchEdit();
+            InvalidateImageViewport();
+            return true;
+        }
         if (action == fasticc::ThumbnailChromeHitAction::FilterButton) {
             const bool opening = !normalThumbnailFilterExpanded_ || (compact && previousActivePane != comparePane);
             CloseThumbnailPopupPanels(false);
-            normalThumbnailFilterExpanded_ = opening;
-            EnsureThumbnailCustomFilterEdit();
+            if (opening) {
+                EnsureThumbnailCustomFilterEdit();
+                OpenThumbnailFilterPanelWithDraft(false);
+            }
             SetFocus(hwnd_);
             LayoutThumbnailSearchEdit();
             InvalidateImageViewport();
@@ -36484,14 +38303,18 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (normalThumbnailFilterExpanded_ && hitChrome(chrome.popupPanel)) {
-            HandleThumbnailFilterPanelClick(chrome, x, y);
+            HandleThumbnailFilterPanelClick(chrome, x, y, compact);
+            return true;
+        }
+        if (thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None && hitChrome(chrome.popupPanel)) {
+            HandleThumbnailQuickFilterPanelClick(chrome, x, y);
             return true;
         }
         if (normalThumbnailSortExpanded_ && hitChrome(chrome.popupPanel)) {
             HandleThumbnailSortPanelClick(chrome, x, y);
             return true;
         }
-        if (action == fasticc::ThumbnailChromeHitAction::ClosePopups || normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) {
+        if (action == fasticc::ThumbnailChromeHitAction::ClosePopups || normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_ || thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None) {
             CloseThumbnailPopupPanels(true);
             return true;
         }
@@ -36623,13 +38446,12 @@ void RefreshUiFeedbackTicker() {
             if (normalThumbnailBrowserState_.visible) {
                 if (normalThumbnailBrowserState_.closing) {
                     if (closeOnly) return;
-                    // Reverse from closing to opening immediately
-                    normalThumbnailBrowserState_.closing = false;
-                    normalThumbnailBrowserState_.transitionUsesCommittedBitmap = false;
-                    normalThumbnailBrowserState_.transitionStartedAt = UiMotionNowMs();
-                    RefreshUiFeedbackTicker();
-                    UpdateToolbarState();
-                    InvalidateImageViewport();
+                    normalThumbnailBrowserState_.selectedPath.clear();
+                    normalThumbnailBrowserState_.prefetchPending = true;
+                    BeginNormalThumbnailBrowserTransition(false);
+                    EnsureThumbnailSearchEdit();
+                    LayoutThumbnailSearchEdit();
+                    QueueNormalThumbnailBrowserPrefetch();
                     return;
                 }
                 const auto& folders = ThumbnailBrowserChildFolders();
@@ -36820,7 +38642,6 @@ void RefreshUiFeedbackTicker() {
         result.reserve(sourceFiles.size());
         for (std::size_t i = 0u; i < sourceFiles.size(); ++i) {
             if (!IsCompareRasterPath(sourceFiles[i])) continue;
-            if (!originalPath.empty() && SamePath(sourceFiles[i], originalPath)) continue;
             if (!ThumbnailMetadataPassesFilter(sourceFiles[i])) continue;
             result.push_back(i);
         }
@@ -36889,6 +38710,9 @@ void RefreshUiFeedbackTicker() {
         }
         compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(pane))].prefetchPending =
             VisibleThumbnailPrefetchOutstanding(paths);
+        if (compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(pane))].prefetchPending) {
+            RefreshUiFeedbackTicker();
+        }
         QueueMissingThumbnailDimensionsProbe();
         if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueCompareThumbnailSimilarityWork(pane);
     }
@@ -37162,6 +38986,7 @@ void RefreshUiFeedbackTicker() {
         compareCandidateStripDragging_ = false;
         compareCandidateStripPressMoved_ = false;
         compareCandidateStripDropPane_ = -1;
+        compareCandidateStripDropCellIndex_.reset();
         compareCandidateStripContextPath_.clear();
     }
 
@@ -37244,16 +39069,16 @@ void RefreshUiFeedbackTicker() {
         const float cellSize = UiF(62.0f);
         const float gap = UiF(6.0f);
         const float leftPad = UiF(10.0f);
-        const float actionGap = UiF(8.0f);
         const float collageW = UiF(76.0f);
         const float collageH = UiF(32.0f);
+        const float actionGap = UiF(8.0f);
         const float railGap = UiF(8.0f);
         const float railW = UiF(28.0f);
         const float rightPad = UiF(8.0f);
         const float height = UiF(78.0f);
         const float maximumWidth = std::max(UiF(180.0f), availableWidth - UiF(32.0f));
         const float cellsBudget = std::max(
-            cellSize, maximumWidth - leftPad - actionGap - collageW - railGap - railW - rightPad);
+            cellSize, maximumWidth - leftPad - collageW - actionGap - railGap - railW - rightPad);
         const std::size_t maxSlots = std::max<std::size_t>(
             1u, static_cast<std::size_t>(std::floor((cellsBudget + gap) / (cellSize + gap))));
         const std::size_t visibleCount = layout.totalCount == 0u ? 0u : std::min(layout.totalCount, maxSlots);
@@ -37262,7 +39087,7 @@ void RefreshUiFeedbackTicker() {
         const float cellsWidth = visibleCount == 0u
             ? UiF(210.0f)
             : cellSize * static_cast<float>(visibleCount) + gap * static_cast<float>(visibleCount - 1u);
-        const float desiredWidth = leftPad + cellsWidth + actionGap + collageW + railGap + railW + rightPad;
+        const float desiredWidth = leftPad + collageW + actionGap + cellsWidth + railGap + railW + rightPad;
         const float width = std::min(desiredWidth, maximumWidth);
         const float top = std::max(static_cast<float>(viewport.top) + UiF(10.0f), bottom - height);
         layout.panel = D2D1::RectF(centerX - width * 0.5f, top, centerX + width * 0.5f, bottom);
@@ -37272,13 +39097,13 @@ void RefreshUiFeedbackTicker() {
         layout.collapseButton = D2D1::RectF(btnLeft, layout.panel.top + UiF(10.0f), btnLeft + btnSize, layout.panel.top + UiF(10.0f) + btnSize);
         layout.clearButton = D2D1::RectF(btnLeft, layout.panel.bottom - UiF(10.0f) - btnSize, btnLeft + btnSize, layout.panel.bottom - UiF(10.0f));
 
-        const float collageRight = layout.panel.right - rightPad - railW - railGap;
-        const float collageLeft = std::max(layout.panel.left + leftPad, collageRight - collageW);
+        const float collageLeft = layout.panel.left + leftPad;
+        const float collageRight = std::min(layout.panel.right - rightPad - railW - railGap, collageLeft + collageW);
         const float collageTop = layout.panel.top + (height - collageH) * 0.5f;
-        layout.collageButton = D2D1::RectF(collageLeft, collageTop, collageRight, collageTop + collageH);
+        layout.collageButton = D2D1::RectF(collageLeft, collageTop, std::max(collageLeft, collageRight), collageTop + collageH);
 
         const float cellTop = layout.panel.top + (height - cellSize) * 0.5f;
-        float x = layout.panel.left + leftPad;
+        float x = layout.collageButton.right + actionGap;
         layout.cells.reserve(visibleCount);
         for (std::size_t slot = 0u; slot < visibleCount; ++slot) {
             layout.cells.push_back(D2D1::RectF(x, cellTop, x + cellSize, cellTop + cellSize));
@@ -37317,12 +39142,113 @@ void RefreshUiFeedbackTicker() {
         if (path.empty()) return -1;
         for (int pane = 0; pane < ComparePaneCount(); ++pane) {
             const std::size_t idx = CompareStorageIndexForPane(pane);
+            if (const auto& pending = compareSession_.PendingSourceByRole()[idx]) {
+                if (pending->kind == ImageLoadSourceKind::File && !pending->path.empty() &&
+                    SamePath(pending->path, path)) {
+                    return pane;
+                }
+                continue;
+            }
             if (compareSession_.PaneSourceKind()[idx] == ImageLoadSourceKind::File &&
                 SamePath(compareSession_.PanePath()[idx], path)) {
                 return pane;
             }
         }
         return -1;
+    }
+
+    bool SwapComparePanesContent(int firstPane, int secondPane) {
+        if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_ ||
+            firstPane < 0 || firstPane >= ComparePaneCount() ||
+            secondPane < 0 || secondPane >= ComparePaneCount() ||
+            firstPane == secondPane) {
+            return false;
+        }
+        const CompareRole firstRole = CompareRoleAtPane(firstPane);
+        const CompareRole secondRole = CompareRoleAtPane(secondPane);
+        if (firstRole == secondRole) return false;
+        if (dirty_ && (firstRole == CompareRole::Original || secondRole == CompareRole::Original)) {
+            ShowCenteredMessageBox(hwnd_,
+                L"当前原图有未保存的修改。请先退出对比，保存或放弃当前修改后，再替换原图。",
+                L"Qiewer", MB_OK | MB_ICONWARNING);
+            return false;
+        }
+        const std::size_t firstIndex = CompareRoleIndex(firstRole);
+        const std::size_t secondIndex = CompareRoleIndex(secondRole);
+        const auto firstPending = compareSession_.PendingSourceByRole()[firstIndex];
+        const auto firstReason = compareSession_.PendingReasonByRole()[firstIndex];
+        const auto secondPending = compareSession_.PendingSourceByRole()[secondIndex];
+        const auto secondReason = compareSession_.PendingReasonByRole()[secondIndex];
+
+        CancelCompareDetailUpgradesForInteraction();
+        CancelCompareShootingInfoRead(firstIndex);
+        CancelCompareShootingInfoRead(secondIndex);
+        SwapCompareRoleContentForPromotion(firstRole, secondRole);
+        std::swap(compareInfoExpanded_[firstIndex], compareInfoExpanded_[secondIndex]);
+        std::swap(compareInfoExpandedPath_[firstIndex], compareInfoExpandedPath_[secondIndex]);
+        compareEmptyPickerCandidateCacheDirty_.fill(true);
+
+        if (secondPending && secondPending->Valid()) {
+            StartCompareLoadForRole(*secondPending, firstRole, secondReason);
+        }
+        if (firstPending && firstPending->Valid()) {
+            StartCompareLoadForRole(*firstPending, secondRole, firstReason);
+        }
+
+        if (firstRole == CompareRole::Original || secondRole == CompareRole::Original) {
+            const std::size_t originalIndex = CompareRoleIndex(CompareRole::Original);
+            if (compareSession_.PaneSourceKind()[originalIndex] == ImageLoadSourceKind::File &&
+                !compareSession_.PanePath()[originalIndex].empty()) {
+                for (std::size_t i = 0u; i < files_.size(); ++i) {
+                    if (SamePath(files_[i], compareSession_.PanePath()[originalIndex])) {
+                        currentIndex_ = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        MaybeUpgradeComparePane(firstPane);
+        MaybeUpgradeComparePane(secondPane);
+        RefreshCompareInspectionStateAfterMutation();
+        LayoutThumbnailSearchEdit();
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateVisibleComparePanes();
+        if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
+            InvalidateCompareCandidateStripVisuals();
+        }
+        return true;
+    }
+
+    bool SwapCompareCandidateStripCells(std::size_t firstIndex, std::size_t secondIndex) {
+        if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_ ||
+            firstIndex == secondIndex) {
+            return false;
+        }
+        const auto candidates = compareSession_.VisibleCandidates();
+        if (firstIndex >= candidates.size() || secondIndex >= candidates.size()) return false;
+        const std::wstring firstPath = candidates[firstIndex];
+        const std::wstring secondPath = candidates[secondIndex];
+        if (SamePath(firstPath, secondPath)) return false;
+
+        const int firstPane = CompareCandidateStripVisiblePaneForPath(firstPath);
+        const int secondPane = CompareCandidateStripVisiblePaneForPath(secondPath);
+        if (firstPane >= 0 && secondPane >= 0 && firstPane != secondPane) {
+            if (!SwapComparePanesContent(firstPane, secondPane)) return false;
+            compareSession_.SwapCandidates(firstPath, secondPath);
+            InvalidateCompareCandidateStripVisuals();
+            return true;
+        }
+        if (!compareSession_.SwapCandidates(firstPath, secondPath)) return false;
+        if (firstPane >= 0 && secondPane < 0) {
+            StartCompareLoad(secondPath, firstPane, CompareLoadReason::Drop);
+        } else if (secondPane >= 0 && firstPane < 0) {
+            StartCompareLoad(firstPath, secondPane, CompareLoadReason::Drop);
+        } else {
+            InvalidateCompareCandidateStripVisuals();
+        }
+        return true;
     }
 
     bool UpdateCompareCandidateStripHover(int x, int y) {
@@ -37416,6 +39342,7 @@ void RefreshUiFeedbackTicker() {
                 compareCandidateStripDragging_ = false;
                 compareCandidateStripPressMoved_ = false;
                 compareCandidateStripDropPane_ = -1;
+                compareCandidateStripDropCellIndex_.reset();
                 BeginPointerInteraction(fasticc::PointerInteractionOwner::CompareCandidateStrip);
                 return true;
             }
@@ -37434,8 +39361,23 @@ void RefreshUiFeedbackTicker() {
                 compareCandidateStripDragging_ = true;
             }
             if (compareCandidateStripDragging_) {
-                compareCandidateStripDropPane_ = CompareCandidateStripContainsPoint(x, y)
-                    ? -1 : RawComparePaneAtPoint(x, y);
+                compareCandidateStripDropCellIndex_.reset();
+                compareCandidateStripDropPane_ = -1;
+                const CompareCandidateStripLayout layout = BuildCompareCandidateStripLayout();
+                const float fx = static_cast<float>(x);
+                const float fy = static_cast<float>(y);
+                for (std::size_t slot = 0u; slot < layout.cells.size(); ++slot) {
+                    if (IsPointInsideRect(layout.cells[slot], fx, fy)) {
+                        const std::size_t targetIndex = layout.firstIndex + slot;
+                        if (targetIndex != *compareCandidateStripPressedIndex_) {
+                            compareCandidateStripDropCellIndex_ = targetIndex;
+                        }
+                        break;
+                    }
+                }
+                if (!compareCandidateStripDropCellIndex_ && !CompareCandidateStripContainsPoint(x, y)) {
+                    compareCandidateStripDropPane_ = RawComparePaneAtPoint(x, y);
+                }
             }
             InvalidateImageViewport();
         }
@@ -37457,16 +39399,30 @@ void RefreshUiFeedbackTicker() {
         const int control = compareCandidateStripPressedControl_;
         const auto pressedIndex = compareCandidateStripPressedIndex_;
         const bool wasDragging = compareCandidateStripDragging_;
-        const int dropPane = wasDragging ? (CompareCandidateStripContainsPoint(x, y) ? -1 : RawComparePaneAtPoint(x, y)) : -1;
+        const CompareCandidateStripLayout layout = BuildCompareCandidateStripLayout();
+        const float fx = static_cast<float>(x);
+        const float fy = static_cast<float>(y);
+        std::optional<std::size_t> dropCellIndex;
+        if (wasDragging && pressedIndex && !layout.collapsed) {
+            for (std::size_t slot = 0u; slot < layout.cells.size(); ++slot) {
+                if (IsPointInsideRect(layout.cells[slot], fx, fy)) {
+                    const std::size_t candidateIndex = layout.firstIndex + slot;
+                    if (candidateIndex != *pressedIndex) {
+                        dropCellIndex = candidateIndex;
+                    }
+                    break;
+                }
+            }
+        }
+        const int dropPane = (wasDragging && !dropCellIndex)
+            ? (CompareCandidateStripContainsPoint(x, y) ? -1 : RawComparePaneAtPoint(x, y))
+            : -1;
         compareCandidateStripPressedControl_ = 0;
         compareCandidateStripPressedIndex_.reset();
         compareCandidateStripDragging_ = false;
         compareCandidateStripPressMoved_ = false;
         compareCandidateStripDropPane_ = -1;
-
-        const CompareCandidateStripLayout layout = BuildCompareCandidateStripLayout();
-        const float fx = static_cast<float>(x);
-        const float fy = static_cast<float>(y);
+        compareCandidateStripDropCellIndex_.reset();
         if (control == 1) {
             const bool hit = layout.collapsed
                 ? IsPointInsideRect(layout.expandPill, fx, fy)
@@ -37498,10 +39454,36 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (wasDragging && pressedIndex && dropPane >= 0 && dropPane < ComparePaneCount()) {
+        if (wasDragging && pressedIndex && dropCellIndex) {
+            SwapCompareCandidateStripCells(*pressedIndex, *dropCellIndex);
+        } else if (!wasDragging && pressedIndex &&
+                   compareSession_.Layout() == CompareLayout::SingleFlip) {
             const auto candidates = compareSession_.VisibleCandidates();
             if (*pressedIndex < candidates.size()) {
-                StartCompareLoad(candidates[*pressedIndex], dropPane, CompareLoadReason::Drop);
+                const auto flipItems = BuildCompareSingleFlipItems();
+                for (std::size_t idx = 0u; idx < flipItems.size(); ++idx) {
+                    if (!flipItems[idx].path.empty() && SamePath(flipItems[idx].path, candidates[*pressedIndex])) {
+                        SelectCompareSingleFlipItem(idx, flipItems);
+                        break;
+                    }
+                }
+            }
+        } else if (wasDragging && pressedIndex && dropPane >= 0 && dropPane < ComparePaneCount()) {
+            const auto candidates = compareSession_.VisibleCandidates();
+            if (*pressedIndex < candidates.size()) {
+                const std::wstring srcPath = candidates[*pressedIndex];
+                const int srcPane = CompareCandidateStripVisiblePaneForPath(srcPath);
+                const std::size_t dstStorage = CompareStorageIndexForPane(dropPane);
+                const std::wstring dstPath = compareSession_.PaneSourceKind()[dstStorage] == ImageLoadSourceKind::File
+                    ? compareSession_.PanePath()[dstStorage] : std::wstring{};
+                if (srcPane >= 0 && srcPane != dropPane) {
+                    if (SwapComparePanesContent(srcPane, dropPane) && !dstPath.empty()) {
+                        compareSession_.SwapCandidates(srcPath, dstPath);
+                    }
+                } else if (srcPane != dropPane) {
+                    if (!dstPath.empty()) compareSession_.SwapCandidates(srcPath, dstPath);
+                    StartCompareLoad(srcPath, dropPane, CompareLoadReason::Drop);
+                }
             }
         }
         InvalidateImageViewport();
@@ -37524,8 +39506,18 @@ void RefreshUiFeedbackTicker() {
             if (IsPointInsideRect(layout.cells[slot], static_cast<float>(x), static_cast<float>(y))) {
                 const std::size_t idx = layout.firstIndex + slot;
                 if (idx < candidates.size() && ComparePaneCount() > 0) {
-                    const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-                    StartCompareLoad(candidates[idx], activePane, CompareLoadReason::Drop);
+                    if (compareSession_.Layout() == CompareLayout::SingleFlip) {
+                        const auto flipItems = BuildCompareSingleFlipItems();
+                        for (std::size_t itemIdx = 0u; itemIdx < flipItems.size(); ++itemIdx) {
+                            if (!flipItems[itemIdx].path.empty() && SamePath(flipItems[itemIdx].path, candidates[idx])) {
+                                SelectCompareSingleFlipItem(itemIdx, flipItems);
+                                break;
+                            }
+                        }
+                    } else {
+                        const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+                        StartCompareLoad(candidates[idx], activePane, CompareLoadReason::Drop);
+                    }
                 }
                 return true;
             }
@@ -37659,15 +39651,22 @@ void RefreshUiFeedbackTicker() {
             imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             D2D1_RECT_F hintRect = layout.panel;
-            hintRect.right = layout.collageButton.left - UiF(6.0f);
-            renderTarget_->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
-                imageInfoTextFormat_, hintRect, mutedBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            hintRect.left = layout.collageButton.right + UiF(6.0f);
+            hintRect.right = layout.collapseButton.left - UiF(6.0f);
+            if (hintRect.right > hintRect.left) {
+                renderTarget_->DrawTextW(hint.c_str(), static_cast<UINT32>(hint.size()),
+                    imageInfoTextFormat_, hintRect, mutedBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         } else {
             for (std::size_t slot = 0u; slot < layout.cells.size(); ++slot) {
                 const std::size_t index = layout.firstIndex + slot;
                 if (index >= candidates.size()) break;
                 const std::wstring& path = candidates[index];
                 const D2D1_RECT_F& cell = layout.cells[slot];
+                const bool isDragSource = compareCandidateStripDragging_ && compareCandidateStripPressedIndex_ &&
+                    *compareCandidateStripPressedIndex_ == index;
+                const bool isDropTarget = compareCandidateStripDragging_ && compareCandidateStripDropCellIndex_ &&
+                    *compareCandidateStripDropCellIndex_ == index;
                 if (cellBrush) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), cellBrush);
                 if (ID2D1Bitmap* thumb = CompareCandidateStripBitmapForPath(path)) {
                     const D2D1_SIZE_F size = thumb->GetSize();
@@ -37679,13 +39678,21 @@ void RefreshUiFeedbackTicker() {
                     const float cy = (cell.top + cell.bottom) * 0.5f;
                     DrawBitmapScaled(thumb,
                         D2D1::RectF(cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f),
-                        1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                        isDragSource ? 0.45f : 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                }
+                if (isDropTarget) {
+                    ID2D1SolidColorBrush* dropFill = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.22f));
+                    if (dropFill) {
+                        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), dropFill);
+                        SafeRelease(dropFill);
+                    }
                 }
                 const int visiblePane = CompareCandidateStripVisiblePaneForPath(path);
-                ID2D1SolidColorBrush* outline = visiblePane >= 0 ? activeBrush : borderBrush;
+                ID2D1SolidColorBrush* outline = (isDropTarget || visiblePane >= 0) ? activeBrush : borderBrush;
                 if (outline) renderTarget_->DrawRoundedRectangle(
-                    D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), outline, visiblePane >= 0 ? UiF(2.2f) : UiF(1.0f));
-                if (compareCandidateStripHoverIndex_ && *compareCandidateStripHoverIndex_ == index && hoverBrush) {
+                    D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), outline,
+                    isDropTarget ? UiF(2.5f) : (visiblePane >= 0 ? UiF(2.2f) : UiF(1.0f)));
+                if (!isDropTarget && compareCandidateStripHoverIndex_ && *compareCandidateStripHoverIndex_ == index && hoverBrush) {
                     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cell, UiF(7.0f), UiF(7.0f)), hoverBrush, UiF(1.5f));
                 }
                 if (visiblePane >= 0 && badgeBg && badgeText && imageInfoTextFormat_) {
@@ -37706,35 +39713,7 @@ void RefreshUiFeedbackTicker() {
         const bool collageEnabled = !autoCompareTransferActive_ && HasCollageEligibleCompareItems();
         const bool collagePressed = collageEnabled && compareCandidateStripPressedControl_ == 3;
         const bool collageHovered = collageEnabled && compareCandidateStripCollageHovered_;
-        ID2D1SolidColorBrush* collageBg = GetCachedSolidColorBrush(
-            !collageEnabled
-                ? D2D1::ColorF(0.93f, 0.92f, 0.90f, 0.72f)
-                : (collagePressed
-                    ? D2D1::ColorF(0.68f, 0.43f, 0.19f, 0.98f)
-                    : (collageHovered
-                        ? D2D1::ColorF(0.75f, 0.49f, 0.24f, 0.96f)
-                        : D2D1::ColorF(0.95f, 0.92f, 0.88f, 0.98f))));
-        ID2D1SolidColorBrush* collageText = GetCachedSolidColorBrush(
-            !collageEnabled
-                ? D2D1::ColorF(0.55f, 0.55f, 0.56f, 0.75f)
-                : ((collagePressed || collageHovered)
-                    ? D2D1::ColorF(0.98f, 0.98f, 0.98f, 0.98f)
-                    : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.96f)));
-        const auto collageRounded = D2D1::RoundedRect(layout.collageButton, UiF(7.0f), UiF(7.0f));
-        if (collageBg) renderTarget_->FillRoundedRectangle(collageRounded, collageBg);
-        if (ID2D1SolidColorBrush* collageBorder = collageEnabled ? activeBrush : borderBrush) {
-            renderTarget_->DrawRoundedRectangle(collageRounded, collageBorder, UiF(1.1f));
-        }
-        if (collageText && imageInfoTextFormat_) {
-            const std::wstring collageLabel = L"拼合图片";
-            imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            renderTarget_->DrawTextW(collageLabel.c_str(), static_cast<UINT32>(collageLabel.size()),
-                imageInfoTextFormat_, layout.collageButton, collageText, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        }
-        SafeRelease(collageText);
-        SafeRelease(collageBg);
+        DrawDockCollageButton(layout.collageButton, collageEnabled, collageHovered, collagePressed);
 
         const auto drawControlButton = [&](const D2D1_RECT_F& rect, bool hovered, bool collapseIcon) {
             ID2D1SolidColorBrush* bg = GetCachedSolidColorBrush(hovered
@@ -37911,6 +39890,13 @@ void RefreshUiFeedbackTicker() {
                     const std::wstring paneLetter = ComparePaneRoleBadge(visualRole);
                     const std::wstring suffix = CompareRuleSuffixForFilename(compareSession_.PanePath()[index]);
                     role = suffix.empty() ? paneLetter : paneLetter + L"_" + suffix;
+                    if (compareSession_.Layout() == CompareLayout::SingleFlip) {
+                        const auto flipItems = BuildCompareSingleFlipItems();
+                        if (!flipItems.empty()) {
+                            const std::size_t flipPos = ResolveCompareSingleFlipCurrentIndex(flipItems);
+                            role += L" · " + std::to_wstring(flipPos + 1u) + L"/" + std::to_wstring(flipItems.size());
+                        }
+                    }
                 } else {
                     role = pane == 0 ? L"原图" : L"压缩结果";
                 }
@@ -37936,7 +39922,7 @@ void RefreshUiFeedbackTicker() {
             }
             renderTarget_->PopAxisAlignedClip();
         }
-        if (divider) {
+        if (divider && ComparePaneCount() > 1) {
             for (int a = 0; a < ComparePaneCount(); ++a) {
                 D2D1_RECT_F ra = rects[static_cast<std::size_t>(a)];
                 if (IsCompareVisualMode()) {
@@ -38366,24 +40352,36 @@ void RefreshUiFeedbackTicker() {
         InvalidateCurrentImageInfoArea();
     }
 
+    static bool HasRecordedShootingInfoText(std::wstring_view text) noexcept {
+        return !text.empty() && text != L"此文件未记录拍摄参数" && text != L"无法读取拍摄参数";
+    }
+
     std::wstring_view CurrentShootingInfoTextFromSlot(
         const std::shared_ptr<ShootingInfoRead>& slot,
         bool pending,
-        bool current) const {
+        bool current,
+        bool allowPendingPlaceholder = false) const {
         if (!slot || !current || slot->cancelled.load(std::memory_order_relaxed)) return {};
-        return pending ? L"正在读取拍摄参数…"
-            : slot->text.empty() ? L"无法读取拍摄参数" : std::wstring_view(slot->text);
+        if (pending) {
+            return allowPendingPlaceholder
+                ? std::wstring_view(L"正在读取拍摄参数…")
+                : std::wstring_view{};
+        }
+        return HasRecordedShootingInfoText(slot->text)
+            ? std::wstring_view(slot->text) : std::wstring_view{};
     }
 
     std::wstring_view CurrentShootingInfoText() const {
         return CurrentShootingInfoTextFromSlot(shootingInfoRead_, shootingInfoReadPending_,
-            shootingInfoRead_ && ShootingInfoSourceCurrent(*shootingInfoRead_));
+            shootingInfoRead_ && ShootingInfoSourceCurrent(*shootingInfoRead_),
+            IsRawExtension(CurrentSourcePath()));
     }
 
     std::wstring_view CurrentCompareShootingInfoText(std::size_t index) const {
         if (index >= 4u) return {};
         return CurrentShootingInfoTextFromSlot(compareShootingInfoReads_[index], compareShootingInfoPending_[index],
-            compareShootingInfoReads_[index] && CompareShootingInfoSourceCurrent(index, *compareShootingInfoReads_[index]));
+            compareShootingInfoReads_[index] && CompareShootingInfoSourceCurrent(index, *compareShootingInfoReads_[index]),
+            IsRawExtension(compareSession_.PanePath()[index]));
     }
 
     float ComparePaneInfoExpansionProgress(std::size_t index) const noexcept {
@@ -38497,6 +40495,91 @@ void RefreshUiFeedbackTicker() {
         RefreshUiFeedbackTicker();
         InvalidateCurrentImageInfoArea();
         return true;
+    }
+
+    bool NormalViewLockPillContainsPoint(int x, int y) const {
+        if (!normalViewLockActive_ || workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
+            editWorkspaceRuntime_.Active() || IsCropMode() || CurrentBrowseContentIsModel() ||
+            colorSamplerActive_ || ocrBoxSelectionActive_ ||
+            normalThumbnailBrowserState_.visible || RunningImagePanelContainsPoint(x, y) ||
+            TemporaryGroupPanelContainsPoint(x, y) || ToolbarPanelContainsPoint(x, y)) {
+            return false;
+        }
+        return normalViewLockPillRect_.right > normalViewLockPillRect_.left &&
+            normalViewLockPillRect_.bottom > normalViewLockPillRect_.top &&
+            IsPointInsideRect(normalViewLockPillRect_, static_cast<float>(x), static_cast<float>(y));
+    }
+
+    bool HandleNormalViewLockPillClick(int x, int y) {
+        if (!NormalViewLockPillContainsPoint(x, y)) return false;
+        ToggleNormalViewLock();
+        return true;
+    }
+
+    void DrawD2dLucideIcon(
+        const D2D1_RECT_F& rect,
+        qiewer::lucide::Icon icon,
+        ID2D1Brush* brush,
+        float strokeWidth = qiewer::lucide::kDefaultStrokeWidth) {
+        if (!renderTarget_ || !d2dFactory_ || !brush) return;
+        const qiewer::lucide::Path path = qiewer::lucide::GetPath(icon);
+        const float size = std::min(rect.right - rect.left, rect.bottom - rect.top);
+        if (size <= 0.0f || !path.commands) return;
+        const float scale = size / 24.0f;
+        const float left = (rect.left + rect.right - size) * 0.5f;
+        const float top = (rect.top + rect.bottom - size) * 0.5f;
+        const auto pt = [&](float x, float y) {
+            return D2D1::Point2F(left + x * scale, top + y * scale);
+        };
+        ID2D1PathGeometry* geometry = nullptr;
+        ID2D1GeometrySink* sink = nullptr;
+        ID2D1StrokeStyle* strokeStyle = nullptr;
+        if (FAILED(d2dFactory_->CreatePathGeometry(&geometry)) || !geometry) {
+            SafeRelease(geometry);
+            return;
+        }
+        if (SUCCEEDED(geometry->Open(&sink)) && sink) {
+            bool figureOpen = false;
+            for (unsigned i = 0u; i < path.count; ++i) {
+                const qiewer::lucide::Command& c = path.commands[i];
+                switch (c.op) {
+                    case qiewer::lucide::Op::Move:
+                        if (figureOpen) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sink->BeginFigure(pt(c.p[0], c.p[1]), D2D1_FIGURE_BEGIN_HOLLOW);
+                        figureOpen = true;
+                        break;
+                    case qiewer::lucide::Op::Line:
+                        if (figureOpen) sink->AddLine(pt(c.p[0], c.p[1]));
+                        break;
+                    case qiewer::lucide::Op::Cubic:
+                        if (figureOpen) {
+                            sink->AddBezier(D2D1::BezierSegment(
+                                pt(c.p[0], c.p[1]), pt(c.p[2], c.p[3]), pt(c.p[4], c.p[5])));
+                        }
+                        break;
+                    case qiewer::lucide::Op::Close:
+                        if (figureOpen) {
+                            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                            figureOpen = false;
+                        }
+                        break;
+                }
+            }
+            if (figureOpen) sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+                d2dFactory_->CreateStrokeStyle(
+                    D2D1::StrokeStyleProperties(
+                        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+                    nullptr, 0u, &strokeStyle);
+                renderTarget_->DrawGeometry(
+                    geometry, brush, std::max(1.0f, strokeWidth * scale), strokeStyle);
+            }
+        }
+        SafeRelease(strokeStyle);
+        SafeRelease(sink);
+        SafeRelease(geometry);
     }
 
     void DrawImageFormatBadge(const D2D1_RECT_F& rect, IDWriteTextLayout* layout,
@@ -38655,8 +40738,9 @@ void RefreshUiFeedbackTicker() {
         if (outFormatBadgeRect) *outFormatBadgeRect = D2D1::RectF();
         if (!renderTarget_ || !imageInfoTextFormat_ || spec.opacity <= 0.001f) return;
 
+        const bool showShootingSection = spec.shootingSection && !spec.shootingText.empty();
         const float margin = UiF(10.0f);
-        const float horizontalPadding = UiF((spec.shootingSection && spec.expansionProgress > 0.001f) ? 10.0f : 6.0f);
+        const float horizontalPadding = UiF((showShootingSection && spec.expansionProgress > 0.001f) ? 10.0f : 6.0f);
         const float verticalPadding = UiF(3.0f);
         const float formatGap = UiF(4.0f);
         const float formatHorizontalPadding = UiF(8.0f);
@@ -38693,7 +40777,7 @@ void RefreshUiFeedbackTicker() {
         if (dwriteFactory_ && SUCCEEDED(dwriteFactory_->CreateTextLayout(
                 spec.summaryText.c_str(), static_cast<UINT32>(spec.summaryText.size()), imageInfoTextFormat_,
                 maximumTextWidth, UiF(42.0f), &layout)) && layout) {
-            layout->SetTextAlignment((spec.shootingSection && spec.expansionProgress > 0.001f)
+            layout->SetTextAlignment((showShootingSection && spec.expansionProgress > 0.001f)
                 ? DWRITE_TEXT_ALIGNMENT_LEADING
                 : hasFormatLabel ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER);
             layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -38712,10 +40796,10 @@ void RefreshUiFeedbackTicker() {
         const float collapsedBoxWidth = std::clamp(
             layoutMeasuredWidth + horizontalPadding * 2.0f,
             minBoxWidth, maximumBoxWidth);
-        const float expandedBoxWidth = spec.shootingSection
+        const float expandedBoxWidth = showShootingSection
             ? std::clamp(UiF(322.0f), collapsedBoxWidth, maximumBoxWidth)
             : collapsedBoxWidth;
-        const float widthProgress = spec.shootingSection
+        const float widthProgress = showShootingSection
             ? std::min(1.0f, spec.expansionProgress * 1.35f)
             : spec.expansionProgress;
         const float boxWidth = collapsedBoxWidth + (expandedBoxWidth - collapsedBoxWidth) * widthProgress;
@@ -38726,7 +40810,7 @@ void RefreshUiFeedbackTicker() {
         const float footerHeight = std::max(
             std::max(UiF(21.0f), measuredHeight + verticalPadding * 2.0f),
             measuredFormatHeight + verticalPadding * 2.0f);
-        const float shootingExpansion = spec.shootingSection ? spec.expansionProgress : 0.0f;
+        const float shootingExpansion = showShootingSection ? spec.expansionProgress : 0.0f;
         const float sectionGap = UiF(7.0f);
         const float shootingContentHeight = UiF(48.0f);
         const float shootingHeight = (shootingContentHeight + sectionGap * 2.0f) * shootingExpansion;
@@ -38801,7 +40885,7 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
             spec.modelActive ? D2D1::ColorF(0.15f, 0.15f, 0.17f, 0.95f * spec.opacity)
                              : detailLayout ? D2D1::ColorF(0.94f, 0.94f, 0.94f, 0.95f * spec.opacity)
-                             : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.42f * spec.opacity));
+                             : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.70f * spec.opacity));
         ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(
             spec.modelActive ? D2D1::ColorF(0.95f, 0.95f, 0.96f, spec.opacity)
                              : detailLayout ? D2D1::ColorF(0.13f, 0.13f, 0.13f, spec.opacity)
@@ -38880,6 +40964,116 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(background);
         SafeRelease(detailLayout);
         SafeRelease(layout);
+    }
+
+    void DrawNormalViewLockPill() {
+        normalViewLockPillRect_ = D2D1::RectF();
+        if (!normalViewLockActive_ || !renderTarget_ || !imageInfoTextFormat_ || !dwriteFactory_) return;
+        if (workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive() ||
+            editWorkspaceRuntime_.Active() || IsCropMode() || CurrentBrowseContentIsModel()) {
+            return;
+        }
+        float pillOpacity = 1.0f;
+        if (normalThumbnailBrowserState_.visible) {
+            if (!normalThumbnailBrowserState_.closing) {
+                if (normalThumbnailBrowserState_.transitionStartedAt != 0u) {
+                    const ULONGLONG elapsed = UiMotionNowMs() - normalThumbnailBrowserState_.transitionStartedAt;
+                    pillOpacity = elapsed < kThumbnailInfoFadeDurationMs
+                        ? 1.0f - EaseOutCubic(static_cast<float>(elapsed) / static_cast<float>(kThumbnailInfoFadeDurationMs))
+                        : 0.0f;
+                } else {
+                    pillOpacity = 0.0f;
+                }
+            } else {
+                if (normalThumbnailBrowserState_.transitionStartedAt != 0u) {
+                    const ULONGLONG elapsed = UiMotionNowMs() - normalThumbnailBrowserState_.transitionStartedAt;
+                    pillOpacity = elapsed < kThumbnailInfoFadeDurationMs
+                        ? EaseOutCubic(static_cast<float>(elapsed) / static_cast<float>(kThumbnailInfoFadeDurationMs))
+                        : 1.0f;
+                } else {
+                    pillOpacity = 1.0f;
+                }
+            }
+        }
+        if (pillOpacity <= 0.001f) return;
+        const bool retainedDuringNavigation = navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty();
+        if (!currentImage_ && !CurrentHdrBrowse2D() && !retainedDuringNavigation) return;
+
+        float displayScale = normalViewLockedDisplayScale_;
+        if (!normalViewLockSuspendedByFastBrowse_ && !deferredBrowseViewReset_ &&
+            !currentPresentationIsFastFeedback_ && !CurrentSourceUsesEmbeddedAnimation() &&
+            (CurrentHdrBrowse2D() || currentImageMatchesSource_)) {
+            TryComputeCurrentNormalDisplayScale(displayScale);
+        }
+        const int percent = std::max(1, static_cast<int>(std::lround(displayScale * 100.0f)));
+        const std::wstring text = std::to_wstring(percent) + L"%";
+
+        IDWriteTextLayout* textLayout = nullptr;
+        float measuredTextWidth = 0.0f;
+        float measuredTextHeight = 0.0f;
+        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), imageInfoTextFormat_,
+                UiF(120.0f), UiF(30.0f), &textLayout)) && textLayout) {
+            textLayout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            textLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            textLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(textLayout->GetMetrics(&metrics))) {
+                measuredTextWidth = std::max(metrics.width, metrics.widthIncludingTrailingWhitespace);
+                measuredTextHeight = metrics.height;
+            }
+            textLayout->SetMaxWidth(std::max(UiF(1.0f), measuredTextWidth + UiF(1.0f)));
+            textLayout->SetMaxHeight(std::max(UiF(1.0f), measuredTextHeight + UiF(1.0f)));
+        }
+        if (!textLayout) return;
+
+        const float margin = UiF(10.0f);
+        const float horizontalPadding = UiF(7.0f);
+        const float verticalPadding = UiF(3.0f);
+        const float iconSize = UiF(11.5f);
+        const float iconGap = UiF(4.5f);
+        const float footerHeight = std::max(UiF(21.0f), measuredTextHeight + verticalPadding * 2.0f);
+        const float pillWidth = horizontalPadding * 2.0f + measuredTextWidth + iconGap + iconSize;
+
+        RECT viewport{};
+        GetClientRect(hwnd_, &viewport);
+        const D2D1_RECT_F bounds = D2D1::RectF(
+            static_cast<float>(viewport.left), static_cast<float>(viewport.top),
+            static_cast<float>(viewport.right), static_cast<float>(viewport.bottom));
+        D2D1_RECT_F pillRect = D2D1::RectF(
+            bounds.left + margin,
+            std::max(bounds.top + margin, bounds.bottom - footerHeight - margin),
+            bounds.left + margin + pillWidth,
+            bounds.bottom - margin);
+        pillRect = KeepMetadataHudClearOfPersistentOverlays(pillRect, bounds);
+        normalViewLockPillRect_ = pillRect;
+
+        const auto rounded = D2D1::RoundedRect(pillRect, UiF(5.0f), UiF(5.0f));
+        auto* background = GetCachedSolidColorBrush(
+            normalViewLockPillHovered_
+                ? D2D1::ColorF(0.84f, 0.84f, 0.84f, 0.85f * pillOpacity)
+                : D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.70f * pillOpacity));
+        if (background) renderTarget_->FillRoundedRectangle(rounded, background);
+        SafeRelease(background);
+
+        auto* foreground = GetCachedSolidColorBrush(
+            normalViewLockPillHovered_
+                ? D2D1::ColorF(0.13f, 0.13f, 0.13f, 0.95f * pillOpacity)
+                : D2D1::ColorF(0.18f, 0.18f, 0.18f, 0.80f * pillOpacity));
+        if (foreground) {
+            const float textX = pillRect.left + horizontalPadding;
+            const float textY = pillRect.top + std::max(0.0f, (pillRect.bottom - pillRect.top - measuredTextHeight) * 0.5f);
+            renderTarget_->DrawTextLayout(
+                D2D1::Point2F(textX, textY), textLayout, foreground, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+            const float iconLeft = textX + measuredTextWidth + iconGap;
+            const float iconTop = pillRect.top + (pillRect.bottom - pillRect.top - iconSize) * 0.5f;
+            const D2D1_RECT_F iconRect = D2D1::RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize);
+            DrawD2dLucideIcon(iconRect, qiewer::lucide::Icon::LockKeyhole, foreground, qiewer::lucide::kToolbarStrokeWidth);
+        }
+        SafeRelease(foreground);
+        SafeRelease(textLayout);
     }
 
     void DrawCurrentImageInfo(const D2D1_RECT_F&) {
@@ -39376,7 +41570,7 @@ void RefreshUiFeedbackTicker() {
             }
             if (ocrOverlay_.UsesSplitWorkspace()) DrawOcrSplitDivider();
             const bool previewGesture = !lightweightLiveResizePaint &&
-                (temporaryGroupRightTracking_ || edgeCompareDragTracking_ ||
+                (temporaryGroupRightTracking_ || edgeCompareDragTracking_ || edgeComparePreviewAnimating_ ||
                     (rightLoopSelectionVeilActive_ && CurrentHdrBrowse2D())) && CurrentStaticPreview2D();
             if (!lightweightLiveResizePaint) {
                 // Text layout, thumbnail promotion, toolbar/HUD geometry and overlay
@@ -39391,7 +41585,10 @@ void RefreshUiFeedbackTicker() {
                 // overlays it instead of forcing metadata to move or resize around the
                 // group, matching the stable-layout rule used in compare mode.
                 DrawPdfScrollIndicator();
-                if (!pdfRuntime_.PageSelectionActive()) DrawCurrentImageInfo(D2D1::RectF());
+                if (!pdfRuntime_.PageSelectionActive()) {
+                    DrawNormalViewLockPill();
+                    DrawCurrentImageInfo(D2D1::RectF());
+                }
                 DrawTemporaryGroup();
                 DrawTemporaryGroupAnimation();
                 DrawRunningImagePanel();
@@ -40737,6 +42934,7 @@ void RefreshUiFeedbackTicker() {
             addAction(nav, fasticc::ShortcutAction::Actual, ctx, L"实际大小");
             addAction(nav, fasticc::ShortcutAction::ZoomIn, ctx, L"放大");
             addAction(nav, fasticc::ShortcutAction::ZoomOut, ctx, L"缩小");
+            addAction(nav, fasticc::ShortcutAction::LockZoom, ctx, L"锁定当前比例");
             addAction(nav, fasticc::ShortcutAction::Fullscreen, ctx, L"全屏");
             addAction(nav, fasticc::ShortcutAction::Reload, ctx, L"刷新重载");
             if (CanSwitchRawJpegGroupMember()) {
@@ -40804,6 +43002,16 @@ void RefreshUiFeedbackTicker() {
                 text += L"\n" + note;
             }
         }
+        return text;
+    }
+
+    static std::wstring FormatCreationHourMinute(const FILETIME& utc, bool known) {
+        if (!known || (utc.dwLowDateTime == 0u && utc.dwHighDateTime == 0u)) return {};
+        FILETIME local{};
+        SYSTEMTIME value{};
+        if (!FileTimeToLocalFileTime(&utc, &local) || !FileTimeToSystemTime(&local, &value)) return {};
+        wchar_t text[32]{};
+        swprintf_s(text, L"%02u/%02u %02u:%02u", value.wMonth, value.wDay, value.wHour, value.wMinute);
         return text;
     }
 
@@ -42756,6 +44964,9 @@ void RefreshUiFeedbackTicker() {
             case Action::Redo: RedoLastEdit(); break;
             case Action::Fit: SetFitMode(); break;
             case Action::Actual: SetActualSize(); break;
+            case Action::LockZoom:
+                if (!navigationKeyAutoRepeat_) ToggleNormalViewLock();
+                break;
             case Action::Fullscreen: ToggleFullscreen(); break;
             case Action::Previous: BeginBrowseKeyHold(key); Navigate(-1); break;
             case Action::Next: BeginBrowseKeyHold(key); Navigate(1); break;
@@ -42771,7 +44982,9 @@ void RefreshUiFeedbackTicker() {
             case Action::ToggleFileDetails: ToggleDetailsPresentationFallback(key); break;
             case Action::ToggleThumbnailBrowser:
                 if (navigationKeyAutoRepeat_) break;
-                if (ThumbnailInputActive()) {
+                if (workspaceMode_ == WorkspaceMode::Normal) {
+                    ToggleViewportThumbnailBrowserAtCursor(true);
+                } else if (ThumbnailInputActive()) {
                     const int pane = ThumbnailInputComparePane();
                     if (pane >= 0 && !ComparePaneExplicitThumbnailBrowser(pane)) ToggleCompareThumbnailBrowser(pane);
                     else CloseThumbnailInputOwner();
@@ -42861,6 +45074,16 @@ void RefreshUiFeedbackTicker() {
             if (action == Action::Fit) { ResetPdfZoomToFit(); return true; }
             if (action == Action::Actual) { ZoomPdfToActual(PdfZoomCursor()); return true; }
         } else if (context == fasticc::ShortcutContext::Compare) {
+            if (action == Action::Previous || action == Action::Next) {
+                const int direction = (action == Action::Previous) ? -1 : 1;
+                if (workspaceMode_ == WorkspaceMode::Compare &&
+                    compareSession_.Layout() == CompareLayout::SingleFlip) {
+                    NavigateCompareSingleFlip(direction);
+                } else {
+                    NavigateSingleComparePane(direction);
+                }
+                return true;
+            }
             if (action == Action::Fit) {
                 HideToolbarForViewportTransform();
                 FitActiveComparePane();
@@ -42874,7 +45097,13 @@ void RefreshUiFeedbackTicker() {
                 return true;
             }
             if (action == Action::CompareGroupPrev || action == Action::CompareGroupNext) {
-                NavigateCompareFamily(action == Action::CompareGroupPrev ? -1 : 1);
+                const int direction = (action == Action::CompareGroupPrev) ? -1 : 1;
+                if (workspaceMode_ == WorkspaceMode::Compare &&
+                    compareSession_.Layout() == CompareLayout::SingleFlip) {
+                    NavigateCompareSingleFlip(direction);
+                } else {
+                    NavigateCompareFamily(direction);
+                }
                 return true;
             }
         } else if (context == fasticc::ShortcutContext::Sequence) {
@@ -42956,7 +45185,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isTextEntryFocused = IsTextEntryFocused();
         ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
         ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
-            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+            (GetFocus() == thumbnailSearchEdit_ || IsThumbnailFilterEditHwnd(GetFocus()));
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
@@ -43002,7 +45231,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isTextEntryFocused = IsTextEntryFocused();
         ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
         ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
-            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+            (GetFocus() == thumbnailSearchEdit_ || IsThumbnailFilterEditHwnd(GetFocus()));
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
@@ -43574,6 +45803,7 @@ void RefreshUiFeedbackTicker() {
             if (action == Action::None) action = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Normal);
             switch (action) {
                 case Action::Open: case Action::Copy: case Action::Fit: case Action::Actual:
+                case Action::LockZoom:
                 case Action::Fullscreen: case Action::Previous: case Action::Next:
                 case Action::ToggleFileDetails: case Action::ToggleThumbnailBrowser: case Action::Reload:
                 case Action::FirstItem: case Action::LastItem:
@@ -43659,6 +45889,19 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatchesWithControl(settings_.shortcutPaste, key, control)) {
             PasteClipboardIntoCompareAtCursor();
             return;
+        }
+        if (workspaceMode_ == WorkspaceMode::Compare &&
+            compareSession_.Layout() == CompareLayout::SingleFlip) {
+            if (ShortcutMatchesWithControl(settings_.shortcutCompareGroupPrev, key, control) ||
+                key == VK_LEFT || key == VK_PRIOR || key == VK_BACK) {
+                NavigateCompareSingleFlip(-1);
+                return;
+            }
+            if (ShortcutMatchesWithControl(settings_.shortcutCompareGroupNext, key, control) ||
+                key == VK_RIGHT || key == VK_NEXT || key == VK_SPACE) {
+                NavigateCompareSingleFlip(1);
+                return;
+            }
         }
         if (ShortcutMatchesWithControl(settings_.shortcutCompareGroupPrev, key, control)) {
             NavigateCompareFamily(-1);
@@ -44070,7 +46313,39 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void OpenSettings(fasticc::OcrConfigFocus focus = fasticc::OcrConfigFocus::None) {
+    void MaybeShowRawJpegPreviewNotice() {
+        if (rawJpegPreviewNoticePath_.empty() || settingsDialogOpen_ || shuttingDown_.load()) return;
+        const std::wstring path = std::exchange(rawJpegPreviewNoticePath_, {});
+        if (settings_.rawJpegPreviewNoticeShown || !settings_.openPreferredRawJpegMember ||
+            workspaceMode_ != WorkspaceMode::Normal || !currentImageMatchesSource_ ||
+            !SamePath(path, CurrentSourcePath()) || !SamePath(path, displayedSourceIdentityPath_) ||
+            !fasticc::ClaimRawJpegPreviewNotice(settings_)) return;
+
+        constexpr TASKDIALOG_BUTTON buttons[] = {
+            {IDOK, L"确定"},
+            {100, L"取消自动切换"},
+        };
+        TASKDIALOGCONFIG config{};
+        config.cbSize = sizeof(config);
+        config.hwndParent = hwnd_;
+        config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+        config.pszWindowTitle = L"Qiewer";
+        config.pszMainInstruction = L"正在预览与 RAW 同名的 JPG";
+        config.pszContent = L"Qiewer 会优先预览同一文件夹里的同名 JPG。\n"
+            L"关闭自动选用后，打开哪个文件就显示哪个文件。"
+            L"你仍可点击文件信息里的格式标签切换 RAW 和 JPG。";
+        config.cButtons = static_cast<UINT>(std::size(buttons));
+        config.pButtons = buttons;
+        config.nDefaultButton = IDOK;
+        int pressed = 0;
+        if (SUCCEEDED(TaskDialogIndirect(&config, &pressed, nullptr, nullptr)) &&
+            pressed == buttons[1].nButtonID && !shuttingDown_.load()) {
+            OpenSettings(fasticc::OcrConfigFocus::None, true);
+        }
+    }
+
+    void OpenSettings(fasticc::OcrConfigFocus focus = fasticc::OcrConfigFocus::None,
+        bool focusRawJpegOpen = false) {
         // Editor discovery is always asynchronous. Opening Settings must never
         // block the UI on registry/Program Files probing. If discovery completes
         // while the modal dialog is open, the result is merged after it closes.
@@ -44087,8 +46362,12 @@ void RefreshUiFeedbackTicker() {
             focus,
             focus != fasticc::OcrConfigFocus::None
                 ? fasticc::SettingsSection::EditingOcr
-                : fasticc::SettingsSection::General);
+                : (focusRawJpegOpen ? fasticc::SettingsSection::FilesSystem
+                    : fasticc::SettingsSection::General),
+            focusRawJpegOpen);
         settingsDialogOpen_ = false;
+        if (!rawJpegPreviewNoticePath_.empty() && !firstDrawPending_)
+            PostMessageW(hwnd_, kMessageRawJpegPreviewNotice, 0, 0);
         SetToolbarAutoHideStateImmediate(restoreToolbarHidden, false);
         ApplyDeferredEditorDetection();
         if (result.accepted) {
@@ -44570,10 +46849,13 @@ void RefreshUiFeedbackTicker() {
                         if (result->error.empty()) result->error = L"无法打开文件";
                     } else {
                         if (request.rawJpegGroupBrowse) {
-                            path = fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
+                            auto preferred = fasticc::FolderBrowseRuntime::ResolvePreferredRawJpegPath(
                                 path, request.rawJpegPreferRaw, [&]() {
                                     return request.ticket.cancellation.IsCancelled() || shuttingDown_.load();
                                 });
+                            result->openedRawAsJpeg = IsRawExtension(path) &&
+                                HasExtension(preferred, {L".jpg", L".jpeg"});
+                            path = std::move(preferred);
                         } else if (request.preferRasterCompanion && IsRawExtension(path)) {
                             const std::wstring companion = FindPreferredRasterCompanion(path);
                             if (!companion.empty()) {
@@ -44613,7 +46895,25 @@ void RefreshUiFeedbackTicker() {
                                     qiewer::integration::BrowseRoute::QiewerRaster;
                             const UINT decodeEdge = ordinaryRaster || IsEditableExtension(path)
                                 ? request.maximumEdge : 0u;
-                            const HRESULT hr = DecodePath(
+                            HRESULT hr = E_FAIL;
+                            if (request.coldLaunchFirstFrame && ordinaryRaster && fasticc::IsJpegFamilyExtension(path)) {
+                                const auto before = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeBefore);
+                                hr = before.valid ? DecodeEmbeddedThumbnailForFastBrowse(
+                                    wicFactory, path, request.maximumEdge, predecoded, shouldCancel) : E_FAIL;
+                                if (SUCCEEDED(hr) && predecoded && predecoded->sourceGeometryVerified) {
+                                    hr = ConvertSrgbPixelsForMonitor(wicFactory, predecoded->width, predecoded->height,
+                                        predecoded->srgbPixels, resolvedMonitorProfile, predecoded->displayPixels,
+                                        shouldCancel, &predecoded->displayColor);
+                                    const auto after = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeAfter);
+                                    if (SUCCEEDED(hr) && SameFileIdentity(before, after)) {
+                                        result->predecodedIdentity = after;
+                                        fasticc::AppendDiagnosticLogVerbose(L"STARTUP_THUMBNAIL",
+                                            L"verified=1 width=" + std::to_wstring(predecoded->width) +
+                                            L" height=" + std::to_wstring(predecoded->height) + L" path=" + path);
+                                    } else predecoded.reset();
+                                } else predecoded.reset();
+                            }
+                            if (!predecoded && !shouldCancel()) hr = DecodePath(
                                 wicFactory, path, resolvedMonitorProfile,
                                 predecoded, decodeEdge, false, false,
                                 shouldCancel);
@@ -44676,6 +46976,7 @@ void RefreshUiFeedbackTicker() {
     void StartInitialPathResolve(const std::wstring& requestedPath,
         std::vector<std::wstring> orderedInputPaths = {}, std::size_t inputCount = 0u) {
         if (requestedPath.empty() || shuttingDown_.load()) return;
+        rawJpegPreviewNoticePath_.clear();
         const std::uint64_t generation = folderBrowse_.NextInitialPathGeneration();
         const std::wstring sourceIdentity = ToLower(
             std::filesystem::path(requestedPath).lexically_normal().wstring());
@@ -44714,11 +47015,13 @@ void RefreshUiFeedbackTicker() {
                 L" path=" + requestedPath);
         }
         InitialPathResolveRequest request;
+        request.coldLaunchFirstFrame = coldLaunchFirstFrame;
         request.generation = generation;
         request.ticket = ticket;
         request.requestedPath = requestedPath;
         request.preferRasterCompanion = false;
-        request.rawJpegGroupBrowse = settings_.rawJpegGroupBrowse && orderedInputPaths.empty();
+        request.rawJpegGroupBrowse = settings_.openPreferredRawJpegMember &&
+            settings_.rawJpegGroupBrowse && orderedInputPaths.empty();
         request.rawJpegPreferRaw = folderBrowse_.RawJpegPreferRaw();
         request.monitorProfilePath = monitorProfilePath_;
         request.maximumEdge = initialPreviewEdge;
@@ -44729,7 +47032,8 @@ void RefreshUiFeedbackTicker() {
 
     void CommitPredecodedInitialImage(
         const std::wstring& path,
-        std::shared_ptr<DecodedImage> image) {
+        std::shared_ptr<DecodedImage> image,
+        const FileIdentityRecord* expectedIdentity = nullptr) {
         if (!image || path.empty()) {
             LoadCurrent();
             return;
@@ -44773,6 +47077,10 @@ void RefreshUiFeedbackTicker() {
 
         FileIdentityRecord identity = QueryFileIdentity(
             path, fasticc::FileIdentityQuerySite::Ui);
+        if (expectedIdentity && expectedIdentity->valid && !SameFileIdentity(*expectedIdentity, identity)) {
+            LoadCurrent();
+            return;
+        }
         const FileIdentityRecord storedIdentity = StoreCachedImage(path, image, &identity);
         ResetViewForNewImage();
         DisplayLoadedImage(image, &storedIdentity);
@@ -44789,7 +47097,9 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& rawAliasPath = {},
         std::shared_ptr<DecodedImage> predecodedImage = nullptr,
         std::vector<std::wstring> orderedInputPaths = {}, const std::wstring& inputSummary = {},
-        const fasticc::UiAsyncTicket* initialAuthority = nullptr) {
+        const fasticc::UiAsyncTicket* initialAuthority = nullptr,
+        const FileIdentityRecord* predecodedIdentity = nullptr,
+        bool openedRawAsJpeg = false) {
         if (path.empty()) return;
         if (!pendingExternalEditRequestPath_.empty() && !SamePath(pendingExternalEditRequestPath_, path)) {
             pendingExternalEditRequestPath_.clear();
@@ -44820,6 +47130,8 @@ void RefreshUiFeedbackTicker() {
         if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
         if (initialAuthority && !folderBrowse_.CanCommitInitialPath(*initialAuthority)) return;
         currentRawAliasPath_ = rawAliasPath;
+        rawJpegPreviewNoticePath_ = openedRawAsJpeg && !settings_.rawJpegPreviewNoticeShown
+            ? path : std::wstring{};
         transientSourceDisplayName_.clear();
         transientSourceFileSize_ = 0u;
         transientSourceFileSizeKnown_ = false;
@@ -44866,7 +47178,7 @@ void RefreshUiFeedbackTicker() {
             predecodedImage.reset();
         }
         if (predecodedImage) {
-            CommitPredecodedInitialImage(path, std::move(predecodedImage));
+            CommitPredecodedInitialImage(path, std::move(predecodedImage), predecodedIdentity);
         } else {
             LoadCurrent();
         }
@@ -45246,6 +47558,7 @@ void RefreshUiFeedbackTicker() {
 #include "viewer_app_browse_order.inc"
 
     void HandleFolderNavigationReady(FolderNavigationAsyncResult* rawResult) {
+        NavigationUiTrace uiTrace(L"HandleFolderNavigationReady", navigationActiveSerial_, imageLoad_.CurrentGeneration());
         std::unique_ptr<FolderNavigationAsyncResult> result(rawResult);
         if (!result || result->generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(result->ticket) ||
@@ -45287,6 +47600,7 @@ void RefreshUiFeedbackTicker() {
         files_ = std::move(result->snapshot.files);
         RebuildNavigationIndex();
         if (settings_.rawJpegGroupBrowse && canMergeGroupProjection) {
+            NavigationUiTrace groupTrace(L"NavigationGroupProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
             folderBrowse_.RebuildRawJpegGroupProjectionForNavigationEnumeration(
                 files_,
                 result->snapshot.pathCasePolicy,
@@ -45313,11 +47627,8 @@ void RefreshUiFeedbackTicker() {
         PruneThumbnailInputSelection();
 
         currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
-        for (std::size_t index = 0; index < files_.size(); ++index) {
-            if (LogicalCacheKey(files_[index]) == LogicalCacheKey(visiblePath)) {
-                currentIndex_ = index;
-                break;
-            }
+        if (const auto index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(visiblePath))) {
+            currentIndex_ = *index;
         }
         UpdateToolbarState();
         if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
@@ -45429,6 +47740,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleFolderScanReady(FolderScanAsyncResult* rawResult) {
+        NavigationUiTrace uiTrace(L"HandleFolderScanReady", navigationActiveSerial_, imageLoad_.CurrentGeneration());
         std::unique_ptr<FolderScanAsyncResult> result(rawResult);
         if (!result || result->generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(result->ticket) ||
@@ -45510,14 +47822,16 @@ void RefreshUiFeedbackTicker() {
             metadata.fileSize = fingerprint.fileSize;
             metadata.modified = fingerprint.modified;
             metadata.created = fingerprint.created;
-            if (const auto existing = folderBrowse_.FindThumbnailMetadata(fingerprint.path);
+            const auto key = fingerprint.logicalPathKey.empty()
+                ? LogicalCacheKey(fingerprint.path) : fingerprint.logicalPathKey;
+            if (const auto existing = folderBrowse_.FindThumbnailMetadata(key);
                 existing && existing->fileSize == fingerprint.fileSize && existing->modified == fingerprint.modified) {
                 if (existing->dimensionsKnown) {
                     metadata.width = existing->width; metadata.height = existing->height; metadata.dimensionsKnown = true;
                 }
                 metadata.dimensionsProbed = existing->dimensionsProbed;
             }
-            folderBrowse_.UpsertThumbnailMetadata(fingerprint.path, metadata);
+            folderBrowse_.UpsertThumbnailMetadata(key, metadata);
         }
         if (result->thumbnailRecursiveSearch) {
             normalThumbnailRecursiveSearchPending_ = false;
@@ -45779,16 +48093,14 @@ void RefreshUiFeedbackTicker() {
             currentIndex_ = *deleteReplacementIndex;
         } else {
             currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
-            for (std::size_t index = 0; index < files_.size(); ++index) {
-                if (LogicalCacheKey(files_[index]) == LogicalCacheKey(visiblePath)) {
-                    currentIndex_ = index;
-                    break;
-                }
+            if (const auto index = folderBrowse_.FindNavigationIndex(LogicalCacheKey(visiblePath))) {
+                currentIndex_ = *index;
             }
         }
         const bool visibleStillExists = LogicalCacheKey(files_[currentIndex_]) == LogicalCacheKey(visiblePath);
         bool preferredMemberChanged = false;
-        if (!reconcile && RawJpegGroupNavigationActive() && !dirty_) {
+        if (!reconcile && settings_.openPreferredRawJpegMember &&
+            RawJpegGroupNavigationActive() && !dirty_) {
             if (const auto preferred = folderBrowse_.PreferredRawJpegMember(currentIndex_)) {
                 preferredMemberChanged = *preferred != currentIndex_;
                 currentIndex_ = *preferred;
@@ -45869,6 +48181,199 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    bool CanToggleNormalViewLock() const noexcept {
+        return workspaceMode_ == WorkspaceMode::Normal &&
+            !SequenceActive() &&
+            !pdfRuntime_.DocumentActive() &&
+            !editWorkspaceRuntime_.Active() &&
+            !IsCropMode() &&
+            !IsChromaMode() &&
+            !CurrentBrowseContentIsModel() &&
+            !normalThumbnailBrowserState_.visible &&
+            HasViewportImage();
+    }
+
+    std::pair<UINT, UINT> CurrentNormalOutputDimensions() const noexcept {
+        if (CurrentHdrBrowse2D()) {
+            if (previewBrowseSourceSize_.cx <= 0 || previewBrowseSourceSize_.cy <= 0) {
+                return {0u, 0u};
+            }
+            return {static_cast<UINT>(previewBrowseSourceSize_.cx),
+                static_cast<UINT>(previewBrowseSourceSize_.cy)};
+        }
+        return ResolveDisplayedOutputDimensions();
+    }
+
+    float EffectiveCurrentViewportScale() const {
+        if (zoomAnimating_) {
+            if (zoomEaseInOut_) {
+                return zoomAnimTargetFit_ ? FitScale() : std::max(0.0001f, zoomAnimTargetScale_);
+            }
+            return std::max(0.0001f, zoomTarget_);
+        }
+        return std::max(0.0001f, CurrentScale());
+    }
+
+    bool TryComputeCurrentNormalDisplayScale(float& outScale) const {
+        const auto imageSize = ViewportImageSize();
+        const auto outputDims = CurrentNormalOutputDimensions();
+        if (imageSize.cx <= 0.0f || outputDims.first == 0u) return false;
+        const float displayedWidth = imageSize.cx * EffectiveCurrentViewportScale();
+        outScale = std::clamp(displayedWidth / static_cast<float>(outputDims.first), 0.01f, 64.0f);
+        return true;
+    }
+
+    bool TryComputeCurrentNormalCenterUV(float& outU, float& outV) const {
+        const auto imageSize = ViewportImageSize();
+        if (imageSize.cx <= 0.0f || imageSize.cy <= 0.0f) return false;
+        const float scale = EffectiveCurrentViewportScale();
+        const float displayedWidth = std::max(0.0001f, imageSize.cx * scale);
+        const float displayedHeight = std::max(0.0001f, imageSize.cy * scale);
+        float effPanX = 0.0f;
+        float effPanY = 0.0f;
+        if (zoomAnimating_) {
+            if (zoomEaseInOut_) {
+                effPanX = zoomAnimTargetFit_ ? 0.0f : zoomAnimTargetPanX_;
+                effPanY = zoomAnimTargetFit_ ? 0.0f : zoomAnimTargetPanY_;
+            } else {
+                const RECT viewport = ActiveImageViewportRect();
+                const float centerX = (static_cast<float>(viewport.left) + static_cast<float>(viewport.right)) * 0.5f;
+                const float centerY = (static_cast<float>(viewport.top) + static_cast<float>(viewport.bottom)) * 0.5f;
+                effPanX = zoomAnchorScreen_.x - centerX - (zoomAnchorImage_.x - imageSize.cx * 0.5f) * scale;
+                effPanY = zoomAnchorScreen_.y - centerY - (zoomAnchorImage_.y - imageSize.cy * 0.5f) * scale;
+            }
+        } else if (!fitMode_) {
+            effPanX = panX_;
+            effPanY = panY_;
+        }
+        outU = std::clamp(0.5f - effPanX / displayedWidth, 0.0f, 1.0f);
+        outV = std::clamp(0.5f - effPanY / displayedHeight, 0.0f, 1.0f);
+        return true;
+    }
+
+    void SyncNormalViewLockIfZoomModified() {
+        if (!normalViewLockActive_ || normalViewLockSuspendedByFastBrowse_ || !CanToggleNormalViewLock() ||
+            deferredBrowseViewReset_ || currentPresentationIsFastFeedback_ ||
+            CurrentSourceUsesEmbeddedAnimation()) {
+            return;
+        }
+        if (!CurrentHdrBrowse2D() && !currentImageMatchesSource_) return;
+        float currentDisplayScale = 1.0f;
+        if (!TryComputeCurrentNormalDisplayScale(currentDisplayScale)) return;
+        const bool effectiveFit = zoomAnimating_ ? (zoomEaseInOut_ && zoomAnimTargetFit_) : fitMode_;
+        const bool panChanged = !zoomAnimating_ && !fitMode_ &&
+            (std::fabs(panX_ - normalViewLockAppliedPanX_) > 0.5f ||
+             std::fabs(panY_ - normalViewLockAppliedPanY_) > 0.5f);
+        if (effectiveFit || std::fabs(currentDisplayScale - normalViewLockAppliedDisplayScale_) > 0.001f || panChanged) {
+            normalViewLockedDisplayScale_ = currentDisplayScale;
+            normalViewLockAppliedDisplayScale_ = currentDisplayScale;
+            TryComputeCurrentNormalCenterUV(normalViewLockedCenterU_, normalViewLockedCenterV_);
+            normalViewLockAppliedPanX_ = panX_;
+            normalViewLockAppliedPanY_ = panY_;
+        }
+    }
+
+    void SyncNormalViewLockAfterManualZoom() {
+        if (!normalViewLockActive_ || !CanToggleNormalViewLock() ||
+            deferredBrowseViewReset_ || currentPresentationIsFastFeedback_ ||
+            CurrentSourceUsesEmbeddedAnimation()) {
+            return;
+        }
+        if (!CurrentHdrBrowse2D() && !currentImageMatchesSource_) return;
+        normalViewLockSuspendedByFastBrowse_ = false;
+        float currentDisplayScale = 1.0f;
+        if (!TryComputeCurrentNormalDisplayScale(currentDisplayScale)) return;
+        normalViewLockedDisplayScale_ = currentDisplayScale;
+        normalViewLockAppliedDisplayScale_ = currentDisplayScale;
+        TryComputeCurrentNormalCenterUV(normalViewLockedCenterU_, normalViewLockedCenterV_);
+        normalViewLockAppliedPanX_ = panX_;
+        normalViewLockAppliedPanY_ = panY_;
+        InvalidateNormalViewLockPillArea();
+    }
+
+    void ApplyNormalViewLockState(bool preservePan = false) {
+        if (!normalViewLockActive_ || !CanToggleNormalViewLock()) return;
+        normalViewLockSuspendedByFastBrowse_ = false;
+        const auto imageSize = ViewportImageSize();
+        const auto outputDims = CurrentNormalOutputDimensions();
+        if (imageSize.cx <= 0.0f || outputDims.first == 0u) return;
+
+        fitMode_ = false;
+        actualZoom_ = std::clamp(
+            normalViewLockedDisplayScale_ * static_cast<float>(outputDims.first) / imageSize.cx,
+            0.01f, 64.0f);
+        zoomTarget_ = actualZoom_;
+        if (!preservePan) {
+            const float displayedWidth = imageSize.cx * actualZoom_;
+            const float displayedHeight = imageSize.cy * actualZoom_;
+            panX_ = (0.5f - normalViewLockedCenterU_) * displayedWidth;
+            panY_ = (0.5f - normalViewLockedCenterV_) * displayedHeight;
+        }
+        ClampPan();
+        normalViewLockAppliedDisplayScale_ = std::clamp(
+            (imageSize.cx * actualZoom_) / static_cast<float>(outputDims.first),
+            0.01f, 64.0f);
+        normalViewLockAppliedPanX_ = panX_;
+        normalViewLockAppliedPanY_ = panY_;
+    }
+
+    void ToggleNormalViewLock() {
+        if (normalViewLockActive_) {
+            if (workspaceMode_ != WorkspaceMode::Normal ||
+                SequenceActive() ||
+                pdfRuntime_.DocumentActive() ||
+                editWorkspaceRuntime_.Active() ||
+                IsCropMode() ||
+                IsChromaMode() ||
+                CurrentBrowseContentIsModel() ||
+                normalThumbnailBrowserState_.visible) {
+                return;
+            }
+            normalViewLockActive_ = false;
+            normalViewLockSuspendedByFastBrowse_ = false;
+            normalViewLockedCenterU_ = 0.5f;
+            normalViewLockedCenterV_ = 0.5f;
+            normalViewLockAppliedPanX_ = 0.0f;
+            normalViewLockAppliedPanY_ = 0.0f;
+            normalViewLockPillHovered_ = false;
+            normalViewLockPillRect_ = D2D1::RectF();
+            ShowActionToast(L"已解锁当前比例");
+            InvalidateCurrentImageInfoArea();
+            InvalidateNormalViewLockPillArea();
+            SyncAdvancedPreviewToolbarOcclusion();
+            return;
+        }
+        if (!CanToggleNormalViewLock()) return;
+        float capturedScale = 1.0f;
+        if (!TryComputeCurrentNormalDisplayScale(capturedScale)) return;
+        float capturedU = 0.5f;
+        float capturedV = 0.5f;
+        TryComputeCurrentNormalCenterUV(capturedU, capturedV);
+        if (zoomAnimating_) {
+            if (zoomEaseInOut_ && !zoomAnimTargetFit_) {
+                panX_ = zoomAnimTargetPanX_;
+                panY_ = zoomAnimTargetPanY_;
+            } else if (zoomEaseInOut_ && zoomAnimTargetFit_) {
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+            }
+            StopSmoothZoomTicker();
+            zoomAnimating_ = false;
+            zoomEaseInOut_ = false;
+        } else if (fitMode_) {
+            panX_ = 0.0f;
+            panY_ = 0.0f;
+        }
+        normalViewLockedDisplayScale_ = capturedScale;
+        normalViewLockedCenterU_ = capturedU;
+        normalViewLockedCenterV_ = capturedV;
+        normalViewLockActive_ = true;
+        ApplyNormalViewLockState(true);
+        const int percent = std::max(1, static_cast<int>(std::lround(normalViewLockedDisplayScale_ * 100.0f)));
+        ShowActionToast(L"已锁定当前比例（" + std::to_wstring(percent) + L"%）");
+        InvalidateImagePresentation();
+    }
+
     void ApplyConfiguredInitialView() {
         StopSmoothZoomTicker();
         zoomAnimating_ = false;
@@ -45888,6 +48393,10 @@ void RefreshUiFeedbackTicker() {
                 ? static_cast<float>(sourceWidth) / static_cast<float>(currentImage_->width)
                 : 1.0f;
             zoomTarget_ = actualZoom_;
+            return;
+        }
+        if (normalViewLockActive_ && CanToggleNormalViewLock()) {
+            ApplyNormalViewLockState(false);
             return;
         }
         if (!currentImage_ || settings_.autoFit) {
@@ -45917,7 +48426,16 @@ void RefreshUiFeedbackTicker() {
             ((navigationAwaitingNewFrame_ && !currentImageMatchesSource_) ||
              currentImage_->IsAnimated() || currentImage_->animationSource ||
              HasExtension(displayedSourceIdentityPath_, {L".gif"}));
-        const bool preserveZoomMode = !forceFastBrowseFit && settings_.rememberZoomMode &&
+        const bool preserveLockedView = !forceFastBrowseFit && normalViewLockActive_ &&
+            workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() &&
+            !pdfRuntime_.DocumentActive() && !editWorkspaceRuntime_.Active();
+        if (forceFastBrowseFit) {
+            normalViewLockSuspendedByFastBrowse_ = true;
+        } else {
+            if (preserveLockedView) SyncNormalViewLockIfZoomModified();
+            normalViewLockSuspendedByFastBrowse_ = false;
+        }
+        const bool preserveZoomMode = !forceFastBrowseFit && !preserveLockedView && settings_.rememberZoomMode &&
             !CurrentSourceIsGif() && currentImage_ &&
             workspaceMode_ == WorkspaceMode::Normal && !SequenceActive();
         // A navigation may arrive during the short Fit/100% transition. Preserve
@@ -45976,7 +48494,11 @@ void RefreshUiFeedbackTicker() {
     void FinalizeDeferredBrowseView() {
         if (!deferredBrowseViewReset_) return;
         deferredBrowseViewReset_ = false;
-        const bool rememberZoom = !deferredBrowseForceFit_ &&
+        const bool lockedView = !deferredBrowseForceFit_ && normalViewLockActive_ &&
+            workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() &&
+            !pdfRuntime_.DocumentActive() && !editWorkspaceRuntime_.Active() &&
+            !CurrentSourceUsesEmbeddedAnimation();
+        const bool rememberZoom = !deferredBrowseForceFit_ && !lockedView &&
             settings_.rememberZoomMode && !CurrentSourceUsesEmbeddedAnimation();
         const bool requestedFit = zoomAnimating_ ? zoomAnimTargetFit_ : fitMode_;
         const float requestedZoom = zoomAnimating_ && !zoomAnimTargetFit_ ? zoomAnimTargetScale_ : actualZoom_;
@@ -45985,12 +48507,15 @@ void RefreshUiFeedbackTicker() {
         rotationVisualActive_ = false; normalRectVisualActive_ = false;
         panX_ = 0.0f; panY_ = 0.0f;
         panning_ = false;
-        if (rememberZoom) {
+        if (lockedView) {
+            ApplyNormalViewLockState(false);
+        } else if (rememberZoom) {
             fitMode_ = requestedFit;
             actualZoom_ = requestedFit ? 1.0f : std::clamp(requestedZoom,0.02f,64.0f);
             zoomTarget_ = actualZoom_;
         }
         if (deferredBrowseForceFit_) {
+            normalViewLockSuspendedByFastBrowse_ = true;
             fitMode_ = true; actualZoom_ = 1.0f; zoomTarget_ = actualZoom_;
         }
         deferredBrowseForceFit_ = false;
@@ -46153,7 +48678,7 @@ void RefreshUiFeedbackTicker() {
 
             const UINT pitch = image->width * 4u;
             const UINT sliceBytes = qualityResult && !qualityResult->earlyFitQuality &&
-                !JpegWheelQualityDeadline(qualityResult.get())
+                !WheelQualityDeadline(qualityResult.get())
                 ? 8388608u : 2097152u;
             sliceRows = std::max(1u, sliceBytes / pitch);
             firstSliceRows = std::min(sliceRows, image->height);
@@ -46272,12 +48797,12 @@ void RefreshUiFeedbackTicker() {
 
         if (pendingForeground_.qualityResult) {
             const auto now = GetTickCount64();
-            const auto jpegWheelDeadline = JpegWheelQualityDeadline(pendingForeground_.qualityResult.get());
-            const auto deadline = std::max(stableFullResolutionCommitDeadline_, jpegWheelDeadline);
+            const auto wheelDeadlineForResult = WheelQualityDeadline(pendingForeground_.qualityResult.get());
+            const auto deadline = std::max(stableFullResolutionCommitDeadline_, wheelDeadlineForResult);
             const bool interactionActive = FullResolutionCommitDirectInteractionActive() ||
-                now < WheelProtectionDeadline(jpegWheelDeadline);
+                now < WheelProtectionDeadline(wheelDeadlineForResult);
             const UINT delay = interactionActive
-                ? (jpegWheelDeadline ? kJpegWheelStableCommitMs : kFullResolutionStableCommitMs)
+                ? (wheelDeadlineForResult ? kWheelStableCommitMs : kFullResolutionStableCommitMs)
                 : now < deadline ? static_cast<UINT>(deadline - now) : 0u;
             if (delay || pendingForeground_.waitingForStableView) {
                 // SetTimer replaces the periodic interval, so a stability wait
@@ -46413,6 +48938,7 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(finalBitmap);
             return;
         }
+        const bool switchedFile = !SamePath(displayedSourceIdentityPath_, path);
         ReleaseCurrentImagePresentation();
         bitmap_ = finalBitmap;
         currentBitmapPayload_ = image;
@@ -46424,6 +48950,9 @@ void RefreshUiFeedbackTicker() {
         if (applyPendingDefaultView || CurrentSourceUsesEmbeddedAnimation()) {
             ApplyConfiguredInitialView();
             pendingDefaultView_ = false;
+        } else if (switchedFile && !navigationState_.fast && normalViewLockActive_ &&
+                   CanToggleNormalViewLock() && !CurrentSourceUsesEmbeddedAnimation()) {
+            ApplyNormalViewLockState(false);
         }
         CommitNormalForegroundImage(image, identity, false, baselineOverride);
         ResumeDeferredExpandedBrowsePrefetchIfReady();
@@ -46711,9 +49240,13 @@ void RefreshUiFeedbackTicker() {
             displayedSourceIdentity_ = candidateIdentity;
             displayedSourceIdentityPath_ = displayedPath;
             RefreshCurrentImageFileInfo(knownIdentity);
+            const bool switchedFile = !SamePath(previousDisplayedPath, displayedPath);
             if (pendingDefaultView_ || CurrentSourceUsesEmbeddedAnimation()) {
                 ApplyConfiguredInitialView();
                 pendingDefaultView_ = false;
+            } else if (switchedFile && !navigationState_.fast && normalViewLockActive_ &&
+                       CanToggleNormalViewLock() && !CurrentSourceUsesEmbeddedAnimation()) {
+                ApplyNormalViewLockState(false);
             }
             if (usedNormalGpuCache) imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
             diskBaselineImage_ = baselineOverride ? baselineOverride : currentImage_;
@@ -46928,6 +49461,46 @@ void RefreshUiFeedbackTicker() {
         CommitProgressiveDraftAtomic(std::move(result->image), &result->identity);
     }
 
+    bool RetainLateForegroundFitAfterNative(const AsyncLoadResult& result) {
+        if (result.backgroundUpgrade || FAILED(result.result) || !result.image ||
+            workspaceMode_ != WorkspaceMode::Normal || SequenceActive() || dirty_ ||
+            editWorkspaceRuntime_.Active() || !editWorkspaceRuntime_.Recipe().Empty() ||
+            !currentImage_ || !currentImageMatchesSource_ || currentPresentationIsFastFeedback_ ||
+            currentImage_->displayProxy || currentImage_->fromRawPreview ||
+            currentImage_->firstFrameOnly || currentImage_->progressiveDraft ||
+            currentImage_->editPreview || currentImage_->sequenceProxy ||
+            currentImage_->IsAnimated() || currentImage_->animationSource ||
+            result.image->editPreview || result.image->sequenceProxy ||
+            result.image->IsAnimated() || result.image->animationSource ||
+            (!result.image->displayProxy && !result.image->fromRawPreview &&
+                !result.image->firstFrameOnly && !result.image->progressiveDraft) ||
+            result.generation != imageLoad_.CurrentGeneration() ||
+            result.contentRevision != contentMutationRevision_ ||
+            !SamePath(result.path, CurrentSourcePath()) ||
+            !SamePath(result.path, displayedSourceIdentityPath_) ||
+            !SameFileIdentity(result.identity, displayedSourceIdentity_) ||
+            IsPsdExtension(result.path) || IsAiExtension(result.path) ||
+            qiewer::integration::DecideBrowseRoute(result.path, false).route !=
+                qiewer::integration::BrowseRoute::QiewerRaster) return false;
+        const auto& shown = *currentImage_;
+        const auto& fit = *result.image;
+        if (shown.width < fit.width || shown.height < fit.height ||
+            shown.displayColor.state != fasticc::ColorState::DisplayPrepared ||
+            shown.displayColor.state != fit.displayColor.state ||
+            shown.displayColor.encoding != fit.displayColor.encoding ||
+            shown.displayColor.profile.kind != fit.displayColor.profile.kind ||
+            shown.displayColor.profile.identity != fit.displayColor.profile.identity ||
+            shown.usedEmbeddedIcc != fit.usedEmbeddedIcc ||
+            shown.ignoredBrokenIcc != fit.ignoredBrokenIcc || shown.sourceCmyk != fit.sourceCmyk) return false;
+        // Retain useful bounded pixels in the existing browse cache, but do not
+        // upload them or reset the view after the independent Native lane won.
+        StoreCachedImage(result.path, result.image, &result.identity, result.rawPreviewAuthority);
+        fasticc::AppendDiagnosticLogVerbose(L"QUALITY_RESULT_SKIP",
+            L"reason=native-already-presented generation=" + std::to_wstring(result.generation) +
+            L" path=" + result.path);
+        return true;
+    }
+
     bool CommitZoomDetailUpgradeAtomic(std::unique_ptr<AsyncLoadResult> result,
         ID2D1Bitmap* preparedBitmap = nullptr, D2dTiledPresentation preparedTiles = {}) {
         Microsoft::WRL::ComPtr<ID2D1Bitmap> prepared;
@@ -46950,6 +49523,8 @@ void RefreshUiFeedbackTicker() {
             !SamePath(result->path, files_[currentIndex_])) {
             return false;
         }
+
+        if (RetainLateForegroundFitAfterNative(*result)) return false;
 
         const bool rawActualSizeRequest =
             result->generation == imageLoad_.RawActualSizeUpgradeGeneration() &&
@@ -47015,6 +49590,7 @@ void RefreshUiFeedbackTicker() {
             : fasticc::RasterViewDimensions{};
         const auto newViewDimensions = RasterViewDimensionsForImage(
             *result->image, result->path, ordinaryJpegGeometry);
+        const bool replacingFastFeedback = currentPresentationIsFastFeedback_;
         const bool replacingProxy = currentImage_ &&
             (currentImage_->displayProxy || currentPresentationIsFastFeedback_);
         const std::shared_ptr<DecodedImage> browsingBaseline =
@@ -47107,6 +49683,22 @@ void RefreshUiFeedbackTicker() {
             }
             RefreshSequenceAvailability();
             StartGifAnimation();
+        }
+        if (!animatedReplacement && normalViewLockActive_ && CanToggleNormalViewLock() &&
+            !CurrentSourceUsesEmbeddedAnimation()) {
+            if ((replacingFastFeedback || normalViewLockSuspendedByFastBrowse_) && !navigationState_.fast) {
+                ApplyNormalViewLockState(false);
+            } else {
+                const auto imageSize = ViewportImageSize();
+                const auto outputDims = CurrentNormalOutputDimensions();
+                if (imageSize.cx > 0.0f && outputDims.first > 0u) {
+                    normalViewLockAppliedDisplayScale_ = std::clamp(
+                        (imageSize.cx * actualZoom_) / static_cast<float>(outputDims.first),
+                        0.01f, 64.0f);
+                }
+                normalViewLockAppliedPanX_ = panX_;
+                normalViewLockAppliedPanY_ = panY_;
+            }
         }
         RefreshCurrentImageFileInfo(&result->identity);
 
@@ -47201,6 +49793,7 @@ void RefreshUiFeedbackTicker() {
         bitmap_ = replacement;
         currentImage_ = result.image;
         currentPresentationIsFastFeedback_ = true;
+        normalViewLockSuspendedByFastBrowse_ = true;
         currentImageMatchesSource_ = matchesLogicalTarget;
         const bool animationFirstFrame = result.image->animationSource || result.image->IsAnimated();
         fitMode_ = true;
@@ -47284,6 +49877,10 @@ void RefreshUiFeedbackTicker() {
     void HandleAsyncImageReady(AsyncLoadResult* rawResult) {
         std::unique_ptr<AsyncLoadResult> result(rawResult);
         if (!result) return;
+        if (result->backgroundUpgrade) {
+            if (imageLoad_.IsUpgradeInteractive(result->ticket)) result->idleDetailCache = false;
+            imageLoad_.RetireUpgradeRequest(result->ticket);
+        }
         if (result->fastBrowseFeedbackOnly) {
             CommitFastBrowseFeedbackAtomic(*result);
             return;
@@ -47346,6 +49943,11 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.MarkUiResultRetired(true);
             // The user changed zoom after this decode started. Never let obsolete
             // detail pixels replace the current image or trigger a large D2D upload.
+            return;
+        }
+        if (RetainLateForegroundFitAfterNative(*result)) {
+            imageLoad_.MarkUiResultRetired(false);
+            ResumeDeferredExpandedBrowsePrefetchIfReady();
             return;
         }
         if (result->backgroundUpgrade) {
@@ -48023,8 +50625,8 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void PauseSpeculativePrefetchForViewportInteraction(bool jpegWheelZoom = false) {
-        MarkFullResolutionViewInteraction(jpegWheelZoom);
+    void PauseSpeculativePrefetchForViewportInteraction(bool ordinaryWheelZoom = false) {
+        MarkFullResolutionViewInteraction(ordinaryWheelZoom);
         if (imageCache_.IsViewportPrefetchPaused()) return;
         imageCache_.SetViewportPrefetchPaused(true);
         CancelSpeculativePrefetch();
@@ -48051,6 +50653,20 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         QueueAdjacentPrefetch();
+        if (workspaceMode_ == WorkspaceMode::Normal &&
+            normalThumbnailBrowserState_.visible && !normalThumbnailBrowserState_.closing) {
+            normalThumbnailBrowserState_.prefetchPending = true;
+            QueueNormalThumbnailBrowserPrefetch();
+            InvalidateImageViewport();
+        } else if (workspaceMode_ == WorkspaceMode::Compare) {
+            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                if (ComparePaneShowsThumbnailBrowser(pane)) {
+                    compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(pane))].prefetchPending = true;
+                    QueueCompareEmptyPickerPrefetch(pane);
+                    InvalidateComparePane(pane);
+                }
+            }
+        }
         if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
             QueueCompareCandidateStripPrefetch();
             InvalidateCompareCandidateStripVisuals();
@@ -48142,14 +50758,14 @@ void RefreshUiFeedbackTicker() {
 
     static qiewer::preview::ModelMaterialPreset ModelMaterialPresetForMenuId(UINT id) {
         using Preset = qiewer::preview::ModelMaterialPreset;
-        static constexpr Preset presets[] = {Preset::Gray, Preset::White, Preset::Original,
+        static constexpr Preset presets[] = {Preset::Original, Preset::Gray, Preset::White,
             Preset::Gold, Preset::Silver, Preset::Skin, Preset::Clay};
         return presets[id - kModelMaterialMenuFirst];
     }
 
     std::vector<ContextPopupItem> BuildModelMaterialMenuItems() const {
         static constexpr const wchar_t* labels[] = {
-            L"灰模", L"白模", L"原始材质", L"金色金属", L"银色金属", L"SSS 皮肤", L"粘土"};
+            L"原始材质", L"灰模", L"白模", L"金色金属", L"银色金属", L"皮肤", L"粘土"};
         std::vector<ContextPopupItem> items;
         for (UINT id = kModelMaterialMenuFirst; id <= kModelMaterialMenuLast; ++id) {
             const auto preset = ModelMaterialPresetForMenuId(id);
@@ -48690,6 +51306,7 @@ void RefreshUiFeedbackTicker() {
         if (metadataEligible) {
             appendOcclusion(currentImageInfoHitRect_, Ui(5));
             appendOcclusion(currentImageFormatBadgeRect_, Ui(5));
+            appendOcclusion(normalViewLockPillRect_, Ui(5));
         }
         advancedPreviewHost_.SetParentOverlayOcclusions(occlusions);
     }
@@ -52102,9 +54719,13 @@ void RefreshUiFeedbackTicker() {
                         zoomAnimating_ = zoomEaseInOut_ = false;
                         actualZoom_ = zoomTarget_ = 1.0f;
                         panX_ = panY_ = 0.0f;
-                        const RECT canvas = ImageCanvasRect();
-                        fitMode_ = settings_.autoFit || previewBrowseSourceSize_.cx > canvas.right - canvas.left ||
-                            previewBrowseSourceSize_.cy > canvas.bottom - canvas.top;
+                        if (normalViewLockActive_ && CanToggleNormalViewLock()) {
+                            ApplyNormalViewLockState(false);
+                        } else {
+                            const RECT canvas = ImageCanvasRect();
+                            fitMode_ = settings_.autoFit || previewBrowseSourceSize_.cx > canvas.right - canvas.left ||
+                                previewBrowseSourceSize_.cy > canvas.bottom - canvas.top;
+                        }
                     }
                 }
                 displayedSourceIdentity_ = identity;
@@ -52329,6 +54950,7 @@ void RefreshUiFeedbackTicker() {
         bool allowPathologicalJpegTapDeferral = false) {
         NavigationUiTrace uiTrace(L"LoadCurrent", navigationActiveSerial_, imageLoad_.CurrentGeneration());
         pendingContextExport_ = {};
+        if (!navigationState_.fast) SyncNormalViewLockIfZoomModified();
         if (advancedPreviewHost_.Browse2DActive() &&
             (temporaryGroupRightTracking_ || edgeComparePreviewStartedAt_ != 0u)) {
             CancelPointerInteraction();
@@ -53043,26 +55665,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         const size_t navigationBase = currentIndex_;
-        if (!reconcilePending && explorerOrderPending_ &&
-            (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
-            (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
-                folderBrowse_.OrderContext().request.discoverDirectorySource)) {
-            QueuePendingNavigationStep(direction);
-            ArmExplorerOrderNavigationGraceTimer();
-            return;
-        }
-        if (!reconcilePending) MaybeExtendExplorerOrder(direction);
-        const auto explorerTarget = useLocalReconcile ? std::nullopt :
-            ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
-        if (explorerTarget && explorerTarget->empty() && explorerOrderPending_ && !reconcilePending) {
-            QueuePendingNavigationStep(direction);
-            ArmExplorerOrderNavigationGraceTimer();
-            return;
-        }
-        if (explorerTarget && explorerTarget->empty()) {
-            folderBrowse_.OrderWindow() = {};
-            fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
-        }
         size_t target = navigationBase;
         bool targetResolved = false;
         if (const auto projected = ResolveThumbnailProjectedBrowseStep(navigationBase, direction, 1u, true)) {
@@ -53070,31 +55672,91 @@ void RefreshUiFeedbackTicker() {
             targetResolved = true;
         }
         if (!targetResolved) {
-            if (const auto grouped = useLocalReconcile ? std::nullopt :
-                    RawJpegGroupNeighbour(navigationBase, direction)) {
-                target = *grouped;
-                targetResolved = true;
+            if (!reconcilePending && explorerOrderPending_ &&
+                (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
+                (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
+                    folderBrowse_.OrderContext().request.discoverDirectorySource)) {
+                QueuePendingNavigationStep(direction);
+                ArmExplorerOrderNavigationGraceTimer();
+                return;
             }
-        }
-        if (!targetResolved && explorerTarget && !explorerTarget->empty()) {
-            if (const auto index = NavigationIndexForPath(*explorerTarget)) {
-                const auto other = RawJpegGroupNavigationActive() ? folderBrowse_.OtherMember(navigationBase) : std::nullopt;
-                if (!other || *other != *index) {
-                    target = *index;
+            if (!reconcilePending) MaybeExtendExplorerOrder(direction);
+            auto explorerTarget = useLocalReconcile ? std::nullopt :
+                ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
+            if (explorerTarget && explorerTarget->empty() && !reconcilePending) {
+                const auto& window = folderBrowse_.OrderWindow();
+                const bool hasMore = window.usable() &&
+                    (direction < 0 ? window.windowStartIndex > 0u : window.windowEndIndex < window.totalItemCount);
+                if (hasMore && !explorerOrderPending_) {
+                    MaybeExtendExplorerOrder(direction, true);
+                }
+                if (explorerOrderPending_) {
+                    QueuePendingNavigationStep(direction);
+                    ArmExplorerOrderNavigationGraceTimer();
+                    return;
+                }
+            }
+            if (explorerTarget && explorerTarget->empty()) {
+                const auto& window = folderBrowse_.OrderWindow();
+                if (IsCompleteExplorerOrderWindow(window)) {
+                    if (const auto wrapped = ExplorerWrappedBoundaryPath(files_[navigationBase], direction)) {
+                        explorerTarget = wrapped;
+                    } else {
+                        return;
+                    }
+                } else if (window.usable()) {
+                    // Partial Explorer window reached the true start/end edge; stop at
+                    // the boundary and keep Explorer order intact instead of discarding
+                    // OrderWindow() and falling back to local filename order.
+                    return;
+                }
+            }
+            if (!targetResolved) {
+                if (const auto grouped = useLocalReconcile ? std::nullopt :
+                        RawJpegGroupNeighbour(navigationBase, direction)) {
+                    target = *grouped;
                     targetResolved = true;
                 }
             }
-        }
-        if (!targetResolved && RawJpegGroupNavigationActive()) {
-            if (const auto grouped = RawJpegGroupLocalNeighbour(navigationBase, direction)) {
-                target = *grouped;
-                targetResolved = true;
+            if (!targetResolved && explorerTarget && !explorerTarget->empty()) {
+                if (const auto index = NavigationIndexForPath(*explorerTarget)) {
+                    const auto other = RawJpegGroupNavigationActive() ? folderBrowse_.OtherMember(navigationBase) : std::nullopt;
+                    if (!other || *other != *index) {
+                        target = *index;
+                        targetResolved = true;
+                    } else if (!useLocalReconcile && folderBrowse_.OrderWindow().usable() &&
+                               !IsCompleteExplorerOrderWindow(folderBrowse_.OrderWindow())) {
+                        const auto beyondOther = ExplorerNeighbourPath(*explorerTarget, direction < 0 ? -1 : 1);
+                        if (beyondOther && beyondOther->empty() && !explorerOrderPending_) {
+                            const auto& window = folderBrowse_.OrderWindow();
+                            const bool hasMore = direction < 0
+                                ? window.windowStartIndex > 0u
+                                : window.windowEndIndex < window.totalItemCount;
+                            if (hasMore) {
+                                MaybeExtendExplorerOrder(direction, true);
+                                if (explorerOrderPending_) {
+                                    QueuePendingNavigationStep(direction);
+                                    ArmExplorerOrderNavigationGraceTimer();
+                                    return;
+                                }
+                            } else {
+                                return;
+                            }
+                        }
+                    }
+                }
             }
-        }
-        if (!targetResolved) {
-            for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
-                target = fasticc::WrapBrowseIndex(target, files_.size(), direction);
-                if (BrowseContentKindForPath(files_[target]) == targetKind) break;
+            if (!targetResolved && RawJpegGroupNavigationActive()) {
+                if (const auto grouped = RawJpegGroupLocalNeighbour(navigationBase, direction)) {
+                    target = *grouped;
+                    targetResolved = true;
+                }
+            }
+            if (!targetResolved) {
+                for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
+                    target = fasticc::WrapBrowseIndex(target, files_.size(), direction);
+                    if (BrowseContentKindForPath(files_[target]) == targetKind) break;
+                }
             }
         }
         if (RawJpegGroupNavigationActive()) {
@@ -54514,10 +57176,13 @@ void RefreshUiFeedbackTicker() {
             if (RefreshVisibleThumbnailMetadataFromCache()) {
                 InvalidateNormalThumbnailBrowserCandidateCache();
                 QueueNormalThumbnailBrowserPrefetch();
+            } else if (normalThumbnailBrowserState_.prefetchPending &&
+                       imageCache_.PendingThumbnailPrefetchCount() == 0u &&
+                       imageCache_.InFlightThumbnailPrefetchCount() == 0u) {
+                QueueNormalThumbnailBrowserPrefetch();
             }
             if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueVisibleThumbnailSimilarityWork();
-            const RECT thumbnailDirty = ImageViewportRect();
-            InvalidateRect(hwnd_, &thumbnailDirty, FALSE);
+            InvalidateImageViewport();
         }
         if (temporaryGroupRuntime_.State().open) {
             // A persistent package thumbnail is only the first frame. As soon as
@@ -55612,7 +58277,7 @@ void RefreshUiFeedbackTicker() {
             static_cast<short>(pending.delta),
             pending.anchor,
             true,
-            fasticc::IsJpegFamilyExtension(pending.path),
+            true,
             SmoothZoomIntent::OrdinaryRasterWheel);
         TraceBrowseView(L"BROWSE_VIEW_INPUT");
     }
@@ -55677,7 +58342,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen, bool retainBrowseWheelAnchor = false,
-        bool jpegWheelZoom = false, SmoothZoomIntent intent = SmoothZoomIntent::ExistingBehavior) {
+        bool ordinaryWheelZoom = false, SmoothZoomIntent intent = SmoothZoomIntent::ExistingBehavior) {
         if (CaptureControlledInputAction(L"Zoom")) return;
         if (wheelDelta == 0) return;
         if (!HasViewportImage()) {
@@ -55704,7 +58369,7 @@ void RefreshUiFeedbackTicker() {
         // cancelling/demoting on every notch is exactly what made zoom outrun
         // image quality. Source changes cancel detail work; all view-only transforms
         // retain the current/in-flight quality result, including RAW.
-        PauseSpeculativePrefetchForViewportInteraction(jpegWheelZoom);
+        PauseSpeculativePrefetchForViewportInteraction(ordinaryWheelZoom);
 
         const RECT viewport = ocrOverlay_.UsesSplitWorkspace()
             ? ActiveImageViewportRect()
@@ -55752,6 +58417,7 @@ void RefreshUiFeedbackTicker() {
         }
         smoothZoomIntent_ = intent;
         zoomAnimating_ = true;
+        SyncNormalViewLockAfterManualZoom();
         if (ordinaryRasterWheel) {
             // Retarget an already running ordinary-raster browse-wheel zoom
             // without restarting its frame clock. An interrupted ease animation
@@ -55780,6 +58446,12 @@ void RefreshUiFeedbackTicker() {
     }
 
     void FinishSmoothZoomImmediately() {
+        if (compareZoomAnimating_) {
+            CancelCompareSmoothZoom(true);
+            InvalidateVisibleComparePanes();
+            ScheduleNextCompareNativeWarmup();
+            if (!zoomAnimating_) return;
+        }
         const auto imageSize = ViewportImageSize();
         const SmoothZoomIntent activeIntent = smoothZoomIntent_;
         if (!currentImage_) {
@@ -55812,6 +58484,7 @@ void RefreshUiFeedbackTicker() {
             UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
         }
         InvalidateImageViewport();
+        SyncNormalViewLockAfterManualZoom();
         ResumeSpeculativePrefetchAfterViewportInteraction();
         if (imageLoad_.HasPendingFullUpgrade()) DispatchPendingFullUpgrade();
         RequestZoomDetailForTarget(actualZoom_);
@@ -55819,6 +58492,38 @@ void RefreshUiFeedbackTicker() {
     }
 
     void AdvanceSmoothZoom() {
+        if (compareZoomAnimating_) {
+            if (!IsCompareVisualMode() || autoCompareTransferActive_) {
+                CancelCompareSmoothZoom(false);
+            } else {
+                const double nowMs = UiMotionNowPreciseMs();
+                const float elapsedMs = static_cast<float>(std::max(0.0, nowMs - compareZoomAnimStartTimeMs_));
+                const float rawProgress = std::clamp(elapsedMs / std::max(1.0f, compareZoomAnimDurationMs_), 0.0f, 1.0f);
+                const float t = EaseInOutCubic(rawProgress);
+                if (rawProgress >= 1.0f) {
+                    CancelCompareSmoothZoom(true);
+                    if (colorSamplerActive_) {
+                        UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    }
+                    InvalidateVisibleComparePanes();
+                    ScheduleNextCompareNativeWarmup();
+                } else {
+                    for (std::size_t idx = 0u; idx < fasticc::CompareSessionRuntime::kPaneCount; ++idx) {
+                        const auto& r = compareZoomAnimRoles_[idx];
+                        if (!r.active) continue;
+                        const float z = r.startZoom + (r.targetZoom - r.startZoom) * t;
+                        const float u = r.startU + (r.targetU - r.startU) * t;
+                        const float v = r.startV + (r.targetV - r.startV) * t;
+                        compareSession_.SetPaneView(idx, z, u, v);
+                    }
+                    if (colorSamplerActive_) {
+                        UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
+                    }
+                    InvalidateVisibleComparePanes();
+                }
+            }
+            if (!zoomAnimating_) return;
+        }
         const auto imageSize = ViewportImageSize();
         const SmoothZoomIntent activeIntent = smoothZoomIntent_;
         if (!zoomAnimating_ || !HasViewportImage()) {
@@ -55862,7 +58567,9 @@ void RefreshUiFeedbackTicker() {
                 UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
             }
             InvalidateImageViewport();
+            if (normalViewLockActive_) InvalidateNormalViewLockPillArea();
             if (!zoomAnimating_) {
+                SyncNormalViewLockAfterManualZoom();
                 KillTimer(hwnd_, kZoomDetailDebounceTimerId);
                 ResumeSpeculativePrefetchAfterViewportInteraction();
                 if (imageLoad_.HasPendingFullUpgrade()) DispatchPendingFullUpgrade();
@@ -55902,7 +58609,9 @@ void RefreshUiFeedbackTicker() {
             UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y, false);
         }
         InvalidateImageViewport();
+        if (normalViewLockActive_) InvalidateNormalViewLockPillArea();
         if (!zoomAnimating_) {
+            SyncNormalViewLockAfterManualZoom();
             KillTimer(hwnd_, kZoomDetailDebounceTimerId);
             ResumeSpeculativePrefetchAfterViewportInteraction();
             if (imageLoad_.HasPendingFullUpgrade()) DispatchPendingFullUpgrade();
@@ -56096,6 +58805,8 @@ void RefreshUiFeedbackTicker() {
         if (!HasViewportImage()) return;
         PauseSpeculativePrefetchForViewportInteraction();
         ResetBrowseWheelZoomGroup();
+        compareZoomAnimating_ = false;
+        compareZoomAnimRoles_ = {};
         StopSmoothZoomTicker();
         if (!settings_.uiAnimations) {
             zoomAnimating_ = false;
@@ -56107,6 +58818,7 @@ void RefreshUiFeedbackTicker() {
             panY_ = targetFit ? 0.0f : targetPanY;
             ClampPan();
             InvalidateImageViewport();
+            SyncNormalViewLockAfterManualZoom();
             ResumeSpeculativePrefetchAfterViewportInteraction();
             return;
         }
@@ -56136,6 +58848,7 @@ void RefreshUiFeedbackTicker() {
         zoomAnimStartTimeMs_ = UiMotionNowPreciseMs();
         zoomTarget_ = targetScale;
         zoomAnimating_ = true;
+        SyncNormalViewLockAfterManualZoom();
         zoomLastQpc_ = fasticc::QueryPerformanceTicks();
         bool wakeSourceReady = true;
         if (zoomUsingFallbackTimer_) {
@@ -56156,7 +58869,7 @@ void RefreshUiFeedbackTicker() {
         ResetOverscrollRuntime(false);
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         // Fit changes only the view transform. Keep any current/in-flight RAW
-        // native result alive; the shared 200 ms presentation gate will commit it
+        // native result alive; the shared stable presentation check will commit it
         // against the final stable view instead of forcing a second RAW decode.
         imageLoad_.ClearRawActualSizeUpgrade();
         if (!HasViewportImage()) {
@@ -56211,6 +58924,8 @@ void RefreshUiFeedbackTicker() {
         // native work; an already-ready/in-flight result is reusable at either view.
         PauseSpeculativePrefetchForViewportInteraction();
         ResetBrowseWheelZoomGroup();
+        compareZoomAnimating_ = false;
+        compareZoomAnimRoles_ = {};
         StopSmoothZoomTicker();
         zoomAnimating_ = false;
         zoomEaseInOut_ = false;
@@ -56294,6 +59009,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         zoomAnimating_ = true;
+        SyncNormalViewLockAfterManualZoom();
         zoomLastQpc_ = fasticc::QueryPerformanceTicks();
         bool wakeSourceReady = true;
         if (zoomUsingFallbackTimer_) {
@@ -57063,6 +59779,7 @@ void RefreshUiFeedbackTicker() {
                 compareCandidateStripDragging_ = false;
                 compareCandidateStripPressMoved_ = false;
                 compareCandidateStripDropPane_ = -1;
+                compareCandidateStripDropCellIndex_.reset();
                 InvalidateImageViewport();
                 break;
             case fasticc::PointerInteractionOwner::BrowseSideButton:
@@ -57128,6 +59845,7 @@ void RefreshUiFeedbackTicker() {
                 panning_ = false;
                 gesturePanActive_ = false;
                 FinishOverscrollDirectGesture();
+                SyncNormalViewLockAfterManualZoom();
                 ResumeSpeculativePrefetchAfterViewportInteraction();
                 if (!windowMinimized_) {
                     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
@@ -57555,6 +60273,7 @@ void RefreshUiFeedbackTicker() {
                 if (GetCapture() == hwnd_) ReleaseCapture();
                 SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                 FinishOverscrollDirectGesture();
+                SyncNormalViewLockAfterManualZoom();
                 InvalidateImageViewport();
                 ResumeSpeculativePrefetchAfterViewportInteraction();
                 if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && !pdfRuntime_.Fit()) {
@@ -57717,6 +60436,7 @@ void RefreshUiFeedbackTicker() {
             // several source-resolution textures for each mouse move.
             DemoteCompareDetailToInteractiveProxiesForGesture();
             PauseSpeculativePrefetchForViewportInteraction();
+            CancelCompareSmoothZoom(false);
             compareSession_.SetPanning(true);
             compareSession_.SetActivePane(pane);
             const CompareRole clickedRole = CompareRoleAtPane(pane);
@@ -57839,6 +60559,11 @@ void RefreshUiFeedbackTicker() {
         if (formatHovered != rawJpegFormatButtonHovered_) {
             rawJpegFormatButtonHovered_ = formatHovered;
             InvalidateCurrentImageInfoArea();
+        }
+        const bool lockPillHovered = NormalViewLockPillContainsPoint(x, y);
+        if (lockPillHovered != normalViewLockPillHovered_) {
+            normalViewLockPillHovered_ = lockPillHovered;
+            InvalidateNormalViewLockPillArea();
         }
         if (UpdateEditorHistoryHover(x, y)) {
             return;
@@ -70971,18 +73696,115 @@ void RefreshUiFeedbackTicker() {
         PasteClipboardIntoCompareRole(CompareRoleAtPane(pane));
     }
 
-    void FitActiveComparePane() {
-        CancelCompareDetailUpgradesForInteraction();
-        if (compareSession_.SyncOperations()) {
-            for (int pane=0; pane<ComparePaneCount(); ++pane)
-                compareSession_.ApplyFitActualView(CompareStorageIndexForPane(pane),1.0f,false);
+    struct CompareZoomAnimRole {
+        bool active = false;
+        float startZoom = 1.0f;
+        float targetZoom = 1.0f;
+        float startU = 0.5f;
+        float targetU = 0.5f;
+        float startV = 0.5f;
+        float targetV = 0.5f;
+        bool requestDetailAtEnd = false;
+    };
+
+    void ApplyCompareZoomAnimRoleTarget(std::size_t idx, const CompareZoomAnimRole& role) {
+        if (!role.active || idx >= fasticc::CompareSessionRuntime::kPaneCount) return;
+        if (compareSession_.PaneImage()[idx]) {
+            compareSession_.ApplyFitActualView(idx, role.targetZoom, role.requestDetailAtEnd);
+            if (std::fabs(role.targetU - 0.5f) > 0.0005f ||
+                std::fabs(role.targetV - 0.5f) > 0.0005f) {
+                compareSession_.SetPaneView(idx, role.targetZoom, role.targetU, role.targetV);
+            }
         } else {
-            const int pane=std::clamp(compareSession_.ActivePane(),0,ComparePaneCount()-1);
-            compareSession_.ApplyFitActualView(CompareStorageIndexForPane(pane),1.0f,false);
+            compareSession_.ClearPendingLoadWheelGesture(idx);
+            compareSession_.SetPaneView(idx, role.targetZoom, role.targetU, role.targetV);
         }
     }
 
+    void CancelCompareSmoothZoom(bool snapToTarget = false) {
+        if (!compareZoomAnimating_) return;
+        const auto roles = compareZoomAnimRoles_;
+        compareZoomAnimating_ = false;
+        compareZoomAnimRoles_ = {};
+        if (!zoomAnimating_) StopSmoothZoomTicker();
+        if (snapToTarget) {
+            for (std::size_t idx = 0u; idx < fasticc::CompareSessionRuntime::kPaneCount; ++idx) {
+                ApplyCompareZoomAnimRoleTarget(idx, roles[idx]);
+            }
+        }
+    }
+
+    void StartCompareViewTransformAnimation(
+        const std::array<CompareZoomAnimRole, fasticc::CompareSessionRuntime::kPaneCount>& roles,
+        float durationMs = 145.0f) {
+        CancelCompareSmoothZoom(false);
+        bool anyDelta = false;
+        for (const auto& r : roles) {
+            if (!r.active) continue;
+            if (std::fabs(r.targetZoom - r.startZoom) > 0.0005f ||
+                std::fabs(r.targetU - r.startU) > 0.0005f ||
+                std::fabs(r.targetV - r.startV) > 0.0005f) {
+                anyDelta = true;
+                break;
+            }
+        }
+        if (!settings_.uiAnimations || !anyDelta) {
+            for (std::size_t idx = 0u; idx < fasticc::CompareSessionRuntime::kPaneCount; ++idx) {
+                ApplyCompareZoomAnimRoleTarget(idx, roles[idx]);
+            }
+            ScheduleNextCompareNativeWarmup();
+            return;
+        }
+        compareZoomAnimRoles_ = roles;
+        compareZoomAnimDurationMs_ = std::max(1.0f, durationMs);
+        compareZoomAnimStartTimeMs_ = UiMotionNowPreciseMs();
+        compareZoomAnimating_ = true;
+        bool wakeSourceReady = true;
+        if (zoomUsingFallbackTimer_) {
+            wakeSourceReady = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
+        } else if (!zoomTicker_.Running() && !zoomTicker_.Start(hwnd_, kMessageZoomTick, UiAnimationTickMs())) {
+            zoomUsingFallbackTimer_ = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
+            wakeSourceReady = zoomUsingFallbackTimer_;
+        } else if (zoomTicker_.Running()) {
+            zoomUsingFallbackTimer_ = false;
+        }
+        if (!wakeSourceReady) {
+            CancelCompareSmoothZoom(true);
+            ScheduleNextCompareNativeWarmup();
+        }
+    }
+
+    void FitActiveComparePane() {
+        CancelCompareDetailUpgradesForInteraction();
+        std::array<CompareZoomAnimRole, fasticc::CompareSessionRuntime::kPaneCount> roles{};
+        auto populateRole = [&](std::size_t idx) {
+            if (idx >= fasticc::CompareSessionRuntime::kPaneCount) return;
+            roles[idx].active = true;
+            roles[idx].startZoom = compareSession_.ZoomFactor()[idx];
+            roles[idx].targetZoom = 1.0f;
+            roles[idx].startU = compareSession_.CenterU()[idx];
+            roles[idx].targetU = 0.5f;
+            roles[idx].startV = compareSession_.CenterV()[idx];
+            roles[idx].targetV = 0.5f;
+            roles[idx].requestDetailAtEnd = false;
+        };
+        if (compareSession_.Layout() == CompareLayout::SingleFlip) {
+            for (std::size_t idx = 0u; idx < fasticc::CompareSessionRuntime::kPaneCount; ++idx) {
+                populateRole(idx);
+            }
+        } else if (compareSession_.SyncOperations()) {
+            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                populateRole(CompareStorageIndexForPane(pane));
+            }
+        } else {
+            const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+            populateRole(CompareStorageIndexForPane(pane));
+        }
+        StartCompareViewTransformAnimation(roles, 135.0f);
+    }
+
     void ResetCompareTransforms() {
+        CancelCompareSmoothZoom(false);
         compareSession_.ResetTransforms();
     }
 
@@ -71028,7 +73850,7 @@ void RefreshUiFeedbackTicker() {
             static_cast<float>(image->width));
     }
 
-    void ToggleCompareFitAndActual(int sourcePane) {
+    void ToggleCompareFitAndActual(int sourcePane, int mouseX = -1, int mouseY = -1) {
         if (sourcePane < 0 || sourcePane >= ComparePaneCount()) return;
         CancelCompareDetailUpgradesForInteraction();
         const std::size_t sourceIndex = CompareStorageIndexForPane(sourcePane);
@@ -71040,36 +73862,80 @@ void RefreshUiFeedbackTicker() {
         HideToolbarForViewportTransform();
         const bool sourceIsFit = std::fabs(compareSession_.ZoomFactor()[sourceIndex] - 1.0f) <= 0.015f;
         const bool targetActual = sourceIsFit;
-        const auto apply = [&](int pane) {
-            if (pane < 0 || pane >= ComparePaneCount()) return;
-            const std::size_t index = CompareStorageIndexForPane(pane);
-            if (!compareSession_.PaneImage()[index]) {
-                compareSession_.ClearPendingLoadWheelGesture(index);
-                return;
+        float sharedFactor = 1.0f;
+        if (targetActual) {
+            const float fit = ComparePaneFitScale(sourcePane);
+            const float actualProxyScale = ComparePaneActualProxyScale(sourcePane);
+            sharedFactor = std::clamp(actualProxyScale / fit, 0.05f, 64.0f);
+        }
+        float targetU = 0.5f;
+        float targetV = 0.5f;
+        if (targetActual && mouseX >= 0 && mouseY >= 0 &&
+            sourceImage->width > 0u && sourceImage->height > 0u) {
+            const auto rects = ComparePaneRects();
+            const D2D1_RECT_F side = rects[static_cast<std::size_t>(sourcePane)];
+            const float sideWidth = std::max(1.0f, side.right - side.left);
+            const float sideHeight = std::max(1.0f, side.bottom - side.top);
+            const D2D1_RECT_F before = ComparePaneDestination(*sourceImage, side, sourcePane);
+            const float u = std::clamp((static_cast<float>(mouseX) - before.left) /
+                std::max(1.0f, before.right - before.left), 0.0f, 1.0f);
+            const float v = std::clamp((static_cast<float>(mouseY) - before.top) /
+                std::max(1.0f, before.bottom - before.top), 0.0f, 1.0f);
+            const float fit = std::min(sideWidth / static_cast<float>(sourceImage->width),
+                sideHeight / static_cast<float>(sourceImage->height));
+            const float targetScale = std::max(0.0001f, fit * sharedFactor);
+            const float centerX = (side.left + side.right) * 0.5f;
+            const float centerY = (side.top + side.bottom) * 0.5f;
+            targetU = std::clamp(u - (static_cast<float>(mouseX) - centerX) /
+                (static_cast<float>(sourceImage->width) * targetScale), 0.0f, 1.0f);
+            targetV = std::clamp(v - (static_cast<float>(mouseY) - centerY) /
+                (static_cast<float>(sourceImage->height) * targetScale), 0.0f, 1.0f);
+            const float drawnWidth = static_cast<float>(sourceImage->width) * targetScale;
+            const float drawnHeight = static_cast<float>(sourceImage->height) * targetScale;
+            if (drawnWidth <= sideWidth) {
+                targetU = 0.5f;
+            } else {
+                const float halfVisU = (sideWidth * 0.5f) / drawnWidth;
+                targetU = std::clamp(targetU, halfVisU, 1.0f - halfVisU);
             }
-            float factor = 1.0f;
-            if (targetActual) {
-                const float fit = ComparePaneFitScale(pane);
-                const float actualProxyScale = ComparePaneActualProxyScale(pane);
-                factor = std::clamp(actualProxyScale / fit, 0.05f, 64.0f);
+            if (drawnHeight <= sideHeight) {
+                targetV = 0.5f;
+            } else {
+                const float halfVisV = (sideHeight * 0.5f) / drawnHeight;
+                targetV = std::clamp(targetV, halfVisV, 1.0f - halfVisV);
             }
-            const bool canRequestDetail = compareSession_.PaneImage()[index]->displayProxy ||
-                compareSession_.PaneImage()[index]->fromRawPreview;
-            compareSession_.ApplyFitActualView(index, factor, targetActual && pane == sourcePane &&
-                canRequestDetail &&
-                (!compareSession_.PaneImage()[index]->fromRawPreview ||
-                    !RawFullDecodeKnownUnavailable(compareSession_.PanePath()[index])));
+        }
+        std::array<CompareZoomAnimRole, fasticc::CompareSessionRuntime::kPaneCount> roles{};
+        const auto populateRole = [&](std::size_t index, bool isSourceRole) {
+            if (index >= fasticc::CompareSessionRuntime::kPaneCount) return;
+            roles[index].active = true;
+            roles[index].startZoom = compareSession_.ZoomFactor()[index];
+            roles[index].targetZoom = sharedFactor;
+            roles[index].startU = compareSession_.CenterU()[index];
+            roles[index].targetU = targetU;
+            roles[index].startV = compareSession_.CenterV()[index];
+            roles[index].targetV = targetV;
+            const auto& img = compareSession_.PaneImage()[index];
+            const bool canRequestDetail = img && (img->displayProxy || img->fromRawPreview);
+            roles[index].requestDetailAtEnd = targetActual && isSourceRole && canRequestDetail &&
+                (!img->fromRawPreview || !RawFullDecodeKnownUnavailable(compareSession_.PanePath()[index]));
         };
-        if (compareSession_.SyncOperations()) {
-            for (int pane = 0; pane < ComparePaneCount(); ++pane) apply(pane);
+        if (compareSession_.Layout() == CompareLayout::SingleFlip) {
+            for (std::size_t index = 0u; index < fasticc::CompareSessionRuntime::kPaneCount; ++index) {
+                populateRole(index, index == sourceIndex);
+            }
+        } else if (compareSession_.SyncOperations()) {
+            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                populateRole(CompareStorageIndexForPane(pane), pane == sourcePane);
+            }
         } else {
-            apply(sourcePane);
+            populateRole(sourceIndex, true);
         }
         compareSession_.SetActivePane(sourcePane);
         // 100% owns only the viewport transform. ApplyFitActualView may raise the
         // source pane's quality intent to NativeRequired, but the independent
         // sequential warm-up scheduler remains the only owner of decode dispatch.
-        ScheduleNextCompareNativeWarmup();
+        StartCompareViewTransformAnimation(roles, 145.0f);
     }
 
     void DemoteCompareDetailToInteractiveProxiesForGesture() {
@@ -71112,6 +73978,7 @@ void RefreshUiFeedbackTicker() {
 
     void ZoomCompare(short wheelDelta, POINT point) {
         if (!IsCompareVisualMode() || wheelDelta == 0) return;
+        CancelCompareSmoothZoom(false);
         CancelCompareDetailUpgradesForInteraction();
         DemoteCompareDetailToInteractiveProxiesForGesture();
         PauseSpeculativePrefetchForViewportInteraction();
@@ -71206,6 +74073,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ExitCompressionCompareTransition() {
+        CancelCompareSmoothZoom(false);
         compareEnterVisualActive_ = false;
         compareEnterVisualStartedAt_ = 0u;
         compressionResultRevealActive_ = false;
@@ -71220,6 +74088,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ClearComparePanes() {
+        CancelCompareSmoothZoom(false);
         CancelCompareNativeUpload();
         compareCurtainActive_ = false;
         compareCurtainDragging_ = false;
@@ -71262,7 +74131,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void RefreshCompareLayoutButtonVisuals() {
-        for (HWND button : {compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
+        for (HWND button : {compareLayoutSingleFlipButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
                 compareLayoutThreeColumnsButton_, compareLayoutFourGridButton_}) {
             if (!button || !IsWindow(button)) continue;
             InvalidateRect(button, nullptr, FALSE);
@@ -72403,6 +75272,7 @@ void RefreshUiFeedbackTicker() {
 
     void ExitCompareWorkspace() {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
+        CancelCompareSmoothZoom(false);
         pendingContextExport_ = {};
         if (autoCompareTransferActive_) {
             ShowToast(L"正在合并其他 Qiewer 窗口，请稍候");
@@ -72570,8 +75440,116 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    struct CompareFlipItem {
+        std::wstring path;
+        std::optional<CompareRole> loadedRole;
+    };
+
+    std::vector<CompareFlipItem> BuildCompareSingleFlipItems() const {
+        std::vector<CompareFlipItem> items;
+        const auto appendUnique = [&](const std::wstring& path, std::optional<CompareRole> role) {
+            if (!path.empty()) {
+                for (auto& existing : items) {
+                    if (!existing.path.empty() && SamePath(existing.path, path)) {
+                        if (!existing.loadedRole && role) existing.loadedRole = role;
+                        return;
+                    }
+                }
+            } else if (role) {
+                for (const auto& existing : items) {
+                    if (existing.loadedRole == role) return;
+                }
+            } else {
+                return;
+            }
+            items.push_back(CompareFlipItem{path, role});
+        };
+
+        const auto candidates = compareSession_.VisibleCandidates();
+        for (const auto& path : candidates) {
+            if (path.empty()) continue;
+            std::optional<CompareRole> role = CompareAnyRoleForPath(path);
+            if (!role) role = ComparePendingRoleForPath(path);
+            appendUnique(path, role);
+        }
+        for (CompareRole role : {CompareRole::Original, CompareRole::Compare1,
+                                 CompareRole::Compare2, CompareRole::Compare3}) {
+            const std::size_t index = CompareRoleIndex(role);
+            if (!compareSession_.PaneImage()[index] && !compareSession_.PendingSourceByRole()[index]) continue;
+            const std::wstring path = compareSession_.PaneSourceKind()[index] == ImageLoadSourceKind::File
+                ? compareSession_.PanePath()[index] : std::wstring{};
+            appendUnique(path, role);
+        }
+        return items;
+    }
+
+    std::size_t ResolveCompareSingleFlipCurrentIndex(const std::vector<CompareFlipItem>& items) const {
+        if (items.empty()) return 0u;
+        const CompareRole frontRole = CompareRoleAtPane(0);
+        const std::size_t frontIndex = CompareRoleIndex(frontRole);
+        const std::wstring frontPath = compareSession_.PaneSourceKind()[frontIndex] == ImageLoadSourceKind::File
+            ? compareSession_.PanePath()[frontIndex] : std::wstring{};
+        for (std::size_t i = 0u; i < items.size(); ++i) {
+            if (!frontPath.empty() && !items[i].path.empty() && SamePath(items[i].path, frontPath)) return i;
+            if (items[i].loadedRole == frontRole && compareSession_.PaneImage()[frontIndex]) return i;
+        }
+        return std::min(compareSession_.SingleFlipIndex(), items.size() - 1u);
+    }
+
+    void SelectCompareSingleFlipItem(std::size_t targetIndex, const std::vector<CompareFlipItem>& items) {
+        if (workspaceMode_ != WorkspaceMode::Compare || items.empty() || targetIndex >= items.size()) return;
+        CancelCompareSmoothZoom(false);
+        CancelCompareDetailUpgradesForInteraction();
+        const std::size_t currentStorage = CompareStorageIndexForPane(0);
+        const float lockedZoom = compareSession_.ZoomFactor()[currentStorage];
+        const float lockedU = compareSession_.CenterU()[currentStorage];
+        const float lockedV = compareSession_.CenterV()[currentStorage];
+        compareSession_.ApplyTransformToAllRoles(lockedZoom, lockedU, lockedV);
+        const auto& target = items[targetIndex];
+        compareSession_.SetSingleFlipIndex(targetIndex);
+        if (target.loadedRole && compareSession_.PaneImage()[CompareRoleIndex(*target.loadedRole)]) {
+            compareSession_.SetSingleFlipFrontRole(*target.loadedRole);
+            compareSession_.SetActivePane(0);
+            MaybeUpgradeComparePane(0);
+            RefreshCompareInspectionStateAfterMutation();
+            InvalidateVisibleComparePanes();
+            if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
+                InvalidateCompareCandidateStripVisuals();
+            }
+            return;
+        }
+        CompareRole slotRole = CompareRole::Compare1;
+        for (auto it = compareSession_.RoleMru().rbegin(); it != compareSession_.RoleMru().rend(); ++it) {
+            if (IsComparisonRole(*it)) {
+                slotRole = *it;
+                break;
+            }
+        }
+        compareSession_.SetSingleFlipFrontRole(slotRole);
+        compareSession_.SetActivePane(0);
+        if (!target.path.empty()) {
+            StartCompareLoadForRole(FileImageLoadSource(target.path), slotRole, CompareLoadReason::Navigation);
+        }
+        if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
+            InvalidateCompareCandidateStripVisuals();
+        }
+        InvalidateVisibleComparePanes();
+    }
+
+    void NavigateCompareSingleFlip(int direction) {
+        if (workspaceMode_ != WorkspaceMode::Compare || direction == 0) return;
+        if (autoCompareTransferActive_ || compression_.busy) return;
+        const auto items = BuildCompareSingleFlipItems();
+        if (items.size() <= 1u) return;
+        const std::size_t current = ResolveCompareSingleFlipCurrentIndex(items);
+        const std::size_t next = fasticc::WrapBrowseIndex(current, items.size(), direction);
+        if (next == current) return;
+        SelectCompareSingleFlipItem(next, items);
+    }
+
     void SetCompareLayout(CompareLayout layout) {
         if (workspaceMode_ != WorkspaceMode::Compare || autoCompareTransferActive_) return;
+        CancelCompareSmoothZoom(false);
         // A layout change is a viewport interaction. Never carry an explicit Full
         // decode across the geometry change or let a late result upload a huge
         // texture into the newly arranged panes.
@@ -72583,16 +75561,71 @@ void RefreshUiFeedbackTicker() {
         if (compareSession_.ActivePane() >= 0 && compareSession_.ActivePane() < ComparePaneCount()) {
             activeRole = CompareRoleAtPane(compareSession_.ActivePane());
         }
-        // Snapshot the visible roles only when layout changes. Re-clicking the active
-        // layout must preserve directional edge-drop ordering instead of flipping
-        // Original/Compare1 back to the default left/top arrangement.
-        compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));
-        // Hidden roles keep image, pending load, generation and pane-local transform.
-        int activePane = ComparePaneForRole(activeRole);
-        if (activePane < 0) activePane = ComparePaneForRole(compareSession_.RoleMru()[0]);
-        if (activePane < 0) activePane = ComparePaneForRole(CompareRole::Original);
-        compareSession_.SetActivePane(std::max(0, activePane));
+        const std::size_t previousActiveIndex = CompareRoleIndex(activeRole);
+        const float carriedZoom = compareSession_.ZoomFactor()[previousActiveIndex];
+        const float carriedU = compareSession_.CenterU()[previousActiveIndex];
+        const float carriedV = compareSession_.CenterV()[previousActiveIndex];
+        if (layout == CompareLayout::SingleFlip) {
+            compareCurtainActive_ = false;
+            compareCurtainDragging_ = false;
+            CompareRole initialRole = activeRole;
+            if (!compareSession_.PaneImage()[CompareRoleIndex(initialRole)]) {
+                for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+                    const CompareRole candidate = CompareRoleAtPane(pane);
+                    if (compareSession_.PaneImage()[CompareRoleIndex(candidate)]) {
+                        initialRole = candidate;
+                        break;
+                    }
+                }
+            }
+            std::array<CompareRole, 4> flipOrder = compareSession_.RoleOrder();
+            const auto found = std::find(flipOrder.begin(), flipOrder.end(), initialRole);
+            if (found != flipOrder.end() && found != flipOrder.begin()) {
+                std::rotate(flipOrder.begin(), found, found + 1);
+            }
+            compareSession_.ApplyLayout(CompareLayout::SingleFlip, flipOrder);
+            compareSession_.ApplyTransformToAllRoles(carriedZoom, carriedU, carriedV);
+            compareSession_.SetSingleFlipIndex(
+                ResolveCompareSingleFlipCurrentIndex(BuildCompareSingleFlipItems()));
+            compareSession_.SetActivePane(0);
+            for (CompareRole role : {CompareRole::Original, CompareRole::Compare1,
+                                     CompareRole::Compare2, CompareRole::Compare3}) {
+                const std::size_t idx = CompareRoleIndex(role);
+                if (compareSession_.PaneSourceKind()[idx] == ImageLoadSourceKind::File &&
+                    !compareSession_.PanePath()[idx].empty()) {
+                    compareSession_.RestoreOrAppendCandidate(compareSession_.PanePath()[idx]);
+                }
+            }
+            compareCandidateStripOpen_ = true;
+            compareCandidateStripCollapsed_ = false;
+            QueueCompareCandidateStripPrefetch();
+        } else {
+            // Snapshot the visible roles only when layout changes. Re-clicking the active
+            // layout must preserve directional edge-drop ordering instead of flipping
+            // Original/Compare1 back to the default left/top arrangement.
+            compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));
+            // Hidden roles keep image, pending load, generation and pane-local transform.
+            int activePane = ComparePaneForRole(activeRole);
+            if (activePane < 0) activePane = ComparePaneForRole(compareSession_.RoleMru()[0]);
+            if (activePane < 0) activePane = ComparePaneForRole(CompareRole::Original);
+            compareSession_.SetActivePane(std::max(0, activePane));
+            if (compareSession_.SyncOperations()) {
+                const auto visible = CompareVisibleStorageIndices();
+                const std::size_t preferredPeer = CompareStorageIndexForPane(
+                    std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+                for (std::size_t i = 0u; i < visible.second; ++i) {
+                    if (visible.first[i] == preferredPeer) continue;
+                    compareSession_.SyncPaneViewFromPeer(
+                        visible.first[i], visible.first, visible.second, preferredPeer);
+                }
+            }
+        }
         RefreshCompareLayoutButtonVisuals();
+        if (layout == CompareLayout::SingleFlip) {
+            UpdateToolbarState();
+            LayoutToolbarButtons();
+            InvalidateCompareCandidateStripVisuals();
+        }
         for (int pane = 0; pane < ComparePaneCount(); ++pane) {
             MaybeUpgradeComparePane(pane);
         }
@@ -73443,8 +76476,17 @@ void RefreshUiFeedbackTicker() {
                 ? result->identity : CachedFolderIdentity(result->source.path);
         }
         compareSession_.CommitLoadedPane(roleIndex, result->image, result->source, paneIdentity);
+        if (compareSession_.SyncOperations() || compareSession_.Layout() == CompareLayout::SingleFlip) {
+            const auto visible = CompareVisibleStorageIndices();
+            const std::size_t preferredPeer = (compareSession_.ActivePane() >= 0 &&
+                compareSession_.ActivePane() < ComparePaneCount())
+                ? CompareStorageIndexForPane(compareSession_.ActivePane())
+                : CompareRoleIndex(CompareRole::Original);
+            compareSession_.SyncPaneViewFromPeer(roleIndex, visible.first, visible.second, preferredPeer);
+        }
         ReplayPendingCompareWheelEvents(
-            ComparePaneForRole(role), pendingWheelEvents, compareSession_.SyncOperations());
+            ComparePaneForRole(role), pendingWheelEvents,
+            compareSession_.SyncOperations() || compareSession_.Layout() == CompareLayout::SingleFlip);
         if (result->source.kind == ImageLoadSourceKind::File && paneIdentity.valid) {
             compareSession_.StoreSessionImage(result->source.path, result->image, paneIdentity);
             TrimCompareSessionCache();
@@ -73510,6 +76552,7 @@ void RefreshUiFeedbackTicker() {
         if (role == CompareRole::Original) UpdateTitle();
         if (colorSamplerActive_ || compareDifferencePreviewActive_) InvalidateVisibleComparePanes();
         else if (pane >= 0) InvalidateComparePane(pane);
+        if (pane >= 0) InvalidateSiblingCompareThumbnailBrowsers(pane);
         if (CompareCandidateStripVisible() && !compareCandidateStripCollapsed_) {
             InvalidateCompareCandidateStripVisuals();
         }
@@ -76874,11 +79917,13 @@ void RefreshUiFeedbackTicker() {
             contextOperationGate.CanStartAutoImageExport().allowed && !batchConversionDialogActive_;
 
         std::vector<ContextPopupItem> items;
-        items.push_back({kCompareCurtainVertical,
-            compareCurtainActive_ && compareCurtainVertical_ ? L"✓ 垂直幕帘" : L"垂直幕帘", true, false});
-        items.push_back({kCompareCurtainHorizontal,
-            compareCurtainActive_ && !compareCurtainVertical_ ? L"✓ 水平幕帘" : L"水平幕帘", true, false});
-        if (compareCurtainActive_) items.push_back({kCompareCurtainExit, L"退出幕帘", true, false});
+        if (ComparePaneCount() >= 2) {
+            items.push_back({kCompareCurtainVertical,
+                compareCurtainActive_ && compareCurtainVertical_ ? L"✓ 垂直幕帘" : L"垂直幕帘", true, false});
+            items.push_back({kCompareCurtainHorizontal,
+                compareCurtainActive_ && !compareCurtainVertical_ ? L"✓ 水平幕帘" : L"水平幕帘", true, false});
+            if (compareCurtainActive_) items.push_back({kCompareCurtainExit, L"退出幕帘", true, false});
+        }
 
         if (IsComparisonRole(role) && ComparePaneCount() < 4) {
             bool addedDivider = false;
@@ -77416,6 +80461,9 @@ void RefreshUiFeedbackTicker() {
         items.push_back({0u, L"", false, true});
         items.push_back({kContextFitToWindow, L"适应窗口", !fitMode_, false});
         items.push_back({kContextActualSize, L"缩放到实际尺寸（100%）", true, false});
+        items.push_back({kContextToggleViewLock,
+            normalViewLockActive_ ? L"✓ 锁定当前比例" : L"锁定当前比例",
+            normalViewLockActive_ || CanToggleNormalViewLock(), false});
         items.push_back({0u, L"", false, true});
         const bool canFlip = contextOperationGate.CanMutateImage().allowed;
         items.push_back({kContextFlipHorizontal, L"水平翻转", canFlip, false});
@@ -79839,21 +82887,22 @@ void RefreshUiFeedbackTicker() {
         return GetTickCount64() < WheelProtectionDeadline(0u);
     }
 
-    ULONGLONG WheelProtectionDeadline(ULONGLONG jpegWheelDeadline) const noexcept {
-        if (jpegWheelDeadline) return jpegWheelDeadline;
+    ULONGLONG WheelProtectionDeadline(ULONGLONG wheelDeadlineForResult) const noexcept {
+        if (wheelDeadlineForResult) return wheelDeadlineForResult;
         return lastWheelInteractionTime_ != 0u
             ? lastWheelInteractionTime_ + kWheelInteractionLeewayMs : 0u;
     }
 
-    ULONGLONG JpegWheelQualityDeadline(const AsyncLoadResult* result) const {
-        if (jpegWheelInteractionRevision_ == 0u ||
-            jpegWheelInteractionRevision_ != fullResolutionViewInteractionRevision_ ||
-            !result || !result->image || result->image->sourceCmyk ||
-            jpegWheelInteractionGeneration_ != result->generation ||
+    ULONGLONG WheelQualityDeadline(const AsyncLoadResult* result) const {
+        if (wheelQualityInteractionRevision_ == 0u ||
+            wheelQualityInteractionRevision_ != fullResolutionViewInteractionRevision_ ||
+            !result || !result->image ||
+            wheelQualityInteractionGeneration_ != result->generation ||
             result->generation != imageLoad_.CurrentGeneration() ||
-            !fasticc::IsJpegFamilyExtension(result->path) ||
+            qiewer::integration::DecideBrowseRoute(result->path, false).route !=
+                qiewer::integration::BrowseRoute::QiewerRaster ||
             !CooperativePresentationContextCurrent() || ocrOverlay_.UsesSplitWorkspace()) return 0u;
-        return lastWheelInteractionTime_ + kJpegWheelStableCommitMs;
+        return lastWheelInteractionTime_ + kWheelStableCommitMs;
     }
 
     bool FullResolutionCommitDirectInteractionActive() const noexcept {
@@ -79884,15 +82933,15 @@ void RefreshUiFeedbackTicker() {
         stableFullResolutionViewSnapshot_ = CaptureStableFullResolutionViewSnapshot();
         const auto* result = pendingForeground_.qualityResult
             ? pendingForeground_.qualityResult.get() : pendingFullResolutionResult_.get();
-        const auto jpegWheelDeadline = JpegWheelQualityDeadline(result);
+        const auto wheelDeadlineForResult = WheelQualityDeadline(result);
         const auto now = GetTickCount64();
-        if (!jpegWheelDeadline && result && IsStageBViewportClarityUpgrade(*result)) {
+        if (!wheelDeadlineForResult && result && IsStageBViewportClarityUpgrade(*result)) {
             stableFullResolutionCommitDeadline_ =
                 (FullResolutionCommitInteractionActive() || navigationTapSettlePending_)
                 ? now + kFullResolutionStableCommitMs
                 : now;
-        } else if (jpegWheelDeadline) {
-            stableFullResolutionCommitDeadline_ = jpegWheelDeadline;
+        } else if (wheelDeadlineForResult) {
+            stableFullResolutionCommitDeadline_ = wheelDeadlineForResult;
         } else {
             const ULONGLONG stableSince = (lastStableViewInteractionTime_ != 0u &&
                 SameStableFullResolutionView(lastStableViewSnapshot_, stableFullResolutionViewSnapshot_))
@@ -79912,13 +82961,13 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void MarkFullResolutionViewInteraction(bool jpegWheelZoom = false) {
+    void MarkFullResolutionViewInteraction(bool ordinaryWheelZoom = false) {
         ++fullResolutionViewInteractionRevision_;
         lastStableViewInteractionTime_ = GetTickCount64();
         lastStableViewSnapshot_ = CaptureStableFullResolutionViewSnapshot();
-        if (jpegWheelZoom) {
-            jpegWheelInteractionRevision_ = fullResolutionViewInteractionRevision_;
-            jpegWheelInteractionGeneration_ = imageLoad_.CurrentGeneration();
+        if (ordinaryWheelZoom) {
+            wheelQualityInteractionRevision_ = fullResolutionViewInteractionRevision_;
+            wheelQualityInteractionGeneration_ = imageLoad_.CurrentGeneration();
         }
         RestartPendingFullResolutionStableCommit();
     }
@@ -80018,9 +83067,9 @@ void RefreshUiFeedbackTicker() {
 
         const StableFullResolutionViewSnapshot current = CaptureStableFullResolutionViewSnapshot();
         const ULONGLONG now = GetTickCount64();
-        const auto jpegWheelDeadline = JpegWheelQualityDeadline(cooperativeCurrent
+        const auto wheelDeadlineForResult = WheelQualityDeadline(cooperativeCurrent
             ? pendingForeground_.qualityResult.get() : pendingFullResolutionResult_.get());
-        const auto wheelDeadline = WheelProtectionDeadline(jpegWheelDeadline);
+        const auto wheelDeadline = WheelProtectionDeadline(wheelDeadlineForResult);
         const bool directInteraction = FullResolutionCommitDirectInteractionActive();
         const bool stageBPending =
             (ordinaryCurrent && IsStageBViewportClarityUpgrade(*pendingFullResolutionResult_)) ||
@@ -80030,7 +83079,7 @@ void RefreshUiFeedbackTicker() {
             // resize exit, restore). Do not poll at 5 Hz while minimized or while
             // a gesture remains active; its completion re-arms the stable timer.
             stableFullResolutionViewSnapshot_ = current;
-            if ((directInteraction || navigationTapSettlePending_) && !jpegWheelDeadline)
+            if ((directInteraction || navigationTapSettlePending_) && !wheelDeadlineForResult)
                 stableFullResolutionCommitDeadline_ = stageBPending ? now : now + kFullResolutionStableCommitMs;
             // Wheel leeway outlives its animation and has no gesture-end event.
             // Keep one bounded wake so an otherwise settled result cannot strand.
@@ -80040,15 +83089,15 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (stageBPending && !jpegWheelDeadline) {
+        if (stageBPending && !wheelDeadlineForResult) {
             stableFullResolutionViewSnapshot_ = current;
             stableFullResolutionCommitDeadline_ = now;
         } else if (!SameStableFullResolutionView(stableFullResolutionViewSnapshot_, current)) {
             lastStableViewInteractionTime_ = now;
             lastStableViewSnapshot_ = current;
             stableFullResolutionViewSnapshot_ = current;
-            stableFullResolutionCommitDeadline_ = jpegWheelDeadline
-                ? jpegWheelDeadline : now + kFullResolutionStableCommitMs;
+            stableFullResolutionCommitDeadline_ = wheelDeadlineForResult
+                ? wheelDeadlineForResult : now + kFullResolutionStableCommitMs;
         }
         if (now < stableFullResolutionCommitDeadline_) {
             if (SetTimer(hwnd_, kFullResolutionStableCommitTimerId,
@@ -80064,7 +83113,7 @@ void RefreshUiFeedbackTicker() {
                 stableFullResolutionViewSnapshot_ = {};
                 stableFullResolutionCommitDeadline_ = 0u;
                 FinalizeCooperativeForegroundPresentation();
-            } else if (jpegWheelDeadline && pendingForeground_.waitingForStableView) {
+            } else if (wheelDeadlineForResult && pendingForeground_.waitingForStableView) {
                 SetTimer(hwnd_, kCooperativePresentationTimerId, 0u, nullptr);
             }
             return;
@@ -80115,9 +83164,7 @@ void RefreshUiFeedbackTicker() {
         if (imageLoad_.HasPendingFullUpgrade()) {
             imageLoad_.ClearPendingFullUpgrade();
         }
-        if (zoomDetailUpgradeInFlight_ && zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration() &&
-            SamePath(zoomDetailUpgradePath_, files_[currentIndex_])) return;
-
+        if (ScheduleCurrentNativeCacheHitIfAvailable()) return;
         // Admission may reject this demand without queueing any work. Only an
         // accepted request owns in-flight state, so the same view can retry.
         if (!QueueFullUpgrade(files_[currentIndex_], imageLoad_.CurrentGeneration(), 0u)) return;
@@ -80187,6 +83234,30 @@ void RefreshUiFeedbackTicker() {
     bool QueueFullUpgrade(const std::wstring& path, uint64_t generation, UINT maximumEdge = 0u,
         bool idleDetailCache = false) {
         if (path.empty() || generation == 0u || generation != imageLoad_.CurrentGeneration()) return false;
+        DecodeRequest request{generation, path, monitorProfilePath_, maximumEdge, false, false};
+        if (maximumEdge != 0u && ViewportPrefetchPolicy(path)) {
+            const RECT viewport = ImageFitViewportRect();
+            request.fitViewportWidth = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
+            request.fitViewportHeight = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+        }
+        request.idleDetailCache = idleDetailCache;
+        request.viewportQualityUpgrade = !idleDetailCache && maximumEdge > 0u;
+        request.contentRevision = contentMutationRevision_;
+        request.upgradeEpoch = imageLoad_.CurrentUpgradeEpoch();
+        fasticc::UiAsyncTicket acceptedTicket;
+        // Idle and explicit Native requests decode the same pixels. Preserve the
+        // accepted request through worker/UI handoff instead of restarting its
+        // source read when a wheel gesture turns idle work into visible demand.
+        if (maximumEdge == 0u && imageLoad_.HasReusableUpgrade(request, &acceptedTicket) &&
+            viewerPipeline_.CanCommit(fasticc::ViewerPipelineLane::Upgrade, acceptedTicket) &&
+            (idleDetailCache || imageLoad_.PromoteUpgradeToInteractive(acceptedTicket))) {
+            if (!idleDetailCache) BlockSpeculativePrefetchForDetailUpgrade();
+            fasticc::AppendDiagnosticLogVerbose(L"UPGRADE_REUSE",
+                L"generation=" + std::to_wstring(generation) +
+                L" ticket=" + std::to_wstring(acceptedTicket.generation) +
+                L" interactive=" + std::to_wstring(idleDetailCache ? 0 : 1) + L" path=" + path);
+            return true;
+        }
         if (maximumEdge == 0u && currentImage_ && SamePath(path, CurrentSourcePath()) &&
             !NativeDecodeAdmissionAvailable(path, currentImage_)) {
             fasticc::AppendDiagnosticLogVerbose(
@@ -80203,19 +83274,20 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t upgradeEpoch =
             imageLoad_.AdvanceUpgradeEpoch();
         if (!idleDetailCache) BlockSpeculativePrefetchForDetailUpgrade();
-        DecodeRequest request{generation, path, monitorProfilePath_, maximumEdge, false, false};
-        if (maximumEdge != 0u && ViewportPrefetchPolicy(path)) {
-            const RECT viewport = ImageFitViewportRect();
-            request.fitViewportWidth = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
-            request.fitViewportHeight = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
-        }
-        request.idleDetailCache = idleDetailCache;
-        request.viewportQualityUpgrade = !idleDetailCache && maximumEdge > 0u;
         request.upgradeEpoch = upgradeEpoch;
-        request.contentRevision = contentMutationRevision_;
         request.ticket = viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Upgrade, ToLower(
             std::filesystem::path(path).lexically_normal().wstring()));
-        imageLoad_.QueueLatestUpgrade(std::move(request));
+        try {
+            imageLoad_.QueueLatestUpgrade(std::move(request));
+        } catch (...) {
+            // Beginning the new ticket already made older work obsolete. A
+            // failed queue allocation must leave no accepted-but-unowned demand.
+            imageLoad_.CancelQueuedUpgrade();
+            viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);
+            ReleaseSpeculativePrefetchAfterDetailUpgrade(false);
+            fasticc::AppendDiagnosticLog(L"UPGRADE", L"unable to queue full-resolution upgrade");
+            return false;
+        }
         // Cancel an old synchronous read immediately; cooperative checks cover
         // JPEG scanlines/ICC/orientation and the epoch rejects any late result.
         if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
@@ -80446,9 +83518,12 @@ void RefreshUiFeedbackTicker() {
             std::uint64_t upgradeTaskGeneration = 0u;
             std::uint64_t upgradeTaskTicket = 0u;
             std::wstring upgradeTaskPath;
+            DecodeRequest upgradeTaskRequest;
             const auto finishUpgradeAccounting = [this, &upgradeAccountingActive, &upgradeTaskStartedAt,
-                    &upgradeTaskGeneration, &upgradeTaskTicket, &upgradeTaskPath](bool discarded) {
+                        &upgradeTaskGeneration, &upgradeTaskTicket, &upgradeTaskPath,
+                        &upgradeTaskRequest](bool discarded) {
                 if (!upgradeAccountingActive) return;
+                if (discarded) imageLoad_.RetireUpgradeRequest(upgradeTaskRequest.ticket);
                 imageLoad_.MarkUpgradeWorkerFinished(discarded);
                 if (fasticc::VerboseDiagnosticsEnabled()) {
                     fasticc::AppendDiagnosticLogVerbose(
@@ -80466,7 +83541,7 @@ void RefreshUiFeedbackTicker() {
             };
             try {
                 for (;;) {
-                    DecodeRequest request;
+                    DecodeRequest& request = upgradeTaskRequest;
                     if (!imageLoad_.WaitTakeLatestUpgrade(request)) break;
                     imageLoad_.MarkUpgradeWorkerStarted();
                     upgradeAccountingActive = true;
@@ -80502,13 +83577,22 @@ void RefreshUiFeedbackTicker() {
                         L" path=" + request.path);
                     fasticc::ScopedTaskPriority requestPriority(request.idleDetailCache
                         ? fasticc::TaskPriority::Background : fasticc::TaskPriority::Interactive);
+                    std::optional<fasticc::ScopedTaskPriority> interactivePriority;
+                    const DWORD decodeThreadId = GetCurrentThreadId();
                     const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(
                         request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                     try {
                         result->result = factory ? DecodePath(factory, request.path,
                             request.monitorProfilePath, result->image, request.maximumEdge, false, false,
                             [this, generation=request.generation, upgradeEpoch=request.upgradeEpoch,
-                             ticket=request.ticket]() {
+                             ticket=request.ticket, decodeThreadId, &interactivePriority]() {
+                                // Cancellation probes can also run on ICC pool
+                                // threads. Only the decode owner changes its TLS
+                                // task priority for subsequent submitted work.
+                                if (GetCurrentThreadId() == decodeThreadId && !interactivePriority &&
+                                    imageLoad_.IsUpgradeInteractive(ticket)) {
+                                    interactivePriority.emplace(fasticc::TaskPriority::Interactive);
+                                }
                                 return shuttingDown_.load() || generation != imageLoad_.CurrentGeneration() ||
                                     upgradeEpoch != imageLoad_.CurrentUpgradeEpoch() ||
                                     ticket.cancellation.IsCancelled();
@@ -80957,13 +84041,12 @@ void RefreshUiFeedbackTicker() {
                         const bool gotRequest = imageCache_.WaitTakePrefetch(
                             request,
                             [this, visibleThumbnailBypassWorker](const PrefetchRequest& item) {
-                                if (detailUpgradeBlocksPrefetch_.load(std::memory_order_acquire)) return true;
-                                if (!imageLoad_.IsForegroundActive()) return false;
                                 // Exactly one dedicated worker may continue serving
                                 // current visible F/Compare thumbnail cells while a
-                                // foreground image is decoding/presenting. Ordinary
-                                // speculative prefetch remains blocked.
-                                return !(visibleThumbnailBypassWorker && item.parallelThumbnail);
+                                // foreground image or its detail upgrade is busy.
+                                if (visibleThumbnailBypassWorker && item.parallelThumbnail) return false;
+                                return detailUpgradeBlocksPrefetch_.load(std::memory_order_acquire) ||
+                                    imageLoad_.IsForegroundActive();
                             },
                             [this, rawWorker, burstOnlyRasterWorker, extraSettledRasterWorker, visibleThumbnailBypassWorker](const PrefetchRequest& item) {
                                 if (visibleThumbnailBypassWorker && item.parallelThumbnail) return true;
@@ -82423,6 +85506,8 @@ private:
     D2D1_RECT_F currentImageInfoHitRect_{};
     D2D1_RECT_F currentImageFormatBadgeRect_{};
     bool rawJpegFormatButtonHovered_ = false;
+    D2D1_RECT_F normalViewLockPillRect_{};
+    bool normalViewLockPillHovered_ = false;
     std::unordered_map<LogicalPathKey, ThumbnailImageCacheEntry> thumbnailImageCache_;
     std::unordered_map<LogicalPathKey, ThumbnailBitmapCacheEntry> thumbnailBitmaps_;
     std::atomic<std::size_t> thumbnailBitmapBytes_{0u};
@@ -82518,16 +85603,50 @@ private:
     bool normalThumbnailBrowseOverrideActive_ = false;
     bool normalThumbnailFilterExpanded_ = false;
     bool normalThumbnailSortExpanded_ = false;
+    ThumbnailQuickFilterPopup thumbnailQuickFilterPopup_ = ThumbnailQuickFilterPopup::None;
     int thumbnailChromeActiveComparePane_ = -1;
     POINT thumbnailChromePointer_{0, 0};
     bool thumbnailChromePointerValid_ = false;
     int thumbnailSidebarTreeScrollRow_ = 0;
     std::wstring thumbnailCustomFilterExpression_;
-    bool thumbnailFilterTimeUseCreated_ = false;
+    bool thumbnailFilterTimeUseCreated_ = true;
+    fasticc::ThumbnailFilterState thumbnailFilterDraft_{};
+    bool thumbnailFilterDraftTimeUseCreated_ = true;
+    bool thumbnailFilterAdvancedExtExpanded_ = false;
+    bool thumbnailFilterSyncingControls_ = false;
     std::uint32_t thumbnailCustomOwnedMask_ = 0u;
     float thumbnailFilterPopupScrollOffset_ = 0.0f;
     float thumbnailSortPopupScrollOffset_ = 0.0f;
     HWND thumbnailCustomFilterEdit_ = nullptr;
+    HWND thumbnailFilterDateStartEdit_ = nullptr;
+    HWND thumbnailFilterDateEndEdit_ = nullptr;
+    HWND thumbnailFilterSizeMinEdit_ = nullptr;
+    HWND thumbnailFilterSizeMaxEdit_ = nullptr;
+    HWND thumbnailFilterMinWidthEdit_ = nullptr;
+    HWND thumbnailFilterMinHeightEdit_ = nullptr;
+    HWND thumbnailFilterExcludeEdit_ = nullptr;
+
+    bool AnyThumbnailPopupExpanded() const noexcept {
+        return normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_ ||
+            thumbnailQuickFilterPopup_ != ThumbnailQuickFilterPopup::None;
+    }
+
+    bool IsThumbnailFilterEditHwnd(HWND h) const noexcept {
+        return h != nullptr && (
+            h == thumbnailCustomFilterEdit_ ||
+            h == thumbnailFilterDateStartEdit_ ||
+            h == thumbnailFilterDateEndEdit_ ||
+            h == thumbnailFilterSizeMinEdit_ ||
+            h == thumbnailFilterSizeMaxEdit_ ||
+            h == thumbnailFilterMinWidthEdit_ ||
+            h == thumbnailFilterMinHeightEdit_ ||
+            h == thumbnailFilterExcludeEdit_);
+    }
+
+    static constexpr bool IsThumbnailFilterEditId(UINT id) noexcept {
+        return id == kThumbnailCustomFilterEdit ||
+            (id >= kThumbnailFilterDateStartEdit && id <= kThumbnailFilterExcludeEdit);
+    }
     bool thumbnailSidebarAnimationActive_ = false;
     ULONGLONG thumbnailSidebarAnimationStartedAt_ = 0u;
     float thumbnailSidebarAnimationFrom_ = 1.0f;
@@ -82588,6 +85707,7 @@ private:
     std::optional<std::wstring> rightComparePreparedCandidate_;
     EdgeCompareDropZone edgeComparePreviewZone_ = EdgeCompareDropZone::None;
     EdgeCompareDropZone edgeComparePreviewLastZone_ = EdgeCompareDropZone::None;
+    bool edgeReplaceDropPreviewActive_ = false;
     bool edgeComparePreviewAnimating_ = false;
     ULONGLONG edgeComparePreviewStartedAt_ = 0u;
     D2D1_RECT_F edgeComparePreviewFrom_{};
@@ -82647,6 +85767,14 @@ private:
     bool deferredBrowseForceFit_ = false;
     float actualZoom_ = 1.0f;
     float zoomTarget_ = 1.0f;
+    bool normalViewLockActive_ = false;
+    bool normalViewLockSuspendedByFastBrowse_ = false;
+    float normalViewLockedDisplayScale_ = 1.0f;
+    float normalViewLockAppliedDisplayScale_ = 1.0f;
+    float normalViewLockedCenterU_ = 0.5f;
+    float normalViewLockedCenterV_ = 0.5f;
+    float normalViewLockAppliedPanX_ = 0.0f;
+    float normalViewLockAppliedPanY_ = 0.0f;
     bool zoomDetailUpgradeInFlight_ = false;
     uint64_t zoomDetailUpgradeGeneration_ = 0u;
     std::wstring zoomDetailUpgradePath_;
@@ -82660,8 +85788,8 @@ private:
     bool currentPresentationIsFastFeedback_ = false;
     ULONGLONG stableFullResolutionCommitDeadline_ = 0u;
     ULONGLONG lastWheelInteractionTime_ = 0u;
-    std::uint64_t jpegWheelInteractionRevision_ = 0u;
-    std::uint64_t jpegWheelInteractionGeneration_ = 0u;
+    std::uint64_t wheelQualityInteractionRevision_ = 0u;
+    std::uint64_t wheelQualityInteractionGeneration_ = 0u;
     std::uint64_t fullResolutionViewInteractionRevision_ = 0u;
     float debouncedZoomDetailTarget_ = 1.0f;
     float panX_ = 0.0f;
@@ -82856,6 +85984,7 @@ private:
     std::wstring thumbnailTooltipText_ = L"缩略图浏览（F）：在当前画面区域切换文件缩略图";
     bool startupControlsVisible_ = false;
     bool startupHasInitialPath_ = false;
+    std::wstring rawJpegPreviewNoticePath_;
     bool startupPresentationPending_ = false;
     bool startupToolbarPreferencePending_ = true;
     bool deferredStartupInitialized_ = false;
@@ -82947,6 +86076,7 @@ private:
     HWND compareSyncButton_ = nullptr;
     HWND compareFollowButton_ = nullptr;
     HWND compareCandidateStripButton_ = nullptr;
+    HWND compareLayoutSingleFlipButton_ = nullptr;
     HWND compareLayoutTwoVerticalButton_ = nullptr;
     HWND compareLayoutTwoHorizontalButton_ = nullptr;
     HWND compareLayoutThreeColumnsButton_ = nullptr;
@@ -83712,6 +86842,10 @@ private:
     std::array<bool, 4> compareInfoExpansionAnimating_{};
     std::array<ULONGLONG, 4> compareInfoExpansionStartedAt_{};
     std::array<float, 4> compareInfoExpansionFrom_{};
+    bool compareZoomAnimating_ = false;
+    double compareZoomAnimStartTimeMs_ = 0.0;
+    float compareZoomAnimDurationMs_ = 145.0f;
+    std::array<CompareZoomAnimRole, fasticc::CompareSessionRuntime::kPaneCount> compareZoomAnimRoles_{};
     std::array<std::shared_ptr<ShootingInfoRead>, 4> compareShootingInfoReads_{};
     std::array<bool, 4> compareShootingInfoPending_{};
     int compareFormatHoveredRole_ = -1;
@@ -83729,6 +86863,7 @@ private:
     bool compareCandidateStripDragging_ = false;
     bool compareCandidateStripPressMoved_ = false;
     int compareCandidateStripDropPane_ = -1;
+    std::optional<std::size_t> compareCandidateStripDropCellIndex_;
     std::wstring compareCandidateStripContextPath_;
     bool compareCurtainActive_ = false;
     bool compareCurtainVertical_ = true;

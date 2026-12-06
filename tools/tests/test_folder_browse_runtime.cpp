@@ -737,6 +737,17 @@ int main(){
     runtime.UpsertFolderFingerprint(sharpS, sharpSRecord);
     const auto alias = runtime.KeyForPath(L"c:/FOLDER/./A.jpg");
     Check(alias == key, "background folder policy makes case/dot aliases direct keys");
+    fasticc::ThumbnailFileMetadata thumbnailMetadata{};
+    thumbnailMetadata.fileSize = 123u;
+    thumbnailMetadata.width = 4080u; thumbnailMetadata.height = 3060u;
+    thumbnailMetadata.dimensionsKnown = true;
+    runtime.UpsertThumbnailMetadata(key, thumbnailMetadata);
+    Check(runtime.FindThumbnailMetadata(L"c:/FOLDER/./A.jpg")->width == 4080u,
+        "scan-key metadata is shared with normalized display-path lookups");
+    thumbnailMetadata.height = 2040u;
+    runtime.UpsertThumbnailMetadata(key.DisplayPath(), thumbnailMetadata);
+    Check(runtime.FindThumbnailMetadata(alias)->height == 2040u,
+        "display-path metadata updates remain visible through the captured scan key");
     const auto fingerprint = runtime.FindFolderFingerprint(alias);
     Check(fingerprint && fingerprint->fileSize == 123u && fingerprint->modified == 456u, "fingerprint index is runtime-owned");
     Check(!fingerprint->identity.valid, "enumeration metadata does not invent identity");
@@ -751,6 +762,8 @@ int main(){
     record.logicalPathKey = sensitiveA; runtime.UpsertFolderFingerprint(sensitiveA, record);
     record.fileSize = 999u; record.logicalPathKey = sensitivea; runtime.UpsertFolderFingerprint(sensitivea, record);
     Check(runtime.KeyForPath(sensitiveA.DisplayPath()) != runtime.KeyForPath(sensitivea.DisplayPath()), "sensitive file keys stay separate");
+    runtime.UpsertThumbnailMetadata(sensitiveA, thumbnailMetadata);
+    Check(!runtime.FindThumbnailMetadata(sensitivea), "scan-key metadata keeps case-sensitive names separate");
     Check(runtime.FindFolderFingerprint(sensitiveA)->fileSize == 123u && runtime.FindFolderFingerprint(sensitivea)->fileSize == 999u, "two sensitive records never overwrite");
 
     // Exercise the production directory scan as well as the owner index.

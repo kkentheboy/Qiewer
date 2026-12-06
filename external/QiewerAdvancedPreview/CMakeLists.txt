@@ -13,6 +13,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_QIEWER_PREVIEW_HARNESS_DEFAULT ON)
 endif()
 option(QIEWER_PREVIEW_BUILD_HARNESS "Build standalone PreviewCore harness" ${_QIEWER_PREVIEW_HARNESS_DEFAULT})
+option(QIEWER_PREVIEW_ENABLE_QUADWILD "Build the optional QuadWild numerical core" OFF)
 set(QIEWER_PREVIEW_OPENEXR_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/_deps/openexr-install" CACHE PATH "Prepared OpenEXR prefix")
 
 set(_QIEWER_PREVIEW_MISSING_DEPS "")
@@ -80,6 +81,19 @@ target_link_libraries(QiewerPreviewCore PUBLIC
     OpenEXR::OpenEXR
     d3d11 dxgi d3dcompiler windowscodecs ole32
 )
+
+if(QIEWER_PREVIEW_ENABLE_QUADWILD)
+    set(_quadwild_prefix "${CMAKE_CURRENT_SOURCE_DIR}/_deps/quadwild/install")
+    find_package(Eigen3 CONFIG REQUIRED PATHS "${_quadwild_prefix}/share/eigen3/cmake" NO_DEFAULT_PATH)
+    find_package(highs CONFIG REQUIRED PATHS "${_quadwild_prefix}/lib/cmake/highs" NO_DEFAULT_PATH)
+    target_sources(QiewerPreviewCore PRIVATE
+        preview/src/optimize/quadwild/quadwild_field.cpp
+        preview/src/optimize/quadwild/quadwild_integer.cpp
+        preview/src/optimize/quadwild/quadwild_templates.cpp)
+    target_link_libraries(QiewerPreviewCore PRIVATE Eigen3::Eigen highs::highs)
+    target_compile_definitions(QiewerPreviewCore PRIVATE EIGEN_MPL2_ONLY
+        PUBLIC QIEWER_PREVIEW_ENABLE_QUADWILD=1)
+endif()
 
 add_library(QiewerPreviewBridge STATIC
     integration/qiewer/qiewer_preview_route.cpp

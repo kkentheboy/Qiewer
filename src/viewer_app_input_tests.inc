@@ -32,6 +32,71 @@
             if (currentImage_ != qualityImage || fitMode_ || actualZoom_ != 4.0f ||
                 zoomTarget_ != 4.0f || panX_ != 32.0f || panY_ != -16.0f) return 6;
         }
+        {
+            // Reproduce independent lanes finishing out of order: Native is
+            // already presented when the original settled foreground Fit arrives.
+            const auto native = currentImage_;
+            const auto nativeBitmap = bitmap_;
+            if (!native || native->displayProxy || native->fromRawPreview ||
+                !displayedSourceIdentity_.valid) return 20;
+            auto fit = std::make_shared<DecodedImage>(*native);
+            fit->sourceWidth = native->width;
+            fit->sourceHeight = native->height;
+            fit->width = std::max(1u, native->width / 2u);
+            fit->height = std::max(1u, native->height / 2u);
+            fit->maximumDecodedEdge = std::max(fit->width, fit->height);
+            fit->displayProxy = true;
+            fit->srgbPixels.resize(static_cast<std::size_t>(fit->width) * fit->height * 4u);
+            if (!fit->displayPixels.empty()) fit->displayPixels.resize(fit->srgbPixels.size());
+            auto late = std::make_unique<AsyncLoadResult>();
+            late->generation = imageLoad_.CurrentGeneration();
+            late->contentRevision = contentMutationRevision_;
+            late->path = CurrentSourcePath();
+            late->identity = displayedSourceIdentity_;
+            late->image = fit;
+            late->result = S_OK;
+            auto differentVersion = *late;
+            ++differentVersion.identity.fileSize;
+            if (RetainLateForegroundFitAfterNative(differentVersion)) return 22;
+            auto unknownVersion = *late;
+            unknownVersion.identity = {};
+            if (RetainLateForegroundFitAfterNative(unknownVersion)) return 23;
+            auto differentDisplay = *late;
+            differentDisplay.image = std::make_shared<DecodedImage>(*fit);
+            differentDisplay.image->displayColor.profile.identity += "different-display";
+            if (RetainLateForegroundFitAfterNative(differentDisplay)) return 24;
+            late->ticket = viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Foreground, ToLower(late->path));
+            auto stagedLate = std::make_unique<AsyncLoadResult>(*late);
+            imageLoad_.BeginForegroundDecode(late->ticket);
+            HandleAsyncImageReady(late.release());
+            const bool preserved = currentImage_ == native && bitmap_ == nativeBitmap &&
+                !fitMode_ && actualZoom_ == 4.0f && zoomTarget_ == 4.0f &&
+                panX_ == 32.0f && panY_ == -16.0f && !imageLoad_.HasForegroundDecodeOwner();
+            fasticc::AppendDiagnosticLog(L"INPUT_TEST", preserved
+                ? L"PASS late foreground Fit retains displayed Native and view, retiring its own owner"
+                : L"FAIL late foreground Fit retains displayed Native and view, retiring its own owner");
+            if (!preserved) return 21;
+            if (CommitZoomDetailUpgradeAtomic(std::move(stagedLate)) || currentImage_ != native ||
+                bitmap_ != nativeBitmap ||
+                imageCache_.LookupInteractiveDisplayProxy(LogicalCacheKey(CurrentSourcePath()),
+                    displayedSourceIdentity_).image != fit) return 25;
+            fasticc::AppendDiagnosticLog(L"INPUT_TEST",
+                L"PASS late Fit atomic swap retains Native, caches the proxy and distinguishes source/display versions");
+            StoreCachedImage(CurrentSourcePath(), native, &displayedSourceIdentity_);
+            const auto nativeEpoch = imageLoad_.CurrentUpgradeEpoch();
+            currentImage_ = fit;
+            RequestZoomDetailForTarget(4.0f);
+            if (imageLoad_.CurrentUpgradeEpoch() != nativeEpoch ||
+                (currentImage_ != native && !PendingFullResolutionHasNativeDetail())) return 26;
+            CancelPendingFullResolutionCommit();
+            currentImage_ = native;
+            fitMode_ = false;
+            actualZoom_ = zoomTarget_ = 4.0f;
+            panX_ = 32.0f;
+            panY_ = -16.0f;
+            fasticc::AppendDiagnosticLog(L"INPUT_TEST",
+                L"PASS zoom reuses completed Native cache without dispatching another decode");
+        }
         const auto root = std::filesystem::path(CurrentSourcePath()).parent_path();
         const auto a = (root / L"A.png").wstring();
         const auto b = (root / L"B.png").wstring();
@@ -72,6 +137,18 @@
         if (!SamePath(CurrentSourcePath(), b) || folderBrowse_.InitialPathResolvePending() ||
             !pumpUntil([&] { return CurrentImageActuallyDisplays(b); }) ||
             files_ != originalFiles || folderBrowse_.CurrentScanGeneration() != folderGeneration) return 8;
+
+        // Re-enter while the close transition is still holding the selected
+        // image. Re-entry has to restore the native search control and release
+        // the old close presentation even before the next focus change.
+        normalThumbnailBrowserState_.visible = true;
+        normalThumbnailBrowserState_.closing = true;
+        normalThumbnailBrowserState_.selectedPath = b;
+        HideThumbnailSearchEdit();
+        ExecuteShortcutAction(fasticc::ShortcutAction::ToggleThumbnailBrowser, 'F');
+        if (!normalThumbnailBrowserState_.visible || normalThumbnailBrowserState_.closing ||
+            !normalThumbnailBrowserState_.selectedPath.empty() || !thumbnailSearchEdit_ ||
+            (GetWindowLongPtrW(thumbnailSearchEdit_, GWL_STYLE) & WS_VISIBLE) == 0) return 19;
 
         normalThumbnailSelection_ = {c, a};
         OpenNormalThumbnailSelectionInCompare();
@@ -524,11 +601,16 @@
         check(workspaceMode_ == WorkspaceMode::Normal && !advancedPreviewHost_.AdvancedActive() &&
             advancedPreviewHost_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::Model3D &&
             modelMaterialMenu.size() == 7u && modelMaterialMenu[0].id == kModelMaterialMenuFirst &&
-            modelMaterialMenu[0].text.find(L"✓") == 0u && modelMaterialMenu[0].text.find(L"灰模") != std::wstring::npos &&
-            modelMaterialMenu[2].id == kModelMaterialMenuFirst + 2u &&
-            modelMaterialMenu[2].text.find(L"原始材质") != std::wstring::npos && !modelMaterialMenu[2].enabled &&
+            modelMaterialMenu[0].text.find(L"原始材质") != std::wstring::npos && !modelMaterialMenu[0].enabled &&
+            ModelMaterialPresetForMenuId(modelMaterialMenu[0].id) == qiewer::preview::ModelMaterialPreset::Original &&
+            modelMaterialMenu[1].id == kModelMaterialMenuFirst + 1u &&
+            modelMaterialMenu[1].text.find(L"✓") == 0u && modelMaterialMenu[1].text.find(L"灰模") != std::wstring::npos &&
+            ModelMaterialPresetForMenuId(modelMaterialMenu[1].id) == qiewer::preview::ModelMaterialPreset::Gray &&
+            modelMaterialMenu[2].text.find(L"白模") != std::wstring::npos &&
+            ModelMaterialPresetForMenuId(modelMaterialMenu[2].id) == qiewer::preview::ModelMaterialPreset::White &&
+            modelMaterialMenu[5].text == L"    皮肤" &&
             advancedPreviewHost_.ModelMaterialPreview() == qiewer::preview::ModelMaterialPreset::Gray,
-            L"ordinary 2D model-material menu has seven entries, disables Original and selects Gray");
+            L"model-material menu puts disabled Original first, selects Gray and labels Skin without SSS");
         const auto materialBeforeNon3dCommand = advancedPreviewHost_.ModelMaterialPreview();
         check(HandleModelMaterialCommand(kModelMaterialMenuFirst + 3u) &&
             advancedPreviewHost_.ModelMaterialPreview() == materialBeforeNon3dCommand,
@@ -811,17 +893,22 @@
                 wheelQuality.path = jpegTarget;
                 wheelQuality.generation = imageLoad_.CurrentGeneration();
                 wheelQuality.image = std::make_shared<DecodedImage>();
-                check(JpegWheelQualityDeadline(&wheelQuality) ==
-                    lastWheelInteractionTime_ + kJpegWheelStableCommitMs &&
+                check(WheelQualityDeadline(&wheelQuality) ==
+                    lastWheelInteractionTime_ + kWheelStableCommitMs &&
                     FullResolutionCommitDirectInteractionActive(),
                     L"JPEG wheel quiet time is bound to the last input and retains the active zoom guard");
                 wheelQuality.image->sourceCmyk = true;
-                check(JpegWheelQualityDeadline(&wheelQuality) == 0u,
-                    L"CMYK quality retains the ordinary stable window");
+                check(WheelQualityDeadline(&wheelQuality) == lastWheelInteractionTime_ + 100u,
+                    L"CMYK JPEG wheel quality shares the 100 ms quiet period");
+                for (const auto* extension : {L".png", L".arw"}) {
+                    wheelQuality.path = (root / (std::wstring(L"pending-wheel") + extension)).wstring();
+                    check(WheelQualityDeadline(&wheelQuality) == lastWheelInteractionTime_ + 100u,
+                        L"PNG and RAW wheel quality share the 100 ms quiet period");
+                }
                 wheelQuality.image->sourceCmyk = false;
                 --wheelQuality.generation;
-                check(JpegWheelQualityDeadline(&wheelQuality) == 0u,
-                    L"the JPEG wheel window cannot apply to another load generation");
+                check(WheelQualityDeadline(&wheelQuality) == 0u,
+                    L"the wheel window cannot apply to another load generation");
 
                 navigationAwaitingNewFrame_ = true;
                 currentImageMatchesSource_ = false;
@@ -925,6 +1012,12 @@
         EnsureThumbnailCustomFilterEdit(); normalThumbnailFilterExpanded_ = true;
         key(thumbnailCustomFilterEdit_, VK_ESCAPE);
         check(!normalThumbnailFilterExpanded_ && ThumbnailSearchApplied(), L"filter Edit focus routes Esc to its popup");
+        OpenThumbnailFilterPanelWithDraft(true);
+        key(thumbnailFilterExcludeEdit_, VK_ESCAPE);
+        check(!normalThumbnailFilterExpanded_ && ThumbnailSearchApplied(), L"structured filter Edit focus routes Esc to close panel without clearing search");
+        thumbnailQuickFilterPopup_ = ThumbnailQuickFilterPopup::Size;
+        key(hwnd_, VK_ESCAPE);
+        check(thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::None && ThumbnailSearchApplied(), L"quick filter dropdown Esc closes dropdown cleanly");
         SetFocus(thumbnailSearchEdit_);
         SendMessageW(thumbnailSearchEdit_, WM_IME_STARTCOMPOSITION, 0, 0);
         key(thumbnailSearchEdit_, VK_ESCAPE);
@@ -1551,6 +1644,18 @@
             normalThumbnailBrowseOverrideActive_ = false;
             normalThumbnailBrowseCommittedDirectory_ = root.wstring();
             RebuildNavigationIndex();
+            normalThumbnailSelection_.clear();
+            normalThumbnailSelectionAnchor_ = 1u;
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            PruneThumbnailInputSelection();
+            check(normalThumbnailBrowserCandidateCacheDirty_ &&
+                normalThumbnailBrowserCandidateIndices_.empty() && !normalThumbnailSelectionAnchor_,
+                L"empty selection pruning keeps the directory thumbnail projection lazy for viewport input");
+            normalThumbnailSelection_ = {widePath, (root / L"missing-selection.jpg").wstring()};
+            PruneThumbnailInputSelection();
+            check(normalThumbnailSelection_.size() == 1u && normalThumbnailSelection_[0] == widePath,
+                L"nonempty selection pruning still removes paths outside the current thumbnail candidates");
+            normalThumbnailSelection_.clear();
             folderBrowse_.UpsertThumbnailMetadata(widePath, {});
             folderBrowse_.UpsertThumbnailMetadata(tallPath, {});
             folderBrowse_.UpsertThumbnailMetadata(brokenPath, {});
@@ -1598,6 +1703,95 @@
                 L"custom similarity reference overrides current viewed path");
             folderBrowse_.SetThumbnailSimilarityReferencePath({});
             SetThumbnailSortModeAndRefresh(fasticc::ThumbnailSortMode::Explorer);
+
+            // Quick filter pills (Time/Size/Resolution K-tiers), jump links, draft+apply/cancel, exclude keywords, exact extensions, 3D/PDF
+            normal();
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+            const auto quickChrome = BuildThumbnailBrowserChromeLayout(
+                D2D1::RectF(0.0f, 0.0f, UiF(1280.0f), UiF(720.0f)), -1);
+            const auto narrowChrome = BuildThumbnailBrowserChromeLayout(
+                D2D1::RectF(0.0f, 0.0f, UiF(780.0f), UiF(720.0f)), -1);
+            check(quickChrome.showQuickFilterPills &&
+                quickChrome.quickTimeLabel == L"不限时间" &&
+                quickChrome.quickSizeLabel == L"不限大小" &&
+                quickChrome.quickResLabel == L"不限分辨率",
+                L"wide thumbnail toolbar exposes quick time/size/resolution filter pills");
+            check(!narrowChrome.showQuickFilterPills,
+                L"narrow thumbnail toolbar folds quick filter pills into filter panel");
+
+            // Test K-tier long-edge resolution presets (<0.5K, <1K, <2K, <4K, >=4K)
+            const std::wstring tinyThumb = (root / L"tiny_thumb.png").wstring();
+            const std::wstring hdImg = (root / L"hd_1080p.jpg").wstring();
+            const std::wstring uhdImg = (root / L"uhd_4k.jpg").wstring();
+            const std::wstring model3d = (root / L"mesh.glb").wstring();
+            const std::wstring docPdf = (root / L"lookbook.pdf").wstring();
+            files_ = {tinyThumb, hdImg, uhdImg, model3d, docPdf};
+            currentIndex_ = 0u;
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            folderBrowse_.UpsertThumbnailMetadata(tinyThumb, {120ull * 1024ull, 0u, 0u, 360u, 480u, true, true});
+            folderBrowse_.UpsertThumbnailMetadata(hdImg, {2ull * 1024ull * 1024ull, 0u, 0u, 1920u, 1080u, true, true});
+            folderBrowse_.UpsertThumbnailMetadata(uhdImg, {18ull * 1024ull * 1024ull, 0u, 0u, 3840u, 2160u, true, true});
+            folderBrowse_.UpsertThumbnailMetadata(model3d, {14ull * 1024ull * 1024ull, 0u, 0u, 0u, 0u, false, true});
+            folderBrowse_.UpsertThumbnailMetadata(docPdf, {22ull * 1024ull * 1024ull, 0u, 0u, 0u, 0u, false, true});
+
+            ApplyThumbnailFilterCommand(ThumbnailFilterResLt05k);
+            check(ThumbnailMetadataPassesFilter(tinyThumb) && !ThumbnailMetadataPassesFilter(hdImg) &&
+                !ThumbnailMetadataPassesFilter(uhdImg) && !ThumbnailMetadataPassesFilter(model3d),
+                L"小于 0.5K matches longEdge<=511 only");
+            ApplyThumbnailFilterCommand(ThumbnailFilterResLt2k);
+            check(ThumbnailMetadataPassesFilter(tinyThumb) && ThumbnailMetadataPassesFilter(hdImg) &&
+                !ThumbnailMetadataPassesFilter(uhdImg),
+                L"小于 2K matches 1920x1080 and excludes 4K");
+            ApplyThumbnailFilterCommand(ThumbnailFilterResGe4k);
+            check(!ThumbnailMetadataPassesFilter(tinyThumb) && !ThumbnailMetadataPassesFilter(hdImg) &&
+                ThumbnailMetadataPassesFilter(uhdImg),
+                L"4K 及以上 matches longEdge>=3840");
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+
+            // Test quick dropdown click -> immediate apply, and jump row -> opens two-column panel with draft
+            thumbnailQuickFilterPopup_ = ThumbnailQuickFilterPopup::Size;
+            const auto sizePopupChrome = BuildNormalThumbnailBrowserChromeLayout();
+            const int jumpX = static_cast<int>((sizePopupChrome.popupPanel.left + sizePopupChrome.popupPanel.right) * 0.5f);
+            const int jumpY = static_cast<int>(sizePopupChrome.popupPanel.bottom - UiF(16.0f));
+            check(HandleThumbnailQuickFilterPanelClick(sizePopupChrome, jumpX, jumpY) &&
+                thumbnailQuickFilterPopup_ == ThumbnailQuickFilterPopup::None &&
+                normalThumbnailFilterExpanded_,
+                L"quick size dropdown '自定义区间...' opens the two-column filter panel");
+
+            // Draft edits do not affect live filter until CommitThumbnailFilterDraft()
+            if (thumbnailFilterExcludeEdit_) {
+                SetWindowTextW(thumbnailFilterExcludeEdit_, L"_thumb");
+                AddThumbnailFilterDraftExcludeKeywordFromControl();
+            }
+            ApplyThumbnailFilterCommandToState(ThumbnailFilterType3d, thumbnailFilterDraft_, thumbnailFilterDraftTimeUseCreated_, false);
+            check(folderBrowse_.ThumbnailFilter().typeMask == 0u && folderBrowse_.ThumbnailFilter().excludeKeywords.empty(),
+                L"two-column panel keeps edits in draft until Apply is clicked");
+            CommitThumbnailFilterDraft();
+            check(!normalThumbnailFilterExpanded_ &&
+                (folderBrowse_.ThumbnailFilter().typeMask & fasticc::kThumbnailTypeMask3d) != 0u &&
+                ThumbnailMetadataPassesFilter(model3d) && !ThumbnailMetadataPassesFilter(docPdf),
+                L"Apply commits 3D format filter and closes panel");
+
+            // Exclude keyword + exact extension + YYYY-MM-DD date range
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+            OpenThumbnailFilterPanelWithDraft(true);
+            if (thumbnailFilterExcludeEdit_) {
+                SetWindowTextW(thumbnailFilterExcludeEdit_, L"_thumb");
+                AddThumbnailFilterDraftExcludeKeywordFromControl();
+            }
+            thumbnailFilterDraft_.exactExtensions = {L".png", L".jpg"};
+            CommitThumbnailFilterDraft();
+            check(!ThumbnailMetadataPassesFilter(tinyThumb) && ThumbnailMetadataPassesFilter(hdImg) &&
+                !ThumbnailMetadataPassesFilter(model3d),
+                L"exclude keyword hides tiny_thumb.png while exactExtensions accepts .jpg");
+
+            std::uint64_t tStart = 0u, tEnd = 0u;
+            check(ParseThumbnailFilterDateYyyyMmDd(L"2026-01-01", false, tStart) &&
+                ParseThumbnailFilterDateYyyyMmDd(L"2026-12-31", true, tEnd) && tStart < tEnd &&
+                FormatThumbnailFilterDateYyyyMmDd(tStart) == L"2026-01-01",
+                L"date parser/formatter round-trips YYYY-MM-DD cleanly");
+
+            ApplyThumbnailFilterCommand(ThumbnailFilterReset);
         }
         // Exercise the production rail hit-test and pointer teardown with a
         // multi-page descriptor. No backend is installed: this is an input
@@ -2997,6 +3191,204 @@
 
             if (!files_.empty()) LoadCurrent();
         }
+        // Explorer order boundary wrap & partial-window boundary preservation
+        // (regression: crossing index 0 or end in Explorer order must wrap within
+        // Explorer order instead of clearing OrderWindow() to local filename order).
+        {
+            normal();
+            normalThumbnailBrowserState_.Reset(true);
+            auto savedFiles = files_;
+            auto savedAssets = photoAssets_;
+            const std::size_t savedIndex = currentIndex_;
+            const auto savedPolicy = folderBrowse_.CompleteFolderProjectionPolicy();
+            const auto savedEnumState = folderBrowse_.CurrentEnumerationState();
+            const bool savedGroupBrowse = settings_.rawJpegGroupBrowse;
+            const bool savedPreferRaw = folderBrowse_.RawJpegPreferRaw();
+            const bool savedCapture = controlledInputCapture_;
+
+            controlledInputCapture_ = false;
+            const auto orderDir = root / L"explorer-order-boundary";
+            std::error_code orderEc;
+            std::filesystem::remove_all(orderDir, orderEc);
+            std::filesystem::create_directories(orderDir, orderEc);
+
+            const auto makeOrderItem = [&](const std::wstring& path, std::size_t explorerIndex) {
+                fasticc::ExplorerOrderWindowItem item{};
+                item.displayPath = path;
+                item.logicalPathKey = LogicalCacheKey(path);
+                item.explorerIndex = explorerIndex;
+                item.regularFile = true;
+                return item;
+            };
+            const auto installOrder = [&](const std::vector<std::wstring>& orderedPaths,
+                                          std::size_t totalItemCount,
+                                          std::uint64_t scanGen,
+                                          const fasticc::UiAsyncTicket& scanTicket,
+                                          const std::wstring& anchorPath) {
+                fasticc::ExplorerOrderWork orderWork{};
+                orderWork.generation = scanGen;
+                orderWork.ticket = scanTicket;
+                orderWork.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                orderWork.request.directory = orderDir.wstring();
+                orderWork.request.currentPath = anchorPath;
+                orderWork.request.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                folderBrowse_.SetOrderContext(orderWork);
+                explorerOrderPending_ = false;
+                explorerOrderPendingGeneration_ = 0u;
+                explorerOrderPendingSerial_ = 0u;
+
+                auto& window = folderBrowse_.OrderWindow();
+                window = {};
+                window.directory = orderDir.wstring();
+                window.currentPath = anchorPath;
+                window.sourceWindowHandle = reinterpret_cast<std::uintptr_t>(hwnd_);
+                window.totalItemCount = totalItemCount;
+                window.windowStartIndex = 0u;
+                window.windowEndIndex = orderedPaths.size();
+                window.currentExplorerIndex = 0u;
+                window.currentWindowOffset = 0u;
+                window.reason = fasticc::ExplorerOrderWindowReason::OrderWindowHit;
+                window.authoritative = true;
+                for (std::size_t i = 0u; i < orderedPaths.size(); ++i) {
+                    window.items.push_back(makeOrderItem(orderedPaths[i], i));
+                }
+            };
+
+            const std::wstring aPng = (orderDir / L"a.png").wstring();
+            const std::wstring bPng = (orderDir / L"b.png").wstring();
+            const std::wstring cPng = (orderDir / L"c.png").wstring();
+            const std::wstring dPng = (orderDir / L"d.png").wstring();
+            const std::vector<std::wstring> localAlphaFiles{aPng, bPng, cPng, dPng};
+            for (const auto& path : localAlphaFiles) {
+                std::ofstream(path, std::ios::binary | std::ios::trunc) << "sample";
+            }
+            const std::vector<std::wstring> explorerOrderFiles{cPng, aPng, bPng, dPng};
+
+            // 1. Complete Explorer order boundary wrap (rawJpegGroupBrowse = false)
+            {
+                settings_.rawJpegGroupBrowse = false;
+                const auto scanGen = folderBrowse_.NextScanGeneration();
+                const auto scanTicket = folderBrowse_.BeginScanAuthority(cPng);
+                folderBrowse_.SetPendingFolderPath({});
+                folderBrowse_.SetFolderScanPending(false);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Insensitive);
+                folderBrowse_.CommitEnumerationState(scanGen, fasticc::FolderEnumerationState::IdentityVerified);
+                files_ = localAlphaFiles;
+                photoAssets_.clear();
+                currentIndex_ = 2u; // c.png (Explorer index 0)
+                RebuildNavigationIndex();
+                installOrder(explorerOrderFiles, explorerOrderFiles.size(), scanGen, scanTicket, cPng);
+
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), aPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: Navigate(+1) from Explorer #0 advances to Explorer #1 (a.png)");
+                Navigate(-1);
+                check(SamePath(CurrentSourcePath(), cPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: Navigate(-1) from Explorer #1 returns to Explorer #0 (c.png)");
+                Navigate(-1);
+                check(SamePath(CurrentSourcePath(), dPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: Navigate(-1) at Explorer #0 wraps to last Explorer item (d.png) without clearing OrderWindow");
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), cPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: Navigate(+1) at last Explorer item wraps to Explorer #0 (c.png) without clearing OrderWindow");
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), aPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: subsequent Navigate(+1) still follows Explorer order to a.png (not local d.png)");
+
+                // Replay path (ProcessPendingNavigationIntent) wraps across Explorer boundary
+                currentIndex_ = 2u; // c.png (Explorer #0)
+                ClearPendingNavigationSteps();
+                QueuePendingNavigationStep(-1);
+                QueuePendingNavigationStep(-1);
+                ProcessPendingNavigationIntent();
+                check(SamePath(CurrentSourcePath(), bPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order boundary: ProcessPendingNavigationIntent(-2) from Explorer #0 wraps to b.png without clearing OrderWindow");
+            }
+
+            // 2. Complete Explorer order boundary wrap with RAW/JPEG group mode
+            const std::wstring gAJpg = (orderDir / L"ga.jpg").wstring();
+            const std::wstring gAArw = (orderDir / L"ga.arw").wstring();
+            const std::wstring gBJpg = (orderDir / L"gb.jpg").wstring();
+            const std::wstring gBArw = (orderDir / L"gb.arw").wstring();
+            const std::wstring gCJpg = (orderDir / L"gc.jpg").wstring();
+            const std::wstring gCArw = (orderDir / L"gc.arw").wstring();
+            const std::vector<std::wstring> localGroupFiles{gAJpg, gAArw, gBJpg, gBArw, gCJpg, gCArw};
+            for (const auto& path : localGroupFiles) {
+                std::ofstream(path, std::ios::binary | std::ios::trunc) << "sample";
+            }
+            const std::vector<std::wstring> explorerGroupOrder{gBJpg, gBArw, gCJpg, gCArw, gAJpg, gAArw};
+            {
+                settings_.rawJpegGroupBrowse = true;
+                folderBrowse_.SetRawJpegPreferRaw(false);
+                const auto scanGen = folderBrowse_.NextScanGeneration();
+                const auto scanTicket = folderBrowse_.BeginScanAuthority(gBJpg);
+                folderBrowse_.SetPendingFolderPath({});
+                folderBrowse_.SetFolderScanPending(false);
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Insensitive);
+                files_ = localGroupFiles;
+                photoAssets_.clear();
+                currentIndex_ = 2u; // gb.jpg (Explorer group #0)
+                RebuildNavigationIndex();
+                folderBrowse_.RebuildRawJpegGroupProjection(files_, fasticc::PathCasePolicy::Insensitive, true, false, false);
+                installOrder(explorerGroupOrder, explorerGroupOrder.size(), scanGen, scanTicket, gBJpg);
+
+                Navigate(-1);
+                check(SamePath(CurrentSourcePath(), gAJpg) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order grouped boundary: Navigate(-1) from first Explorer group wraps to last Explorer group (ga.jpg)");
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), gBJpg) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order grouped boundary: Navigate(+1) from last Explorer group wraps to first Explorer group (gb.jpg)");
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), gCJpg) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order grouped boundary: subsequent Navigate(+1) continues in Explorer order to gc.jpg");
+            }
+
+            // 3. Partial Explorer order window boundary stops without discarding OrderWindow
+            {
+                settings_.rawJpegGroupBrowse = false;
+                const auto scanGen = folderBrowse_.NextScanGeneration();
+                const auto scanTicket = folderBrowse_.BeginScanAuthority(cPng);
+                folderBrowse_.SetPendingFolderPath({});
+                folderBrowse_.SetFolderScanPending(false);
+                folderBrowse_.ClearRawJpegGroupProjection();
+                folderBrowse_.SetCompleteFolderProjection(fasticc::PathCasePolicy::Insensitive);
+                files_ = localAlphaFiles;
+                photoAssets_.clear();
+                currentIndex_ = 2u; // c.png (Explorer #0 of 600)
+                RebuildNavigationIndex();
+                installOrder(explorerOrderFiles, 600u, scanGen, scanTicket, cPng);
+
+                Navigate(-1);
+                check(SamePath(CurrentSourcePath(), cPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order partial boundary: Navigate(-1) at start stops cleanly without clearing OrderWindow");
+                Navigate(1);
+                check(SamePath(CurrentSourcePath(), aPng) && folderBrowse_.OrderWindow().usable(),
+                    L"Explorer order partial boundary: subsequent Navigate(+1) still uses Explorer order (a.png)");
+            }
+
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.CancelScanAuthority();
+            folderBrowse_.ClearRawJpegGroupProjection();
+            folderBrowse_.OrderWindow() = {};
+            folderBrowse_.SetOrderContext({});
+            folderBrowse_.NextScanGeneration();
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            files_ = std::move(savedFiles);
+            photoAssets_ = std::move(savedAssets);
+            currentIndex_ = std::min(savedIndex, files_.empty() ? 0u : files_.size() - 1u);
+            RebuildNavigationIndex();
+            folderBrowse_.SetCompleteFolderProjection(savedPolicy);
+            folderBrowse_.CommitEnumerationState(folderBrowse_.CurrentScanGeneration(), savedEnumState);
+            settings_.rawJpegGroupBrowse = savedGroupBrowse;
+            folderBrowse_.SetRawJpegPreferRaw(savedPreferRaw);
+            controlledInputCapture_ = savedCapture;
+            InvalidateCachedPaths(localAlphaFiles);
+            InvalidateCachedPaths(localGroupFiles);
+            std::filesystem::remove_all(orderDir, orderEc);
+
+            if (!files_.empty()) LoadCurrent();
+        }
         // Verify newly customizable shortcuts sync live into Mode Guidance and
         // dispatch cleanly without leaving stale hardcoded bindings behind.
         {
@@ -3170,6 +3562,7 @@
                 addedLayout.collageButton.right > addedLayout.collageButton.left &&
                 addedLayout.collageButton.bottom > addedLayout.collageButton.top &&
                 addedLayout.collageButton.left >= addedLayout.panel.left &&
+                addedLayout.collageButton.right <= addedLayout.cells.front().left &&
                 addedLayout.collageButton.right <= addedLayout.collapseButton.left &&
                 addedLayout.collageButton.top >= addedLayout.panel.top &&
                 addedLayout.collageButton.bottom <= addedLayout.panel.bottom;
@@ -3426,6 +3819,517 @@
             ClearComparePanes();
             check(!CompareCandidateStripVisible(),
                 L"ClearComparePanes resets Compare candidate strip state");
+
+            // Verify 3-column Compare always orders visible panes left-to-right A/B/C even when C was touched after B.
+            {
+                normal();
+                compare();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, currentImage_, 0u, false);
+                compareSession_.SetRoleMru({CompareRole::Compare2, CompareRole::Compare1, CompareRole::Compare3});
+                SetCompareLayout(CompareLayout::ThreeColumns);
+                check(CompareRoleAtPane(0) == CompareRole::Original &&
+                    CompareRoleAtPane(1) == CompareRole::Compare1 &&
+                    CompareRoleAtPane(2) == CompareRole::Compare2,
+                    L"ThreeColumns Compare keeps A/B/C left-to-right order regardless of RoleMru order");
+            }
+
+            // Verify dragging a Compare candidate strip cell onto another cell swaps their images while keeping A/B/C fixed.
+            {
+                normal();
+                compare();
+                const std::wstring d = (root / L"D.png").wstring();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, currentImage_, 0u, false);
+                compareSession_.ConfigureLayout(CompareLayout::ThreeColumns,
+                    {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                    {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+                compareSession_.ConfigureCandidatePool({a, b, c, d});
+                compareCandidateStripOpen_ = true;
+                compareCandidateStripCollapsed_ = false;
+                const auto strip = BuildCompareCandidateStripLayout();
+                check(strip.cells.size() >= 4u, L"Compare candidate strip exposes all 4 cells for drag-swap test");
+                if (strip.cells.size() >= 4u) {
+                    const int ax = static_cast<int>(std::lround((strip.cells[0].left + strip.cells[0].right) * 0.5f));
+                    const int ay = static_cast<int>(std::lround((strip.cells[0].top + strip.cells[0].bottom) * 0.5f));
+                    const int cx = static_cast<int>(std::lround((strip.cells[2].left + strip.cells[2].right) * 0.5f));
+                    const int cy = static_cast<int>(std::lround((strip.cells[2].top + strip.cells[2].bottom) * 0.5f));
+                    SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(ax, ay));
+                    SendMessageW(hwnd_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(cx, cy));
+                    SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
+                    const auto afterSwap = compareSession_.VisibleCandidates();
+                    check(CompareRoleAtPane(0) == CompareRole::Original &&
+                        CompareRoleAtPane(1) == CompareRole::Compare1 &&
+                        CompareRoleAtPane(2) == CompareRole::Compare2 &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)], c) &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare1)], b) &&
+                        SamePath(compareSession_.PanePath()[CompareRoleIndex(CompareRole::Compare2)], a) &&
+                        afterSwap.size() == 4u && SamePath(afterSwap[0], c) && SamePath(afterSwap[2], a),
+                        L"dragging cell A onto cell C in Compare candidate strip swaps A and C images while keeping A/B/C slots fixed");
+
+                    const int bx = static_cast<int>(std::lround((strip.cells[1].left + strip.cells[1].right) * 0.5f));
+                    const int by = static_cast<int>(std::lround((strip.cells[1].top + strip.cells[1].bottom) * 0.5f));
+                    const int dx = static_cast<int>(std::lround((strip.cells[3].left + strip.cells[3].right) * 0.5f));
+                    const int dy = static_cast<int>(std::lround((strip.cells[3].top + strip.cells[3].bottom) * 0.5f));
+                    SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(dx, dy));
+                    SendMessageW(hwnd_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(bx, by));
+                    SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(bx, by));
+                    const auto afterSpareSwap = compareSession_.VisibleCandidates();
+                    check(afterSpareSwap.size() == 4u && SamePath(afterSpareSwap[1], d) && SamePath(afterSpareSwap[3], b),
+                        L"dragging spare cell D onto visible cell B swaps their strip positions");
+                }
+                ClearComparePanes();
+            }
+
+            // Verify RunningImagePanel places the Collage button on the leftmost side and recognizes collage eligibility.
+            {
+                normal();
+                normalThumbnailBrowserState_.visible = false;
+                LoadCurrent();
+                const ULONGLONG waitStart = GetTickCount64();
+                while (!RunningImagePanelEligible() && GetTickCount64() - waitStart < 3000u) {
+                    MSG msg{};
+                    while (PeekMessageW(&msg, nullptr, 0u, 0u, PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    Sleep(5u);
+                }
+                RunningImageWindowSnapshot selfWin{};
+                selfWin.hwnd = hwnd_;
+                selfWin.pid = GetCurrentProcessId();
+                selfWin.path = FullPath(a);
+                selfWin.identity = QueryFileIdentity(a, fasticc::FileIdentityQuerySite::Ui);
+                selfWin.self = true;
+                selfWin.eligible = true;
+                RunningImageWindowSnapshot peerWin{};
+                peerWin.hwnd = reinterpret_cast<HWND>(static_cast<ULONG_PTR>(0x12345u));
+                peerWin.pid = selfWin.pid + 1u;
+                peerWin.path = FullPath(b);
+                peerWin.identity = QueryFileIdentity(b, fasticc::FileIdentityQuerySite::Ui);
+                peerWin.eligible = true;
+                runningImagePanelWindows_ = {selfWin, peerWin};
+                const auto panelLayout = BuildRunningImagePanelLayout();
+                check(RunningImagePanelEligible() &&
+                    panelLayout.collage.right > panelLayout.collage.left &&
+                    panelLayout.collage.left >= panelLayout.panel.left &&
+                    panelLayout.collage.right <= panelLayout.cardViewport.left &&
+                    RunningImagePanelCollageSnapshotEligible(runningImagePanelWindows_),
+                    L"RunningImagePanel places Collage button on leftmost side and validates multi-window collage eligibility");
+                runningImagePanelWindows_.clear();
+                ClearRunningImagePanelTransientState(true);
+            }
+
+            // Verify external drag edge-compare animation remains eligible even without foreground focus.
+            {
+                normal();
+                edgeCompareDragTracking_ = true;
+                SetEdgeComparePreviewZone(EdgeCompareDropZone::Right);
+                check(EdgeCompareExternalFeedbackCanAnimate() &&
+                    (!settings_.uiAnimations || edgeComparePreviewAnimating_),
+                    L"external drag edge-compare feedback remains eligible to animate without foreground focus");
+                HandleOleDragLeave();
+                StopEdgeComparePreviewAnimation();
+            }
+
+            // Verify widened 20% left/right edge-compare zones and center-replace image overlay bounds.
+            {
+                normal();
+                normalThumbnailBrowserState_.visible = false;
+                const RECT vp = ImageViewportRect();
+                const float width = static_cast<float>(std::max<LONG>(1, vp.right - vp.left));
+                const float height = static_cast<float>(std::max<LONG>(1, vp.bottom - vp.top));
+                const float expectedBandX = std::min(width * 0.45f, std::max(width * 0.20f, UiF(72.0f)));
+                const float expectedBandY = std::clamp(height * 0.105f, UiF(62.0f), UiF(122.0f));
+                const LONG midX = (vp.left + vp.right) / 2;
+                const LONG midY = (vp.top + vp.bottom) / 2;
+
+                check(EdgeCompareZoneAtPoint(POINT{vp.left + static_cast<LONG>(width * 0.15f), midY}) == EdgeCompareDropZone::Left &&
+                    EdgeCompareZoneAtPoint(POINT{vp.left + static_cast<LONG>(expectedBandX - 2.0f), midY}) == EdgeCompareDropZone::Left,
+                    L"left edge-compare zone covers 20% of viewport width");
+                check(EdgeCompareZoneAtPoint(POINT{vp.right - static_cast<LONG>(width * 0.15f), midY}) == EdgeCompareDropZone::Right &&
+                    EdgeCompareZoneAtPoint(POINT{vp.right - static_cast<LONG>(expectedBandX - 2.0f), midY}) == EdgeCompareDropZone::Right,
+                    L"right edge-compare zone covers 20% of viewport width");
+                check(EdgeCompareZoneAtPoint(POINT{midX, midY}) == EdgeCompareDropZone::None &&
+                    EdgeCompareZoneAtPoint(POINT{vp.left + static_cast<LONG>(expectedBandX + 8.0f), midY}) == EdgeCompareDropZone::None,
+                    L"center interior beyond 20% side band resolves to center replace instead of edge compare");
+                check(EdgeCompareZoneAtPoint(POINT{midX, vp.top + static_cast<LONG>(expectedBandY - 2.0f)}) == EdgeCompareDropZone::Top &&
+                    EdgeCompareZoneAtPoint(POINT{midX, vp.top + static_cast<LONG>(expectedBandY + 8.0f)}) == EdgeCompareDropZone::None,
+                    L"top edge-compare band keeps existing vertical range");
+                check(EdgeCompareZoneAtPoint(POINT{midX, vp.bottom - static_cast<LONG>(expectedBandY - 2.0f)}) == EdgeCompareDropZone::Bottom &&
+                    EdgeCompareZoneAtPoint(POINT{midX, vp.bottom - static_cast<LONG>(expectedBandY + 8.0f)}) == EdgeCompareDropZone::None,
+                    L"bottom edge-compare band keeps existing vertical range");
+
+                edgeCompareDragTracking_ = true;
+                SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
+                SetEdgeReplaceDropPreview(true);
+                const D2D1_RECT_F overlay = EdgeCompareReplaceOverlayRect();
+                const D2D1_RECT_F imageDest = EdgeCompareBrowseDestination();
+                const RECT canvas = ImageCanvasRect();
+                check(edgeReplaceDropPreviewActive_ &&
+                    overlay.right > overlay.left && overlay.bottom > overlay.top &&
+                    overlay.left >= imageDest.left - 0.5f && overlay.top >= imageDest.top - 0.5f &&
+                    overlay.right <= imageDest.right + 0.5f && overlay.bottom <= imageDest.bottom + 0.5f &&
+                    overlay.left >= static_cast<float>(canvas.left) - 0.5f &&
+                    overlay.top >= static_cast<float>(canvas.top) - 0.5f &&
+                    overlay.right <= static_cast<float>(canvas.right) + 0.5f &&
+                    overlay.bottom <= static_cast<float>(canvas.bottom) + 0.5f,
+                    L"center replace drop overlay stays strictly bounded to center image rect");
+                HandleOleDragLeave();
+                check(!edgeReplaceDropPreviewActive_ && !edgeCompareDragTracking_,
+                    L"drag leave clears center replace drop preview state");
+                StopEdgeComparePreviewAnimation();
+            }
+
+            // Verify Compare thumbnail view flags images currently displayed in other Compare panes.
+            {
+                normal();
+                compare();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = true;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].closing = false;
+                compareEmptyPickerCandidateCacheDirty_.fill(true);
+                const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
+                const auto& indices = CompareEmptyPickerCandidateIndices(1);
+                const bool includesOriginal = std::any_of(indices.begin(), indices.end(), [&](std::size_t idx) {
+                    return idx < sourceFiles.size() && SamePath(sourceFiles[idx], a);
+                });
+                check(includesOriginal &&
+                    IsPathDisplayedInOtherComparePane(1, a) &&
+                    !IsPathDisplayedInOtherComparePane(0, a),
+                    L"Compare thumbnail browser detects images actively displayed in sibling Compare panes");
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = true;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].closing = false;
+                check(!IsPathDisplayedInOtherComparePane(1, a),
+                    L"Compare thumbnail browser clears sibling display flag when sibling pane is also in thumbnail mode");
+            }
+
+            // Verify updated Compare toolbar buttons: "同步缩放", "跟随", icon-only candidate strip, and SingleFlip button before TwoVertical.
+            {
+                normal();
+                compare();
+                LayoutToolbarButtons();
+                wchar_t syncText[64]{};
+                wchar_t followText[64]{};
+                wchar_t stripText[64]{};
+                GetWindowTextW(compareSyncButton_, syncText, static_cast<int>(std::size(syncText)));
+                GetWindowTextW(compareFollowButton_, followText, static_cast<int>(std::size(followText)));
+                GetWindowTextW(compareCandidateStripButton_, stripText, static_cast<int>(std::size(stripText)));
+                RECT singleFlipRc{}, twoVertRc{};
+                GetWindowRect(compareLayoutSingleFlipButton_, &singleFlipRc);
+                GetWindowRect(compareLayoutTwoVerticalButton_, &twoVertRc);
+                const bool syncBeforeToggle = compareSession_.SyncOperations();
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kButtonCompareSync, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(compareSyncButton_));
+                const bool syncAfterToggle = compareSession_.SyncOperations();
+                const bool followBeforeToggle = compareSession_.FollowNavigation();
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kButtonCompareFollow, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(compareFollowButton_));
+                const bool followAfterToggle = compareSession_.FollowNavigation();
+                check(std::wstring(syncText) == L"同步缩放" &&
+                    std::wstring(followText) == L"跟随" &&
+                    std::wstring(stripText).empty() &&
+                    singleFlipRc.right <= twoVertRc.left &&
+                    syncAfterToggle == !syncBeforeToggle &&
+                    followAfterToggle == !followBeforeToggle,
+                    L"Compare toolbar renders clean Sync/Follow/icon buttons and SingleFlip sits left of TwoVertical");
+                compareSession_.SetSyncOperations(true);
+                compareSession_.SetFollowNavigation(true);
+            }
+
+            // Verify Compare SingleFlip auto-opens candidate strip, routes real Left/Right keys within Compare items, locks zoom/pan, and ignores FollowNavigation.
+            {
+                normal();
+                compare();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                compareCandidateStripOpen_ = false;
+                compareCandidateStripCollapsed_ = false;
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, currentImage_, 0u, false);
+                compareSession_.ConfigureCandidatePool({a, b, c});
+                compareSession_.SetSyncOperations(false);
+                compareSession_.SetFollowNavigation(false);
+                compareSession_.SetActivePane(0);
+                ResetCompareTransforms();
+                SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kCompareLayoutSingleFlip, BN_CLICKED),
+                    reinterpret_cast<LPARAM>(compareLayoutSingleFlipButton_));
+                check(compareSession_.Layout() == CompareLayout::SingleFlip && ComparePaneCount() == 1 &&
+                    compareCandidateStripOpen_ && !compareCandidateStripCollapsed_ && GetFocus() == hwnd_,
+                    L"SingleFlip activates single-pane full-canvas view, auto-opens candidate strip, and focuses canvas");
+                const auto singleVisible = CompareVisibleStorageIndices();
+                compareSession_.ApplyZoom(CompareStorageIndexForPane(0), 2.4f, 0.30f, 0.60f, 2.4f,
+                    singleVisible.first, singleVisible.second);
+                key(hwnd_, VK_RIGHT);
+                const std::size_t flippedIdx = CompareStorageIndexForPane(0);
+                check(SamePath(compareSession_.PanePath()[flippedIdx], b) &&
+                    std::fabs(compareSession_.ZoomFactor()[flippedIdx] - 2.4f) < 0.001f &&
+                    std::fabs(compareSession_.CenterU()[flippedIdx] - 0.30f) < 0.001f &&
+                    std::fabs(compareSession_.CenterV()[flippedIdx] - 0.60f) < 0.001f,
+                    L"SingleFlip switches forward on real VK_RIGHT key while keeping zoom and pan locked even when Sync=off and Follow=off");
+                key(hwnd_, VK_RIGHT);
+                check(SamePath(compareSession_.PanePath()[CompareStorageIndexForPane(0)], c),
+                    L"SingleFlip advances to third Compare session item on VK_RIGHT");
+                key(hwnd_, VK_LEFT);
+                check(SamePath(compareSession_.PanePath()[CompareStorageIndexForPane(0)], b),
+                    L"SingleFlip returns to second Compare session item on real VK_LEFT key");
+                key(hwnd_, VK_RIGHT);
+                key(hwnd_, VK_RIGHT);
+                check(SamePath(compareSession_.PanePath()[CompareStorageIndexForPane(0)], a),
+                    L"SingleFlip wraps cleanly within Compare session items without entering external folder items");
+                ClearComparePanes();
+                ResetCompareTransforms();
+            }
+
+            // Verify Compare double-click / ToggleCompareFitAndActual runs smooth zoom/restore animation when uiAnimations is enabled.
+            {
+                normal();
+                compare();
+                ResetCompareTransforms();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                const std::size_t idx0 = CompareStorageIndexForPane(0);
+                compareSession_.SetPaneView(idx0, 2.5f, 0.30f, 0.70f);
+                settings_.uiAnimations = true;
+                ToggleCompareFitAndActual(0);
+                const bool startedAnim = compareZoomAnimating_;
+                AdvanceSmoothZoom();
+                FinishSmoothZoomImmediately();
+                const bool settledAnim = !compareZoomAnimating_ &&
+                    std::fabs(compareSession_.ZoomFactor()[idx0] - 1.0f) < 0.001f &&
+                    std::fabs(compareSession_.CenterU()[idx0] - 0.5f) < 0.001f &&
+                    std::fabs(compareSession_.CenterV()[idx0] - 0.5f) < 0.001f;
+                settings_.uiAnimations = false;
+                check(startedAnim && settledAnim,
+                    L"Compare double-click restore/fit runs smooth zoom animation and settles cleanly to Fit");
+                ClearComparePanes();
+                ResetCompareTransforms();
+            }
+
+            // Verify replacing pane C with a 2K 1:1 image after zooming / 1:1 toggle on 4K 1:1 panes matches peer zoomFactor (no 50% shrink).
+            {
+                normal();
+                compare();
+                ResetCompareTransforms();
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+                compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+                compareSession_.ConfigureLayout(CompareLayout::ThreeColumns,
+                    {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3},
+                    {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3});
+                compareSession_.SetSyncOperations(true);
+                auto img4kA = std::make_shared<DecodedImage>();
+                img4kA->width = 4096u; img4kA->height = 4096u;
+                img4kA->sourceWidth = 4096u; img4kA->sourceHeight = 4096u;
+                auto img4kB = std::make_shared<DecodedImage>();
+                img4kB->width = 4096u; img4kB->height = 4096u;
+                img4kB->sourceWidth = 4096u; img4kB->sourceHeight = 4096u;
+                auto img2kC = std::make_shared<DecodedImage>();
+                img2kC->width = 2048u; img2kC->height = 2048u;
+                img2kC->sourceWidth = 2048u; img2kC->sourceHeight = 2048u;
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Original), a, img4kA, 0u, false);
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare1), b, img4kB, 0u, false);
+                compareSession_.CommitPaneFilePreview(CompareRoleIndex(CompareRole::Compare2), c, img2kC, 0u, false);
+                ToggleCompareFitAndActual(0);
+                const float zoomA = compareSession_.ZoomFactor()[CompareRoleIndex(CompareRole::Original)];
+                const float zoomB = compareSession_.ZoomFactor()[CompareRoleIndex(CompareRole::Compare1)];
+                const float zoomC = compareSession_.ZoomFactor()[CompareRoleIndex(CompareRole::Compare2)];
+                check(std::fabs(zoomA - zoomB) < 0.001f && std::fabs(zoomA - zoomC) < 0.001f && zoomA > 1.0f,
+                    L"1:1 sync between 4K and 2K 1:1 panes uses uniform zoom factor without 50% shrink");
+                // Also verify replacing empty C while zoomed syncs C to peer zoomFactor.
+                compareSession_.ClearPaneBusinessState(CompareRoleIndex(CompareRole::Compare2));
+                compareSession_.CommitLoadedPane(CompareRoleIndex(CompareRole::Compare2), img2kC,
+                    FileImageLoadSource(c), FileIdentityRecord{});
+                const auto vis = CompareVisibleStorageIndices();
+                check(compareSession_.SyncPaneViewFromPeer(CompareRoleIndex(CompareRole::Compare2),
+                        vis.first, vis.second, CompareRoleIndex(CompareRole::Original)) &&
+                    std::fabs(compareSession_.ZoomFactor()[CompareRoleIndex(CompareRole::Compare2)] - zoomA) < 0.001f,
+                    L"Replacing pane C with 2K image inherits active peer zoom factor seamlessly");
+                ClearComparePanes();
+                ResetCompareTransforms();
+            }
+
+            // Verify shooting parameter helper and Compare creation HH:MM helper.
+            {
+                SYSTEMTIME local{};
+                local.wYear = 2026; local.wMonth = 12; local.wDay = 6;
+                local.wHour = 9; local.wMinute = 5; local.wSecond = 0;
+                FILETIME localFt{}, utcFt{};
+                const bool timeOk = SystemTimeToFileTime(&local, &localFt) &&
+                    LocalFileTimeToFileTime(&localFt, &utcFt);
+                check(!HasRecordedShootingInfoText(L"此文件未记录拍摄参数") &&
+                    !HasRecordedShootingInfoText(L"无法读取拍摄参数") &&
+                    !HasRecordedShootingInfoText(L"") &&
+                    HasRecordedShootingInfoText(L"机身 Sony ILCE-7M4") &&
+                    timeOk && FormatCreationHourMinute(utcFt, true) == L"12/06 09:05" &&
+                    FormatCreationHourMinute(utcFt, false).empty(),
+                    L"Shooting info missing marker hides section and FormatCreationHourMinute formats MM/DD HH:MM");
+            }
+        }
+        {
+            normal();
+            normalThumbnailBrowserState_.visible = false;
+            const auto savedImage = currentImage_;
+            const bool savedMatches = currentImageMatchesSource_;
+            const auto savedNormalImage = std::make_shared<DecodedImage>();
+            savedNormalImage->width = 1200u; savedNormalImage->height = 900u;
+            savedNormalImage->sourceWidth = 1200u; savedNormalImage->sourceHeight = 900u;
+            savedNormalImage->srgbPixels.assign(1200u * 900u * 4u, 255u);
+            currentImage_ = savedNormalImage;
+            currentImageMatchesSource_ = true;
+            normalViewLockActive_ = false;
+            fitMode_ = false;
+            actualZoom_ = zoomTarget_ = 1.75f;
+            panX_ = 60.0f; panY_ = -40.0f;
+            key(hwnd_, 'L');
+            const float expectedU = normalViewLockedCenterU_;
+            const float expectedV = normalViewLockedCenterV_;
+            check(normalViewLockActive_ && std::fabs(normalViewLockedDisplayScale_ - 1.75f) < 0.01f &&
+                std::fabs(expectedU - 0.5f) > 0.01f && std::fabs(expectedV - 0.5f) > 0.01f,
+                L"L shortcut activates normal zoom lock at current display scale and center UV");
+
+            auto proxyB = std::make_shared<DecodedImage>();
+            proxyB->width = 1000u; proxyB->height = 800u;
+            proxyB->sourceWidth = 2000u; proxyB->sourceHeight = 1600u;
+            proxyB->displayProxy = true;
+            proxyB->srgbPixels.assign(1000u * 800u * 4u, 255u);
+            ResetViewForNewImage(false);
+            currentImage_ = proxyB;
+            currentImageMatchesSource_ = true;
+            ApplyConfiguredInitialView();
+            const float appliedScaleB = (ViewportImageSize().cx * actualZoom_) /
+                static_cast<float>(CurrentNormalOutputDimensions().first);
+            const float actualUB = 0.5f - panX_ / (ViewportImageSize().cx * actualZoom_);
+            const float actualVB = 0.5f - panY_ / (ViewportImageSize().cy * actualZoom_);
+            check(!fitMode_ && panX_ != 0.0f && panY_ != 0.0f &&
+                std::fabs(appliedScaleB - 1.75f) < 0.01f &&
+                std::fabs(actualUB - expectedU) < 0.01f &&
+                std::fabs(actualVB - expectedV) < 0.01f,
+                L"Switching to a display-proxy image preserves locked 175% display scale and off-center UV");
+
+            ResetViewForNewImage(true);
+            FinalizeDeferredBrowseView();
+            check(fitMode_ && std::fabs(normalViewLockedDisplayScale_ - 1.75f) < 0.01f,
+                L"Fast-browse Fit does not overwrite locked display scale");
+
+            ResetViewForNewImage(false);
+            currentImage_ = proxyB;
+            currentImageMatchesSource_ = true;
+            ApplyConfiguredInitialView();
+            const float restoredScale = (ViewportImageSize().cx * actualZoom_) /
+                static_cast<float>(CurrentNormalOutputDimensions().first);
+            check(!fitMode_ && std::fabs(restoredScale - 1.75f) < 0.01f,
+                L"Normal browse after fast-browse restores locked 175% display scale");
+
+            // Simulate manual wheel zoom while lock is active and verify immediate sync + preservation on next switch.
+            {
+                const bool savedCapture = controlledInputCapture_;
+                controlledInputCapture_ = false;
+                StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint());
+                FinishSmoothZoomImmediately();
+                controlledInputCapture_ = savedCapture;
+            }
+            const float expectedManualScale = (ViewportImageSize().cx * actualZoom_) /
+                static_cast<float>(CurrentNormalOutputDimensions().first);
+            check(std::fabs(normalViewLockedDisplayScale_ - expectedManualScale) < 0.01f &&
+                expectedManualScale > 1.75f,
+                L"Manual zoom while locked updates locked display scale immediately");
+            ResetViewForNewImage(false);
+            currentImage_ = savedNormalImage;
+            currentImageMatchesSource_ = true;
+            ApplyConfiguredInitialView();
+            check(!fitMode_ && std::fabs(normalViewLockedDisplayScale_ - expectedManualScale) < 0.01f &&
+                std::fabs(actualZoom_ - expectedManualScale) < 0.01f,
+                L"Updated manual zoom scale is preserved when switching images");
+
+            // Cheap-thumbnail fast-feedback followed by real foreground decode restores locked scale.
+            {
+                const bool savedFastNav = navigationState_.fast;
+                const bool savedFastFeedback = currentPresentationIsFastFeedback_;
+                const auto fastThumb = std::make_shared<DecodedImage>(*savedNormalImage);
+                fastThumb->displayProxy = true;
+                fastThumb->firstFrameOnly = true;
+                currentImage_ = fastThumb;
+                currentImageMatchesSource_ = true;
+                currentPresentationIsFastFeedback_ = true;
+                normalViewLockSuspendedByFastBrowse_ = true;
+                navigationState_.fast = false;
+                fitMode_ = true;
+                actualZoom_ = zoomTarget_ = 1.0f;
+                auto fgReal = std::make_unique<AsyncLoadResult>();
+                fgReal->generation = imageLoad_.CurrentGeneration();
+                fgReal->contentRevision = contentMutationRevision_;
+                fgReal->path = a;
+                fgReal->identity = QueryFileIdentity(a, fasticc::FileIdentityQuerySite::Ui);
+                fgReal->result = S_OK;
+                fgReal->image = savedNormalImage;
+                fgReal->foregroundPreview = true;
+                fgReal->ticket = viewerPipeline_.Begin(
+                    fasticc::ViewerPipelineLane::Foreground,
+                    ToLower(std::filesystem::path(a).lexically_normal().wstring()));
+                const bool committed = CommitZoomDetailUpgradeAtomic(std::move(fgReal));
+                const float upgradedScale = (ViewportImageSize().cx * actualZoom_) /
+                    static_cast<float>(CurrentNormalOutputDimensions().first);
+                check(committed && !fitMode_ && !normalViewLockSuspendedByFastBrowse_ &&
+                    std::fabs(upgradedScale - expectedManualScale) < 0.01f,
+                    L"Real foreground decode after cheap thumbnail restores locked display scale");
+                currentPresentationIsFastFeedback_ = savedFastFeedback;
+                navigationState_.fast = savedFastNav;
+            }
+
+            // Thumbnail browser and Compare mode ignore L toggle.
+            normalThumbnailBrowserState_.visible = true;
+            key(hwnd_, 'L');
+            check(normalViewLockActive_, L"Thumbnail browser ignores L zoom lock toggle");
+            normalThumbnailBrowserState_.visible = false;
+            compare();
+            key(hwnd_, 'L');
+            check(normalViewLockActive_, L"Compare mode ignores L zoom lock toggle");
+            normal();
+            normalThumbnailBrowserState_.visible = false;
+            currentImage_ = savedNormalImage;
+            currentImageMatchesSource_ = true;
+
+            check(HandleNormalCommand(kContextToggleViewLock, 0u) && !normalViewLockActive_,
+                L"Context menu command unlocks normal zoom lock");
+            ResetViewForNewImage(false);
+            ApplyConfiguredInitialView();
+            check(fitMode_, L"After unlocking, switching image returns to default Fit");
+
+            // Re-lock and verify bottom-left Lucide lock pill renders and click-to-unlock works even with fileDetailsHidden_.
+            const bool savedFileDetailsHidden = fileDetailsHidden_;
+            fileDetailsHidden_ = true;
+            key(hwnd_, 'L');
+            InvalidateNormalViewLockPillArea();
+            UpdateWindow(hwnd_);
+            const bool pillLaidOut = normalViewLockPillRect_.right > normalViewLockPillRect_.left &&
+                normalViewLockPillRect_.bottom > normalViewLockPillRect_.top;
+            const int pillClickX = static_cast<int>((normalViewLockPillRect_.left + normalViewLockPillRect_.right) * 0.5f);
+            const int pillClickY = static_cast<int>((normalViewLockPillRect_.top + normalViewLockPillRect_.bottom) * 0.5f);
+            check(normalViewLockActive_ && pillLaidOut &&
+                NormalViewLockPillContainsPoint(pillClickX, pillClickY) &&
+                HandleNormalViewLockPillClick(pillClickX, pillClickY) && !normalViewLockActive_,
+                L"Bottom-left lock pill remains visible when fileDetailsHidden_ is true and click unlocks");
+            fileDetailsHidden_ = savedFileDetailsHidden;
+
+            normalViewLockActive_ = false;
+            normalViewLockPillRect_ = D2D1::RectF();
+            normalViewLockPillHovered_ = false;
+            currentImage_ = savedImage;
+            currentImageMatchesSource_ = savedMatches;
+        }
+        {
+            normal();
+            auto expected = QueryFileIdentity(a, fasticc::FileIdentityQuerySite::Ui);
+            check(expected.valid, L"startup preview identity regression has a real source");
+            ++expected.fileSize;
+            auto stalePreview = std::make_shared<DecodedImage>();
+            stalePreview->width = 240u; stalePreview->height = 160u;
+            stalePreview->srgbPixels.assign(240u * 160u * 4u, 255u);
+            stalePreview->displayProxy = true;
+            CommitPredecodedInitialImage(a, stalePreview, &expected);
+            check(currentImage_ != stalePreview,
+                L"startup embedded preview cannot commit after the source version changes");
         }
         // Restore the thumbnail owner before the outer harness checks the real
         // debounce interval; the added mode cases intentionally left that wall.

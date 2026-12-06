@@ -1,6 +1,7 @@
 #include "compare_session_runtime.h"
 #include <array>
 #include <cassert>
+#include <cmath>
 
 int main(){
     fasticc::CompareSessionRuntime s;
@@ -253,5 +254,51 @@ int main(){
 
     s.ClearPaneBusinessState(0u);
     assert(s.PanePath()[0].empty());
+
+    s.ConfigureCandidatePool({L"a.jpg",L"b.jpg",L"c.jpg"});
+    assert(s.SwapCandidates(L"a.jpg",L"C.JPG"));
+    const auto swapped=s.VisibleCandidates();
+    assert(swapped.size()==3u && swapped[0]==L"c.jpg" && swapped[1]==L"b.jpg" && swapped[2]==L"a.jpg");
+    assert(!s.SwapCandidates(L"a.jpg",L"a.jpg"));
+    assert(!s.SwapCandidates(L"a.jpg",L"missing.jpg"));
+
+    {
+        fasticc::CompareSessionRuntime runtime;
+        auto img = std::make_shared<fasticc::DecodedImage>();
+        img->width = 4096u; img->height = 4096u;
+        fasticc::ImageLoadSource srcA;
+        srcA.kind = fasticc::ImageLoadSourceKind::File;
+        srcA.path = L"a.jpg";
+        fasticc::ImageLoadSource srcB;
+        srcB.kind = fasticc::ImageLoadSourceKind::File;
+        srcB.path = L"b.jpg";
+        fasticc::ImageLoadSource srcC;
+        srcC.kind = fasticc::ImageLoadSourceKind::File;
+        srcC.path = L"c.jpg";
+        runtime.SetSyncOperations(true);
+        runtime.CommitLoadedPane(3u, img, srcA, fasticc::FileIdentityRecord{});
+        runtime.CommitLoadedPane(0u, img, srcB, fasticc::FileIdentityRecord{});
+        const std::array<std::size_t, 4> threeVisible{3u, 0u, 1u, 2u};
+        runtime.ApplyZoom(3u, 2.5f, 0.35f, 0.45f, 2.5f, threeVisible, 3u);
+        runtime.CommitLoadedPane(1u, img, srcC, fasticc::FileIdentityRecord{});
+        assert(runtime.SyncPaneViewFromPeer(1u, threeVisible, 3u, 3u));
+        assert(std::fabs(runtime.ZoomFactor()[1u] - 2.5f) < 0.001f);
+        assert(std::fabs(runtime.CenterU()[1u] - 0.35f) < 0.001f);
+        assert(std::fabs(runtime.CenterV()[1u] - 0.45f) < 0.001f);
+
+        runtime.SetSyncOperations(false);
+        assert(runtime.ApplyLayout(fasticc::CompareLayout::SingleFlip,
+            {fasticc::CompareRole::Original, fasticc::CompareRole::Compare1,
+             fasticc::CompareRole::Compare2, fasticc::CompareRole::Compare3}));
+        const std::array<std::size_t, 4> singleVisible{3u, 0u, 1u, 2u};
+        runtime.ApplyZoom(3u, 3.25f, 0.25f, 0.75f, 3.25f, singleVisible, 1u);
+        for (std::size_t slot = 0u; slot < 4u; ++slot) {
+            assert(std::fabs(runtime.ZoomFactor()[slot] - 3.25f) < 0.001f);
+            assert(std::fabs(runtime.CenterU()[slot] - 0.25f) < 0.001f);
+            assert(std::fabs(runtime.CenterV()[slot] - 0.75f) < 0.001f);
+        }
+        assert(runtime.SetSingleFlipFrontRole(fasticc::CompareRole::Compare2));
+        assert(runtime.RoleOrder()[0] == fasticc::CompareRole::Compare2);
+    }
     return 0;
 }

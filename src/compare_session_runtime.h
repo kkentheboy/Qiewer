@@ -27,7 +27,7 @@
 struct ID2D1Bitmap;
 namespace fasticc {
 enum class CompareRole : std::uint8_t { Compare1=0, Compare2=1, Compare3=2, Original=3 };
-enum class CompareLayout { TwoVertical, TwoHorizontal, ThreeColumns, FourGrid };
+enum class CompareLayout { SingleFlip, TwoVertical, TwoHorizontal, ThreeColumns, FourGrid };
 enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation, Exclusion, FormatSwitch, CmykProof };
 enum class CompareQualityIntent : std::uint8_t { ProxyAcceptable, NativePreferred, NativeRequired };
 enum class CompareUpgradeState : std::uint8_t { Idle, Queued, Decoding, Ready, Failed };
@@ -143,7 +143,9 @@ public:
         return std::nullopt;
     }
     const std::vector<std::wstring>& CandidatePool() const noexcept { return candidatePool_; }
-    void ClearCandidatePool() noexcept { candidatePool_.clear(); excludedCandidateKeys_.clear(); }
+    void ClearCandidatePool() noexcept { candidatePool_.clear(); excludedCandidateKeys_.clear(); singleFlipIndex_ = 0u; }
+    std::size_t SingleFlipIndex() const noexcept { return singleFlipIndex_; }
+    void SetSingleFlipIndex(std::size_t index) noexcept { singleFlipIndex_ = index; }
     bool RemoveCandidate(const std::wstring& path) {
         const std::wstring key = CandidateKey(path);
         if (key.empty()) return false;
@@ -161,6 +163,20 @@ public:
         if (key.empty()) return false;
         excludedCandidateKeys_.erase(key);
         return AppendCandidate(path);
+    }
+    bool SwapCandidates(const std::wstring& firstPath, const std::wstring& secondPath) {
+        const std::wstring firstKey = CandidateKey(firstPath);
+        const std::wstring secondKey = CandidateKey(secondPath);
+        if (firstKey.empty() || secondKey.empty() || firstKey == secondKey) return false;
+        auto firstIt = std::find_if(candidatePool_.begin(), candidatePool_.end(), [&](const std::wstring& item) {
+            return CandidateKey(item) == firstKey;
+        });
+        auto secondIt = std::find_if(candidatePool_.begin(), candidatePool_.end(), [&](const std::wstring& item) {
+            return CandidateKey(item) == secondKey;
+        });
+        if (firstIt == candidatePool_.end() || secondIt == candidatePool_.end()) return false;
+        std::iter_swap(firstIt, secondIt);
+        return true;
     }
     std::vector<std::wstring> VisibleCandidates() const {
         std::vector<std::wstring> result;
@@ -195,6 +211,13 @@ public:
     bool SwapRoleOrderSlots(std::size_t first,std::size_t second) noexcept {
         if(first>=roleOrder_.size() || second>=roleOrder_.size() || first==second) return false;
         std::swap(roleOrder_[first],roleOrder_[second]); return true;
+    }
+    bool SetSingleFlipFrontRole(CompareRole role) noexcept {
+        const auto found = std::find(roleOrder_.begin(), roleOrder_.end(), role);
+        if (found == roleOrder_.end()) return false;
+        if (found == roleOrder_.begin()) return true;
+        std::rotate(roleOrder_.begin(), found, found + 1);
+        return true;
     }
     bool Panning() const noexcept { return panning_; }
     void SetPanning(bool value) noexcept { panning_=value; }
@@ -242,17 +265,53 @@ public:
     void SetActualSizePending(std::size_t index,bool value) noexcept { if(index<kPaneCount) actualSizePending_[index]=value; }
     void ResetTransforms() noexcept {
         zoomFactor_.fill(1.0f); centerU_.fill(0.5f); centerV_.fill(0.5f); actualSizePending_.fill(false);
+        singleFlipIndex_ = 0u;
         for(std::size_t index=0u;index<kPaneCount;++index) ClearPendingLoadWheelEvents(index);
+    }
+    void ApplyTransformToAllRoles(float zoom,float u,float v) noexcept {
+        const float clampedZoom = std::clamp(zoom, 0.05f, 64.0f);
+        const float clampedU = std::clamp(u, 0.0f, 1.0f);
+        const float clampedV = std::clamp(v, 0.0f, 1.0f);
+        zoomFactor_.fill(clampedZoom);
+        centerU_.fill(clampedU);
+        centerV_.fill(clampedV);
+    }
+    bool SyncPaneViewFromPeer(std::size_t targetIndex,
+                              const std::array<std::size_t,4>& visibleIndices,
+                              std::size_t visibleCount,
+                              std::size_t preferredPeerIndex) noexcept {
+        if (targetIndex >= kPaneCount) return false;
+        if (!syncOperations_ && layout_ != CompareLayout::SingleFlip) return false;
+        const auto pickPeer = [&](std::size_t candidate) -> bool {
+            if (candidate >= kPaneCount || candidate == targetIndex || !paneImage_[candidate]) return false;
+            zoomFactor_[targetIndex] = zoomFactor_[candidate];
+            centerU_[targetIndex] = centerU_[candidate];
+            centerV_[targetIndex] = centerV_[candidate];
+            return true;
+        };
+        if (pickPeer(preferredPeerIndex)) return true;
+        visibleCount = std::min(visibleCount, visibleIndices.size());
+        for (std::size_t i = 0u; i < visibleCount; ++i) {
+            if (pickPeer(visibleIndices[i])) return true;
+        }
+        for (std::size_t candidate = 0u; candidate < kPaneCount; ++candidate) {
+            if (pickPeer(candidate)) return true;
+        }
+        return false;
     }
     void ApplyPan(std::size_t sourceIndex,float u,float v,
                   const std::array<std::size_t,4>& visibleIndices,std::size_t visibleCount) noexcept {
         if(sourceIndex>=kPaneCount) return;
         centerU_[sourceIndex]=std::clamp(u,0.0f,1.0f); centerV_[sourceIndex]=std::clamp(v,0.0f,1.0f);
+        if(layout_==CompareLayout::SingleFlip){
+            ApplyTransformToAllRoles(zoomFactor_[sourceIndex],centerU_[sourceIndex],centerV_[sourceIndex]);
+            return;
+        }
         if(!syncOperations_) return;
         visibleCount=std::min(visibleCount,visibleIndices.size());
         for(std::size_t i=0;i<visibleCount;++i){
             const std::size_t index=visibleIndices[i];
-            if(index>=kPaneCount || index==sourceIndex || !paneImage_[index]) continue;
+            if(index>=kPaneCount || index==sourceIndex) continue;
             centerU_[index]=centerU_[sourceIndex]; centerV_[index]=centerV_[sourceIndex];
         }
     }
@@ -261,12 +320,17 @@ public:
         if(sourceIndex>=kPaneCount) return;
         zoomFactor_[sourceIndex]=std::clamp(zoom,0.05f,64.0f);
         centerU_[sourceIndex]=std::clamp(u,0.0f,1.0f); centerV_[sourceIndex]=std::clamp(v,0.0f,1.0f);
+        if(layout_==CompareLayout::SingleFlip){
+            ApplyTransformToAllRoles(zoomFactor_[sourceIndex],centerU_[sourceIndex],centerV_[sourceIndex]);
+            return;
+        }
         if(!syncOperations_) return;
         visibleCount=std::min(visibleCount,visibleIndices.size());
         for(std::size_t i=0;i<visibleCount;++i){
             const std::size_t index=visibleIndices[i];
-            if(index>=kPaneCount || index==sourceIndex || !paneImage_[index]) continue;
-            zoomFactor_[index]=std::clamp(zoomFactor_[index]*multiplicativeFactor,0.05f,64.0f);
+            if(index>=kPaneCount || index==sourceIndex) continue;
+            if(paneImage_[index]) zoomFactor_[index]=std::clamp(zoomFactor_[index]*multiplicativeFactor,0.05f,64.0f);
+            else zoomFactor_[index]=zoomFactor_[sourceIndex];
             centerU_[index]=centerU_[sourceIndex]; centerV_[index]=centerV_[sourceIndex];
         }
     }
@@ -565,7 +629,7 @@ public:
         if(index>=kPaneCount) return;
         ClearPendingLoad(index);
         CommitPaneSource(index,std::move(image),source,identity);
-        if(!syncOperations_) ResetPaneView(index);
+        if(!syncOperations_ && layout_!=CompareLayout::SingleFlip) ResetPaneView(index);
     }
     void CommitPaneFilePreview(std::size_t index,std::wstring path,std::shared_ptr<DecodedImage> image,
                                std::uint64_t bytes,bool bytesKnown,std::wstring displayName={}) {
@@ -892,5 +956,6 @@ private:
     bool prefixRuleActive_ = false;
     std::wstring prefixRuleBase_;
     bool pendingPrefixAfterFolderScan_ = false;
+    std::size_t singleFlipIndex_ = 0u;
 };
 } // namespace fasticc

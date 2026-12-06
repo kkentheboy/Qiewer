@@ -179,6 +179,8 @@ bool SimplifyWorkingMesh(
     mesh.indices.assign(dstIndices.begin(), dstIndices.end());
     mesh.triMaterials.assign(mesh.indices.size() / 3u, 0u);
     mesh.vertexLocks.clear();
+    // QEM changes the surface without transporting a piecewise source map.
+    detail::InvalidateSourceCorrespondence(mesh);
     return true;
 }
 
@@ -398,6 +400,8 @@ bool RunModelOptimizePipeline(
             work.uvs.clear();
             work.vertexLocks.clear();
             work.hasValidUvs = false;
+            // Legacy remeshing does not return source-face correspondence.
+            detail::InvalidateSourceCorrespondence(work);
 
             if (buildQuads) {
                 outResult.quadFaces = std::move(remeshOut.quadFaces);

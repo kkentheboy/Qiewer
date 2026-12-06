@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstddef>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <queue>
@@ -59,6 +60,40 @@ inline std::uint64_t PackUndirectedEdge(std::uint32_t a, std::uint32_t b) noexce
 
 inline std::uint64_t PackDirectedEdge(std::uint32_t a, std::uint32_t b) noexcept {
     return (static_cast<std::uint64_t>(a) << 32u) | static_cast<std::uint64_t>(b);
+}
+
+bool HasSourceTracking(const WorkingMesh& mesh) noexcept {
+    return static_cast<bool>(mesh.sourceSnapshot);
+}
+
+SourceCornerRef MakeNonSourceRef(SourceRefState state) noexcept {
+    SourceCornerRef ref{};
+    ref.state = state;
+    return ref;
+}
+
+std::array<SourceCornerRef, 3> MakeNonSourceTriangleRefs(SourceRefState state) noexcept {
+    return {{MakeNonSourceRef(state), MakeNonSourceRef(state), MakeNonSourceRef(state)}};
+}
+
+SourceCornerRef InterpolateSourceRef(
+    const SourceCornerRef& a,
+    const SourceCornerRef& b,
+    double t) noexcept {
+    if (a.state == SourceRefState::Synthetic && b.state == SourceRefState::Synthetic) {
+        return MakeNonSourceRef(SourceRefState::Synthetic);
+    }
+    if (a.state != SourceRefState::Source || b.state != SourceRefState::Source ||
+        a.sourceFaceId != b.sourceFaceId || a.sourceFaceId == UINT32_MAX) {
+        return MakeNonSourceRef(SourceRefState::Unmapped);
+    }
+    SourceCornerRef result{};
+    result.sourceFaceId = a.sourceFaceId;
+    result.state = SourceRefState::Source;
+    for (std::size_t i = 0; i < result.bary.size(); ++i) {
+        result.bary[i] = a.bary[i] * (1.0 - t) + b.bary[i] * t;
+    }
+    return result;
 }
 
 struct SpatialKey final {
@@ -233,6 +268,9 @@ void WeldVerticesMappedPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std:
 // is only a boundary repair: it must not collapse a face, introduce a bad
 // edge or disturb a mesh that is already closed.
 void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint64_t& outWelded) {
+    // Position-only welding cannot prove source-sheet identity. Source-tracked
+    // preprocessing preserves topology instead of joining ambiguous vertices.
+    if (HasSourceTracking(mesh)) return;
     WeldVerticesMappedPass(mesh, eps, keepUvSeams, outWelded, true);
     struct Connectivity final { std::size_t open = 0u, bad = 0u, collapsed = 0u; };
     auto inspect = [](const WorkingMesh& input, std::vector<std::uint8_t>* boundary) {
@@ -277,10 +315,14 @@ void WeldVerticesPass(WorkingMesh& mesh, float eps, bool keepUvSeams, std::uint6
 
 void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, double minDoubleAreaSq, std::uint64_t& outRemoved) {
     const std::size_t triCount = mesh.indices.size() / 3u;
+    const bool sourceTracked = HasSourceTracking(mesh);
+    if (sourceTracked && mesh.sourceCorners.size() != triCount) InvalidateSourceCorrespondence(mesh);
     std::vector<std::uint32_t> newIndices;
     std::vector<std::uint32_t> newMats;
+    std::vector<std::array<SourceCornerRef, 3>> newSourceCorners;
     newIndices.reserve(mesh.indices.size());
     newMats.reserve(triCount);
+    if (sourceTracked) newSourceCorners.reserve(triCount);
 
     std::unordered_set<TriKey, TriKeyHash> seen;
     seen.reserve(triCount);
@@ -319,16 +361,20 @@ void CleanDegenerateAndDuplicateTriangles(WorkingMesh& mesh, double minDoubleAre
         newIndices.push_back(i1);
         newIndices.push_back(i2);
         newMats.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+        if (sourceTracked) newSourceCorners.push_back(mesh.sourceCorners[t]);
     }
 
     mesh.indices = std::move(newIndices);
     mesh.triMaterials = std::move(newMats);
+    if (sourceTracked) mesh.sourceCorners = std::move(newSourceCorners);
     CompactUnusedVertices(mesh);
 }
 
 void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::uint64_t& outRemovedTris) {
     const std::size_t triCount = mesh.indices.size() / 3u;
     if (triCount < 16u) return;
+    const bool sourceTracked = HasSourceTracking(mesh);
+    if (sourceTracked && mesh.sourceCorners.size() != triCount) InvalidateSourceCorrespondence(mesh);
 
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> edgeTris;
     edgeTris.reserve(triCount * 2u);
@@ -394,8 +440,10 @@ void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::u
         std::max_element(compArea.begin(), compArea.end()) - compArea.begin());
     std::vector<std::uint32_t> newIndices;
     std::vector<std::uint32_t> newMats;
+    std::vector<std::array<SourceCornerRef, 3>> newSourceCorners;
     newIndices.reserve(mesh.indices.size());
     newMats.reserve(triCount);
+    if (sourceTracked) newSourceCorners.reserve(triCount);
 
     for (std::size_t t = 0; t < triCount; ++t) {
         const std::int32_t cid = compId[t];
@@ -406,6 +454,7 @@ void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::u
             newIndices.push_back(mesh.indices[t * 3u + 1u]);
             newIndices.push_back(mesh.indices[t * 3u + 2u]);
             newMats.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+            if (sourceTracked) newSourceCorners.push_back(mesh.sourceCorners[t]);
         } else {
             ++outRemovedTris;
         }
@@ -414,6 +463,7 @@ void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::u
     if (outRemovedTris > 0u) {
         mesh.indices = std::move(newIndices);
         mesh.triMaterials = std::move(newMats);
+        if (sourceTracked) mesh.sourceCorners = std::move(newSourceCorners);
         CompactUnusedVertices(mesh);
     }
 }
@@ -421,6 +471,13 @@ void RemoveTinyFloatingIslandsPass(WorkingMesh& mesh, float minAreaRatio, std::u
 void UnifyWindingPass(WorkingMesh& mesh) {
     const std::size_t triCount = mesh.indices.size() / 3u;
     if (triCount == 0u) return;
+    const bool sourceTracked = HasSourceTracking(mesh);
+    if (sourceTracked && mesh.sourceCorners.size() != triCount) InvalidateSourceCorrespondence(mesh);
+    auto swapTriangleWinding = [&](std::uint32_t tri) {
+        std::swap(mesh.indices[static_cast<std::size_t>(tri) * 3u + 1u],
+                  mesh.indices[static_cast<std::size_t>(tri) * 3u + 2u]);
+        if (sourceTracked) std::swap(mesh.sourceCorners[tri][1], mesh.sourceCorners[tri][2]);
+    };
 
     struct EdgeUse final {
         std::uint32_t tri = 0u;
@@ -485,7 +542,7 @@ void UnifyWindingPass(WorkingMesh& mesh) {
                         }
                     }
                     if (sameDir) {
-                        std::swap(mesh.indices[use.tri * 3u + 1u], mesh.indices[use.tri * 3u + 2u]);
+                        swapTriangleWinding(use.tri);
                     }
                     visited[use.tri] = 1u;
                     q.push(use.tri);
@@ -504,7 +561,7 @@ void UnifyWindingPass(WorkingMesh& mesh) {
             }
             if (signedVol6 < -1.0e-9) {
                 for (std::uint32_t t : compTris) {
-                    std::swap(mesh.indices[t * 3u + 1u], mesh.indices[t * 3u + 2u]);
+                    swapTriangleWinding(t);
                 }
             }
         }
@@ -514,6 +571,8 @@ void UnifyWindingPass(WorkingMesh& mesh) {
 void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t maxSides, std::uint64_t& outFilledTris, bool preserveCircularHoles) {
     const std::size_t triCount = mesh.indices.size() / 3u;
     if (triCount == 0u) return;
+    const bool sourceTracked = HasSourceTracking(mesh);
+    if (sourceTracked && mesh.sourceCorners.size() != triCount) InvalidateSourceCorrespondence(mesh);
 
     struct HalfEdgeInfo final {
         std::uint32_t count = 0u;
@@ -610,6 +669,7 @@ void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t max
             mesh.indices.push_back(i1);
             mesh.indices.push_back(i2);
             mesh.triMaterials.push_back(mat);
+            if (sourceTracked) mesh.sourceCorners.push_back(MakeNonSourceTriangleRefs(SourceRefState::Synthetic));
             ++outFilledTris;
             loop.erase(loop.begin() + static_cast<std::ptrdiff_t>(bestIdx));
         }
@@ -618,6 +678,7 @@ void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t max
             mesh.indices.push_back(loop[1]);
             mesh.indices.push_back(loop[2]);
             mesh.triMaterials.push_back(mat);
+            if (sourceTracked) mesh.sourceCorners.push_back(MakeNonSourceTriangleRefs(SourceRefState::Synthetic));
             ++outFilledTris;
         }
     }
@@ -625,6 +686,12 @@ void FillSmallHolesPass(WorkingMesh& mesh, float maxPerimeter, std::uint32_t max
 
 void TaubinSmoothPass(WorkingMesh& mesh, std::uint32_t iterations, bool preserveBorders) {
     if (iterations == 0u || mesh.positions.empty() || mesh.indices.size() < 3u) return;
+    const bool sourceTracked = HasSourceTracking(mesh);
+    std::vector<XMFLOAT3> sourcePositionsBefore;
+    if (sourceTracked) {
+        sourcePositionsBefore = mesh.positions;
+        if (mesh.sourceCorners.size() != mesh.indices.size() / 3u) InvalidateSourceCorrespondence(mesh);
+    }
     const std::size_t vCount = mesh.positions.size();
     const std::size_t triCount = mesh.indices.size() / 3u;
 
@@ -680,6 +747,23 @@ void TaubinSmoothPass(WorkingMesh& mesh, std::uint32_t iterations, bool preserve
     for (std::uint32_t it = 0; it < clampedIters; ++it) {
         step(0.5f);    // shrink pass (lambda)
         step(-0.53f);  // inflate pass (mu) -> volume-preserving Taubin filter
+    }
+    if (sourceTracked) {
+        std::vector<std::uint8_t> moved(vCount, 0u);
+        for (std::size_t i = 0; i < vCount; ++i) {
+            const auto& before = sourcePositionsBefore[i];
+            const auto& after = mesh.positions[i];
+            moved[i] = (before.x != after.x || before.y != after.y || before.z != after.z) ? 1u : 0u;
+        }
+        for (std::size_t tri = 0; tri < mesh.sourceCorners.size(); ++tri) {
+            for (std::size_t corner = 0; corner < 3u; ++corner) {
+                const std::uint32_t vertex = mesh.indices[tri * 3u + corner];
+                if (vertex < moved.size() && moved[vertex] &&
+                    mesh.sourceCorners[tri][corner].state == SourceRefState::Source) {
+                    mesh.sourceCorners[tri][corner] = SourceCornerRef{};
+                }
+            }
+        }
     }
 }
 
@@ -797,7 +881,19 @@ float ComputeBoundingDiagonal(const std::vector<XMFLOAT3>& positions,
     return diag > 1.0e-6f ? diag : 1.0f;
 }
 
-WorkingMesh BuildWorkingMeshFromModel(const ModelData& source) {
+namespace {
+
+std::array<SourceCornerRef, 3> MakeSourceTriangleRefs(std::uint32_t sourceFaceId) {
+    return {{
+        SourceCornerRef{sourceFaceId, {1.0, 0.0, 0.0}, SourceRefState::Source},
+        SourceCornerRef{sourceFaceId, {0.0, 1.0, 0.0}, SourceRefState::Source},
+        SourceCornerRef{sourceFaceId, {0.0, 0.0, 1.0}, SourceRefState::Source},
+    }};
+}
+
+WorkingMesh BuildWorkingMeshImpl(
+    const ModelData& source,
+    bool trackSourceRefs) {
     WorkingMesh mesh{};
     const std::size_t vCount = source.vertices.size();
     mesh.positions.resize(vCount);
@@ -825,14 +921,242 @@ WorkingMesh BuildWorkingMeshFromModel(const ModelData& source) {
                 mesh.indices.push_back(source.indices[i + 1u]);
                 mesh.indices.push_back(source.indices[i + 2u]);
                 mesh.triMaterials.push_back(sm.materialIndex);
+                if (trackSourceRefs) mesh.sourceCorners.push_back(MakeSourceTriangleRefs(static_cast<std::uint32_t>(i / 3u)));
             }
         }
     } else {
         const std::size_t triCount = source.indices.size() / 3u;
         mesh.indices.assign(source.indices.begin(), source.indices.begin() + static_cast<std::ptrdiff_t>(triCount * 3u));
         mesh.triMaterials.assign(triCount, 0u);
+        if (trackSourceRefs) {
+            mesh.sourceCorners.reserve(triCount);
+            for (std::size_t t = 0; t < triCount; ++t) {
+                mesh.sourceCorners.push_back(MakeSourceTriangleRefs(static_cast<std::uint32_t>(t)));
+            }
+        }
     }
     return mesh;
+}
+
+bool ValidateSourceModelForTracking(
+    const ModelData& source,
+    std::vector<std::uint32_t>& outTriMaterials,
+    std::wstring& error) {
+    if (source.vertices.empty() || source.indices.empty()) {
+        error = L"源模型没有可追溯的顶点或三角形。";
+        return false;
+    }
+    if (source.indices.size() % 3u != 0u) {
+        error = L"源索引数量不是完整三角形。";
+        return false;
+    }
+    if (source.vertices.size() > static_cast<std::size_t>(UINT32_MAX) ||
+        source.indices.size() / 3u > static_cast<std::size_t>(UINT32_MAX)) {
+        error = L"源顶点或三角形数量超过溯源 ID 可表达范围。";
+        return false;
+    }
+    for (std::size_t i = 0; i < source.vertices.size(); ++i) {
+        const auto& p = source.vertices[i].position;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            error = L"源顶点包含非有限坐标，无法建立表面溯源。";
+            return false;
+        }
+    }
+    for (const std::uint32_t index : source.indices) {
+        if (index >= source.vertices.size()) {
+            error = L"源索引越过顶点表，无法建立表面溯源。";
+            return false;
+        }
+    }
+
+    const std::size_t triCount = source.indices.size() / 3u;
+    outTriMaterials.assign(triCount, UINT32_MAX);
+    if (source.submeshes.empty()) {
+        std::fill(outTriMaterials.begin(), outTriMaterials.end(), 0u);
+        return true;
+    }
+
+    for (const auto& submesh : source.submeshes) {
+        const std::size_t start = static_cast<std::size_t>(submesh.indexStart);
+        const std::size_t count = static_cast<std::size_t>(submesh.indexCount);
+        if ((start % 3u) != 0u || (count % 3u) != 0u ||
+            start > source.indices.size() || count > source.indices.size() - start) {
+            error = L"源子网格范围未按完整三角形对齐或越界。";
+            return false;
+        }
+        if ((!source.materials.empty() && submesh.materialIndex >= source.materials.size()) ||
+            (source.materials.empty() && submesh.materialIndex != 0u)) {
+            error = L"源子网格引用了不存在的材质。";
+            return false;
+        }
+        const std::size_t firstFace = start / 3u;
+        const std::size_t faceEnd = (start + count) / 3u;
+        for (std::size_t face = firstFace; face < faceEnd; ++face) {
+            if (outTriMaterials[face] != UINT32_MAX) {
+                error = L"源子网格范围重叠，无法确定原始面的材质归属。";
+                return false;
+            }
+            outTriMaterials[face] = submesh.materialIndex;
+        }
+    }
+    if (std::find(outTriMaterials.begin(), outTriMaterials.end(), UINT32_MAX) != outTriMaterials.end()) {
+        error = L"有源三角形未归属到任何子网格材质。";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+WorkingMesh BuildWorkingMeshFromModel(const ModelData& source) {
+    return BuildWorkingMeshImpl(source, false);
+}
+
+bool BuildSourceTrackedWorkingMesh(
+    const ModelData& source,
+    WorkingMesh& outMesh,
+    std::wstring& error) {
+    error.clear();
+    std::vector<std::uint32_t> sourceTriMaterials;
+    if (!ValidateSourceModelForTracking(source, sourceTriMaterials, error)) return false;
+
+    WorkingMesh candidate = BuildWorkingMeshImpl(source, true);
+    if (candidate.indices.size() != source.indices.size() ||
+        candidate.sourceCorners.size() != candidate.indices.size() / 3u ||
+        candidate.triMaterials.size() != candidate.indices.size() / 3u) {
+        error = L"源子网格遍历未完整保留每个源三角形。";
+        return false;
+    }
+
+    auto snapshot = std::make_shared<SourceSurfaceSnapshot>();
+    snapshot->vertices = source.vertices;
+    snapshot->indices = source.indices;
+    snapshot->triMaterials = std::move(sourceTriMaterials);
+    candidate.sourceSnapshot = std::move(snapshot);
+
+    if (!ValidateSourceCorrespondence(candidate, error)) return false;
+    outMesh = std::move(candidate);
+    return true;
+}
+
+bool ValidateSourceCorrespondence(const WorkingMesh& mesh, std::wstring& error) {
+    error.clear();
+    if (!mesh.sourceSnapshot) {
+        error = L"工作网格未启用源表面溯源。";
+        return false;
+    }
+    const auto& source = *mesh.sourceSnapshot;
+    if (mesh.indices.size() % 3u != 0u ||
+        mesh.sourceCorners.size() != mesh.indices.size() / 3u ||
+        mesh.triMaterials.size() != mesh.indices.size() / 3u) {
+        error = L"源表面溯源数量与当前三角形不一致。";
+        return false;
+    }
+    if (source.indices.empty() || source.indices.size() % 3u != 0u ||
+        source.vertices.size() > static_cast<std::size_t>(UINT32_MAX) ||
+        source.indices.size() / 3u > static_cast<std::size_t>(UINT32_MAX) ||
+        source.triMaterials.size() != source.indices.size() / 3u) {
+        error = L"不可变源面表的索引或材质数量无效。";
+        return false;
+    }
+
+    for (const auto& vertex : source.vertices) {
+        const auto& p = vertex.position;
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            error = L"不可变源顶点表包含非有限坐标。";
+            return false;
+        }
+    }
+    for (const std::uint32_t index : source.indices) {
+        if (index >= source.vertices.size()) {
+            error = L"不可变源面表包含越界顶点索引。";
+            return false;
+        }
+    }
+    constexpr double kBaryTolerance = 1.0e-12;
+
+    auto coordinateTolerance = [](float actual, double termMagnitude) {
+        const float up = std::nextafter(actual, std::numeric_limits<float>::infinity());
+        const float down = std::nextafter(actual, -std::numeric_limits<float>::infinity());
+        double ulp = 0.0;
+        if (std::isfinite(up)) ulp = std::max(ulp, std::abs(static_cast<double>(up) - actual));
+        if (std::isfinite(down)) ulp = std::max(ulp, std::abs(static_cast<double>(actual) - down));
+        const double doubleInterpolationError =
+            termMagnitude * std::numeric_limits<double>::epsilon() * 16.0;
+        return ulp * 2.0 + doubleInterpolationError;
+    };
+
+    for (std::size_t tri = 0; tri < mesh.sourceCorners.size(); ++tri) {
+        const auto& refs = mesh.sourceCorners[tri];
+        if (refs[0].state != SourceRefState::Source ||
+            refs[1].state != SourceRefState::Source ||
+            refs[2].state != SourceRefState::Source) {
+            error = L"源表面溯源包含 Synthetic 或 Unmapped 面角。";
+            return false;
+        }
+        const std::uint32_t sourceFaceId = refs[0].sourceFaceId;
+        if (sourceFaceId == UINT32_MAX || sourceFaceId >= source.indices.size() / 3u ||
+            refs[1].sourceFaceId != sourceFaceId || refs[2].sourceFaceId != sourceFaceId) {
+            error = L"预处理三角形的三个面角没有共同的有效原始源面。";
+            return false;
+        }
+        if (mesh.triMaterials[tri] != source.triMaterials[sourceFaceId]) {
+            error = L"当前三角形材质与其原始源面材质不一致。";
+            return false;
+        }
+        const std::size_t sourceBase = static_cast<std::size_t>(sourceFaceId) * 3u;
+        const std::uint32_t sourceVertexIds[3]{
+            source.indices[sourceBase], source.indices[sourceBase + 1u], source.indices[sourceBase + 2u]};
+        for (int corner = 0; corner < 3; ++corner) {
+            const auto& ref = refs[corner];
+            double barySum = 0.0;
+            for (const double weight : ref.bary) {
+                if (!std::isfinite(weight) || weight < -kBaryTolerance || weight > 1.0 + kBaryTolerance) {
+                    error = L"源重心坐标包含非有限值或超出三角形范围。";
+                    return false;
+                }
+                barySum += weight;
+            }
+            if (std::abs(barySum - 1.0) > kBaryTolerance) {
+                error = L"源重心坐标之和不为 1。";
+                return false;
+            }
+            const std::size_t meshCorner = tri * 3u + static_cast<std::size_t>(corner);
+            const std::uint32_t meshVertexId = mesh.indices[meshCorner];
+            if (meshVertexId >= mesh.positions.size()) {
+                error = L"当前网格面角索引越界，无法校验源表面对应。";
+                return false;
+            }
+            const auto& p0 = source.vertices[sourceVertexIds[0]].position;
+            const auto& p1 = source.vertices[sourceVertexIds[1]].position;
+            const auto& p2 = source.vertices[sourceVertexIds[2]].position;
+            const double x = ref.bary[0] * p0.x + ref.bary[1] * p1.x + ref.bary[2] * p2.x;
+            const double y = ref.bary[0] * p0.y + ref.bary[1] * p1.y + ref.bary[2] * p2.y;
+            const double z = ref.bary[0] * p0.z + ref.bary[1] * p1.z + ref.bary[2] * p2.z;
+            const auto& current = mesh.positions[meshVertexId];
+            const double ex = x - current.x, ey = y - current.y, ez = z - current.z;
+            const double tolX = coordinateTolerance(current.x,
+                std::abs(ref.bary[0] * p0.x) + std::abs(ref.bary[1] * p1.x) + std::abs(ref.bary[2] * p2.x));
+            const double tolY = coordinateTolerance(current.y,
+                std::abs(ref.bary[0] * p0.y) + std::abs(ref.bary[1] * p1.y) + std::abs(ref.bary[2] * p2.y));
+            const double tolZ = coordinateTolerance(current.z,
+                std::abs(ref.bary[0] * p0.z) + std::abs(ref.bary[1] * p1.z) + std::abs(ref.bary[2] * p2.z));
+            if (!std::isfinite(current.x) || !std::isfinite(current.y) || !std::isfinite(current.z) ||
+                std::abs(ex) > tolX || std::abs(ey) > tolY || std::abs(ez) > tolZ) {
+                error = L"当前顶点位置与记录的源面重心对应不一致。";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void InvalidateSourceCorrespondence(WorkingMesh& mesh) {
+    if (!mesh.sourceSnapshot && mesh.sourceCorners.empty()) return;
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    const std::array<SourceCornerRef, 3> invalid{{
+        SourceCornerRef{}, SourceCornerRef{}, SourceCornerRef{}}};
+    mesh.sourceCorners.assign(triCount, invalid);
 }
 
 void CleanupWorkingMesh(
@@ -848,7 +1172,13 @@ void CleanupWorkingMesh(
 
     if (options.weldVertices) {
         if (cancelled && cancelled()) return;
-        WeldVerticesPass(mesh, diag * 1.0e-5f, keepUvSeamsSeparated, outStats.weldedVertices);
+        if (HasSourceTracking(mesh)) {
+            // Strict tracking keeps original topology rather than welding
+            // vertices by a position bucket that cannot prove sheet identity.
+            outStats.sourceWeldSkipped = true;
+        } else {
+            WeldVerticesPass(mesh, diag * 1.0e-5f, keepUvSeamsSeparated, outStats.weldedVertices);
+        }
     }
     if (options.cleanDegenerate) {
         if (cancelled && cancelled()) return;
@@ -882,22 +1212,41 @@ bool SliceMeshForSymmetry(
         return false;
     }
 
+    const bool sourceTracked = HasSourceTracking(mesh);
+    if (sourceTracked &&
+        (mesh.indices.size() % 3u != 0u || mesh.normals.size() != mesh.positions.size() ||
+         (!mesh.uvs.empty() && mesh.uvs.size() != mesh.positions.size()) ||
+         std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](std::uint32_t index) {
+             return index >= mesh.positions.size();
+         }))) return false;
     XMFLOAT3 bmin{}, bmax{};
     const float diag = ComputeBoundingDiagonal(mesh.positions, &bmin, &bmax);
-    const XMFLOAT3 center = Mul3(Add3(bmin, bmax), 0.5f);
-    outPlaneCoord = (centerMode == OptimizeSymmetryCenter::BoundsCenter)
-        ? GetAxis(center, axis)
-        : 0.0f;
+    if (sourceTracked) {
+        const double plane = centerMode == OptimizeSymmetryCenter::BoundsCenter
+            ? (static_cast<double>(GetAxis(bmin, axis)) + GetAxis(bmax, axis)) * 0.5
+            : 0.0;
+        outPlaneCoord = static_cast<float>(plane);
+    } else {
+        const XMFLOAT3 center = Mul3(Add3(bmin, bmax), 0.5f);
+        outPlaneCoord = centerMode == OptimizeSymmetryCenter::BoundsCenter
+            ? GetAxis(center, axis)
+            : 0.0f;
+    }
 
-    const float snapEps = diag * 1.0e-4f;
+    const std::size_t triCount = mesh.indices.size() / 3u;
+    if (sourceTracked && mesh.sourceCorners.size() != triCount) InvalidateSourceCorrespondence(mesh);
+    const float snapEps = sourceTracked ? 0.0f : diag * 1.0e-4f;
     std::vector<XMFLOAT3> newPos = mesh.positions;
     std::vector<XMFLOAT3> newNorm = mesh.normals;
     std::vector<XMFLOAT2> newUv = mesh.uvs;
     std::vector<std::uint8_t> newLock(mesh.positions.size(), 0u);
     std::vector<std::uint32_t> newIndices;
     std::vector<std::uint32_t> newMats;
+    std::vector<std::array<SourceCornerRef, 3>> newSourceCorners;
+    std::unordered_map<std::uint64_t, std::uint32_t> trackedCutVertices;
     newIndices.reserve(mesh.indices.size() / 2u + 64u);
     newMats.reserve(mesh.triMaterials.size() / 2u + 64u);
+    if (sourceTracked) newSourceCorners.reserve(triCount * 2u);
 
     auto getOrClipEdge = [&](std::uint32_t ia, std::uint32_t ib, float da, float db) -> std::uint32_t {
         const float denom = da - db;
@@ -919,13 +1268,75 @@ bool SliceMeshForSymmetry(
         return nid;
     };
 
-    const std::size_t triCount = mesh.indices.size() / 3u;
+    auto getOrClipTrackedEdge = [&](std::uint32_t ia, std::uint32_t ib,
+                                    double& tFromA, bool& validT) -> std::uint32_t {
+        const double da = static_cast<double>(GetAxis(newPos[ia], axis)) - outPlaneCoord;
+        const double db = static_cast<double>(GetAxis(newPos[ib], axis)) - outPlaneCoord;
+        if (da == 0.0) { tFromA = 0.0; validT = true; return ia; }
+        if (db == 0.0) { tFromA = 1.0; validT = true; return ib; }
+
+        const std::uint32_t low = std::min(ia, ib);
+        const std::uint32_t high = std::max(ia, ib);
+        const std::uint64_t edgeKey = PackUndirectedEdge(low, high);
+        const double dLow = static_cast<double>(GetAxis(newPos[low], axis)) - outPlaneCoord;
+        const double dHigh = static_cast<double>(GetAxis(newPos[high], axis)) - outPlaneCoord;
+        const double denominator = dLow - dHigh;
+        double tLow = denominator != 0.0 ? dLow / denominator : 0.5;
+        validT = denominator != 0.0 && std::isfinite(tLow);
+        if (!validT) tLow = 0.5;
+        tLow = std::clamp(tLow, 0.0, 1.0);
+        tFromA = ia == low ? tLow : 1.0 - tLow;
+
+        const auto found = trackedCutVertices.find(edgeKey);
+        if (found != trackedCutVertices.end()) return found->second;
+
+        const auto& p0 = newPos[low];
+        const auto& p1 = newPos[high];
+        XMFLOAT3 p{
+            static_cast<float>(static_cast<double>(p0.x) * (1.0 - tLow) + static_cast<double>(p1.x) * tLow),
+            static_cast<float>(static_cast<double>(p0.y) * (1.0 - tLow) + static_cast<double>(p1.y) * tLow),
+            static_cast<float>(static_cast<double>(p0.z) * (1.0 - tLow) + static_cast<double>(p1.z) * tLow),
+        };
+        SetAxis(p, axis, outPlaneCoord);
+        const auto& n0 = newNorm[low];
+        const auto& n1 = newNorm[high];
+        const XMFLOAT3 n{
+            static_cast<float>(static_cast<double>(n0.x) * (1.0 - tLow) + static_cast<double>(n1.x) * tLow),
+            static_cast<float>(static_cast<double>(n0.y) * (1.0 - tLow) + static_cast<double>(n1.y) * tLow),
+            static_cast<float>(static_cast<double>(n0.z) * (1.0 - tLow) + static_cast<double>(n1.z) * tLow),
+        };
+        const std::uint32_t nid = static_cast<std::uint32_t>(newPos.size());
+        newPos.push_back(p);
+        newNorm.push_back(Normalize3(n));
+        if (!newUv.empty()) {
+            const auto& uv0 = newUv[low];
+            const auto& uv1 = newUv[high];
+            newUv.push_back({
+                static_cast<float>(static_cast<double>(uv0.x) * (1.0 - tLow) + static_cast<double>(uv1.x) * tLow),
+                static_cast<float>(static_cast<double>(uv0.y) * (1.0 - tLow) + static_cast<double>(uv1.y) * tLow),
+            });
+        }
+        newLock.push_back(1u);
+        trackedCutVertices.emplace(edgeKey, nid);
+        return nid;
+    };
+
+    auto appendTriangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c,
+                              const std::array<SourceCornerRef, 3>& refs, std::uint32_t mat) {
+        newIndices.insert(newIndices.end(), {a, b, c});
+        newMats.push_back(mat);
+        if (sourceTracked) newSourceCorners.push_back(refs);
+    };
+
     for (std::size_t t = 0; t < triCount; ++t) {
         const std::uint32_t vi[3] = {
             mesh.indices[t * 3u + 0u],
             mesh.indices[t * 3u + 1u],
             mesh.indices[t * 3u + 2u],
         };
+        const std::array<SourceCornerRef, 3> refs = sourceTracked
+            ? mesh.sourceCorners[t]
+            : std::array<SourceCornerRef, 3>{};
         const std::uint32_t mat = t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u;
         float d[3];
         int posCount = 0;
@@ -940,29 +1351,49 @@ bool SliceMeshForSymmetry(
         }
         if (posCount == 0) continue;
         if (posCount == 3) {
-            newIndices.insert(newIndices.end(), {vi[0], vi[1], vi[2]});
-            newMats.push_back(mat);
+            appendTriangle(vi[0], vi[1], vi[2], refs, mat);
             continue;
         }
         if (posCount == 1) {
             int pIdx = (d[0] >= 0.0f) ? 0 : ((d[1] >= 0.0f) ? 1 : 2);
             const int n1 = (pIdx + 1) % 3;
             const int n2 = (pIdx + 2) % 3;
-            const std::uint32_t c1 = getOrClipEdge(vi[pIdx], vi[n1], d[pIdx], d[n1]);
-            const std::uint32_t c2 = getOrClipEdge(vi[pIdx], vi[n2], d[pIdx], d[n2]);
-            newIndices.insert(newIndices.end(), {vi[pIdx], c1, c2});
-            newMats.push_back(mat);
+            std::uint32_t c1 = 0u, c2 = 0u;
+            double t1 = 0.0, t2 = 0.0;
+            bool validT1 = true, validT2 = true;
+            if (sourceTracked) {
+                c1 = getOrClipTrackedEdge(vi[pIdx], vi[n1], t1, validT1);
+                c2 = getOrClipTrackedEdge(vi[pIdx], vi[n2], t2, validT2);
+            } else {
+                c1 = getOrClipEdge(vi[pIdx], vi[n1], d[pIdx], d[n1]);
+                c2 = getOrClipEdge(vi[pIdx], vi[n2], d[pIdx], d[n2]);
+            }
+            auto ref1 = sourceTracked ? InterpolateSourceRef(refs[pIdx], refs[n1], t1) : SourceCornerRef{};
+            auto ref2 = sourceTracked ? InterpolateSourceRef(refs[pIdx], refs[n2], t2) : SourceCornerRef{};
+            if (sourceTracked && !validT1) ref1 = MakeNonSourceRef(SourceRefState::Unmapped);
+            if (sourceTracked && !validT2) ref2 = MakeNonSourceRef(SourceRefState::Unmapped);
+            appendTriangle(vi[pIdx], c1, c2, {refs[pIdx], ref1, ref2}, mat);
         } else {
             // posCount == 2: clip the single negative vertex into 2 triangles
             int negIdx = (d[0] < 0.0f) ? 0 : ((d[1] < 0.0f) ? 1 : 2);
             const int p1 = (negIdx + 1) % 3;
             const int p2 = (negIdx + 2) % 3;
-            const std::uint32_t c1 = getOrClipEdge(vi[p1], vi[negIdx], d[p1], d[negIdx]);
-            const std::uint32_t c2 = getOrClipEdge(vi[p2], vi[negIdx], d[p2], d[negIdx]);
-            newIndices.insert(newIndices.end(), {vi[p1], vi[p2], c2});
-            newMats.push_back(mat);
-            newIndices.insert(newIndices.end(), {vi[p1], c2, c1});
-            newMats.push_back(mat);
+            std::uint32_t c1 = 0u, c2 = 0u;
+            double t1 = 0.0, t2 = 0.0;
+            bool validT1 = true, validT2 = true;
+            if (sourceTracked) {
+                c1 = getOrClipTrackedEdge(vi[p1], vi[negIdx], t1, validT1);
+                c2 = getOrClipTrackedEdge(vi[p2], vi[negIdx], t2, validT2);
+            } else {
+                c1 = getOrClipEdge(vi[p1], vi[negIdx], d[p1], d[negIdx]);
+                c2 = getOrClipEdge(vi[p2], vi[negIdx], d[p2], d[negIdx]);
+            }
+            auto refC1 = sourceTracked ? InterpolateSourceRef(refs[p1], refs[negIdx], t1) : SourceCornerRef{};
+            auto refC2 = sourceTracked ? InterpolateSourceRef(refs[p2], refs[negIdx], t2) : SourceCornerRef{};
+            if (sourceTracked && !validT1) refC1 = MakeNonSourceRef(SourceRefState::Unmapped);
+            if (sourceTracked && !validT2) refC2 = MakeNonSourceRef(SourceRefState::Unmapped);
+            appendTriangle(vi[p1], vi[p2], c2, {refs[p1], refs[p2], refC2}, mat);
+            appendTriangle(vi[p1], c2, c1, {refs[p1], refC2, refC1}, mat);
         }
     }
 
@@ -974,12 +1405,20 @@ bool SliceMeshForSymmetry(
     mesh.vertexLocks = std::move(newLock);
     mesh.indices = std::move(newIndices);
     mesh.triMaterials = std::move(newMats);
+    if (sourceTracked) mesh.sourceCorners = std::move(newSourceCorners);
 
     std::uint64_t dummyWeld = 0u;
     std::uint64_t dummyDeg = 0u;
-    WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
-    const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
-    CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, dummyDeg);
+    if (!sourceTracked) WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
+    if (sourceTracked) {
+        // The tracked path uses only the exact zero-area check here. A remote
+        // unreferenced vertex must not make the size threshold erase a valid
+        // local cut triangle.
+        CleanDegenerateAndDuplicateTriangles(mesh, 0.0, dummyDeg);
+    } else {
+        const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
+        CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, dummyDeg);
+    }
     return !mesh.indices.empty();
 }
 
@@ -989,15 +1428,18 @@ void MirrorAndWeldSymmetryMesh(
     float planeCoord) {
     if (axis == OptimizeSymmetryAxis::None || mesh.positions.empty() || mesh.indices.size() < 3u) return;
 
+    const bool sourceTracked = HasSourceTracking(mesh);
     const float diag = ComputeBoundingDiagonal(mesh.positions);
     const std::size_t origV = mesh.positions.size();
     const std::size_t origTriCount = mesh.indices.size() / 3u;
+    if (sourceTracked && mesh.sourceCorners.size() != origTriCount) InvalidateSourceCorrespondence(mesh);
 
     mesh.positions.reserve(origV * 2u);
     mesh.normals.reserve(origV * 2u);
     if (!mesh.uvs.empty()) mesh.uvs.reserve(origV * 2u);
     mesh.indices.reserve(origTriCount * 6u);
     mesh.triMaterials.reserve(origTriCount * 2u);
+    if (sourceTracked) mesh.sourceCorners.reserve(origTriCount * 2u);
 
     for (std::size_t i = 0; i < origV; ++i) {
         XMFLOAT3 p = mesh.positions[i];
@@ -1021,12 +1463,13 @@ void MirrorAndWeldSymmetryMesh(
         mesh.indices.push_back(i2);
         mesh.indices.push_back(i1);
         mesh.triMaterials.push_back(t < mesh.triMaterials.size() ? mesh.triMaterials[t] : 0u);
+        if (sourceTracked) mesh.sourceCorners.push_back(MakeNonSourceTriangleRefs(SourceRefState::Unmapped));
     }
 
     mesh.vertexLocks.clear();
     std::uint64_t dummyWeld = 0u;
     std::uint64_t dummyDeg = 0u;
-    WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
+    if (!sourceTracked) WeldVerticesPass(mesh, diag * 1.0e-5f, false, dummyWeld);
     const double minDoubleArea = static_cast<double>(diag) * static_cast<double>(diag) * 1.0e-12;
     CleanDegenerateAndDuplicateTriangles(mesh, minDoubleArea * minDoubleArea, dummyDeg);
 }
@@ -1250,6 +1693,11 @@ void BuildQuadDominantTopology(
 
     mesh.indices = std::move(newIndices);
     mesh.triMaterials = std::move(newMats);
+    if (HasSourceTracking(mesh) && !outQuads.empty()) {
+        // Legacy quad pairing can combine source faces without constructing
+        // the patch-local remap required by strict retopology.
+        InvalidateSourceCorrespondence(mesh);
+    }
 }
 
 void ComputeModelBoundsAndTangents(ModelData& model) {

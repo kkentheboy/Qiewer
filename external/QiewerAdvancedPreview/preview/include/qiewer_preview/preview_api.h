@@ -98,7 +98,8 @@ constexpr ModelMaterialPresetParameters ModelMaterialParameters(ModelMaterialPre
     case ModelMaterialPreset::Gold: return {0.78f, 0.47f, 0.16f, 1.0f, 0.24f, 0.0f};
     case ModelMaterialPreset::Silver: return {0.73f, 0.76f, 0.81f, 1.0f, 0.11f, 0.0f};
     case ModelMaterialPreset::Skin: return {0.76f, 0.38f, 0.29f, 0.0f, 0.48f, 0.42f};
-    case ModelMaterialPreset::Clay: return {0.62f, 0.40f, 0.29f, 0.0f, 0.86f, 0.0f};
+    // Red-brown clay with a broad, soft dielectric highlight (scene-linear RGB).
+    case ModelMaterialPreset::Clay: return {0.38f, 0.055f, 0.025f, 0.0f, 0.40f, 0.0f};
     case ModelMaterialPreset::Gray: return {0.52f, 0.54f, 0.57f, 0.0f, 0.78f, 0.0f};
     case ModelMaterialPreset::Original:
     default: return {0.78f, 0.78f, 0.80f, 0.0f, 0.55f, 0.0f};

@@ -1,4 +1,4 @@
-param([switch]$Offline)
+param([switch]$Offline, [switch]$QuadWild)
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
@@ -253,3 +253,6 @@ foreach ($file in $required) {
     if (!(Test-Path -LiteralPath $file)) { throw "Missing dependency after preparation: $file" }
 }
 Write-Host '[OK] Qiewer PreviewCore dependencies are ready.'
+if ($QuadWild) {
+    & (Join-Path $PSScriptRoot 'prepare_quadwild_deps.ps1') -Offline:$Offline
+}

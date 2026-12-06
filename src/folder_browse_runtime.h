@@ -60,20 +60,30 @@ enum ThumbnailTypeFilterMask : std::uint32_t {
     kThumbnailTypeMaskRaw  = 1u << 6,
     kThumbnailTypeMaskHdr  = 1u << 7,
     kThumbnailTypeMaskVec  = 1u << 8,
+    kThumbnailTypeMask3d   = 1u << 9,
+    kThumbnailTypeMaskPdf  = 1u << 10,
 };
 
 struct ThumbnailFilterState {
     std::wstring filenameQuery;
     std::wstring extension;
     std::uint32_t typeMask = 0u;
+    std::vector<std::wstring> excludeKeywords;
+    std::vector<std::wstring> exactExtensions;
     int createdWithinDays = 0;
     int modifiedWithinDays = 0;
+    std::uint64_t createdAfterFileTime = 0u;
+    std::uint64_t createdBeforeFileTime = 0u;
+    std::uint64_t modifiedAfterFileTime = 0u;
+    std::uint64_t modifiedBeforeFileTime = 0u;
     std::uint64_t minimumBytes = 0u;
     std::uint64_t maximumBytes = 0u;
     std::uint32_t minimumWidth = 0u;
     std::uint32_t maximumWidth = 0u;
     std::uint32_t minimumHeight = 0u;
     std::uint32_t maximumHeight = 0u;
+    std::uint32_t minimumLongEdge = 0u;
+    std::uint32_t maximumLongEdge = 0u;
     std::uint64_t minimumPixels = 0u;
     std::uint64_t maximumPixels = 0u;
     ThumbnailOrientationFilter orientation = ThumbnailOrientationFilter::Any;
@@ -81,8 +91,13 @@ struct ThumbnailFilterState {
     bool similarityEnabled = false;
 
     bool Active() const noexcept {
-        return !filenameQuery.empty() || !extension.empty() || typeMask != 0u || createdWithinDays > 0 || modifiedWithinDays > 0 ||
+        return !filenameQuery.empty() || !extension.empty() || typeMask != 0u ||
+            !excludeKeywords.empty() || !exactExtensions.empty() ||
+            createdWithinDays > 0 || modifiedWithinDays > 0 ||
+            createdAfterFileTime != 0u || createdBeforeFileTime != 0u ||
+            modifiedAfterFileTime != 0u || modifiedBeforeFileTime != 0u ||
             minimumBytes || maximumBytes || minimumWidth || maximumWidth || minimumHeight || maximumHeight ||
+            minimumLongEdge || maximumLongEdge ||
             minimumPixels || maximumPixels || orientation != ThumbnailOrientationFilter::Any || aspectClass != 0;
     }
 };
@@ -134,6 +149,7 @@ struct FolderScanRequest {
 };
 
 struct InitialPathResolveRequest {
+    bool coldLaunchFirstFrame = false;
     std::uint64_t generation = 0u;
     UiAsyncTicket ticket;
     std::wstring requestedPath;
@@ -472,8 +488,15 @@ public:
         if (path.empty()) return;
         thumbnailMetadata_[KeyForPath(path)] = metadata;
     }
+    void UpsertThumbnailMetadata(const LogicalPathKey& key, const ThumbnailFileMetadata& metadata) {
+        if (!key.empty()) thumbnailMetadata_[key] = metadata;
+    }
     std::optional<ThumbnailFileMetadata> FindThumbnailMetadata(const std::wstring& path) const {
         const auto found = thumbnailMetadata_.find(KeyForPath(path));
+        return found == thumbnailMetadata_.end() ? std::nullopt : std::optional<ThumbnailFileMetadata>(found->second);
+    }
+    std::optional<ThumbnailFileMetadata> FindThumbnailMetadata(const LogicalPathKey& key) const {
+        const auto found = thumbnailMetadata_.find(key);
         return found == thumbnailMetadata_.end() ? std::nullopt : std::optional<ThumbnailFileMetadata>(found->second);
     }
     void UpdateThumbnailDimensions(const std::wstring& path, std::uint32_t width, std::uint32_t height) {
