@@ -140,6 +140,7 @@ enum class EditorCardId : unsigned char {
     CropModule = 17,
     CanvasTransformModule = 18,
     TransformModeTabs = 19,
+    AnnotationObjectTools = 20,
 };
 
 enum class CropTransformSubMode : unsigned char {

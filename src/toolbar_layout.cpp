@@ -386,10 +386,12 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
         return result;
     }();
     static const std::vector<InspectorCardDefinition> annotation = {
-        {EditorCardId::AnnotationTool, L"标注工具", false, {
-            ActionRow(Shape::FourColumns, {Action::AnnotationRect, Action::AnnotationLasso,
-                Action::AnnotationBrush, Action::AnnotationMove})}},
-        {EditorCardId::RedactionStyle, L"遮盖样式与颜色", false, {
+        {EditorCardId::AnnotationTool, L"绘制工具", false, {
+            ActionRow(Shape::ThreeColumns, {Action::AnnotationBrush, Action::AnnotationRect,
+                Action::AnnotationLasso})}},
+        {EditorCardId::AnnotationObjectTools, L"对象操作", false, {
+            ActionRow(Shape::Full, {Action::AnnotationMove})}},
+        {EditorCardId::RedactionStyle, L"遮盖效果", false, {
             ActionRow(Shape::Full, {Action::AnnotationFill})}},
         {EditorCardId::BrushSize, L"画笔大小", true, {
             ActionRow(Shape::Full, {Action::AnnotationBrushSize})}}};
@@ -637,7 +639,7 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
         input.tool, input.cropTransformMode, input.cropTransformResizeNeedsFitChoice,
         input.cropTransformResizeContain);
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
-        (!input.annotationBrushActive || input.annotationMoveMode) ? 2u : cards.size();
+        (!input.annotationBrushActive || input.annotationMoveMode) ? cards.size() - 1u : cards.size();
     const auto& trailingRows = InspectorTrailingRows(input.tool);
     layout.contentHeightDip = InspectorContentHeightDip(cards, cardCount, trailingRows, input, innerWidthDip);
 

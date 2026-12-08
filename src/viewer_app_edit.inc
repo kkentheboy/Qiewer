@@ -561,7 +561,19 @@
         return false;
     }
 
-    HWND EditorControlForInspectorAction(fasticc::EditorInspectorActionId action) const noexcept {
+    void UpdateAnnotationToolTooltip(HWND control, const wchar_t* text) {
+        if (!control || !tooltipWindow_ || !text || !*text) return;
+        AddToolbarTooltip(control, text);
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = GetParent(control);
+        tool.uId = reinterpret_cast<UINT_PTR>(control);
+        tool.lpszText = const_cast<LPWSTR>(text);
+        SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
+
+    HWND EditorControlForInspectorAction(fasticc::EditorInspectorActionId action) {
         using fasticc::EditorInspectorActionId;
         switch (action) {
             case EditorInspectorActionId::AutoToggle: return editorAutoToggleButton_;
@@ -588,13 +600,34 @@
             case EditorInspectorActionId::MaskBackgroundTransparent: return chromaBackgroundTransparentButton_;
             case EditorInspectorActionId::MaskBackgroundColor: return chromaBackgroundColorButton_;
             case EditorInspectorActionId::MaskReset: return editorMaskResetButton_;
-            case EditorInspectorActionId::AnnotationRect: return redactRectButton_;
-            case EditorInspectorActionId::AnnotationLasso: return redactLassoButton_;
-            case EditorInspectorActionId::AnnotationBrush: return redactBrushButton_;
-            case EditorInspectorActionId::AnnotationMove: return editorAnnotationMoveButton_;
-            case EditorInspectorActionId::AnnotationFill: return redactFillButton_;
+            case EditorInspectorActionId::AnnotationRect:
+                SetControlTextIfChanged(redactRectButton_,
+                    redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
+                UpdateAnnotationToolTooltip(redactRectButton_, L"矩形：拖动框选区域并应用当前遮盖效果");
+                return redactRectButton_;
+            case EditorInspectorActionId::AnnotationLasso:
+                SetControlTextIfChanged(redactLassoButton_,
+                    redactTool_ == fasticc::RedactToolKind::Lasso ? L"套索 ✓" : L"套索");
+                UpdateAnnotationToolTooltip(redactLassoButton_, L"套索（自由选区）：沿目标轮廓拖动，松开后闭合选区");
+                return redactLassoButton_;
+            case EditorInspectorActionId::AnnotationBrush:
+                SetControlTextIfChanged(redactBrushButton_,
+                    redactTool_ == fasticc::RedactToolKind::Brush ? L"手绘 ✓" : L"手绘");
+                UpdateAnnotationToolTooltip(redactBrushButton_, L"手绘：按住并拖动，用当前遮盖效果自由涂抹");
+                return redactBrushButton_;
+            case EditorInspectorActionId::AnnotationMove:
+                SetControlTextIfChanged(editorAnnotationMoveButton_,
+                    editorAnnotationMoveMode_ ? L"移动对象 ✓" : L"移动对象");
+                UpdateAnnotationToolTooltip(editorAnnotationMoveButton_, L"移动对象：点击已有批注并拖动；不会新建标注");
+                return editorAnnotationMoveButton_;
+            case EditorInspectorActionId::AnnotationFill:
+                UpdateAnnotationToolTooltip(redactFillButton_, L"遮盖效果：选择马赛克、模糊或纯色遮挡");
+                return redactFillButton_;
             case EditorInspectorActionId::AnnotationBrushSize: return redactBrushSizeButton_;
-            case EditorInspectorActionId::AnnotationDeleteLast: return editorAnnotationDeleteLastButton_;
+            case EditorInspectorActionId::AnnotationDeleteLast:
+                UpdateAnnotationToolTooltip(editorAnnotationDeleteLastButton_,
+                    L"删除对象：删除当前选中的批注；未选中时删除最近添加的对象");
+                return editorAnnotationDeleteLastButton_;
             case EditorInspectorActionId::TransformCurrentInfo: return nullptr;
             case EditorInspectorActionId::TransformUnit: return transformUnitButton_;
             case EditorInspectorActionId::TransformDpi: return transformDpiEdit_;

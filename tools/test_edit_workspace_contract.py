@@ -152,7 +152,13 @@ for token in ('AnnotationObject', 'MapRenderedPointToOriginal',
               'RefreshEditSessionPreview();'):
     assert token in annotation_apply, token
 assert 'AppendRecipeOperation' not in annotation_apply
-assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
+assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
+assert 'L"移动对象 ✓" : L"移动对象"' in VIEWER_APP_IMPL
+assert 'L"手绘 ✓" : L"手绘"' in VIEWER_APP_IMPL
+assert 'L"矩形 ✓" : L"矩形"' in VIEWER_APP_IMPL
+assert 'L"套索 ✓" : L"套索"' in VIEWER_APP_IMPL
+assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
+assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the

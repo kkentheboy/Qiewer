@@ -482,19 +482,52 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.annotationBrushActive = true;
     input.annotationMoveMode = false;
     const auto annotationBrush = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationBrush.cards.size() == 3u);
+    CHECK(annotationBrush.cards.size() == 4u);
     CHECK(annotationBrush.cards[0].id == fasticc::EditorCardId::AnnotationTool);
-    CHECK(annotationBrush.cards[1].id == fasticc::EditorCardId::RedactionStyle);
-    CHECK(annotationBrush.cards[2].id == fasticc::EditorCardId::BrushSize);
+    CHECK(annotationBrush.cards[1].id == fasticc::EditorCardId::AnnotationObjectTools);
+    CHECK(annotationBrush.cards[2].id == fasticc::EditorCardId::RedactionStyle);
+    CHECK(annotationBrush.cards[3].id == fasticc::EditorCardId::BrushSize);
+    CHECK(std::wstring(annotationBrush.cards[0].title) == L"绘制工具");
+    CHECK(std::wstring(annotationBrush.cards[1].title) == L"对象操作");
+    CHECK(std::wstring(annotationBrush.cards[2].title) == L"遮盖效果");
     CHECK(!annotationBrush.cards[0].canReset && !annotationBrush.cards[1].canReset);
+    const auto* annotationBrushTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrush);
+    const auto* annotationRectTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationRect);
+    const auto* annotationLassoTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationLasso);
+    const auto* annotationMoveTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationMove);
+    const auto* annotationDeleteTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationDeleteLast);
+    const auto* annotationFillTool = FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationFill);
+    CHECK(annotationBrushTool != nullptr && annotationBrushTool->visible &&
+        annotationBrushTool->cardId == fasticc::EditorCardId::AnnotationTool);
+    CHECK(annotationRectTool != nullptr && annotationRectTool->visible &&
+        annotationRectTool->cardId == fasticc::EditorCardId::AnnotationTool);
+    CHECK(annotationLassoTool != nullptr && annotationLassoTool->visible &&
+        annotationLassoTool->cardId == fasticc::EditorCardId::AnnotationTool);
+    CHECK(annotationMoveTool != nullptr && annotationMoveTool->visible &&
+        annotationMoveTool->cardId == fasticc::EditorCardId::AnnotationObjectTools);
+    CHECK(annotationDeleteTool != nullptr && annotationDeleteTool->visible &&
+        annotationDeleteTool->cardId == fasticc::EditorCardId::None);
+    CHECK(annotationFillTool != nullptr && annotationFillTool->visible &&
+        annotationFillTool->cardId == fasticc::EditorCardId::RedactionStyle);
+    CHECK(annotationBrushTool && annotationRectTool && annotationLassoTool &&
+        NearlyEqual(annotationBrushTool->bounds.top, annotationRectTool->bounds.top) &&
+        NearlyEqual(annotationBrushTool->bounds.top, annotationLassoTool->bounds.top) &&
+        annotationBrushTool->bounds.right < annotationRectTool->bounds.left &&
+        annotationRectTool->bounds.right < annotationLassoTool->bounds.left);
+    CHECK(annotationMoveTool && annotationMoveTool->bounds.left == annotationMove.cards[1].bounds.left &&
+        annotationMoveTool->bounds.right == annotationMove.cards[1].bounds.right);
     CHECK(FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
     input.annotationMoveMode = true;
     const auto annotationMove = fasticc::BuildEditorInspectorLayout(input);
-    CHECK(annotationMove.cards.size() == 2u);
+    CHECK(annotationMove.cards.size() == 3u);
+    CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::AnnotationObjectTools) != nullptr);
     CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
+    CHECK(FindInspectorAction(annotationMove, fasticc::EditorInspectorActionId::AnnotationMove) != nullptr);
     input.annotationBrushActive = false;
     input.annotationMoveMode = false;
-    CHECK(fasticc::BuildEditorInspectorLayout(input).cards.size() == 2u);
+    const auto annotationNoBrush = fasticc::BuildEditorInspectorLayout(input);
+    CHECK(annotationNoBrush.cards.size() == 3u);
+    CHECK(FindInspectorCard(annotationNoBrush, fasticc::EditorCardId::BrushSize) == nullptr);
 }
 
 void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
