@@ -3163,6 +3163,18 @@
 
         check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
             L"Annotation overlap hit testing selects the newest topmost object");
+
+        // Re-selecting the active drawing tool while object mode is enabled must
+        // leave move mode and clear stale selection, even though the tool kind
+        // itself does not change.
+        editorAnnotationMoveMode_ = true;
+        editorAnnotationSelectedId_ = annotationLassoId;
+        const auto sameDrawingTool = redactTool_;
+        SetRedactTool(sameDrawingTool);
+        check(!editorAnnotationMoveMode_ && editorAnnotationSelectedId_ == 0u &&
+            redactTool_ == sameDrawingTool,
+            L"Annotation re-selecting the current drawing tool exits move mode and clears selection");
+
         editorAnnotationMoveMode_ = true;
         UpdateAnnotationToolButtonCaptions();
         const D2D1_POINT_2F lassoCenterScreen = RedactPointToScreen({0.50f, 0.50f});
