@@ -94,7 +94,13 @@
 // PR01_MOVED: SetRedactTool
     void SetRedactTool(fasticc::RedactToolKind tool) {
         if (!IsRedactMode()) return;
-        if (redactTool_ == tool) {
+        const bool leavingMoveMode = editorAnnotationMoveMode_;
+        if (leavingMoveMode) {
+            CancelEditorAnnotationMove();
+            editorAnnotationMoveMode_ = false;
+            editorAnnotationSelectedId_ = 0u;
+        }
+        if (redactTool_ == tool && !leavingMoveMode) {
             UpdateAnnotationToolButtonCaptions();
             return;
         }
