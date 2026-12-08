@@ -173,6 +173,14 @@ assert 'TTM_GETTOOLINFOW' in annotation_tooltip_update
 assert 'TTM_UPDATETIPTEXTW' in annotation_tooltip_update
 assert 'AddToolbarTooltip(control, text);' in annotation_tooltip_update
 assert 'TTM_ADDTOOLW' not in annotation_tooltip_update
+annotation_set_tool_body = VIEWER_APP_IMPL[
+    annotation_set_tool:VIEWER_APP_IMPL.index('// PR01_MOVED: EnsureRedactBrushPreviewPoint', annotation_set_tool)]
+assert 'const bool leavingMoveMode = editorAnnotationMoveMode_;' in annotation_set_tool_body
+assert 'CancelEditorAnnotationMove();' in annotation_set_tool_body
+assert 'editorAnnotationMoveMode_ = false;' in annotation_set_tool_body
+assert 'editorAnnotationSelectedId_ = 0u;' in annotation_set_tool_body
+assert 'if (redactTool_ == tool && !leavingMoveMode)' in annotation_set_tool_body
+assert annotation_set_tool_body.index('CancelEditorAnnotationMove();') < annotation_set_tool_body.index('redactTool_ = tool;')
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the
