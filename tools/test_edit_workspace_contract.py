@@ -159,6 +159,8 @@ assert 'L"矩形 ✓" : L"矩形"' in VIEWER_APP_IMPL
 assert 'L"套索 ✓" : L"套索"' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
+assert 'void UpdateAnnotationToolButtonCaptions()' in VIEWER_APP_IMPL
+assert 'UpdateAnnotationToolButtonCaptions();' in VIEWER_APP_IMPL
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the

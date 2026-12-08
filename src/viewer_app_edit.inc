@@ -9,6 +9,7 @@
         if (redactBrushSizeButton_) SetControlTextIfChanged(redactBrushSizeButton_, L"");
         if (redactFillButton_) InvalidateRect(redactFillButton_, nullptr, FALSE);
         if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_, nullptr, FALSE);
+        UpdateAnnotationToolButtonCaptions();
     }
 
 // PR01_MOVED: ShowRedactFillMenu
@@ -80,9 +81,21 @@
     }
 
 // PR01_MOVED: SetRedactTool
+    void UpdateAnnotationToolButtonCaptions() {
+        SetControlTextIfChanged(redactRectButton_,
+            redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
+        SetControlTextIfChanged(redactLassoButton_,
+            redactTool_ == fasticc::RedactToolKind::Lasso ? L"套索 ✓" : L"套索");
+        SetControlTextIfChanged(redactBrushButton_,
+            redactTool_ == fasticc::RedactToolKind::Brush ? L"手绘 ✓" : L"手绘");
+        SetControlTextIfChanged(editorAnnotationMoveButton_,
+            editorAnnotationMoveMode_ ? L"移动对象 ✓" : L"移动对象");
+    }
+
     void SetRedactTool(fasticc::RedactToolKind tool) {
         if (!IsRedactMode() || redactTool_ == tool) return;
         redactTool_ = tool;
+        UpdateAnnotationToolButtonCaptions();
         EndRedactBrushSizeScrub();
         if (tool == fasticc::RedactToolKind::Brush) EnsureRedactBrushPreviewPoint();
         for (HWND control : {redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_}) {
