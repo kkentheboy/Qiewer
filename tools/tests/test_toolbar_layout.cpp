@@ -514,8 +514,9 @@ void TestEditorInspectorGeometryAndStableIds() {
         NearlyEqual(annotationBrushTool->bounds.top, annotationLassoTool->bounds.top) &&
         annotationBrushTool->bounds.right < annotationRectTool->bounds.left &&
         annotationRectTool->bounds.right < annotationLassoTool->bounds.left);
-    CHECK(annotationMoveTool && annotationMoveTool->bounds.left == annotationMove.cards[1].bounds.left &&
-        annotationMoveTool->bounds.right == annotationMove.cards[1].bounds.right);
+    CHECK(annotationMoveTool &&
+        NearlyEqual(annotationMoveTool->bounds.left, annotationBrush.cards[1].bounds.left) &&
+        NearlyEqual(annotationMoveTool->bounds.right, annotationBrush.cards[1].bounds.right));
     CHECK(FindInspectorAction(annotationBrush, fasticc::EditorInspectorActionId::AnnotationBrushSize) != nullptr);
     input.annotationMoveMode = true;
     const auto annotationMove = fasticc::BuildEditorInspectorLayout(input);
