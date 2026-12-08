@@ -80,7 +80,6 @@
             t * static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum)));
     }
 
-// PR01_MOVED: SetRedactTool
     void UpdateAnnotationToolButtonCaptions() {
         SetControlTextIfChanged(redactRectButton_,
             redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
@@ -92,8 +91,13 @@
             editorAnnotationMoveMode_ ? L"移动对象 ✓" : L"移动对象");
     }
 
+// PR01_MOVED: SetRedactTool
     void SetRedactTool(fasticc::RedactToolKind tool) {
-        if (!IsRedactMode() || redactTool_ == tool) return;
+        if (!IsRedactMode()) return;
+        if (redactTool_ == tool) {
+            UpdateAnnotationToolButtonCaptions();
+            return;
+        }
         redactTool_ = tool;
         UpdateAnnotationToolButtonCaptions();
         EndRedactBrushSizeScrub();
@@ -163,7 +167,7 @@
         AddToolbarTooltip(redactRectButton_, L"选框：拖出矩形批注区域");
         AddToolbarTooltip(redactLassoButton_, L"套索：拖动圈出任意批注区域");
         AddToolbarTooltip(redactBrushButton_, L"画笔：拖动涂抹批注区域");
-        AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；虚影圆固定显示在画面中心");
+        AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；光标位置显示直径预览，拖动滑块时预览固定在画面中心");
         UpdateRedactControlText();
     }
 
@@ -576,14 +580,20 @@
 
     void UpdateAnnotationToolTooltip(HWND control, const wchar_t* text) {
         if (!control || !tooltipWindow_ || !text || !*text) return;
-        AddToolbarTooltip(control, text);
+        UpdateAnnotationToolButtonCaptions();
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);
         tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
         tool.hwnd = GetParent(control);
         tool.uId = reinterpret_cast<UINT_PTR>(control);
-        tool.lpszText = const_cast<LPWSTR>(text);
-        SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+        if (SendMessageW(tooltipWindow_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&tool))) {
+            if (tool.lpszText && tool.lpszText != LPSTR_TEXTCALLBACKW &&
+                std::wcscmp(tool.lpszText, text) == 0) return;
+            tool.lpszText = const_cast<LPWSTR>(text);
+            SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+            return;
+        }
+        AddToolbarTooltip(control, text);
     }
 
     HWND EditorControlForInspectorAction(fasticc::EditorInspectorActionId action) {
