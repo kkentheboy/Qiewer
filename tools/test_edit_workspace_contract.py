@@ -161,6 +161,18 @@ assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
 assert 'void UpdateAnnotationToolButtonCaptions()' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolButtonCaptions();' in VIEWER_APP_IMPL
+annotation_marker = VIEWER_APP_IMPL.index('// PR01_MOVED: SetRedactTool')
+annotation_caption_helper = VIEWER_APP_IMPL.index('void UpdateAnnotationToolButtonCaptions()')
+annotation_set_tool = VIEWER_APP_IMPL.index('void SetRedactTool(')
+assert annotation_caption_helper < annotation_marker < annotation_set_tool
+annotation_tooltip_update = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8-sig')
+annotation_tooltip_update = annotation_tooltip_update[
+    annotation_tooltip_update.index('void UpdateAnnotationToolTooltip('):
+    annotation_tooltip_update.index('HWND EditorControlForInspectorAction(')]
+assert 'TTM_GETTOOLINFOW' in annotation_tooltip_update
+assert 'TTM_UPDATETIPTEXTW' in annotation_tooltip_update
+assert 'AddToolbarTooltip(control, text);' in annotation_tooltip_update
+assert 'TTM_ADDTOOLW' not in annotation_tooltip_update
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the
