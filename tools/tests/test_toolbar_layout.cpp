@@ -595,6 +595,54 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
         CHECK(action.bounds.right <= narrow.content.right + 0.001f);
         CHECK(action.bounds.right >= action.bounds.left);
     }
+
+    // Annotation has its own drawing/object-operation card composition.
+    // Exercise it at 100/125/150/200% and compact 300/360/640-DIP widths.
+    for (const float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+        for (const float widthDip : {300.0f, 360.0f, 640.0f}) {
+            fasticc::EditorShellLayoutInput annotationShellInput;
+            annotationShellInput.client = {0.0f, 0.0f, widthDip * scale, 700.0f * scale};
+            annotationShellInput.uiScale = scale;
+            annotationShellInput.inspectorVisible = true;
+            annotationShellInput.historyVisible = true;
+            fasticc::EditorInspectorLayoutInput annotationInput;
+            annotationInput.shell = fasticc::BuildEditorShellLayout(annotationShellInput);
+            annotationInput.uiScale = scale;
+            annotationInput.tool = fasticc::EditTool::Annotation;
+            annotationInput.annotationBrushActive = true;
+            annotationInput.annotationMoveMode = false;
+            const auto annotationDraw = fasticc::BuildEditorInspectorLayout(annotationInput);
+            CHECK(annotationDraw.cards.size() == 4u);
+            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::AnnotationTool) != nullptr);
+            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::AnnotationObjectTools) != nullptr);
+            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::RedactionStyle) != nullptr);
+            CHECK(FindInspectorCard(annotationDraw, fasticc::EditorCardId::BrushSize) != nullptr);
+            const auto* brush = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationBrush);
+            const auto* rect = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationRect);
+            const auto* lasso = FindInspectorAction(annotationDraw, fasticc::EditorInspectorActionId::AnnotationLasso);
+            CHECK(brush && rect && lasso && brush->bounds.right < rect->bounds.left &&
+                rect->bounds.right < lasso->bounds.left);
+            for (const auto& action : annotationDraw.actions) {
+                if (!action.visible) continue;
+                CHECK(action.bounds.left >= annotationDraw.viewport.left - 0.001f);
+                CHECK(action.bounds.right <= annotationDraw.viewport.right + 0.001f);
+                CHECK(action.bounds.bottom <= annotationDraw.viewport.bottom + 0.001f);
+            }
+
+            annotationInput.annotationMoveMode = true;
+            annotationInput.annotationBrushActive = false;
+            const auto annotationMove = fasticc::BuildEditorInspectorLayout(annotationInput);
+            CHECK(annotationMove.cards.size() == 3u);
+            CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
+            CHECK(FindInspectorAction(annotationMove, fasticc::EditorInspectorActionId::AnnotationMove) != nullptr);
+            for (const auto& action : annotationMove.actions) {
+                if (!action.visible) continue;
+                CHECK(action.bounds.left >= annotationMove.viewport.left - 0.001f);
+                CHECK(action.bounds.right <= annotationMove.viewport.right + 0.001f);
+                CHECK(action.bounds.bottom <= annotationMove.viewport.bottom + 0.001f);
+            }
+        }
+    }
 }
 
 
