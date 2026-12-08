@@ -3122,6 +3122,146 @@
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationBeforeNode && !dirty_,
             L"Full Annotation brush Undo restores the exact pre-gesture state");
 
+        // Annotation object operations must remain in AnnotationState and use
+        // the same DocumentSession checkpoints as the production handlers.
+        const auto annotationInteractionBaseline = CurrentEditSessionState();
+        const auto annotationInteractionBaselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const auto annotationToolBefore = redactTool_;
+        const auto annotationEffectBefore = redactEffect_;
+        const bool annotationMoveModeBefore = editorAnnotationMoveMode_;
+        const auto addAnnotationFixture = [this](
+            fasticc::RedactToolKind tool, std::initializer_list<fasticc::RedactPoint> points) {
+            SetRedactTool(tool);
+            redactGesturePoints_.assign(points.begin(), points.end());
+            ApplyCurrentRedactGesture();
+            redactGesturePoints_.clear();
+        };
+        addAnnotationFixture(fasticc::RedactToolKind::Brush, {{0.10f, 0.12f}, {0.20f, 0.22f}});
+        const std::uint64_t annotationBrushId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        addAnnotationFixture(fasticc::RedactToolKind::Rectangle, {{0.72f, 0.72f}, {0.32f, 0.32f}});
+        const std::uint64_t annotationRectangleId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        const auto& reverseRectangle = CurrentEditSessionState().annotation.objects.back();
+        check(reverseRectangle.tool == fasticc::RedactToolKind::Rectangle &&
+            reverseRectangle.points.size() >= 2u &&
+            reverseRectangle.points.front().u > reverseRectangle.points.back().u &&
+            reverseRectangle.points.front().v > reverseRectangle.points.back().v,
+            L"Annotation rectangle preserves reverse-drag geometry");
+        addAnnotationFixture(fasticc::RedactToolKind::Lasso,
+            {{0.35f, 0.35f}, {0.65f, 0.35f}, {0.65f, 0.65f}, {0.35f, 0.65f}});
+        const std::uint64_t annotationLassoId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        check(annotationBrushId != 0u && annotationRectangleId != 0u &&
+            annotationLassoId != 0u && annotationBrushId != annotationRectangleId &&
+            annotationRectangleId != annotationLassoId &&
+            CurrentEditSessionState().annotation.objects.size() ==
+                annotationInteractionBaseline.annotation.objects.size() + 3u &&
+            CurrentEditSessionState().annotation.objects.back().tool == fasticc::RedactToolKind::Lasso &&
+            CurrentEditSessionState().annotation.objects.back().points.size() >= 3u,
+            L"Annotation brush, rectangle, and lasso create independent consecutive objects");
+
+        check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
+            L"Annotation overlap hit testing selects the newest topmost object");
+        editorAnnotationMoveMode_ = true;
+        UpdateAnnotationToolButtonCaptions();
+        const D2D1_POINT_2F lassoCenterScreen = RedactPointToScreen({0.50f, 0.50f});
+        const POINT lassoCenter{static_cast<LONG>(std::lround(lassoCenterScreen.x)),
+            static_cast<LONG>(std::lround(lassoCenterScreen.y))};
+        const auto* lassoBeforeMove = EditorAnnotationById(annotationLassoId);
+        const fasticc::RedactPoint lassoPointBeforeMove =
+            lassoBeforeMove && !lassoBeforeMove->points.empty()
+                ? lassoBeforeMove->points.front() : fasticc::RedactPoint{};
+        BeginEditorAnnotationMove(lassoCenter.x, lassoCenter.y);
+        const bool annotationSelected = editorAnnotationSelectedId_ == annotationLassoId &&
+            editorAnnotationMoveActive_;
+        ConfirmEditorAnnotationMove();
+        const auto moveHistoryNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        BeginEditorAnnotationMove(lassoCenter.x, lassoCenter.y);
+        UpdateEditorAnnotationMove(lassoCenter.x + Ui(16), lassoCenter.y + Ui(12));
+        ConfirmEditorAnnotationMove();
+        const auto* lassoAfterMove = EditorAnnotationById(annotationLassoId);
+        const bool annotationMoved = lassoAfterMove && !lassoAfterMove->points.empty() &&
+            (std::fabs(lassoAfterMove->points.front().u - lassoPointBeforeMove.u) > 0.0001f ||
+             std::fabs(lassoAfterMove->points.front().v - lassoPointBeforeMove.v) > 0.0001f);
+        check(annotationSelected && annotationMoved &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != moveHistoryNode,
+            L"Annotation object selection and move checkpoint through DocumentSession");
+        UndoEditSessionState();
+        const auto* lassoAfterMoveUndo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterMoveUndo && !lassoAfterMoveUndo->points.empty() &&
+            std::fabs(lassoAfterMoveUndo->points.front().u - lassoPointBeforeMove.u) < 0.0001f &&
+            std::fabs(lassoAfterMoveUndo->points.front().v - lassoPointBeforeMove.v) < 0.0001f,
+            L"Annotation move Undo restores original object coordinates");
+        RedoEditSessionState();
+        const auto* lassoAfterMoveRedo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterMoveRedo && !lassoAfterMoveRedo->points.empty() &&
+            (std::fabs(lassoAfterMoveRedo->points.front().u - lassoPointBeforeMove.u) > 0.0001f ||
+             std::fabs(lassoAfterMoveRedo->points.front().v - lassoPointBeforeMove.v) > 0.0001f),
+            L"Annotation move Redo reapplies object coordinates");
+
+        const auto effectHistoryNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
+        const auto* lassoAfterEffect = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffect && lassoAfterEffect->effect == fasticc::RedactEffectKind::Blur &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != effectHistoryNode,
+            L"Annotation effect change updates the selected object and Session history");
+        UndoEditSessionState();
+        const auto* lassoAfterEffectUndo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffectUndo && lassoAfterEffectUndo->effect != fasticc::RedactEffectKind::Blur,
+            L"Annotation effect Undo restores the previous object effect");
+        RedoEditSessionState();
+        const auto* lassoAfterEffectRedo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffectRedo && lassoAfterEffectRedo->effect == fasticc::RedactEffectKind::Blur,
+            L"Annotation effect Redo reapplies the selected object effect");
+
+        const std::size_t selectedDeleteCount = CurrentEditSessionState().annotation.objects.size();
+        SendMessageW(hwnd_, WM_COMMAND,
+            MAKEWPARAM(kEditorAnnotationDeleteLast, BN_CLICKED),
+            reinterpret_cast<LPARAM>(editorAnnotationDeleteLastButton_));
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == selectedDeleteCount &&
+            editorAnnotationSelectedId_ == 0u,
+            L"Annotation delete removes the selected object and clears selection");
+        UndoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() == selectedDeleteCount,
+            L"Annotation selected-object delete Undo restores the object");
+        RedoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == selectedDeleteCount,
+            L"Annotation selected-object delete Redo removes the object");
+
+        const std::size_t lastDeleteCount = CurrentEditSessionState().annotation.objects.size();
+        const std::uint64_t lastDeleteId = CurrentEditSessionState().annotation.objects.back().id;
+        SendMessageW(hwnd_, WM_COMMAND,
+            MAKEWPARAM(kEditorAnnotationDeleteLast, BN_CLICKED),
+            reinterpret_cast<LPARAM>(editorAnnotationDeleteLastButton_));
+        check(lastDeleteId != 0u &&
+            CurrentEditSessionState().annotation.objects.size() + 1u == lastDeleteCount &&
+            (CurrentEditSessionState().annotation.objects.empty() ||
+             CurrentEditSessionState().annotation.objects.back().id != lastDeleteId),
+            L"Annotation delete without selection removes the latest object");
+        UndoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() == lastDeleteCount,
+            L"Annotation delete-last Undo restores the latest object");
+        RedoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == lastDeleteCount,
+            L"Annotation delete-last Redo removes the latest object");
+
+        while (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != annotationInteractionBaselineNode &&
+            editWorkspaceRuntime_.Session().CanUndo()) {
+            UndoEditSessionState();
+        }
+        check(HistoryEquivalent(annotationInteractionBaseline, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationInteractionBaselineNode,
+            L"Annotation interaction tests restore the exact Session baseline");
+        editorAnnotationSelectedId_ = 0u;
+        editorAnnotationMoveMode_ = annotationMoveModeBefore;
+        redactTool_ = annotationToolBefore;
+        redactEffect_ = annotationEffectBefore;
+        redactGesturePoints_.clear();
+        UpdateAnnotationToolButtonCaptions();
+        UpdateToolbarState();
+        InvalidateImageViewport();
+
         const bool restorePlanReady = EnsureEditorAutoOptimizePlan();
         check(restorePlanReady && CurrentEditSessionState().autoOptimize.planValid &&
             CurrentEditSessionState().autoOptimize.plan.restoreEngineActive,
