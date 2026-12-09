@@ -1062,7 +1062,10 @@
             case EditorInspectorActionId::TransformExpandBgColor: return transformExpandBgColorButton_;
             case EditorInspectorActionId::TransformOutputHint: return nullptr;
             case EditorInspectorActionId::TransformReset: return transformResetButton_;
-            case EditorInspectorActionId::TransformApply: return transformApplyButton_;
+            case EditorInspectorActionId::TransformApply:
+                SetControlTextIfChanged(transformApplyButton_, L"确认");
+                UpdateAnnotationToolTooltip(transformApplyButton_, L"确认当前缩放变换或扩展画布（Enter）");
+                return transformApplyButton_;
             case EditorInspectorActionId::TransformTabCrop: return transformTabCropButton_;
             case EditorInspectorActionId::TransformTabFixedSize:
                 SetControlTextIfChanged(transformTabFixedSizeButton_, L"缩放变换");
