@@ -72,6 +72,63 @@ bool LassoHit(const std::vector<Point>& points, Point p, float w, float h, float
     return inside;
 }
 
+// A swept eraser must not miss an object between coalesced pointer samples.
+// Work in original-image pixel units, like the existing brush hit test.
+template<class Point>
+float SegmentDistanceSquared(Point a, Point b, Point c, Point d,
+                             float width, float height) noexcept {
+    const auto side = [](Point p, Point q, Point r) {
+        return (static_cast<double>(q.u) - p.u) * (static_cast<double>(r.v) - p.v) -
+            (static_cast<double>(q.v) - p.v) * (static_cast<double>(r.u) - p.u);
+    };
+    const auto opposite = [](double x, double y) {
+        return (x < 0 && y > 0) || (x > 0 && y < 0);
+    };
+    if (opposite(side(a, b, c), side(a, b, d)) &&
+        opposite(side(c, d, a), side(c, d, b))) return 0.0f;
+    // Also handles collinear overlap, endpoint contact and zero-length segments.
+    return std::min({DistanceSquared(a, c, d, width, height),
+        DistanceSquared(b, c, d, width, height),
+        DistanceSquared(c, a, b, width, height),
+        DistanceSquared(d, a, b, width, height)});
+}
+
+template<class Point>
+bool SweptPolylineHit(const std::vector<Point>& path, const std::vector<Point>& object,
+                     float width, float height, float radius, bool closed = false) noexcept {
+    if (path.empty() || object.empty() || width <= 0 || height <= 0 || radius < 0) return false;
+    const Bounds a = PointBounds(path), b = PointBounds(object);
+    if ((a.right - b.left) * width < -radius || (b.right - a.left) * width < -radius ||
+        (a.bottom - b.top) * height < -radius || (b.bottom - a.top) * height < -radius) return false;
+    const float radius2 = radius * radius;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const Point p = path[i == 0 ? 0 : i - 1], q = path[i];
+        for (std::size_t j = 0; j < object.size(); ++j) {
+            const Point r = object[j == 0 ? (closed ? object.size() - 1 : 0) : j - 1], s = object[j];
+            if (SegmentDistanceSquared(p, q, r, s, width, height) <= radius2) return true;
+        }
+    }
+    return false;
+}
+
+template<class Point>
+bool SweptPolygonHit(const std::vector<Point>& path, const std::vector<Point>& polygon,
+                    float width, float height, float radius) noexcept {
+    if (polygon.size() < 3 || path.empty() || width <= 0 || height <= 0 || radius < 0) return false;
+    for (const Point p : path)
+        if (LassoHit(polygon, p, width, height, radius)) return true;
+    return SweptPolylineHit(path, polygon, width, height, radius, true);
+}
+
+template<class Point>
+bool SweptRectangleHit(const std::vector<Point>& path, const std::vector<Point>& rectangle,
+                      float width, float height, float radius) {
+    if (rectangle.size() < 2) return false;
+    const Point a = rectangle[0], b = rectangle[1];
+    const std::vector<Point> corners{{a.u, a.v}, {b.u, a.v}, {b.u, b.v}, {a.u, b.v}};
+    return SweptPolygonHit(path, corners, width, height, radius);
+}
+
 template<class Point>
 void Translate(const std::vector<Point>& start, std::vector<Point>& out, float du, float dv) {
     if (start.empty()) { out.clear(); return; }
