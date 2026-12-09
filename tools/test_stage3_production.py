@@ -433,10 +433,17 @@ def main() -> int:
                     ctypes.byref(result)
                 ):
                     raise AssertionError("stage3 production caller suite timed out")
-                if not pdf_caller or result.value != invalid_result:
+                # Both production handlers use -1 exclusively for an inactive
+                # controlled test/session. A responsive window may exist before
+                # the first raster presentation is ready. Retry only that
+                # sentinel; never retry or hide a nonzero regression result.
+                if result.value != invalid_result:
                     break
+                if process.poll() is not None:
+                    raise AssertionError(f"Viewer exited before caller suite: {process.returncode}")
                 if time.monotonic() >= deadline:
-                    raise AssertionError("PDF session did not become active for caller suite")
+                    kind = "PDF" if pdf_caller else "raster"
+                    raise AssertionError(f"{kind} session did not become active for caller suite (result=-1)")
                 time.sleep(0.25)
             if shutdown_mode:
                 if result.value:
@@ -482,7 +489,7 @@ def main() -> int:
             complete = next((line for line in text.splitlines()
                              if f"[{tag}]" in line and " COMPLETE checks=" in line), None)
             if complete is None:
-                raise AssertionError(f"{tag} completion log missing")
+                raise AssertionError(f"{tag} completion log missing (handler result={result.value}, process exit={process.poll()})")
             failure_tags = (("[PDF_CALLER_TEST]",) if pdf_caller else
                             ("[STAGE3_TEST]", "[EDIT_SESSION_TEST]",
                              "[CACHE_BUDGET_TEST]", "[PDF_CALLER_TEST]"))
