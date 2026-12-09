@@ -621,8 +621,7 @@
                 input.transformOriginalDimensions = {dimensions.first, dimensions.second};
                 input.transformOriginalDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u
                     ? editSourceDpi_ : 72u;
-                input.transformOutputDpi = editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize
-                    ? EffectiveEditDpi() : input.transformOriginalDpi;
+                input.transformOutputDpi = EffectiveEditDpi();
                 auto projected = CurrentEditSessionState().crop;
                 // Project the already-owned controls/overlay into a value copy.
                 // No Session write, checkpoint, or alternate preview owner.
