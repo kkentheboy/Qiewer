@@ -11,7 +11,7 @@ int main() {
     {
         using namespace fasticc::annotation_geometry;
         using P = fasticc::RedactPoint;
-        const auto near = [](float a, float b) { return std::fabs(a-b) < 0.0001f; };
+        const auto annotationNearlyEqual = [](float a, float b) { return std::fabs(a-b) < 0.0001f; };
         const std::vector<P> line{{0.1f,0.1f},{0.9f,0.9f}};
         assert(BrushHit(line, P{0.5f,0.5f}, 800, 400, 5));
         assert(!BrushHit(line, P{0.2f,0.8f}, 800, 400, 5));
@@ -36,15 +36,15 @@ int main() {
         std::vector<P> out;
         Translate(line, out, 1.0f, -1.0f);
         const auto moved = PointBounds(out);
-        assert(near(moved.Width(), 0.8f) && near(moved.Height(), 0.8f));
-        assert(near(moved.right, 1.0f) && near(moved.top, 0.0f));
+        assert(annotationNearlyEqual(moved.Width(), 0.8f) && annotationNearlyEqual(moved.Height(), 0.8f));
+        assert(annotationNearlyEqual(moved.right, 1.0f) && annotationNearlyEqual(moved.top, 0.0f));
         Translate(concave, out, -1.0f, 1.0f);
         for (std::size_t i = 1; i < out.size(); ++i) {
-            assert(near(out[i].u-out[0].u, concave[i].u-concave[0].u));
-            assert(near(out[i].v-out[0].v, concave[i].v-concave[0].v));
+            assert(annotationNearlyEqual(out[i].u-out[0].u, concave[i].u-concave[0].u));
+            assert(annotationNearlyEqual(out[i].v-out[0].v, concave[i].v-concave[0].v));
         }
         Translate(concave, out, 0, 0);
-        assert(near(out[0].u, concave[0].u) && near(out[0].v, concave[0].v));
+        assert(annotationNearlyEqual(out[0].u, concave[0].u) && annotationNearlyEqual(out[0].v, concave[0].v));
         const auto b = PointBounds(rectangle);
         const unsigned handles[]{Left|Top, Top, Right|Top, Right, Right|Bottom, Bottom, Left|Bottom, Left};
         for (const unsigned handle : handles) {
@@ -53,17 +53,17 @@ int main() {
             const auto resized = ResizeBounds(b, handle, du, dv);
             Resize(rectangle, out, b, resized);
             const auto actual = PointBounds(out);
-            assert(near(actual.left,resized.left) && near(actual.right,resized.right));
-            assert(near(actual.top,resized.top) && near(actual.bottom,resized.bottom));
-            assert((handle & (Left|Right)) ? actual.Width() > b.Width() : near(actual.Width(),b.Width()));
-            assert((handle & (Top|Bottom)) ? actual.Height() > b.Height() : near(actual.Height(),b.Height()));
-            assert(near((handle & Left) ? actual.right : actual.left, (handle & Left) ? b.right : b.left));
-            assert(near((handle & Top) ? actual.bottom : actual.top, (handle & Top) ? b.bottom : b.top));
+            assert(annotationNearlyEqual(actual.left,resized.left) && annotationNearlyEqual(actual.right,resized.right));
+            assert(annotationNearlyEqual(actual.top,resized.top) && annotationNearlyEqual(actual.bottom,resized.bottom));
+            assert((handle & (Left|Right)) ? actual.Width() > b.Width() : annotationNearlyEqual(actual.Width(),b.Width()));
+            assert((handle & (Top|Bottom)) ? actual.Height() > b.Height() : annotationNearlyEqual(actual.Height(),b.Height()));
+            assert(annotationNearlyEqual((handle & Left) ? actual.right : actual.left, (handle & Left) ? b.right : b.left));
+            assert(annotationNearlyEqual((handle & Top) ? actual.bottom : actual.top, (handle & Top) ? b.bottom : b.top));
         }
         const auto minimum = ResizeBounds(b, Left|Top, 2.0f, 2.0f);
         assert(minimum.Width() > 0 && minimum.Height() > 0);
         const auto clamped = ResizeBounds(b, Right|Bottom, 2.0f, 2.0f);
-        assert(near(clamped.right,1.0f) && near(clamped.bottom,1.0f));
+        assert(annotationNearlyEqual(clamped.right,1.0f) && annotationNearlyEqual(clamped.bottom,1.0f));
         const auto dotBounds = ExpandBounds(PointBounds(dot), 0.01f, 0.02f);
         const auto resizedDot = ResizeBounds(dotBounds, Right|Bottom, 0.05f, 0.05f);
         Resize(dot, out, dotBounds, resizedDot);
