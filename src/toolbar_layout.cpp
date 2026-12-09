@@ -321,9 +321,12 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             EditorCardId::TransformModeTabs, L"功能模式", false, {
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformTabCrop, Action::TransformTabFixedSize, Action::TransformTabExpand})}};
+        const InspectorCardDefinition imageParametersCard{
+            EditorCardId::TransformImageParameters, L"图像参数", false, {
+                ActionRow(Shape::Full, {Action::TransformImageOriginal}),
+                ActionRow(Shape::Full, {Action::TransformImageOutput})}};
         const InspectorCardDefinition unitDpiCard{
             EditorCardId::TransformUnitDpi, L"单位与分辨率", false, {
-                ActionRow(Shape::Full, {Action::TransformCurrentInfo}),
                 LabeledActionRow(Shape::UnitDpi, {Action::TransformUnit, Action::TransformDpi}, {nullptr, L"DPI"})}};
         const InspectorCardDefinition cropCard{
             EditorCardId::CropModule, L"裁剪", true, {
@@ -334,42 +337,43 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     {Action::CropFlipHorizontal, Action::CropFlipVertical}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::CropReset, Action::CropCancel, Action::CropConfirm})}};
-        result[2] = {modeTabsCard, cropCard, unitDpiCard};
+        result[2] = {modeTabsCard, imageParametersCard, cropCard, unitDpiCard};
         result[3] = {
             modeTabsCard,
+            imageParametersCard,
             unitDpiCard,
-            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+            {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
                 ActionRow(Shape::CropDimensions,
                     {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
-                ActionRow(Shape::Full, {Action::TransformOutputHint}),
                 ActionRow(Shape::Full, {Action::TransformReset})}}};
         result[4] = {
             modeTabsCard,
+            imageParametersCard,
             unitDpiCard,
-            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+            {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
                 ActionRow(Shape::CropDimensions,
                     {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
-                ActionRow(Shape::Full, {Action::TransformOutputHint}),
                 ActionRow(Shape::Full, {Action::TransformReset})}}};
         result[5] = {
             modeTabsCard,
+            imageParametersCard,
             unitDpiCard,
-            {EditorCardId::CanvasTransformModule, L"指定尺寸", true, {
+            {EditorCardId::CanvasTransformModule, L"缩放变换", true, {
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
                 ActionRow(Shape::CropDimensions,
                     {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
-                ActionRow(Shape::Full, {Action::TransformOutputHint}),
                 ActionRow(Shape::Full, {Action::TransformReset})}}};
         result[6] = {
             modeTabsCard,
+            imageParametersCard,
             unitDpiCard,
-            {EditorCardId::CanvasTransformModule, L"扩展边距", true, {
+            {EditorCardId::CanvasTransformModule, L"扩展画布", true, {
                 LabeledActionRow(Shape::CanvasMarginCross, {Action::TransformExpandTop}, {L"上"}),
                 LabeledActionRow(Shape::CanvasMarginCross,
                     {Action::TransformExpandLeft, Action::TransformExpandRight}, {L"左", L"右"}),
@@ -378,7 +382,6 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     {Action::TransformExpandWidth, Action::TransformExpandHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
-                ActionRow(Shape::Full, {Action::TransformOutputHint}),
                 ActionRow(Shape::Full, {Action::TransformReset})}}};
         auto& mask = result[7];
         mask = {
@@ -885,6 +888,22 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
         if (rowIndex + 1u < trailingRows.size()) cardTop += rowGap;
     }
 
+    // Only the shared image-parameter card owns these two read-only rows.
+    const auto dimensionText = [](const RecipeDimensions& dimensions, std::uint32_t dpi) {
+        if (dimensions.width == 0u || dimensions.height == 0u) return std::wstring(L"—");
+        return std::to_wstring(dimensions.width) + L" × " +
+            std::to_wstring(dimensions.height) + L" px · " + std::to_wstring(dpi) + L" DPI";
+    };
+    for (auto& action : layout.actions) {
+        if (action.id == EditorInspectorActionId::TransformImageOriginal) {
+            action.readOnlyLabel = L"原图";
+            action.readOnlyValue = dimensionText(input.transformOriginalDimensions, input.transformOriginalDpi);
+        } else if (action.id == EditorInspectorActionId::TransformImageOutput) {
+            action.readOnlyLabel = L"修改后";
+            action.readOnlyValue = dimensionText(input.transformOutputDimensions, input.transformOutputDpi);
+            action.emphasizeValue = true;
+        }
+    }
     return layout;
 }
 

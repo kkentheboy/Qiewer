@@ -4,6 +4,7 @@
 
 #include <wrl/client.h>
 #include <cwchar>
+#include <algorithm>
 
 namespace fasticc {
 
@@ -80,6 +81,56 @@ void DrawEditorInspectorCards(
             hintFormat.SetParagraphAlignment(prevParagraph);
         }
     }
+    // Text-only rows share the existing Inspector card paint and clip. Use
+    // the standard text format, with a bold run for the modified value.
+    Microsoft::WRL::ComPtr<IDWriteFactory> factory;
+    const auto valueBrush = brush(D2D1::ColorF(51.0f / 255.0f, 65.0f / 255.0f, 85.0f / 255.0f));
+    const auto previousAlignment = textFormat.GetTextAlignment();
+    const auto previousParagraph = textFormat.GetParagraphAlignment();
+    textFormat.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    textFormat.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    for (const auto& action : layout.actions) {
+        if (!action.visible || action.readOnlyLabel.empty() || !valueBrush) continue;
+        auto labelRect = rect(action.bounds);
+        auto valueRect = labelRect;
+        // Reserve the same three-character label column on both rows.
+        const float available = std::max(0.0f, labelRect.right - labelRect.left);
+        const float labelWidth = std::min(available * 0.32f, textFormat.GetFontSize() * 3.7f);
+        labelRect.right = labelRect.left + labelWidth;
+        valueRect.left = labelRect.right;
+        target.DrawTextW(action.readOnlyLabel.c_str(), static_cast<UINT32>(action.readOnlyLabel.size()),
+            &textFormat, labelRect, valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        const float width = valueRect.right - valueRect.left;
+        const float height = valueRect.bottom - valueRect.top;
+        if (width <= 0.0f || height <= 0.0f) continue;
+        if (!factory) {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                reinterpret_cast<IUnknown**>(factory.GetAddressOf()));
+        }
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> textLayout;
+        const UINT32 length = static_cast<UINT32>(action.readOnlyValue.size());
+        if (factory && SUCCEEDED(factory->CreateTextLayout(action.readOnlyValue.c_str(), length,
+                &textFormat, width, height, &textLayout)) && textLayout) {
+            textLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if (action.emphasizeValue) textLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, {0u, length});
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(textLayout->GetMetrics(&metrics)) && metrics.widthIncludingTrailingWhitespace > width) {
+                // Allow compact numerical values in the narrowest supported
+                // side panel, without using the smaller hint font.
+                const float fontSize = textFormat.GetFontSize();
+                const float fittedSize = std::max(fontSize * 0.85f,
+                    fontSize * width / metrics.widthIncludingTrailingWhitespace);
+                textLayout->SetFontSize(fittedSize, {0u, length});
+            }
+            target.DrawTextLayout(D2D1::Point2F(valueRect.left, valueRect.top),
+                textLayout.Get(), valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            target.DrawTextW(action.readOnlyValue.c_str(), length, &textFormat, valueRect,
+                valueBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+    textFormat.SetTextAlignment(previousAlignment);
+    textFormat.SetParagraphAlignment(previousParagraph);
     target.PopAxisAlignedClip();
 }
 

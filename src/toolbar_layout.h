@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace fasticc {
@@ -141,6 +142,7 @@ enum class EditorCardId : unsigned char {
     CanvasTransformModule = 18,
     TransformModeTabs = 19,
     AnnotationObjectTools = 20,
+    TransformImageParameters = 21,
 };
 
 enum class CropTransformSubMode : unsigned char {
@@ -211,6 +213,8 @@ enum class EditorInspectorActionId : unsigned char {
     MaskConnectivityValue = 58,
     AnnotationEraser = 59,
     AnnotationEraserSizeValue = 60,
+    TransformImageOriginal = 61,
+    TransformImageOutput = 62,
 };
 
 struct EditorInspectorLayoutInput {
@@ -227,6 +231,11 @@ struct EditorInspectorLayoutInput {
     CropTransformSubMode cropTransformMode = CropTransformSubMode::Crop;
     bool cropTransformResizeNeedsFitChoice = false;
     bool cropTransformResizeContain = true;
+    // Immutable projection supplied by the ViewerApp, never a document owner.
+    RecipeDimensions transformOriginalDimensions{};
+    RecipeDimensions transformOutputDimensions{};
+    std::uint32_t transformOriginalDpi = 72u;
+    std::uint32_t transformOutputDpi = 72u;
     float contentMarginDip = 14.0f;
     float rowHeightDip = 34.0f;
 };
@@ -265,6 +274,10 @@ struct EditorInspectorActionLayout {
     EditorInspectorActionId id = EditorInspectorActionId::None;
     ToolbarRectF bounds{};
     bool visible = false;
+    // Optional read-only text, painted in the same slot geometry as controls.
+    std::wstring readOnlyLabel{};
+    std::wstring readOnlyValue{};
+    bool emphasizeValue = false;
 };
 
 struct EditorInspectorFieldLabelLayout {

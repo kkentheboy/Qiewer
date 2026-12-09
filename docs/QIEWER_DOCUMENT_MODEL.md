@@ -365,8 +365,14 @@ sizes beyond `CanScaleImageToDimensions` before proxy reduction; expansion
 uses widened addition and does not saturate a rejected logical dimension.
 A previous full-resolution transform's output dimensions, rather than its
 original source provenance, determine full-resolution replay eligibility.
-The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `指定尺寸`,
-`扩展边距`); unit selection (`px` / `cm` / `mm`) is presentation-only UI state
+The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
+`扩展画布`). All three Full Editor variants share a read-only image-parameter card
+with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
+projection from the original logical dimensions and the existing crop overlay or
+transform controls through `ResolveCropOutputDimensions`. The Inspector layout owns
+only row geometry and immutable strings; the generic Inspector painter renders the
+modified value with a bold text run. Legacy current/output hint slots are absent
+from the layout, so they cannot duplicate the parameter card. Unit selection (`px` / `cm` / `mm`) is presentation-only UI state
 converted via effective DPI, and opaque sources default padding backgrounds to white
 while alpha-capable sources default to transparent. `FixedSize` defaults to ratio-locked,
 hides the fit-mode and fill-background controls whenever target dimensions naturally fill

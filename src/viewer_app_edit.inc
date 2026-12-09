@@ -614,6 +614,50 @@
         input.cropTransformResizeNeedsFitChoice = CurrentTransformResizeNeedsFitChoice();
         input.cropTransformResizeContain =
             editorTransformResizeFitMode_ == fasticc::CanvasResizeFitMode::Contain;
+        if (editActiveTool_ == fasticc::EditTool::CropTransform && editWorkspaceRuntime_.Active()) {
+            const auto source = editWorkspaceRuntime_.OriginalPreview();
+            if (source) {
+                const auto dimensions = SourceDimensionsForImage(*source);
+                input.transformOriginalDimensions = {dimensions.first, dimensions.second};
+                input.transformOriginalDpi = editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u
+                    ? editSourceDpi_ : 72u;
+                input.transformOutputDpi = EffectiveEditDpi();
+                auto projected = CurrentEditSessionState().crop;
+                // Project the already-owned controls/overlay into a value copy.
+                // No Session write, checkpoint, or alternate preview owner.
+                if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
+                    const auto base = EditTransformBaseDimensions();
+                    const auto w = editorTransformResizeWidthPx_ ? editorTransformResizeWidthPx_ : base.first;
+                    const auto h = editorTransformResizeHeightPx_ ? editorTransformResizeHeightPx_ : base.second;
+                    projected.resizeEnabled = w != base.first || h != base.second;
+                    projected.resizeWidthPx = projected.resizeEnabled ? w : 0u;
+                    projected.resizeHeightPx = projected.resizeEnabled ? h : 0u;
+                } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
+                    projected.expandLeftPx = editorTransformExpandLeftPx_;
+                    projected.expandTopPx = editorTransformExpandTopPx_;
+                    projected.expandRightPx = editorTransformExpandRightPx_;
+                    projected.expandBottomPx = editorTransformExpandBottomPx_;
+                    projected.expandEnabled = projected.expandLeftPx || projected.expandTopPx ||
+                        projected.expandRightPx || projected.expandBottomPx;
+                } else if (CropOverlayInteractive() && cropHasSelection_ && currentImage_ &&
+                    currentImage_->width && currentImage_->height) {
+                    const auto selected = NormalizeRect(cropRectImage_);
+                    const float width = static_cast<float>(currentImage_->width);
+                    const float height = static_cast<float>(currentImage_->height);
+                    projected.enabled = true;
+                    projected.left = std::clamp(selected.left / width, 0.0f, 1.0f);
+                    projected.top = std::clamp(selected.top / height, 0.0f, 1.0f);
+                    projected.right = std::clamp(selected.right / width, 0.0f, 1.0f);
+                    projected.bottom = std::clamp(selected.bottom / height, 0.0f, 1.0f);
+                    projected.scale = 1.0;
+                    projected.rotationDegrees = cropRotationDegrees_;
+                    ApplyFlipToNormalizedCrop(projected.left, projected.top, projected.right, projected.bottom,
+                        projected.rotationDegrees, projected.flipHorizontal, projected.flipVertical);
+                }
+                input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
+                    dimensions.first, dimensions.second, projected);
+            }
+        }
         for (std::size_t i = 1; i < editorParameterWidgets_.size(); ++i)
             input.expandedParameters[i] = editorParameterWidgets_[i].expanded;
         return fasticc::BuildEditorInspectorLayout(input);
@@ -1014,8 +1058,12 @@
             case EditorInspectorActionId::TransformReset: return transformResetButton_;
             case EditorInspectorActionId::TransformApply: return transformApplyButton_;
             case EditorInspectorActionId::TransformTabCrop: return transformTabCropButton_;
-            case EditorInspectorActionId::TransformTabFixedSize: return transformTabFixedSizeButton_;
-            case EditorInspectorActionId::TransformTabExpand: return transformTabExpandButton_;
+            case EditorInspectorActionId::TransformTabFixedSize:
+                SetControlTextIfChanged(transformTabFixedSizeButton_, L"缩放变换");
+                return transformTabFixedSizeButton_;
+            case EditorInspectorActionId::TransformTabExpand:
+                SetControlTextIfChanged(transformTabExpandButton_, L"扩展画布");
+                return transformTabExpandButton_;
             case EditorInspectorActionId::TransformFitContain: return transformFitContainButton_;
             case EditorInspectorActionId::TransformFitCover: return transformFitCoverButton_;
             default: return nullptr;
