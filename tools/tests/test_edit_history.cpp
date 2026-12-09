@@ -1474,5 +1474,51 @@ int main(){
         }
     }
 
+    // Production annotation renderer: a 1px brush click must not expand
+    // with the original dimensions. Separate strokes must leave the gap clear.
+    for (const std::uint32_t shortEdge : {180u, 512u}) {
+        auto source = MakeUniformFixture(shortEdge * 2u, shortEdge, 96u);
+        EditSessionState annotationState{};
+        const auto point = [&](std::uint32_t x, std::uint32_t y) {
+            return RedactPoint{static_cast<float>(x) / (source.width - 1u),
+                static_cast<float>(y) / (source.height - 1u)};
+        };
+        AnnotationObject brush{};
+        brush.tool = RedactToolKind::Brush;
+        brush.effect = RedactEffectKind::SolidBlack;
+        brush.brushRadius = 0.5f / static_cast<float>(shortEdge);
+        brush.points = {point(10u, 10u)};
+        annotationState.annotation.Add(brush);
+        const auto dot = RenderEditSession(source, annotationState);
+        const auto isBlack = [&](const DecodedImage& img, std::uint32_t x, std::uint32_t y) {
+            const auto offset = (static_cast<std::size_t>(y) * img.width + x) * 4u;
+            return img.srgbPixels[offset] == 0u && img.srgbPixels[offset + 1u] == 0u &&
+                img.srgbPixels[offset + 2u] == 0u && img.srgbPixels[offset + 3u] == 255u;
+        };
+        if (!dot || dot->srgbPixels.size() != source.srgbPixels.size()) {
+            ok = false;
+            continue;
+        }
+        std::size_t changed = 0u;
+        for (std::size_t p = 0u; p < source.srgbPixels.size(); p += 4u) {
+            if (dot->srgbPixels[p] != source.srgbPixels[p]) ++changed;
+        }
+        ok &= changed == 1u && isBlack(*dot, 10u, 10u);
+        brush.points = {point(20u, 20u), point(80u, 20u)};
+        annotationState.annotation.Add(brush);
+        brush.points = {point(20u, 22u), point(80u, 22u)};
+        annotationState.annotation.Add(brush);
+        const auto strokes = RenderEditSession(source, annotationState);
+        if (!strokes || strokes->srgbPixels.size() != source.srgbPixels.size()) {
+            ok = false;
+            continue;
+        }
+        for (std::uint32_t x = 20u; x <= 80u; ++x) {
+            ok &= isBlack(*strokes, x, 20u) && isBlack(*strokes, x, 22u) &&
+                !isBlack(*strokes, x, 21u);
+        }
+        ok &= annotationState.annotation.objects.size() == 3u;
+    }
+
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;
 }

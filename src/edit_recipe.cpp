@@ -463,19 +463,42 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
             }
         }
     } else {
-        const float radiusF = std::clamp(operation.redactBrushRadius, 0.002f, 0.25f) *
-            static_cast<float>(std::min(source.width, source.height));
-        const int radius = std::max(2, static_cast<int>(std::lround(radiusF)));
+        // Radius is stored relative to the original short edge. A one-pixel
+        // diameter must remain drawable on large originals and small proxies.
+        const float normalizedRadius = std::isfinite(operation.redactBrushRadius)
+            ? std::clamp(operation.redactBrushRadius, 0.0f, 0.25f) : 0.025f;
+        const float radiusF = std::max(0.5f, normalizedRadius *
+            static_cast<float>(std::min(source.width, source.height)));
+        const int radius = static_cast<int>(std::floor(radiusF));
+        // The discrete disk is invariant for this stroke. Build its row spans
+        // once instead of repeating a square root and a bounds update per stamp.
+        std::vector<int> rowHalfWidths(static_cast<std::size_t>(radius) + 1u);
+        const double radiusSquared = static_cast<double>(radiusF) * radiusF;
+        for (int dy = 0; dy <= radius; ++dy) {
+            rowHalfWidths[static_cast<std::size_t>(dy)] = static_cast<int>(std::floor(
+                std::sqrt(std::max(0.0, radiusSquared - static_cast<double>(dy) * dy))));
+        }
+        int lastCenterX = -1, lastCenterY = -1;
         const auto stamp = [&](float fx, float fy) {
             const int cx = static_cast<int>(std::lround(fx));
             const int cy = static_cast<int>(std::lround(fy));
-            const int rr = radius * radius;
-            for (int yy = cy - radius; yy <= cy + radius; ++yy) {
-                const int dy = yy - cy;
-                const int remaining = rr - dy * dy;
-                if (remaining < 0) continue;
-                const int dx = static_cast<int>(std::floor(std::sqrt(static_cast<float>(remaining))));
-                for (int xx = cx - dx; xx <= cx + dx; ++xx) mark(xx, yy);
+            if (cx == lastCenterX && cy == lastCenterY) return;
+            lastCenterX = cx;
+            lastCenterY = cy;
+            const int top = std::max(0, cy - radius);
+            const int bottom = std::min(static_cast<int>(source.height) - 1, cy + radius);
+            for (int yy = top; yy <= bottom; ++yy) {
+                const int dx = rowHalfWidths[static_cast<std::size_t>(std::abs(yy - cy))];
+                const int left = std::max(0, cx - dx);
+                const int right = std::min(static_cast<int>(source.width) - 1, cx + dx);
+                if (right < left) continue;
+                const std::size_t index = static_cast<std::size_t>(yy) * source.width + left;
+                std::fill_n(result.mask.data() + index, static_cast<std::size_t>(right - left + 1), BYTE{255});
+                result.any = true;
+                result.left = std::min(result.left, static_cast<std::uint32_t>(left));
+                result.top = std::min(result.top, static_cast<std::uint32_t>(yy));
+                result.right = std::max(result.right, static_cast<std::uint32_t>(right + 1));
+                result.bottom = std::max(result.bottom, static_cast<std::uint32_t>(yy + 1));
             }
         };
         float prevX = toX(operation.redactPoints.front().u);
@@ -487,7 +510,7 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
             const float dx = x - prevX;
             const float dy = y - prevY;
             const float distance = std::sqrt(dx * dx + dy * dy);
-            const int steps = std::max(1, static_cast<int>(std::ceil(distance / std::max(1.0f, radiusF * 0.45f))));
+            const int steps = std::max(1, static_cast<int>(std::ceil(distance / std::max(0.5f, radiusF * 0.45f))));
             for (int step = 1; step <= steps; ++step) {
                 const float t = static_cast<float>(step) / static_cast<float>(steps);
                 stamp(prevX + dx * t, prevY + dy * t);
