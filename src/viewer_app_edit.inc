@@ -21,9 +21,12 @@
         // and Windows automatically keeps the list inside the current monitor.
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        const auto append = [this, menu](UINT command, fasticc::RedactEffectKind kind, const wchar_t* label) {
+        const auto* selected = editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active()
+            ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
+        const auto currentEffect = selected ? selected->effect : redactEffect_;
+        const auto append = [menu, currentEffect](UINT command, fasticc::RedactEffectKind kind, const wchar_t* label) {
             UINT flags = MF_STRING;
-            if (redactEffect_ == kind) flags |= MF_CHECKED;
+            if (currentEffect == kind) flags |= MF_CHECKED;
             AppendMenuW(menu, flags, command, label);
         };
         append(kRedactFillRed, fasticc::RedactEffectKind::SolidRed, L"红色");
@@ -81,14 +84,17 @@
     }
 
     void UpdateAnnotationToolButtonCaptions() {
+        const bool annotationActive = IsRedactMode();
+        const bool moveActive = annotationActive && editorAnnotationMoveMode_;
+        const bool drawActive = annotationActive && !moveActive;
         SetControlTextIfChanged(redactRectButton_,
-            redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
+            drawActive && redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
         SetControlTextIfChanged(redactLassoButton_,
-            redactTool_ == fasticc::RedactToolKind::Lasso ? L"套索 ✓" : L"套索");
+            drawActive && redactTool_ == fasticc::RedactToolKind::Lasso ? L"套索 ✓" : L"套索");
         SetControlTextIfChanged(redactBrushButton_,
-            redactTool_ == fasticc::RedactToolKind::Brush ? L"手绘 ✓" : L"手绘");
+            drawActive && redactTool_ == fasticc::RedactToolKind::Brush ? L"手绘 ✓" : L"手绘");
         SetControlTextIfChanged(editorAnnotationMoveButton_,
-            editorAnnotationMoveMode_ ? L"移动对象 ✓" : L"移动对象");
+            moveActive ? L"移动对象 ✓" : L"移动对象");
     }
 
 // PR01_MOVED: SetRedactTool
@@ -104,6 +110,8 @@
             UpdateAnnotationToolButtonCaptions();
             return;
         }
+        // Discard an unfinished gesture before changing the tool interpreting its points.
+        if (redactGestureActive_) ClearRedactGesture(false);
         redactTool_ = tool;
         UpdateAnnotationToolButtonCaptions();
         EndRedactBrushSizeScrub();
@@ -173,7 +181,7 @@
         AddToolbarTooltip(redactRectButton_, L"选框：拖出矩形批注区域");
         AddToolbarTooltip(redactLassoButton_, L"套索：拖动圈出任意批注区域");
         AddToolbarTooltip(redactBrushButton_, L"画笔：拖动涂抹批注区域");
-        AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；光标位置显示直径预览，拖动滑块时预览固定在画面中心");
+        AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；拖动滑块时在画面中心预览画笔直径");
         UpdateRedactControlText();
     }
 
@@ -585,8 +593,8 @@
     }
 
     void UpdateAnnotationToolTooltip(HWND control, const wchar_t* text) {
-        if (!control || !tooltipWindow_ || !text || !*text) return;
         UpdateAnnotationToolButtonCaptions();
+        if (!control || !tooltipWindow_ || !text || !*text) return;
         TOOLINFOW tool{};
         tool.cbSize = sizeof(tool);
         tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -630,23 +638,15 @@
             case EditorInspectorActionId::MaskBackgroundColor: return chromaBackgroundColorButton_;
             case EditorInspectorActionId::MaskReset: return editorMaskResetButton_;
             case EditorInspectorActionId::AnnotationRect:
-                SetControlTextIfChanged(redactRectButton_,
-                    redactTool_ == fasticc::RedactToolKind::Rectangle ? L"矩形 ✓" : L"矩形");
                 UpdateAnnotationToolTooltip(redactRectButton_, L"矩形：拖动框选区域并应用当前遮盖效果");
                 return redactRectButton_;
             case EditorInspectorActionId::AnnotationLasso:
-                SetControlTextIfChanged(redactLassoButton_,
-                    redactTool_ == fasticc::RedactToolKind::Lasso ? L"套索 ✓" : L"套索");
                 UpdateAnnotationToolTooltip(redactLassoButton_, L"套索（自由选区）：沿目标轮廓拖动，松开后闭合选区");
                 return redactLassoButton_;
             case EditorInspectorActionId::AnnotationBrush:
-                SetControlTextIfChanged(redactBrushButton_,
-                    redactTool_ == fasticc::RedactToolKind::Brush ? L"手绘 ✓" : L"手绘");
                 UpdateAnnotationToolTooltip(redactBrushButton_, L"手绘：按住并拖动，用当前遮盖效果自由涂抹");
                 return redactBrushButton_;
             case EditorInspectorActionId::AnnotationMove:
-                SetControlTextIfChanged(editorAnnotationMoveButton_,
-                    editorAnnotationMoveMode_ ? L"移动对象 ✓" : L"移动对象");
                 UpdateAnnotationToolTooltip(editorAnnotationMoveButton_, L"移动对象：点击已有批注并拖动；不会新建标注");
                 return editorAnnotationMoveButton_;
             case EditorInspectorActionId::AnnotationFill:

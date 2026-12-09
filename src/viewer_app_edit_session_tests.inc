@@ -3175,8 +3175,28 @@
             redactTool_ == sameDrawingTool,
             L"Annotation re-selecting the current drawing tool exits move mode and clears selection");
 
+        const auto annotationCaptionChecked = [](HWND control) {
+            wchar_t caption[64]{};
+            if (!control) return false;
+            GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
+            return std::wstring_view(caption).find(L'✓') != std::wstring_view::npos;
+        };
+        check(annotationCaptionChecked(redactLassoButton_) &&
+            !annotationCaptionChecked(redactRectButton_) &&
+            !annotationCaptionChecked(redactBrushButton_) &&
+            !annotationCaptionChecked(editorAnnotationMoveButton_),
+            L"Annotation draw mode displays only the active drawing tool");
         editorAnnotationMoveMode_ = true;
         UpdateAnnotationToolButtonCaptions();
+        // Exercise the inspector lookup too, which previously restored a stale
+        // checkmark on the last drawing tool after the mode switched to Move.
+        EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationLasso);
+        EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationMove);
+        check(annotationCaptionChecked(editorAnnotationMoveButton_) &&
+            !annotationCaptionChecked(redactRectButton_) &&
+            !annotationCaptionChecked(redactBrushButton_) &&
+            !annotationCaptionChecked(redactLassoButton_),
+            L"Annotation object move mode displays no selected drawing tool");
         const D2D1_POINT_2F lassoCenterScreen = RedactPointToScreen({0.50f, 0.50f});
         const POINT lassoCenter{static_cast<LONG>(std::lround(lassoCenterScreen.x)),
             static_cast<LONG>(std::lround(lassoCenterScreen.y))};

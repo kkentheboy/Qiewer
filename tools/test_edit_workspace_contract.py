@@ -165,6 +165,17 @@ annotation_marker = VIEWER_APP_IMPL.index('// PR01_MOVED: SetRedactTool')
 annotation_caption_helper = VIEWER_APP_IMPL.index('void UpdateAnnotationToolButtonCaptions()')
 annotation_set_tool = VIEWER_APP_IMPL.index('void SetRedactTool(')
 assert annotation_caption_helper < annotation_marker < annotation_set_tool
+annotation_caption_body = VIEWER_APP_IMPL[annotation_caption_helper:annotation_marker]
+assert 'const bool moveActive = annotationActive && editorAnnotationMoveMode_;' in annotation_caption_body
+assert 'const bool drawActive = annotationActive && !moveActive;' in annotation_caption_body
+for tool in ('Rectangle', 'Lasso', 'Brush'):
+    assert f'drawActive && redactTool_ == fasticc::RedactToolKind::{tool}' in annotation_caption_body
+assert 'moveActive ? L"移动对象 ✓" : L"移动对象"' in annotation_caption_body
+annotation_control_lookup = VIEWER_APP_IMPL[VIEWER_APP_IMPL.index('HWND EditorControlForInspectorAction('):]
+for tool in ('Rect', 'Lasso', 'Brush', 'Move'):
+    start = annotation_control_lookup.index(f'case EditorInspectorActionId::Annotation{tool}:')
+    end = annotation_control_lookup.index('case EditorInspectorActionId::', start + 5)
+    assert 'SetControlTextIfChanged' not in annotation_control_lookup[start:end]
 annotation_tooltip_update = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8-sig')
 annotation_tooltip_update = annotation_tooltip_update[
     annotation_tooltip_update.index('void UpdateAnnotationToolTooltip('):
@@ -181,6 +192,7 @@ assert 'editorAnnotationMoveMode_ = false;' in annotation_set_tool_body
 assert 'editorAnnotationSelectedId_ = 0u;' in annotation_set_tool_body
 assert 'if (redactTool_ == tool && !leavingMoveMode)' in annotation_set_tool_body
 assert annotation_set_tool_body.index('CancelEditorAnnotationMove();') < annotation_set_tool_body.index('redactTool_ = tool;')
+assert annotation_set_tool_body.index('if (redactGestureActive_) ClearRedactGesture(false);') < annotation_set_tool_body.index('redactTool_ = tool;')
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the
