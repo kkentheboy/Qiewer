@@ -21,8 +21,16 @@
         // and Windows automatically keeps the list inside the current monitor.
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        const auto* selectedObject = editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active()
-            ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
+        // Menu presentation is read-only: never obtain mutable Session state here.
+        const fasticc::AnnotationObject* selectedObject = nullptr;
+        if (editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active() && editorAnnotationSelectedId_ != 0u) {
+            for (const auto& object : CurrentEditSessionState().annotation.objects) {
+                if (object.id == editorAnnotationSelectedId_) {
+                    selectedObject = &object;
+                    break;
+                }
+            }
+        }
         const auto currentEffect = selectedObject ? selectedObject->effect : redactEffect_;
         const auto append = [menu, currentEffect](UINT command, fasticc::RedactEffectKind kind, const wchar_t* label) {
             UINT flags = MF_STRING;
