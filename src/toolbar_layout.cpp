@@ -337,7 +337,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     {Action::CropFlipHorizontal, Action::CropFlipVertical}),
                 ActionRow(Shape::TwoColumns,
                     {Action::CropCancel, Action::CropConfirm})}};
-        result[2] = {modeTabsCard, imageParametersCard, cropCard, unitDpiCard};
+        result[2] = {modeTabsCard, imageParametersCard, cropCard};
         result[3] = {
             modeTabsCard,
             imageParametersCard,
@@ -346,7 +346,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 ActionRow(Shape::PresetSwap, {Action::TransformPreset, Action::TransformSwapOrientation}),
                 ActionRow(Shape::CropDimensions,
                     {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
-                ActionRow(Shape::Full, {Action::TransformReset})}}};
+                ActionRow(Shape::Full, {Action::TransformApply})}}};
         result[4] = {
             modeTabsCard,
             imageParametersCard,
@@ -358,7 +358,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
-                ActionRow(Shape::Full, {Action::TransformReset})}}};
+                ActionRow(Shape::Full, {Action::TransformApply})}}};
         result[5] = {
             modeTabsCard,
             imageParametersCard,
@@ -368,11 +368,10 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                 ActionRow(Shape::CropDimensions,
                     {Action::TransformResizeWidth, Action::TransformResizeLock, Action::TransformResizeHeight}),
                 ActionRow(Shape::TwoColumns, {Action::TransformFitContain, Action::TransformFitCover}),
-                ActionRow(Shape::Full, {Action::TransformReset})}}};
+                ActionRow(Shape::Full, {Action::TransformApply})}}};
         result[6] = {
             modeTabsCard,
             imageParametersCard,
-            unitDpiCard,
             {EditorCardId::CanvasTransformModule, L"扩展画布", true, {
                 LabeledActionRow(Shape::CanvasMarginCross, {Action::TransformExpandTop}, {L"上"}),
                 LabeledActionRow(Shape::CanvasMarginCross,
@@ -382,7 +381,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     {Action::TransformExpandWidth, Action::TransformExpandHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::ThreeColumns,
                     {Action::TransformExpandBgTransparent, Action::TransformExpandBgWhite, Action::TransformExpandBgColor}),
-                ActionRow(Shape::Full, {Action::TransformReset})}}};
+                ActionRow(Shape::Full, {Action::TransformApply})}}};
         auto& mask = result[7];
         mask = {
             {EditorCardId::MaskSampling, L"取样设置", true, {

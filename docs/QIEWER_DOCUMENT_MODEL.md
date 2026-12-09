@@ -371,7 +371,11 @@ are not limited by this output-allocation check.
 A previous full-resolution transform's output dimensions, rather than its
 original source provenance, determine full-resolution replay eligibility.
 The crop card uses its existing double-click header reset; the bottom row keeps
-only Cancel and Confirm rather than duplicating the reset action.
+only Cancel and Confirm rather than duplicating the reset action. Resize and
+expansion cards likewise use header double-click reset and expose the existing
+TransformApply action as bottom confirmation. Crop and expansion do not expose
+the standalone unit/DPI card; crop remains pixel-only and expansion inherits
+source density. Only the resize workflow exposes unit and output-DPI controls.
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
 `扩展画布`). All three Full Editor variants share a read-only image-parameter card
 with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
