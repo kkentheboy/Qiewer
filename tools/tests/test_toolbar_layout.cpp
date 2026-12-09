@@ -532,8 +532,18 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorCard(annotationEraser, fasticc::EditorCardId::RedactionStyle) == nullptr);
     const auto* eraserSlider = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationBrushSize);
     const auto* eraserValue = FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);
-    CHECK(eraserSlider && eraserValue && eraserSlider->bounds.right < eraserValue->bounds.left &&
-        NearlyEqual(eraserSlider->bounds.top,eraserValue->bounds.top));
+    CHECK(eraserSlider && eraserValue && eraserSlider->visible && eraserValue->visible);
+    if (eraserSlider && eraserValue) {
+        // ParameterValuePair uses a full-height slider and a symmetrically inset edit.
+        const auto& slider = eraserSlider->bounds;
+        const auto& value = eraserValue->bounds;
+        CHECK(slider.right > slider.left && value.right > value.left);
+        CHECK(value.bottom > value.top);
+        CHECK(NearlyEqual(value.left - slider.right, 6.0f * input.uiScale));
+        CHECK(NearlyEqual(value.top - slider.top, 3.0f * input.uiScale));
+        CHECK(NearlyEqual(slider.bottom - value.bottom, 3.0f * input.uiScale));
+        CHECK(NearlyEqual(slider.top + slider.bottom, value.top + value.bottom));
+    }
     CHECK(FindInspectorAction(annotationBrush,fasticc::EditorInspectorActionId::AnnotationEraserSizeValue)==nullptr);
     CHECK(FindInspectorAction(annotationEraser, fasticc::EditorInspectorActionId::AnnotationEraser) != nullptr);
     input.annotationEraserActive = false;
@@ -649,8 +659,27 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
                 CHECK(action.bounds.bottom <= annotationDraw.viewport.bottom + 0.001f);
             }
 
-            annotationInput.annotationMoveMode = true;
             annotationInput.annotationBrushActive = false;
+            annotationInput.annotationEraserActive = true;
+            const auto annotationErase = fasticc::BuildEditorInspectorLayout(annotationInput);
+            const auto* sliderAction = FindInspectorAction(annotationErase, fasticc::EditorInspectorActionId::AnnotationBrushSize);
+            const auto* valueAction = FindInspectorAction(annotationErase, fasticc::EditorInspectorActionId::AnnotationEraserSizeValue);
+            CHECK(sliderAction && valueAction);
+            if (sliderAction && valueAction) {
+                const auto& slider = sliderAction->bounds;
+                const auto& value = valueAction->bounds;
+                CHECK(sliderAction->visible == valueAction->visible);
+                CHECK(slider.right > slider.left && value.right > value.left);
+                CHECK(value.bottom > value.top);
+                CHECK(NearlyEqual(value.left - slider.right, 6.0f * scale));
+                CHECK(NearlyEqual(value.top - slider.top, 3.0f * scale));
+                CHECK(NearlyEqual(slider.bottom - value.bottom, 3.0f * scale));
+                CHECK(NearlyEqual(slider.top + slider.bottom, value.top + value.bottom));
+                CHECK(slider.left >= annotationErase.content.left - 0.001f);
+                CHECK(value.right <= annotationErase.content.right + 0.001f);
+            }
+            annotationInput.annotationEraserActive = false;
+            annotationInput.annotationMoveMode = true;
             const auto annotationMove = fasticc::BuildEditorInspectorLayout(annotationInput);
             CHECK(annotationMove.cards.size() == 3u);
             CHECK(FindInspectorCard(annotationMove, fasticc::EditorCardId::BrushSize) == nullptr);
