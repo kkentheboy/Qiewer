@@ -435,6 +435,13 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformReset) == nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformApply)->visible);
+    CHECK(cropFixedExact.fieldLabels.size() == 1u);
+    if (cropFixedExact.fieldLabels.size() == 1u) {
+        CHECK(cropFixedExact.fieldLabels[0].cardId == fasticc::EditorCardId::TransformUnitDpi);
+        CHECK(std::wstring(cropFixedExact.fieldLabels[0].text) == L"DPI");
+        CHECK(cropFixedExact.fieldLabels[0].visible);
+        CHECK(cropFixedExact.fieldLabels[0].bounds.right > cropFixedExact.fieldLabels[0].bounds.left);
+    }
 
     input.cropTransformResizeNeedsFitChoice = true;
     input.cropTransformResizeContain = true;
@@ -480,7 +487,18 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformDpi) == nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply)->visible);
-    CHECK(cropExpand.fieldLabels.empty());
+    CHECK(cropExpand.fieldLabels.size() == 6u);
+    if (cropExpand.fieldLabels.size() == 6u) {
+        const wchar_t* expectedLabels[] = {L"上", L"左", L"右", L"下", L"宽", L"高"};
+        for (std::size_t i = 0u; i < 6u; ++i) {
+            const auto& label = cropExpand.fieldLabels[i];
+            CHECK(label.cardId == fasticc::EditorCardId::CanvasTransformModule);
+            CHECK(label.text != nullptr && std::wstring(label.text) == expectedLabels[i]);
+            CHECK(label.visible);
+            CHECK(label.bounds.right > label.bounds.left);
+            CHECK(label.bounds.bottom > label.bounds.top);
+        }
+    }
     // Constant right scrollbar gutter reservation: non-overflowing tools keep
     // the exact same card right boundary (viewport.right - 20 DIP) as overflowing
     // tools so scrollbars never trigger horizontal reflow.
