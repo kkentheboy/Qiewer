@@ -375,7 +375,7 @@ only Cancel and Confirm rather than duplicating the reset action. Resize and
 expansion cards likewise use header double-click reset and expose the existing
 TransformApply action as bottom confirmation. Crop and expansion do not expose
 the standalone unit/DPI card; crop remains pixel-only and expansion inherits
-source density. Only the resize workflow exposes unit and output-DPI controls. The image-parameter output DPI for crop and expansion follows the current effective input DPI; only the resize workflow exposes controls that change output DPI.
+the current effective input density. Only the resize workflow exposes unit and output-DPI controls. The image-parameter output DPI for crop and expansion follows the current effective input DPI; only the resize workflow exposes controls that change output DPI.
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
 `扩展画布`). All three Full Editor variants share a read-only image-parameter card
 with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
@@ -391,7 +391,19 @@ height back to four margins using a stable center allocation (left/top receive
 the floor half; right/bottom receive the remainder). It validates the complete
 target pixel budget and leaves the previous margins untouched on rejection.
 The centered-margin helper is available for the pending ViewerApp input migration;
-the current live input handlers retain their existing behavior. The Inspector layout owns
+the current live input handlers retain their existing behavior.
+
+**Known incomplete transform transaction:** the current ViewerApp live-preview path
+still writes the projected crop/resize/expand values into `DocumentSession::State()`.
+`ArmTransformInstantApply` schedules a 250 ms timer; the timer calls
+`ApplyEditorCanvasTransform`, which checkpoints the mutation. Cancelling that timer
+only kills it and clears its pending label; it does not itself restore the pre-preview
+Session state. Native transform-control scrub cancellation separately restores its
+captured starting crop through `EndTransformEditScrub`, but this does not provide one
+uniform draft/confirm/rollback transaction for every input path. The Inspector now
+exposes an explicit confirmation action, but the single-confirm history contract,
+Escape rollback, and save/close handling remain incomplete until the ViewerApp input
+and lifecycle paths are migrated to one owned draft and one checkpoint on confirmation. The Inspector layout owns
 only row geometry and immutable strings; the generic Inspector painter renders the
 modified value with a bold text run. Legacy current/output hint slots are absent
 from the layout, so they cannot duplicate the parameter card. Unit selection (`px` / `cm` / `mm`) is presentation-only UI state

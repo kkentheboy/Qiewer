@@ -1069,9 +1069,11 @@
             case EditorInspectorActionId::TransformTabCrop: return transformTabCropButton_;
             case EditorInspectorActionId::TransformTabFixedSize:
                 SetControlTextIfChanged(transformTabFixedSizeButton_, L"缩放变换");
+                UpdateAnnotationToolTooltip(transformTabFixedSizeButton_, L"缩放变换：按目标尺寸调整画布，保留原图内容");
                 return transformTabFixedSizeButton_;
             case EditorInspectorActionId::TransformTabExpand:
                 SetControlTextIfChanged(transformTabExpandButton_, L"扩展画布");
+                UpdateAnnotationToolTooltip(transformTabExpandButton_, L"扩展画布：调整四边边距，继承当前有效 DPI");
                 return transformTabExpandButton_;
             case EditorInspectorActionId::TransformFitContain: return transformFitContainButton_;
             case EditorInspectorActionId::TransformFitCover: return transformFitCoverButton_;

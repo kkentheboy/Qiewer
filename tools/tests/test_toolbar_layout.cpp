@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 namespace {
 
@@ -407,7 +408,7 @@ void TestEditorInspectorGeometryAndStableIds() {
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm)->visible);
-    CHECK(!crop.fieldLabels.empty());
+    CHECK(crop.fieldLabels.empty());
 
     input.cropTransformMode = fasticc::CropTransformSubMode::FixedSize;
     input.transformOutputDpi = 300u;
@@ -420,6 +421,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(cropFixedExact.cards[2].id == fasticc::EditorCardId::TransformUnitDpi);
     CHECK(cropFixedExact.cards[3].id == fasticc::EditorCardId::CanvasTransformModule);
     CHECK(std::wstring(cropFixedExact.cards[3].title) == L"缩放变换");
+    CHECK(!cropFixedExact.fieldLabels.empty());
     checkImageParameters(cropFixedExact, 300u);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformPreset) != nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeWidth) != nullptr);
@@ -478,6 +480,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformDpi) == nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply) != nullptr &&
         FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformApply)->visible);
+    CHECK(cropExpand.fieldLabels.empty());
     // Constant right scrollbar gutter reservation: non-overflowing tools keep
     // the exact same card right boundary (viewport.right - 20 DIP) as overflowing
     // tools so scrollbars never trigger horizontal reflow.
