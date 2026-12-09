@@ -1,4 +1,5 @@
 #pragma once
+#include "annotation_raster_geometry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,6 +128,152 @@ bool SweptRectangleHit(const std::vector<Point>& path, const std::vector<Point>&
     const Point a = rectangle[0], b = rectangle[1];
     const std::vector<Point> corners{{a.u, a.v}, {b.u, a.v}, {b.u, b.v}, {a.u, b.v}};
     return SweptPolygonHit(path, corners, width, height, radius);
+}
+
+template<class Point>
+bool DragThresholdExceeded(Point start, Point current, float threshold) noexcept {
+    const double dx = static_cast<double>(current.u) - start.u;
+    const double dy = static_cast<double>(current.v) - start.v;
+    return dx * dx + dy * dy >= static_cast<double>(threshold) * threshold;
+}
+
+// Preserve the full stroke where possible. If the existing stroke already
+// crosses an edge, permit movement inward but never force a jump on mouse-down.
+inline float ClampTranslationWithRadius(float lo, float hi, float pad, float delta) noexcept {
+    pad = std::max(0.0f, pad);
+    const float minimum = -lo + pad, maximum = 1.0f - hi - pad;
+    if (minimum > maximum) return std::clamp(delta, -lo, 1.0f - hi);
+    return std::clamp(delta, std::min(0.0f, minimum), std::max(0.0f, maximum));
+}
+
+template<class Point>
+void TranslateWithRadius(const std::vector<Point>& start, std::vector<Point>& out,
+                         float du, float dv, float padU, float padV) {
+    if (start.empty()) { out.clear(); return; }
+    const Bounds b = PointBounds(start);
+    du = ClampTranslationWithRadius(b.left, b.right, padU, du);
+    dv = ClampTranslationWithRadius(b.top, b.bottom, padV, dv);
+    out = start;
+    for (auto& p : out) {
+        p.u = std::clamp(p.u + du, 0.0f, 1.0f);
+        p.v = std::clamp(p.v + dv, 0.0f, 1.0f);
+    }
+}
+
+// Compatibility helper for existing geometry unit tests; hit testing and
+// rendering now share the same exact clipped row visitor.
+template<class Point>
+bool RasterBrushSweepHit(const std::vector<Point>& path,const std::vector<Point>& stroke,
+    std::uint32_t width,std::uint32_t height,float normalizedRadius,float eraserRadius) {
+    return fasticc::annotation_raster::SweepHit(fasticc::annotation_raster::Shape::Brush,
+        stroke,path,width,height,normalizedRadius,eraserRadius);
+}
+
+inline int ParseEraserDiameter(const wchar_t* text, std::size_t length, int fallback) noexcept {
+    if (!text || length==0u || length>3u) return std::clamp(fallback,1,200);
+    int value=0;
+    for (std::size_t i=0;i<length;++i) {
+        if (text[i]<L'0' || text[i]>L'9') return std::clamp(fallback,1,200);
+        value=value*10+static_cast<int>(text[i]-L'0');
+    }
+    return std::clamp(value,1,200);
+}
+
+// A zero-length brush is a disk: change its radius about a fixed centre.
+inline float ResizeDotRadius(float u,float v,float w,float h,float shortEdge,float start,
+                             unsigned handle,float du,float dv) noexcept {
+    if (!(w>0.0f && h>0.0f && shortEdge>0.0f) || handle==None || (du==0.0f && dv==0.0f)) return start;
+    const float normalized=std::isfinite(start)?std::clamp(start,0.0f,0.25f):0.025f;
+    const float old=std::max(0.5f,normalized*shortEdge);
+    float delta=0.0f; unsigned axes=0u;
+    if (handle&Left) {delta-=du*w; ++axes;} else if (handle&Right) {delta+=du*w; ++axes;}
+    if (handle&Top) {delta-=dv*h; ++axes;} else if (handle&Bottom) {delta+=dv*h; ++axes;}
+    if (!axes) return start;
+    const float available=std::max(0.5f,std::min({u*w,(1.0f-u)*w,v*h,(1.0f-v)*h,0.25f*shortEdge}));
+    const float upper=std::max(old,available); // already clipped disk may shrink, not expand
+    const float next=std::clamp(old+delta/static_cast<float>(axes),0.5f,upper);
+    return next==old?start:std::min(0.25f,next/shortEdge);
+}
+
+struct ScreenResizeHandle { unsigned direction; float x, y; };
+
+// Uniformly enlarge an oriented control frame, preserving the handle's
+// original-coordinate identity. Never overlap or cross the usable canvas.
+inline std::vector<ScreenResizeHandle> SeparateResizeHandles(
+    std::vector<ScreenResizeHandle> handles, Bounds visible, float gap) {
+    if (handles.size()<2u || !(gap>0.0f)) return {};
+    float cx=0.0f,cy=0.0f,minDistance=gap;
+    for (std::size_t i=0;i<handles.size();++i) {
+        cx+=handles[i].x; cy+=handles[i].y;
+        for (std::size_t j=0;j<i;++j)
+            minDistance=std::min(minDistance,std::hypot(handles[i].x-handles[j].x,handles[i].y-handles[j].y));
+    }
+    if (!(minDistance>0.0f)) return {};
+    cx/=static_cast<float>(handles.size());cy/=static_cast<float>(handles.size());
+    const float scale=gap/minDistance;
+    for (auto& h:handles) {
+        h.x=cx+(h.x-cx)*scale;h.y=cy+(h.y-cy)*scale;
+        if (h.x<visible.left || h.x>visible.right || h.y<visible.top || h.y>visible.bottom) return {};
+    }
+    return handles;
+}
+
+// Fit a control frame in the visible canvas. Small objects get a larger
+// frame, never overlapping hit targets. The actual geometry is unchanged.
+inline std::vector<ScreenResizeHandle> LayoutResizeHandles(
+    Bounds box, Bounds visible, float gap, bool horizontal = true, bool vertical = true) {
+    if (!(gap > 0.0f) || !std::isfinite(gap) || (!horizontal && !vertical) ||
+        visible.Width() < 2.0f * gap || visible.Height() < 2.0f * gap ||
+        box.left < visible.left || box.right > visible.right ||
+        box.top < visible.top || box.bottom > visible.bottom) return {};
+    const auto fit = [gap](float lo, float hi, float min, float max) {
+        const float span = std::min(max - min, std::max(hi - lo, 2.0f * gap));
+        const float start = std::clamp((lo + hi - span) * 0.5f, min, max - span);
+        return Bounds{start, 0.0f, start + span, 0.0f};
+    };
+    const auto x = fit(box.left, box.right, visible.left, visible.right);
+    const auto y = fit(box.top, box.bottom, visible.top, visible.bottom);
+    const float l = x.left, r = x.right, t = y.left, b = y.right;
+    const float cx = (l + r) * 0.5f, cy = (t + b) * 0.5f;
+    if (!horizontal) return {{Top,cx,t},{Bottom,cx,b}};
+    if (!vertical) return {{Left,l,cy},{Right,r,cy}};
+    return {{Left|Top,l,t},{Top,cx,t},{Right|Top,r,t},{Right,r,cy},
+        {Right|Bottom,r,b},{Bottom,cx,b},{Left|Bottom,l,b},{Left,l,cy}};
+}
+
+inline unsigned HitResizeHandle(const std::vector<ScreenResizeHandle>& handles,
+                                float x, float y, float radius) noexcept {
+    unsigned result = None;
+    float best = radius * radius;
+    for (const auto& handle : handles) {
+        const float dx = x - handle.x, dy = y - handle.y;
+        const float distance = dx * dx + dy * dy;
+        if (distance <= best && (result == None || distance < best)) {
+            result = handle.direction; best = distance;
+        }
+    }
+    return result;
+}
+
+// Keep the stationary edge fixed. An already clipped stroke may move inward
+// but must not jump at mouse-down or become more clipped through resizing.
+inline Bounds ResizeBoundsWithPadding(Bounds b, unsigned handle, float du, float dv,
+                                     float padU, float padV, float minU, float minV) noexcept {
+    const float minW = std::min(b.Width(), std::max(0.0f, minU));
+    const float minH = std::min(b.Height(), std::max(0.0f, minV));
+    const float left = std::min(b.left, std::clamp(padU, 0.0f, 1.0f));
+    const float right = std::max(b.right, 1.0f - std::clamp(padU, 0.0f, 1.0f));
+    const float top = std::min(b.top, std::clamp(padV, 0.0f, 1.0f));
+    const float bottom = std::max(b.bottom, 1.0f - std::clamp(padV, 0.0f, 1.0f));
+    if (b.Width() > 0.0f) {
+        if (handle & Left) b.left = std::clamp(b.left + du, left, b.right - minW);
+        if (handle & Right) b.right = std::clamp(b.right + du, b.left + minW, right);
+    }
+    if (b.Height() > 0.0f) {
+        if (handle & Top) b.top = std::clamp(b.top + dv, top, b.bottom - minH);
+        if (handle & Bottom) b.bottom = std::clamp(b.bottom + dv, b.top + minH, bottom);
+    }
+    return b;
 }
 
 template<class Point>

@@ -110,6 +110,9 @@
 #include "thread_pool.h"
 #include "edit_recipe.h"
 #include "edit_session.h"
+#include "annotation_geometry.h"
+#include "annotation_raster_geometry.h"
+#include "annotation_projection.h"
 #include "diagnostics.h"
 #include "browse_runtime.h"
 #include "compare_family.h"
@@ -633,6 +636,8 @@ constexpr UINT kEditorEffectsGrain = 1965;
 constexpr UINT kEditorEffectsGrainSize = 1966;
 constexpr UINT kEditorCropFlipHorizontal = 1967;
 constexpr UINT kEditorCropFlipVertical = 1968;
+constexpr UINT kEditorAnnotationEraser = 1969;
+constexpr UINT kEditAnnotationEraserSize = 1989;
 constexpr UINT kEditorDefaultCopyFormatBase = 1970;
 constexpr UINT kButtonCropAspectA4 = 2000;
 constexpr UINT kButtonTransformUnit = 2001;
@@ -8552,12 +8557,13 @@ bool HostMonitorUsesAdvancedColorD2d(HWND hwnd) noexcept {
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return false;
     for (UINT adapterIndex = 0u;; ++adapterIndex) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(adapterIndex, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-        if (!adapter) continue;
+        // Enumeration can also return DXGI_ERROR_DEVICE_REMOVED, E_FAIL or
+        // other failures on a service/remote desktop. Never loop forever on
+        // a failed enumeration that did not return an object.
+        if (FAILED(factory->EnumAdapters1(adapterIndex, &adapter)) || !adapter) break;
         for (UINT outputIndex = 0u;; ++outputIndex) {
             Microsoft::WRL::ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND) break;
-            if (!output) continue;
+            if (FAILED(adapter->EnumOutputs(outputIndex, &output)) || !output) break;
             DXGI_OUTPUT_DESC desc{};
             if (FAILED(output->GetDesc(&desc)) || desc.Monitor != monitor) continue;
             Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
@@ -8921,7 +8927,7 @@ public:
              collageVariantButton_, collageReorderButton_, collageAddButton_, collageGapButton_,
              collageBackgroundButton_, collageUndoButton_, collageCancelButton_, collageExportButton_,
              collageOutputWidthEdit_, collageOutputMultiplyLabel_, collageOutputHeightEdit_, collageSizeAutoButton_,
-             redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_}) {
+             redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactEraserButton_, redactBrushSizeButton_, redactEraserSizeEdit_}) {
             if (control && IsWindow(control)) DestroyWindow(control);
         }
         for (HWND control : {editorInspectorScrollBar_, editorHistoryScrollBar_,
@@ -9975,6 +9981,13 @@ private:
                 if (message == WM_MOUSEMOVE && app->redactBrushSizeScrubbing_) { app->UpdateRedactBrushSizeScrub(GET_X_LPARAM(lParam)); return 0; }
                 if (message == WM_LBUTTONUP && app->redactBrushSizeScrubbing_) { app->EndRedactBrushSizeScrub(); return 0; }
                 if (message == WM_CAPTURECHANGED && app->redactBrushSizeScrubbing_) app->EndRedactBrushSizeScrub(false);
+                if (message == WM_MOUSEWHEEL && app->editorAnnotationEraserMode_ && app->CanEditAnnotationObjects() && !app->redactGestureActive_) {
+                    app->editorAnnotationEraserWheelRemainder_ += GET_WHEEL_DELTA_WPARAM(wParam);
+                    const int steps = app->editorAnnotationEraserWheelRemainder_ / WHEEL_DELTA;
+                    app->editorAnnotationEraserWheelRemainder_ %= WHEEL_DELTA;
+                    if (steps) app->SetRedactBrushDiameterPercent(app->ActiveRedactBrushSliderValue() + steps);
+                    return 0;
+                }
                 if (message == WM_MOUSEWHEEL && app->hwnd_ && app->FullEditorVisible()) {
                     return SendMessageW(app->hwnd_, message, wParam, lParam);
                 }
@@ -10886,8 +10899,14 @@ private:
                     return TRUE;
                 }
                 if (IsRedactMode() && LOWORD(lParam) == HTCLIENT) {
-                    SetCursor(LoadCursorW(nullptr,
-                        editorAnnotationMoveActive_ ? IDC_SIZEALL : (editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS)));
+                    POINT annotationCursor{};
+                    GetCursorPos(&annotationCursor);
+                    ScreenToClient(hwnd_, &annotationCursor);
+                    const unsigned resize = editorAnnotationMoveActive_ ? editorAnnotationResizeHandle_ :
+                        (editorAnnotationMoveMode_ && CanEditAnnotationObjects() ?
+                            EditorAnnotationResizeHit(annotationCursor.x, annotationCursor.y) : 0u);
+                    SetCursor(LoadCursorW(nullptr, resize ? EditorAnnotationResizeCursor(resize) :
+                        (editorAnnotationMoveActive_ ? IDC_SIZEALL : (editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS))));
                     return TRUE;
                 }
                 if (chromaBusy_ && LOWORD(lParam) == HTCLIENT) {
@@ -11705,6 +11724,7 @@ private:
                     control == transformExpandTopEdit_ || control == transformExpandBottomEdit_ ||
                     control == transformExpandLeftEdit_ || control == transformExpandRightEdit_ ||
                     ((control == chromaToleranceEdit_ || control == chromaConnectivityEdit_) && FullEditorVisible()) ||
+                    control == redactEraserSizeEdit_ ||
                     IsEditorParameterValueEdit(control)) {
                     SetBkMode(dc, OPAQUE);
                     SetBkColor(dc, RGB(255, 255, 255));
@@ -12267,6 +12287,7 @@ private:
                 break;
 
             case WM_MOUSEWHEEL: {
+                if (IsRedactMode() && (redactGestureActive_ || editorAnnotationMoveActive_)) return 0;
                 lastWheelInteractionTime_ = GetTickCount64();
                 MarkFullResolutionViewInteraction();
                 if (SequenceBufferingInteractionLocked()) {
@@ -12572,6 +12593,10 @@ private:
                 }
                 if (colorSamplerActive_) return 0;
                 suppressNextContextMenu_ = false;
+                if (IsRedactMode() && (editorAnnotationMoveMode_ || editorAnnotationEraserMode_)) {
+                    suppressNextContextMenu_ = true;
+                    return 0;
+                }
                 if (settings_.rightMouseGestures && IsRedactMode() && BeginRedactRightLoopGesture(
                         GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                     return 0;
@@ -13097,6 +13122,10 @@ private:
             }
 
             case WM_MOUSELEAVE: {
+                if (editorAnnotationEraserMode_ && !redactBrushSizeScrubbing_ && redactBrushPreviewValid_) {
+                    redactBrushPreviewValid_ = false;
+                    InvalidateImageViewport();
+                }
                 ClearColorSamplerCopyFeedback();
                 if (compareFormatHoveredRole_ >= 0) {
                     compareFormatHoveredRole_ = -1;
@@ -13152,6 +13181,13 @@ private:
                 if (AiElementEditActive() && !qiewer::aiedit::RequestClose(aiElementEditWindow_, false)) return 0;
                 if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_, false)) return 0;
                 if (!PrepareActiveWorkspaceForWindowClose()) return 0;
+                // Direct crop already owns a save ticket. Do not enqueue a second save on close.
+                if (quickEditAction_ == QuickEditAction::Crop && editWorkspaceRuntime_.SaveBusy() &&
+                    editCommitCoordinator_.Active() && recipeSave_.HasPending()) {
+                    if (!recipeSave_.HasDrainPostAction())
+                        ArmCloseAfterPendingRecipeSaves(L"正在保存裁剪结果…");
+                    return 0;
+                }
                 const bool hadPendingSavesBeforeConfirm = recipeSave_.PendingCount() > 0u;
                 const bool dirtyBeforeConfirm = dirty_;
                 if (!ConfirmSaveOrDiscardEdits()) return 0;
@@ -13320,7 +13356,7 @@ private:
                 collageVariantButton_, collageReorderButton_, collageAddButton_, collageGapButton_,
                 collageBackgroundButton_, collageUndoButton_, collageCancelButton_, collageExportButton_,
                 collageOutputWidthEdit_, collageOutputMultiplyLabel_, collageOutputHeightEdit_, collageSizeAutoButton_,
-                redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_,
+                redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactEraserButton_, redactBrushSizeButton_, redactEraserSizeEdit_,
                 editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_,
                 editorExitButton_, editorSaveButton_, editorSaveCopyButton_, editorUndoButton_, editorRedoButton_,
                 editorInspectorButton_, editorHistoryButton_, editorFitButton_,
@@ -20525,6 +20561,13 @@ void RefreshUiFeedbackTicker() {
             (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform);
     }
 
+    // Preserve the last complete crop presentation until its committed frame is drawable.
+    bool ConfirmedCropAwaitingPreview() const noexcept {
+        return pendingConfirmedCropVersion_ != 0u && editWorkspaceRuntime_.Active() &&
+            pendingConfirmedCropContext_ == editWorkspaceRuntime_.ContextEpoch() &&
+            pendingConfirmedCropVersion_ == editWorkspaceRuntime_.Session().StateVersion();
+    }
+
     bool CropOverlayInteractive() const noexcept {
         return IsCropMode() && !editorTransformPreviewActive_;
     }
@@ -21084,7 +21127,7 @@ void RefreshUiFeedbackTicker() {
                 collageVariantButton_, collageReorderButton_, collageAddButton_, collageGapButton_,
                 collageBackgroundButton_, collageUndoButton_, collageCancelButton_, collageExportButton_,
                 collageOutputWidthEdit_, collageOutputMultiplyLabel_, collageOutputHeightEdit_, collageSizeAutoButton_,
-                redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_,
+                redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactEraserButton_, redactBrushSizeButton_, redactEraserSizeEdit_,
                 editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_,
                 editorExitButton_, editorSaveButton_, editorSaveCopyButton_, editorUndoButton_, editorRedoButton_,
                 editorInspectorButton_, editorHistoryButton_, editorFitButton_,
@@ -22127,9 +22170,16 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonChromaBackgroundColor, maskInteractive, matteEnabled);
                     add(kEditorMaskReset, maskInteractive && (canRestore || matteEnabled));
                 } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
-                    add(kEditorAnnotationMove, interactive, editorAnnotationMoveMode_);
-                    add(kEditorAnnotationDeleteLast,
-                        interactive && !CurrentEditSessionState().annotation.objects.empty());
+                    const bool hasObjects = HasErasableEditorAnnotations();
+                    const bool drawing = !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_;
+                    add(kButtonRedactBrush, interactive, drawing && redactTool_ == fasticc::RedactToolKind::Brush);
+                    add(kButtonRedactRect, interactive, drawing && redactTool_ == fasticc::RedactToolKind::Rectangle);
+                    add(kButtonRedactLasso, interactive, drawing && redactTool_ == fasticc::RedactToolKind::Lasso);
+                    const bool pointEditing = hasObjects && AnnotationPointMappingSupported();
+                    add(kEditorAnnotationEraser, interactive && pointEditing, pointEditing && editorAnnotationEraserMode_);
+                    add(kEditorAnnotationMove, interactive && pointEditing, pointEditing && editorAnnotationMoveMode_);
+                    add(kEditorAnnotationDeleteLast, interactive && hasObjects);
+                    add(kButtonRedactFill, interactive && !editorAnnotationEraserMode_);
                 }
                 break;
             }
@@ -22374,6 +22424,7 @@ void RefreshUiFeedbackTicker() {
             SetToolbarAutoHideStateImmediate(hidden, false);
         };
         NormalizeChromaCombineMode();
+        if (NormalizeEditorAnnotationTools()) LayoutToolbarButtons();
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         if (hwnd_ && IsWindow(hwnd_)) {
             NavigationUiTrace hostTrace(L"ToolbarHostProjection", navigationActiveSerial_, imageLoad_.CurrentGeneration());
@@ -22614,7 +22665,11 @@ void RefreshUiFeedbackTicker() {
         }
         UpdateCropDimensionsDisplay();
         SetControlEnabledIfChanged(redactBrushSizeButton_,
-            IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush);
+            IsRedactMode() && !editorAnnotationMoveMode_ &&
+            (editorAnnotationEraserMode_ ? CanEditAnnotationObjects() :
+                redactTool_ == fasticc::RedactToolKind::Brush));
+        SetControlEnabledIfChanged(redactEraserSizeEdit_, editorAnnotationEraserMode_ &&
+            !redactGestureActive_ && CanEditAnnotationObjects());
         sequenceSession_.BeginFrameControlUpdate();
         if (frameEdit_) SetControlTextIfChanged(frameEdit_, sequenceActive ? std::to_wstring(sequenceSession_.Cursor() + 1) : L"1");
         if (frameTotalLabel_) SetControlTextIfChanged(frameTotalLabel_, L"/ " + std::to_wstring(hasSequence ? sequenceSession_.Frames().size() : 0));
@@ -24103,6 +24158,9 @@ void RefreshUiFeedbackTicker() {
             case kButtonRedactBrush:
                 if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Brush);
                 return true;
+            case kEditorAnnotationEraser:
+                if (notification == BN_CLICKED) SetEditorAnnotationEraser();
+                return true;
             case kRedactFillRed:
                 if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
                 return true;
@@ -24286,18 +24344,34 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             case kEditorAnnotationMove:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
+                if (notification == BN_CLICKED && CanEditAnnotationObjects()) {
                     CancelEditorAnnotationMove();
+                    if (redactRightLoopTracking_) {
+                        redactRightLoopTracking_ = false;
+                        redactRightLoopTrail_.clear();
+                        EndPointerInteraction();
+                    }
+                    if (redactGestureActive_) ClearRedactGesture(false);
+                    EndRedactBrushSizeScrub();
+                    editorAnnotationEraserMode_ = false;
+                    redactBrushPreviewValid_ = false;
                     editorAnnotationMoveMode_ = !editorAnnotationMoveMode_;
                     if (!editorAnnotationMoveMode_) editorAnnotationSelectedId_ = 0u;
                     SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
-                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel();
+                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel(); InvalidateImageViewport();
                 }
                 return true;
             case kEditorAnnotationDeleteLast:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && !CurrentEditSessionState().annotation.objects.empty()) {
-                    const auto annotationId = editorAnnotationSelectedId_ != 0u
-                        ? editorAnnotationSelectedId_ : CurrentEditSessionState().annotation.objects.back().id;
+                if (notification == BN_CLICKED && HasErasableEditorAnnotations() && FullEditorVisible() &&
+                    CurrentOperationGate().CanMutateImage().allowed) {
+                    CancelEditorAnnotationMove();
+                    if (redactGestureActive_) ClearRedactGesture(false);
+                    const auto& objects = CurrentEditSessionState().annotation.objects;
+                    const auto* selected = EditorAnnotationById(editorAnnotationSelectedId_);
+                    const auto latest = std::find_if(objects.rbegin(), objects.rend(), IsErasableAnnotationObject);
+                    if (latest == objects.rend()) return true;
+                    const auto annotationId = selected && IsErasableAnnotationObject(*selected)
+                        ? selected->id : latest->id;
                     if (editWorkspaceRuntime_.Session().State().annotation.Remove(annotationId)) {
                         editorAnnotationSelectedId_ = 0u;
                         editWorkspaceRuntime_.Session().Checkpoint(L"删除批注对象");
@@ -24714,6 +24788,10 @@ void RefreshUiFeedbackTicker() {
 
     void HandleCommand(UINT id, UINT notification, HWND) {
         if (compareTransferLeaseActive_) return;
+        if (id == kEditAnnotationEraserSize) {
+            if (notification == EN_KILLFOCUS) CommitAnnotationEraserSizeInput();
+            return;
+        }
         if (HandleEditorParameterWidgetCommand(id, notification)) return;
         const bool transientPdfOcrSplit = pdfRuntime_.DocumentActive() &&
             ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
@@ -26745,7 +26823,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonCollageAdd || id == kButtonCollageGap || id == kButtonCollageBackground ||
             id == kButtonCollageUndo || id == kButtonCollageCancel || id == kButtonCollageExport ||
             id == kButtonRedactExit || id == kButtonRedactConfirm || id == kButtonRedactFill || id == kButtonRedactRect ||
-            id == kButtonRedactLasso || id == kButtonRedactBrush || id == kButtonRedactBrushSize ||
+            id == kButtonRedactLasso || id == kButtonRedactBrush || id == kButtonRedactBrushSize || id == kEditorAnnotationEraser ||
             (id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown) ||
             (id >= kEditorColorVibrance && id <= kEditorCropFlipVertical) ||
             (id > kEditorParameterCollapseBase && id < kEditorParameterCollapseBase + kEditorParameterCount) ||
@@ -26806,9 +26884,10 @@ void RefreshUiFeedbackTicker() {
             (id == kButtonCollageReorder && IsCollageMode() && collageSession_.Style().smartAllowReorder) ||
             (id == kButtonCollageSizeAuto && IsCollageMode() &&
                 collageSession_.Style().outputSizeLock == fasticc::CollageOutputSizeLock::Auto) ||
-            (id == kButtonRedactRect && IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Rectangle) ||
-            (id == kButtonRedactLasso && IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Lasso) ||
-            (id == kButtonRedactBrush && IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush) ||
+            (id == kButtonRedactRect && IsRedactMode() && !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_ && redactTool_ == fasticc::RedactToolKind::Rectangle) ||
+            (id == kButtonRedactLasso && IsRedactMode() && !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_ && redactTool_ == fasticc::RedactToolKind::Lasso) ||
+            (id == kButtonRedactBrush && IsRedactMode() && !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_ && redactTool_ == fasticc::RedactToolKind::Brush) ||
+            (id == kEditorAnnotationEraser && IsRedactMode() && editorAnnotationEraserMode_ && HasErasableEditorAnnotations()) ||
             (id == kEditorToolAutoOptimize && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::AutoOptimize) ||
             (id == kEditorToolColor && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::ColorAdjustment) ||
             (id == kEditorToolCrop && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) ||
@@ -26867,7 +26946,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonChromaAdd || id == kButtonChromaSubtract ||
             id == kButtonChromaBackgroundTransparent || id == kButtonChromaBackgroundColor ||
             id == kButtonRedactRect || id == kButtonRedactLasso ||
-            id == kButtonRedactBrush || id == kEditorAnnotationMove ||
+            id == kButtonRedactBrush || id == kEditorAnnotationMove || id == kEditorAnnotationEraser ||
             id == kButtonCropAspectLock ||
             id == kEditorCropFlipHorizontal || id == kEditorCropFlipVertical ||
             id == kButtonTransformTabCrop || id == kButtonTransformTabFixedSize || id == kButtonTransformTabExpand ||
@@ -27101,7 +27180,7 @@ void RefreshUiFeedbackTicker() {
         SetTextColor(item->hDC, text);
         // All textual toolbar actions share the UI font. This fixes the vertical
         // mismatch between 抠像 mode labels and the normal toolbar.
-        HFONT font = caption[0] != L'\0' ? controlFont_ : buttonFont_;
+        HFONT font = (caption[0] != L'\0' || id == kButtonRedactBrushSize) ? controlFont_ : buttonFont_;
         HFONT previousFont = nullptr;
         if (font) previousFont = static_cast<HFONT>(SelectObject(item->hDC, font));
 
@@ -27177,15 +27256,16 @@ void RefreshUiFeedbackTicker() {
                     item->hDC, swatch, radiusPx, swatchBase,
                     true, color, withBorder, borderCol, 1.0f);
             };
-            if (redactEffect_ == fasticc::RedactEffectKind::SolidRed) {
+            const auto displayedEffect = DisplayedEditorAnnotationEffect();
+            if (displayedEffect == fasticc::RedactEffectKind::SolidRed) {
                 fillRounded(RGB(236, 69, 62));
-            } else if (redactEffect_ == fasticc::RedactEffectKind::SolidGreen) {
+            } else if (displayedEffect == fasticc::RedactEffectKind::SolidGreen) {
                 fillRounded(RGB(55, 174, 91));
-            } else if (redactEffect_ == fasticc::RedactEffectKind::SolidBlack) {
+            } else if (displayedEffect == fasticc::RedactEffectKind::SolidBlack) {
                 fillRounded(RGB(34, 34, 34));
-            } else if (redactEffect_ == fasticc::RedactEffectKind::SolidWhite) {
+            } else if (displayedEffect == fasticc::RedactEffectKind::SolidWhite) {
                 fillRounded(RGB(250, 250, 250), true, RGB(184, 184, 184));
-            } else if (redactEffect_ == fasticc::RedactEffectKind::Mosaic) {
+            } else if (displayedEffect == fasticc::RedactEffectKind::Mosaic) {
                 const int clipRadius = std::max(4, static_cast<int>(std::lround(radiusPx * 2.0f)));
                 HRGN clipRgn = CreateRoundRectRgn(swatch.left, swatch.top, swatch.right + 1, swatch.bottom + 1,
                     clipRadius, clipRadius);
@@ -27225,7 +27305,7 @@ void RefreshUiFeedbackTicker() {
             DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
         } else if (id == kButtonRedactBrushSize) {
             const int trackLeft = rect.left + Ui(10);
-            const int trackRight = rect.right - Ui(10);
+            const int trackRight = rect.left + RedactBrushTrackRight(rect.right - rect.left);
             const int cy = (rect.top + rect.bottom) / 2;
             const int trackHalf = std::max(1, Ui(1));
             const COLORREF sliderBase = drawSurface ? background : baseColor;
@@ -27233,7 +27313,7 @@ void RefreshUiFeedbackTicker() {
             qiewer::editorshell::PaintSmoothRoundRect(
                 item->hDC, trackRect, static_cast<float>(trackHalf),
                 sliderBase, true, enabled ? RGB(205, 210, 216) : RGB(222, 224, 228), false, 0);
-            const float ratio = static_cast<float>(std::clamp(redactBrushDiameterPercent_, kRedactBrushSliderMinimum, kRedactBrushSliderMaximum)) /
+            const float ratio = static_cast<float>(std::clamp(ActiveRedactBrushSliderValue(), kRedactBrushSliderMinimum, kRedactBrushSliderMaximum)) /
                 static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum);
             const int thumbX = trackLeft + static_cast<int>(std::lround((trackRight - trackLeft) * ratio));
             if (thumbX > trackLeft) {
@@ -27355,8 +27435,16 @@ void RefreshUiFeedbackTicker() {
             RECT textRect = rect;
             // Keep text geometrically centered; do not apply the traditional
             // one-pixel pressed offset, which made 取消/确认 look misaligned.
-            DrawTextW(item->hDC, caption, -1, &textRect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (id == kEditorAnnotationEraser || (FullEditorVisible() &&
+                (id == kButtonRedactRect || id == kButtonRedactLasso || id == kButtonRedactBrush))) {
+                // Preserve the four-column row at narrow widths. Ellipsis is a
+                // fallback; the native tooltip retains the complete tool name.
+                DrawTextW(item->hDC, caption, -1, &textRect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            } else {
+                DrawTextW(item->hDC, caption, -1, &textRect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
 
         if (id == kButtonSave && settings_.autoSaveEdits) {
@@ -39241,7 +39329,8 @@ void RefreshUiFeedbackTicker() {
                 const D2D1_SIZE_U sourceSize = useTiledPresentation
                     ? D2D1::SizeU(normalTiledPresentation_.width, normalTiledPresentation_.height)
                     : displayBitmap->GetPixelSize();
-                const bool cropCanvasRotated = !editInspectionPresentation && IsCropMode() &&
+                const bool cropCanvasRotated = !editInspectionPresentation &&
+                    (IsCropMode() || ConfirmedCropAwaitingPreview()) &&
                     cropHasSelection_ && std::fabs(cropRotationDegrees_) > 0.001f;
                 const bool isProxyImage = displayBitmap == bitmap_
                     ? (IsChromaMode() || !currentImage_ || currentImage_->displayProxy)
@@ -39338,7 +39427,8 @@ void RefreshUiFeedbackTicker() {
                 if (cropCanvasRotated || std::fabs(rotationAngle) > 0.01f || flipAnimating) {
                     renderTarget_->SetTransform(previousTransform);
                 }
-                if (!editInspectionPresentation && CropOverlayInteractive()) DrawCropOverlay(destination);
+                if (!editInspectionPresentation && (CropOverlayInteractive() || ConfirmedCropAwaitingPreview()))
+                    DrawCropOverlay(destination);
                 if (!editInspectionPresentation && IsSplitMode()) DrawSplitOverlay(destination);
                 if (!editInspectionPresentation && IsRedactMode()) DrawRedactOverlay();
                 if (clipToOcrImagePane) renderTarget_->PopAxisAlignedClip();
@@ -46609,13 +46699,16 @@ void RefreshUiFeedbackTicker() {
         FileIdentityRecord candidateIdentity = (knownIdentity && knownIdentity->valid)
             ? *knownIdentity : CachedFolderIdentity(displayedPath);
 
-        if (usingFlipModelPipeline_ && !swapChainIsHdr16F_ && EnvD2dHdrMode() != 0 &&
-            !hdr16FLatchedOnMonitor_ &&
-            (image->usedEmbeddedIcc || CurrentSourcePrefersWideGamutOrHdr()) &&
-            HostMonitorUsesAdvancedColorD2d(hwnd_)) {
-            hdr16FLatchedOnMonitor_ = true;
-            DiscardDeviceResources(false);
-            EnsureRenderTarget();
+        {
+            NavigationUiTrace phase(L"DisplayLoadedImage.HdrCheck",navigationActiveSerial_,imageLoad_.CurrentGeneration());
+            if (usingFlipModelPipeline_ && !swapChainIsHdr16F_ && EnvD2dHdrMode() != 0 &&
+                !hdr16FLatchedOnMonitor_ &&
+                (image->usedEmbeddedIcc || CurrentSourcePrefersWideGamutOrHdr()) &&
+                HostMonitorUsesAdvancedColorD2d(hwnd_)) {
+                hdr16FLatchedOnMonitor_ = true;
+                DiscardDeviceResources(false);
+                EnsureRenderTarget();
+            }
         }
 
         // Keep the already-presented image/bitmap logically paired until a complete
@@ -46624,8 +46717,12 @@ void RefreshUiFeedbackTicker() {
         // "new source + old GPU bitmap" presentation after an upload failure.
         ID2D1Bitmap* preparedBitmap = nullptr;
         D2dTiledPresentation preparedTiledPresentation;
-        const bool usedNormalGpuCache = !SequenceActive() && !IsCompareVisualMode() &&
-            AcquireNormalGpuBitmap(displayedPath, image, &preparedBitmap, knownIdentity);
+        bool usedNormalGpuCache=false;
+        {
+            NavigationUiTrace phase(L"DisplayLoadedImage.CacheLookup",navigationActiveSerial_,imageLoad_.CurrentGeneration());
+            usedNormalGpuCache=!SequenceActive() && !IsCompareVisualMode() &&
+                AcquireNormalGpuBitmap(displayedPath,image,&preparedBitmap,knownIdentity);
+        }
         if (BrowseDiagEnabled()) {
             fasticc::AppendDiagnosticLog(L"NAV_DIAG",
                 L"event=display_begin qpc=" + std::to_wstring(fasticc::QueryPerformanceTicks()) +
@@ -46672,9 +46769,11 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.SetForegroundActive(true);
         }
         const ULONGLONG gpuPrepareStartedAt = usedNormalGpuCache ? 0u : GetTickCount64();
-        const HRESULT hr = usedNormalGpuCache
-            ? S_OK
-            : PrepareD2dPresentation(image, &preparedBitmap, preparedTiledPresentation);
+        HRESULT hr=S_OK;
+        if (!usedNormalGpuCache) {
+            NavigationUiTrace phase(L"DisplayLoadedImage.GpuPrepare",navigationActiveSerial_,imageLoad_.CurrentGeneration());
+            hr=PrepareD2dPresentation(image,&preparedBitmap,preparedTiledPresentation);
+        }
         if (BrowseDiagEnabled() && !usedNormalGpuCache) {
             const ULONGLONG gpuPrepareEndedAt = GetTickCount64();
             const ULONGLONG gpuPrepareElapsed =
@@ -57095,6 +57194,11 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::RedactGesture:
                 redactGestureActive_ = false;
                 redactGesturePoints_.clear();
+                editorAnnotationEraserPendingIds_.clear();
+                editorAnnotationEraserDragged_ = false;
+                editorAnnotationEraserOutside_ = false;
+                redactBrushPreviewValid_ = false;
+                InvalidateImageViewport();
                 break;
             case fasticc::PointerInteractionOwner::RedactRightLoop:
                 redactRightLoopTracking_ = false;
@@ -57477,6 +57581,7 @@ void RefreshUiFeedbackTicker() {
                 return true;
             }
             case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
+                UpdateEditorAnnotationMove(x, y);
                 ConfirmEditorAnnotationMove();
                 return true;
             }
@@ -57861,7 +57966,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (IsRedactMode()) {
             if (editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                const auto h=EditorAnnotationResizeHit(x,y);
+                SetCursor(LoadCursorW(nullptr,h?EditorAnnotationResizeCursor(h):IDC_HAND));
             } else {
                 UpdateRedactBrushCursorPreview(x, y);
             }
@@ -58062,8 +58168,8 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F destination = DestinationRect();
         if (destination.right <= destination.left || destination.bottom <= destination.top) return;
         const bool haveGesture = redactGestureActive_ && !redactGesturePoints_.empty();
-        const bool showBrushPreview = redactTool_ == fasticc::RedactToolKind::Brush &&
-            redactBrushPreviewValid_ && redactBrushSizeScrubbing_;
+        const bool showBrushPreview = !editorAnnotationMoveMode_ && redactBrushPreviewValid_ &&
+            (!haveGesture && (editorAnnotationEraserMode_ || redactTool_ == fasticc::RedactToolKind::Brush));
         const auto* selectedObject = editorAnnotationSelectedId_ != 0u
             ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
         const bool showSelectedOutline = selectedObject && !selectedObject->points.empty();
@@ -58078,7 +58184,16 @@ void RefreshUiFeedbackTicker() {
         const float brushDiameterPx = brushRadiusPx * 2.0f;
 
         if (haveGesture) {
-            if (redactTool_ == fasticc::RedactToolKind::Rectangle && redactGesturePoints_.size() >= 2u) {
+            if (editorAnnotationEraserMode_) {
+                accent->SetOpacity(0.80f);
+                auto previous = RedactPointToScreen(redactGesturePoints_.front());
+                for (const auto& p : redactGesturePoints_) {
+                    const auto current = RedactPointToScreen(p);
+                    renderTarget_->DrawLine(previous, current, accent, UiF(1.5f));
+                    previous = current;
+                }
+                if (!editorAnnotationEraserOutside_) DrawEditorAnnotationEraserCircle(previous,accent);
+            } else if (redactTool_ == fasticc::RedactToolKind::Rectangle && redactGesturePoints_.size() >= 2u) {
                 const auto a = RedactPointToScreen(redactGesturePoints_.front());
                 const auto b = RedactPointToScreen(redactGesturePoints_.back());
                 const D2D1_RECT_F r = D2D1::RectF(std::min(a.x, b.x), std::min(a.y, b.y),
@@ -58135,7 +58250,10 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
-        if (showBrushPreview) {
+        if (showBrushPreview && editorAnnotationEraserMode_) {
+            accent->SetOpacity(0.90f);
+            DrawEditorAnnotationEraserCircle(redactBrushPreviewPoint_,accent);
+        } else if (showBrushPreview) {
             // Brush diameter ghost is fixed at the image centre while the size slider is dragged.
             // This makes size comparison stable and independent of cursor position.
             const D2D1_POINT_2F center = redactBrushPreviewPoint_;
@@ -58152,18 +58270,33 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(outer);
         }
 
+        if (editorAnnotationEraserMode_ && haveGesture) {
+            for (const auto id : editorAnnotationEraserPendingIds_) {
+                const auto* object = EditorAnnotationById(id);
+                if (!object || object->points.empty()) continue;
+                const auto bounds=EditorAnnotationObjectBounds(*object);
+                const fasticc::RedactPoint corners[]{{bounds.left, bounds.top}, {bounds.right, bounds.top},
+                    {bounds.right, bounds.bottom}, {bounds.left, bounds.bottom}};
+                D2D1_POINT_2F screen[4]{};
+                for (std::size_t i = 0; i < 4u; ++i)
+                    screen[i] = EditorAnnotationSourceToScreen(corners[i]);
+                accent->SetOpacity(0.95f);
+                for (std::size_t i = 0; i < 4u; ++i)
+                    renderTarget_->DrawLine(screen[i], screen[(i + 1u) % 4u], accent, UiF(2.0f));
+            }
+        }
         if (showSelectedOutline) {
-            D2D1_POINT_2F p0 = RedactPointToScreen(selectedObject->points.front());
-            float minX = p0.x, maxX = p0.x, minY = p0.y, maxY = p0.y;
-            for (const auto& pt : selectedObject->points) {
-                const D2D1_POINT_2F s = RedactPointToScreen(pt);
+            const auto bounds=EditorAnnotationObjectBounds(*selectedObject);
+            const fasticc::RedactPoint corners[]{{bounds.left,bounds.top},{bounds.right,bounds.top},
+                {bounds.right,bounds.bottom},{bounds.left,bounds.bottom}};
+            const auto p0=EditorAnnotationSourceToScreen(corners[0]);
+            float minX=p0.x,maxX=p0.x,minY=p0.y,maxY=p0.y;
+            for (const auto& pt:corners) {
+                const auto s=EditorAnnotationSourceToScreen(pt);
                 minX = std::min(minX, s.x); maxX = std::max(maxX, s.x);
                 minY = std::min(minY, s.y); maxY = std::max(maxY, s.y);
             }
-            const float pad = selectedObject->tool == fasticc::RedactToolKind::Brush
-                ? std::max(UiF(5.0f), selectedObject->brushRadius *
-                    std::min(destination.right - destination.left, destination.bottom - destination.top))
-                : UiF(5.0f);
+            const float pad=UiF(1.0f);
             const D2D1_RECT_F selBox = D2D1::RectF(minX - pad, minY - pad, maxX + pad, maxY + pad);
             ID2D1SolidColorBrush* whiteSel = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f));
             if (whiteSel) {
@@ -58174,7 +58307,13 @@ void RefreshUiFeedbackTicker() {
                 SafeRelease(whiteSel);
             }
             accent->SetOpacity(0.98f);
-            renderTarget_->DrawRectangle(selBox, accent, UiF(1.5f));
+            for (unsigned i=0;i<4u;++i)
+                renderTarget_->DrawLine(EditorAnnotationSourceToScreen(corners[i]),
+                    EditorAnnotationSourceToScreen(corners[(i+1u)%4u]),accent,UiF(1.5f));
+            for (const auto& handle : EditorAnnotationResizeHandles(*selectedObject)) {
+                const float r = UiF(3.5f);
+                renderTarget_->FillRectangle(D2D1::RectF(handle.x-r, handle.y-r, handle.x+r, handle.y+r), accent);
+            }
         }
 
         accent->SetOpacity(1.0f);
@@ -58185,30 +58324,104 @@ void RefreshUiFeedbackTicker() {
     void ClearRedactGesture(bool repaint = true) {
         redactGestureActive_ = false;
         redactGesturePoints_.clear();
-        if (GetCapture() == hwnd_) ReleaseCapture();
+        editorAnnotationEraserPendingIds_.clear();
+        editorAnnotationEraserDragged_ = false;
+        editorAnnotationEraserOutside_ = false;
+        if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::RedactGesture) EndPointerInteraction();
+        else if (GetCapture() == hwnd_) ReleaseCapture();
         if (repaint) InvalidateImageViewport();
     }
 
-    void UpdateRedactBrushCursorPreview(int, int) {
-        // Brush-size preview is deliberately anchored at the image centre.
-        // Cursor movement must not move or repaint the diameter ghost.
+    void UpdateRedactBrushCursorPreview(int x, int y) {
+        if (redactBrushSizeScrubbing_) return;
+        const bool brush = !editorAnnotationMoveMode_ && redactTool_ == fasticc::RedactToolKind::Brush;
+        const RECT viewport = ImageViewportRect();
+        const bool inside = x >= viewport.left && x < viewport.right && y >= viewport.top && y < viewport.bottom;
+        const bool valid = inside && (editorAnnotationEraserMode_
+            ? CanEditAnnotationObjects() && EditorEraserPointFromScreen(x, y).has_value()
+            : brush && RedactPointFromScreen(x, y, false).has_value());
+        const auto point = D2D1::Point2F(static_cast<float>(x), static_cast<float>(y));
+        if (valid == redactBrushPreviewValid_ && (!valid ||
+            (point.x == redactBrushPreviewPoint_.x && point.y == redactBrushPreviewPoint_.y))) return;
+        redactBrushPreviewValid_ = valid;
+        redactBrushPreviewPoint_ = point;
+        InvalidateImageViewport();
     }
 
     void BeginRedactGesture(int x, int y) {
         if (!IsRedactMode() || !currentImage_) return;
-        const auto point = RedactPointFromScreen(x, y, false);
+        if (FullEditorVisible() && !CurrentOperationGate().CanMutateImage().allowed) return;
+        if (editorAnnotationEraserMode_ && !CanEditAnnotationObjects()) return;
+        const auto point = editorAnnotationEraserMode_ ? EditorEraserPointFromScreen(x, y)
+            : RedactPointFromScreen(x, y, false);
         if (!point) return;
-        if (redactTool_ == fasticc::RedactToolKind::Brush) EnsureRedactBrushPreviewPoint();
+        if (!editorAnnotationEraserMode_ && redactTool_ == fasticc::RedactToolKind::Brush) EnsureRedactBrushPreviewPoint();
         redactGestureActive_ = true;
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back(*point);
-        if (redactTool_ == fasticc::RedactToolKind::Rectangle) redactGesturePoints_.push_back(*point);
+        if (editorAnnotationEraserMode_) {
+            editorAnnotationEraserStart_ = {static_cast<float>(x), static_cast<float>(y)};
+            editorAnnotationEraserDragged_ = false;
+            editorAnnotationEraserOutside_ = false;
+            editorAnnotationEraserStartVersion_ = editWorkspaceRuntime_.Session().StateVersion();
+            editorAnnotationEraserStartDestination_=DestinationRect();
+            editorAnnotationEraserPendingIds_ = EditorAnnotationEraseHits(redactGesturePoints_, true);
+        }
+        if (!editorAnnotationEraserMode_ && redactTool_ == fasticc::RedactToolKind::Rectangle) redactGesturePoints_.push_back(*point);
         BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactGesture);
         InvalidateImageViewport();
     }
 
-    void UpdateRedactGesture(int x, int y) {
+    void UpdateRedactGesture(int x, int y, bool finalSample = false) {
         if (!redactGestureActive_ || redactGesturePoints_.empty()) return;
+        if (editorAnnotationEraserMode_) {
+            if (!CanEditAnnotationObjects() || editWorkspaceRuntime_.Session().StateVersion() != editorAnnotationEraserStartVersion_ ||
+                !SamePreviewDestination(editorAnnotationEraserStartDestination_,DestinationRect())) {
+                ClearRedactGesture();
+                return;
+            }
+            const auto p = EditorEraserPointFromScreen(x, y);
+            if (!p) {
+                // Break the path; never clamp or bridge across an outside excursion.
+                editorAnnotationEraserOutside_ = true;
+                redactBrushPreviewValid_ = false;
+                if (!editorAnnotationEraserDragged_) editorAnnotationEraserPendingIds_.clear();
+                InvalidateImageViewport();
+                return;
+            }
+            if (editorAnnotationEraserOutside_) {
+                if (finalSample) return;
+                const fasticc::RedactPoint screen{static_cast<float>(x), static_cast<float>(y)};
+                if (!editorAnnotationEraserDragged_ &&
+                    !fasticc::annotation_geometry::DragThresholdExceeded(editorAnnotationEraserStart_, screen, UiF(4.0f))) return;
+                editorAnnotationEraserOutside_ = false;
+                editorAnnotationEraserDragged_ = true;
+                redactGesturePoints_.assign(1u, *p);
+                const auto hits = EditorAnnotationEraseHits({*p}, false, &editorAnnotationEraserPendingIds_);
+                editorAnnotationEraserPendingIds_.insert(editorAnnotationEraserPendingIds_.end(), hits.begin(), hits.end());
+                InvalidateImageViewport();
+                return;
+            }
+            const bool promotingClick = !editorAnnotationEraserDragged_;
+            if (promotingClick) {
+                const fasticc::RedactPoint screen{static_cast<float>(x), static_cast<float>(y)};
+                if (!fasticc::annotation_geometry::DragThresholdExceeded(editorAnnotationEraserStart_, screen, UiF(4.0f))) return;
+                editorAnnotationEraserDragged_ = true;
+                editorAnnotationEraserPendingIds_.clear();
+            }
+            const auto last = redactGesturePoints_.back();
+            const bool samePoint = last.u == p->u && last.v == p->v;
+            if (samePoint && !promotingClick) return;
+            if (!samePoint) redactGesturePoints_.push_back(*p);
+            const auto hits = EditorAnnotationEraseHits({last, *p}, false,
+                &editorAnnotationEraserPendingIds_);
+            for (const auto id : hits) {
+                if (std::find(editorAnnotationEraserPendingIds_.begin(), editorAnnotationEraserPendingIds_.end(), id) == editorAnnotationEraserPendingIds_.end())
+                    editorAnnotationEraserPendingIds_.push_back(id);
+            }
+            InvalidateImageViewport();
+            return;
+        }
         const auto point = RedactPointFromScreen(x, y, true);
         if (!point) return;
         if (redactTool_ == fasticc::RedactToolKind::Rectangle) {
@@ -58225,7 +58438,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ApplyCurrentRedactGesture() {
-        if (!IsRedactMode() || !currentImage_ || redactGesturePoints_.empty()) return;
+        if (!IsRedactMode() || !currentImage_ || redactGesturePoints_.empty() || editorAnnotationEraserMode_) return;
+        if (FullEditorVisible() && !CurrentOperationGate().CanMutateImage().allowed) return;
         fasticc::EditOperation operation;
         operation.kind = fasticc::EditOperationKind::Redact;
         operation.redactTool = redactTool_;
@@ -58249,13 +58463,28 @@ void RefreshUiFeedbackTicker() {
             fasticc::AnnotationObject object;
             object.tool = operation.redactTool;
             object.effect = operation.redactEffect;
-            const auto& crop = CurrentEditSessionState().crop;
-            const float cropScale = crop.IsIdentity() ? 1.0f : std::max(0.01f, std::min(
-                std::fabs(crop.right - crop.left), std::fabs(crop.bottom - crop.top)));
-            object.brushRadius = operation.redactBrushRadius * cropScale;
-            object.points.reserve(operation.redactPoints.size());
-            for (const auto& point : operation.redactPoints) {
-                object.points.push_back(fasticc::MapRenderedPointToOriginal(point.u, point.v, crop));
+            fasticc::annotation_projection::Extent source{};
+            const auto map=EditorAnnotationProjection(&source);
+            if (!map.valid) return;
+            const auto axes=map.CircleAxes(1.0,source);
+            const double ax=std::hypot(axes.first.x*map.output.w,axes.first.y*map.output.h);
+            const double ay=std::hypot(axes.second.x*map.output.w,axes.second.y*map.output.h);
+            const double scale=std::max(1e-9,std::min(ax,ay));
+            object.brushRadius=static_cast<float>(std::clamp(
+                operation.redactBrushRadius*std::min(map.output.w,map.output.h)/
+                    (scale*std::max(1u,std::min(source.w,source.h))),0.0,0.25));
+            auto points=operation.redactPoints;
+            if (object.tool==fasticc::RedactToolKind::Rectangle && points.size()>=2u &&
+                std::fabs(map.map.a*map.map.b)+std::fabs(map.map.c*map.map.d)>1e-9) {
+                const auto a=points[0],b=points[1];
+                points={a,{b.u,a.v},b,{a.u,b.v}};
+                object.tool=fasticc::RedactToolKind::Lasso;
+            }
+            object.points.reserve(points.size());
+            for (const auto& p:points) {
+                const auto q=map.Unproject(p.u,p.v);
+                if (!q) return; // background has no original annotation coordinate
+                object.points.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});
             }
             editWorkspaceRuntime_.Session().State().annotation.Add(std::move(object));
             editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");
@@ -58298,14 +58527,26 @@ void RefreshUiFeedbackTicker() {
 
     void EndRedactGesture(int x, int y) {
         if (!redactGestureActive_) return;
-        UpdateRedactGesture(x, y);
-        ApplyCurrentRedactGesture();
-        ClearRedactGesture(false);
+        UpdateRedactGesture(x, y, true);
+        if (!redactGestureActive_) return; // permission or version change cancelled capture
+        if (editorAnnotationEraserMode_) {
+            const bool valid = CanEditAnnotationObjects() &&
+                editWorkspaceRuntime_.Session().StateVersion() == editorAnnotationEraserStartVersion_ &&
+                (!editorAnnotationEraserOutside_ || editorAnnotationEraserDragged_);
+            const auto version = editorAnnotationEraserStartVersion_;
+            auto hits = std::move(editorAnnotationEraserPendingIds_);
+            ClearRedactGesture(false);
+            // Commit exactly what was highlighted, never re-hit-test a changed view.
+            if (valid) CommitEditorAnnotationEraseHits(hits, version);
+        } else {
+            ApplyCurrentRedactGesture();
+            ClearRedactGesture(false);
+        }
         InvalidateImageViewport();
     }
 
     bool BeginRedactRightLoopGesture(int x, int y) {
-        if (!IsRedactMode() || !currentImage_ || !bitmap_) return false;
+        if (!IsRedactMode() || !currentImage_ || !bitmap_ || editorAnnotationMoveMode_ || editorAnnotationEraserMode_) return false;
         const D2D1_RECT_F destination = DestinationRect();
         if (!IsPointInsideRect(destination, static_cast<float>(x), static_cast<float>(y))) return false;
         ClearRedactGesture(false);
@@ -58328,7 +58569,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ApplyMosaicLassoPoints(const std::vector<fasticc::RedactPoint>& points) {
-        if (!IsRedactMode() || points.size() < 3u) return;
+        if (!IsRedactMode() || points.size() < 3u || editorAnnotationMoveMode_ || editorAnnotationEraserMode_) return;
         const auto savedTool = redactTool_;
         const auto savedEffect = redactEffect_;
         auto savedPoints = std::move(redactGesturePoints_);
@@ -58392,6 +58633,7 @@ void RefreshUiFeedbackTicker() {
         redactGestureActive_ = false;
         redactGesturePoints_.clear();
         redactBrushPreviewValid_ = false;
+        editorAnnotationEraserMode_ = false;
         redactTool_ = fasticc::RedactToolKind::Brush;
         redactEffect_ = fasticc::RedactEffectKind::Mosaic;
         redactBrushRadius_ = RedactBrushRadiusFromSlider(redactBrushDiameterPercent_);
@@ -60205,93 +60447,216 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool EditorScreenPointToOriginal(int x, int y, fasticc::RedactPoint& point) const {
-        if (!editWorkspaceRuntime_.Active() || !currentImage_ || currentImage_->width == 0u || currentImage_->height == 0u) return false;
-        const D2D1_RECT_F destination = DestinationRect();
-        if (!IsPointInsideRect(destination, static_cast<float>(x), static_cast<float>(y))) return false;
-        const D2D1_POINT_2F imagePoint = ScreenToImagePoint(static_cast<float>(x), static_cast<float>(y));
-        const float u = currentImage_->width > 1u
-            ? std::clamp(imagePoint.x / static_cast<float>(currentImage_->width - 1u), 0.0f, 1.0f) : 0.0f;
-        const float v = currentImage_->height > 1u
-            ? std::clamp(imagePoint.y / static_cast<float>(currentImage_->height - 1u), 0.0f, 1.0f) : 0.0f;
-        point = fasticc::MapRenderedPointToOriginal(u, v, CurrentEditSessionState().crop);
+        if (!editWorkspaceRuntime_.Active()) return false;
+        const auto rendered = EditorEraserPointFromScreen(x, y);
+        if (!rendered) return false;
+        const auto original=EditorAnnotationUnproject(*rendered);
+        if (!original) return false;
+        point=*original;
         return true;
     }
 
-    fasticc::AnnotationObject* EditorAnnotationById(std::uint64_t id) {
+    const fasticc::AnnotationObject* EditorAnnotationById(std::uint64_t id) const {
         if (id == 0u) return nullptr;
+        for (const auto& object : CurrentEditSessionState().annotation.objects) {
+            if (object.id == id) return &object;
+        }
+        return nullptr;
+    }
+
+    fasticc::AnnotationObject* MutableEditorAnnotationById(std::uint64_t id) {
+        if (!EditorAnnotationById(id)) return nullptr;
         for (auto& object : editWorkspaceRuntime_.Session().State().annotation.objects) {
             if (object.id == id) return &object;
         }
         return nullptr;
     }
 
+    fasticc::annotation_geometry::Bounds EditorAnnotationObjectBounds(
+            const fasticc::AnnotationObject& object) const noexcept {
+        using namespace fasticc::annotation_geometry;
+        auto b=PointBounds(object.points);
+        if (object.tool==fasticc::RedactToolKind::Brush) {
+            const auto size=EditorAnnotationSourcePixels();
+            const float r=fasticc::annotation_raster::BrushRadius(object.brushRadius,size.w,size.h);
+            b=ExpandBounds(b,r/static_cast<float>(std::max(2u,size.w)-1u),
+                r/static_cast<float>(std::max(2u,size.h)-1u));
+        }
+        return b;
+    }
+
+    std::vector<fasticc::annotation_geometry::ScreenResizeHandle> EditorAnnotationResizeHandles(
+            const fasticc::AnnotationObject& object) const {
+        using namespace fasticc::annotation_geometry;
+        const auto map=EditorAnnotationProjection();
+        if (!editorAnnotationMoveMode_ || !IsErasableAnnotationObject(object) || !map.valid) return {};
+        const auto centerline=PointBounds(object.points);
+        const bool dot=object.tool==fasticc::RedactToolKind::Brush &&
+            centerline.Width()==0 && centerline.Height()==0;
+        const bool horizontal=dot||centerline.Width()>0,vertical=dot||centerline.Height()>0;
+        const auto bounds=EditorAnnotationObjectBounds(object);
+        const auto d=DestinationRect();
+        const auto v=ImageViewportRect();
+        const float inset=UiF(5.0f);
+        const Bounds canvas{std::max(d.left,static_cast<float>(v.left)),std::max(d.top,static_cast<float>(v.top)),
+            std::min(d.right,static_cast<float>(v.right)),std::min(d.bottom,static_cast<float>(v.bottom))};
+        if (canvas.Width()<=2*inset || canvas.Height()<=2*inset) return {};
+        const Bounds safe{canvas.left+inset,canvas.top+inset,canvas.right-inset,canvas.bottom-inset};
+        const float cu=(bounds.left+bounds.right)*.5f,cv=(bounds.top+bounds.bottom)*.5f;
+        const fasticc::RedactPoint points[]{{bounds.left,bounds.top},{cu,bounds.top},
+            {bounds.right,bounds.top},{bounds.right,cv},{bounds.right,bounds.bottom},
+            {cu,bounds.bottom},{bounds.left,bounds.bottom},{bounds.left,cv}};
+        const unsigned directions[]{Left|Top,Top,Right|Top,Right,Right|Bottom,Bottom,Left|Bottom,Left};
+        std::vector<ScreenResizeHandle> handles;
+        for (std::size_t i=0;i<8u;++i) {
+            const auto dir=directions[i];
+            if ((!horizontal&&(dir&(Left|Right)))||(!vertical&&(dir&(Top|Bottom)))) continue;
+            if (!map.IsVisibleSource(points[i].u,points[i].v)) continue;
+            const auto q=EditorAnnotationSourceToScreen(points[i]);
+            if (q.x<canvas.left||q.x>canvas.right||q.y<canvas.top||q.y>canvas.bottom) continue;
+            handles.push_back({dir,std::clamp(q.x,safe.left,safe.right),std::clamp(q.y,safe.top,safe.bottom)});
+        }
+        if (handles.empty()) return {};
+        if (handles.size()==1u) return handles;
+        const auto separated=SeparateResizeHandles(handles,safe,UiF(14.0f));
+        if (!separated.empty()) return separated;
+        // A tiny or partially clipped object must not expose overlapping targets.
+        // Keep distinct visible directions; omit only handles which collide.
+        std::vector<ScreenResizeHandle> distinct;
+        for (const auto& h:handles) {
+            if (std::none_of(distinct.begin(),distinct.end(),[&](const auto& q){
+                    return std::hypot(h.x-q.x,h.y-q.y)<UiF(14.0f);})) distinct.push_back(h);
+        }
+        return distinct;
+    }
+
+    unsigned EditorAnnotationResizeHit(int x, int y) const {
+        const auto* selected = EditorAnnotationById(editorAnnotationSelectedId_);
+        return selected ? fasticc::annotation_geometry::HitResizeHandle(
+            EditorAnnotationResizeHandles(*selected), static_cast<float>(x), static_cast<float>(y), UiF(6.0f)) : 0u;
+    }
+
+    LPCWSTR EditorAnnotationResizeCursor(unsigned handle) const {
+        using namespace fasticc::annotation_geometry;
+        if (handle != 0u && !CurrentEditSessionState().crop.IsIdentity()) {
+            const auto* selected=EditorAnnotationById(editorAnnotationSelectedId_);
+            if (selected) {
+                const auto handles=EditorAnnotationResizeHandles(*selected);
+                const unsigned opposite=((handle&Left)?static_cast<unsigned>(Right):0u)|((handle&Right)?static_cast<unsigned>(Left):0u)|
+                    ((handle&Top)?static_cast<unsigned>(Bottom):0u)|((handle&Bottom)?static_cast<unsigned>(Top):0u);
+                const auto a=std::find_if(handles.begin(),handles.end(),[handle](const auto& h){return h.direction==handle;});
+                const auto b=std::find_if(handles.begin(),handles.end(),[opposite](const auto& h){return h.direction==opposite;});
+                if (a!=handles.end() && b!=handles.end()) {
+                    const float dx=a->x-b->x,dy=a->y-b->y;
+                    if (std::fabs(dy)<0.414214f*std::fabs(dx)) return IDC_SIZEWE;
+                    if (std::fabs(dx)<0.414214f*std::fabs(dy)) return IDC_SIZENS;
+                    return dx*dy>=0.0f?IDC_SIZENWSE:IDC_SIZENESW;
+                }
+            }
+        }
+        if (handle == (Left|Top) || handle == (Right|Bottom)) return IDC_SIZENWSE;
+        if (handle == (Right|Top) || handle == (Left|Bottom)) return IDC_SIZENESW;
+        if (handle & (Left|Right)) return IDC_SIZEWE;
+        if (handle & (Top|Bottom)) return IDC_SIZENS;
+        return IDC_SIZEALL;
+    }
+
     std::uint64_t HitTestEditorAnnotation(const fasticc::RedactPoint& point) const {
-        const auto& objects = CurrentEditSessionState().annotation.objects;
-        for (auto it = objects.rbegin(); it != objects.rend(); ++it) {
-            if (!it->enabled || it->points.empty()) continue;
-            float left = 1.0f, top = 1.0f, right = 0.0f, bottom = 0.0f;
-            for (const auto& p : it->points) {
-                left = std::min(left, p.u); top = std::min(top, p.v);
-                right = std::max(right, p.u); bottom = std::max(bottom, p.v);
-            }
-            const float tolerance = std::max(0.012f,
-                it->tool == fasticc::RedactToolKind::Brush ? it->brushRadius * 1.5f : 0.018f);
-            if (point.u >= left - tolerance && point.u <= right + tolerance &&
-                point.v >= top - tolerance && point.v <= bottom + tolerance) {
-                return it->id;
-            }
+        const auto& objects=CurrentEditSessionState().annotation.objects;
+        const auto size=EditorAnnotationSourcePixels();
+        const std::vector<fasticc::RedactPoint> path{point};
+        for (auto it=objects.rbegin();it!=objects.rend();++it) {
+            if (IsErasableAnnotationObject(*it) &&
+                fasticc::annotation_raster::SweepHit(EditorRasterShape(it->tool),it->points,path,
+                    size.w,size.h,it->brushRadius,0.75f)) return it->id;
         }
         return 0u;
     }
 
     bool BeginEditorAnnotationMove(int x, int y) {
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::Annotation || !editorAnnotationMoveMode_) return false;
+        if (!editorAnnotationMoveMode_ || !CanEditAnnotationObjects()) return false;
+        editorAnnotationResizeHandle_ = EditorAnnotationResizeHit(x, y);
         fasticc::RedactPoint point{};
         if (!EditorScreenPointToOriginal(x, y, point)) return true;
-        editorAnnotationSelectedId_ = HitTestEditorAnnotation(point);
+        if (editorAnnotationResizeHandle_ == 0u)
+            editorAnnotationSelectedId_ = HitTestEditorAnnotation(point);
         editorAnnotationMoveStartPoints_.clear();
         editorAnnotationMoveActive_ = false;
         editorAnnotationMoveChanged_ = false;
         if (auto* object = EditorAnnotationById(editorAnnotationSelectedId_)) {
             editorAnnotationMoveStartPoint_ = point;
             editorAnnotationMoveStartPoints_ = object->points;
+            editorAnnotationMoveStartRadius_ = object->brushRadius;
             editorAnnotationMoveActive_ = true;
             BeginPointerInteraction(fasticc::PointerInteractionOwner::EditorAnnotationMove);
-            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            SetCursor(LoadCursorW(nullptr, EditorAnnotationResizeCursor(editorAnnotationResizeHandle_)));
         } else {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
         }
         UpdateToolbarState();
         InvalidateToolbarPanel();
+        InvalidateImageViewport();
         return true;
     }
 
     void UpdateEditorAnnotationMove(int x, int y) {
         if (!editorAnnotationMoveActive_) return;
+        if (!CanEditAnnotationObjects()) { CancelEditorAnnotationMove(); return; }
         fasticc::RedactPoint point{};
         if (!EditorScreenPointToOriginal(x, y, point)) return;
-        auto* object = EditorAnnotationById(editorAnnotationSelectedId_);
+        const auto* object = EditorAnnotationById(editorAnnotationSelectedId_);
         if (!object || object->points.size() != editorAnnotationMoveStartPoints_.size()) return;
         const float du = point.u - editorAnnotationMoveStartPoint_.u;
         const float dv = point.v - editorAnnotationMoveStartPoint_.v;
-        editorAnnotationMoveChanged_ = std::fabs(du) > 0.00001f || std::fabs(dv) > 0.00001f;
-        for (std::size_t i = 0; i < object->points.size(); ++i) {
-            object->points[i].u = std::clamp(editorAnnotationMoveStartPoints_[i].u + du, 0.0f, 1.0f);
-            object->points[i].v = std::clamp(editorAnnotationMoveStartPoints_[i].v + dv, 0.0f, 1.0f);
+        std::vector<fasticc::RedactPoint> next;
+        const auto size=EditorAnnotationSourcePixels();
+        const float w=static_cast<float>(std::max(2u,size.w)-1u);
+        const float h=static_cast<float>(std::max(2u,size.h)-1u);
+        const float shortEdge=static_cast<float>(std::max(1u,std::min(size.w,size.h)));
+        const float normalized = std::isfinite(object->brushRadius) ? std::clamp(object->brushRadius, 0.0f, 0.25f) : 0.025f;
+        const float radius = object->tool == fasticc::RedactToolKind::Brush ? std::max(0.5f, normalized * shortEdge) : 0.0f;
+        float nextRadius=editorAnnotationMoveStartRadius_;
+        if (editorAnnotationResizeHandle_ != 0u) {
+            using namespace fasticc::annotation_geometry;
+            const auto from = PointBounds(editorAnnotationMoveStartPoints_);
+            if (object->tool == fasticc::RedactToolKind::Brush && from.Width()==0.0f && from.Height()==0.0f) {
+                next=editorAnnotationMoveStartPoints_;
+                nextRadius=ResizeDotRadius(from.left,from.top,w,h,shortEdge,editorAnnotationMoveStartRadius_,
+                    editorAnnotationResizeHandle_,du,dv);
+            } else {
+                const auto to = ResizeBoundsWithPadding(from, editorAnnotationResizeHandle_, du, dv,
+                    radius / w, radius / h, 1.0f / w, 1.0f / h);
+                if (from.left == to.left && from.top == to.top && from.right == to.right && from.bottom == to.bottom)
+                    next = editorAnnotationMoveStartPoints_;
+                else Resize(editorAnnotationMoveStartPoints_, next, from, to);
+            }
+        } else {
+            fasticc::annotation_geometry::TranslateWithRadius(editorAnnotationMoveStartPoints_, next, du, dv, radius / w, radius / h);
+        }
+        const auto same = [](const auto& a, const auto& b) { return a.u == b.u && a.v == b.v; };
+        editorAnnotationMoveChanged_ = nextRadius!=editorAnnotationMoveStartRadius_ ||
+            !std::equal(next.begin(), next.end(), editorAnnotationMoveStartPoints_.begin(), same);
+        if (nextRadius==object->brushRadius && std::equal(next.begin(), next.end(), object->points.begin(), same)) return;
+        if (auto* writable=MutableEditorAnnotationById(editorAnnotationSelectedId_)) {
+            writable->points = std::move(next);
+            writable->brushRadius = nextRadius;
         }
         RefreshEditSessionPreview();
     }
 
     void ConfirmEditorAnnotationMove() {
         if (!editorAnnotationMoveActive_) return;
+        if (!CanEditAnnotationObjects()) { CancelEditorAnnotationMove(); return; }
         editorAnnotationMoveActive_ = false;
         const bool changed = editorAnnotationMoveChanged_;
+        const bool resized = editorAnnotationResizeHandle_ != 0u;
+        editorAnnotationResizeHandle_ = 0u;
         editorAnnotationMoveChanged_ = false;
         if (GetCapture() == hwnd_) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
         if (changed) {
             ++editWorkspaceRuntime_.Session().State().annotation.revision;
-            editWorkspaceRuntime_.Session().Checkpoint(L"移动批注对象");
+            editWorkspaceRuntime_.Session().Checkpoint(resized ? L"缩放批注对象" : L"移动批注对象");
             RefreshEditSessionPreview();
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
             UpdateToolbarState();
@@ -60301,12 +60666,17 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelEditorAnnotationMove() {
+        editorAnnotationResizeHandle_ = 0u;
         if (!editorAnnotationMoveActive_) return;
         editorAnnotationMoveActive_ = false;
+        const bool changed = editorAnnotationMoveChanged_;
         editorAnnotationMoveChanged_ = false;
-        if (auto* object = EditorAnnotationById(editorAnnotationSelectedId_);
-            object && object->points.size() == editorAnnotationMoveStartPoints_.size()) {
-            object->points = editorAnnotationMoveStartPoints_;
+        if (changed) {
+            if (auto* object = MutableEditorAnnotationById(editorAnnotationSelectedId_);
+                object && object->points.size() == editorAnnotationMoveStartPoints_.size()) {
+                object->points = editorAnnotationMoveStartPoints_;
+                object->brushRadius = editorAnnotationMoveStartRadius_;
+            }
         }
         editorAnnotationMoveStartPoints_.clear();
         if (GetCapture() == hwnd_) ReleaseCapture();
@@ -60315,10 +60685,15 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SetEditorAnnotationEffect(fasticc::RedactEffectKind effect) {
-        redactEffect_ = effect;
-        if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation && editorAnnotationSelectedId_ != 0u) {
-            if (auto* object = EditorAnnotationById(editorAnnotationSelectedId_); object && object->effect != effect) {
-                object->effect = effect;
+        if (editorAnnotationEraserMode_ || (FullEditorVisible() && !CurrentOperationGate().CanMutateImage().allowed) ||
+            (editorAnnotationMoveMode_ && !CanEditAnnotationObjects())) return;
+        if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
+        const auto* selected = editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active() &&
+            editActiveTool_ == fasticc::EditTool::Annotation ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
+        if (!selected) redactEffect_ = effect;
+        if (selected) {
+            if (selected->effect != effect) {
+                MutableEditorAnnotationById(editorAnnotationSelectedId_)->effect = effect;
                 ++editWorkspaceRuntime_.Session().State().annotation.revision;
                 editWorkspaceRuntime_.Session().Checkpoint(L"修改批注对象");
                 dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
@@ -60748,6 +61123,19 @@ void RefreshUiFeedbackTicker() {
         bitmap_ = preparedBitmap;
         normalTiledPresentation_ = std::move(preparedTiles);
         currentBitmapPayload_ = currentImage_;
+        if (editWorkspaceRuntime_.Session().Active() && editActiveTool_!=fasticc::EditTool::CropTransform) {
+            annotationProjectionContext_=editWorkspaceRuntime_.ContextEpoch();
+            annotationProjectionCrop_=CurrentEditSessionState().crop;
+            annotationProjectionBase_=CurrentEditSessionState().renderBaseState;
+        }
+        if (ConfirmedCropAwaitingPreview()) {
+            pendingConfirmedCropVersion_ = pendingConfirmedCropContext_ = 0u;
+            StopSmoothZoomTicker();
+            zoomAnimating_ = zoomEaseInOut_ = false;
+            fitMode_ = true;
+            actualZoom_ = zoomTarget_ = 1.0f;
+            panX_ = panY_ = 0.0f;
+        }
         if (cacheable && bitmap_ && !reused && !normalTiledPresentation_.Valid()) {
             fasticc::GpuFrameEntry entry{};
             entry.bitmap = bitmap_;
@@ -61421,6 +61809,8 @@ void RefreshUiFeedbackTicker() {
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
         editActiveTool_ = FullEditorVisible() ? fasticc::EditTool::ColorAdjustment : fasticc::EditTool::None;
+        pendingConfirmedCropVersion_ = editWorkspaceRuntime_.Session().StateVersion();
+        pendingConfirmedCropContext_ = editWorkspaceRuntime_.ContextEpoch();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         RefreshEditSessionPreview();
         UpdateEditorControlTexts();
@@ -61557,7 +61947,8 @@ void RefreshUiFeedbackTicker() {
                 !close(crop.scale, 1.0) || !close(crop.rotationDegrees, degrees);
         }
         if (editActiveTool_ == fasticc::EditTool::Mask) return HasPendingChromaAction();
-        if (editActiveTool_ == fasticc::EditTool::Annotation) return editorAnnotationMoveActive_;
+        if (editActiveTool_ == fasticc::EditTool::Annotation)
+            return editorAnnotationMoveActive_ || redactGestureActive_ || redactRightLoopTracking_ || redactBrushSizeScrubbing_;
         return false;
     }
 
@@ -61582,7 +61973,10 @@ void RefreshUiFeedbackTicker() {
             chromaPreviewDistanceCache_.reset();
         } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
             CancelEditorAnnotationMove();
+            EndRedactBrushSizeScrub();
             editorAnnotationMoveMode_ = false;
+            editorAnnotationEraserMode_ = false;
+            redactBrushPreviewValid_ = false;
             editorAnnotationSelectedId_ = 0u;
             editorAnnotationMoveStartPoints_.clear();
             ClearRedactGesture(false);
@@ -61651,6 +62045,7 @@ void RefreshUiFeedbackTicker() {
                 EnsureRedactControls();
                 redactTool_ = fasticc::RedactToolKind::Brush;
                 editorAnnotationMoveMode_ = false;
+                editorAnnotationEraserMode_ = false;
                 editorAnnotationSelectedId_ = 0u;
                 SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             } else {
@@ -62413,6 +62808,16 @@ void RefreshUiFeedbackTicker() {
     bool PrepareEditorHistoryNavigation() {
         if (!editWorkspaceRuntime_.Session().Active()) return false;
         EndEditorParameterScrub();
+        if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
+            CancelEditorAnnotationMove();
+            EndRedactBrushSizeScrub();
+            if (redactGestureActive_) ClearRedactGesture(false);
+            if (redactRightLoopTracking_) {
+                redactRightLoopTracking_ = false;
+                redactRightLoopTrail_.clear();
+                EndPointerInteraction();
+            }
+        }
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Mask &&
             HasPendingChromaAction()) {
             // Match Chroma's existing Undo semantics: the first history action
@@ -69724,9 +70129,14 @@ void RefreshUiFeedbackTicker() {
                 }
                 if (wroteBackToSource && editWorkspaceRuntime_.Active()) {
                     if (result->cropOutput) {
-                        // The crop workspace still displays an uncropped working canvas.
-                        // Reload once after the atomic commit/exit so browse mode shows
-                        // the exact pixels now on disk.
+                        // Prefer the completed crop preview over a pre-crop browse snapshot.
+                        // The loader still verifies the committed source and upgrades quality.
+                        if (ConfirmedCropAwaitingPreview() && result->pendingPreview) {
+                            PresentEditSessionPreview(result->pendingPreview,L"",false);
+                        }
+                        if (!ConfirmedCropAwaitingPreview()) {
+                            fitMode_=true;actualZoom_=zoomTarget_=1.0f;panX_=panY_=0.0f;
+                        }
                         editBrowseReloadAfterExit_ = true;
                     } else {
                         CaptureEditBrowseFrameSnapshot(true);
@@ -82830,6 +83240,8 @@ private:
     POINT cropDragStartScreen_{};
     bool cropDragMoved_ = false;
     float cropRotationDegrees_ = 0.0f;
+    std::uint64_t pendingConfirmedCropVersion_ = 0u;
+    std::uint64_t pendingConfirmedCropContext_ = 0u;
     float cropStartRotationDegrees_ = 0.0f;
     float cropRotateStartMouseRadians_ = 0.0f;
     D2D1_POINT_2F cropStartMouseImage_{};
@@ -83051,7 +83463,9 @@ private:
     HWND redactRectButton_ = nullptr;
     HWND redactLassoButton_ = nullptr;
     HWND redactBrushButton_ = nullptr;
+    HWND redactEraserButton_ = nullptr;
     HWND redactBrushSizeButton_ = nullptr;
+    HWND redactEraserSizeEdit_ = nullptr;
     HWND autoOptimizeButton_ = nullptr;
     HWND editorToolAutoButton_ = nullptr;
     HWND editorToolColorButton_ = nullptr;
@@ -83209,6 +83623,18 @@ private:
     fasticc::RedactToolKind redactTool_ = fasticc::RedactToolKind::Brush;
     fasticc::RedactEffectKind redactEffect_ = fasticc::RedactEffectKind::Mosaic;
     int redactBrushDiameterPercent_ = 60;
+    bool editorAnnotationEraserMode_ = false;
+    int editorAnnotationEraserDiameterPx_ = 12;
+    fasticc::RedactPoint editorAnnotationEraserStart_{};
+    D2D1_RECT_F editorAnnotationEraserStartDestination_{};
+    fasticc::CropTransformState annotationProjectionCrop_{};
+    std::uint64_t annotationProjectionContext_=0u;
+    std::shared_ptr<const fasticc::EditSessionState> annotationProjectionBase_;
+    bool editorAnnotationEraserDragged_ = false;
+    bool editorAnnotationEraserOutside_ = false;
+    std::uint64_t editorAnnotationEraserStartVersion_ = 0u;
+    std::vector<std::uint64_t> editorAnnotationEraserPendingIds_;
+    int editorAnnotationEraserWheelRemainder_ = 0;
     float redactBrushRadius_ = 0.025f;
     bool redactBrushSizeScrubbing_ = false;
     D2D1_POINT_2F redactBrushPreviewPoint_{};
@@ -83315,6 +83741,8 @@ private:
     bool editorAnnotationMoveMode_ = false;
     bool editorAnnotationMoveActive_ = false;
     bool editorAnnotationMoveChanged_ = false;
+    unsigned editorAnnotationResizeHandle_ = 0u;
+    float editorAnnotationMoveStartRadius_ = 0.025f;
     std::uint64_t editorAnnotationSelectedId_ = 0u;
     fasticc::RedactPoint editorAnnotationMoveStartPoint_{};
     std::vector<fasticc::RedactPoint> editorAnnotationMoveStartPoints_;

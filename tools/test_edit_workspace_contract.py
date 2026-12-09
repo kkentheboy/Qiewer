@@ -153,10 +153,11 @@ for token in ('AnnotationObject', 'MapRenderedPointToOriginal',
     assert token in annotation_apply, token
 assert 'AppendRecipeOperation' not in annotation_apply
 assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
-assert 'L"移动对象 ✓" : L"移动对象"' in VIEWER_APP_IMPL
-assert 'L"手绘 ✓" : L"手绘"' in VIEWER_APP_IMPL
-assert 'L"矩形 ✓" : L"矩形"' in VIEWER_APP_IMPL
-assert 'L"套索 ✓" : L"套索"' in VIEWER_APP_IMPL
+for label in ('移动对象', '手绘', '矩形', '套索', '橡皮擦'):
+    assert f'L"{label}")' in VIEWER_APP_IMPL
+assert 'HasErasableEditorAnnotations()' in MAIN
+assert 'CommitEditorAnnotationEraseHits(hits, version)' in MAIN
+assert 'auto hits = std::move(editorAnnotationEraserPendingIds_);' in MAIN
 assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
 assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
 assert 'void UpdateAnnotationToolButtonCaptions()' in VIEWER_APP_IMPL
@@ -166,13 +167,12 @@ annotation_caption_helper = VIEWER_APP_IMPL.index('void UpdateAnnotationToolButt
 annotation_set_tool = VIEWER_APP_IMPL.index('void SetRedactTool(')
 assert annotation_caption_helper < annotation_marker < annotation_set_tool
 annotation_caption_body = VIEWER_APP_IMPL[annotation_caption_helper:annotation_marker]
-assert 'const bool moveActive = annotationActive && editorAnnotationMoveMode_;' in annotation_caption_body
-assert 'const bool drawActive = annotationActive && !moveActive;' in annotation_caption_body
-for tool in ('Rectangle', 'Lasso', 'Brush'):
-    assert f'drawActive && redactTool_ == fasticc::RedactToolKind::{tool}' in annotation_caption_body
-assert 'moveActive ? L"移动对象 ✓" : L"移动对象"' in annotation_caption_body
+assert '✓' not in annotation_caption_body
+for control in ('redactRectButton_', 'redactLassoButton_', 'redactBrushButton_', 'redactEraserButton_', 'editorAnnotationMoveButton_'):
+    assert f'SetControlTextIfChanged({control},' in annotation_caption_body
+assert 'const bool drawing = !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_;' in MAIN
 annotation_control_lookup = VIEWER_APP_IMPL[VIEWER_APP_IMPL.index('HWND EditorControlForInspectorAction('):]
-for tool in ('Rect', 'Lasso', 'Brush', 'Move'):
+for tool in ('Rect', 'Lasso', 'Brush', 'Eraser', 'Move'):
     start = annotation_control_lookup.index(f'case EditorInspectorActionId::Annotation{tool}:')
     end = annotation_control_lookup.index('case EditorInspectorActionId::', start + 5)
     assert 'SetControlTextIfChanged' not in annotation_control_lookup[start:end]
@@ -193,7 +193,7 @@ assert 'const bool leavingMoveMode = editorAnnotationMoveMode_;' in annotation_s
 assert 'CancelEditorAnnotationMove();' in annotation_set_tool_body
 assert 'editorAnnotationMoveMode_ = false;' in annotation_set_tool_body
 assert 'editorAnnotationSelectedId_ = 0u;' in annotation_set_tool_body
-assert 'if (redactTool_ == tool && !leavingMoveMode)' in annotation_set_tool_body
+assert 'if (redactTool_ == tool && !leavingMoveMode && !leavingEraserMode)' in annotation_set_tool_body
 assert annotation_set_tool_body.index('CancelEditorAnnotationMove();') < annotation_set_tool_body.index('redactTool_ = tool;')
 assert annotation_set_tool_body.index('if (redactGestureActive_) ClearRedactGesture(false);') < annotation_set_tool_body.index('redactTool_ = tool;')
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN

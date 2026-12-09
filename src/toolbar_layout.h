@@ -209,6 +209,8 @@ enum class EditorInspectorActionId : unsigned char {
     TransformExpandBgWhite = 56,
     MaskToleranceValue = 57,
     MaskConnectivityValue = 58,
+    AnnotationEraser = 59,
+    AnnotationEraserSizeValue = 60,
 };
 
 struct EditorInspectorLayoutInput {
@@ -221,6 +223,7 @@ struct EditorInspectorLayoutInput {
     std::array<bool, kEditorParameterKindCount> expandedParameters{};
     bool annotationBrushActive = false;
     bool annotationMoveMode = false;
+    bool annotationEraserActive = false;
     CropTransformSubMode cropTransformMode = CropTransformSubMode::Crop;
     bool cropTransformResizeNeedsFitChoice = false;
     bool cropTransformResizeContain = true;

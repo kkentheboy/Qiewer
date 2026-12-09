@@ -282,7 +282,8 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
     EditTool tool,
     CropTransformSubMode cropTransformMode,
     bool cropTransformResizeNeedsFitChoice,
-    bool cropTransformResizeContain) {
+    bool cropTransformResizeContain,
+    bool annotationEraserActive) {
     using Action = EditorInspectorActionId;
     using Shape = InspectorActionRowShape;
 
@@ -387,14 +388,22 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
     }();
     static const std::vector<InspectorCardDefinition> annotation = {
         {EditorCardId::AnnotationTool, L"绘制工具", false, {
-            ActionRow(Shape::ThreeColumns, {Action::AnnotationBrush, Action::AnnotationRect,
-                Action::AnnotationLasso})}},
+            ActionRow(Shape::FourColumns, {Action::AnnotationBrush, Action::AnnotationRect,
+                Action::AnnotationLasso, Action::AnnotationEraser})}},
         {EditorCardId::AnnotationObjectTools, L"对象操作", false, {
             ActionRow(Shape::Full, {Action::AnnotationMove})}},
         {EditorCardId::RedactionStyle, L"遮盖效果", false, {
             ActionRow(Shape::Full, {Action::AnnotationFill})}},
         {EditorCardId::BrushSize, L"画笔大小", true, {
             ActionRow(Shape::Full, {Action::AnnotationBrushSize})}}};
+    static const std::vector<InspectorCardDefinition> annotationEraser = [] {
+        auto result = annotation;
+        result.erase(result.begin() + 2); // no fill setting in eraser mode
+        result.back().title = L"橡皮擦大小（px）";
+        result.back().rows = {ActionRow(Shape::ParameterValuePair,
+            {Action::AnnotationBrushSize, Action::AnnotationEraserSizeValue})};
+        return result;
+    }();
 
     switch (tool) {
         case EditTool::ColorAdjustment: return definitions[0];
@@ -410,7 +419,7 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     return definitions[6];
             }
         case EditTool::Mask: return definitions[7];
-        case EditTool::Annotation: return annotation;
+        case EditTool::Annotation: return annotationEraserActive ? annotationEraser : annotation;
         case EditTool::None:
         default: {
             static const std::vector<InspectorCardDefinition> empty;
@@ -635,11 +644,13 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
     const float innerWidth = innerRight - innerLeft;
     const float innerWidthDip = innerWidth / uiScale;
 
+    const bool eraser = input.annotationEraserActive && !input.annotationMoveMode;
     const auto& cards = InspectorCardDefinitions(
         input.tool, input.cropTransformMode, input.cropTransformResizeNeedsFitChoice,
-        input.cropTransformResizeContain);
+        input.cropTransformResizeContain, eraser);
     const std::size_t cardCount = input.tool == EditTool::Annotation &&
-        (!input.annotationBrushActive || input.annotationMoveMode) ? cards.size() - 1u : cards.size();
+        ((!input.annotationBrushActive && !eraser) || input.annotationMoveMode)
+        ? cards.size() - 1u : cards.size();
     const auto& trailingRows = InspectorTrailingRows(input.tool);
     layout.contentHeightDip = InspectorContentHeightDip(cards, cardCount, trailingRows, input, innerWidthDip);
 

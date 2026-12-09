@@ -3129,6 +3129,12 @@
         const auto annotationToolBefore = redactTool_;
         const auto annotationEffectBefore = redactEffect_;
         const bool annotationMoveModeBefore = editorAnnotationMoveMode_;
+        if (!HasErasableEditorAnnotations()) {
+            SetEditorAnnotationEraser();
+            UpdateToolbarState();
+            check(!editorAnnotationEraserMode_ && redactEraserButton_ && !IsWindowEnabled(redactEraserButton_),
+                L"Annotation eraser is disabled and cannot activate with empty content");
+        }
         const auto addAnnotationFixture = [this](
             fasticc::RedactToolKind tool, std::initializer_list<fasticc::RedactPoint> points) {
             SetRedactTool(tool);
@@ -3163,6 +3169,100 @@
 
         check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
             L"Annotation overlap hit testing selects the newest topmost object");
+        const auto eraserBefore = CurrentEditSessionState();
+        const auto eraserBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const auto readVersion = editWorkspaceRuntime_.Session().StateVersion();
+        check(EditorAnnotationById(annotationLassoId) != nullptr && HasErasableEditorAnnotations() &&
+            editWorkspaceRuntime_.Session().StateVersion() == readVersion,
+            L"Annotation read-only lookup and availability do not change Session version");
+        SetEditorAnnotationEraser();
+        check(editorAnnotationEraserMode_ && !editorAnnotationMoveMode_ && IsWindowEnabled(redactEraserButton_),
+            L"Annotation eraser activates only with drawable objects");
+        if (redactEraserSizeEdit_) {
+            const auto sizeVersion=editWorkspaceRuntime_.Session().StateVersion();
+            SetWindowTextW(redactEraserSizeEdit_,L"999");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==200, L"Annotation numeric eraser size clamps upper bound");
+            SetWindowTextW(redactEraserSizeEdit_,L"0");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==1, L"Annotation numeric eraser size clamps lower bound");
+            SetWindowTextW(redactEraserSizeEdit_,L"");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==1, L"Annotation blank size restores last value");
+            SetRedactBrushDiameterPercent(11);
+            wchar_t sizeText[8]{};
+            GetWindowTextW(redactEraserSizeEdit_,sizeText,static_cast<int>(std::size(sizeText)));
+            check(std::wstring_view(sizeText)==L"12" && editWorkspaceRuntime_.Session().StateVersion()==sizeVersion &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==eraserBeforeNode,
+                L"Annotation slider synchronizes numeric input without creating Session history");
+        } else check(false,L"Annotation eraser numeric edit exists");
+        const auto emptyPathVersion = editWorkspaceRuntime_.Session().StateVersion();
+        ApplyEditorAnnotationEraseGesture({});
+        check(editWorkspaceRuntime_.Session().StateVersion() == emptyPathVersion &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation empty eraser path is a true no-op");
+        const auto gestureCenter = RedactPointToScreen({0.50f, 0.50f});
+        const int eraserX = static_cast<int>(std::lround(gestureCenter.x));
+        const int eraserY = static_cast<int>(std::lround(gestureCenter.y));
+        BeginRedactGesture(eraserX, eraserY);
+        UpdateRedactGesture(eraserX + std::max(1, Ui(1)), eraserY);
+        check(redactGestureActive_ && !editorAnnotationEraserDragged_ &&
+            redactGesturePoints_.size() == 1u && editorAnnotationEraserPendingIds_.size() == 1u,
+            L"Annotation small pointer jitter remains a topmost-only eraser click");
+        ClearRedactGesture(false);
+        check(editorAnnotationEraserPendingIds_.empty() &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser cancel clears pending objects without history");
+        BeginRedactGesture(eraserX, eraserY);
+        const auto eraseViewport = ImageViewportRect();
+        UpdateRedactGesture(eraseViewport.left - Ui(10), eraserY);
+        EndRedactGesture(eraserX, eraserY);
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser click leaving canvas is cancelled, no clamped edge hit");
+        // A stale commit must not touch Session, even if its IDs still exist.
+        const auto beforeStaleCommit = editWorkspaceRuntime_.Session().StateVersion();
+        CommitEditorAnnotationEraseHits({annotationLassoId}, beforeStaleCommit ^ 1u);
+        check(editWorkspaceRuntime_.Session().StateVersion() == beforeStaleCommit &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode &&
+            HistoryEquivalent(eraserBefore, CurrentEditSessionState()),
+            L"Annotation eraser rejects stale pending IDs without mutation");
+        BeginRedactGesture(eraserX, eraserY);
+        const auto confirmedClickIds = editorAnnotationEraserPendingIds_;
+        EndRedactGesture(eraserX, eraserY);
+        check(confirmedClickIds.size() == 1u && confirmedClickIds.front() == annotationLassoId,
+            L"Annotation eraser click commits the exact highlighted ID");
+        check(!EditorAnnotationById(annotationLassoId) && EditorAnnotationById(annotationRectangleId) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != eraserBeforeNode,
+            L"Annotation click eraser removes only topmost object");
+        UndoEditSessionState();
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()), L"Annotation eraser Undo restores exact state");
+        RedoEditSessionState();
+        check(!EditorAnnotationById(annotationLassoId), L"Annotation eraser Redo removes the same object");
+        UndoEditSessionState();
+        // The actual drag path must commit its preview IDs as one undo operation.
+        SetEditorAnnotationEraser();
+        const auto dragEnd = RedactPointToScreen({0.60f, 0.50f});
+        const int dragX = static_cast<int>(std::lround(dragEnd.x));
+        const int dragY = static_cast<int>(std::lround(dragEnd.y));
+        BeginRedactGesture(eraserX, eraserY);
+        UpdateRedactGesture(dragX, dragY);
+        const auto dragIds = editorAnnotationEraserPendingIds_;
+        check(editorAnnotationEraserDragged_ &&
+            std::find(dragIds.begin(), dragIds.end(), annotationRectangleId) != dragIds.end() &&
+            std::find(dragIds.begin(), dragIds.end(), annotationLassoId) != dragIds.end() &&
+            HistoryEquivalent(eraserBefore, CurrentEditSessionState()),
+            L"Annotation eraser drag highlights overlapping objects before mutating Session");
+        EndRedactGesture(dragX, dragY);
+        check(!dragIds.empty() &&
+            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) { return EditorAnnotationById(id) == nullptr; }) &&
+            CurrentEditSessionState().annotation.objects.size() + dragIds.size() == eraserBefore.annotation.objects.size(),
+            L"Annotation eraser drag removes exactly the pending IDs");
+        UndoEditSessionState();
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser drag is restored by a single Undo");
+        SetRedactTool(fasticc::RedactToolKind::Lasso);
 
         // Re-selecting the active drawing tool while object mode is enabled must
         // leave move mode and clear stale selection, even though the tool kind
@@ -3175,11 +3275,12 @@
             redactTool_ == sameDrawingTool,
             L"Annotation re-selecting the current drawing tool exits move mode and clears selection");
 
-        const auto annotationCaptionChecked = [](HWND control) {
-            wchar_t caption[64]{};
+        const auto annotationCaptionChecked = [this](HWND control) {
             if (!control) return false;
-            GetWindowTextW(control, caption, static_cast<int>(std::size(caption)));
-            return std::wstring_view(caption).find(L'✓') != std::wstring_view::npos;
+            const auto spec = BuildToolbarPresentationSpec();
+            const auto id = static_cast<UINT>(GetDlgCtrlID(control));
+            for (const auto& button : spec.buttons) if (button.id == id) return button.checked;
+            return false;
         };
         check(annotationCaptionChecked(redactLassoButton_) &&
             !annotationCaptionChecked(redactRectButton_) &&
@@ -3254,6 +3355,52 @@
              std::fabs(lassoAfterMoveRedo->points.front().v - lassoPointBeforeMove.v) > 0.0001f),
             L"Annotation move Redo reapplies object coordinates");
 
+        // Exercise the production resize targets, cancellation and one-node history.
+        if (const auto* resizeObject = EditorAnnotationById(annotationLassoId)) {
+            const auto resizeBefore = CurrentEditSessionState();
+            const auto resizeBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            const auto resizeBoundsBefore = fasticc::annotation_geometry::PointBounds(resizeObject->points);
+            const auto resizeHandles = EditorAnnotationResizeHandles(*resizeObject);
+            const auto resizeRight = std::find_if(resizeHandles.begin(), resizeHandles.end(), [](const auto& h) {
+                return h.direction == fasticc::annotation_geometry::Right;
+            });
+            check(resizeRight != resizeHandles.end(), L"Annotation selected lasso exposes a right resize handle");
+            if (resizeRight != resizeHandles.end()) {
+                const int rx = static_cast<int>(std::lround(resizeRight->x));
+                const int ry = static_cast<int>(std::lround(resizeRight->y));
+                BeginEditorAnnotationMove(rx, ry);
+                check(editorAnnotationResizeHandle_ == fasticc::annotation_geometry::Right &&
+                    editorAnnotationSelectedId_ == annotationLassoId,
+                    L"Annotation resize handle takes precedence over underlying objects");
+                UpdateEditorAnnotationMove(rx - Ui(12), ry);
+                CancelEditorAnnotationMove();
+                check(HistoryEquivalent(resizeBefore, CurrentEditSessionState()) &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == resizeBeforeNode,
+                    L"Annotation cancelled resize restores geometry without adding history");
+                BeginEditorAnnotationMove(rx, ry);
+                UpdateEditorAnnotationMove(rx - Ui(12), ry);
+                ConfirmEditorAnnotationMove();
+                const auto* afterResize = EditorAnnotationById(annotationLassoId);
+                if (afterResize) {
+                    const auto boundsAfterResize = fasticc::annotation_geometry::PointBounds(afterResize->points);
+                    check(boundsAfterResize.Width() < resizeBoundsBefore.Width() &&
+                        std::fabs(boundsAfterResize.left - resizeBoundsBefore.left) < 0.0001f &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != resizeBeforeNode,
+                        L"Annotation resize keeps the opposite edge fixed and checkpoints once");
+                } else check(false, L"Annotation resize preserves the selected object ID");
+                const auto resizeAfter = CurrentEditSessionState();
+                if (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != resizeBeforeNode) {
+                    UndoEditSessionState();
+                    check(HistoryEquivalent(resizeBefore, CurrentEditSessionState()) &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == resizeBeforeNode,
+                        L"Annotation one Undo restores resize baseline");
+                    RedoEditSessionState();
+                    check(HistoryEquivalent(resizeAfter, CurrentEditSessionState()),
+                        L"Annotation Redo restores resized geometry");
+                    UndoEditSessionState();
+                }
+            }
+        } else check(false, L"Annotation resize fixture object exists");
         const auto effectHistoryNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
         const auto* lassoAfterEffect = EditorAnnotationById(annotationLassoId);
@@ -3307,6 +3454,11 @@
         check(HistoryEquivalent(annotationInteractionBaseline, CurrentEditSessionState()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationInteractionBaselineNode,
             L"Annotation interaction tests restore the exact Session baseline");
+        if (!HasErasableEditorAnnotations()) {
+            UpdateToolbarState();
+            check(!editorAnnotationEraserMode_ && !editorAnnotationMoveMode_ && !IsWindowEnabled(redactEraserButton_),
+                L"Annotation last-object history removal exits dependent modes and disables eraser");
+        }
         editorAnnotationSelectedId_ = 0u;
         editorAnnotationMoveMode_ = annotationMoveModeBefore;
         redactTool_ = annotationToolBefore;
