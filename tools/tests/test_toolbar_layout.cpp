@@ -620,8 +620,39 @@ void TestTransformInspectorAcrossDpiAndWidths() {
                 CHECK(!layout.cards.empty());
                 CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformModeTabs) != nullptr);
                 CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformImageParameters) != nullptr);
-                CHECK(FindInspectorAction(layout, Action::TransformApply) != nullptr ==
-                    (mode != Mode::Crop));
+                const auto* transformApply = FindInspectorAction(layout, Action::TransformApply);
+                CHECK((transformApply != nullptr) == (mode != Mode::Crop));
+                CHECK(FindInspectorAction(layout, Action::TransformReset) == nullptr);
+                const auto* originalParameters = FindInspectorAction(layout, Action::TransformImageOriginal);
+                const auto* outputParameters = FindInspectorAction(layout, Action::TransformImageOutput);
+                CHECK(originalParameters && outputParameters);
+                if (originalParameters && outputParameters) {
+                    CHECK(originalParameters->bounds.bottom <= outputParameters->bounds.top);
+                }
+                if (mode != Mode::Crop && transformApply) {
+                    const auto* module = FindInspectorCard(layout, fasticc::EditorCardId::CanvasTransformModule);
+                    CHECK(module != nullptr && transformApply->bounds.bottom <= module->bounds.bottom + 0.5f);
+                    float previousActionBottom = 0.0f;
+                    for (const auto& action : layout.actions) {
+                        if (!action.visible || action.cardId != fasticc::EditorCardId::CanvasTransformModule ||
+                            action.id == Action::TransformApply) continue;
+                        previousActionBottom = std::max(previousActionBottom, action.bounds.bottom);
+                    }
+                    CHECK(transformApply->bounds.bottom >= previousActionBottom);
+                }
+                for (std::size_t a = 0u; a < layout.actions.size(); ++a) {
+                    const auto& first = layout.actions[a];
+                    if (!first.visible) continue;
+                    for (std::size_t b = a + 1u; b < layout.actions.size(); ++b) {
+                        const auto& second = layout.actions[b];
+                        if (!second.visible || first.cardId != second.cardId) continue;
+                        const float overlapWidth = std::min(first.bounds.right, second.bounds.right) -
+                            std::max(first.bounds.left, second.bounds.left);
+                        const float overlapHeight = std::min(first.bounds.bottom, second.bounds.bottom) -
+                            std::max(first.bounds.top, second.bounds.top);
+                        CHECK(overlapWidth <= 0.5f || overlapHeight <= 0.5f);
+                    }
+                }
                 CHECK(FindInspectorAction(layout, Action::TransformReset) == nullptr);
                 CHECK((FindInspectorCard(layout, fasticc::EditorCardId::TransformUnitDpi) != nullptr) ==
                     (mode == Mode::FixedSize));
