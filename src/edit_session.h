@@ -154,6 +154,8 @@ RecipeDimensions ResolveCropResizeDimensions(
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept;
 
+// Returns empty dimensions if an enabled resize or expansion exceeds the
+// actual output resource budget. Untransformed source dimensions remain valid.
 RecipeDimensions ResolveCropOutputDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,

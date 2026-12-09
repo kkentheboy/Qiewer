@@ -363,6 +363,11 @@ not a rounded proxy's pixel ratio, and projects the contain or cover geometry
 onto the actual preview frame. Resize and expansion reject logical output
 sizes beyond `CanScaleImageToDimensions` before proxy reduction; expansion
 uses widened addition and does not saturate a rejected logical dimension.
+The composed resize/expand chain is checked before allocating a rendered
+intermediate. `ResolveCropOutputDimensions` uses the same logical budget and
+returns empty dimensions for a rejected transformed output (the Inspector
+displays a dash instead of an impossible size). Untransformed source dimensions
+are not limited by this output-allocation check.
 A previous full-resolution transform's output dimensions, rather than its
 original source provenance, determine full-resolution replay eligibility.
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,

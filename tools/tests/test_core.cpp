@@ -3668,6 +3668,66 @@ void TestCanvasTransformAndAlphaLoss() {
     hugeExpand.expandTopPx = 20000u;
     CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
 
+    // The Inspector's logical dimensions must use the same limits as rendering.
+    const auto rejectedResize = ResolveCropOutputDimensions(100u, 50u, roundedResize);
+    CHECK(rejectedResize.width == 0u && rejectedResize.height == 0u);
+    const auto rejectedExpand = ResolveCropOutputDimensions(100u, 50u, hugeExpand);
+    CHECK(rejectedExpand.width == 0u && rejectedExpand.height == 0u);
+    hugeExpand.expandLeftPx = 0xffffffffu;
+    hugeExpand.expandRightPx = 1u;
+    const auto rejectedOverflow = ResolveCropOutputDimensions(100u, 50u, hugeExpand);
+    CHECK(rejectedOverflow.width == 0u && rejectedOverflow.height == 0u);
+    CropTransformState combinedLimit;
+    combinedLimit.resizeEnabled = true;
+    combinedLimit.resizeWidthPx = 16000u;
+    combinedLimit.resizeHeightPx = 16000u;
+    const auto legalResize = ResolveCropOutputDimensions(100u, 50u, combinedLimit);
+    CHECK(legalResize.width == 16000u && legalResize.height == 16000u);
+    combinedLimit.expandEnabled = true;
+    combinedLimit.expandRightPx = 1u;
+    const auto illegalCombined = ResolveCropOutputDimensions(100u, 50u, combinedLimit);
+    CHECK(illegalCombined.width == 0u && illegalCombined.height == 0u);
+    // The combined output is rejected before either render stage is started.
+    unsigned cancelChecks = 0u;
+    auto rejectedChain = RenderCropTransformPreview(roundedProxy, combinedLimit,
+        [&cancelChecks]() { ++cancelChecks; return false; }, &renderErr);
+    CHECK(!rejectedChain && !renderErr.empty() && cancelChecks == 0u);
+
+    // Non-symmetric, odd-pixel expansion preserves each full-resolution source
+    // pixel at exactly (left, top), with a transparent border.
+    DecodedImage asymmetricSource;
+    asymmetricSource.width = 3u;
+    asymmetricSource.height = 2u;
+    asymmetricSource.srgbPixels = {1u, 2u, 3u, 255u, 4u, 5u, 6u, 255u, 7u, 8u, 9u, 255u,
+        10u, 11u, 12u, 255u, 13u, 14u, 15u, 255u, 16u, 17u, 18u, 255u};
+    CropTransformState asymmetric;
+    asymmetric.expandEnabled = true;
+    asymmetric.expandLeftPx = 1u;
+    asymmetric.expandRightPx = 4u;
+    asymmetric.expandTopPx = 2u;
+    asymmetric.expandBottomPx = 5u;
+    const auto asymmetricDims = ResolveCropOutputDimensions(3u, 2u, asymmetric);
+    CHECK(asymmetricDims.width == 8u && asymmetricDims.height == 9u);
+    auto asymmetricFrame = RenderCropTransformPreview(asymmetricSource, asymmetric, {}, &renderErr);
+    CHECK(asymmetricFrame && asymmetricFrame->width == 8u && asymmetricFrame->height == 9u);
+    if (asymmetricFrame && asymmetricFrame->width == 8u && asymmetricFrame->height == 9u) {
+        CHECK(asymmetricFrame->outputWidth == 8u && asymmetricFrame->outputHeight == 9u);
+        CHECK(!asymmetricFrame->displayProxy);
+        for (unsigned y = 0u; y < 9u; ++y) {
+            for (unsigned x = 0u; x < 8u; ++x) {
+                const auto off = (y * 8u + x) * 4u;
+                if (x >= 1u && x < 4u && y >= 2u && y < 4u) {
+                    const auto srcOff = ((y - 2u) * 3u + x - 1u) * 4u;
+                    for (unsigned c = 0u; c < 4u; ++c) {
+                        CHECK(asymmetricFrame->srgbPixels[off + c] == asymmetricSource.srgbPixels[srcOff + c]);
+                    }
+                } else {
+                    CHECK(asymmetricFrame->srgbPixels[off + 3u] == 0u);
+                }
+            }
+        }
+    }
+
     // A neutral crop is also an identity when resize/expand/DPI is already
     // present. It must preserve the prior committed operation and history.
     DocumentSession neutralCrop;

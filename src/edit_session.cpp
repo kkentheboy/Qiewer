@@ -1275,6 +1275,28 @@ EditRecipe BuildCropBaseRecipe(const CropTransformState& crop, bool applyCrop) {
     return recipe;
 }
 
+RecipeDimensions ResolveCanvasExpandDimensions(
+    std::uint32_t logicalW, std::uint32_t logicalH, const CropTransformState& crop) noexcept {
+    if (logicalW == 0u || logicalH == 0u) return {};
+    if (!crop.HasExpand()) return {logicalW, logicalH};
+    const std::uint64_t w = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
+    const std::uint64_t h = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
+    if (w > std::numeric_limits<std::uint32_t>::max() ||
+        h > std::numeric_limits<std::uint32_t>::max() ||
+        !CanScaleImageToDimensions(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return {};
+    return {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)};
+}
+
+RecipeDimensions ResolveCanvasOutputFromBase(
+    RecipeDimensions base, const CropTransformState& crop) noexcept {
+    if (base.width == 0u || base.height == 0u) return {};
+    if (crop.HasResize()) {
+        if (!CanScaleImageToDimensions(crop.resizeWidthPx, crop.resizeHeightPx)) return {};
+        base = {crop.resizeWidthPx, crop.resizeHeightPx};
+    }
+    return ResolveCanvasExpandDimensions(base.width, base.height, crop);
+}
+
 std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     const DecodedImage& source,
     const CropTransformState& crop,
@@ -1456,13 +1478,8 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage) {
     if (!crop.HasExpand()) return CloneImage(source);
-    const std::uint64_t nextLogicalW = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
-    const std::uint64_t nextLogicalH = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
-    if (logicalW == 0u || logicalH == 0u ||
-        nextLogicalW > std::numeric_limits<std::uint32_t>::max() ||
-        nextLogicalH > std::numeric_limits<std::uint32_t>::max() ||
-        !CanScaleImageToDimensions(static_cast<std::uint32_t>(nextLogicalW),
-            static_cast<std::uint32_t>(nextLogicalH))) {
+    const auto nextLogical = ResolveCanvasExpandDimensions(logicalW, logicalH, crop);
+    if (nextLogical.width == 0u || nextLogical.height == 0u) {
         if (errorMessage) *errorMessage = L"扩展后的画布尺寸超过安全限制。";
         return {};
     }
@@ -1564,8 +1581,8 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
         }
     }
 
-    logicalW = static_cast<std::uint32_t>(nextLogicalW);
-    logicalH = static_cast<std::uint32_t>(nextLogicalH);
+    logicalW = nextLogical.width;
+    logicalH = nextLogical.height;
     return expanded;
 }
 
@@ -1577,16 +1594,24 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     bool applyCrop = true) {
     if (crop.IsIdentity()) return CloneImage(source);
     const EditRecipe recipe = BuildCropBaseRecipe(crop, applyCrop);
-    std::shared_ptr<DecodedImage> output = recipe.Empty()
-        ? CloneImage(source)
-        : ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
-    if (!output) return {};
-
     const std::uint32_t sourceLogicalW = source.outputWidth
         ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width);
     const std::uint32_t sourceLogicalH = source.outputHeight
         ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height);
     const auto baseDims = ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    // Reject the whole resize/expand chain before allocating an intermediate
+    // resized frame. The same logical result also drives the Inspector.
+    if (applyCrop && (crop.HasResize() || crop.HasExpand()) && baseDims.width && baseDims.height) {
+        const auto finalDims = ResolveCanvasOutputFromBase(baseDims, crop);
+        if (finalDims.width == 0u || finalDims.height == 0u) {
+            if (errorMessage) *errorMessage = L"缩放或扩展后的画布尺寸超过安全限制。";
+            return {};
+        }
+    }
+    std::shared_ptr<DecodedImage> output = recipe.Empty()
+        ? CloneImage(source)
+        : ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    if (!output) return {};
     std::uint32_t logicalW = baseDims.width ? baseDims.width : output->width;
     std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
     // Source dimensions retain provenance after an earlier full-resolution
@@ -1745,14 +1770,7 @@ RecipeDimensions ResolveCropOutputDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept {
-    const auto resized = ResolveCropResizeDimensions(sourceWidth, sourceHeight, crop);
-    if (resized.width == 0u || resized.height == 0u) return {};
-    if (!crop.HasExpand()) return resized;
-    const std::uint64_t w = static_cast<std::uint64_t>(resized.width) + crop.expandLeftPx + crop.expandRightPx;
-    const std::uint64_t h = static_cast<std::uint64_t>(resized.height) + crop.expandTopPx + crop.expandBottomPx;
-    return {
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(w, std::numeric_limits<std::uint32_t>::max())),
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(h, std::numeric_limits<std::uint32_t>::max()))};
+    return ResolveCanvasOutputFromBase(ResolveCropBaseDimensions(sourceWidth, sourceHeight, crop), crop);
 }
 
 bool CanvasResizeNeedsFitChoice(
