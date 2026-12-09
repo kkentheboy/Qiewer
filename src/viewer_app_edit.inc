@@ -21,9 +21,9 @@
         // and Windows automatically keeps the list inside the current monitor.
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
-        const auto* selected = editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active()
+        const auto* selectedObject = editorAnnotationMoveMode_ && editWorkspaceRuntime_.Active()
             ? EditorAnnotationById(editorAnnotationSelectedId_) : nullptr;
-        const auto currentEffect = selected ? selected->effect : redactEffect_;
+        const auto currentEffect = selectedObject ? selectedObject->effect : redactEffect_;
         const auto append = [menu, currentEffect](UINT command, fasticc::RedactEffectKind kind, const wchar_t* label) {
             UINT flags = MF_STRING;
             if (currentEffect == kind) flags |= MF_CHECKED;
