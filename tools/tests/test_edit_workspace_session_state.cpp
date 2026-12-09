@@ -68,6 +68,22 @@ int main() {
         const auto resizedDot = ResizeBounds(dotBounds, Right|Bottom, 0.05f, 0.05f);
         Resize(dot, out, dotBounds, resizedDot);
         assert(out[0].u > dot[0].u && out[0].v > dot[0].v);
+        // Object eraser geometry: crossing between sparse samples, concave gap,
+        // reversed rectangles, a dot, and anisotropic pixel distances.
+        const std::vector<P> sweep{{0.5f, 0.0f}, {0.5f, 1.0f}};
+        const std::vector<P> horizontal{{0.2f, 0.5f}, {0.8f, 0.5f}};
+        assert(SweptPolylineHit(sweep, horizontal, 800, 400, 0.5f));
+        assert(SweptPolylineHit(std::vector<P>{{0.5f, 0.5f}}, dot, 800, 400, 0.5f));
+        assert(!SweptPolylineHit(std::vector<P>{{0.51f, 0.5f}}, dot, 800, 400, 5.0f));
+        assert(SweptPolylineHit(std::vector<P>{{0.5f, 0.51f}}, dot, 800, 400, 5.0f));
+        assert(!SweptPolylineHit(std::vector<P>{}, dot, 800, 400, 5.0f));
+        assert(SweptRectangleHit(sweep, rectangle, 800, 400, 0.5f));
+        assert(!SweptRectangleHit(std::vector<P>{{0.8f, 0.8f}}, rectangle, 800, 400, 1.0f));
+        assert(SweptPolygonHit(sweep, concave, 800, 400, 0.5f));
+        assert(!SweptPolygonHit(std::vector<P>{{0.6f, 0.6f}, {0.8f, 0.8f}}, concave, 800, 400, 1.0f));
+        assert(SweptPolygonHit(std::vector<P>{{0.2f, 0.7f}}, concave, 800, 400, 0.5f));
+        assert(SweptPolylineHit(horizontal, std::vector<P>{{0.4f, 0.5f}, {0.6f, 0.5f}}, 800, 400, 0.5f));
+        assert(!SweptPolylineHit(horizontal, std::vector<P>{{0.9f, 0.5f}, {1.0f, 0.5f}}, 800, 400, 0.5f));
         std::cout << "Annotation geometry tests passed\n";
     }
     fasticc::EditWorkspaceRuntime runtime;
