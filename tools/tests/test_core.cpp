@@ -3728,6 +3728,58 @@ void TestCanvasTransformAndAlphaLoss() {
         }
     }
 
+    // Canvas proposals are value-only: no history or dirty state until a
+    // caller deliberately installs the result and checkpoints the Session.
+    DocumentSession proposalSession;
+    proposalSession.Begin(1050u, 1417u);
+    const RecipeDimensions proposalSource{1050u, 1417u};
+    const auto initialProposal = static_cast<const DocumentSession&>(proposalSession).State().crop;
+    const auto initialNodes = proposalSession.History().size();
+    const auto initialVersion = proposalSession.StateVersion();
+    const auto resizeProposal = ProjectCanvasResizeDraft(proposalSource, initialProposal,
+        2100u, 2834u, CanvasResizeFitMode::Contain, false, 0xffffffu, 300u);
+    CHECK(resizeProposal && resizeProposal->resizeWidthPx == 2100u &&
+        resizeProposal->resizeHeightPx == 2834u && resizeProposal->outputDpi == 300u);
+    CHECK(proposalSession.History().size() == initialNodes &&
+        proposalSession.StateVersion() == initialVersion && !proposalSession.HasUnsavedChanges());
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 20000u, 20000u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 0u));
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 0u, 100u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 0u));
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 100u, 100u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 2401u));
+    if (resizeProposal) {
+        proposalSession.State().crop = *resizeProposal;
+        CHECK(proposalSession.Checkpoint(L"缩放变换"));
+        const auto expandedProposal = ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            80u, 60u, 81u, 61u, false, 0xffffffu);
+        CHECK(expandedProposal && expandedProposal->outputDpi == 300u &&
+            expandedProposal->resizeWidthPx == 2100u);
+        if (expandedProposal) {
+            const auto dims = ResolveCropOutputDimensions(1050u, 1417u, *expandedProposal);
+            CHECK(dims.width == 2261u && dims.height == 2955u);
+            proposalSession.State().crop = *expandedProposal;
+            CHECK(proposalSession.Checkpoint(L"扩展画布"));
+            CHECK(proposalSession.Undo());
+            CHECK(CropStateEqual(static_cast<const DocumentSession&>(proposalSession).State().crop, *resizeProposal));
+            CHECK(proposalSession.Redo());
+            CHECK(CropStateEqual(static_cast<const DocumentSession&>(proposalSession).State().crop, *expandedProposal));
+        }
+        CHECK(!ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            0xffffffffu, 0u, 1u, 0u, false, 0xffffffu));
+        CHECK(!ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            20000u, 20000u, 0u, 0u, false, 0xffffffu));
+    }
+    std::uint32_t leading = 99u, trailing = 98u;
+    CHECK(ResolveCenteredCanvasMargins(1050u, 1211u, leading, trailing) &&
+        leading == 80u && trailing == 81u);
+    CHECK(ResolveCenteredCanvasMargins(1417u, 1538u, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+    CHECK(!ResolveCenteredCanvasMargins(1417u, 1416u, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+    CHECK(!ResolveCenteredCanvasMargins(1u, 0xffffffffu, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+
     // A neutral crop is also an identity when resize/expand/DPI is already
     // present. It must preserve the prior committed operation and history.
     DocumentSession neutralCrop;

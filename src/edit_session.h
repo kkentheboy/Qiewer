@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -160,6 +161,22 @@ RecipeDimensions ResolveCropOutputDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept;
+
+// Value-only proposals: a rejected proposal never changes the DocumentSession.
+std::optional<CropTransformState> ProjectCanvasResizeDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
+    bool backgroundEnabled, std::uint32_t backgroundRgb, std::uint32_t outputDpi) noexcept;
+
+std::optional<CropTransformState> ProjectCanvasExpandDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom,
+    bool backgroundEnabled, std::uint32_t backgroundRgb) noexcept;
+
+// Convert a proposed final canvas edge to its two margins. Odd pixels go
+// to the trailing edge; invalid proposals leave the caller's values alone.
+bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,
+    std::uint32_t& leading, std::uint32_t& trailing) noexcept;
 
 bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceWidth,

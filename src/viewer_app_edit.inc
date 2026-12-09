@@ -625,20 +625,24 @@
                 auto projected = CurrentEditSessionState().crop;
                 // Project the already-owned controls/overlay into a value copy.
                 // No Session write, checkpoint, or alternate preview owner.
+                bool validProjection = true;
+                const fasticc::RecipeDimensions sourceDimensions{dimensions.first, dimensions.second};
                 if (editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize) {
                     const auto base = EditTransformBaseDimensions();
                     const auto w = editorTransformResizeWidthPx_ ? editorTransformResizeWidthPx_ : base.first;
                     const auto h = editorTransformResizeHeightPx_ ? editorTransformResizeHeightPx_ : base.second;
-                    projected.resizeEnabled = w != base.first || h != base.second;
-                    projected.resizeWidthPx = projected.resizeEnabled ? w : 0u;
-                    projected.resizeHeightPx = projected.resizeEnabled ? h : 0u;
+                    const auto draft = fasticc::ProjectCanvasResizeDraft(sourceDimensions, projected, w, h,
+                        editorTransformResizeFitMode_, editorTransformResizeBgEnabled_, editorTransformResizeBgRgb_,
+                        input.transformOutputDpi == input.transformOriginalDpi ? 0u : input.transformOutputDpi);
+                    validProjection = draft.has_value();
+                    if (draft) projected = *draft;
                 } else if (editorTransformSubMode_ == fasticc::CropTransformSubMode::ExpandMargins) {
-                    projected.expandLeftPx = editorTransformExpandLeftPx_;
-                    projected.expandTopPx = editorTransformExpandTopPx_;
-                    projected.expandRightPx = editorTransformExpandRightPx_;
-                    projected.expandBottomPx = editorTransformExpandBottomPx_;
-                    projected.expandEnabled = projected.expandLeftPx || projected.expandTopPx ||
-                        projected.expandRightPx || projected.expandBottomPx;
+                    const auto draft = fasticc::ProjectCanvasExpandDraft(sourceDimensions, projected,
+                        editorTransformExpandLeftPx_, editorTransformExpandTopPx_,
+                        editorTransformExpandRightPx_, editorTransformExpandBottomPx_,
+                        editorTransformExpandBgEnabled_, editorTransformExpandBgRgb_);
+                    validProjection = draft.has_value();
+                    if (draft) projected = *draft;
                 } else if (CropOverlayInteractive() && cropHasSelection_ && currentImage_ &&
                     currentImage_->width && currentImage_->height) {
                     const auto selected = NormalizeRect(cropRectImage_);
@@ -654,8 +658,10 @@
                     ApplyFlipToNormalizedCrop(projected.left, projected.top, projected.right, projected.bottom,
                         projected.rotationDegrees, projected.flipHorizontal, projected.flipVertical);
                 }
-                input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
-                    dimensions.first, dimensions.second, projected);
+                if (validProjection) {
+                    input.transformOutputDimensions = fasticc::ResolveCropOutputDimensions(
+                        dimensions.first, dimensions.second, projected);
+                }
             }
         }
         for (std::size_t i = 1; i < editorParameterWidgets_.size(); ++i)

@@ -1773,6 +1773,52 @@ RecipeDimensions ResolveCropOutputDimensions(
     return ResolveCanvasOutputFromBase(ResolveCropBaseDimensions(sourceWidth, sourceHeight, crop), crop);
 }
 
+std::optional<CropTransformState> ProjectCanvasResizeDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
+    bool backgroundEnabled, std::uint32_t backgroundRgb, std::uint32_t outputDpi) noexcept {
+    const auto base = ResolveCropBaseDimensions(source.width, source.height, committed);
+    if (!base.width || !base.height || !width || !height || outputDpi > 2400u) return std::nullopt;
+    auto draft = committed;
+    draft.resizeEnabled = width != base.width || height != base.height;
+    draft.resizeWidthPx = draft.resizeEnabled ? width : 0u;
+    draft.resizeHeightPx = draft.resizeEnabled ? height : 0u;
+    draft.resizeFitMode = fit;
+    draft.resizeBackgroundEnabled = backgroundEnabled;
+    draft.resizeBackgroundRgb = backgroundRgb;
+    draft.outputDpi = outputDpi;
+    const auto output = ResolveCropOutputDimensions(source.width, source.height, draft);
+    if (!output.width || !output.height) return std::nullopt;
+    return draft;
+}
+
+std::optional<CropTransformState> ProjectCanvasExpandDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom,
+    bool backgroundEnabled, std::uint32_t backgroundRgb) noexcept {
+    auto draft = committed;
+    draft.expandLeftPx = left;
+    draft.expandTopPx = top;
+    draft.expandRightPx = right;
+    draft.expandBottomPx = bottom;
+    draft.expandEnabled = left || top || right || bottom;
+    draft.expandBackgroundEnabled = backgroundEnabled;
+    draft.expandBackgroundRgb = backgroundRgb;
+    const auto output = ResolveCropOutputDimensions(source.width, source.height, draft);
+    if (!output.width || !output.height) return std::nullopt;
+    return draft;
+}
+
+bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,
+    std::uint32_t& leading, std::uint32_t& trailing) noexcept {
+    if (baseEdge == 0u || totalEdge < baseEdge ||
+        !CanScaleImageToDimensions(totalEdge, 1u)) return false;
+    const auto extra = totalEdge - baseEdge;
+    leading = extra / 2u;
+    trailing = extra - leading;
+    return true;
+}
+
 bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,

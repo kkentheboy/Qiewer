@@ -402,6 +402,7 @@ void TestEditorInspectorGeometryAndStableIds() {
         CHECK(NearlyEqual(cropFlipH->bounds.top, cropFlipV->bounds.top));
         CHECK(cropFlipH->bounds.right < cropFlipV->bounds.left);
     }
+    CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropReset) == nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel) != nullptr &&
         FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropCancel)->visible);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropConfirm) != nullptr &&

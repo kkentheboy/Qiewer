@@ -370,11 +370,20 @@ displays a dash instead of an impossible size). Untransformed source dimensions
 are not limited by this output-allocation check.
 A previous full-resolution transform's output dimensions, rather than its
 original source provenance, determine full-resolution replay eligibility.
+The crop card uses its existing double-click header reset; the bottom row keeps
+only Cancel and Confirm rather than duplicating the reset action.
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
 `扩展画布`). All three Full Editor variants share a read-only image-parameter card
 with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
 projection from the original logical dimensions and the existing crop overlay or
-transform controls through `ResolveCropOutputDimensions`. The Inspector layout owns
+transform controls through `ResolveCropOutputDimensions`. Resize and expansion
+projection use value-only `ProjectCanvasResizeDraft` and
+`ProjectCanvasExpandDraft`: they preserve the other committed transform stages,
+reject an invalid composed output, and never write the Session. The expansion
+proposal inherits the committed output density. `ResolveCenteredCanvasMargins`
+provides checked, deterministic leading/trailing margin splitting for odd totals.
+The centered-margin helper is available for the pending ViewerApp input migration;
+the current live input handlers retain their existing behavior. The Inspector layout owns
 only row geometry and immutable strings; the generic Inspector painter renders the
 modified value with a bold text run. Legacy current/output hint slots are absent
 from the layout, so they cannot duplicate the parameter card. Unit selection (`px` / `cm` / `mm`) is presentation-only UI state

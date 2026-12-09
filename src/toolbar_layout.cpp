@@ -335,8 +335,8 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
                     {Action::CropWidth, Action::CropAspectLock, Action::CropHeight}),
                 ActionRow(Shape::TwoColumns,
                     {Action::CropFlipHorizontal, Action::CropFlipVertical}),
-                ActionRow(Shape::ThreeColumns,
-                    {Action::CropReset, Action::CropCancel, Action::CropConfirm})}};
+                ActionRow(Shape::TwoColumns,
+                    {Action::CropCancel, Action::CropConfirm})}};
         result[2] = {modeTabsCard, imageParametersCard, cropCard, unitDpiCard};
         result[3] = {
             modeTabsCard,
