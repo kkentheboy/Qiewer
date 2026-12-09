@@ -1,5 +1,6 @@
 #include "edit_session.h"
 #include "annotation_raster_geometry.h"
+#include "annotation_projection.h"
 #include "thread_pool.h"
 #include "restore_artifact_cache.h"
 #include <algorithm>
@@ -859,7 +860,55 @@ static bool TestAnnotationRasterSweep() {
         !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
 }
 
+static bool TestAnnotationProjection() {
+    using namespace annotation_projection;
+    const auto verify=[](const Mapping& m,double u,double v) {
+        if (!m.valid||!m.IsVisibleSource(u,v)) return false;
+        const auto p=m.Project(u,v);
+        const auto q=m.Unproject(p.x,p.y);
+        return q&&std::fabs(q->x-u)<1e-5&&std::fabs(q->y-v)<1e-5;
+    };
+    CropTransformState crop;
+    auto m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.2,.8)) return false;
+    crop.expandEnabled=true;crop.expandLeftPx=1000;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.5,.5)||std::fabs(m.Project(.5,.5).x-.75)>1e-5||m.Unproject(.25,.5)) return false;
+    crop={};crop.resizeEnabled=true;crop.resizeWidthPx=1000;crop.resizeHeightPx=1000;
+    crop.resizeFitMode=CanvasResizeFitMode::Contain;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.2,.8)||m.Unproject(.5,.1)||m.Unproject(.5,.9)) return false;
+    crop.resizeFitMode=CanvasResizeFitMode::Cover;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.5,.5)||m.IsVisibleSource(.05,.5)) return false;
+    for (int turn=0;turn<4;++turn) {
+        crop={};crop.enabled=true;crop.left=.2f;crop.top=.25f;crop.right=.8f;crop.bottom=.75f;
+        crop.quarterTurns=turn;crop.rotationDegrees=27;crop.flipHorizontal=true;crop.flipVertical=turn%2;
+        m=Build({1000,500},{1000,500},true,crop);
+        if (!verify(m,.5,.5)||!verify(m,.51,.48)) return false;
+        const auto axes=m.CircleAxes(10,{1000,500});
+        if (std::fabs(axes.first.y)<1e-6||std::fabs(axes.second.x)<1e-6) return false;
+    }
+    // Compare actual renderer dimensions for the full and proxy branches.
+    for (bool full:{false,true}) {
+        auto source=MakeUniformFixture(120,80,120);
+        if (!full) {source.sourceWidth=600;source.sourceHeight=400;source.displayProxy=true;}
+        for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+            crop={};crop.quarterTurns=1;crop.enabled=true;crop.left=.15f;crop.top=.1f;
+            crop.right=.85f;crop.bottom=.9f;crop.rotationDegrees=8;crop.flipHorizontal=true;
+            crop.resizeEnabled=true;crop.resizeWidthPx=170;crop.resizeHeightPx=95;crop.resizeFitMode=fit;
+            crop.expandEnabled=true;crop.expandLeftPx=21;crop.expandTopPx=13;crop.expandBottomPx=9;
+            m=Build({source.width,source.height},{source.sourceWidth,source.sourceHeight},full,crop);
+            auto rendered=RenderCropTransformPreview(source,crop);
+            if (!rendered||!m.valid||rendered->width!=m.output.w||rendered->height!=m.output.h||
+                rendered->outputWidth!=m.logical.w||rendered->outputHeight!=m.logical.h||!verify(m,.5,.5)) return false;
+        }
+    }
+    return true;
+}
+
 int main(){
+    if (!TestAnnotationProjection()) { std::cerr << "annotation projection FAILED\n"; return 1; }
     if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
