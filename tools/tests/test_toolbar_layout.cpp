@@ -355,7 +355,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.transformOriginalDimensions = {1050u, 1417u};
     input.transformOutputDimensions = {1174u, 1584u};
     input.transformOriginalDpi = 72u;
-    input.transformOutputDpi = 300u;
+    input.transformOutputDpi = 72u;
     const auto crop = fasticc::BuildEditorInspectorLayout(input);
     CHECK(crop.cards.size() == 3u);
     CHECK(crop.cards[0].id == fasticc::EditorCardId::TransformModeTabs);
@@ -366,7 +366,8 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabFixedSize) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformTabExpand) != nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformCurrentInfo) == nullptr);
-    const auto checkImageParameters = [](const fasticc::EditorInspectorLayout& layout) {
+    const auto checkImageParameters = [](const fasticc::EditorInspectorLayout& layout,
+        unsigned int expectedOutputDpi) {
         using A = fasticc::EditorInspectorActionId;
         const auto* original = FindInspectorAction(layout, A::TransformImageOriginal);
         const auto* output = FindInspectorAction(layout, A::TransformImageOutput);
@@ -378,14 +379,15 @@ void TestEditorInspectorGeometryAndStableIds() {
             CHECK(output->cardId == original->cardId);
             CHECK(original->readOnlyLabel == L"原图" && output->readOnlyLabel == L"修改后");
             CHECK(original->readOnlyValue == L"1050 × 1417 px · 72 DPI");
-            CHECK(output->readOnlyValue == L"1174 × 1584 px · 300 DPI");
+            CHECK(output->readOnlyValue == L"1174 × 1584 px · " +
+                std::to_wstring(expectedOutputDpi) + L" DPI");
             CHECK(!original->emphasizeValue && output->emphasizeValue);
             CHECK(NearlyEqual(original->bounds.left, output->bounds.left));
             CHECK(NearlyEqual(original->bounds.right, output->bounds.right));
             CHECK(original->bounds.bottom <= output->bounds.top);
         }
     };
-    checkImageParameters(crop);
+    checkImageParameters(crop, 72u);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformUnit) == nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::TransformDpi) == nullptr);
     CHECK(FindInspectorAction(crop, fasticc::EditorInspectorActionId::CropAspect) != nullptr);
@@ -408,6 +410,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(!crop.fieldLabels.empty());
 
     input.cropTransformMode = fasticc::CropTransformSubMode::FixedSize;
+    input.transformOutputDpi = 300u;
     input.cropTransformResizeNeedsFitChoice = false;
     input.cropTransformResizeContain = true;
     const auto cropFixedExact = fasticc::BuildEditorInspectorLayout(input);
@@ -417,7 +420,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(cropFixedExact.cards[2].id == fasticc::EditorCardId::TransformUnitDpi);
     CHECK(cropFixedExact.cards[3].id == fasticc::EditorCardId::CanvasTransformModule);
     CHECK(std::wstring(cropFixedExact.cards[3].title) == L"缩放变换");
-    checkImageParameters(cropFixedExact);
+    checkImageParameters(cropFixedExact, 300u);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformPreset) != nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeWidth) != nullptr);
     CHECK(FindInspectorAction(cropFixedExact, fasticc::EditorInspectorActionId::TransformResizeLock) != nullptr);
@@ -435,7 +438,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.cropTransformResizeContain = true;
     const auto cropFixedContain = fasticc::BuildEditorInspectorLayout(input);
     CHECK(cropFixedContain.cards.size() == 4u);
-    checkImageParameters(cropFixedContain);
+    checkImageParameters(cropFixedContain, 300u);
     CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
     CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformFitCover) != nullptr);
     CHECK(FindInspectorAction(cropFixedContain, fasticc::EditorInspectorActionId::TransformExpandBgTransparent) != nullptr);
@@ -448,7 +451,7 @@ void TestEditorInspectorGeometryAndStableIds() {
     input.cropTransformResizeContain = false;
     const auto cropFixedCover = fasticc::BuildEditorInspectorLayout(input);
     CHECK(cropFixedCover.cards.size() == 4u);
-    checkImageParameters(cropFixedCover);
+    checkImageParameters(cropFixedCover, 300u);
     CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformFitContain) != nullptr);
     CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformExpandBgWhite) == nullptr);
     CHECK(FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformReset) == nullptr);
@@ -456,9 +459,10 @@ void TestEditorInspectorGeometryAndStableIds() {
         FindInspectorAction(cropFixedCover, fasticc::EditorInspectorActionId::TransformApply)->visible);
 
     input.cropTransformMode = fasticc::CropTransformSubMode::ExpandMargins;
+    input.transformOutputDpi = 72u;
     const auto cropExpand = fasticc::BuildEditorInspectorLayout(input);
     CHECK(cropExpand.cards.size() == 3u);
-    checkImageParameters(cropExpand);
+    checkImageParameters(cropExpand, 72u);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformResizeWidth) == nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandWidth) != nullptr);
     CHECK(FindInspectorAction(cropExpand, fasticc::EditorInspectorActionId::TransformExpandHeight) != nullptr);
