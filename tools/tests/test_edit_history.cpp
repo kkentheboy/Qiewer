@@ -1,4 +1,5 @@
 #include "edit_session.h"
+#include "annotation_raster_geometry.h"
 #include "thread_pool.h"
 #include "restore_artifact_cache.h"
 #include <algorithm>
@@ -818,7 +819,48 @@ static bool TestWholeImageQuarterTurn() {
         !RenderEditSession(source, state, {}, [] { return true; });
 }
 
+static bool TestAnnotationRasterSweep() {
+    using namespace annotation_raster;
+    using P = RedactPoint;
+    const std::vector<P> rect{{.29f,.29f},{.71f,.71f}};
+    if (!SweepHit(Shape::Rectangle,rect,std::vector<P>{{.2f,.2f}},11,11,0,.01f)) return false;
+    if (SweepHit(Shape::Rectangle,rect,std::vector<P>{{.1f,.2f}},11,11,0,.5f)) return false;
+    const std::vector<P> poly{{.1f,.1f},{.9f,.1f},{.9f,.3f},{.3f,.3f},{.3f,.9f},{.1f,.9f}};
+    if (SweepHit(Shape::Lasso,poly,std::vector<P>{{.6f,.6f},{.8f,.8f}},101,101,0,1)) return false;
+    // Verify the clipped visitor against the un-clipped renderer spans and a
+    // separate brute-force segment distance oracle, including narrow masks.
+    for (auto shape:{Shape::Rectangle,Shape::Lasso,Shape::Brush}) {
+        for (unsigned w:{1u,11u,37u}) for (unsigned h:{1u,17u,28u}) {
+            const auto& object=shape==Shape::Rectangle?rect:poly;
+            for (float br:{0.f,.03f,.19f}) {
+                std::vector<bool> mask(static_cast<std::size_t>(w)*h);
+                VisitRows(shape,object,w,h,br,ImageClip(w,h),[&](int y,int l,int r) {
+                    for (int x=l;x<=r;++x) mask[static_cast<std::size_t>(y)*w+x]=true;
+                    return false;
+                });
+                for (int n=0;n<45;++n) {
+                    const std::vector<P> path{{(n%11)/10.f,((n*3)%11)/10.f},
+                        {((n*7+1)%11)/10.f,((n*9+2)%11)/10.f}};
+                    const auto a=ToPixel(path[0],w,h),b=ToPixel(path[1],w,h);
+                    for (float er:{0.f,.5f,1.5f,4.f}) {
+                        bool expected=false;
+                        for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x)
+                            if (mask[static_cast<std::size_t>(y)*w+x]&&DistanceSquared(x,y,a,b)<=static_cast<double>(er)*er) expected=true;
+                        if (SweepHit(shape,object,path,w,h,br,er)!=expected) return false;
+                    }
+                }
+            }
+        }
+    }
+    // A 100k-pixel stroke outside a narrow query must not enumerate its
+    // full stamp sequence; the near endpoint must still be reachable.
+    const std::vector<P> longStroke{{0,.1f},{1,.1f},{1,.9f}};
+    return SweepHit(Shape::Brush,longStroke,std::vector<P>{{.95f,.1f}},100001,1001,0,1) &&
+        !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
+}
+
 int main(){
+    if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }
