@@ -1819,6 +1819,18 @@ bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdg
     return true;
 }
 
+bool ResolveCenteredCanvasExpandMargins(
+    RecipeDimensions base, RecipeDimensions target, CanvasExpandMargins& margins) noexcept {
+    if (base.width == 0u || base.height == 0u ||
+        target.width < base.width || target.height < base.height ||
+        !CanScaleImageToDimensions(target.width, target.height)) return false;
+    CanvasExpandMargins candidate{};
+    if (!ResolveCenteredCanvasMargins(base.width, target.width, candidate.left, candidate.right) ||
+        !ResolveCenteredCanvasMargins(base.height, target.height, candidate.top, candidate.bottom)) return false;
+    margins = candidate;
+    return true;
+}
+
 bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,

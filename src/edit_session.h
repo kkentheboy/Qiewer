@@ -173,6 +173,18 @@ std::optional<CropTransformState> ProjectCanvasExpandDraft(
     std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom,
     bool backgroundEnabled, std::uint32_t backgroundRgb) noexcept;
 
+struct CanvasExpandMargins {
+    std::uint32_t left = 0u;
+    std::uint32_t top = 0u;
+    std::uint32_t right = 0u;
+    std::uint32_t bottom = 0u;
+};
+
+// Convert a proposed final canvas size to centered margins. Odd extra pixels
+// are assigned to right/bottom. On failure, the output structure is unchanged.
+bool ResolveCenteredCanvasExpandMargins(
+    RecipeDimensions base, RecipeDimensions target, CanvasExpandMargins& margins) noexcept;
+
 // Convert a proposed final canvas edge to its two margins. Odd pixels go
 // to the trailing edge; invalid proposals leave the caller's values alone.
 bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,

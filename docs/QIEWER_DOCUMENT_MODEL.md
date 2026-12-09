@@ -386,6 +386,10 @@ projection use value-only `ProjectCanvasResizeDraft` and
 reject an invalid composed output, and never write the Session. The expansion
 proposal inherits the committed output density. `ResolveCenteredCanvasMargins`
 provides checked, deterministic leading/trailing margin splitting for odd totals.
+`ResolveCenteredCanvasExpandMargins` projects a requested final canvas width and
+height back to four margins using a stable center allocation (left/top receive
+the floor half; right/bottom receive the remainder). It validates the complete
+target pixel budget and leaves the previous margins untouched on rejection.
 The centered-margin helper is available for the pending ViewerApp input migration;
 the current live input handlers retain their existing behavior. The Inspector layout owns
 only row geometry and immutable strings; the generic Inspector painter renders the

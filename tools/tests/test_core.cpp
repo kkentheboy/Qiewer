@@ -3779,6 +3779,20 @@ void TestCanvasTransformAndAlphaLoss() {
         leading == 60u && trailing == 61u);
     CHECK(!ResolveCenteredCanvasMargins(1u, 0xffffffffu, leading, trailing) &&
         leading == 60u && trailing == 61u);
+    CanvasExpandMargins centeredMargins{7u, 8u, 9u, 10u};
+    CHECK(ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1211u, 1538u}, centeredMargins));
+    CHECK(centeredMargins.left == 80u && centeredMargins.right == 81u &&
+        centeredMargins.top == 60u && centeredMargins.bottom == 61u);
+    CHECK(ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1210u, 1537u}, centeredMargins));
+    CHECK(centeredMargins.left == 80u && centeredMargins.right == 80u &&
+        centeredMargins.top == 60u && centeredMargins.bottom == 60u);
+    const CanvasExpandMargins previousMargins = centeredMargins;
+    CHECK(!ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1049u, 1537u}, centeredMargins));
+    CHECK(centeredMargins.left == previousMargins.left && centeredMargins.top == previousMargins.top &&
+        centeredMargins.right == previousMargins.right && centeredMargins.bottom == previousMargins.bottom);
+    CHECK(!ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {20000u, 20000u}, centeredMargins));
+    CHECK(centeredMargins.left == previousMargins.left && centeredMargins.top == previousMargins.top &&
+        centeredMargins.right == previousMargins.right && centeredMargins.bottom == previousMargins.bottom);
 
     // A neutral crop is also an identity when resize/expand/DPI is already
     // present. It must preserve the prior committed operation and history.

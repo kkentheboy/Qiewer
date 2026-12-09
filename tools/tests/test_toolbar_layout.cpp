@@ -593,6 +593,57 @@ void TestEditorInspectorGeometryAndStableIds() {
     CHECK(FindInspectorCard(annotationNoBrush, fasticc::EditorCardId::BrushSize) == nullptr);
 }
 
+void TestTransformInspectorAcrossDpiAndWidths() {
+    using Action = fasticc::EditorInspectorActionId;
+    using Mode = fasticc::CropTransformSubMode;
+    constexpr float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
+    constexpr float widths[] = {360.0f, 640.0f, 960.0f};
+    for (const float scale : scales) {
+        for (const float width : widths) {
+            fasticc::EditorShellLayoutInput shellInput;
+            shellInput.client = {0.0f, 0.0f, width * scale, 760.0f * scale};
+            shellInput.uiScale = scale;
+            shellInput.inspectorVisible = true;
+            const auto shell = fasticc::BuildEditorShellLayout(shellInput);
+            for (const auto mode : {Mode::Crop, Mode::FixedSize, Mode::ExpandMargins}) {
+                fasticc::EditorInspectorLayoutInput input;
+                input.shell = shell;
+                input.tool = fasticc::EditTool::CropTransform;
+                input.cropTransformMode = mode;
+                input.uiScale = scale;
+                input.transformOriginalDimensions = {1050u, 1417u};
+                input.transformOutputDimensions = {1210u, 1537u};
+                input.transformOriginalDpi = 96u;
+                input.transformOutputDpi = 300u;
+                input.cropTransformResizeNeedsFitChoice = true;
+                const auto layout = fasticc::BuildEditorInspectorLayout(input);
+                CHECK(!layout.cards.empty());
+                CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformModeTabs) != nullptr);
+                CHECK(FindInspectorCard(layout, fasticc::EditorCardId::TransformImageParameters) != nullptr);
+                CHECK(FindInspectorAction(layout, Action::TransformApply) != nullptr ==
+                    (mode != Mode::Crop));
+                CHECK(FindInspectorAction(layout, Action::TransformReset) == nullptr);
+                CHECK((FindInspectorCard(layout, fasticc::EditorCardId::TransformUnitDpi) != nullptr) ==
+                    (mode == Mode::FixedSize));
+                CHECK((FindInspectorAction(layout, Action::TransformDpi) != nullptr) ==
+                    (mode == Mode::FixedSize));
+                if (mode == Mode::Crop) {
+                    CHECK(FindInspectorAction(layout, Action::CropConfirm) != nullptr);
+                    CHECK(FindInspectorAction(layout, Action::CropCancel) != nullptr);
+                    CHECK(FindInspectorAction(layout, Action::TransformUnit) == nullptr);
+                }
+                for (const auto& action : layout.actions) {
+                    if (!action.visible) continue;
+                    CHECK(action.bounds.right >= action.bounds.left);
+                    CHECK(action.bounds.bottom >= action.bounds.top);
+                    CHECK(action.bounds.left >= layout.content.left - 0.5f);
+                    CHECK(action.bounds.right <= layout.content.right + 0.5f);
+                }
+            }
+        }
+    }
+}
+
 void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
     for (const float scale : {1.0f, 1.5f, 2.0f}) {
         fasticc::EditorShellLayoutInput shellInput;
@@ -927,6 +978,7 @@ int main() {
     TestDockedEditorFrameAcrossDpiAndSizes();
     TestFixedInspectorHistoryResizeAndCollapse();
     TestEditorInspectorGeometryAndStableIds();
+    TestTransformInspectorAcrossDpiAndWidths();
     TestEditorInspectorScrollHistoryDpiAndNarrowWindow();
     TestScaleAndAutoHideTranslation();
     TestCanvasExpandCrossGeometry();
