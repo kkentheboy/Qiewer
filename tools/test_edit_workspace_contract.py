@@ -181,6 +181,9 @@ annotation_tooltip_update = annotation_tooltip_update[
     annotation_tooltip_update.index('void UpdateAnnotationToolTooltip('):
     annotation_tooltip_update.index('HWND EditorControlForInspectorAction(')]
 assert 'TTM_GETTOOLINFOW' in annotation_tooltip_update
+assert 'TTM_GETTEXTW, std::size(currentText)' in annotation_tooltip_update
+assert 'std::wcscmp(currentText, text)' in annotation_tooltip_update
+assert 'std::wcscmp(tool.lpszText, text)' not in annotation_tooltip_update
 assert 'TTM_UPDATETIPTEXTW' in annotation_tooltip_update
 assert 'AddToolbarTooltip(control, text);' in annotation_tooltip_update
 assert 'TTM_ADDTOOLW' not in annotation_tooltip_update

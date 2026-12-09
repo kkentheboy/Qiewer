@@ -3197,6 +3197,28 @@
             !annotationCaptionChecked(redactBrushButton_) &&
             !annotationCaptionChecked(redactLassoButton_),
             L"Annotation object move mode displays no selected drawing tool");
+        if (tooltipWindow_ && redactLassoButton_) {
+            const auto countBefore = SendMessageW(tooltipWindow_, TTM_GETTOOLCOUNT, 0, 0);
+            for (int repeat = 0; repeat < 4; ++repeat) {
+                EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationLasso);
+                EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationMove);
+            }
+            const auto countAfter = SendMessageW(tooltipWindow_, TTM_GETTOOLCOUNT, 0, 0);
+            wchar_t tooltipText[256]{};
+            TOOLINFOW info{};
+            info.cbSize = sizeof(info);
+            info.hwnd = GetParent(redactLassoButton_);
+            info.uId = reinterpret_cast<UINT_PTR>(redactLassoButton_);
+            const bool registered = SendMessageW(tooltipWindow_, TTM_GETTOOLINFOW, 0,
+                reinterpret_cast<LPARAM>(&info)) != 0;
+            info.lpszText = tooltipText;
+            SendMessageW(tooltipWindow_, TTM_GETTEXTW, std::size(tooltipText), reinterpret_cast<LPARAM>(&info));
+            check(registered && countBefore == countAfter &&
+                std::wstring_view(tooltipText).find(L"套索") != std::wstring_view::npos,
+                L"Annotation tooltip relayout retains a single registered tool and its text");
+        } else {
+            check(false, L"Annotation tooltip controls exist for regression verification");
+        }
         const D2D1_POINT_2F lassoCenterScreen = RedactPointToScreen({0.50f, 0.50f});
         const POINT lassoCenter{static_cast<LONG>(std::lround(lassoCenterScreen.x)),
             static_cast<LONG>(std::lround(lassoCenterScreen.y))};

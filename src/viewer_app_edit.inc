@@ -601,8 +601,18 @@
         tool.hwnd = GetParent(control);
         tool.uId = reinterpret_cast<UINT_PTR>(control);
         if (SendMessageW(tooltipWindow_, TTM_GETTOOLINFOW, 0, reinterpret_cast<LPARAM>(&tool))) {
-            if (tool.lpszText && tool.lpszText != LPSTR_TEXTCALLBACKW &&
-                std::wcscmp(tool.lpszText, text) == 0) return;
+            // GETTOOLINFO establishes existence; GETTEXT copies into owned
+            // storage. Never dereference a returned resource ID or callback.
+            wchar_t currentText[256]{};
+            TOOLINFOW read{};
+            read.cbSize = sizeof(read);
+            read.hwnd = tool.hwnd;
+            read.uId = tool.uId;
+            read.lpszText = currentText;
+            SendMessageW(tooltipWindow_, TTM_GETTEXTW, std::size(currentText), reinterpret_cast<LPARAM>(&read));
+            currentText[std::size(currentText) - 1] = L'\0';
+            if (std::wcscmp(currentText, text) == 0) return;
+            tool.hinst = nullptr;
             tool.lpszText = const_cast<LPWSTR>(text);
             SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
             return;
