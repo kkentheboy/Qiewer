@@ -1,0 +1,82 @@
+name: PR101 exact patch application (one-time)
+on:
+  push:
+    branches:
+      - fix/annotation-tool-discoverability-20261208
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: github.repository == 'kkentheboy/Qiewer' && github.ref == 'refs/heads/fix/annotation-tool-discoverability-20261208'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+      - name: Verify exact parent and apply reviewed patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "91723eb078260025e90ba266f869f75997073e49"
+          test "$(git hash-object tools/patches/pr101-v7-integration.patch)" = "06b6737d981760399d94578716b4bf073f5157df"
+          test -z "$(git status --porcelain)"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          expected = {
+              'src/toolbar_layout.h', 'src/toolbar_layout.cpp', 'src/main.cpp',
+              'src/viewer_app_edit.inc', 'tools/tests/test_toolbar_layout.cpp',
+              'tools/test_edit_workspace_contract.py', 'src/viewer_app_edit_session_tests.inc',
+              'src/annotation_geometry.h', 'tools/tests/test_edit_workspace_session_state.cpp'
+          }
+          files = {}
+          current = h = None
+          for line in Path('tools/patches/pr101-v7-integration.patch').read_text(encoding='utf-8').splitlines():
+              if line.startswith('diff --git '):
+                  match = re.fullmatch(r'diff --git a/(\S+) b/(\S+)', line)
+                  assert match and match[1] == match[2] and match[1] in expected
+                  current = match[1]
+                  assert current not in files
+                  files[current] = []
+                  h = None
+              elif line.startswith('@@ '):
+                  match = re.match(r'@@ -(\d+),(\d+) \+(\d+),(\d+) @@', line)
+                  assert match
+                  h = [int(match[1]), int(match[2]), int(match[4]), [], []]
+                  files[current].append(h)
+              elif h is not None:
+                  if line.startswith('-'):
+                      h[3].append(line[1:])
+                  elif line.startswith('+'):
+                      h[4].append(line[1:])
+                  else:
+                      raise AssertionError('unexpected patch record')
+          assert set(files) == expected
+          result = {}
+          for path, hunks in files.items():
+              original = Path(path).read_bytes()
+              encoding = 'utf-8-sig' if original.startswith(b'\xef\xbb\xbf') else 'utf-8'
+              lines = original.decode(encoding).splitlines(keepends=True)
+              for pos, old_count, new_count, old, new in reversed(hunks):
+                  assert old_count == len(old) and new_count == len(new)
+                  start = pos - 1
+                  selected = lines[start:start+old_count]
+                  assert [s.rstrip('\r\n') for s in selected] == old, (path, pos)
+                  newline = '\r\n' if selected and selected[0].endswith('\r\n') else '\n'
+                  lines[start:start+old_count] = [s + newline for s in new]
+              result[path] = ''.join(lines).encode(encoding)
+          for path, data in result.items():
+              Path(path).write_bytes(data)
+          print('Verified and applied', sum(map(len, files.values())), 'exact hunks across', len(files), 'files')
+          PY
+          git -c core.whitespace=cr-at-eol diff --check
+          git diff --stat
+          git rm tools/patches/pr101-v7-integration.patch
+          git add -- src/toolbar_layout.h src/toolbar_layout.cpp src/main.cpp src/viewer_app_edit.inc tools/tests/test_toolbar_layout.cpp tools/test_edit_workspace_contract.py src/viewer_app_edit_session_tests.inc src/annotation_geometry.h tools/tests/test_edit_workspace_session_state.cpp
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'fix(editor): integrate object eraser, exact projection, atomic crop fit and close handling'
+          # Only a fast-forward to the exact PR branch is permitted.
+          git push origin HEAD:refs/heads/fix/annotation-tool-discoverability-20261208
