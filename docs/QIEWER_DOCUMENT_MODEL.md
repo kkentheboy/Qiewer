@@ -366,7 +366,10 @@ hides the fit-mode and fill-background controls whenever target dimensions natur
 the source aspect ratio (even when unlocked), and reveals fit-mode/background controls only
 when `CanvasResizeNeedsFitChoice` is true. Both `FixedSize` and `ExpandMargins` apply
 immediately (including debounced text input without clobbering the focused edit field)
-without a separate Apply button, and crop hover cursors update only while
+without a separate Apply button. The ExpandMargins inspector places the four
+margin input fields on a three-row cross with equal field sizes and an empty
+center, retains the final canvas width/height and background controls below,
+and uses the existing draft/session input routes. Crop hover cursors update only while
 `CropOverlayInteractive()` is true.
 The Save Copy dialog (`ShowSaveCopyOptionsDialog`) prompts for explicit confirmation before
 closing whenever `hasMeaningfulAlpha` is true and the chosen output format or color space

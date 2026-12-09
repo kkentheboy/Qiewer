@@ -193,6 +193,10 @@ constexpr float kInspectorHeaderHeightDip = 20.0f;
 constexpr float kInspectorHeaderGapDip = 6.0f;
 constexpr float kInspectorRowGapDip = 6.0f;
 constexpr float kInspectorCardGapDip = 12.0f;
+constexpr float kMarginFieldLabelHeightDip = 16.0f;
+constexpr float kMarginFieldLabelGapDip = 2.0f;
+constexpr float kMarginFieldWidthDip = 84.0f;
+constexpr float kMarginFieldExtraHeightDip = kMarginFieldLabelHeightDip + kMarginFieldLabelGapDip;
 constexpr float kInspectorHeaderTextInsetDip = 10.0f;
 constexpr float kInspectorScrollbarReserveDip = 20.0f;
 constexpr float kInspectorScrollbarWidthDip = 12.0f;
@@ -235,6 +239,7 @@ enum class InspectorActionRowShape {
     PresetSwap,
     LabeledPair,
     ParameterValuePair,
+    CanvasMarginCross,
 };
 
 struct InspectorRowDefinition {
@@ -365,10 +370,10 @@ const std::vector<InspectorCardDefinition>& InspectorCardDefinitions(
             modeTabsCard,
             unitDpiCard,
             {EditorCardId::CanvasTransformModule, L"扩展边距", true, {
-                LabeledActionRow(Shape::LabeledPair,
-                    {Action::TransformExpandTop, Action::TransformExpandBottom}, {L"上", L"下"}),
-                LabeledActionRow(Shape::LabeledPair,
+                LabeledActionRow(Shape::CanvasMarginCross, {Action::TransformExpandTop}, {L"上"}),
+                LabeledActionRow(Shape::CanvasMarginCross,
                     {Action::TransformExpandLeft, Action::TransformExpandRight}, {L"左", L"右"}),
+                LabeledActionRow(Shape::CanvasMarginCross, {Action::TransformExpandBottom}, {L"下"}),
                 LabeledActionRow(Shape::LabeledPair,
                     {Action::TransformExpandWidth, Action::TransformExpandHeight}, {L"宽", L"高"}),
                 ActionRow(Shape::ThreeColumns,
@@ -455,7 +460,10 @@ float InspectorCardHeightDip(const InspectorCardDefinition& card,
     const float rowHeight = NonNegative(input.rowHeightDip);
     float expandedHeight = 0.0f;
     for (const auto& row : card.rows) {
-        if (row.parameter == EditorParameterKind::None) continue;
+        if (row.parameter == EditorParameterKind::None) {
+            if (row.actionShape == InspectorActionRowShape::CanvasMarginCross) expandedHeight += kMarginFieldExtraHeightDip;
+            continue;
+        }
         const auto index = static_cast<std::size_t>(row.parameter);
         if (index < input.expandedParameters.size() && input.expandedParameters[index]) {
             expandedHeight += ParameterUsesInlineSlider(input.tool, card.id, row.parameter, innerWidthDip)
@@ -549,6 +557,25 @@ void AppendActionSlots(EditorInspectorLayout& layout, EditorCardId cardId,
             }
             layout.actions.push_back(EditorInspectorActionLayout{
                 cardId, ids[i], fieldBounds, fieldBounds.right > fieldBounds.left && visibleRow});
+        }
+        return;
+    }
+
+    if (shape == InspectorActionRowShape::CanvasMarginCross && (count == 1u || count == 2u)) {
+        const float labelHeight = std::min(rowHeight, Scale(kMarginFieldLabelHeightDip, uiScale));
+        const float labelGap = std::min(std::max(0.0f, rowHeight - labelHeight), Scale(kMarginFieldLabelGapDip, uiScale));
+        const float width = std::min(Scale(kMarginFieldWidthDip, uiScale), boundedWidth / 3.0f);
+        for (std::size_t i = 0u; i < count; ++i) {
+            const float left = count == 1u ? innerLeft + (boundedWidth - width) * 0.5f
+                : (i == 0u ? innerLeft : innerLeft + boundedWidth - width);
+            const ToolbarRectF labelBounds{left, y, left + width, y + labelHeight};
+            const ToolbarRectF fieldBounds{left, y + labelHeight + labelGap, left + width, y + rowHeight};
+            if (fieldLabels[i] && *fieldLabels[i]) {
+                layout.fieldLabels.push_back(EditorInspectorFieldLabelLayout{
+                    cardId, labelBounds, fieldLabels[i], width > 0.0f && labelHeight > 0.0f && visibleRow});
+            }
+            layout.actions.push_back(EditorInspectorActionLayout{
+                cardId, ids[i], fieldBounds, width > 0.0f && fieldBounds.bottom > fieldBounds.top && visibleRow});
         }
         return;
     }
@@ -838,10 +865,12 @@ EditorInspectorLayout BuildEditorInspectorLayout(const EditorInspectorLayoutInpu
                 }
                 layout.parameters.push_back(parameter);
             } else {
+                const float actionHeight = rowHeight + (row.actionShape == InspectorActionRowShape::CanvasMarginCross
+                    ? Scale(kMarginFieldExtraHeightDip, uiScale) : 0.0f);
                 AppendActionSlots(layout, card.id, row.actions, row.actionCount,
-                    row.fieldLabels, row.actionShape, innerLeft, innerWidth, rowY, rowHeight,
+                    row.fieldLabels, row.actionShape, innerLeft, innerWidth, rowY, actionHeight,
                     columnGap, uiScale, layout.controlClip);
-                rowY += rowHeight + rowGap;
+                rowY += actionHeight + rowGap;
             }
         }
         cardTop += cardHeight + cardGap;

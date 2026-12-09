@@ -695,6 +695,69 @@ void TestEditorInspectorScrollHistoryDpiAndNarrowWindow() {
 }
 
 
+void TestCanvasExpandCrossGeometry() {
+    using Action = fasticc::EditorInspectorActionId;
+    for (const float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+        for (const float widthDip : {220.0f, 320.0f, 640.0f}) {
+            fasticc::EditorInspectorLayoutInput input;
+            input.shell.inspectorViewport = {0.0f, 0.0f, widthDip * scale, 1000.0f * scale};
+            input.uiScale = scale;
+            input.tool = fasticc::EditTool::CropTransform;
+            input.cropTransformMode = fasticc::CropTransformSubMode::ExpandMargins;
+            const auto layout = fasticc::BuildEditorInspectorLayout(input);
+            const auto* top = FindInspectorAction(layout, Action::TransformExpandTop);
+            const auto* left = FindInspectorAction(layout, Action::TransformExpandLeft);
+            const auto* right = FindInspectorAction(layout, Action::TransformExpandRight);
+            const auto* bottom = FindInspectorAction(layout, Action::TransformExpandBottom);
+            const auto* width = FindInspectorAction(layout, Action::TransformExpandWidth);
+            const auto* height = FindInspectorAction(layout, Action::TransformExpandHeight);
+            const auto* background = FindInspectorAction(layout, Action::TransformExpandBgColor);
+            CHECK(top && left && right && bottom && width && height && background);
+            if (!(top && left && right && bottom && width && height && background)) continue;
+            CHECK(top->visible && left->visible && right->visible && bottom->visible);
+            CHECK(width->visible && height->visible && background->visible);
+            const auto& a = top->bounds;
+            const auto& b = left->bounds;
+            const auto& c = right->bounds;
+            const auto& d = bottom->bounds;
+            CHECK(NearlyEqual(a.left, d.left) && NearlyEqual(a.right, d.right));
+            CHECK(NearlyEqual(a.left + a.right, b.left + c.right));
+            CHECK(NearlyEqual(b.top, c.top));
+            CHECK(a.bottom < b.top && c.bottom < d.top);
+            CHECK(b.right <= a.left + 0.001f && a.right <= c.left + 0.001f);
+            CHECK(d.bottom < width->bounds.top && d.bottom < height->bounds.top);
+            CHECK(width->bounds.bottom < background->bounds.top);
+            const fasticc::EditorInspectorActionLayout* fields[] = {top, left, right, bottom};
+            const wchar_t* labels[] = {L"上", L"左", L"右", L"下"};
+            for (std::size_t i = 0; i < 4; ++i) {
+                const auto& bounds = fields[i]->bounds;
+                CHECK(bounds.right > bounds.left);
+                CHECK(NearlyEqual(bounds.right - bounds.left, a.right - a.left));
+                CHECK(NearlyEqual(bounds.bottom - bounds.top, input.rowHeightDip * scale));
+                CHECK(bounds.left >= layout.content.left - 0.001f);
+                CHECK(bounds.right <= layout.content.right + 0.001f);
+                const auto label = std::find_if(layout.fieldLabels.begin(), layout.fieldLabels.end(),
+                    [&](const auto& field) { return std::wstring(field.text) == labels[i]; });
+                CHECK(label != layout.fieldLabels.end());
+                if (label != layout.fieldLabels.end()) {
+                    CHECK(label->visible && label->bounds.bottom < bounds.top);
+                    CHECK(NearlyEqual(label->bounds.left, bounds.left));
+                    CHECK(NearlyEqual(label->bounds.right, bounds.right));
+                }
+            }
+            // The middle column has no control or label on the left/right row.
+            for (const auto& action : layout.actions) {
+                if (action.id == Action::TransformExpandLeft || action.id == Action::TransformExpandRight) continue;
+                CHECK(action.bounds.bottom <= b.top || action.bounds.top >= b.bottom);
+            }
+            for (const auto& label : layout.fieldLabels) {
+                if (label.bounds.bottom <= b.top || label.bounds.top >= b.bottom) continue;
+                CHECK(label.bounds.right <= b.right || label.bounds.left >= c.left);
+            }
+        }
+    }
+}
+
 void TestMinimumWindowAcrossDpiProfiles() {
     constexpr float scales[] = {1.0f, 1.25f, 1.5f, 2.0f};
     constexpr fasticc::ToolbarLayoutMode modes[] = {
@@ -834,6 +897,7 @@ int main() {
     TestEditorInspectorGeometryAndStableIds();
     TestEditorInspectorScrollHistoryDpiAndNarrowWindow();
     TestScaleAndAutoHideTranslation();
+    TestCanvasExpandCrossGeometry();
     TestMinimumWindowAcrossDpiProfiles();
     TestToolbarPresentationSpec();
     TestUiToastTiming();
