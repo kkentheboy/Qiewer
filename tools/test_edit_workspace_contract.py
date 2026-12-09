@@ -145,12 +145,18 @@ assert 'MapRenderedPointToOriginal' in mouse
 assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceRuntime_.Active())' in mouse
 assert 'BeginEditorAnnotationMove' in mouse
 annotation_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
-for token in ('AnnotationObject', 'MapRenderedPointToOriginal',
+for token in ('AnnotationObject', 'EditorAnnotationProjection(&source)',
+              'if (!map.valid) return;', 'map.Unproject(p.u,p.v)',
+              'if (!q) return;', 'object.points.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});',
               'editWorkspaceRuntime_.Session().State().annotation.Add',
               'editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");',
               'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();',
               'RefreshEditSessionPreview();'):
     assert token in annotation_apply, token
+# The new affine mapping must reject invalid/background points before the Session write.
+assert annotation_apply.index('if (!map.valid) return;') < annotation_apply.index('map.Unproject(p.u,p.v)')
+assert annotation_apply.index('map.Unproject(p.u,p.v)') < annotation_apply.index('if (!q) return;') < annotation_apply.index('editWorkspaceRuntime_.Session().State().annotation.Add')
+assert 'MapRenderedPointToOriginal' not in annotation_apply
 assert 'AppendRecipeOperation' not in annotation_apply
 assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
 for label in ('移动对象', '手绘', '矩形', '套索', '橡皮擦'):
