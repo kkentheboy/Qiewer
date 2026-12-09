@@ -1380,6 +1380,32 @@ int RunTransactionParentTest() {
     assert(DeleteFileW(aclSource.c_str()) != FALSE);
     assert(DeleteFileW(aclStage.c_str()) != FALSE);
 
+    // A newly encoded sibling has current directory inheritance, not necessarily
+    // an older file's explicit/protected ACL. A creator-bound stage can preserve
+    // that exact ACL while the unbound-stage mismatch above must still fail.
+    const auto ownedAclSource = root / L"owned-acl-source.bin";
+    const auto ownedAclStage = root / L"owned-acl-stage.bin";
+    WriteBytes(ownedAclSource, "owned-acl-original");
+    WriteBytes(ownedAclStage, "owned-acl-cropped");
+    SetProtectedProjectOwnedDacl(ownedAclSource);
+    const auto ownedAclBefore = CaptureOwnerAndDacl(ownedAclSource);
+    const auto ownedAclStageBefore = CaptureOwnerAndDacl(ownedAclStage);
+    assert(ownedAclBefore.ownerBytes == ownedAclStageBefore.ownerBytes);
+    assert(ownedAclBefore.daclProtected && !ownedAclStageBefore.daclProtected);
+    const auto ownedAclSourceIdentity = fasticc::QueryFileIdentity(ownedAclSource.wstring());
+    const auto ownedAclStageIdentity = fasticc::QueryFileIdentity(ownedAclStage.wstring());
+    const auto ownedAclReplace = fasticc::FileCommitTransaction::ReplaceSource(
+        ownedAclSource.wstring(), ownedAclStage.wstring(), &ownedAclSourceIdentity, false,
+        &ownedAclStageIdentity);
+    assert(ownedAclReplace.committed);
+    assert(ReadBytes(ownedAclSource) == "owned-acl-cropped");
+    const auto ownedAclAfter = CaptureOwnerAndDacl(ownedAclSource);
+    assert(ownedAclAfter.ownerBytes == ownedAclBefore.ownerBytes);
+    assert(ownedAclAfter.daclBytes == ownedAclBefore.daclBytes);
+    assert(ownedAclAfter.daclProtected == ownedAclBefore.daclProtected);
+    assert(!std::filesystem::exists(ownedAclStage));
+    assert(DeleteFileW(ownedAclSource.c_str()) != FALSE);
+
     const auto hardlinkSource = root / L"hardlink-source.bin";
     const auto hardlinkAlias = root / L"hardlink-alias.bin";
     const auto hardlinkStage = root / L"hardlink-stage.bin";
@@ -1393,6 +1419,7 @@ int RunTransactionParentTest() {
     assert(!hardlinkReplace.committed);
     assert(hardlinkReplace.stage == L"stage-metadata");
     assert(hardlinkReplace.errorCode == ERROR_INVALID_DATA);
+    assert(hardlinkReplace.error.find(L"多个硬链接") != std::wstring::npos);
     assert(ReadBytes(hardlinkSource) == "hardlink-original");
     assert(ReadBytes(hardlinkAlias) == "hardlink-original");
     assert(ReadBytes(hardlinkStage) == "hardlink-prepared");
