@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,98 @@ if sys.platform == "win32":
         ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR,
     ]
     gui.kernel32.CreateEventW.restype = wintypes.HANDLE
+
+
+
+def record_raster_desktop_context(root: Path, phase: str, viewer_pid=None, hwnd=None) -> None:
+    """Read-only evidence; never switch desktops or change the caller-suite result."""
+    if sys.platform != "win32":
+        return
+    snapshot = {"phase": phase, "harness_pid": os.getpid(), "viewer_pid": viewer_pid}
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        u = ctypes.WinDLL("user32", use_last_error=True)
+
+        def api(dll, name, result, *args):
+            fn = getattr(dll, name)
+            fn.restype = result
+            fn.argtypes = list(args)
+            return fn
+
+        session_id = api(k, "ProcessIdToSessionId", wintypes.BOOL,
+                         wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        active_console = api(k, "WTSGetActiveConsoleSessionId", wintypes.DWORD)
+        current_thread = api(k, "GetCurrentThreadId", wintypes.DWORD)
+        window_station = api(u, "GetProcessWindowStation", wintypes.HANDLE)
+        thread_desktop = api(u, "GetThreadDesktop", wintypes.HANDLE, wintypes.DWORD)
+        input_desktop = api(u, "OpenInputDesktop", wintypes.HANDLE,
+                            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        close_desktop = api(u, "CloseDesktop", wintypes.BOOL, wintypes.HANDLE)
+        object_info = api(u, "GetUserObjectInformationW", wintypes.BOOL,
+                          wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                          wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        window_thread = api(u, "GetWindowThreadProcessId", wintypes.DWORD,
+                            wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+        metrics = api(u, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
+
+        def session(pid):
+            value = wintypes.DWORD()
+            if session_id(pid, ctypes.byref(value)):
+                return value.value
+            return {"winerror": ctypes.get_last_error()}
+
+        def object_name(handle):
+            if not handle:
+                return {"winerror": ctypes.get_last_error()}
+            value = ctypes.create_unicode_buffer(512)
+            needed = wintypes.DWORD()
+            if object_info(handle, 2, value, ctypes.sizeof(value), ctypes.byref(needed)):
+                return value.value
+            return {"winerror": ctypes.get_last_error()}
+
+        class UserObjectFlags(ctypes.Structure):
+            _fields_ = [("inherit", wintypes.BOOL), ("reserved", wintypes.BOOL),
+                        ("flags", wintypes.DWORD)]
+
+        snapshot["harness_session"] = session(os.getpid())
+        console = active_console()
+        snapshot["active_console_session"] = None if console == 0xffffffff else console
+        snapshot["monitor_count"] = metrics(80)  # SM_CMONITORS
+        snapshot["remote_session"] = bool(metrics(0x1000))  # SM_REMOTESESSION
+        station = window_station()
+        snapshot["window_station"] = object_name(station)
+        if station:
+            flags = UserObjectFlags()
+            needed = wintypes.DWORD()
+            if object_info(station, 1, ctypes.byref(flags), ctypes.sizeof(flags), ctypes.byref(needed)):
+                snapshot["window_station_visible"] = bool(flags.flags & 1)  # WSF_VISIBLE
+            else:
+                snapshot["window_station_visible"] = {"winerror": ctypes.get_last_error()}
+        snapshot["harness_thread_desktop"] = object_name(thread_desktop(current_thread()))
+        desktop = input_desktop(0, False, 1)  # DESKTOP_READOBJECTS; no switch access
+        try:
+            snapshot["input_desktop"] = object_name(desktop)
+        finally:
+            if desktop:
+                if not close_desktop(desktop):
+                    snapshot["close_input_desktop_error"] = ctypes.get_last_error()
+        if viewer_pid is not None:
+            snapshot["viewer_session"] = session(viewer_pid)
+        if hwnd:
+            actual_pid = wintypes.DWORD()
+            tid = window_thread(hwnd, ctypes.byref(actual_pid))
+            snapshot["viewer_window_pid"] = actual_pid.value
+            snapshot["viewer_window_thread"] = tid
+            snapshot["viewer_thread_desktop"] = (
+                object_name(thread_desktop(tid)) if tid else {"winerror": ctypes.get_last_error()})
+    except (OSError, AttributeError, ctypes.ArgumentError) as error:
+        snapshot["probe_error"] = repr(error)
+    try:
+        with (root / "desktop-context.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
+    except OSError as error:
+        print(f"desktop diagnostic artifact write failed: {error}", file=sys.stderr)
+    print("[RASTER_DESKTOP_CONTEXT] " + json.dumps(snapshot, ensure_ascii=False))
 
 
 def write_pdf_fixture(path: Path, page_count: int = 8) -> None:
@@ -391,9 +484,13 @@ def main() -> int:
             raise ctypes.WinError(ctypes.get_last_error())
         os.environ["QIEWER_PDF_TEST_OPEN_POSTED_EVENT"] = open_event_name
     log = root / "Logs" / "Qiewer.log"
+    if not pdf_caller:
+        record_raster_desktop_context(root, "before-launch")
     try:
         with viewer(exe, source) as (process, hwnd):
             time.sleep(2)
+            if not pdf_caller:
+                record_raster_desktop_context(root, "window-created", process.pid, hwnd)
             if pdf_caller:
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
@@ -443,6 +540,8 @@ def main() -> int:
                     raise AssertionError(f"Viewer exited before caller suite: {process.returncode}")
                 if time.monotonic() >= deadline:
                     kind = "PDF" if pdf_caller else "raster"
+                    if not pdf_caller:
+                        record_raster_desktop_context(root, "raster-session-inactive", process.pid, hwnd)
                     raise AssertionError(f"{kind} session did not become active for caller suite (result=-1)")
                 time.sleep(0.25)
             if shutdown_mode:

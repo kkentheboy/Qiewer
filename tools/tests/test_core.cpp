@@ -3606,6 +3606,68 @@ void TestCanvasTransformAndAlphaLoss() {
     CHECK(expandSession.Redo());
     CHECK(expandSession.State().crop.outputDpi == 300u && expandSession.HasUnsavedChanges());
 
+    // A rounded 3x2 proxy for a logical 100x50 image must not introduce padding
+    // during a proportional resize; full-resolution and proxy use the same fit decision.
+    DecodedImage roundedProxy;
+    roundedProxy.width = 3u;
+    roundedProxy.height = 2u;
+    roundedProxy.sourceWidth = 100u;
+    roundedProxy.sourceHeight = 50u;
+    roundedProxy.displayProxy = true;
+    roundedProxy.srgbPixels.assign(3u * 2u * 4u, 255u);
+    CropTransformState roundedResize;
+    roundedResize.resizeEnabled = true;
+    roundedResize.resizeWidthPx = 40u;
+    roundedResize.resizeHeightPx = 20u;
+    auto roundedResult = RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr);
+    CHECK(roundedResult != nullptr && roundedResult->width == 40u && roundedResult->height == 20u);
+    CHECK(roundedResult && roundedResult->outputWidth == 40u && roundedResult->outputHeight == 20u);
+    CHECK(roundedResult && roundedResult->srgbPixels[3u] == 255u);
+
+    // A full-resolution result of an earlier transform retains source provenance.
+    // Replaying another transform must not reduce it to a bounded preview.
+    DecodedImage priorFull;
+    priorFull.width = 5000u;
+    priorFull.height = 1u;
+    priorFull.sourceWidth = 1000u;
+    priorFull.sourceHeight = 1u;
+    priorFull.outputWidth = 5000u;
+    priorFull.outputHeight = 1u;
+    priorFull.srgbPixels.assign(5000u * 4u, 255u);
+    CropTransformState secondResize;
+    secondResize.resizeEnabled = true;
+    secondResize.resizeWidthPx = 6000u;
+    secondResize.resizeHeightPx = 1u;
+    auto replayResize = RenderCropTransformPreview(priorFull, secondResize, {}, &renderErr);
+    CHECK(replayResize && replayResize->width == 6000u && replayResize->height == 1u);
+    CHECK(replayResize && replayResize->outputWidth == 6000u && !replayResize->displayProxy);
+    CropTransformState secondExpand;
+    secondExpand.expandEnabled = true;
+    secondExpand.expandLeftPx = 10u;
+    secondExpand.expandRightPx = 20u;
+    auto replayExpand = RenderCropTransformPreview(priorFull, secondExpand, {}, &renderErr);
+    CHECK(replayExpand && replayExpand->width == 5030u && replayExpand->height == 1u);
+    CHECK(replayExpand && replayExpand->outputWidth == 5030u && !replayExpand->displayProxy);
+
+    // Proxy reduction may not hide dimension, area or unsigned-addition limits.
+    roundedResize.resizeWidthPx = 65501u;
+    roundedResize.resizeHeightPx = 1u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr) && !renderErr.empty());
+    roundedResize.resizeWidthPx = 20000u;
+    roundedResize.resizeHeightPx = 20000u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr) && !renderErr.empty());
+    CropTransformState hugeExpand;
+    hugeExpand.expandEnabled = true;
+    hugeExpand.expandLeftPx = 65500u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+    hugeExpand.expandLeftPx = 0xffffffffu;
+    hugeExpand.expandRightPx = 1u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+    hugeExpand.expandLeftPx = 20000u;
+    hugeExpand.expandRightPx = 0u;
+    hugeExpand.expandTopPx = 20000u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+
     // 5. Shared aspect-fit authority (`CanvasResizeNeedsFitChoice`)
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 1536u, 1024u));
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 768u, 512u));

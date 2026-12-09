@@ -1284,6 +1284,11 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage) {
     if (!crop.HasResize()) return CloneImage(source);
+    // A bounded preview must not admit an output that full-resolution replay rejects.
+    if (!CanScaleImageToDimensions(crop.resizeWidthPx, crop.resizeHeightPx)) {
+        if (errorMessage) *errorMessage = L"缩放后的图片超过安全尺寸或内存限制。";
+        return {};
+    }
     std::shared_ptr<DecodedImage> input = CloneImage(source);
     if (!input) return {};
 
@@ -1302,17 +1307,26 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
 
     const std::uint32_t curW = input->width;
     const std::uint32_t curH = input->height;
+    if (curW == 0u || curH == 0u || logicalW == 0u || logicalH == 0u) return {};
+    // A rounded proxy can have a different aspect ratio from the logical source.
+    // Decide and place the fit in logical space, then project it to the frame.
     const bool ratioMatches = !CanvasResizeNeedsFitChoice(
-        curW, curH, crop.resizeWidthPx, crop.resizeHeightPx);
+        logicalW, logicalH, crop.resizeWidthPx, crop.resizeHeightPx);
 
     if (!ratioMatches && crop.resizeFitMode == CanvasResizeFitMode::Contain) {
         const double scale = std::min(
-            static_cast<double>(targetW) / static_cast<double>(curW),
-            static_cast<double>(targetH) / static_cast<double>(curH));
+            static_cast<double>(crop.resizeWidthPx) / logicalW,
+            static_cast<double>(crop.resizeHeightPx) / logicalH);
+        const std::uint32_t logicalFitW = static_cast<std::uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(logicalW) * scale), 1ll, static_cast<long long>(crop.resizeWidthPx)));
+        const std::uint32_t logicalFitH = static_cast<std::uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(logicalH) * scale), 1ll, static_cast<long long>(crop.resizeHeightPx)));
         const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(curW) * scale), 1ll, static_cast<long long>(targetW)));
+            std::llround(static_cast<double>(logicalFitW) * targetW / crop.resizeWidthPx),
+            1ll, static_cast<long long>(targetW)));
         const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(curH) * scale), 1ll, static_cast<long long>(targetH)));
+            std::llround(static_cast<double>(logicalFitH) * targetH / crop.resizeHeightPx),
+            1ll, static_cast<long long>(targetH)));
 
         ImageScaleOptions fitScaleOpts{};
         fitScaleOpts.produceDisplayPixels = false;
@@ -1385,16 +1399,22 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     }
 
     if (!ratioMatches && curW > 0u && curH > 0u) {
-        const double srcRatio = static_cast<double>(curW) / static_cast<double>(curH);
+        const double srcRatio = static_cast<double>(logicalW) / logicalH;
         const double dstRatio = static_cast<double>(crop.resizeWidthPx) / static_cast<double>(crop.resizeHeightPx);
         std::uint32_t cropX = 0u, cropY = 0u, cropW = curW, cropH = curH;
         if (srcRatio > dstRatio) {
+            const auto logicalCropW = std::clamp<long long>(
+                std::llround(static_cast<double>(logicalH) * dstRatio), 1ll, static_cast<long long>(logicalW));
             cropW = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(curH) * dstRatio), 1ll, static_cast<long long>(curW)));
+                std::llround(static_cast<double>(logicalCropW) * curW / logicalW),
+                1ll, static_cast<long long>(curW)));
             cropX = (curW - cropW) / 2u;
         } else {
+            const auto logicalCropH = std::clamp<long long>(
+                std::llround(static_cast<double>(logicalW) / dstRatio), 1ll, static_cast<long long>(logicalH));
             cropH = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(curW) / dstRatio), 1ll, static_cast<long long>(curH)));
+                std::llround(static_cast<double>(logicalCropH) * curH / logicalH),
+                1ll, static_cast<long long>(curH)));
             cropY = (curH - cropH) / 2u;
         }
         if (cropW < curW || cropH < curH) {
@@ -1436,6 +1456,16 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage) {
     if (!crop.HasExpand()) return CloneImage(source);
+    const std::uint64_t nextLogicalW = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
+    const std::uint64_t nextLogicalH = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
+    if (logicalW == 0u || logicalH == 0u ||
+        nextLogicalW > std::numeric_limits<std::uint32_t>::max() ||
+        nextLogicalH > std::numeric_limits<std::uint32_t>::max() ||
+        !CanScaleImageToDimensions(static_cast<std::uint32_t>(nextLogicalW),
+            static_cast<std::uint32_t>(nextLogicalH))) {
+        if (errorMessage) *errorMessage = L"扩展后的画布尺寸超过安全限制。";
+        return {};
+    }
     std::shared_ptr<DecodedImage> inner = CloneImage(source);
     if (!inner) return {};
 
@@ -1534,10 +1564,8 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
         }
     }
 
-    const std::uint64_t nextLogicalW = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
-    const std::uint64_t nextLogicalH = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
-    logicalW = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalW, std::numeric_limits<std::uint32_t>::max()));
-    logicalH = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalH, std::numeric_limits<std::uint32_t>::max()));
+    logicalW = static_cast<std::uint32_t>(nextLogicalW);
+    logicalH = static_cast<std::uint32_t>(nextLogicalH);
     return expanded;
 }
 
@@ -1561,10 +1589,10 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     const auto baseDims = ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
     std::uint32_t logicalW = baseDims.width ? baseDims.width : output->width;
     std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
-    const bool isFullResolution =
-        (source.sourceWidth == 0u || source.width == source.sourceWidth) &&
-        (source.sourceHeight == 0u || source.height == source.sourceHeight) &&
-        !source.displayProxy;
+    // Source dimensions retain provenance after an earlier full-resolution
+    // transform. Compare against this frame's logical output, not its origin.
+    const bool isFullResolution = source.width == sourceLogicalW &&
+        source.height == sourceLogicalH && !source.displayProxy;
 
     if (applyCrop && crop.HasResize()) {
         output = ApplyCanvasResizeTransform(

@@ -358,6 +358,13 @@ the source lacks physical resolution metadata), applied cumulatively in order
 `Rotate90/Crop/Flip -> Resize (Contain fit-inside with background or Cover centered long-edge crop) -> Expand`.
 `CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
 `ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
+The resize renderer evaluates fit against the logical pre-resize dimensions,
+not a rounded proxy's pixel ratio, and projects the contain or cover geometry
+onto the actual preview frame. Resize and expansion reject logical output
+sizes beyond `CanScaleImageToDimensions` before proxy reduction; expansion
+uses widened addition and does not saturate a rejected logical dimension.
+A previous full-resolution transform's output dimensions, rather than its
+original source provenance, determine full-resolution replay eligibility.
 The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `指定尺寸`,
 `扩展边距`); unit selection (`px` / `cm` / `mm`) is presentation-only UI state
 converted via effective DPI, and opaque sources default padding backgrounds to white
