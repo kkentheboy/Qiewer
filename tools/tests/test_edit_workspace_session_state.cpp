@@ -105,19 +105,19 @@ int main() {
         const auto tooLarge = PointBounds(out);
         assert(annotationNearlyEqual(tooLarge.Width(), 0.8f) && annotationNearlyEqual(tooLarge.Height(), 0.8f));
         assert(annotationNearlyEqual(tooLarge.right, 1.0f) && annotationNearlyEqual(tooLarge.bottom, 1.0f));
-        const auto handles = LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14);
-        assert(handles.size() == 8);
-        for (std::size_t i = 0; i < handles.size(); ++i) {
-            assert(HitResizeHandle(handles, handles[i].x, handles[i].y, 6) == handles[i].direction);
+        const auto screenHandles = LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14);
+        assert(screenHandles.size() == 8);
+        for (std::size_t i = 0; i < screenHandles.size(); ++i) {
+            assert(HitResizeHandle(screenHandles, screenHandles[i].x, screenHandles[i].y, 6) == screenHandles[i].direction);
             for (std::size_t j = 0; j < i; ++j)
-                assert(std::hypot(handles[i].x-handles[j].x, handles[i].y-handles[j].y) >= 13.99f);
+                assert(std::hypot(screenHandles[i].x-screenHandles[j].x, screenHandles[i].y-screenHandles[j].y) >= 13.99f);
         }
         const auto edgeHandles = LayoutResizeHandles({0,0,1,1}, {0,0,100,100}, 14);
         assert(edgeHandles.size() == 8 && edgeHandles.front().x == 0 && edgeHandles.front().y == 0);
         assert(LayoutResizeHandles({0,0,1,1}, {0,0,20,20}, 14).empty());
         assert(LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14, true, false).size() == 2);
         assert(LayoutResizeHandles({49,49,51,51}, {0,0,100,100}, 14, false, false).empty());
-        assert(HitResizeHandle(handles, 0, 0, 6) == None);
+        assert(HitResizeHandle(screenHandles, 0, 0, 6) == None);
         const Bounds resizeStart{0.2f,0.2f,0.8f,0.8f};
         const auto padded = ResizeBoundsWithPadding(resizeStart, Right|Bottom, 1, 1, 0.05f, 0.1f, 0.01f, 0.01f);
         assert(annotationNearlyEqual(padded.right,0.95f) && annotationNearlyEqual(padded.bottom,0.9f));
