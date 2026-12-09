@@ -3668,6 +3668,32 @@ void TestCanvasTransformAndAlphaLoss() {
     hugeExpand.expandTopPx = 20000u;
     CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
 
+    // A neutral crop is also an identity when resize/expand/DPI is already
+    // present. It must preserve the prior committed operation and history.
+    DocumentSession neutralCrop;
+    neutralCrop.Begin(100u, 50u);
+    auto& existingTransform = neutralCrop.State().crop;
+    existingTransform.resizeEnabled = true;
+    existingTransform.resizeWidthPx = 200u;
+    existingTransform.resizeHeightPx = 100u;
+    existingTransform.expandEnabled = true;
+    existingTransform.expandLeftPx = 10u;
+    existingTransform.outputDpi = 300u;
+    CHECK(neutralCrop.Checkpoint(L"缩放变换与扩展画布"));
+    neutralCrop.MarkSaved();
+    const auto neutralHistory = neutralCrop.History().size();
+    neutralCrop.State().crop.enabled = true;
+    CHECK(!neutralCrop.Checkpoint(L"裁剪"));
+    CHECK(neutralCrop.History().size() == neutralHistory);
+    CHECK(!neutralCrop.HasUnsavedChanges());
+    neutralCrop.State().crop.right = 0.75f;
+    CHECK(neutralCrop.Checkpoint(L"裁剪"));
+    CHECK(neutralCrop.HasUnsavedChanges());
+    CHECK(neutralCrop.Undo() && !neutralCrop.HasUnsavedChanges());
+    CHECK(neutralCrop.State().crop.resizeWidthPx == 200u &&
+        neutralCrop.State().crop.expandLeftPx == 10u &&
+        neutralCrop.State().crop.outputDpi == 300u);
+
     // 5. Shared aspect-fit authority (`CanvasResizeNeedsFitChoice`)
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 1536u, 1024u));
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 768u, 512u));

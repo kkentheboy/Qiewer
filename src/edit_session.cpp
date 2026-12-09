@@ -1881,10 +1881,21 @@ bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) no
             return false;
         }
     }
-    if (a.enabled != b.enabled) return false;
+    // Compare the crop stage independently of subsequent resize/expand and
+    // density. Confirming a neutral full-frame selection must not create a
+    // history entry just because another transform is already non-identity.
+    const auto hasSelection = [](const CropTransformState& crop) {
+        return crop.enabled && (!NearlyEqual(crop.left, 0.0f) ||
+            !NearlyEqual(crop.top, 0.0f) || !NearlyEqual(crop.right, 1.0f) ||
+            !NearlyEqual(crop.bottom, 1.0f) || !NearlyEqual(crop.rotationDegrees, 0.0f));
+    };
+    const bool aSelection = hasSelection(a);
+    const bool bSelection = hasSelection(b);
+    if (aSelection != bSelection || !NearlyEqual(a.scale, b.scale)) return false;
+    if (!aSelection) return true;
     return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
         NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
-        NearlyEqual(a.scale, b.scale) && NearlyEqual(a.rotationDegrees, b.rotationDegrees);
+        NearlyEqual(a.rotationDegrees, b.rotationDegrees);
 }
 
 bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {

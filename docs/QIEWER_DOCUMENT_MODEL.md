@@ -405,7 +405,10 @@ When the existing PSD/PSB decoder uses the embedded-thumbnail fallback, the
 Inspector discloses its limited resolution. This is preview provenance, not
 native composite support or an edited/saved document state.
 
-An unconfirmed Quick crop is never checkpointed by Escape. Clean cancellation
+An unconfirmed Quick crop is never checkpointed by Escape. The one-shot Quick crop
+exit action takes precedence over its pending selection; the Full Editor retains
+selection-first Escape behavior. A neutral full-frame crop compares equal even
+when a resize, expansion or output density has already been committed. Clean cancellation
 exits normally; an already-dirty Session uses the existing save/discard/cancel
 exit confirmation. Cancelling that exit retains the Quick workspace and prior
 edits. OneShot admission or completion failure retains the same dirty Session

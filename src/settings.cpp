@@ -229,7 +229,7 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     text += L"• 浏览时按 " + crop + L" 进入快速裁剪，Ctrl + 滚轮切换裁剪比例。完整编辑的裁剪工具也可从菜单选比例。\r\n";
     text += L"• 快速裁剪按原图像素裁切，不放大。锁定比例时，尺寸达到图像边界后会按比例限制。\r\n";
     text += L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n";
-    text += L"• Enter——确认；快速裁剪中按 Esc——先清除当前裁剪框，再按一次退出。\r\n\r\n";
+    text += L"• Enter——确认；快速裁剪中按 Esc——取消未确认的裁剪并返回浏览。\r\n\r\n";
 
     text += L"对比\r\n";
     text += L"怎么开始\r\n";
