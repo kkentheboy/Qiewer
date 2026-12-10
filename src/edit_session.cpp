@@ -1,4 +1,5 @@
 #include "edit_session.h"
+#include "annotation_projection.h"
 #include "thread_pool.h"
 
 #include <algorithm>
@@ -1235,7 +1236,8 @@ std::shared_ptr<DecodedImage> ApplyAnnotations(
         recipe.Append(std::move(op));
     }
     if (recipe.Empty()) return CloneImage(source);
-    return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    return ApplyEditRecipe(source, recipe, shouldCancel, errorMessage,
+        nullptr, nullptr, RedactBrushRasterMode::Annotation);
 }
 
 EditRecipe BuildCropBaseRecipe(const CropTransformState& crop, bool applyCrop) {
@@ -1275,23 +1277,51 @@ EditRecipe BuildCropBaseRecipe(const CropTransformState& crop, bool applyCrop) {
     return recipe;
 }
 
+RecipeDimensions ResolveCanvasExpandDimensions(
+    std::uint32_t logicalW, std::uint32_t logicalH, const CropTransformState& crop) noexcept {
+    if (logicalW == 0u || logicalH == 0u) return {};
+    if (!crop.HasExpand()) return {logicalW, logicalH};
+    const std::uint64_t w = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
+    const std::uint64_t h = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
+    if (w > std::numeric_limits<std::uint32_t>::max() ||
+        h > std::numeric_limits<std::uint32_t>::max() ||
+        !CanScaleImageToDimensions(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h))) return {};
+    return {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)};
+}
+
+RecipeDimensions ResolveCanvasOutputFromBase(
+    RecipeDimensions base, const CropTransformState& crop) noexcept {
+    if (base.width == 0u || base.height == 0u) return {};
+    if (crop.HasResize()) {
+        if (!CanScaleImageToDimensions(crop.resizeWidthPx, crop.resizeHeightPx)) return {};
+        base = {crop.resizeWidthPx, crop.resizeHeightPx};
+    }
+    return ResolveCanvasExpandDimensions(base.width, base.height, crop);
+}
+
 std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     const DecodedImage& source,
     const CropTransformState& crop,
     bool isFullResolution,
+    bool boundedCanvasDraftPreview,
     std::uint32_t& logicalW,
     std::uint32_t& logicalH,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage) {
     if (!crop.HasResize()) return CloneImage(source);
+    // A bounded preview must not admit an output that full-resolution replay rejects.
+    if (!CanScaleImageToDimensions(crop.resizeWidthPx, crop.resizeHeightPx)) {
+        if (errorMessage) *errorMessage = L"缩放后的图片超过安全尺寸或内存限制。";
+        return {};
+    }
     std::shared_ptr<DecodedImage> input = CloneImage(source);
     if (!input) return {};
 
     std::uint32_t targetW = crop.resizeWidthPx;
     std::uint32_t targetH = crop.resizeHeightPx;
     if (!isFullResolution) {
-        const std::uint32_t maxProxyEdge = std::max<std::uint32_t>(
-            2560u, std::max(source.width, source.height));
+        const std::uint32_t maxProxyEdge = boundedCanvasDraftPreview ? 2560u :
+            std::max<std::uint32_t>(2560u, std::max(source.width, source.height));
         const std::uint32_t maxTargetEdge = std::max(targetW, targetH);
         if (maxTargetEdge > maxProxyEdge) {
             const double k = static_cast<double>(maxProxyEdge) / static_cast<double>(maxTargetEdge);
@@ -1302,17 +1332,16 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
 
     const std::uint32_t curW = input->width;
     const std::uint32_t curH = input->height;
+    if (curW == 0u || curH == 0u || logicalW == 0u || logicalH == 0u) return {};
+    // A rounded proxy can have a different aspect ratio from the logical source.
+    // Decide and place the fit in logical space, then project it to the frame.
     const bool ratioMatches = !CanvasResizeNeedsFitChoice(
-        curW, curH, crop.resizeWidthPx, crop.resizeHeightPx);
+        logicalW, logicalH, crop.resizeWidthPx, crop.resizeHeightPx);
 
     if (!ratioMatches && crop.resizeFitMode == CanvasResizeFitMode::Contain) {
-        const double scale = std::min(
-            static_cast<double>(targetW) / static_cast<double>(curW),
-            static_cast<double>(targetH) / static_cast<double>(curH));
-        const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(curW) * scale), 1ll, static_cast<long long>(targetW)));
-        const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
-            std::llround(static_cast<double>(curH) * scale), 1ll, static_cast<long long>(targetH)));
+        const auto fittedSize = annotation_projection::ContainSize(
+            {logicalW,logicalH}, {crop.resizeWidthPx,crop.resizeHeightPx}, {targetW,targetH});
+        const std::uint32_t fitW = fittedSize.w, fitH = fittedSize.h;
 
         ImageScaleOptions fitScaleOpts{};
         fitScaleOpts.produceDisplayPixels = false;
@@ -1385,18 +1414,9 @@ std::shared_ptr<DecodedImage> ApplyCanvasResizeTransform(
     }
 
     if (!ratioMatches && curW > 0u && curH > 0u) {
-        const double srcRatio = static_cast<double>(curW) / static_cast<double>(curH);
-        const double dstRatio = static_cast<double>(crop.resizeWidthPx) / static_cast<double>(crop.resizeHeightPx);
-        std::uint32_t cropX = 0u, cropY = 0u, cropW = curW, cropH = curH;
-        if (srcRatio > dstRatio) {
-            cropW = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(curH) * dstRatio), 1ll, static_cast<long long>(curW)));
-            cropX = (curW - cropW) / 2u;
-        } else {
-            cropH = static_cast<std::uint32_t>(std::clamp<long long>(
-                std::llround(static_cast<double>(curW) / dstRatio), 1ll, static_cast<long long>(curH)));
-            cropY = (curH - cropH) / 2u;
-        }
+        const auto box = annotation_projection::CoverBox(
+            {logicalW,logicalH}, {crop.resizeWidthPx,crop.resizeHeightPx}, {curW,curH});
+        const std::uint32_t cropX=box.l,cropY=box.t,cropW=box.r-box.l,cropH=box.b-box.t;
         if (cropW < curW || cropH < curH) {
             auto cropped = std::make_shared<DecodedImage>();
             cropped->width = cropW;
@@ -1436,6 +1456,11 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage) {
     if (!crop.HasExpand()) return CloneImage(source);
+    const auto nextLogical = ResolveCanvasExpandDimensions(logicalW, logicalH, crop);
+    if (nextLogical.width == 0u || nextLogical.height == 0u) {
+        if (errorMessage) *errorMessage = L"扩展后的画布尺寸超过安全限制。";
+        return {};
+    }
     std::shared_ptr<DecodedImage> inner = CloneImage(source);
     if (!inner) return {};
 
@@ -1534,10 +1559,8 @@ std::shared_ptr<DecodedImage> ApplyCanvasExpandTransform(
         }
     }
 
-    const std::uint64_t nextLogicalW = static_cast<std::uint64_t>(logicalW) + crop.expandLeftPx + crop.expandRightPx;
-    const std::uint64_t nextLogicalH = static_cast<std::uint64_t>(logicalH) + crop.expandTopPx + crop.expandBottomPx;
-    logicalW = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalW, std::numeric_limits<std::uint32_t>::max()));
-    logicalH = static_cast<std::uint32_t>(std::min<std::uint64_t>(nextLogicalH, std::numeric_limits<std::uint32_t>::max()));
+    logicalW = nextLogical.width;
+    logicalH = nextLogical.height;
     return expanded;
 }
 
@@ -1546,29 +1569,45 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     const CropTransformState& crop,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
-    bool applyCrop = true) {
+    bool applyCrop = true,
+    bool boundedCanvasDraftPreview = false) {
     if (crop.IsIdentity()) return CloneImage(source);
     const EditRecipe recipe = BuildCropBaseRecipe(crop, applyCrop);
-    std::shared_ptr<DecodedImage> output = recipe.Empty()
-        ? CloneImage(source)
-        : ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
-    if (!output) return {};
-
     const std::uint32_t sourceLogicalW = source.outputWidth
         ? source.outputWidth : (source.sourceWidth ? source.sourceWidth : source.width);
     const std::uint32_t sourceLogicalH = source.outputHeight
         ? source.outputHeight : (source.sourceHeight ? source.sourceHeight : source.height);
-    const auto baseDims = ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    const auto baseDims = applyCrop
+        ? ResolveCropBaseDimensions(sourceLogicalW, sourceLogicalH, crop)
+        : ResolveEditRecipeDimensions(sourceLogicalW, sourceLogicalH, recipe);
+    if (applyCrop && (!baseDims.width || !baseDims.height)) {
+        if (errorMessage) *errorMessage = L"裁剪或缩放尺寸无效或超过安全限制。";
+        return {};
+    }
+    // Reject the whole resize/expand chain before allocating an intermediate
+    // resized frame. The same logical result also drives the Inspector.
+    if (applyCrop && (crop.HasResize() || crop.HasExpand())) {
+        const auto finalDims = ResolveCanvasOutputFromBase(baseDims, crop);
+        if (finalDims.width == 0u || finalDims.height == 0u) {
+            if (errorMessage) *errorMessage = L"缩放或扩展后的画布尺寸超过安全限制。";
+            return {};
+        }
+    }
+    std::shared_ptr<DecodedImage> output = recipe.Empty()
+        ? CloneImage(source)
+        : ApplyEditRecipe(source, recipe, shouldCancel, errorMessage);
+    if (!output) return {};
     std::uint32_t logicalW = baseDims.width ? baseDims.width : output->width;
     std::uint32_t logicalH = baseDims.height ? baseDims.height : output->height;
-    const bool isFullResolution =
-        (source.sourceWidth == 0u || source.width == source.sourceWidth) &&
-        (source.sourceHeight == 0u || source.height == source.sourceHeight) &&
-        !source.displayProxy;
+    // Source dimensions retain provenance after an earlier full-resolution
+    // transform. Compare against this frame's logical output, not its origin.
+    const bool isFullResolution = !boundedCanvasDraftPreview && annotation_projection::IsFullResolution(
+        {source.width,source.height}, {sourceLogicalW,sourceLogicalH}, source.displayProxy);
 
     if (applyCrop && crop.HasResize()) {
         output = ApplyCanvasResizeTransform(
-            *output, crop, isFullResolution, logicalW, logicalH, shouldCancel, errorMessage);
+            *output, crop, isFullResolution, boundedCanvasDraftPreview,
+            logicalW, logicalH, shouldCancel, errorMessage);
         if (!output) return {};
     }
     if (applyCrop && crop.HasExpand()) {
@@ -1699,8 +1738,17 @@ RecipeDimensions ResolveCropBaseDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u) return {};
-    return ResolveEditRecipeDimensions(sourceWidth, sourceHeight, BuildCropBaseRecipe(crop, true));
+    if (sourceWidth == 0u || sourceHeight == 0u ||
+        !std::isfinite(crop.scale) || crop.scale <= 0.0 ||
+        (crop.enabled && (!std::isfinite(crop.left) || !std::isfinite(crop.top) ||
+            !std::isfinite(crop.right) || !std::isfinite(crop.bottom) ||
+            !std::isfinite(crop.rotationDegrees)))) return {};
+    const auto dimensions = ResolveEditRecipeDimensions(
+        sourceWidth, sourceHeight, BuildCropBaseRecipe(crop, true));
+    // The legacy scale stage allocates before any later resize/expand.
+    if (crop.scale > 1.000001 &&
+        !CanScaleImageToDimensions(dimensions.width, dimensions.height)) return {};
+    return dimensions;
 }
 
 RecipeDimensions ResolveCropResizeDimensions(
@@ -1717,14 +1765,157 @@ RecipeDimensions ResolveCropOutputDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept {
-    const auto resized = ResolveCropResizeDimensions(sourceWidth, sourceHeight, crop);
-    if (resized.width == 0u || resized.height == 0u) return {};
-    if (!crop.HasExpand()) return resized;
-    const std::uint64_t w = static_cast<std::uint64_t>(resized.width) + crop.expandLeftPx + crop.expandRightPx;
-    const std::uint64_t h = static_cast<std::uint64_t>(resized.height) + crop.expandTopPx + crop.expandBottomPx;
-    return {
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(w, std::numeric_limits<std::uint32_t>::max())),
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(h, std::numeric_limits<std::uint32_t>::max()))};
+    return ResolveCanvasOutputFromBase(ResolveCropBaseDimensions(sourceWidth, sourceHeight, crop), crop);
+}
+
+RecipeDimensions ResolveRenderGroupInputDimensions(
+    RecipeDimensions original, const EditSessionState& state) noexcept {
+    if (!original.width || !original.height) return {};
+    std::array<const EditSessionState*, 65> groups{};
+    std::size_t count = 0;
+    for (auto group = state.renderBaseState.get(); group; group = group->renderBaseState.get()) {
+        if (count == groups.size()) return {};
+        groups[count++] = group;
+    }
+    while (count) {
+        original = ResolveCropOutputDimensions(original.width, original.height, groups[--count]->crop);
+        if (!original.width || !original.height) return {};
+    }
+    return original;
+}
+
+namespace {
+
+bool ValidCanvasDraft(RecipeDimensions input, const CropTransformState& candidate) noexcept {
+    if (candidate.outputDpi > 2400u ||
+        !std::isfinite(candidate.scale) || candidate.scale < 1.0 ||
+        (candidate.enabled && (!std::isfinite(candidate.left) ||
+            !std::isfinite(candidate.top) || !std::isfinite(candidate.right) ||
+            !std::isfinite(candidate.bottom) || !std::isfinite(candidate.rotationDegrees) ||
+            candidate.left < 0.0f || candidate.top < 0.0f ||
+            candidate.right > 1.0f || candidate.bottom > 1.0f ||
+            candidate.left >= candidate.right || candidate.top >= candidate.bottom)) ||
+        (candidate.resizeEnabled && (!candidate.HasResize() ||
+            (candidate.resizeFitMode != CanvasResizeFitMode::Contain &&
+             candidate.resizeFitMode != CanvasResizeFitMode::Cover)))) return false;
+    const auto output = ResolveCropOutputDimensions(input.width, input.height, candidate);
+    return CanScaleImageToDimensions(output.width, output.height);
+}
+
+} // namespace
+
+std::optional<DocumentSession::CanvasTransformDraft> DocumentSession::BeginCanvasTransformDraft() const {
+    if (!Active() || !canvasDraftEpoch_ || undo_.empty() ||
+        !HistoryEquivalent(undo_.back().state, state_)) return std::nullopt;
+    const auto input = ResolveRenderGroupInputDimensions({sourceWidth_, sourceHeight_}, state_);
+    if (!input.width || !input.height) return std::nullopt;
+    CanvasTransformDraft draft;
+    draft.owner_ = this;
+    draft.epoch_ = canvasDraftEpoch_;
+    draft.version_ = StateVersion();
+    draft.input_ = input;
+    draft.crop = state_.crop;
+    return draft;
+}
+
+bool DocumentSession::IsCanvasTransformDraftCurrent(const CanvasTransformDraft& draft) const noexcept {
+    return Active() && canvasDraftEpoch_ && draft.owner_ == this &&
+        draft.epoch_.lock() == canvasDraftEpoch_ && StateVersion() == draft.version_ &&
+        !undo_.empty() && HistoryEquivalent(undo_.back().state, state_);
+}
+
+bool DocumentSession::CommitCanvasTransformDraft(const CanvasTransformDraft& draft,
+    const std::wstring& label) {
+    if (!IsCanvasTransformDraftCurrent(draft) || CropStateEqual(state_.crop, draft.crop) ||
+        !ValidCanvasDraft(draft.input_, draft.crop)) return false;
+    auto proposed = state_;
+    proposed.crop = draft.crop;
+    if (HistoryEquivalent(undo_.back().state, proposed)) return false;
+    state_.crop = draft.crop;
+    return Checkpoint(label);
+}
+
+std::optional<CropTransformState> ProjectCanvasCropDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    float left, float top, float right, float bottom,
+    float rotationDegrees, double scale) noexcept {
+    auto draft = committed;
+    draft.enabled = true;
+    draft.left = left;
+    draft.top = top;
+    draft.right = right;
+    draft.bottom = bottom;
+    draft.rotationDegrees = rotationDegrees;
+    draft.scale = scale;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
+    return draft;
+}
+
+std::optional<CropTransformState> ProjectCanvasResizeDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
+    bool backgroundEnabled, std::uint32_t backgroundRgb, std::uint32_t outputDpi) noexcept {
+    const auto base = ResolveCropBaseDimensions(source.width, source.height, committed);
+    if (!base.width || !base.height || !width || !height ||
+        (fit != CanvasResizeFitMode::Contain && fit != CanvasResizeFitMode::Cover)) return std::nullopt;
+    auto draft = committed;
+    draft.resizeEnabled = width != base.width || height != base.height;
+    draft.resizeWidthPx = draft.resizeEnabled ? width : 0u;
+    draft.resizeHeightPx = draft.resizeEnabled ? height : 0u;
+    draft.resizeFitMode = fit;
+    draft.resizeBackgroundEnabled = backgroundEnabled;
+    draft.resizeBackgroundRgb = backgroundRgb;
+    draft.outputDpi = outputDpi;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
+    return draft;
+}
+
+std::optional<CropTransformState> ProjectCanvasExpandDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom,
+    bool backgroundEnabled, std::uint32_t backgroundRgb) noexcept {
+    auto draft = committed;
+    draft.expandLeftPx = left;
+    draft.expandTopPx = top;
+    draft.expandRightPx = right;
+    draft.expandBottomPx = bottom;
+    draft.expandEnabled = left || top || right || bottom;
+    draft.expandBackgroundEnabled = backgroundEnabled;
+    draft.expandBackgroundRgb = backgroundRgb;
+    if (!ValidCanvasDraft(source, draft)) return std::nullopt;
+    return draft;
+}
+
+bool TryRoundCanvasInput(double value, std::uint32_t minimum, std::uint32_t maximum,
+    std::uint32_t& pixels) noexcept {
+    if (minimum > maximum || !std::isfinite(value) ||
+        value < static_cast<double>(minimum) || value > static_cast<double>(maximum)) return false;
+    // std::round returns a double; the bounded uint32 conversion is safe even
+    // on Windows, where long is only 32 bits.
+    pixels = static_cast<std::uint32_t>(std::round(value));
+    return true;
+}
+
+bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,
+    std::uint32_t& leading, std::uint32_t& trailing) noexcept {
+    if (baseEdge == 0u || totalEdge < baseEdge ||
+        !CanScaleImageToDimensions(totalEdge, 1u)) return false;
+    const auto extra = totalEdge - baseEdge;
+    leading = extra / 2u;
+    trailing = extra - leading;
+    return true;
+}
+
+bool ResolveCenteredCanvasExpandMargins(
+    RecipeDimensions base, RecipeDimensions target, CanvasExpandMargins& margins) noexcept {
+    if (base.width == 0u || base.height == 0u ||
+        target.width < base.width || target.height < base.height ||
+        !CanScaleImageToDimensions(target.width, target.height)) return false;
+    CanvasExpandMargins candidate{};
+    if (!ResolveCenteredCanvasMargins(base.width, target.width, candidate.left, candidate.right) ||
+        !ResolveCenteredCanvasMargins(base.height, target.height, candidate.top, candidate.bottom)) return false;
+    margins = candidate;
+    return true;
 }
 
 bool CanvasResizeNeedsFitChoice(
@@ -1732,22 +1923,7 @@ bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceHeight,
     std::uint32_t targetWidth,
     std::uint32_t targetHeight) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u || targetWidth == 0u || targetHeight == 0u) {
-        return false;
-    }
-    const double srcRatio = static_cast<double>(sourceWidth) / static_cast<double>(sourceHeight);
-    const double dstRatio = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
-    if (std::fabs(srcRatio - dstRatio) / std::max(srcRatio, dstRatio) <= 1.0e-4) {
-        return false;
-    }
-    const double scale = std::min(
-        static_cast<double>(targetWidth) / static_cast<double>(sourceWidth),
-        static_cast<double>(targetHeight) / static_cast<double>(sourceHeight));
-    const std::uint32_t fitW = static_cast<std::uint32_t>(std::clamp<long long>(
-        std::llround(static_cast<double>(sourceWidth) * scale), 1ll, static_cast<long long>(targetWidth)));
-    const std::uint32_t fitH = static_cast<std::uint32_t>(std::clamp<long long>(
-        std::llround(static_cast<double>(sourceHeight) * scale), 1ll, static_cast<long long>(targetHeight)));
-    return fitW < targetWidth || fitH < targetHeight;
+    return annotation_projection::NeedsFit({sourceWidth,sourceHeight},{targetWidth,targetHeight});
 }
 
 void AnnotationState::Reset() noexcept {
@@ -1853,10 +2029,21 @@ bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) no
             return false;
         }
     }
-    if (a.enabled != b.enabled) return false;
+    // Compare the crop stage independently of subsequent resize/expand and
+    // density. Confirming a neutral full-frame selection must not create a
+    // history entry just because another transform is already non-identity.
+    const auto hasSelection = [](const CropTransformState& crop) {
+        return crop.enabled && (!NearlyEqual(crop.left, 0.0f) ||
+            !NearlyEqual(crop.top, 0.0f) || !NearlyEqual(crop.right, 1.0f) ||
+            !NearlyEqual(crop.bottom, 1.0f) || !NearlyEqual(crop.rotationDegrees, 0.0f));
+    };
+    const bool aSelection = hasSelection(a);
+    const bool bSelection = hasSelection(b);
+    if (aSelection != bSelection || !NearlyEqual(a.scale, b.scale)) return false;
+    if (!aSelection) return true;
     return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
         NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
-        NearlyEqual(a.scale, b.scale) && NearlyEqual(a.rotationDegrees, b.rotationDegrees);
+        NearlyEqual(a.rotationDegrees, b.rotationDegrees);
 }
 
 bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
@@ -2181,7 +2368,7 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     // The crop tool hides only the pending crop/fine-angle projection. An
     // accepted whole-image orientation remains visible without leaving the tool.
     current = ApplyCropTransform(*current, state.crop, shouldCancel, errorMessage,
-        options.applyCropTransform);
+        options.applyCropTransform, options.boundedCanvasDraftPreview);
     if (!current) return {};
 
     current->editPreview = true;

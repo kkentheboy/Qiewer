@@ -11,6 +11,12 @@ Neither owner manufactures another physical identity or generation. UI lookup
 reads the folder snapshot only. Invalidation clears matching queued/failure
 bookkeeping but retains active prefetch ownership until the worker unwinds.
 
+ImageLoadRuntime also retains its latest accepted Upgrade request snapshot,
+including explicit priority promotion, until exact-ticket failure/discard or UI
+receipt. ViewerApp checks the existing Upgrade pipeline authority before reusing
+equivalent Native work. The snapshot owns no pixels, file identity, new generation
+or scheduler; pending presentation remains with its existing UI owner.
+
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
@@ -180,7 +186,10 @@ truncated or expanded unknown inputs invalidate eligibility until complete scan
 evidence is committed again; thumbnail/recursive scan generation advances preserve
 the committed ordinary enumeration state without upgrading unverified scans.
 Settings persistence owns grouping enablement (default on, migrated through the
-existing defaults revision). FolderBrowseRuntime owns paired-member choice:
+existing defaults revision), the independent direct-open preference, and the
+one-time RAW-to-JPG notice acknowledgement. The settings transaction claims the
+notice across hosts. ViewerApp presents it only for the current painted result.
+FolderBrowseRuntime owns paired-member choice:
 JPG by default, or RAW after an accepted format-button switch. Its
 RawJpegBrowsePreference adapter transports that preference through a per-user,
 Windows-session named memory mapping held only by viewer hosts. Representatives

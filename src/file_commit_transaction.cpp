@@ -949,12 +949,30 @@ bool PreserveZoneIdentifier(HANDLE source, HANDLE staged, DWORD& error) {
     return true;
 }
 
+// ACL allocation size and unused storage are not authorization semantics.
+// Keep the revision, ACE order, flags, masks, SID and opaque ACE payloads exact.
+bool SameAclEntries(PACL left, PACL right) noexcept {
+    if (!left || !right || !IsValidAcl(left) || !IsValidAcl(right) ||
+        left->AclRevision != right->AclRevision || left->AceCount != right->AceCount) return false;
+    for (DWORD i = 0u; i < left->AceCount; ++i) {
+        void* a = nullptr;
+        void* b = nullptr;
+        if (!GetAce(left, i, &a) || !GetAce(right, i, &b)) return false;
+        const auto* ah = static_cast<const ACE_HEADER*>(a);
+        const auto* bh = static_cast<const ACE_HEADER*>(b);
+        if (ah->AceSize != bh->AceSize || std::memcmp(a, b, ah->AceSize) != 0) return false;
+    }
+    return true;
+}
+
 bool SameOwnerAndDacl(
     HANDLE left,
     HANDLE right,
     DWORD& error,
-    const CopySecurityDescriptor* createdCopy = nullptr) noexcept {
+    const CopySecurityDescriptor* createdCopy = nullptr,
+    const wchar_t** detail = nullptr) noexcept {
     error = ERROR_SUCCESS;
+    if (detail) *detail = nullptr;
     PSECURITY_DESCRIPTOR leftDescriptor = nullptr;
     PSECURITY_DESCRIPTOR rightDescriptor = nullptr;
     PSID leftOwner = nullptr;
@@ -966,6 +984,7 @@ bool SameOwnerAndDacl(
         left, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
         &leftOwner, nullptr, &leftDacl, nullptr, &leftDescriptor);
     if (status != ERROR_SUCCESS) {
+        if (detail) *detail = L"无法读取原文件所有者/DACL";
         error = status;
         return false;
     }
@@ -973,6 +992,7 @@ bool SameOwnerAndDacl(
         right, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
         &rightOwner, nullptr, &rightDacl, nullptr, &rightDescriptor);
     if (status != ERROR_SUCCESS) {
+        if (detail) *detail = L"无法读取暂存文件所有者/DACL";
         error = status;
         (void)LocalFree(leftDescriptor);
         return false;
@@ -1009,16 +1029,8 @@ bool SameOwnerAndDacl(
         } else if (!leftDaclPresent ||
                    (leftDacl == nullptr && rightDacl == nullptr)) {
             daclEqual = true;
-        } else if (leftDacl != nullptr && rightDacl != nullptr &&
-                   IsValidAcl(leftDacl) != FALSE && IsValidAcl(rightDacl) != FALSE) {
-            ACL_SIZE_INFORMATION leftSize{};
-            ACL_SIZE_INFORMATION rightSize{};
-            daclEqual = GetAclInformation(
-                    leftDacl, &leftSize, sizeof(leftSize), AclSizeInformation) != FALSE &&
-                GetAclInformation(
-                    rightDacl, &rightSize, sizeof(rightSize), AclSizeInformation) != FALSE &&
-                leftSize.AclBytesInUse == rightSize.AclBytesInUse &&
-                std::memcmp(leftDacl, rightDacl, leftSize.AclBytesInUse) == 0;
+        } else {
+            daclEqual = SameAclEntries(leftDacl, rightDacl);
         }
     }
 
@@ -1029,6 +1041,8 @@ bool SameOwnerAndDacl(
     (void)LocalFree(leftDescriptor);
     (void)LocalFree(rightDescriptor);
     if (!descriptorShapeValid || !ownersEqual || !daclEqual) {
+        if (detail) *detail = !descriptorShapeValid ? L"安全描述符不可读取" :
+            (!ownersEqual ? L"原文件与暂存文件的所有者不一致" : L"原文件与暂存文件的 DACL 不一致");
         error = descriptorShapeValid ? ERROR_INVALID_DATA : descriptorError;
         if (error == ERROR_SUCCESS) error = ERROR_INVALID_DATA;
         return false;
@@ -1036,16 +1050,18 @@ bool SameOwnerAndDacl(
     return true;
 }
 
-bool ValidateReplaceMetadataBase(
+bool ValidateReplaceMetadataShape(
     HANDLE original,
     HANDLE staged,
     DWORD& error,
-    const CopySecurityDescriptor* createdCopy = nullptr) {
+    const wchar_t** detail = nullptr) {
     error = ERROR_SUCCESS;
+    if (detail) *detail = nullptr;
     BY_HANDLE_FILE_INFORMATION originalInfo{};
     BY_HANDLE_FILE_INFORMATION stagedInfo{};
     if (!IsRegularFileHandle(original, &originalInfo) ||
         !IsRegularFileHandle(staged, &stagedInfo)) {
+        if (detail) *detail = L"原文件或暂存文件不是可安全替换的普通文件";
         const DWORD lastError = GetLastError();
         error = lastError == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : lastError;
         return false;
@@ -1055,23 +1071,102 @@ bool ValidateReplaceMetadataBase(
         // The byte-copy path cannot preserve EFS receiver metadata.  Refuse
         // the operation rather than producing an apparently successful
         // plaintext or differently protected object.
+        if (detail) *detail = L"原文件或暂存文件使用 EFS 加密";
         error = ERROR_NOT_SUPPORTED;
         return false;
     }
     if ((originalInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u) {
+        if (detail) *detail = L"原文件设置了只读属性";
         error = ERROR_NOT_SUPPORTED;
         return false;
     }
     if (originalInfo.nNumberOfLinks != 1u || stagedInfo.nNumberOfLinks != 1u) {
+        if (detail) *detail = L"原文件或暂存文件存在多个硬链接";
         error = ERROR_INVALID_DATA;
         return false;
     }
     bool originalZone = false, stagedZone = false;
     if (!QuerySupportedDataStreams(original, originalZone, error) ||
         !QuerySupportedDataStreams(staged, stagedZone, error)) {
+        if (detail) *detail = L"存在不支持或无法读取的附加数据流";
         return false;
     }
-    return SameOwnerAndDacl(original, staged, error, createdCopy);
+    return true;
+}
+
+bool ValidateReplaceMetadataBase(
+    HANDLE original, HANDLE staged, DWORD& error,
+    const CopySecurityDescriptor* createdCopy = nullptr) {
+    return ValidateReplaceMetadataShape(original, staged, error) &&
+        SameOwnerAndDacl(original, staged, error, createdCopy);
+}
+
+// A freshly encoded stage can inherit different folder permissions from an
+// older source file. Only the exact creator-identified stage may adopt the
+// source DACL. Never modify the source, elevate privileges, or substitute a
+// different owner; all original security and stream checks still run before
+// publication. A caller without an expected stage retains strict refusal.
+bool PrepareOwnedReplacementDacl(HANDLE original, HANDLE staged, DWORD& error,
+    const wchar_t** detail) noexcept {
+    BY_HANDLE_FILE_INFORMATION sourceInfo{}, stageInfo{};
+    if (!GetFileInformationByHandle(original, &sourceInfo) ||
+        !GetFileInformationByHandle(staged, &stageInfo)) {
+        error = GetLastError();
+        if (detail) *detail = L"无法确认文件所在卷";
+        return false;
+    }
+    if (sourceInfo.dwVolumeSerialNumber != stageInfo.dwVolumeSerialNumber) {
+        error = ERROR_NOT_SUPPORTED;
+        if (detail) *detail = L"暂存文件与原文件不在同一卷";
+        return false;
+    }
+    if (SimulateUnassignableSourceOwnerForControlledTest()) return false;
+    PSID sourceOwner = nullptr, stageOwner = nullptr;
+    PACL sourceDacl = nullptr;
+    PSECURITY_DESCRIPTOR sourceSecurity = nullptr, stageSecurity = nullptr;
+    struct FreeDescriptors {
+        PSECURITY_DESCRIPTOR& source;
+        PSECURITY_DESCRIPTOR& stage;
+        ~FreeDescriptors() {
+            if (source) (void)LocalFree(source);
+            if (stage) (void)LocalFree(stage);
+        }
+    } cleanup{sourceSecurity, stageSecurity};
+    error = GetSecurityInfo(original, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &sourceOwner, nullptr, &sourceDacl, nullptr, &sourceSecurity);
+    if (error == ERROR_SUCCESS) error = GetSecurityInfo(staged, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION, &stageOwner, nullptr, nullptr, nullptr, &stageSecurity);
+    if (error != ERROR_SUCCESS) {
+        if (detail) *detail = L"无法读取用于安全复制的所有者/DACL";
+        return false;
+    }
+    if (!sourceOwner || !stageOwner || !IsValidSid(sourceOwner) ||
+        !IsValidSid(stageOwner) || !EqualSid(sourceOwner, stageOwner)) {
+        error = ERROR_INVALID_DATA;
+        if (detail) *detail = L"原文件所有者与编码暂存文件不同，无法在不改变所有者的情况下替换；可另存副本";
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision = 0u;
+    BOOL present = FALSE, defaulted = FALSE;
+    if (!sourceSecurity || !GetSecurityDescriptorControl(sourceSecurity, &control, &revision) ||
+        !GetSecurityDescriptorDacl(sourceSecurity, &present, &sourceDacl, &defaulted) ||
+        !present || !sourceDacl || !IsValidAcl(sourceDacl)) {
+        error = ERROR_INVALID_SECURITY_DESCR;
+        if (detail) *detail = L"原文件 DACL 不可安全复制";
+        return false;
+    }
+    // Use the locked stage handle, not a pathname which can be substituted.
+    const SECURITY_INFORMATION securityInfo = DACL_SECURITY_INFORMATION |
+        ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION :
+            UNPROTECTED_DACL_SECURITY_INFORMATION);
+    if (!SetKernelObjectSecurity(staged, securityInfo, sourceSecurity)) {
+        error = GetLastError();
+        if (detail) *detail = L"无法将原文件 DACL 保留到编码暂存文件";
+        return false;
+    }
+    return SameOwnerAndDacl(original, staged, error, nullptr, detail);
 }
 
 bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error,
@@ -2897,6 +2992,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     }
 
     DWORD metadataError = ERROR_SUCCESS;
+    const wchar_t* metadataDetail = nullptr;
     ScopedFileHandle originalZone, stagedZone;
     const auto metadataStep = [&](const wchar_t* name, const auto& operation) {
         result.stage = name;
@@ -2907,7 +3003,12 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
             return PinZoneIdentifier(original.value, originalZone, GENERIC_READ, metadataError);
         }) &&
         metadataStep(L"stage-metadata", [&] {
-            return ValidateReplaceMetadataBase(original.value, stage.value, metadataError);
+            if (!ValidateReplaceMetadataShape(original.value, stage.value, metadataError, &metadataDetail))
+                return false;
+            if (SameOwnerAndDacl(original.value, stage.value, metadataError, nullptr, &metadataDetail))
+                return true;
+            if (!expectedStaged || metadataError != ERROR_INVALID_DATA) return false;
+            return PrepareOwnedReplacementDacl(original.value, stage.value, metadataError, &metadataDetail);
         }) &&
         metadataStep(L"metadata-preserve", [&] {
             return PreserveReplacementMetadata(original.value, stage.value, preserveTimes, metadataError);
@@ -2934,6 +3035,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         result.errorCode = capturedMetadataError == ERROR_SUCCESS ? ERROR_INVALID_DATA : capturedMetadataError;
         result.error = L"原文件与暂存对象的只读、硬链接、附加数据流或所有者/DACL 元数据不满足安全替换条件（阶段：" +
             result.stage + L"，错误代码：" + std::to_wstring(result.errorCode) + L"）。";
+        if (metadataDetail) result.error += std::wstring(L"\n具体原因：") + metadataDetail + L"。";
         return result;
     }
 

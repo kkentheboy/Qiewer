@@ -1516,10 +1516,12 @@ public:
                 return queued.key == request.key && queued.epoch == request.epoch &&
                     queued.pathInvalidationRevision == currentPathRevision &&
                     queued.viewportSourcePathInvalidationRevision == currentViewportSourceRevision &&
+                    (queued.parallelThumbnail || !request.parallelThumbnail) &&
                     // A queued Fit has not started and must yield to a newly
                     // urgent first frame. A queued first frame stays first;
                     // its ready continuation retries the deferred Fit demand.
-                    ((queued.firstFrameRequest && !request.firstFrameRequest) ||
+                    ((queued.parallelThumbnail && !request.sequenceProxy && !request.firstFrameRequest) ||
+                     (queued.firstFrameRequest && !request.firstFrameRequest) ||
                      (queued.firstFrameRequest == request.firstFrameRequest &&
                       PrefetchQualitySatisfies(queued.maximumEdge, queued.sequenceProxy,
                           request.maximumEdge, request.sequenceProxy)));

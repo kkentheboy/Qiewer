@@ -1,4 +1,5 @@
 #include "edit_recipe.h"
+#include "annotation_raster_geometry.h"
 #include "thread_pool.h"
 
 #include <algorithm>
@@ -391,7 +392,8 @@ struct RedactMaskData {
     bool any = false;
 };
 
-RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& operation) {
+RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& operation,
+    RedactBrushRasterMode brushRasterMode) {
     RedactMaskData result;
     if (source.width == 0u || source.height == 0u || operation.redactPoints.empty()) return result;
     const std::size_t pixelCount = static_cast<std::size_t>(source.width) * source.height;
@@ -402,100 +404,21 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
     result.right = 0u;
     result.bottom = 0u;
 
-    const auto mark = [&](int x, int y) {
-        if (x < 0 || y < 0 || x >= static_cast<int>(source.width) || y >= static_cast<int>(source.height)) return;
-        const std::size_t index = static_cast<std::size_t>(y) * source.width + static_cast<std::size_t>(x);
-        if (result.mask[index] == 0u) result.mask[index] = 255u;
-        result.any = true;
-        result.left = std::min(result.left, static_cast<std::uint32_t>(x));
-        result.top = std::min(result.top, static_cast<std::uint32_t>(y));
-        result.right = std::max(result.right, static_cast<std::uint32_t>(x + 1));
-        result.bottom = std::max(result.bottom, static_cast<std::uint32_t>(y + 1));
-    };
-    const auto toX = [&](float u) {
-        return static_cast<float>(std::max<std::uint32_t>(1u, source.width) - 1u) * std::clamp(u, 0.0f, 1.0f);
-    };
-    const auto toY = [&](float v) {
-        return static_cast<float>(std::max<std::uint32_t>(1u, source.height) - 1u) * std::clamp(v, 0.0f, 1.0f);
-    };
-
-    if (operation.redactTool == RedactToolKind::Rectangle && operation.redactPoints.size() >= 2u) {
-        const int x0 = static_cast<int>(std::floor(std::min(toX(operation.redactPoints[0].u), toX(operation.redactPoints[1].u))));
-        const int x1 = static_cast<int>(std::ceil(std::max(toX(operation.redactPoints[0].u), toX(operation.redactPoints[1].u))));
-        const int y0 = static_cast<int>(std::floor(std::min(toY(operation.redactPoints[0].v), toY(operation.redactPoints[1].v))));
-        const int y1 = static_cast<int>(std::ceil(std::max(toY(operation.redactPoints[0].v), toY(operation.redactPoints[1].v))));
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) mark(x, y);
-        }
-    } else if (operation.redactTool == RedactToolKind::Lasso && operation.redactPoints.size() >= 3u) {
-        struct P { float x; float y; };
-        std::vector<P> points;
-        points.reserve(operation.redactPoints.size());
-        float minY = static_cast<float>(source.height);
-        float maxY = 0.0f;
-        for (const RedactPoint& p : operation.redactPoints) {
-            P q{toX(p.u), toY(p.v)};
-            points.push_back(q);
-            minY = std::min(minY, q.y);
-            maxY = std::max(maxY, q.y);
-        }
-        const int y0 = std::max(0, static_cast<int>(std::floor(minY)));
-        const int y1 = std::min(static_cast<int>(source.height) - 1, static_cast<int>(std::ceil(maxY)));
-        std::vector<float> intersections;
-        intersections.reserve(points.size());
-        for (int y = y0; y <= y1; ++y) {
-            intersections.clear();
-            const float scanY = static_cast<float>(y) + 0.5f;
-            for (std::size_t i = 0u; i < points.size(); ++i) {
-                const P& a = points[i];
-                const P& b = points[(i + 1u) % points.size()];
-                if ((a.y <= scanY && b.y > scanY) || (b.y <= scanY && a.y > scanY)) {
-                    const float t = (scanY - a.y) / (b.y - a.y);
-                    intersections.push_back(a.x + (b.x - a.x) * t);
-                }
-            }
-            std::sort(intersections.begin(), intersections.end());
-            for (std::size_t i = 0u; i + 1u < intersections.size(); i += 2u) {
-                const int x0 = std::max(0, static_cast<int>(std::ceil(intersections[i])));
-                const int x1 = std::min(static_cast<int>(source.width) - 1,
-                    static_cast<int>(std::floor(intersections[i + 1u])));
-                for (int x = x0; x <= x1; ++x) mark(x, y);
-            }
-        }
-    } else {
-        const float radiusF = std::clamp(operation.redactBrushRadius, 0.002f, 0.25f) *
-            static_cast<float>(std::min(source.width, source.height));
-        const int radius = std::max(2, static_cast<int>(std::lround(radiusF)));
-        const auto stamp = [&](float fx, float fy) {
-            const int cx = static_cast<int>(std::lround(fx));
-            const int cy = static_cast<int>(std::lround(fy));
-            const int rr = radius * radius;
-            for (int yy = cy - radius; yy <= cy + radius; ++yy) {
-                const int dy = yy - cy;
-                const int remaining = rr - dy * dy;
-                if (remaining < 0) continue;
-                const int dx = static_cast<int>(std::floor(std::sqrt(static_cast<float>(remaining))));
-                for (int xx = cx - dx; xx <= cx + dx; ++xx) mark(xx, yy);
-            }
-        };
-        float prevX = toX(operation.redactPoints.front().u);
-        float prevY = toY(operation.redactPoints.front().v);
-        stamp(prevX, prevY);
-        for (std::size_t i = 1u; i < operation.redactPoints.size(); ++i) {
-            const float x = toX(operation.redactPoints[i].u);
-            const float y = toY(operation.redactPoints[i].v);
-            const float dx = x - prevX;
-            const float dy = y - prevY;
-            const float distance = std::sqrt(dx * dx + dy * dy);
-            const int steps = std::max(1, static_cast<int>(std::ceil(distance / std::max(1.0f, radiusF * 0.45f))));
-            for (int step = 1; step <= steps; ++step) {
-                const float t = static_cast<float>(step) / static_cast<float>(steps);
-                stamp(prevX + dx * t, prevY + dy * t);
-            }
-            prevX = x;
-            prevY = y;
-        }
-    }
+    using namespace annotation_raster;
+    const auto shape = operation.redactTool == RedactToolKind::Rectangle ? Shape::Rectangle :
+        operation.redactTool == RedactToolKind::Lasso ? Shape::Lasso : Shape::Brush;
+    VisitRows(shape, operation.redactPoints, source.width, source.height,
+        operation.redactBrushRadius, ImageClip(source.width, source.height),
+        [&](int y, int left, int right) {
+            const auto index = static_cast<std::size_t>(y) * source.width + left;
+            std::fill_n(result.mask.data() + index, static_cast<std::size_t>(right-left+1), BYTE{255});
+            result.any = true;
+            result.left = (std::min)(result.left, static_cast<std::uint32_t>(left));
+            result.top = (std::min)(result.top, static_cast<std::uint32_t>(y));
+            result.right = (std::max)(result.right, static_cast<std::uint32_t>(right+1));
+            result.bottom = (std::max)(result.bottom, static_cast<std::uint32_t>(y+1));
+            return false;
+        }, brushRasterMode == RedactBrushRasterMode::LegacyRecipe);
     if (!result.any) {
         result.mask.clear();
         result.left = result.top = result.right = result.bottom = 0u;
@@ -506,11 +429,12 @@ RedactMaskData BuildRedactMask(const DecodedImage& source, const EditOperation& 
 std::shared_ptr<DecodedImage> ApplyRedact(
     const DecodedImage& source,
     const EditOperation& operation,
-    const std::function<bool()>& shouldCancel) {
+    const std::function<bool()>& shouldCancel,
+    RedactBrushRasterMode brushRasterMode) {
     const auto& pixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
     std::size_t expected = 0u;
     if (!CheckedPixelBufferSize(source.width, source.height, expected) || pixels.size() < expected) return nullptr;
-    RedactMaskData mask = BuildRedactMask(source, operation);
+    RedactMaskData mask = BuildRedactMask(source, operation, brushRasterMode);
     if (!mask.any) return CloneSingleAuthoritativePlane(source);
     auto output = CloneSingleAuthoritativePlane(source);
     if (!output) return nullptr;
@@ -741,7 +665,8 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
     RestoreExecutionService* restoreService,
-    AutoOptimizeComponentsResult* executionResult) {
+    AutoOptimizeComponentsResult* executionResult,
+    RedactBrushRasterMode brushRasterMode) {
     if (errorMessage) errorMessage->clear();
     if (executionResult) *executionResult = {};
     if (recipe.operations.empty()) return std::make_shared<DecodedImage>(source);
@@ -834,7 +759,7 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
                 break;
             }
             case EditOperationKind::Redact:
-                next = ApplyRedact(*current, operation, shouldCancel);
+                next = ApplyRedact(*current, operation, shouldCancel, brushRasterMode);
                 break;
             case EditOperationKind::ChromaKey: {
                 ChromaKeyOptions options;

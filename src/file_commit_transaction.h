@@ -199,6 +199,9 @@ public:
         const FileIdentityRecord& expectedCheckpoint,
         const std::vector<std::pair<std::wstring, FileIdentityRecord>>& committedOutputs) noexcept;
 
+    // An exact expectedStaged identity authorizes preservation of a matching
+    // owner's source DACL on that held stage. Unbound stages remain strict;
+    // owner changes, unsupported metadata and post-copy mismatches are refused.
     static FileCommitPublishResult ReplaceSource(
         const std::wstring& source,
         const std::wstring& stagedPath,

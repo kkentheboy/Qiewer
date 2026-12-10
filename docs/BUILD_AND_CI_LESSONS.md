@@ -220,3 +220,19 @@
 
 - 单独运行来源打包测试可通过，按顺序执行前 31 项时 `git init` 稳定失败。诊断确认 `GIT_CONFIG_COUNT=10` 与配置键保留，而原本为空的 `GIT_CONFIG_VALUE_0/5` 在 CTest 环境恢复后消失；不应读取或输出可能含凭据的配置值来排错。
 - 来源打包测试的临时 Git 仓库隔离运行时 Git 配置以及全局/系统配置，并在退出时恢复调用方环境。原有真实 commit、归档、HEAD/dirty/manifest 断言完整执行；同一前 31 项序列随后全部通过。此隔离只用于测试夹具，不修改候选仓库、系统 Git 配置或生产打包的来源判断。
+
+## 已踩坑 20：Self-hosted Windows Gate 的 GUI 测试运行在不可见服务桌面
+
+**实际发生：PR101 / Windows Gate #48280654823**
+
+- GUI Artifact `16273575146` 的 `desktop-context.jsonl` 在启动前、窗口创建后和 raster session inactive 三个阶段均记录：harness Session=0、Viewer Session=0、活动控制台 Session=1。
+- 进程 Window Station 为 `Service-0x0-3e7$`，`window_station_visible=false`；`OpenInputDesktop` 返回 WinError 1。Viewer 窗口线程桌面为服务会话中的 `Default`，不是活动控制台的交互桌面。
+- 同一轮日志出现前景 bitmap commit HRESULT `-2005270494 / 0x887A0022 (DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)`，受控测试报告 raster session 未激活。
+- 该证据确认这次 GUI Gate 没有在用户可见的交互桌面中运行。HRESULT 是呈现失败证据，但在恢复交互式 Runner 前，不能据此断定产品 D2D/DXGI 初始化本身有缺陷。
+
+**以后必须这样做：**
+
+1. 先读取本轮 GUI Artifact 的 `desktop-context.jsonl`，对照 harness / Viewer / active console session、Window Station 可见性和 `OpenInputDesktop` 结果，再分析前景呈现 HRESULT。
+2. 若 Runner 与 Viewer 均在 Session 0、Window Station 不可见且活动控制台位于其他 Session，明确标记 GUI 环境无交互桌面；不得把测试失败简单归因于产品 renderer，也不得把它报告为 GUI 通过。
+3. 不延长等待、不伪造 raster session ready、不跳过 GUI assertion、不更改系统桌面/服务配置。恢复真实交互式 Runner 后，重新运行同一 GUI harness 和完整交互回归。
+4. 在有效交互桌面恢复前，继续执行不依赖 GUI 的源码验证、构建、单元测试和文档检查，但真实 GUI 与截图仍保持未验收。

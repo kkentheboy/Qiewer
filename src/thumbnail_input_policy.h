@@ -171,11 +171,15 @@ enum class ThumbnailChromeHitAction {
     SearchRecursiveToggle,
     SearchButton,
     SearchField,
+    QuickTimeButton,
+    QuickSizeButton,
+    QuickResButton,
     FilterButton,
     FilterReset,
     SortButton,
     SortAscending,
     SortDescending,
+    QuickFilterPanel,
     FilterPanel,
     SortPanel,
     ClosePopups,
@@ -195,6 +199,7 @@ struct ThumbnailChromeHitState {
     bool sortExpanded = false;
     bool sidebarVisible = false;
     bool hasActiveFilters = false;
+    bool quickFilterExpanded = false;
 };
 
 template<class ChromeLayout, class RectHitTest>
@@ -211,6 +216,9 @@ ThumbnailChromeHitAction HandleThumbnailChromeClick(
     if (hit(chrome.searchRecursiveToggle)) return ThumbnailChromeHitAction::SearchRecursiveToggle;
     if (hit(chrome.searchButton)) return ThumbnailChromeHitAction::SearchButton;
     if (hit(chrome.searchField)) return ThumbnailChromeHitAction::SearchField;
+    if (hit(chrome.quickTimeButton)) return ThumbnailChromeHitAction::QuickTimeButton;
+    if (hit(chrome.quickSizeButton)) return ThumbnailChromeHitAction::QuickSizeButton;
+    if (hit(chrome.quickResButton)) return ThumbnailChromeHitAction::QuickResButton;
     if (hit(chrome.filterButton)) return ThumbnailChromeHitAction::FilterButton;
     if (state.hasActiveFilters && hit(chrome.filterResetButton)) return ThumbnailChromeHitAction::FilterReset;
     if (hit(chrome.sortButton)) return ThumbnailChromeHitAction::SortButton;
@@ -218,7 +226,8 @@ ThumbnailChromeHitAction HandleThumbnailChromeClick(
     if (hit(chrome.sortDescendingButton)) return ThumbnailChromeHitAction::SortDescending;
     if (state.filterExpanded && hit(chrome.popupPanel)) return ThumbnailChromeHitAction::FilterPanel;
     if (state.sortExpanded && hit(chrome.popupPanel)) return ThumbnailChromeHitAction::SortPanel;
-    if (state.filterExpanded || state.sortExpanded) return ThumbnailChromeHitAction::ClosePopups;
+    if (state.quickFilterExpanded && hit(chrome.popupPanel)) return ThumbnailChromeHitAction::QuickFilterPanel;
+    if (state.filterExpanded || state.sortExpanded || state.quickFilterExpanded) return ThumbnailChromeHitAction::ClosePopups;
     if (hit(chrome.similarityButton)) return ThumbnailChromeHitAction::SimilarityToggle;
     if (hit(chrome.compareButton)) return ThumbnailChromeHitAction::CompareButton;
     if (hit(chrome.collageButton)) return ThumbnailChromeHitAction::CollageButton;

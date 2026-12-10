@@ -353,8 +353,28 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
+      - name: Annotation editor controlled GUI validation
+        id: annotation_gui_validation
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $exe = Join-Path $PWD 'build\Qiewer.exe'
+          $artifacts = Join-Path $PWD 'artifacts\annotation-editor'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Qiewer executable not found: $exe" }
+          python tools/test_stage3_production.py $exe $artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload annotation GUI evidence
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'fix/annotation-tool-discoverability-20261208'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiewer-annotation-editor-gui-${{ github.sha }}
+          path: artifacts/annotation-editor/**
+          if-no-files-found: ignore
+
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.annotation_gui_validation.outcome == 'failure'
         shell: powershell
         run: exit 1
 

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -246,10 +247,17 @@ public:
         return upgradeEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     }
     void QueueLatestUpgrade(DecodeRequest request) {
+        // Prepare both owners before changing the current queue/snapshot. If
+        // either allocation or the request copy fails, the previous accepted
+        // request remains intact in both places.
+        auto snapshot = std::make_shared<const DecodeRequest>(request);
+        std::deque<DecodeRequest> replacementQueue;
+        replacementQueue.push_back(std::move(request));
         {
             std::lock_guard<std::mutex> lock(upgradeMutex_);
-            upgradeQueue_.clear();
-            upgradeQueue_.push_back(std::move(request));
+            interactiveUpgradeTicketGeneration_.store(0u, std::memory_order_release);
+            upgradeQueue_.swap(replacementQueue);
+            latestUpgradeRequest_.swap(snapshot);
         }
         upgradeCondition_.notify_one();
     }
@@ -265,8 +273,75 @@ public:
         {
             std::lock_guard<std::mutex> lock(upgradeMutex_);
             upgradeQueue_.clear();
+            latestUpgradeRequest_.reset();
+            interactiveUpgradeTicketGeneration_.store(0u, std::memory_order_release);
         }
         upgradeCondition_.notify_all();
+    }
+    // The queue entry is moved to the worker when decoding starts, but its
+    // accepted snapshot remains available through decode and UI handoff. The
+    // request's idleDetailCache bit is priority/presentation metadata and does
+    // not change the CPU decode result, so it is deliberately not compared.
+    bool HasReusableUpgrade(
+        const DecodeRequest& request, UiAsyncTicket* acceptedTicket = nullptr) const {
+        std::lock_guard<std::mutex> lock(upgradeMutex_);
+        if (!latestUpgradeRequest_) return false;
+        const DecodeRequest& accepted = *latestUpgradeRequest_;
+        if (accepted.generation == 0u || accepted.generation != CurrentGeneration() ||
+            request.generation != accepted.generation ||
+            accepted.upgradeEpoch == 0u || accepted.upgradeEpoch != CurrentUpgradeEpoch() ||
+            request.upgradeEpoch != accepted.upgradeEpoch ||
+            accepted.path != request.path ||
+            accepted.monitorProfilePath != request.monitorProfilePath ||
+            accepted.maximumEdge != request.maximumEdge ||
+            accepted.fitViewportWidth != request.fitViewportWidth ||
+            accepted.fitViewportHeight != request.fitViewportHeight ||
+            accepted.contentRevision != request.contentRevision ||
+            accepted.sequenceProxy != request.sequenceProxy ||
+            accepted.foregroundPreview != request.foregroundPreview ||
+            accepted.fastBrowsePreview != request.fastBrowsePreview ||
+            accepted.viewportQualityUpgrade != request.viewportQualityUpgrade ||
+            accepted.ticket.cancellation.IsCancelled() ||
+            (request.ticket.generation != 0u && request.ticket.cancellation.IsCancelled())) {
+            return false;
+        }
+        if (acceptedTicket) *acceptedTicket = accepted.ticket;
+        return true;
+    }
+    // A promoted idle Native request can satisfy an explicit request without
+    // creating another decode. Keep that priority intent tied to its exact
+    // accepted ticket; a later queue replacement starts with no promotion.
+    bool PromoteUpgradeToInteractive(const UiAsyncTicket& ticket) {
+        std::lock_guard<std::mutex> lock(upgradeMutex_);
+        if (!latestUpgradeRequest_ ||
+            !SameUpgradeTicket(latestUpgradeRequest_->ticket, ticket) ||
+            ticket.cancellation.IsCancelled() ||
+            latestUpgradeRequest_->generation != CurrentGeneration() ||
+            latestUpgradeRequest_->upgradeEpoch != CurrentUpgradeEpoch()) {
+            return false;
+        }
+        interactiveUpgradeTicketGeneration_.store(ticket.generation, std::memory_order_release);
+        return true;
+    }
+    bool IsUpgradeInteractive(const UiAsyncTicket& ticket) const noexcept {
+        return ticket.generation != 0u && !ticket.cancellation.IsCancelled() &&
+            interactiveUpgradeTicketGeneration_.load(std::memory_order_acquire) == ticket.generation;
+    }
+    // UI delivery, failure, cancellation, or shutdown retires only the ticket
+    // that produced it. An older terminal cannot erase a newer accepted task.
+    void RetireUpgradeRequest(const UiAsyncTicket& ticket) {
+        std::lock_guard<std::mutex> lock(upgradeMutex_);
+        if (!latestUpgradeRequest_ ||
+            !SameUpgradeTicket(latestUpgradeRequest_->ticket, ticket)) {
+            return;
+        }
+        if (!upgradeQueue_.empty() && SameUpgradeTicket(upgradeQueue_.back().ticket, ticket)) {
+            upgradeQueue_.clear();
+        }
+        latestUpgradeRequest_.reset();
+        std::uint64_t expected = ticket.generation;
+        interactiveUpgradeTicketGeneration_.compare_exchange_strong(
+            expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire);
     }
     void PrepareUpgradeWorker() {
         std::lock_guard<std::mutex> lock(upgradeMutex_);
@@ -277,6 +352,8 @@ public:
             std::lock_guard<std::mutex> lock(upgradeMutex_);
             stopUpgradeWorker_ = true;
             upgradeQueue_.clear();
+            latestUpgradeRequest_.reset();
+            interactiveUpgradeTicketGeneration_.store(0u, std::memory_order_release);
         }
         upgradeCondition_.notify_all();
     }
@@ -334,6 +411,13 @@ public:
     }
 
 private:
+    static bool SameUpgradeTicket(const UiAsyncTicket& left, const UiAsyncTicket& right) {
+        // Upgrade tickets come from one ViewerPipelineRuntime Upgrade gate,
+        // whose monotonically increasing generation uniquely identifies them.
+        return left.generation != 0u && left.generation == right.generation &&
+            left.sourceIdentity == right.sourceIdentity;
+    }
+
     bool pendingFullUpgradeIdleDetailCache_ = false;
     std::atomic<std::uint64_t> generation_{0u};
     // foregroundActive_ remains the explicit/manual scheduling fence used by
@@ -361,6 +445,8 @@ private:
 
     std::deque<DecodeRequest> upgradeQueue_;
     mutable std::mutex upgradeMutex_;
+    std::shared_ptr<const DecodeRequest> latestUpgradeRequest_;
+    std::atomic<std::uint64_t> interactiveUpgradeTicketGeneration_{0u};
     std::condition_variable upgradeCondition_;
     std::thread upgradeThread_;
     bool stopUpgradeWorker_ = false;

@@ -61,6 +61,7 @@ public:
 
     AppSettings Load();
     bool Save(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
+    bool ClaimRawJpegPreviewNotice(AppSettings& settings);
     bool SaveWindowPlacement(const AppSettings& settings);
     const SettingsPersistenceOptions& options() const noexcept { return options_; }
     DWORD lastError() const noexcept { return lastError_; }
@@ -72,6 +73,7 @@ public:
     bool shortcutGroupFallbackOnLastLoad() const noexcept { return shortcutGroupFallbackOnLastLoad_; }
 
 private:
+    bool SaveImpl(AppSettings& settings, bool ocrSecretExplicitlyEdited, bool* noticeClaimed);
     SettingsPersistenceOptions options_;
     std::mutex mutex_;
     std::optional<AppSettings> baseline_;

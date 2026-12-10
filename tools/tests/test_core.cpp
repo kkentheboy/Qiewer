@@ -3606,6 +3606,232 @@ void TestCanvasTransformAndAlphaLoss() {
     CHECK(expandSession.Redo());
     CHECK(expandSession.State().crop.outputDpi == 300u && expandSession.HasUnsavedChanges());
 
+    // A rounded 3x2 proxy for a logical 100x50 image must not introduce padding
+    // during a proportional resize; full-resolution and proxy use the same fit decision.
+    DecodedImage roundedProxy;
+    roundedProxy.width = 3u;
+    roundedProxy.height = 2u;
+    roundedProxy.sourceWidth = 100u;
+    roundedProxy.sourceHeight = 50u;
+    roundedProxy.displayProxy = true;
+    roundedProxy.srgbPixels.assign(3u * 2u * 4u, 255u);
+    CropTransformState roundedResize;
+    roundedResize.resizeEnabled = true;
+    roundedResize.resizeWidthPx = 40u;
+    roundedResize.resizeHeightPx = 20u;
+    auto roundedResult = RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr);
+    CHECK(roundedResult != nullptr && roundedResult->width == 40u && roundedResult->height == 20u);
+    CHECK(roundedResult && roundedResult->outputWidth == 40u && roundedResult->outputHeight == 20u);
+    CHECK(roundedResult && roundedResult->srgbPixels[3u] == 255u);
+
+    // A full-resolution result of an earlier transform retains source provenance.
+    // Replaying another transform must not reduce it to a bounded preview.
+    DecodedImage priorFull;
+    priorFull.width = 5000u;
+    priorFull.height = 1u;
+    priorFull.sourceWidth = 1000u;
+    priorFull.sourceHeight = 1u;
+    priorFull.outputWidth = 5000u;
+    priorFull.outputHeight = 1u;
+    priorFull.srgbPixels.assign(5000u * 4u, 255u);
+    CropTransformState secondResize;
+    secondResize.resizeEnabled = true;
+    secondResize.resizeWidthPx = 6000u;
+    secondResize.resizeHeightPx = 1u;
+    auto replayResize = RenderCropTransformPreview(priorFull, secondResize, {}, &renderErr);
+    CHECK(replayResize && replayResize->width == 6000u && replayResize->height == 1u);
+    CHECK(replayResize && replayResize->outputWidth == 6000u && !replayResize->displayProxy);
+    CropTransformState secondExpand;
+    secondExpand.expandEnabled = true;
+    secondExpand.expandLeftPx = 10u;
+    secondExpand.expandRightPx = 20u;
+    auto replayExpand = RenderCropTransformPreview(priorFull, secondExpand, {}, &renderErr);
+    CHECK(replayExpand && replayExpand->width == 5030u && replayExpand->height == 1u);
+    CHECK(replayExpand && replayExpand->outputWidth == 5030u && !replayExpand->displayProxy);
+
+    // Proxy reduction may not hide dimension, area or unsigned-addition limits.
+    roundedResize.resizeWidthPx = 65501u;
+    roundedResize.resizeHeightPx = 1u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr) && !renderErr.empty());
+    roundedResize.resizeWidthPx = 20000u;
+    roundedResize.resizeHeightPx = 20000u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, roundedResize, {}, &renderErr) && !renderErr.empty());
+    CropTransformState hugeExpand;
+    hugeExpand.expandEnabled = true;
+    hugeExpand.expandLeftPx = 65500u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+    hugeExpand.expandLeftPx = 0xffffffffu;
+    hugeExpand.expandRightPx = 1u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+    hugeExpand.expandLeftPx = 20000u;
+    hugeExpand.expandRightPx = 0u;
+    hugeExpand.expandTopPx = 20000u;
+    CHECK(!RenderCropTransformPreview(roundedProxy, hugeExpand, {}, &renderErr) && !renderErr.empty());
+
+    // The Inspector's logical dimensions must use the same limits as rendering.
+    const auto rejectedResize = ResolveCropOutputDimensions(100u, 50u, roundedResize);
+    CHECK(rejectedResize.width == 0u && rejectedResize.height == 0u);
+    const auto rejectedExpand = ResolveCropOutputDimensions(100u, 50u, hugeExpand);
+    CHECK(rejectedExpand.width == 0u && rejectedExpand.height == 0u);
+    hugeExpand.expandLeftPx = 0xffffffffu;
+    hugeExpand.expandRightPx = 1u;
+    const auto rejectedOverflow = ResolveCropOutputDimensions(100u, 50u, hugeExpand);
+    CHECK(rejectedOverflow.width == 0u && rejectedOverflow.height == 0u);
+    CropTransformState combinedLimit;
+    combinedLimit.resizeEnabled = true;
+    combinedLimit.resizeWidthPx = 16000u;
+    combinedLimit.resizeHeightPx = 16000u;
+    const auto legalResize = ResolveCropOutputDimensions(100u, 50u, combinedLimit);
+    CHECK(legalResize.width == 16000u && legalResize.height == 16000u);
+    combinedLimit.expandEnabled = true;
+    combinedLimit.expandRightPx = 1u;
+    const auto illegalCombined = ResolveCropOutputDimensions(100u, 50u, combinedLimit);
+    CHECK(illegalCombined.width == 0u && illegalCombined.height == 0u);
+    // The combined output is rejected before either render stage is started.
+    unsigned cancelChecks = 0u;
+    auto rejectedChain = RenderCropTransformPreview(roundedProxy, combinedLimit,
+        [&cancelChecks]() { ++cancelChecks; return false; }, &renderErr);
+    CHECK(!rejectedChain && !renderErr.empty() && cancelChecks == 0u);
+
+    // Non-symmetric, odd-pixel expansion preserves each full-resolution source
+    // pixel at exactly (left, top), with a transparent border.
+    DecodedImage asymmetricSource;
+    asymmetricSource.width = 3u;
+    asymmetricSource.height = 2u;
+    asymmetricSource.srgbPixels = {1u, 2u, 3u, 255u, 4u, 5u, 6u, 255u, 7u, 8u, 9u, 255u,
+        10u, 11u, 12u, 255u, 13u, 14u, 15u, 255u, 16u, 17u, 18u, 255u};
+    CropTransformState asymmetric;
+    asymmetric.expandEnabled = true;
+    asymmetric.expandLeftPx = 1u;
+    asymmetric.expandRightPx = 4u;
+    asymmetric.expandTopPx = 2u;
+    asymmetric.expandBottomPx = 5u;
+    const auto asymmetricDims = ResolveCropOutputDimensions(3u, 2u, asymmetric);
+    CHECK(asymmetricDims.width == 8u && asymmetricDims.height == 9u);
+    auto asymmetricFrame = RenderCropTransformPreview(asymmetricSource, asymmetric, {}, &renderErr);
+    CHECK(asymmetricFrame && asymmetricFrame->width == 8u && asymmetricFrame->height == 9u);
+    if (asymmetricFrame && asymmetricFrame->width == 8u && asymmetricFrame->height == 9u) {
+        CHECK(asymmetricFrame->outputWidth == 8u && asymmetricFrame->outputHeight == 9u);
+        CHECK(!asymmetricFrame->displayProxy);
+        for (unsigned y = 0u; y < 9u; ++y) {
+            for (unsigned x = 0u; x < 8u; ++x) {
+                const auto off = (y * 8u + x) * 4u;
+                if (x >= 1u && x < 4u && y >= 2u && y < 4u) {
+                    const auto srcOff = ((y - 2u) * 3u + x - 1u) * 4u;
+                    for (unsigned c = 0u; c < 4u; ++c) {
+                        CHECK(asymmetricFrame->srgbPixels[off + c] == asymmetricSource.srgbPixels[srcOff + c]);
+                    }
+                } else {
+                    CHECK(asymmetricFrame->srgbPixels[off + 3u] == 0u);
+                }
+            }
+        }
+    }
+
+    // Canvas proposals are value-only: no history or dirty state until a
+    // caller deliberately installs the result and checkpoints the Session.
+    DocumentSession proposalSession;
+    proposalSession.Begin(1050u, 1417u);
+    const RecipeDimensions proposalSource{1050u, 1417u};
+    const auto initialProposal = static_cast<const DocumentSession&>(proposalSession).State().crop;
+    const auto initialNodes = proposalSession.History().size();
+    const auto initialVersion = proposalSession.StateVersion();
+    const auto resizeProposal = ProjectCanvasResizeDraft(proposalSource, initialProposal,
+        2100u, 2834u, CanvasResizeFitMode::Contain, false, 0xffffffu, 300u);
+    CHECK(resizeProposal && resizeProposal->resizeWidthPx == 2100u &&
+        resizeProposal->resizeHeightPx == 2834u && resizeProposal->outputDpi == 300u);
+    CHECK(proposalSession.History().size() == initialNodes &&
+        proposalSession.StateVersion() == initialVersion && !proposalSession.HasUnsavedChanges());
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 20000u, 20000u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 0u));
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 0u, 100u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 0u));
+    CHECK(!ProjectCanvasResizeDraft(proposalSource, initialProposal, 100u, 100u,
+        CanvasResizeFitMode::Contain, false, 0xffffffu, 2401u));
+    if (resizeProposal) {
+        proposalSession.State().crop = *resizeProposal;
+        CHECK(proposalSession.Checkpoint(L"缩放变换"));
+        const auto expandedProposal = ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            80u, 60u, 81u, 61u, false, 0xffffffu);
+        CHECK(expandedProposal && expandedProposal->outputDpi == 300u &&
+            expandedProposal->resizeWidthPx == 2100u);
+        if (expandedProposal) {
+            const auto dims = ResolveCropOutputDimensions(1050u, 1417u, *expandedProposal);
+            CHECK(dims.width == 2261u && dims.height == 2955u);
+            proposalSession.State().crop = *expandedProposal;
+            CHECK(proposalSession.Checkpoint(L"扩展画布"));
+            CHECK(proposalSession.Undo());
+            CHECK(CropStateEqual(static_cast<const DocumentSession&>(proposalSession).State().crop, *resizeProposal));
+            CHECK(proposalSession.Redo());
+            CHECK(CropStateEqual(static_cast<const DocumentSession&>(proposalSession).State().crop, *expandedProposal));
+        }
+        CHECK(!ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            0xffffffffu, 0u, 1u, 0u, false, 0xffffffu));
+        CHECK(!ProjectCanvasExpandDraft(proposalSource, *resizeProposal,
+            20000u, 20000u, 0u, 0u, false, 0xffffffu));
+    }
+    std::uint32_t checkedInput = 17u;
+    CHECK(TryRoundCanvasInput(80.5, 0u, 32768u, checkedInput) && checkedInput == 81u);
+    CHECK(TryRoundCanvasInput(0.0, 0u, 32768u, checkedInput) && checkedInput == 0u);
+    CHECK(TryRoundCanvasInput(65536.0, 1u, 65536u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(65536.1, 1u, 65536u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(-0.1, 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(1.9, 2u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(1e300, 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(std::numeric_limits<double>::infinity(), 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(std::numeric_limits<double>::quiet_NaN(), 0u, 32768u, checkedInput) && checkedInput == 65536u);
+    CHECK(!TryRoundCanvasInput(4.0, 5u, 3u, checkedInput) && checkedInput == 65536u);
+    CHECK(TryRoundCanvasInput(4294967295.0, 0u, 0xffffffffu, checkedInput) && checkedInput == 0xffffffffu);
+    std::uint32_t leading = 99u, trailing = 98u;
+    CHECK(ResolveCenteredCanvasMargins(1050u, 1211u, leading, trailing) &&
+        leading == 80u && trailing == 81u);
+    CHECK(ResolveCenteredCanvasMargins(1417u, 1538u, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+    CHECK(!ResolveCenteredCanvasMargins(1417u, 1416u, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+    CHECK(!ResolveCenteredCanvasMargins(1u, 0xffffffffu, leading, trailing) &&
+        leading == 60u && trailing == 61u);
+    CanvasExpandMargins centeredMargins{7u, 8u, 9u, 10u};
+    CHECK(ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1211u, 1538u}, centeredMargins));
+    CHECK(centeredMargins.left == 80u && centeredMargins.right == 81u &&
+        centeredMargins.top == 60u && centeredMargins.bottom == 61u);
+    CHECK(ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1210u, 1537u}, centeredMargins));
+    CHECK(centeredMargins.left == 80u && centeredMargins.right == 80u &&
+        centeredMargins.top == 60u && centeredMargins.bottom == 60u);
+    const CanvasExpandMargins previousMargins = centeredMargins;
+    CHECK(!ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {1049u, 1537u}, centeredMargins));
+    CHECK(centeredMargins.left == previousMargins.left && centeredMargins.top == previousMargins.top &&
+        centeredMargins.right == previousMargins.right && centeredMargins.bottom == previousMargins.bottom);
+    CHECK(!ResolveCenteredCanvasExpandMargins({1050u, 1417u}, {20000u, 20000u}, centeredMargins));
+    CHECK(centeredMargins.left == previousMargins.left && centeredMargins.top == previousMargins.top &&
+        centeredMargins.right == previousMargins.right && centeredMargins.bottom == previousMargins.bottom);
+
+    // A neutral crop is also an identity when resize/expand/DPI is already
+    // present. It must preserve the prior committed operation and history.
+    DocumentSession neutralCrop;
+    neutralCrop.Begin(100u, 50u);
+    auto& existingTransform = neutralCrop.State().crop;
+    existingTransform.resizeEnabled = true;
+    existingTransform.resizeWidthPx = 200u;
+    existingTransform.resizeHeightPx = 100u;
+    existingTransform.expandEnabled = true;
+    existingTransform.expandLeftPx = 10u;
+    existingTransform.outputDpi = 300u;
+    CHECK(neutralCrop.Checkpoint(L"缩放变换与扩展画布"));
+    neutralCrop.MarkSaved();
+    const auto neutralHistory = neutralCrop.History().size();
+    neutralCrop.State().crop.enabled = true;
+    CHECK(!neutralCrop.Checkpoint(L"裁剪"));
+    CHECK(neutralCrop.History().size() == neutralHistory);
+    CHECK(!neutralCrop.HasUnsavedChanges());
+    neutralCrop.State().crop.right = 0.75f;
+    CHECK(neutralCrop.Checkpoint(L"裁剪"));
+    CHECK(neutralCrop.HasUnsavedChanges());
+    CHECK(neutralCrop.Undo() && !neutralCrop.HasUnsavedChanges());
+    CHECK(neutralCrop.State().crop.resizeWidthPx == 200u &&
+        neutralCrop.State().crop.expandLeftPx == 10u &&
+        neutralCrop.State().crop.outputDpi == 300u);
+
     // 5. Shared aspect-fit authority (`CanvasResizeNeedsFitChoice`)
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 1536u, 1024u));
     CHECK(!CanvasResizeNeedsFitChoice(1536u, 1024u, 768u, 512u));

@@ -1,4 +1,6 @@
 #include "edit_session.h"
+#include "annotation_raster_geometry.h"
+#include "annotation_projection.h"
 #include "thread_pool.h"
 #include "restore_artifact_cache.h"
 #include <algorithm>
@@ -7,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -818,7 +821,544 @@ static bool TestWholeImageQuarterTurn() {
         !RenderEditSession(source, state, {}, [] { return true; });
 }
 
+static bool TestAnnotationRasterSweep() {
+    using namespace annotation_raster;
+    using P = RedactPoint;
+    const std::vector<P> rect{{.29f,.29f},{.71f,.71f}};
+    if (!SweepHit(Shape::Rectangle,rect,std::vector<P>{{.2f,.2f}},11,11,0,.01f)) return false;
+    if (SweepHit(Shape::Rectangle,rect,std::vector<P>{{.1f,.2f}},11,11,0,.5f)) return false;
+    const std::vector<P> poly{{.1f,.1f},{.9f,.1f},{.9f,.3f},{.3f,.3f},{.3f,.9f},{.1f,.9f}};
+    if (SweepHit(Shape::Lasso,poly,std::vector<P>{{.6f,.6f},{.8f,.8f}},101,101,0,1)) return false;
+    // Verify the clipped visitor against the un-clipped renderer spans and a
+    // separate brute-force segment distance oracle, including narrow masks.
+    for (auto shape:{Shape::Rectangle,Shape::Lasso,Shape::Brush}) {
+        for (unsigned w:{1u,11u,37u}) for (unsigned h:{1u,17u,28u}) {
+            const auto& object=shape==Shape::Rectangle?rect:poly;
+            for (float br:{0.f,.03f,.19f}) {
+                std::vector<bool> mask(static_cast<std::size_t>(w)*h);
+                VisitRows(shape,object,w,h,br,ImageClip(w,h),[&](int y,int l,int r) {
+                    for (int x=l;x<=r;++x) mask[static_cast<std::size_t>(y)*w+x]=true;
+                    return false;
+                });
+                for (int n=0;n<45;++n) {
+                    const std::vector<P> path{{(n%11)/10.f,((n*3)%11)/10.f},
+                        {((n*7+1)%11)/10.f,((n*9+2)%11)/10.f}};
+                    const auto a=ToPixel(path[0],w,h),b=ToPixel(path[1],w,h);
+                    for (float er:{0.f,.5f,1.5f,4.f}) {
+                        bool expected=false;
+                        for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x)
+                            if (mask[static_cast<std::size_t>(y)*w+x]&&DistanceSquared(x,y,a,b)<=static_cast<double>(er)*er) expected=true;
+                        if (SweepHit(shape,object,path,w,h,br,er)!=expected) return false;
+                    }
+                }
+            }
+        }
+    }
+    // A 100k-pixel stroke outside a narrow query must not enumerate its
+    // full stamp sequence; the near endpoint must still be reachable.
+    const std::vector<P> longStroke{{0,.1f},{1,.1f},{1,.9f}};
+    return SweepHit(Shape::Brush,longStroke,std::vector<P>{{.95f,.1f}},100001,1001,0,1) &&
+        !SweepHit(Shape::Brush,longStroke,std::vector<P>{{.5f,.5f}},100001,1001,0,1);
+}
+
+static bool TestCanvasTransformCommitBoundary() {
+    EditSession session;
+    session.Begin(100,50);
+    const auto& read=static_cast<const EditSession&>(session);
+    const auto initialDraft=session.BeginCanvasTransformDraft();
+    if (!initialDraft) return false;
+    auto base=std::make_shared<EditSessionState>();
+    auto oldest=std::make_shared<EditSessionState>();
+    oldest->crop.resizeEnabled=true;oldest->crop.resizeWidthPx=60;oldest->crop.resizeHeightPx=30;
+    base->renderBaseState=oldest;
+    base->crop.enabled=true;base->crop.right=.5f;
+    base->crop.expandEnabled=true;base->crop.expandLeftPx=10;
+    session.State().renderBaseState=base;
+    if (!session.Checkpoint(L"historical output")) return false;
+    const auto input=ResolveRenderGroupInputDimensions({100,50},read.State());
+    if (input.width!=40||input.height!=30) return false;
+    const auto version=session.StateVersion(),node=session.CurrentHistoryNodeId();
+    const auto count=session.History().size();
+    const auto captured=session.BeginCanvasTransformDraft();
+    if (!captured || captured->InputDimensions().width!=40 ||
+        captured->InputDimensions().height!=30) return false;
+    auto draft=read.State().crop;
+    const auto commit=[&](const CropTransformState& crop, const wchar_t* label) {
+        auto proposal=*captured;
+        proposal.crop=crop;
+        return session.CommitCanvasTransformDraft(proposal,label);
+    };
+    draft.resizeEnabled=true;draft.resizeWidthPx=20000;draft.resizeHeightPx=20000;
+    if (commit(draft,L"invalid") ||
+        session.StateVersion()!=version||session.CurrentHistoryNodeId()!=node||
+        session.History().size()!=count||read.State().crop.HasResize()) return false;
+    draft.resizeWidthPx=100;draft.resizeHeightPx=50;
+    draft.expandEnabled=true;draft.expandLeftPx=20000;draft.expandTopPx=20000;
+    if (commit(draft,L"invalid combined") ||
+        session.StateVersion()!=version||session.History().size()!=count) return false;
+    draft.expandEnabled=false;draft.expandLeftPx=0;draft.expandTopPx=0;
+    const auto reject=[&](const CropTransformState& invalid) {
+        return !commit(invalid,L"invalid") &&
+            session.StateVersion()==version && session.CurrentHistoryNodeId()==node &&
+            session.History().size()==count && CropStateEqual(read.State().crop,CropTransformState{});
+    };
+    auto invalid=draft;
+    invalid.outputDpi=2401u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeWidthPx=0u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeFitMode=static_cast<CanvasResizeFitMode>(255);
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.expandEnabled=true;
+    invalid.expandLeftPx=(std::numeric_limits<std::uint32_t>::max)();
+    invalid.expandRightPx=1u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.resizeWidthPx=65501u;invalid.resizeHeightPx=1u;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;
+    invalid.left=std::numeric_limits<float>::quiet_NaN();
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;invalid.left=.75f;invalid.right=.25f;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.enabled=true;invalid.scale=10000.0;
+    if (!reject(invalid)) return false;
+    invalid=draft;invalid.scale=std::numeric_limits<double>::infinity();
+    if (!reject(invalid)) return false;
+    const auto proposal=ProjectCanvasResizeDraft(input,read.State().crop,100,50,
+        CanvasResizeFitMode::Cover,false,0xffffffu,2400u);
+    if (!proposal || session.StateVersion()!=version || session.History().size()!=count) return false;
+    // All three pure projections use the same validation and preserve the
+    // committed fields outside their own stage.
+    const auto cropped=ProjectCanvasCropDraft(input,*proposal,.1f,.2f,.9f,.8f,0.f,1.0);
+    if (!cropped||!cropped->HasResize()||cropped->outputDpi!=2400u||
+        ProjectCanvasCropDraft(input,*proposal,.9f,0.f,.1f,1.f,0.f,1.0)) return false;
+    const auto expanded=ProjectCanvasExpandDraft(input,*cropped,3,4,5,6,false,0xffffffu);
+    if (!expanded||!expanded->HasResize()||!expanded->enabled||expanded->outputDpi!=2400u||
+        expanded->expandLeftPx!=3u||expanded->expandBottomPx!=6u) return false;
+    auto badInherited=*proposal;badInherited.outputDpi=2401u;
+    if (ProjectCanvasExpandDraft(input,badInherited,1,1,1,1,false,0u)||
+        ProjectCanvasResizeDraft(input,read.State().crop,40,30,
+            static_cast<CanvasResizeFitMode>(255),false,0u,0u)) return false;
+    auto stale=*initialDraft;stale.crop=draft;
+    // Discarding the value proposals must not change the Session.
+    if (session.CommitCanvasTransformDraft(stale,L"stale") ||
+        session.StateVersion()!=version||session.History().size()!=count) return false;
+    if (!commit(draft,L"confirmed") ||
+        session.StateVersion()!=version+1u || session.History().size()!=count+1||
+        read.State().crop.resizeWidthPx!=100) return false;
+    const auto confirmedVersion=session.StateVersion();
+    const auto duplicate=session.BeginCanvasTransformDraft();
+    if (!duplicate || session.CommitCanvasTransformDraft(*duplicate,L"duplicate") ||
+        commit(draft,L"duplicate old token") ||
+        session.StateVersion()!=confirmedVersion||session.History().size()!=count+1) return false;
+    if (!session.Undo()||read.State().crop.HasResize()||!session.Redo()||
+        read.State().crop.resizeWidthPx!=100) return false;
+    // Reproduce a live, uncheckpointed edit whose reversal equals the last
+    // history node. A false return must not write the candidate or advance version.
+    auto& pending=session.MutableState().crop;
+    const auto pendingDraft=session.BeginCanvasTransformDraft();
+    if (!pendingDraft) return false;
+    pending.resizeWidthPx=120;
+    const auto pendingVersion=session.StateVersion();
+    const auto pendingNode=session.CurrentHistoryNodeId();
+    auto reversal=*pendingDraft;reversal.crop=draft;
+    if (session.BeginCanvasTransformDraft() ||
+        session.CommitCanvasTransformDraft(reversal,L"pending") ||
+        session.StateVersion()!=pendingVersion||session.CurrentHistoryNodeId()!=pendingNode||
+        session.History().size()!=count+1||read.State().crop.resizeWidthPx!=120) return false;
+    return true;
+}
+
+static bool TestCanvasDraftLifetime() {
+    EditSession session;
+    if (session.BeginCanvasTransformDraft()) return false;
+    session.Begin(100,50);
+    auto old=session.BeginCanvasTransformDraft();
+    if (!old || !session.IsCanvasTransformDraftCurrent(*old)) return false;
+    old->crop.resizeEnabled=true;
+    old->crop.resizeWidthPx=80;old->crop.resizeHeightPx=40;
+    const auto snapshot=session.CaptureSnapshot();
+    const auto unchanged=[&](const EditSession& owner) {
+        return owner.StateVersion()==snapshot.stateVersion &&
+            owner.History().size()==1u && owner.State().crop.IsIdentity();
+    };
+    EditSession other;other.Begin(100,50);
+    if (other.IsCanvasTransformDraftCurrent(*old) || other.CommitCanvasTransformDraft(*old,L"other document")||!unchanged(other)) return false;
+    session.Reset();
+    if (session.CommitCanvasTransformDraft(*old,L"inactive")||session.BeginCanvasTransformDraft()) return false;
+    session.Begin(100,50);
+    if (session.IsCanvasTransformDraftCurrent(*old) || session.CommitCanvasTransformDraft(*old,L"new document")||!unchanged(session)) return false;
+    auto restored=session.BeginCanvasTransformDraft();
+    if (!restored) return false;
+    restored->crop=old->crop;
+    if (!session.RestoreSnapshot(snapshot)||
+        session.IsCanvasTransformDraftCurrent(*restored) ||
+        session.CommitCanvasTransformDraft(*restored,L"old snapshot draft")||!unchanged(session)) return false;
+    auto fresh=session.BeginCanvasTransformDraft();
+    if (!fresh) return false;
+    fresh->crop=old->crop;
+    if (!session.IsCanvasTransformDraftCurrent(*fresh) ||
+        !session.CommitCanvasTransformDraft(*fresh,L"fresh")||session.History().size()!=2u||
+        session.IsCanvasTransformDraftCurrent(*fresh) ||
+        !session.Undo()||session.CommitCanvasTransformDraft(*fresh,L"undo stale")||
+        !session.CanRedo()||!session.Redo()) return false;
+    return static_cast<const EditSession&>(session).State().crop.resizeWidthPx==80u;
+}
+
+// Render an immutable draft, then publish through the same owner used by the
+// ViewerApp. Compare real output pixels and prove that preview/discard does
+// not alter the committed history, version or dirty state.
+static bool TestCanvasDraftRenderIsolation() {
+    const auto source = MakeUniformFixture(100u, 50u, 96u);
+    EditSession session;
+    session.Begin(100u, 50u);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    const auto resize = ProjectCanvasResizeDraft(draft->InputDimensions(), draft->crop,
+        80u, 40u, CanvasResizeFitMode::Contain, false, 0u, 300u);
+    if (!resize) return false;
+    const auto expand = ProjectCanvasExpandDraft(draft->InputDimensions(), *resize,
+        5u, 3u, 7u, 9u, false, 0u);
+    if (!expand) return false;
+    draft->crop = *expand;
+    auto previewState = read.State();
+    previewState.crop = draft->crop;
+    const auto preview = RenderEditSession(source, previewState);
+    if (!preview || preview->width != 92u || preview->height != 52u ||
+        preview->outputWidth != 92u || preview->outputHeight != 52u ||
+        session.StateVersion() != version || session.History().size() != 1u ||
+        session.HasUnsavedChanges() || !read.State().crop.IsIdentity()) return false;
+    auto discarded = draft;
+    discarded.reset();
+    if (session.StateVersion() != version || session.HasUnsavedChanges()) return false;
+    if (!session.CommitCanvasTransformDraft(*draft, L"confirm") ||
+        session.StateVersion() != version + 1u || session.History().size() != 2u ||
+        !session.HasUnsavedChanges()) return false;
+    const auto committed = RenderEditSession(source, read.State());
+    if (!committed || committed->srgbPixels != preview->srgbPixels ||
+        committed->outputWidth != preview->outputWidth || committed->outputHeight != preview->outputHeight ||
+        read.State().crop.outputDpi != 300u) return false;
+    if (!session.Undo() || !read.State().crop.IsIdentity() || session.HasUnsavedChanges() ||
+        !session.Redo() || !CropStateEqual(read.State().crop, draft->crop)) return false;
+    return true;
+}
+
+// A full-sized source still needs a bounded draft output when the user
+// requests a large resize or canvas. Confirmed/export replay stays exact.
+static bool TestBoundedCanvasDraftPreview() {
+    const auto source = MakeUniformFixture(32u, 16u, 96u);
+    EditSession session;
+    session.Begin(32u, 16u);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto state = read.State();
+    auto resize = ProjectCanvasResizeDraft({32u,16u}, state.crop,
+        6000u, 3000u, CanvasResizeFitMode::Contain, false, 0u, 96u);
+    if (!resize) return false;
+    state.crop = *resize;
+    EditSessionRenderOptions options;
+    options.boundedCanvasDraftPreview = true;
+    auto image = RenderEditSession(source, state, options);
+    if (!image || image->width != 2560u || image->height != 1280u ||
+        image->outputWidth != 6000u || image->outputHeight != 3000u || !image->displayProxy) return false;
+    auto expand = ProjectCanvasExpandDraft({32u,16u}, read.State().crop,
+        2984u, 1492u, 2984u, 1492u, false, 0u);
+    if (!expand) return false;
+    state.crop = *expand;
+    image = RenderEditSession(source, state, options);
+    if (!image || image->width > 4097u || image->height > 4097u ||
+        image->outputWidth != 6000u || image->outputHeight != 3000u || !image->displayProxy) return false;
+    resize = ProjectCanvasResizeDraft({32u,16u}, read.State().crop,
+        3000u, 24u, CanvasResizeFitMode::Contain, false, 0u, 96u);
+    if (!resize) return false;
+    state.crop = *resize;
+    image = RenderEditSession(source, state);
+    if (!image || image->width != 3000u || image->height != 24u || image->displayProxy) return false;
+    return session.StateVersion() == version && session.History().size() == 1u &&
+        !session.HasUnsavedChanges() && read.State().crop.IsIdentity();
+}
+
+// Repeated orientation previews use a discardable snapshot. Check actual pixels
+// and prove that cancel/confirm preserves the settled state and history boundary.
+static bool TestCropOrientationDraftIsolation() {
+    auto source = MakeUniformFixture(24u, 16u, 0u);
+    for (std::uint32_t y = 0; y < source.height; ++y) {
+        for (std::uint32_t x = 0; x < source.width; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+            source.srgbPixels[offset] = static_cast<std::uint8_t>(x * 7u);
+            source.srgbPixels[offset + 1u] = static_cast<std::uint8_t>(y * 11u);
+        }
+    }
+    EditSession session;
+    session.Begin(source.width, source.height);
+    const auto& read = static_cast<const EditSession&>(session);
+    const auto version = session.StateVersion();
+    auto draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    EditSessionRenderOptions options{};
+    options.applyCropTransform = false;
+    options.produceDisplayPixels = false;
+    for (unsigned i = 0; i < 64u; ++i) {
+        const bool h = (i & 1u) != 0u, v = (i & 2u) != 0u;
+        draft->crop.flipHorizontal = h;
+        draft->crop.flipVertical = v;
+        auto snapshot = read.State();
+        snapshot.crop = draft->crop;
+        const auto preview = RenderEditSession(source, snapshot, options);
+        if (!preview || preview->width != source.width || preview->height != source.height ||
+            session.StateVersion() != version || session.History().size() != 1u ||
+            session.HasUnsavedChanges() || !read.State().crop.IsIdentity()) return false;
+        for (std::uint32_t y = 0; y < source.height; ++y) {
+            for (std::uint32_t x = 0; x < source.width; ++x) {
+                const auto sx = h ? source.width - 1u - x : x;
+                const auto sy = v ? source.height - 1u - y : y;
+                const auto dst = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+                const auto src = (static_cast<std::size_t>(sy) * source.width + sx) * 4u;
+                for (unsigned channel = 0; channel < 4u; ++channel)
+                    if (preview->srgbPixels[dst + channel] != source.srgbPixels[src + channel]) return false;
+            }
+        }
+    }
+    draft.reset();
+    if (session.HasUnsavedChanges() || session.StateVersion() != version) return false;
+    draft = session.BeginCanvasTransformDraft();
+    if (!draft) return false;
+    draft->crop.flipHorizontal = true;
+    auto proposal = ProjectCanvasCropDraft(draft->InputDimensions(), draft->crop,
+        .25f, .25f, .75f, .75f, 0.0f, 1.0);
+    if (!proposal) return false;
+    draft->crop = *proposal;
+    auto snapshot = read.State();
+    snapshot.crop = *proposal;
+    const auto expected = RenderEditSession(source, snapshot);
+    if (!expected || !session.CommitCanvasTransformDraft(*draft, L"crop and flip") ||
+        session.StateVersion() != version + 1u || session.History().size() != 2u ||
+        session.CommitCanvasTransformDraft(*draft, L"duplicate")) return false;
+    const auto actual = RenderEditSession(source, read.State());
+    if (!actual || actual->srgbPixels != expected->srgbPixels || actual->width != 12u || actual->height != 8u) return false;
+    auto reset = session.BeginCanvasTransformDraft();
+    if (!reset) return false;
+    reset->crop.flipHorizontal = false;
+    reset.reset();
+    if (!read.State().crop.flipHorizontal || session.History().size() != 2u) return false;
+    return session.Undo() && read.State().crop.IsIdentity() && !session.HasUnsavedChanges() &&
+        session.Redo() && CropStateEqual(read.State().crop, *proposal);
+}
+
+static bool TestLegacyRedactBrushRaster() {
+    const auto source=MakeUniformFixture(360,180,96);
+    // Compare the actual legacy recipe renderer against the old integer
+    // disk and sampling oracle, not the new visitor's own spans.
+    const std::vector<std::vector<RedactPoint>> strokes{
+        {{.2f,.2f}},{{.2f,.2f},{.8f,.63f}},
+        {{0.f,0.f}},{{1.f,1.f}},{{-0.1f,.5f},{.4f,.5f},{1.1f,1.f}},
+        {{.5f,.5f},{.5f,.5f},{.51f,.49f}}
+    };
+    for (float normalized:{.025f,.0001f,.25f}) {
+        for (const auto& stroke:strokes) {
+            EditOperation op{};
+            op.kind=EditOperationKind::Redact;
+            op.redactTool=RedactToolKind::Brush;
+            op.redactEffect=RedactEffectKind::SolidBlack;
+            op.redactBrushRadius=normalized;
+            op.redactPoints=stroke;
+            EditRecipe recipe;recipe.Append(op);
+            auto rendered=ApplyEditRecipe(source,recipe);
+            if (!rendered||rendered->srgbPixels.size()!=source.srgbPixels.size()) return false;
+            std::vector<bool> mask(static_cast<std::size_t>(source.width)*source.height);
+            const float radiusF=std::clamp(normalized,.002f,.25f)*180.f;
+            const int radius=(std::max)(2,static_cast<int>(std::lround(radiusF)));
+            const auto stamp=[&](float x,float y) {
+                const int cx=static_cast<int>(std::lround(x)),cy=static_cast<int>(std::lround(y));
+                for (int dy=-radius;dy<=radius;++dy) {
+                    const int span=static_cast<int>(std::floor(std::sqrt(static_cast<float>(radius*radius-dy*dy))));
+                    for (int dx=-span;dx<=span;++dx) {
+                        const int px=cx+dx,py=cy+dy;
+                        if (px>=0 && py>=0 && px<static_cast<int>(source.width) && py<static_cast<int>(source.height))
+                            mask[static_cast<std::size_t>(py)*source.width+static_cast<std::size_t>(px)]=true;
+                    }
+                }
+            };
+            const auto toX=[](float u){return 359.f*std::clamp(u,0.f,1.f);};
+            const auto toY=[](float v){return 179.f*std::clamp(v,0.f,1.f);};
+            float ax=toX(stroke.front().u),ay=toY(stroke.front().v);
+            stamp(ax,ay);
+            for (std::size_t j=1;j<stroke.size();++j) {
+                const float x=toX(stroke[j].u),y=toY(stroke[j].v);
+                const float dx=x-ax,dy=y-ay;
+                const int steps=(std::max)(1,static_cast<int>(std::ceil(std::sqrt(dx*dx+dy*dy)/(std::max)(1.f,radiusF*.45f))));
+                for (int i=1;i<=steps;++i) {
+                    const float t=static_cast<float>(i)/steps;
+                    stamp(ax+dx*t,ay+dy*t);
+                }
+                ax=x;ay=y;
+            }
+            for (std::size_t i=0;i<mask.size();++i) {
+                const auto offset=i*4;
+                if (rendered->srgbPixels[offset]!=(mask[i]?0u:96u) ||
+                    rendered->srgbPixels[offset+3]!=255u) return false;
+            }
+        }
+    }
+    // At radius 4097, the original float sqrt rounds sqrt(r*r-1)
+    // to 4097. The fractional Annotation path must keep its double result.
+    // Exercise the real row visitor without allocating a 268M-pixel fixture.
+    constexpr std::uint32_t edge=16388u;
+    constexpr int centre=8194, radius=4097, row=centre+1;
+    const std::vector<RedactPoint> point{{.5f,.5f}};
+    using namespace annotation_raster;
+    for (bool legacy:{false,true}) {
+        const int span=legacy?radius:radius-1;
+        const auto check=[&](Clip clip) {
+            bool matched=false;
+            Brush(point,edge,edge,.25f,clip,[&](int y,int l,int rr) {
+                if (y!=row) return false;
+                matched=l==centre-span && rr==centre+span;
+                return true;
+            },legacy);
+            return matched;
+        };
+        if (!check(ImageClip(edge,edge)) || !check({0,row,static_cast<int>(edge)-1,row})) return false;
+    }
+    return true;
+}
+
+static bool TestAnnotationProjection() {
+    using namespace annotation_projection;
+    const auto verify=[](const Mapping& m,double u,double v) {
+        if (!m.valid||!m.IsVisibleSource(u,v)) return false;
+        const auto p=m.Project(u,v);
+        const auto q=m.Unproject(p.x,p.y);
+        return q&&std::fabs(q->x-u)<1e-5&&std::fabs(q->y-v)<1e-5;
+    };
+    CropTransformState crop;
+    auto m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.2,.8)) return false;
+    crop.expandEnabled=true;crop.expandLeftPx=1000;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.5,.5)||std::fabs(m.Project(.5,.5).x-.75)>1e-5||m.Unproject(.25,.5)) return false;
+    const auto h0=m.UnprojectResizePointer(.25,.5),h1=m.UnprojectResizePointer(.35,.5);
+    if (!h0||!h1||h0->x>=0||std::fabs(h1->x-h0->x-200.0/999.0)>1e-8) return false;
+    if (m.UnprojectResizePointer(std::numeric_limits<double>::infinity(),.5)) return false;
+    crop={};crop.resizeEnabled=true;crop.resizeWidthPx=1000;crop.resizeHeightPx=1000;
+    crop.resizeFitMode=CanvasResizeFitMode::Contain;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.2,.8)||m.Unproject(.5,.1)||m.Unproject(.5,.9)) return false;
+    const auto topHandle=m.UnprojectResizePointer(.5,.1);
+    const auto bottomHandle=m.UnprojectResizePointer(.5,.9);
+    if (!topHandle||!bottomHandle||topHandle->y>=0||bottomHandle->y<=1) return false;
+    crop.resizeFitMode=CanvasResizeFitMode::Cover;
+    m=Build({1000,500},{1000,500},true,crop);
+    if (!verify(m,.5,.5)||m.IsVisibleSource(.05,.5)) return false;
+    for (int turn=0;turn<4;++turn) {
+        crop={};crop.enabled=true;crop.left=.2f;crop.top=.25f;crop.right=.8f;crop.bottom=.75f;
+        crop.quarterTurns=turn;crop.rotationDegrees=27;crop.flipHorizontal=true;crop.flipVertical=turn%2;
+        m=Build({1000,500},{1000,500},true,crop);
+        if (!verify(m,.5,.5)||!verify(m,.51,.48)) return false;
+        const auto axes=m.CircleAxes(10,{1000,500});
+        if (std::fabs(axes.first.y)<1e-6||std::fabs(axes.second.x)<1e-6) return false;
+    }
+    // A rounded proxy is not the aspect-fit authority. Matching logical
+    // ratios fill the target even when the proxy is 3:2 instead of 2:1.
+    auto roundedProxy=MakeUniformFixture(3,2,120);
+    roundedProxy.sourceWidth=100;roundedProxy.sourceHeight=50;roundedProxy.displayProxy=true;
+    for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+        crop={};crop.resizeEnabled=true;crop.resizeWidthPx=40;crop.resizeHeightPx=20;crop.resizeFitMode=fit;
+        m=Build({3,2},{100,50},false,crop);
+        const auto rendered=RenderCropTransformPreview(roundedProxy,crop);
+        if (!rendered||!m.valid||rendered->width!=40||rendered->height!=20||
+            !m.Unproject(.01,.01)||!m.Unproject(.99,.99)||!verify(m,.2,.8)) return false;
+        for (std::size_t i=3;i<rendered->srgbPixels.size();i+=4)
+            if (rendered->srgbPixels[i]!=255u) return false;
+        // With genuinely different logical ratios, compare the geometry to
+        // every alpha pixel of the rendered transparent contain canvas.
+        crop.resizeWidthPx=40;crop.resizeHeightPx=40;
+        m=Build({3,2},{100,50},false,crop);
+        const auto square=RenderCropTransformPreview(roundedProxy,crop);
+        if (!square||!m.valid||!verify(m,.5,.5)) return false;
+        if (fit==CanvasResizeFitMode::Contain) {
+            for (unsigned y=0;y<40;++y) for (unsigned x=0;x<40;++x) {
+                const bool visible=m.Unproject((x+.5)/40,(y+.5)/40).has_value();
+                if (visible!=(square->srgbPixels[(y*40+x)*4+3]!=0)) return false;
+            }
+        } else {
+            // Logical cover maps to two of the three proxy columns. Odd
+            // remainder is removed from the trailing edge, as in rendering.
+            if (!m.IsVisibleSource(0,.5)||m.IsVisibleSource(1,.5)) return false;
+            if (std::fabs(m.Project(0,.5).x-.25)>1e-5) return false;
+        }
+    }
+    // A full-resolution historical output can differ from the disk dimensions.
+    // The next resize must not be silently capped to the 2560px proxy edge.
+    const auto original=MakeUniformFixture(100,50,120);
+    EditSessionState history{};
+    auto base=std::make_shared<EditSessionState>();
+    base->crop.resizeEnabled=true;base->crop.resizeWidthPx=40;base->crop.resizeHeightPx=20;
+    history.renderBaseState=base;
+    history.crop.resizeEnabled=true;history.crop.resizeWidthPx=2600;history.crop.resizeHeightPx=2;
+    history.crop.resizeFitMode=CanvasResizeFitMode::Contain;
+    Extent frame{100,50},logical{100,50};bool proxy=false;
+    if (!ReplayGroupInput(*history.renderBaseState,frame,logical,proxy)||
+        frame.w!=40||frame.h!=20||!IsFullResolution(frame,logical,proxy)) return false;
+    m=Build(frame,logical,IsFullResolution(frame,logical,proxy),history.crop);
+    const auto historyRender=RenderEditSession(original,history);
+    if (!historyRender||!m.valid||m.output.w!=2600||m.output.h!=2||
+        historyRender->width!=m.output.w||historyRender->height!=m.output.h||!verify(m,.5,.5)) return false;
+    // Multi-group replay: resize and crop/expand the earlier groups, then
+    // compare live-group projection with actual pixels for both fit modes.
+    auto first=std::make_shared<EditSessionState>();
+    first->crop.resizeEnabled=true;first->crop.resizeWidthPx=60;first->crop.resizeHeightPx=30;
+    auto second=std::make_shared<EditSessionState>();
+    second->renderBaseState=first;
+    second->crop.enabled=true;second->crop.right=.5f;
+    second->crop.expandEnabled=true;second->crop.expandLeftPx=10;
+    history.renderBaseState=second;
+    for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+        frame={100,50};logical={100,50};proxy=false;
+        if (!ReplayGroupInput(*second,frame,logical,proxy)||frame.w!=40||frame.h!=30||
+            logical.w!=40||logical.h!=30||proxy) return false;
+        const auto group=ResolveRenderGroupInputDimensions({100,50},history);
+        if (group.width!=logical.w||group.height!=logical.h) return false;
+        history.crop={};history.crop.resizeEnabled=true;
+        history.crop.resizeWidthPx=70;history.crop.resizeHeightPx=70;history.crop.resizeFitMode=fit;
+        history.crop.expandEnabled=true;history.crop.expandLeftPx=3;history.crop.expandTopPx=5;
+        m=Build(frame,logical,true,history.crop);
+        const auto rendered=RenderEditSession(original,history);
+        if (!rendered||!m.valid||rendered->width!=73u||rendered->height!=75u||
+            rendered->width!=m.output.w||rendered->height!=m.output.h||!verify(m,.5,.5)||
+            m.Unproject(1.0/73.0,1.0/75.0)) return false;
+        if (fit==CanvasResizeFitMode::Contain&&m.Unproject(35.0/73.0,6.0/75.0)) return false;
+        if (fit==CanvasResizeFitMode::Cover&&m.IsVisibleSource(0,.5)) return false;
+    }
+    // Compare actual renderer dimensions for the full and proxy branches.
+    for (bool full:{false,true}) {
+        auto source=MakeUniformFixture(120,80,120);
+        if (!full) {source.sourceWidth=600;source.sourceHeight=400;source.displayProxy=true;}
+        for (auto fit:{CanvasResizeFitMode::Contain,CanvasResizeFitMode::Cover}) {
+            crop={};crop.quarterTurns=1;crop.enabled=true;crop.left=.15f;crop.top=.1f;
+            crop.right=.85f;crop.bottom=.9f;crop.rotationDegrees=8;crop.flipHorizontal=true;
+            crop.resizeEnabled=true;crop.resizeWidthPx=170;crop.resizeHeightPx=95;crop.resizeFitMode=fit;
+            crop.expandEnabled=true;crop.expandLeftPx=21;crop.expandTopPx=13;crop.expandBottomPx=9;
+            m=Build({source.width,source.height},{source.sourceWidth,source.sourceHeight},full,crop);
+            auto rendered=RenderCropTransformPreview(source,crop);
+            if (!rendered||!m.valid||rendered->width!=m.output.w||rendered->height!=m.output.h||
+                rendered->outputWidth!=m.logical.w||rendered->outputHeight!=m.logical.h||!verify(m,.5,.5)) return false;
+        }
+    }
+    return true;
+}
+
 int main(){
+    if (!TestAnnotationProjection()) { std::cerr << "annotation projection FAILED\n"; return 1; }
+    if (!TestAnnotationRasterSweep()) { std::cerr << "annotation raster sweep FAILED\n"; return 1; }
+    if (!TestLegacyRedactBrushRaster()) { std::cerr << "legacy Redact brush raster FAILED\n"; return 1; }
+    if (!TestCanvasTransformCommitBoundary()) { std::cerr << "canvas transform commit boundary FAILED\n"; return 1; }
+    if (!TestCanvasDraftLifetime()) { std::cerr << "canvas draft lifetime FAILED\n"; return 1; }
+    if (!TestCanvasDraftRenderIsolation()) { std::cerr << "canvas draft render isolation FAILED\n"; return 1; }
+    if (!TestBoundedCanvasDraftPreview()) { std::cerr << "bounded canvas draft preview FAILED\n"; return 1; }
+    if (!TestCropOrientationDraftIsolation()) { std::cerr << "crop orientation draft isolation FAILED\n"; return 1; }
     if (!TestParallelColourMatchesSerialAndCancels()) {
         std::cerr << "parallel colour regression FAILED\n"; return 1;
     }
@@ -1472,6 +2012,52 @@ int main(){
                   committed->width == expected->width && committed->height == expected->height &&
                   committed->srgbPixels == expected->srgbPixels;
         }
+    }
+
+    // Production annotation renderer: a 1px brush click must not expand
+    // with the original dimensions. Separate strokes must leave the gap clear.
+    for (const std::uint32_t shortEdge : {180u, 512u}) {
+        auto source = MakeUniformFixture(shortEdge * 2u, shortEdge, 96u);
+        EditSessionState annotationState{};
+        const auto point = [&](std::uint32_t x, std::uint32_t y) {
+            return RedactPoint{static_cast<float>(x) / (source.width - 1u),
+                static_cast<float>(y) / (source.height - 1u)};
+        };
+        AnnotationObject brush{};
+        brush.tool = RedactToolKind::Brush;
+        brush.effect = RedactEffectKind::SolidBlack;
+        brush.brushRadius = 0.5f / static_cast<float>(shortEdge);
+        brush.points = {point(10u, 10u)};
+        annotationState.annotation.Add(brush);
+        const auto dot = RenderEditSession(source, annotationState);
+        const auto isBlack = [&](const DecodedImage& img, std::uint32_t x, std::uint32_t y) {
+            const auto offset = (static_cast<std::size_t>(y) * img.width + x) * 4u;
+            return img.srgbPixels[offset] == 0u && img.srgbPixels[offset + 1u] == 0u &&
+                img.srgbPixels[offset + 2u] == 0u && img.srgbPixels[offset + 3u] == 255u;
+        };
+        if (!dot || dot->srgbPixels.size() != source.srgbPixels.size()) {
+            ok = false;
+            continue;
+        }
+        std::size_t changed = 0u;
+        for (std::size_t p = 0u; p < source.srgbPixels.size(); p += 4u) {
+            if (dot->srgbPixels[p] != source.srgbPixels[p]) ++changed;
+        }
+        ok &= changed == 1u && isBlack(*dot, 10u, 10u);
+        brush.points = {point(20u, 20u), point(80u, 20u)};
+        annotationState.annotation.Add(brush);
+        brush.points = {point(20u, 22u), point(80u, 22u)};
+        annotationState.annotation.Add(brush);
+        const auto strokes = RenderEditSession(source, annotationState);
+        if (!strokes || strokes->srgbPixels.size() != source.srgbPixels.size()) {
+            ok = false;
+            continue;
+        }
+        for (std::uint32_t x = 20u; x <= 80u; ++x) {
+            ok &= isBlack(*strokes, x, 20u) && isBlack(*strokes, x, 22u) &&
+                !isBlack(*strokes, x, 21u);
+        }
+        ok &= annotationState.annotation.objects.size() == 3u;
     }
 
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;

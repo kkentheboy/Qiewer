@@ -358,15 +358,149 @@ the source lacks physical resolution metadata), applied cumulatively in order
 `Rotate90/Crop/Flip -> Resize (Contain fit-inside with background or Cover centered long-edge crop) -> Expand`.
 `CanvasResizeNeedsFitChoice` is the single shared aspect-fit authority for both
 `ApplyCanvasResizeTransform` and the `FixedSize` inspector layout.
-The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `指定尺寸`,
-`扩展边距`); unit selection (`px` / `cm` / `mm`) is presentation-only UI state
+Legacy EditRecipe Redact brush replay retains the historical integer stamp
+radius (rounded, minimum two pixels), single-precision row-span rounding and
+sampling interval, including clipped strokes. The Annotation adapter explicitly
+requests fractional-radius stamps with double-precision row spans, preserving
+single-pixel brush dots and the shared Annotation eraser geometry.
+Annotation resize-handle geometry rejects non-finite coordinates, invalid or
+opposing directions and invalid hit radii; separated handles preserve their
+direction and reject a layout if float screen-coordinate rounding collapses
+the required separation. One-axis layouts only require space on the active axis.
+The resize renderer and annotation coordinate projection share the same
+logical aspect-fit decision and rounded contain/cover frame geometry, not
+a rounded proxy's pixel ratio. Annotation hit testing replays preceding
+render groups and derives full-resolution eligibility from the group's
+logical output dimensions and proxy status. Resize and expansion reject logical output
+sizes beyond `CanScaleImageToDimensions` before proxy reduction; expansion
+uses widened addition and does not saturate a rejected logical dimension.
+The composed resize/expand chain is checked before allocating a rendered
+intermediate. `ResolveCropOutputDimensions` uses the same logical budget and
+returns empty dimensions for a rejected transformed output (the Inspector
+displays a dash instead of an impossible size). Untransformed source dimensions
+are not limited by this output-allocation check.
+A previous full-resolution transform's output dimensions, rather than its
+original source provenance, determine full-resolution replay eligibility.
+The crop card's double-click header reset discards the draft without advancing
+the Session state version or history. The bottom row keeps Cancel and Confirm. Resize and
+expansion cards likewise use header double-click reset and expose the existing
+TransformApply action as bottom confirmation. Crop and expansion do not expose
+the standalone unit/DPI card; crop remains pixel-only and expansion inherits
+the current effective input density. Only the resize workflow exposes unit and output-DPI controls. The image-parameter output DPI for crop and expansion follows the current effective input DPI; only the resize workflow exposes controls that change output DPI.
+The CropTransform inspector exposes three top-level workflow tabs (`裁剪`, `缩放变换`,
+`扩展画布`). All three Full Editor variants share a read-only image-parameter card
+with distinct original and projected-output pixel/DPI rows. The ViewerApp derives the
+projection from the logical input of the live render group and the existing
+crop overlay or transform controls through `ResolveCropOutputDimensions`.
+The original row continues to report disk-source dimensions.
+`ResolveRenderGroupInputDimensions` replays immutable preceding groups without
+rendering pixels. The ViewerApp resize and expansion input base dimension helpers
+use `EditorTransformGroupSourceDimensions` as well, so their calculations account
+for preceding render groups instead of reusing the original disk-source dimensions.
+`DocumentSession::CommitCanvasTransformDraft` rejects stale,
+identical or resource-invalid proposals before touching the writable state.
+It also rejects confirmation while another uncheckpointed mutation is live,
+validates finite ordered normalized crop bounds, resize parameters, DPI and
+intermediate legacy scale allocation, and advances the state version only
+through the successful checkpoint. `BeginCanvasTransformDraft` returns a
+discardable value carrying the settled crop, logical group input (derived from
+the Session's source dimensions), owner identity and state version. Begin,
+Reset and snapshot restoration invalidate the ephemeral identity without
+changing serialized history/version semantics. A draft from another Session
+or a prior incarnation cannot commit even when numeric versions match. The shared logical base dimension resolver
+rejects non-finite crop geometry and over-budget legacy scale before preview
+or export allocation. The ViewerApp resize/expand confirmation path now uses
+that draft commit API. Resize and expansion
+projection and crop selection use value-only `ProjectCanvasResizeDraft`,
+`ProjectCanvasExpandDraft` and `ProjectCanvasCropDraft` in the Inspector:
+they preserve the other committed transform stages, share the commit
+validator, reject an invalid composed output, and never write the Session. The expansion
+proposal inherits the committed output density. `ResolveCenteredCanvasMargins`
+provides checked, deterministic leading/trailing margin splitting for odd totals.
+`ResolveCenteredCanvasExpandMargins` projects a requested final canvas width and
+height back to four margins using a stable center allocation (left/top receive
+the floor half; right/bottom receive the remainder). It validates the complete
+target pixel budget and leaves the previous margins untouched on rejection.
+The ViewerApp resize and expansion text, nudge and numeric-scrub paths now
+validate finite bounded input before integer conversion and project the composed
+output through the shared proposal functions before changing the UI values.
+Final width/height input uses `ResolveCenteredCanvasMargins` on the changed axis,
+preserving asymmetric margins on the other axis. Resize presets, orientation
+exchange, ratio-lock changes and numeric resets use the same resource-checked resize proposal.
+Crop and expansion always present pixel inputs; leaving resize clears the hidden
+physical unit. An orientation exchange or restored nonmatching resize cannot
+retain a conflicting original-aspect lock. Focused numeric inputs dispatch
+confirmation and cancellation through the existing tool routes after native
+focus-loss notifications have settled, so Escape cannot recreate a discarded
+proposal through an input blur.
+The resize/expand Inspector uses `ProjectCurrentEditorCanvasTransform` and takes
+DPI directly from that validated proposal. Crop Inspector and confirmation use
+`EditorCropOverlayProposal` to normalize the same overlay including flips; crop
+numeric inputs map the accepted frame's logical output pixels to its proxy
+coordinates. Integer edge choices are inset within the corresponding pixel
+interval so float normalization does not introduce an extra output pixel.
+Physical-unit DPI text, nudge, reset and drag use one checked resize path;
+drag uses its captured start dimensions and DPI instead of rescaling rounded
+intermediate results. Pixel-unit DPI leaves dimensions unchanged. The old
+hidden reset HWND, duplicate output-hint painter and preview history labels
+are removed; reserved Inspector action IDs remain for absence assertions.
+Scrubbing uses the existing debounced preview lane and submits the final
+proposal on release. Preview and apply validate a shared projected crop before
+use; expansion inherits the committed density. The resize/expand transaction is described below.
+Crop flips now stage in the existing canvas draft; the ordinary browse flip command retains its separate immediate semantics.
+
+**Canvas resize/expand transaction:** ViewerApp holds a discardable value issued
+by `BeginCanvasTransformDraft`; control changes, debounce, presets and scrub
+updates project into it, never the live Session. The async preview worker takes
+an immutable Session copy with the proposed crop substituted. Draft results
+use the existing source/context/request/generation checks, bypass the settled
+CPU/GPU caches and cannot publish Restore runtime metadata. Draft-only resize
+frames are capped at 2560 pixels on the longer edge; expansion uses the
+existing bounded-proxy allocation path even for a full-resolution input.
+The logical dimensions, settled render and export replay stay unchanged.
+Cancel, tool/tab
+switch and history navigation retire the request and discard the draft; reset
+restores the last confirmed parameters. Confirm (button or Enter) validates
+owner/epoch/version via `CommitCanvasTransformDraft`, creates one history node
+only for a changed proposal, and renders the settled state. Save rejects a
+pending draft; explicit workspace exit discards it before handling already
+confirmed changes. Crop confirmation also uses the same validated commit API;
+crop flips use the same owner-qualified draft and uncacheable orientation preview.
+The crop overlay is mirrored with the proposed orientation, preserved in normalized
+coordinates across preview replacement, and mapped back to pre-flip space only
+at confirmation. The crop reset restores settled parameters without a checkpoint;
+confirmation commits crop and flips together. Escape, history navigation, and
+tool exit discard the unconfirmed draft. Native GUI verification remains pending.
+**Quick resize:** the Normal-scope configurable S shortcut enters the existing
+QuickOverlay and selects FixedSize. Its Inspector uses the same controls and
+draft/confirm transaction without Full Editor rail, history or mode tabs. Entry
+requires a clean baseline; unchanged confirmation exits without saving, and a
+changed confirmation queues the existing one-shot safe save/exit transaction.
+Save failure retains the marker and confirmed parameters for retry; Escape
+discards only this one-shot workflow and returns to browsing. SaveBusy blocks
+mutation and repeated confirmation. Native GUI verification remains pending. Resize/expand use the accepted
+frame's logical output dimensions for viewport geometry, convert view units
+without moving the existing center, freeze Fit before a draft adjustment, and
+retain the view scale as newer frames arrive. Explicit zoom/Fit remains a view
+operation. A hit or captured annotation resize handle uses an unconstrained affine inverse
+for pointer deltas, so handles separated into padding remain draggable. Eraser
+and ordinary hit testing retain the strict visible-source mapping; resize bounds
+remain constrained by the existing geometry helpers.
+The Inspector layout owns
+only row geometry and immutable strings; the generic Inspector painter renders the
+modified value with a bold text run. Legacy current/output hint slots are absent
+from the layout, so they cannot duplicate the parameter card. Unit selection (`px` / `cm` / `mm`) is presentation-only UI state
 converted via effective DPI, and opaque sources default padding backgrounds to white
 while alpha-capable sources default to transparent. `FixedSize` defaults to ratio-locked,
 hides the fit-mode and fill-background controls whenever target dimensions naturally fill
 the source aspect ratio (even when unlocked), and reveals fit-mode/background controls only
-when `CanvasResizeNeedsFitChoice` is true. Both `FixedSize` and `ExpandMargins` apply
-immediately (including debounced text input without clobbering the focused edit field)
-without a separate Apply button, and crop hover cursors update only while
+when `CanvasResizeNeedsFitChoice` is true. The bottom confirmation button is
+visible, but the current `FixedSize` and `ExpandMargins` handlers also apply
+immediately (including debounced text input); this is the known incomplete
+transaction described above, not the intended confirmation-only contract. The ExpandMargins inspector places the four
+margin input fields on a three-row cross with equal field sizes and an empty
+center, retains the final canvas width/height and background controls below,
+and uses the existing draft/session input routes. Crop hover cursors update only while
 `CropOverlayInteractive()` is true.
 The Save Copy dialog (`ShowSaveCopyOptionsDialog`) prompts for explicit confirmation before
 closing whenever `hasMeaningfulAlpha` is true and the chosen output format or color space
@@ -389,7 +523,10 @@ When the existing PSD/PSB decoder uses the embedded-thumbnail fallback, the
 Inspector discloses its limited resolution. This is preview provenance, not
 native composite support or an edited/saved document state.
 
-An unconfirmed Quick crop is never checkpointed by Escape. Clean cancellation
+An unconfirmed Quick crop is never checkpointed by Escape. The one-shot Quick crop
+exit action takes precedence over its pending selection; the Full Editor retains
+selection-first Escape behavior. A neutral full-frame crop compares equal even
+when a resize, expansion or output density has already been committed. Clean cancellation
 exits normally; an already-dirty Session uses the existing save/discard/cancel
 exit confirmation. Cancelling that exit retains the Quick workspace and prior
 edits. OneShot admission or completion failure retains the same dirty Session

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -154,10 +155,50 @@ RecipeDimensions ResolveCropResizeDimensions(
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept;
 
+// Returns empty dimensions if an enabled resize or expansion exceeds the
+// actual output resource budget. Untransformed source dimensions remain valid.
 RecipeDimensions ResolveCropOutputDimensions(
     std::uint32_t sourceWidth,
     std::uint32_t sourceHeight,
     const CropTransformState& crop) noexcept;
+
+// Value-only proposals: a rejected proposal never changes the DocumentSession.
+std::optional<CropTransformState> ProjectCanvasCropDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    float left, float top, float right, float bottom,
+    float rotationDegrees, double scale) noexcept;
+
+std::optional<CropTransformState> ProjectCanvasResizeDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t width, std::uint32_t height, CanvasResizeFitMode fit,
+    bool backgroundEnabled, std::uint32_t backgroundRgb, std::uint32_t outputDpi) noexcept;
+
+std::optional<CropTransformState> ProjectCanvasExpandDraft(
+    RecipeDimensions source, const CropTransformState& committed,
+    std::uint32_t left, std::uint32_t top, std::uint32_t right, std::uint32_t bottom,
+    bool backgroundEnabled, std::uint32_t backgroundRgb) noexcept;
+
+struct CanvasExpandMargins {
+    std::uint32_t left = 0u;
+    std::uint32_t top = 0u;
+    std::uint32_t right = 0u;
+    std::uint32_t bottom = 0u;
+};
+
+// Validate a floating-point UI value before converting it to an integer.
+// Rejected inputs leave the previous output unchanged.
+bool TryRoundCanvasInput(double value, std::uint32_t minimum, std::uint32_t maximum,
+    std::uint32_t& pixels) noexcept;
+
+// Convert a proposed final canvas size to centered margins. Odd extra pixels
+// are assigned to right/bottom. On failure, the output structure is unchanged.
+bool ResolveCenteredCanvasExpandMargins(
+    RecipeDimensions base, RecipeDimensions target, CanvasExpandMargins& margins) noexcept;
+
+// Convert a proposed final canvas edge to its two margins. Odd pixels go
+// to the trailing edge; invalid proposals leave the caller's values alone.
+bool ResolveCenteredCanvasMargins(std::uint32_t baseEdge, std::uint32_t totalEdge,
+    std::uint32_t& leading, std::uint32_t& trailing) noexcept;
 
 bool CanvasResizeNeedsFitChoice(
     std::uint32_t sourceWidth,
@@ -210,6 +251,11 @@ struct EditSessionState {
     CropTransformState crop{};
     AnnotationState annotation{};
 };
+
+// Resolve the logical input of the live render group, excluding its own crop.
+// Earlier immutable groups are replayed in chronological order.
+RecipeDimensions ResolveRenderGroupInputDimensions(
+    RecipeDimensions original, const EditSessionState& state) noexcept;
 
 // Unique writable action/history authority for the active document. PR07 evolves
 // the existing EditSession in place rather than creating a second session state.
@@ -275,7 +321,21 @@ public:
         }
     };
 
+    // A value draft holds no writable Session reference. Its origin and
+    // version are private so only this Session can issue a valid proposal.
+    struct CanvasTransformDraft {
+        CropTransformState crop{};
+        RecipeDimensions InputDimensions() const noexcept { return input_; }
+    private:
+        friend class DocumentSession;
+        const DocumentSession* owner_ = nullptr;
+        std::weak_ptr<const std::uint8_t> epoch_;
+        std::uint64_t version_ = 0u;
+        RecipeDimensions input_{};
+    };
+
     void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
+        canvasDraftEpoch_ = std::make_shared<const std::uint8_t>(std::uint8_t{0});
         active_ = true;
         sourceWidth_ = sourceWidth;
         sourceHeight_ = sourceHeight;
@@ -293,6 +353,7 @@ public:
         undo_.back().historyNodeId = currentHistoryNodeId_;
     }
     void Reset() noexcept {
+        canvasDraftEpoch_.reset();
         active_ = false;
         sourceWidth_ = sourceHeight_ = 0u;
         state_ = {};
@@ -355,6 +416,8 @@ public:
             restoredRedo.push_back(HistoryEntry{
                 entry.state, entry.label, entry.revision, entry.historyNodeId});
         }
+        // Restoring a persisted version must never revive an old UI draft.
+        canvasDraftEpoch_ = std::make_shared<const std::uint8_t>(std::uint8_t{0});
         active_ = true;
         sourceWidth_ = snapshot.sourceWidth;
         sourceHeight_ = snapshot.sourceHeight;
@@ -383,6 +446,14 @@ public:
     const EditSessionState& State() const noexcept { return state_; }
 
     bool Checkpoint(const std::wstring& label = {});
+    // Captures the settled crop, logical group input, version and live Session
+    // identity. Discarding the value is cancellation, not a Session mutation.
+    std::optional<CanvasTransformDraft> BeginCanvasTransformDraft() const;
+    bool IsCanvasTransformDraftCurrent(const CanvasTransformDraft& draft) const noexcept;
+    // Only this owner may publish its validated draft. A stale, invalid or
+    // identical proposal does not mutate state, history or version.
+    bool CommitCanvasTransformDraft(const CanvasTransformDraft& draft,
+        const std::wstring& label);
     bool CanUndo() const noexcept;
     bool CanRedo() const noexcept;
     bool Undo();
@@ -445,6 +516,8 @@ private:
     std::uint64_t currentHistoryNodeId_ = 0u;
     std::uint64_t nextHistoryNodeId_ = 1u;
     std::uint64_t stateVersion_ = 0u;
+    // Ephemeral identity only; not a second history or serialized generation.
+    std::shared_ptr<const std::uint8_t> canvasDraftEpoch_;
 };
 
 // Temporary source-compatibility name only. This is the same type and same
@@ -474,6 +547,10 @@ struct EditSessionRenderOptions {
     // pipeline; it never owns or mutates cache storage.
     std::shared_ptr<const DecodedImage> restoreLuminance;
     std::shared_ptr<const DecodedImage> restoreColor;
+
+    // Only transient, uncached canvas drafts may use a bounded output frame.
+    // Logical dimensions and full-resolution replay remain unchanged.
+    bool boundedCanvasDraftPreview = false;
 };
 
 struct EditSessionRenderResult {

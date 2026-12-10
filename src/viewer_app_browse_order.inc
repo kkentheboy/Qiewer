@@ -1,5 +1,6 @@
 // ViewerApp integration only. FolderBrowseRuntime retains scan/order ownership.
     void RebuildNavigationIndex() {
+        NavigationUiTrace uiTrace(L"RebuildNavigationIndex", navigationActiveSerial_, imageLoad_.CurrentGeneration());
         std::unordered_map<LogicalPathKey, std::size_t> index;
         index.reserve(files_.size());
         for (std::size_t i = 0; i < files_.size(); ++i) index.emplace(LogicalCacheKey(files_[i]), i);
@@ -39,6 +40,12 @@
         return std::nullopt;
     }
 
+    static bool IsCompleteExplorerOrderWindow(const fasticc::ExplorerOrderWindow& window) noexcept {
+        return window.usable() &&
+            window.windowStartIndex == 0u &&
+            window.windowEndIndex >= window.totalItemCount;
+    }
+
     std::optional<std::size_t> RawJpegGroupNeighbour(
         std::size_t currentIndex, int direction) const {
         if (!RawJpegGroupNavigationActive() || direction == 0 || currentIndex >= files_.size()) {
@@ -65,10 +72,15 @@
             if (!index || *index >= files_.size() || LogicalCacheKey(files_[*index]) != item.logicalPathKey) continue;
             orderedIndices.push_back(*index);
         }
+        const bool allowWrap = IsCompleteExplorerOrderWindow(window);
         const auto target = folderBrowse_.ResolveGroupStepInOrder(
-            currentIndex, direction, orderedIndices, false);
+            currentIndex, direction, orderedIndices, allowWrap);
         if (!target || *target >= files_.size() ||
             BrowseContentKindForPath(files_[*target]) != BrowseContentKind::Image2D) {
+            return std::nullopt;
+        }
+        const auto currentOther = folderBrowse_.OtherMember(currentIndex);
+        if (*target == currentIndex || (currentOther && *target == *currentOther)) {
             return std::nullopt;
         }
         return target;
@@ -942,7 +954,35 @@
             : std::optional<std::wstring>(L"");
     }
 
-    bool MaybeExtendExplorerOrder(int direction) {
+    std::optional<std::wstring> ExplorerWrappedBoundaryPath(const std::wstring& current, int direction) const {
+        const auto& window = folderBrowse_.OrderWindow();
+        if (direction == 0 || !IsCompleteExplorerOrderWindow(window) ||
+            !IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle))) {
+            return std::nullopt;
+        }
+        const auto key = LogicalCacheKey(current);
+        const bool foundCurrent = std::any_of(window.items.begin(), window.items.end(), [&](const auto& item) {
+            return item.logicalPathKey == key;
+        });
+        if (!foundCurrent) return std::nullopt;
+        const auto acceptItem = [this](const fasticc::ExplorerOrderWindowItem& item) {
+            return item.regularFile &&
+                fasticc::IsBrowseableFileExtension(item.displayPath) &&
+                BrowseContentKindForPath(item.displayPath) == BrowseContentKind::Image2D;
+        };
+        if (direction > 0) {
+            for (const auto& item : window.items) {
+                if (acceptItem(item)) return item.displayPath;
+            }
+        } else {
+            for (auto it = window.items.rbegin(); it != window.items.rend(); ++it) {
+                if (acceptItem(*it)) return it->displayPath;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool MaybeExtendExplorerOrder(int direction, bool forceEdgeExtend = false) {
         RetireStaleExplorerOrderPending();
         const auto& window = folderBrowse_.OrderWindow();
         if (!window.usable() || explorerOrderPending_) return false;
@@ -955,7 +995,7 @@
         const auto distance = forward ? window.windowEndIndex - found->explorerIndex - 1u
             : found->explorerIndex - window.windowStartIndex;
         const bool hasMore = forward ? window.windowEndIndex < window.totalItemCount : window.windowStartIndex > 0;
-        if (!hasMore || distance > 96u) return false;
+        if (!hasMore || (!forceEdgeExtend && distance > 96u)) return false;
         auto work = folderBrowse_.OrderContext();
         if (work.generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(work.ticket)) {
@@ -1129,9 +1169,49 @@
                 fasticc::AppendDiagnosticLogVerbose(
                     L"ORDER_FALLBACK_LOCAL", L"reason=order-path-not-indexed");
             } else if (explorerTarget && explorerTarget->empty()) {
-                folderBrowse_.OrderWindow() = {};
-                fasticc::AppendDiagnosticLogVerbose(
-                    L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
+                if (const auto wrapped = ExplorerWrappedBoundaryPath(files_[target], replayDirection)) {
+                    if (const auto index = NavigationIndexForPath(*wrapped)) {
+                        const auto currentOther = groupNavigationActive
+                            ? folderBrowse_.OtherMember(target) : std::nullopt;
+                        const bool sameGroupTarget = currentOther && *currentOther == *index;
+                        if (*index == target || sameGroupTarget) {
+                            stepsRemaining = 0u;
+                            break;
+                        }
+                        if (!groupNavigationActive || IsRawJpegGroupRepresentative(*index)) {
+                            target = *index;
+                            --stepsRemaining;
+                            continue;
+                        }
+                        if (groupNavigationActive) {
+                            const std::size_t resolvedGroupTarget =
+                                folderBrowse_.PreferredRawJpegMember(*index).value_or(*index);
+                            if (resolvedGroupTarget == target ||
+                                (currentOther && resolvedGroupTarget == *currentOther)) {
+                                stepsRemaining = 0u;
+                                break;
+                            }
+                            target = resolvedGroupTarget;
+                            --stepsRemaining;
+                            continue;
+                        }
+                    }
+                    folderBrowse_.OrderWindow() = {};
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"ORDER_FALLBACK_LOCAL", L"reason=order-path-not-indexed");
+                } else if (folderBrowse_.OrderWindow().usable()) {
+                    const auto& window = folderBrowse_.OrderWindow();
+                    const bool hasMore = replayDirection < 0
+                        ? window.windowStartIndex > 0u
+                        : window.windowEndIndex < window.totalItemCount;
+                    if (hasMore && !explorerOrderPending_) {
+                        MaybeExtendExplorerOrder(replayDirection, true);
+                    }
+                    if (folderBrowse_.OrderWindow().usable()) {
+                        stepsRemaining = 0u;
+                        break;
+                    }
+                }
             }
 
             if (groupNavigationActive) {

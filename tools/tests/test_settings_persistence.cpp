@@ -83,6 +83,8 @@ int main() {
 
     const AppSettings defaultShortcuts;
     CHECK(defaultShortcuts.rawJpegGroupBrowse);
+    CHECK(defaultShortcuts.openPreferredRawJpegMember);
+    CHECK(!defaultShortcuts.rawJpegPreviewNoticeShown);
     CHECK(defaultShortcuts.preferRasterCompanion);
     CHECK(defaultShortcuts.saveOpaqueAsJpeg);
     CHECK(defaultShortcuts.editDefaultSaveFormat == 0);
@@ -185,6 +187,31 @@ int main() {
         rotationRoundTrip.shortcutRotateLeft == 0u);
     CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('J')) == ShortcutAction::SwitchRawJpeg);
     CHECK(!ShortcutActionAllowed(ShortcutAction::SwitchRawJpeg, ShortcutContext::Compare));
+    CHECK(defaultShortcuts.shortcutQuickResize == MakeShortcutBinding('S'));
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('S')) == ShortcutAction::QuickResize);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('S', kShortcutModifierCtrl)) == ShortcutAction::Save);
+    CHECK(!ShortcutActionAllowed(ShortcutAction::QuickResize, ShortcutContext::Compare));
+    AppSettings resizeShortcut = defaultShortcuts;
+    resizeShortcut.shortcutQuickResize = MakeShortcutBinding('U', kShortcutModifierCtrl | kShortcutModifierShift);
+    CHECK(ValidateShortcutSet(resizeShortcut).valid);
+    CHECK(DecodeSettingsIni(EncodeSettingsIni(resizeShortcut)).shortcutQuickResize == resizeShortcut.shortcutQuickResize);
+    resizeShortcut.shortcutQuickResize = defaultShortcuts.shortcutQuickCrop;
+    CHECK(!ValidateShortcutSet(resizeShortcut).valid);
+    CHECK(defaultShortcuts.shortcutLockZoom == MakeShortcutBinding('L'));
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, MakeShortcutBinding('L'), ShortcutContext::Normal) ==
+        ShortcutAction::LockZoom);
+    CHECK(ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Normal));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Compare));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Edit));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Pdf));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Thumbnail));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::LockZoom, ShortcutContext::Model3D));
+
+    bool lockUpgradeFallback = false;
+    const auto lockUpgradeConflict = DecodeSettingsIni(ParseSettingsIni(
+        L"[Shortcuts]\nOpen=76\n"), &lockUpgradeFallback);
+    CHECK(!lockUpgradeFallback && lockUpgradeConflict.shortcutOpen == MakeShortcutBinding('L') &&
+        lockUpgradeConflict.shortcutLockZoom == 0u);
 
     // Disjoint-scope shortcuts (Normal Reload='R' vs Model3D ModelRollHold='R') coexist cleanly.
     CHECK(defaultShortcuts.shortcutReload == MakeShortcutBinding('R') &&
@@ -213,6 +240,7 @@ int main() {
     customNewShortcuts.shortcutDifferencePreview = MakeShortcutBinding('X');
     customNewShortcuts.shortcutModelRollHold = MakeShortcutBinding('T');
     customNewShortcuts.shortcutModelResetRoll = MakeShortcutBinding('T', kShortcutModifierAlt);
+    customNewShortcuts.shortcutLockZoom = MakeShortcutBinding('L', kShortcutModifierCtrl);
     CHECK(ValidateShortcutSet(customNewShortcuts).valid);
     const AppSettings decodedNewShortcuts = DecodeSettingsIni(EncodeSettingsIni(customNewShortcuts));
     CHECK(decodedNewShortcuts.shortcutBlackWhitePreview == customNewShortcuts.shortcutBlackWhitePreview &&
@@ -220,7 +248,8 @@ int main() {
         decodedNewShortcuts.shortcutModeHelp == customNewShortcuts.shortcutModeHelp &&
         decodedNewShortcuts.shortcutDifferencePreview == customNewShortcuts.shortcutDifferencePreview &&
         decodedNewShortcuts.shortcutModelRollHold == customNewShortcuts.shortcutModelRollHold &&
-        decodedNewShortcuts.shortcutModelResetRoll == customNewShortcuts.shortcutModelResetRoll);
+        decodedNewShortcuts.shortcutModelResetRoll == customNewShortcuts.shortcutModelResetRoll &&
+        decodedNewShortcuts.shortcutLockZoom == customNewShortcuts.shortcutLockZoom);
 
     AppSettings duplicateShortcuts = defaultShortcuts;
     duplicateShortcuts.shortcutSave = duplicateShortcuts.shortcutOpen;
@@ -419,6 +448,19 @@ int main() {
     CHECK(controlledDefaultStore.options().settingsPath == (controlledRoot / L"settings.ini").wstring());
     CHECK(controlledDefaultStore.options().windowStatePath == (controlledRoot / L"window_state.bin").wstring());
     CHECK(!controlledDefaultStore.options().migrateLegacySettings);
+    auto noticeOptions = options;
+    noticeOptions.settingsPath = (root / L"raw_jpeg_notice.ini").wstring();
+    SettingsPersistenceStore firstNoticeStore(noticeOptions);
+    SettingsPersistenceStore secondNoticeStore(noticeOptions);
+    auto firstNoticeSettings = firstNoticeStore.Load();
+    auto staleNoticeSettings = secondNoticeStore.Load();
+    CHECK(firstNoticeStore.ClaimRawJpegPreviewNotice(firstNoticeSettings));
+    CHECK(!secondNoticeStore.ClaimRawJpegPreviewNotice(staleNoticeSettings));
+    CHECK(staleNoticeSettings.rawJpegPreviewNoticeShown);
+    firstNoticeSettings.openPreferredRawJpegMember = false;
+    CHECK(firstNoticeStore.Save(firstNoticeSettings));
+    CHECK(!secondNoticeStore.Load().openPreferredRawJpegMember);
+    CHECK(secondNoticeStore.Load().rawJpegPreviewNoticeShown);
     CHECK(controlledDefaultStore.options().mutexName.find(L"Controlled.") != std::wstring::npos);
     AppSettings controlledSettings;
     controlledSettings.lastSequenceFps = 55;

@@ -17,7 +17,7 @@ assert '#include "file_identity.h"' in MAIN
 assert MAIN.index('using fasticc::FileIdentityRecord;') < MAIN.index('struct AsyncLoadResult {')
 
 # Cache budget / cleanup invariants.
-assert 'totalBudget / 25u' in MAIN
+assert 'totalBudget / 8u' in MAIN
 assert 'MaximumGpuCacheBytes()' in MAIN
 assert 'constexpr std::size_t kMaximumTemporaryGroupThumbnailWriters = 2u;' in TEMP_RUNTIME
 assert 'void ClearFallbackImages() { fallbackImages_.clear(); }' in TEMP_RUNTIME

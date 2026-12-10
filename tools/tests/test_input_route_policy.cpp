@@ -186,7 +186,7 @@ void TestResolveEscapeAction() {
     ctx.editCropHasPendingSelection = true;
     ctx.editQuickCropActive = true;
     ctx.editHasActiveTool = true;
-    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditCropSelection);
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditQuickCrop);
     ctx.editQuickCropActive = false;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditCropSelection);
     ctx.editCropHasPendingSelection = false;

@@ -55,11 +55,13 @@ for token in ('L"曝光 0.0"', 'L"对比 0"', 'L"高光 0"', 'L"阴影 0"', 'L"�
 # hard-coded top/width equations.
 assert 'BuildEditorShellLayout' in VIEWER_APP_IMPL
 assert 'CurrentEditorShellLayout().rail' in VIEWER_APP_IMPL
-assert 'FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport)' in VIEWER_APP_IMPL
+assert 'EditorInspectorSurfaceVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport)' in VIEWER_APP_IMPL
 assert 'const WorkspaceSurface surface = ActiveWorkspaceSurface();' in MAIN
 assert 'surface == WorkspaceSurface::AdvancedPreview' in MAIN
-assert ('spec.mode = FullEditorVisible() ? fasticc::ToolbarLayoutMode::Edit : '
+assert ('spec.mode = EditorInspectorSurfaceVisible() ? fasticc::ToolbarLayoutMode::Edit : '
         'fasticc::ToolbarLayoutMode::QuickOverlay;' in MAIN)
+assert 'return FullEditorVisible() || QuickResizeInspectorVisible();' in VIEWER_APP_IMPL
+assert 'return QueueQuickEditSaveAndExit(QuickEditAction::Resize);' in MAIN
 assert 'surface == WorkspaceSurface::Edit ||' not in body('bool ToolbarCursorAutoHideEligible() const noexcept', 'bool ToolbarInteractionOwnsFocusOrCapture() const')
 
 # Ready native editors own the footer. Keep the host exit only during PSD prepare
@@ -145,14 +147,63 @@ assert 'MapRenderedPointToOriginal' in mouse
 assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceRuntime_.Active())' in mouse
 assert 'BeginEditorAnnotationMove' in mouse
 annotation_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
-for token in ('AnnotationObject', 'MapRenderedPointToOriginal',
+for token in ('AnnotationObject', 'EditorAnnotationProjection(&source)',
+              'if (!map.valid) return;', 'map.Unproject(p.u,p.v)',
+              'if (!q) return;', 'object.points.push_back({static_cast<float>(q->x),static_cast<float>(q->y)});',
               'editWorkspaceRuntime_.Session().State().annotation.Add',
               'editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");',
               'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();',
               'RefreshEditSessionPreview();'):
     assert token in annotation_apply, token
+# The new affine mapping must reject invalid/background points before the Session write.
+assert annotation_apply.index('if (!map.valid) return;') < annotation_apply.index('map.Unproject(p.u,p.v)')
+assert annotation_apply.index('map.Unproject(p.u,p.v)') < annotation_apply.index('if (!q) return;') < annotation_apply.index('editWorkspaceRuntime_.Session().State().annotation.Add')
+assert 'MapRenderedPointToOriginal' not in annotation_apply
 assert 'AppendRecipeOperation' not in annotation_apply
-assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
+assert 'SetControlTextIfChanged(editorAnnotationMoveButton_,' in VIEWER_APP_IMPL
+for label in ('移动对象', '手绘', '矩形', '套索', '橡皮擦'):
+    assert f'L"{label}")' in VIEWER_APP_IMPL
+assert 'HasErasableEditorAnnotations()' in MAIN
+assert 'CommitEditorAnnotationEraseHits(hits, version)' in MAIN
+assert 'auto hits = std::move(editorAnnotationEraserPendingIds_);' in MAIN
+assert 'UpdateAnnotationToolTooltip(redactBrushButton_' in VIEWER_APP_IMPL
+assert 'UpdateAnnotationToolTooltip(redactFillButton_' in VIEWER_APP_IMPL
+assert 'void UpdateAnnotationToolButtonCaptions()' in VIEWER_APP_IMPL
+assert 'UpdateAnnotationToolButtonCaptions();' in VIEWER_APP_IMPL
+annotation_marker = VIEWER_APP_IMPL.index('// PR01_MOVED: SetRedactTool')
+annotation_caption_helper = VIEWER_APP_IMPL.index('void UpdateAnnotationToolButtonCaptions()')
+annotation_set_tool = VIEWER_APP_IMPL.index('void SetRedactTool(')
+assert annotation_caption_helper < annotation_marker < annotation_set_tool
+annotation_caption_body = VIEWER_APP_IMPL[annotation_caption_helper:annotation_marker]
+assert '✓' not in annotation_caption_body
+for control in ('redactRectButton_', 'redactLassoButton_', 'redactBrushButton_', 'redactEraserButton_', 'editorAnnotationMoveButton_'):
+    assert f'SetControlTextIfChanged({control},' in annotation_caption_body
+assert 'const bool drawing = !editorAnnotationMoveMode_ && !editorAnnotationEraserMode_;' in MAIN
+annotation_control_lookup = VIEWER_APP_IMPL[VIEWER_APP_IMPL.index('HWND EditorControlForInspectorAction('):]
+for tool in ('Rect', 'Lasso', 'Brush', 'Eraser', 'Move'):
+    start = annotation_control_lookup.index(f'case EditorInspectorActionId::Annotation{tool}:')
+    end = annotation_control_lookup.index('case EditorInspectorActionId::', start + 5)
+    assert 'SetControlTextIfChanged' not in annotation_control_lookup[start:end]
+annotation_tooltip_update = (ROOT / 'src/viewer_app_edit.inc').read_text(encoding='utf-8-sig')
+annotation_tooltip_update = annotation_tooltip_update[
+    annotation_tooltip_update.index('void UpdateAnnotationToolTooltip('):
+    annotation_tooltip_update.index('HWND EditorControlForInspectorAction(')]
+assert 'TTM_GETTOOLINFOW' in annotation_tooltip_update
+assert 'TTM_GETTEXTW, std::size(currentText)' in annotation_tooltip_update
+assert 'std::wcscmp(currentText, text)' in annotation_tooltip_update
+assert 'std::wcscmp(tool.lpszText, text)' not in annotation_tooltip_update
+assert 'TTM_UPDATETIPTEXTW' in annotation_tooltip_update
+assert 'AddToolbarTooltip(control, text);' in annotation_tooltip_update
+assert 'TTM_ADDTOOLW' not in annotation_tooltip_update
+annotation_set_tool_body = VIEWER_APP_IMPL[
+    annotation_set_tool:VIEWER_APP_IMPL.index('// PR01_MOVED: EnsureRedactBrushPreviewPoint', annotation_set_tool)]
+assert 'const bool leavingMoveMode = editorAnnotationMoveMode_;' in annotation_set_tool_body
+assert 'CancelEditorAnnotationMove();' in annotation_set_tool_body
+assert 'editorAnnotationMoveMode_ = false;' in annotation_set_tool_body
+assert 'editorAnnotationSelectedId_ = 0u;' in annotation_set_tool_body
+assert 'if (redactTool_ == tool && !leavingMoveMode && !leavingEraserMode)' in annotation_set_tool_body
+assert annotation_set_tool_body.index('CancelEditorAnnotationMove();') < annotation_set_tool_body.index('redactTool_ = tool;')
+assert annotation_set_tool_body.index('if (redactGestureActive_) ClearRedactGesture(false);') < annotation_set_tool_body.index('redactTool_ = tool;')
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # Redact and Chroma have one Session writer.  An entry failure must stop the
@@ -254,10 +305,11 @@ legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
 assert 'CancelCropMode(true);' in legacy_crop
 assert 'ConfirmEditorCrop();' not in legacy_crop
 editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')
-assert 'next.scale = 1.0;' in editor_crop
+crop_proposal = body('fasticc::CropTransformState EditorCropOverlayProposal()', 'fasticc::RecipeDimensions CropSelectionLogicalDimensions()')
+assert 'next.scale = 1.0;' in crop_proposal and 'EditorCropOverlayProposal()' in editor_crop
 assert 'ReadCropScaleFactor' not in editor_crop
 assert 'ConfirmLargeCropScalePrompt' not in editor_crop
-assert 'ResolveEditRecipeDimensions' in editor_crop
+assert 'ProjectCanvasCropDraft' in editor_crop and 'EditorTransformGroupSourceDimensions()' in editor_crop
 
 # Immediate Ctrl+I is a semantic toggle owned by the active DocumentSession. It
 # must retain the source guard and dirty/history behavior without reintroducing
@@ -300,3 +352,13 @@ assert (ROOT / 'src/edit_session.h').is_file()
 assert 'TestEditSessionStateEngine();' in CORE
 
 print('PASS: non-destructive EditSession workspace contract')
+
+# Crop Inspector orientation must remain temporary until the shared commit.
+flip_draft = body('bool SetEditorCropDraftFlips(', 'void ToggleEditorCropFlip(')
+assert 'BeginCanvasTransformDraft()' in flip_draft
+assert 'editorCanvasTransformDraft_->crop.flipHorizontal' in flip_draft
+assert 'CancelRestoreRequest()' in flip_draft
+assert 'Checkpoint(' not in flip_draft and '.State().crop' not in flip_draft
+assert 'CommitCanvasTransformDraft(*draft' in editor_crop
+assert 'EditorCropOrientation()' in crop_proposal and 'EditorCropOverlayProposal()' in editor_crop
+assert 'ResetEditorCropDraft();' in VIEWER_APP_IMPL

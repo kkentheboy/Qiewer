@@ -121,8 +121,10 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     }
     if (ctx.aiElementOrPsdQuickActive) return EscapeActionTarget::QuickEditWorkspace;
     if (ctx.editWorkspaceActive) {
-        if (ctx.editCropHasPendingSelection) return EscapeActionTarget::EditCropSelection;
+        // One-shot crop owns an exit transaction, not a two-step selection clear.
+        // Full Editor retains its selection-first Escape behavior.
         if (ctx.editQuickCropActive) return EscapeActionTarget::EditQuickCrop;
+        if (ctx.editCropHasPendingSelection) return EscapeActionTarget::EditCropSelection;
         if (ctx.editHasActiveTool) return EscapeActionTarget::EditTool;
         return EscapeActionTarget::EditWorkspace;
     }

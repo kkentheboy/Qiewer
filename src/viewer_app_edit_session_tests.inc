@@ -2594,12 +2594,12 @@
             L"Quick crop without a selection starts at the original image ratio");
         setFreeCrop(1.4f);
         ToggleCropAspectLock();
-        HandleKey(VK_ESCAPE);
+        HandleCropEscape();
         check(editWorkspaceRuntime_.Active() &&
             editorPresentation_ == EditorPresentation::QuickOverlay &&
             editActiveTool_ == fasticc::EditTool::CropTransform &&
             !cropHasSelection_,
-            L"Quick crop Esc clears the active crop selection before exiting");
+            L"Crop overlay local cancellation clears selection without changing its ratio");
         cropMouse(WM_LBUTTONDOWN, 0.08f, 0.12f);
         cropMouse(WM_MOUSEMOVE, 0.28f, 0.44f);
         cropMouse(WM_LBUTTONUP, 0.28f, 0.44f);
@@ -2611,15 +2611,12 @@
             L"Quick crop ratio gestures change only the pending overlay without history or commit");
         cropHasSelection_ = false;
         HandleKey(VK_RETURN);
-        check(editWorkspaceRuntime_.Active() &&
-            editorPresentation_ == EditorPresentation::QuickOverlay &&
-            editActiveTool_ == fasticc::EditTool::CropTransform &&
-            editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
-            HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
-            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
-            L"Enter without a crop selection leaves Quick C untouched");
-        CancelEditorCrop();
-        check(!QuickCropModeHintVisible(), L"cancelling quick crop retires the top mode hint");
+        check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy(),
+            L"Quick C unchanged confirmation exits without a save");
+        EnterQuickCrop();
+        check(QuickCropModeHintVisible(), L"Quick C can be reentered after unchanged confirmation");
+        HandleKey(VK_ESCAPE);
+        check(!QuickCropModeHintVisible(), L"Quick C Escape exits and retires the top mode hint");
         check(!editWorkspaceRuntime_.Active() &&
             editorPresentation_ == EditorPresentation::Browse &&
             !editWorkspaceRuntime_.Session().Active() &&
@@ -2627,6 +2624,44 @@
             editorExitButton_ == fullExitBeforeQuick &&
             customCropConfirmButton_ == quickCropBeforeQuick,
             L"clean Quick C cancel returns to browse without creating Full HWNDs");
+
+        // S owns the same Session but exposes only its resize Inspector.
+        SetFocus(hwnd_);
+        ExecuteShortcutAction(fasticc::ShortcutAction::QuickResize, 'S');
+        check(QuickResizeInspectorVisible() && editorTransformSubMode_ == fasticc::CropTransformSubMode::FixedSize &&
+            editorToolAutoButton_ == fullToolBeforeQuick && !IsWindowVisible(transformTabCropButton_) &&
+            !IsWindowVisible(transformTabFixedSizeButton_) && !IsWindowVisible(transformTabExpandButton_),
+            L"Quick S opens only resize without allocating the Full tool rail or displaying mode tabs");
+        check(!editWorkspaceRuntime_.Session().HasUnsavedChanges() && !HasEditorTransientAction(),
+            L"Quick S starts with an unchanged clean baseline");
+        HandleKey(VK_RETURN);
+        check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.SaveBusy(),
+            L"Quick S unchanged confirmation returns to browse without queueing a save");
+        EnterQuickResize();
+        check(QuickResizeInspectorVisible(), L"Quick S can be reentered after unchanged confirmation");
+        if (QuickResizeInspectorVisible()) {
+            const auto historyBefore = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+            const auto revisionBefore = editWorkspaceRuntime_.Session().Revision();
+            const auto widthBefore = editorTransformResizeWidthPx_;
+            const auto heightBefore = editorTransformResizeHeightPx_;
+            check(SetValidatedTransformResize(widthBefore > 2u ? widthBefore - 1u : widthBefore + 1u,
+                    heightBefore, EffectiveEditDpi()), L"Quick S accepts a valid target size");
+            PreviewEditorCanvasTransform();
+            check(editorCanvasTransformDraft_.has_value() &&
+                editWorkspaceRuntime_.Session().CurrentHistoryIndex() == historyBefore &&
+                editWorkspaceRuntime_.Session().Revision() == revisionBefore,
+                L"Quick S preview is isolated from the confirmed Session");
+            editWorkspaceRuntime_.MarkSaveQueued();
+            HandleKey(VK_RETURN);
+            HandleKey(VK_ESCAPE);
+            check(QuickResizeInspectorVisible() && editWorkspaceRuntime_.SaveBusy() &&
+                editWorkspaceRuntime_.Session().Revision() == revisionBefore,
+                L"Quick S SaveBusy blocks duplicate confirmation and cancellation");
+            editWorkspaceRuntime_.MarkSaveFailed();
+            HandleKey(VK_ESCAPE);
+            check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().Active(),
+                L"Quick S Escape discards only its uncommitted draft and exits");
+        }
 
         // An explicit Full entry promotes the same live Session.  SaveBusy is
         // an owner-level barrier: it must reject promotion without resetting
@@ -2784,9 +2819,9 @@
             GetWindowTextW(widgets.value, displayedValue, static_cast<int>(std::size(displayedValue)));
             check(control && EditorParameterForControl(control) == item.kind &&
                 EditorParameterValue(item.kind) == value &&
-                std::wstring(displayedValue) == std::to_wstring(static_cast<long long>(std::llround(value))) &&
+                std::wstring(displayedValue) == (item.kind == EditorParameterKind::Exposure ? L"0.5" : L"30") &&
                 PersistentEquivalent(expected, CurrentEditSessionState()),
-                L"color control maps exactly to its Session parameter and displays a rounded integer");
+                L"color control maps exactly to its Session parameter and displays the expected precision");
         }
         editWorkspaceRuntime_.Session().State() = mappingBefore;
         editorParameterScrubChanged_ = false;
@@ -2827,11 +2862,10 @@
             cropUpdatingDimensionsInput_ = wasUpdating;
         };
         const auto cropFitsDimensionSource = [&]() {
-            const float width = cropRectImage_.right - cropRectImage_.left;
-            const float height = cropRectImage_.bottom - cropRectImage_.top;
+            const auto dimensions = CropSelectionLogicalDimensions();
             return cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.top >= 0.0f &&
                 cropRectImage_.right <= currentImage_->width && cropRectImage_.bottom <= currentImage_->height &&
-                std::fabs(width - height) < 0.001f;
+                dimensions.width == dimensions.height;
         };
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2844,7 +2878,7 @@
         setDimensionText(cropPixelWidthEdit_, L"800");
         ReadCropWidthInput(false);
         check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
+            CropSelectionLogicalDimensions().width == 500u,
             L"locked crop width fits both dimensions at image bounds");
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2855,7 +2889,7 @@
         setDimensionText(cropPixelHeightEdit_, L"800");
         ReadCropHeightInput(false);
         check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.bottom - cropRectImage_.top) - 500.0f) < 0.001f,
+            CropSelectionLogicalDimensions().height == 500u,
             L"locked crop height fits both dimensions at image bounds");
 
         currentImage_ = std::make_shared<DecodedImage>();
@@ -2869,17 +2903,18 @@
             L"crop lock captures the current selection ratio");
         setDimensionText(cropPixelWidthEdit_, L"700");
         ReadCropWidthInput(false);
-        check(std::fabs(((cropRectImage_.right - cropRectImage_.left) /
-                (cropRectImage_.bottom - cropRectImage_.top)) - 1.5f) < 0.0001f,
-            L"locked current crop ratio survives dimension input");
+        check(CropSelectionLogicalDimensions().width == 700u &&
+            CropSelectionLogicalDimensions().height == 467u,
+            L"locked current crop ratio survives dimension input to the nearest logical pixel");
 
         cropAspectSelection_ = CropAspectPreset::Square;
         cropRectImage_ = D2D1::RectF(100.0f, 50.0f, 700.0f, 450.0f);
+        const auto invalidBefore = cropRectImage_;
         setDimensionText(cropPixelWidthEdit_, L"999999999999999999999999999999");
         ReadCropWidthInput(false);
-        check(cropFitsDimensionSource() &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) - 500.0f) < 0.001f,
-            L"oversized crop input remains bounded and ratio-preserving");
+        check(cropRectImage_.left == invalidBefore.left && cropRectImage_.top == invalidBefore.top &&
+            cropRectImage_.right == invalidBefore.right && cropRectImage_.bottom == invalidBefore.bottom,
+            L"oversized crop input is rejected without changing the last selection");
 
         currentImage_ = std::make_shared<DecodedImage>();
         currentImage_->width = 1u;
@@ -2888,11 +2923,24 @@
         cropAspectSelection_ = CropAspectPreset::Square;
         setDimensionText(cropPixelWidthEdit_, L"999999");
         ReadCropWidthInput(false);
-        check(cropHasSelection_ && cropRectImage_.left >= 0.0f && cropRectImage_.right <= 1.0f &&
-            cropRectImage_.top >= 0.0f && cropRectImage_.bottom <= 500.0f &&
-            std::fabs((cropRectImage_.right - cropRectImage_.left) -
-                (cropRectImage_.bottom - cropRectImage_.top)) < 0.001f,
-            L"one-pixel image edge keeps bounds without invalid clamp");
+        check(cropHasSelection_ && cropRectImage_.left == 0.0f && cropRectImage_.right == 1.0f &&
+            cropRectImage_.top == 0.0f && cropRectImage_.bottom == 500.0f,
+            L"one-pixel image edge rejects impossible crop input without invalid clamp");
+
+        currentImage_ = std::make_shared<DecodedImage>();
+        currentImage_->width = 1000u; currentImage_->height = 667u;
+        currentImage_->outputWidth = 6000u; currentImage_->outputHeight = 4000u;
+        cropRectImage_ = D2D1::RectF(0.0f, 0.0f, 1000.0f, 667.0f);
+        cropAspectSelection_ = CropAspectPreset::Free;
+        setDimensionText(cropPixelWidthEdit_, L"3001");
+        ReadCropWidthInput(true);
+        setDimensionText(cropPixelHeightEdit_, L"2003");
+        ReadCropHeightInput(true);
+        const auto proxyCrop = CropSelectionLogicalDimensions();
+        check(proxyCrop.width == 3001u && proxyCrop.height == 2003u &&
+            TransformEditCurrentValue(kEditCropWidth) == 3001.0 &&
+            TransformEditCurrentValue(kEditCropHeight) == 2003.0,
+            L"proxy crop input and scrub values use exact logical output pixels");
 
         currentImage_ = dimensionSourceImage;
         cropRectImage_ = dimensionSourceRect;
@@ -3121,6 +3169,352 @@
         check(HistoryEquivalent(annotationBefore, CurrentEditSessionState()) &&
             editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationBeforeNode && !dirty_,
             L"Full Annotation brush Undo restores the exact pre-gesture state");
+
+        // Annotation object operations must remain in AnnotationState and use
+        // the same DocumentSession checkpoints as the production handlers.
+        const auto annotationInteractionBaseline = CurrentEditSessionState();
+        const auto annotationInteractionBaselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const auto annotationToolBefore = redactTool_;
+        const auto annotationEffectBefore = redactEffect_;
+        const bool annotationMoveModeBefore = editorAnnotationMoveMode_;
+        if (!HasErasableEditorAnnotations()) {
+            SetEditorAnnotationEraser();
+            UpdateToolbarState();
+            check(!editorAnnotationEraserMode_ && redactEraserButton_ && !IsWindowEnabled(redactEraserButton_),
+                L"Annotation eraser is disabled and cannot activate with empty content");
+        }
+        const auto addAnnotationFixture = [this](
+            fasticc::RedactToolKind tool, std::initializer_list<fasticc::RedactPoint> points) {
+            SetRedactTool(tool);
+            redactGesturePoints_.assign(points.begin(), points.end());
+            ApplyCurrentRedactGesture();
+            redactGesturePoints_.clear();
+        };
+        addAnnotationFixture(fasticc::RedactToolKind::Brush, {{0.10f, 0.12f}, {0.20f, 0.22f}});
+        const std::uint64_t annotationBrushId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        addAnnotationFixture(fasticc::RedactToolKind::Rectangle, {{0.72f, 0.72f}, {0.32f, 0.32f}});
+        const std::uint64_t annotationRectangleId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        const auto& reverseRectangle = CurrentEditSessionState().annotation.objects.back();
+        check(reverseRectangle.tool == fasticc::RedactToolKind::Rectangle &&
+            reverseRectangle.points.size() >= 2u &&
+            reverseRectangle.points.front().u > reverseRectangle.points.back().u &&
+            reverseRectangle.points.front().v > reverseRectangle.points.back().v,
+            L"Annotation rectangle preserves reverse-drag geometry");
+        addAnnotationFixture(fasticc::RedactToolKind::Lasso,
+            {{0.35f, 0.35f}, {0.65f, 0.35f}, {0.65f, 0.65f}, {0.35f, 0.65f}});
+        const std::uint64_t annotationLassoId =
+            CurrentEditSessionState().annotation.objects.back().id;
+        check(annotationBrushId != 0u && annotationRectangleId != 0u &&
+            annotationLassoId != 0u && annotationBrushId != annotationRectangleId &&
+            annotationRectangleId != annotationLassoId &&
+            CurrentEditSessionState().annotation.objects.size() ==
+                annotationInteractionBaseline.annotation.objects.size() + 3u &&
+            CurrentEditSessionState().annotation.objects.back().tool == fasticc::RedactToolKind::Lasso &&
+            CurrentEditSessionState().annotation.objects.back().points.size() >= 3u,
+            L"Annotation brush, rectangle, and lasso create independent consecutive objects");
+
+        check(HitTestEditorAnnotation({0.50f, 0.50f}) == annotationLassoId,
+            L"Annotation overlap hit testing selects the newest topmost object");
+        const auto eraserBefore = CurrentEditSessionState();
+        const auto eraserBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        const auto readVersion = editWorkspaceRuntime_.Session().StateVersion();
+        check(EditorAnnotationById(annotationLassoId) != nullptr && HasErasableEditorAnnotations() &&
+            editWorkspaceRuntime_.Session().StateVersion() == readVersion,
+            L"Annotation read-only lookup and availability do not change Session version");
+        SetEditorAnnotationEraser();
+        check(editorAnnotationEraserMode_ && !editorAnnotationMoveMode_ && IsWindowEnabled(redactEraserButton_),
+            L"Annotation eraser activates only with drawable objects");
+        if (redactEraserSizeEdit_) {
+            const auto sizeVersion=editWorkspaceRuntime_.Session().StateVersion();
+            SetWindowTextW(redactEraserSizeEdit_,L"999");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==200, L"Annotation numeric eraser size clamps upper bound");
+            SetWindowTextW(redactEraserSizeEdit_,L"0");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==1, L"Annotation numeric eraser size clamps lower bound");
+            SetWindowTextW(redactEraserSizeEdit_,L"");
+            CommitAnnotationEraserSizeInput();
+            check(editorAnnotationEraserDiameterPx_==1, L"Annotation blank size restores last value");
+            SetRedactBrushDiameterPercent(11);
+            wchar_t sizeText[8]{};
+            GetWindowTextW(redactEraserSizeEdit_,sizeText,static_cast<int>(std::size(sizeText)));
+            check(std::wstring_view(sizeText)==L"12" && editWorkspaceRuntime_.Session().StateVersion()==sizeVersion &&
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId()==eraserBeforeNode,
+                L"Annotation slider synchronizes numeric input without creating Session history");
+        } else check(false,L"Annotation eraser numeric edit exists");
+        const auto emptyPathVersion = editWorkspaceRuntime_.Session().StateVersion();
+        ApplyEditorAnnotationEraseGesture({});
+        check(editWorkspaceRuntime_.Session().StateVersion() == emptyPathVersion &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation empty eraser path is a true no-op");
+        const auto gestureCenter = RedactPointToScreen({0.50f, 0.50f});
+        const int eraserX = static_cast<int>(std::lround(gestureCenter.x));
+        const int eraserY = static_cast<int>(std::lround(gestureCenter.y));
+        BeginRedactGesture(eraserX, eraserY);
+        UpdateRedactGesture(eraserX + std::max(1, Ui(1)), eraserY);
+        check(redactGestureActive_ && !editorAnnotationEraserDragged_ &&
+            redactGesturePoints_.size() == 1u && editorAnnotationEraserPendingIds_.size() == 1u,
+            L"Annotation small pointer jitter remains a topmost-only eraser click");
+        ClearRedactGesture(false);
+        check(editorAnnotationEraserPendingIds_.empty() &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser cancel clears pending objects without history");
+        BeginRedactGesture(eraserX, eraserY);
+        const auto eraseViewport = ImageViewportRect();
+        UpdateRedactGesture(eraseViewport.left - Ui(10), eraserY);
+        EndRedactGesture(eraserX, eraserY);
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser click leaving canvas is cancelled, no clamped edge hit");
+        // A stale commit must not touch Session, even if its IDs still exist.
+        const auto beforeStaleCommit = editWorkspaceRuntime_.Session().StateVersion();
+        CommitEditorAnnotationEraseHits({annotationLassoId}, beforeStaleCommit ^ 1u);
+        check(editWorkspaceRuntime_.Session().StateVersion() == beforeStaleCommit &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode &&
+            HistoryEquivalent(eraserBefore, CurrentEditSessionState()),
+            L"Annotation eraser rejects stale pending IDs without mutation");
+        BeginRedactGesture(eraserX, eraserY);
+        const auto confirmedClickIds = editorAnnotationEraserPendingIds_;
+        EndRedactGesture(eraserX, eraserY);
+        check(confirmedClickIds.size() == 1u && confirmedClickIds.front() == annotationLassoId,
+            L"Annotation eraser click commits the exact highlighted ID");
+        check(!EditorAnnotationById(annotationLassoId) && EditorAnnotationById(annotationRectangleId) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != eraserBeforeNode,
+            L"Annotation click eraser removes only topmost object");
+        UndoEditSessionState();
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()), L"Annotation eraser Undo restores exact state");
+        RedoEditSessionState();
+        check(!EditorAnnotationById(annotationLassoId), L"Annotation eraser Redo removes the same object");
+        UndoEditSessionState();
+        // The actual drag path must commit its preview IDs as one undo operation.
+        SetEditorAnnotationEraser();
+        const auto dragEnd = RedactPointToScreen({0.60f, 0.50f});
+        const int dragX = static_cast<int>(std::lround(dragEnd.x));
+        const int dragY = static_cast<int>(std::lround(dragEnd.y));
+        BeginRedactGesture(eraserX, eraserY);
+        UpdateRedactGesture(dragX, dragY);
+        const auto dragIds = editorAnnotationEraserPendingIds_;
+        check(editorAnnotationEraserDragged_ &&
+            std::find(dragIds.begin(), dragIds.end(), annotationRectangleId) != dragIds.end() &&
+            std::find(dragIds.begin(), dragIds.end(), annotationLassoId) != dragIds.end() &&
+            HistoryEquivalent(eraserBefore, CurrentEditSessionState()),
+            L"Annotation eraser drag highlights overlapping objects before mutating Session");
+        EndRedactGesture(dragX, dragY);
+        check(!dragIds.empty() &&
+            std::all_of(dragIds.begin(), dragIds.end(), [this](auto id) { return EditorAnnotationById(id) == nullptr; }) &&
+            CurrentEditSessionState().annotation.objects.size() + dragIds.size() == eraserBefore.annotation.objects.size(),
+            L"Annotation eraser drag removes exactly the pending IDs");
+        UndoEditSessionState();
+        check(HistoryEquivalent(eraserBefore, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == eraserBeforeNode,
+            L"Annotation eraser drag is restored by a single Undo");
+        SetRedactTool(fasticc::RedactToolKind::Lasso);
+
+        // Re-selecting the active drawing tool while object mode is enabled must
+        // leave move mode and clear stale selection, even though the tool kind
+        // itself does not change.
+        editorAnnotationMoveMode_ = true;
+        editorAnnotationSelectedId_ = annotationLassoId;
+        const auto sameDrawingTool = redactTool_;
+        SetRedactTool(sameDrawingTool);
+        check(!editorAnnotationMoveMode_ && editorAnnotationSelectedId_ == 0u &&
+            redactTool_ == sameDrawingTool,
+            L"Annotation re-selecting the current drawing tool exits move mode and clears selection");
+
+        const auto annotationCaptionChecked = [this](HWND control) {
+            if (!control) return false;
+            const auto spec = BuildToolbarPresentationSpec();
+            const auto id = static_cast<UINT>(GetDlgCtrlID(control));
+            for (const auto& button : spec.buttons) if (button.id == id) return button.checked;
+            return false;
+        };
+        check(annotationCaptionChecked(redactLassoButton_) &&
+            !annotationCaptionChecked(redactRectButton_) &&
+            !annotationCaptionChecked(redactBrushButton_) &&
+            !annotationCaptionChecked(editorAnnotationMoveButton_),
+            L"Annotation draw mode displays only the active drawing tool");
+        editorAnnotationMoveMode_ = true;
+        UpdateAnnotationToolButtonCaptions();
+        // Exercise the inspector lookup too, which previously restored a stale
+        // checkmark on the last drawing tool after the mode switched to Move.
+        EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationLasso);
+        EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationMove);
+        check(annotationCaptionChecked(editorAnnotationMoveButton_) &&
+            !annotationCaptionChecked(redactRectButton_) &&
+            !annotationCaptionChecked(redactBrushButton_) &&
+            !annotationCaptionChecked(redactLassoButton_),
+            L"Annotation object move mode displays no selected drawing tool");
+        if (tooltipWindow_ && redactLassoButton_) {
+            const auto countBefore = SendMessageW(tooltipWindow_, TTM_GETTOOLCOUNT, 0, 0);
+            for (int repeat = 0; repeat < 4; ++repeat) {
+                EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationLasso);
+                EditorControlForInspectorAction(fasticc::EditorInspectorActionId::AnnotationMove);
+            }
+            const auto countAfter = SendMessageW(tooltipWindow_, TTM_GETTOOLCOUNT, 0, 0);
+            wchar_t tooltipText[256]{};
+            TOOLINFOW info{};
+            info.cbSize = sizeof(info);
+            info.hwnd = GetParent(redactLassoButton_);
+            info.uId = reinterpret_cast<UINT_PTR>(redactLassoButton_);
+            const bool registered = SendMessageW(tooltipWindow_, TTM_GETTOOLINFOW, 0,
+                reinterpret_cast<LPARAM>(&info)) != 0;
+            info.lpszText = tooltipText;
+            SendMessageW(tooltipWindow_, TTM_GETTEXTW, std::size(tooltipText), reinterpret_cast<LPARAM>(&info));
+            check(registered && countBefore == countAfter &&
+                std::wstring_view(tooltipText).find(L"套索") != std::wstring_view::npos,
+                L"Annotation tooltip relayout retains a single registered tool and its text");
+        } else {
+            check(false, L"Annotation tooltip controls exist for regression verification");
+        }
+        const D2D1_POINT_2F lassoCenterScreen = RedactPointToScreen({0.50f, 0.50f});
+        const POINT lassoCenter{static_cast<LONG>(std::lround(lassoCenterScreen.x)),
+            static_cast<LONG>(std::lround(lassoCenterScreen.y))};
+        const auto* lassoBeforeMove = EditorAnnotationById(annotationLassoId);
+        const fasticc::RedactPoint lassoPointBeforeMove =
+            lassoBeforeMove && !lassoBeforeMove->points.empty()
+                ? lassoBeforeMove->points.front() : fasticc::RedactPoint{};
+        BeginEditorAnnotationMove(lassoCenter.x, lassoCenter.y);
+        const bool annotationSelected = editorAnnotationSelectedId_ == annotationLassoId &&
+            editorAnnotationMoveActive_;
+        ConfirmEditorAnnotationMove();
+        const auto moveHistoryNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        BeginEditorAnnotationMove(lassoCenter.x, lassoCenter.y);
+        UpdateEditorAnnotationMove(lassoCenter.x + Ui(16), lassoCenter.y + Ui(12));
+        ConfirmEditorAnnotationMove();
+        const auto* lassoAfterMove = EditorAnnotationById(annotationLassoId);
+        const bool annotationMoved = lassoAfterMove && !lassoAfterMove->points.empty() &&
+            (std::fabs(lassoAfterMove->points.front().u - lassoPointBeforeMove.u) > 0.0001f ||
+             std::fabs(lassoAfterMove->points.front().v - lassoPointBeforeMove.v) > 0.0001f);
+        check(annotationSelected && annotationMoved &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != moveHistoryNode,
+            L"Annotation object selection and move checkpoint through DocumentSession");
+        UndoEditSessionState();
+        const auto* lassoAfterMoveUndo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterMoveUndo && !lassoAfterMoveUndo->points.empty() &&
+            std::fabs(lassoAfterMoveUndo->points.front().u - lassoPointBeforeMove.u) < 0.0001f &&
+            std::fabs(lassoAfterMoveUndo->points.front().v - lassoPointBeforeMove.v) < 0.0001f,
+            L"Annotation move Undo restores original object coordinates");
+        RedoEditSessionState();
+        const auto* lassoAfterMoveRedo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterMoveRedo && !lassoAfterMoveRedo->points.empty() &&
+            (std::fabs(lassoAfterMoveRedo->points.front().u - lassoPointBeforeMove.u) > 0.0001f ||
+             std::fabs(lassoAfterMoveRedo->points.front().v - lassoPointBeforeMove.v) > 0.0001f),
+            L"Annotation move Redo reapplies object coordinates");
+
+        // Exercise the production resize targets, cancellation and one-node history.
+        if (const auto* resizeObject = EditorAnnotationById(annotationLassoId)) {
+            const auto resizeBefore = CurrentEditSessionState();
+            const auto resizeBeforeNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+            const auto resizeBoundsBefore = fasticc::annotation_geometry::PointBounds(resizeObject->points);
+            const auto resizeHandles = EditorAnnotationResizeHandles(*resizeObject);
+            const auto resizeRight = std::find_if(resizeHandles.begin(), resizeHandles.end(), [](const auto& h) {
+                return h.direction == fasticc::annotation_geometry::Right;
+            });
+            check(resizeRight != resizeHandles.end(), L"Annotation selected lasso exposes a right resize handle");
+            if (resizeRight != resizeHandles.end()) {
+                const int rx = static_cast<int>(std::lround(resizeRight->x));
+                const int ry = static_cast<int>(std::lround(resizeRight->y));
+                BeginEditorAnnotationMove(rx, ry);
+                check(editorAnnotationResizeHandle_ == fasticc::annotation_geometry::Right &&
+                    editorAnnotationSelectedId_ == annotationLassoId,
+                    L"Annotation resize handle takes precedence over underlying objects");
+                UpdateEditorAnnotationMove(rx - Ui(12), ry);
+                CancelEditorAnnotationMove();
+                check(HistoryEquivalent(resizeBefore, CurrentEditSessionState()) &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == resizeBeforeNode,
+                    L"Annotation cancelled resize restores geometry without adding history");
+                BeginEditorAnnotationMove(rx, ry);
+                UpdateEditorAnnotationMove(rx - Ui(12), ry);
+                ConfirmEditorAnnotationMove();
+                const auto* afterResize = EditorAnnotationById(annotationLassoId);
+                if (afterResize) {
+                    const auto boundsAfterResize = fasticc::annotation_geometry::PointBounds(afterResize->points);
+                    check(boundsAfterResize.Width() < resizeBoundsBefore.Width() &&
+                        std::fabs(boundsAfterResize.left - resizeBoundsBefore.left) < 0.0001f &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != resizeBeforeNode,
+                        L"Annotation resize keeps the opposite edge fixed and checkpoints once");
+                } else check(false, L"Annotation resize preserves the selected object ID");
+                const auto resizeAfter = CurrentEditSessionState();
+                if (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != resizeBeforeNode) {
+                    UndoEditSessionState();
+                    check(HistoryEquivalent(resizeBefore, CurrentEditSessionState()) &&
+                        editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == resizeBeforeNode,
+                        L"Annotation one Undo restores resize baseline");
+                    RedoEditSessionState();
+                    check(HistoryEquivalent(resizeAfter, CurrentEditSessionState()),
+                        L"Annotation Redo restores resized geometry");
+                    UndoEditSessionState();
+                }
+            }
+        } else check(false, L"Annotation resize fixture object exists");
+        const auto effectHistoryNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
+        SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
+        const auto* lassoAfterEffect = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffect && lassoAfterEffect->effect == fasticc::RedactEffectKind::Blur &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != effectHistoryNode,
+            L"Annotation effect change updates the selected object and Session history");
+        UndoEditSessionState();
+        const auto* lassoAfterEffectUndo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffectUndo && lassoAfterEffectUndo->effect != fasticc::RedactEffectKind::Blur,
+            L"Annotation effect Undo restores the previous object effect");
+        RedoEditSessionState();
+        const auto* lassoAfterEffectRedo = EditorAnnotationById(annotationLassoId);
+        check(lassoAfterEffectRedo && lassoAfterEffectRedo->effect == fasticc::RedactEffectKind::Blur,
+            L"Annotation effect Redo reapplies the selected object effect");
+
+        const std::size_t selectedDeleteCount = CurrentEditSessionState().annotation.objects.size();
+        SendMessageW(hwnd_, WM_COMMAND,
+            MAKEWPARAM(kEditorAnnotationDeleteLast, BN_CLICKED),
+            reinterpret_cast<LPARAM>(editorAnnotationDeleteLastButton_));
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == selectedDeleteCount &&
+            editorAnnotationSelectedId_ == 0u,
+            L"Annotation delete removes the selected object and clears selection");
+        UndoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() == selectedDeleteCount,
+            L"Annotation selected-object delete Undo restores the object");
+        RedoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == selectedDeleteCount,
+            L"Annotation selected-object delete Redo removes the object");
+
+        const std::size_t lastDeleteCount = CurrentEditSessionState().annotation.objects.size();
+        const std::uint64_t lastDeleteId = CurrentEditSessionState().annotation.objects.back().id;
+        SendMessageW(hwnd_, WM_COMMAND,
+            MAKEWPARAM(kEditorAnnotationDeleteLast, BN_CLICKED),
+            reinterpret_cast<LPARAM>(editorAnnotationDeleteLastButton_));
+        check(lastDeleteId != 0u &&
+            CurrentEditSessionState().annotation.objects.size() + 1u == lastDeleteCount &&
+            (CurrentEditSessionState().annotation.objects.empty() ||
+             CurrentEditSessionState().annotation.objects.back().id != lastDeleteId),
+            L"Annotation delete without selection removes the latest object");
+        UndoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() == lastDeleteCount,
+            L"Annotation delete-last Undo restores the latest object");
+        RedoEditSessionState();
+        check(CurrentEditSessionState().annotation.objects.size() + 1u == lastDeleteCount,
+            L"Annotation delete-last Redo removes the latest object");
+
+        while (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != annotationInteractionBaselineNode &&
+            editWorkspaceRuntime_.Session().CanUndo()) {
+            UndoEditSessionState();
+        }
+        check(HistoryEquivalent(annotationInteractionBaseline, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == annotationInteractionBaselineNode,
+            L"Annotation interaction tests restore the exact Session baseline");
+        if (!HasErasableEditorAnnotations()) {
+            UpdateToolbarState();
+            check(!editorAnnotationEraserMode_ && !editorAnnotationMoveMode_ && !IsWindowEnabled(redactEraserButton_),
+                L"Annotation last-object history removal exits dependent modes and disables eraser");
+        }
+        editorAnnotationSelectedId_ = 0u;
+        editorAnnotationMoveMode_ = annotationMoveModeBefore;
+        redactTool_ = annotationToolBefore;
+        redactEffect_ = annotationEffectBefore;
+        redactGesturePoints_.clear();
+        UpdateAnnotationToolButtonCaptions();
+        UpdateToolbarState();
+        InvalidateImageViewport();
 
         const bool restorePlanReady = EnsureEditorAutoOptimizePlan();
         check(restorePlanReady && CurrentEditSessionState().autoOptimize.planValid &&
@@ -3660,8 +4054,12 @@
 
         EnterRedactMode();
         SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
+        const int ocrBrushSlider = ActiveRedactBrushSliderValue();
+        // Keep a solid interior after the OCR JPEG's lossy chroma encoding.
+        SetRedactBrushDiameterPercent(kRedactBrushSliderMaximum);
         redactGesturePoints_ = {{0.20f, 0.20f}};
         ApplyCurrentRedactGesture();
+        SetRedactBrushDiameterPercent(ocrBrushSlider);
         const auto confirmedRedactState = CurrentEditSessionState();
         const auto confirmedRedactVersion = editWorkspaceRuntime_.Session().StateVersion();
         const auto confirmedRedactRevision = editWorkspaceRuntime_.Session().Revision();
@@ -3798,55 +4196,37 @@
                     preparedAttributes != INVALID_FILE_ATTRIBUTES
                     ? DecodeImageFile(wicFactory_, preparedRequestPath, L"", encodedOcrImage)
                     : E_FAIL;
-                if (SUCCEEDED(decodedPreparedImage) && encodedOcrImage && ocrAfterRedactImage &&
-                    !confirmedRedactState.annotation.objects.empty()) {
+                if (SUCCEEDED(decodedPreparedImage) && encodedOcrImage &&
+                    ocrBeforeRedactImage && ocrAfterRedactImage &&
+                    ocrBeforeRedactImage->width == ocrAfterRedactImage->width &&
+                    ocrBeforeRedactImage->height == ocrAfterRedactImage->height &&
+                    encodedOcrImage->width == ocrAfterRedactImage->width &&
+                    encodedOcrImage->height == ocrAfterRedactImage->height) {
+                    const auto& beforePixels = imagePixels(ocrBeforeRedactImage);
                     const auto& expectedPixels = imagePixels(ocrAfterRedactImage);
                     const auto& encodedPixels = imagePixels(encodedOcrImage);
-                    const auto& redaction = confirmedRedactState.annotation.objects.back();
-                    if (!redaction.points.empty() && ocrAfterRedactImage->width != 0u &&
-                        ocrAfterRedactImage->height != 0u && encodedOcrImage->width != 0u &&
-                        encodedOcrImage->height != 0u) {
-                        const fasticc::RedactPoint outputPoint = fasticc::MapOriginalPointToRendered(
-                            redaction.points.front().u, redaction.points.front().v,
-                            confirmedRedactState.crop);
-                        const auto sample = [](const std::vector<BYTE>& pixels, UINT width,
-                                UINT height, const fasticc::RedactPoint& point,
-                                BYTE* blue, BYTE* green, BYTE* red) {
-                            const UINT x = static_cast<UINT>(std::clamp<long long>(
-                                std::llround(std::clamp(point.u, 0.0f, 1.0f) *
-                                    static_cast<float>(width - 1u)), 0ll,
-                                static_cast<long long>(width - 1u)));
-                            const UINT y = static_cast<UINT>(std::clamp<long long>(
-                                std::llround(std::clamp(point.v, 0.0f, 1.0f) *
-                                    static_cast<float>(height - 1u)), 0ll,
-                                static_cast<long long>(height - 1u)));
-                            const std::uint64_t offset =
-                                (static_cast<std::uint64_t>(y) * width + x) * 4u;
-                            if (offset + 4u > pixels.size()) return false;
-                            *blue = pixels[static_cast<std::size_t>(offset)];
-                            *green = pixels[static_cast<std::size_t>(offset + 1u)];
-                            *red = pixels[static_cast<std::size_t>(offset + 2u)];
-                            return true;
-                        };
-                        BYTE expectedBlue = 0u, expectedGreen = 0u, expectedRed = 0u;
-                        BYTE encodedBlue = 0u, encodedGreen = 0u, encodedRed = 0u;
-                        const bool expectedSampled = sample(expectedPixels,
-                            ocrAfterRedactImage->width, ocrAfterRedactImage->height,
-                            outputPoint, &expectedBlue, &expectedGreen, &expectedRed);
-                        const bool encodedSampled = sample(encodedPixels,
-                            encodedOcrImage->width, encodedOcrImage->height,
-                            outputPoint, &encodedBlue, &encodedGreen, &encodedRed);
-                        const auto withinJpegTolerance = [](BYTE expected, BYTE encoded) {
-                            const int difference = static_cast<int>(expected) -
-                                static_cast<int>(encoded);
-                            return difference >= -60 && difference <= 60;
-                        };
-                        encodedJpegContainsRedaction = expectedSampled && encodedSampled &&
-                            expectedRed > 220u && expectedGreen < 35u && expectedBlue < 35u &&
-                            withinJpegTolerance(expectedRed, encodedRed) &&
-                            withinJpegTolerance(expectedGreen, encodedGreen) &&
-                            withinJpegTolerance(expectedBlue, encodedBlue) &&
-                            encodedRed > encodedGreen + 80u && encodedRed > encodedBlue + 80u;
+                    const auto pixelDistance = [](const BYTE* a, const BYTE* b) {
+                        return std::max({std::abs(int(a[0]) - int(b[0])),
+                            std::abs(int(a[1]) - int(b[1])), std::abs(int(a[2]) - int(b[2]))});
+                    };
+                    // Locate a pixel changed by the redaction in the full-source render.
+                    // Sampling the old normalized crop centre can miss the actual stroke.
+                    if (beforePixels.size() == expectedPixels.size() &&
+                        encodedPixels.size() == expectedPixels.size()) {
+                        for (std::size_t offset = 0; offset + 4 <= expectedPixels.size(); offset += 4) {
+                            const BYTE* before = beforePixels.data() + offset;
+                            const BYTE* expected = expectedPixels.data() + offset;
+                            const BYTE* encoded = encodedPixels.data() + offset;
+                            if (expected[2] > 220u && expected[1] < 35u && expected[0] < 35u &&
+                                pixelDistance(before, expected) > 100 &&
+                                pixelDistance(encoded, expected) <= 60 &&
+                                pixelDistance(before, encoded) > 60 &&
+                                int(encoded[2]) > int(encoded[1]) + 80 &&
+                                int(encoded[2]) > int(encoded[0]) + 80) {
+                                encodedJpegContainsRedaction = true;
+                                break;
+                            }
+                        }
                     }
                 }
             } else {
@@ -5188,17 +5568,17 @@
         SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == numericInputHistory + 1u && GetFocus() == hwnd_ &&
-            parameterValueText(exposureWidgets) == L"0",
+            parameterValueText(exposureWidgets) == L"0.37",
             L"parameter native numeric input commits exact decimals once on Enter");
-        check(currentHistoryLabel() == L"曝光 0",
-            L"numeric history uses integer presentation while Session retains its exact decimal value");
+        check(currentHistoryLabel() == L"曝光 0.37",
+            L"numeric history records the decimal exposure alongside the exact Session value");
         const auto preciseValueHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SetFocus(exposureWidgets.value);
         SetFocus(hwnd_);
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseValueHistory &&
-            parameterValueText(exposureWidgets) == L"0",
-            L"focusing and blurring an unchanged rounded parameter display cannot quantize Session precision");
+            parameterValueText(exposureWidgets) == L"0.37",
+            L"focusing and blurring an unchanged exposure display cannot quantize Session precision");
         UndoEditSessionState();
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - afterLabel) < 0.0001f,
             L"parameter numeric input shares normal Session Undo");
@@ -5229,8 +5609,8 @@
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == typedHistory + 1u && exposureWidgets.expanded &&
             editorParameterScrubKind_ == EditorParameterKind::None && !editorParameterPreviewTimerArmed_,
             L"parameter trackbar release retains slider and settles one normal preview/history interaction");
-        check(currentHistoryLabel() == L"曝光 2",
-            L"trackbar history records an integer exposure label while Session retains the precise value");
+        check(currentHistoryLabel() == L"曝光 1.75",
+            L"trackbar history records the decimal exposure while Session retains the precise value");
         SetFocus(exposureWidgets.value);
         SetWindowTextW(exposureWidgets.value, L"100");
         SetFocus(hwnd_);
@@ -5244,8 +5624,8 @@
         SetFocus(hwnd_);
         check(EditorParameterValue(EditorParameterKind::Exposure) == 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseHistory &&
-            parameterValueText(exposureWidgets) == L"0",
-            L"integer display survives focus and blur without quantizing the precise Session value or adding history");
+            parameterValueText(exposureWidgets) == L"0.0",
+            L"rounded exposure display survives focus and blur without quantizing the precise Session value or adding history");
         SetFocus(exposureWidgets.value);
         SetWindowTextW(exposureWidgets.value, L"5");
         SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
@@ -5350,12 +5730,16 @@
         SelectEditTool(fasticc::EditTool::CropTransform);
         SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
         SetFocus(hwnd_);
+        const auto expandDragStartVersion = editWorkspaceRuntime_.Session().StateVersion();
+        const auto expandDragStartCrop = CurrentEditSessionState().crop;
         const int expandDragPx = std::max(8, Ui(16));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(10 + expandDragPx, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10 + expandDragPx, 10));
-        check(editorTransformExpandTopPx_ > 0u,
-            L"transform expand top EDIT horizontal drag updates margin and commits once");
+        check(editorTransformExpandTopPx_ > 0u && editorCanvasTransformDraft_ &&
+            fasticc::CropStateEqual(expandDragStartCrop, CurrentEditSessionState().crop) &&
+            editWorkspaceRuntime_.Session().StateVersion() == expandDragStartVersion,
+            L"transform expand top EDIT horizontal drag updates only the draft");
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONUP, 0, MAKELPARAM(10, 10));
         SendMessageW(transformExpandTopEdit_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(10, 10));
@@ -5488,7 +5872,10 @@
             const auto overflowInspector = CurrentEditorInspectorLayout(overflowShell);
             SelectEditTool(fasticc::EditTool::CropTransform);
             LayoutToolbarButtons();
-            const auto nonOverflowShell = CurrentEditorShellLayout();
+            auto nonOverflowShell = CurrentEditorShellLayout();
+            // The shared image parameters can make even Crop scroll on a short desktop.
+            // Use the same width and enough height to exercise the non-scrolling layout.
+            nonOverflowShell.inspectorViewport.bottom += UiF(overflowInspector.contentHeightDip);
             const auto nonOverflowInspector = CurrentEditorInspectorLayout(nonOverflowShell);
             check(overflowInspector.maximumScrollOffsetPx > 0.0f &&
                 nonOverflowInspector.maximumScrollOffsetPx == 0.0f &&
@@ -5529,6 +5916,21 @@
             check(allEditsBorderlessCentered && roundedEdits.size() == 22u,
                 L"quality item3: all 2 crop + 20 parameter edits use borderless rounded centering");
 
+            const auto revealInspectorBounds = [&](const fasticc::ToolbarRectF& bounds,
+                    const fasticc::ToolbarRectF& clip) {
+                if (bounds.top < clip.top) {
+                    ScrollEditorInspector(bounds.top - clip.top - 1.0f);
+                } else if (bounds.bottom > clip.bottom) {
+                    ScrollEditorInspector(bounds.bottom - clip.bottom + 1.0f);
+                }
+            };
+            const auto revealInspectorAction = [&](fasticc::EditorInspectorActionId id) {
+                const auto inspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto action = std::find_if(inspector.actions.begin(), inspector.actions.end(),
+                    [id](const auto& item) { return item.id == id; });
+                if (action != inspector.actions.end()) revealInspectorBounds(action->bounds, inspector.controlClip);
+            };
+            revealInspectorAction(fasticc::EditorInspectorActionId::CropWidth);
             RECT widthWin{}, heightWin{}, lockWin{}, widthClient{};
             GetWindowRect(cropPixelWidthEdit_, &widthWin);
             GetWindowRect(cropPixelHeightEdit_, &heightWin);
@@ -5619,6 +6021,14 @@
                 const float imgH = static_cast<float>(currentImage_->height);
                 const D2D1_RECT_F initialSelection = D2D1::RectF(
                     imgW * 0.10f, imgH * 0.20f, imgW * 0.80f, imgH * 0.70f);
+                const auto cropHistoryIndex = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const auto cropStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+                const auto committedBaseline = CurrentEditSessionState().crop;
+                const auto cropUncommitted = [&] {
+                    return editWorkspaceRuntime_.Session().CurrentHistoryIndex() == cropHistoryIndex &&
+                        editWorkspaceRuntime_.Session().StateVersion() == cropStateVersion &&
+                        fasticc::CropStateEqual(CurrentEditSessionState().crop, committedBaseline);
+                };
                 cropHasSelection_ = true;
                 cropRectImage_ = initialSelection;
                 cropRotationDegrees_ = 12.0f;
@@ -5626,16 +6036,20 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipHorizontal, BN_CLICKED),
                     reinterpret_cast<LPARAM>(editorCropFlipHorizontalButton_));
                 const auto nearF = [](float a, float b) { return std::fabs(a - b) <= 0.05f; };
-                const bool mirroredHImmediate = CurrentEditSessionState().crop.flipHorizontal &&
-                    !CurrentEditSessionState().crop.flipVertical &&
+                const bool mirroredHImmediate = cropUncommitted() && EditorCropOrientation().flipHorizontal &&
+                    !EditorCropOrientation().flipVertical &&
                     nearF(cropRectImage_.left, imgW * 0.20f) &&
                     nearF(cropRectImage_.right, imgW * 0.90f) &&
                     nearF(cropRectImage_.top, imgH * 0.20f) &&
                     nearF(cropRectImage_.bottom, imgH * 0.70f) &&
                     nearF(cropRotationDegrees_, -12.0f);
                 waitRestoreIdleForEditTest(10000u);
+                auto stagedState = CurrentEditSessionState();
+                stagedState.crop = EditorCropOrientation();
+                fasticc::EditSessionRenderOptions cropPreviewOptions{};
+                cropPreviewOptions.applyCropTransform = false;
                 const auto expectedFlipHPreview = editWorkspaceRuntime_.OriginalPreview()
-                    ? fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), editWorkspaceRuntime_.Session().State())
+                    ? fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), stagedState, cropPreviewOptions)
                     : std::shared_ptr<DecodedImage>{};
                 const bool flipHPreviewSynced = mirroredHImmediate && currentImage_ && expectedFlipHPreview &&
                     currentImage_->width == expectedFlipHPreview->width &&
@@ -5649,17 +6063,25 @@
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditorCropFlipVertical, BN_CLICKED),
                     reinterpret_cast<LPARAM>(editorCropFlipVerticalButton_));
                 waitRestoreIdleForEditTest(10000u);
-                check(CurrentEditSessionState().crop.flipHorizontal &&
-                    CurrentEditSessionState().crop.flipVertical &&
+                check(cropUncommitted() && EditorCropOrientation().flipHorizontal &&
+                    EditorCropOrientation().flipVertical &&
                     nearF(cropRectImage_.top, imgH * 0.30f) &&
                     nearF(cropRectImage_.bottom, imgH * 0.80f) &&
                     nearF(cropRotationDegrees_, 12.0f),
                     L"quality item4: vertical flip toggles live and mirrors crop rect & rotation");
 
                 // Double-click CropModule card header to reset crop rect, rotation, and flips.
-                const auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
-                const auto cropModuleCard = std::find_if(cropInspector.cards.begin(), cropInspector.cards.end(),
-                    [](const auto& card) { return card.id == fasticc::EditorCardId::CropModule; });
+                auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto findCropModule = [](const auto& inspector) {
+                    return std::find_if(inspector.cards.begin(), inspector.cards.end(),
+                        [](const auto& card) { return card.id == fasticc::EditorCardId::CropModule; });
+                };
+                const auto initialCropModule = findCropModule(cropInspector);
+                if (initialCropModule != cropInspector.cards.end()) {
+                    revealInspectorBounds(initialCropModule->headerHit, cropInspector.clip);
+                    cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                }
+                const auto cropModuleCard = findCropModule(cropInspector);
                 bool cropModuleHeaderResetOk = false;
                 if (cropModuleCard != cropInspector.cards.end() && cropModuleCard->canReset &&
                     cropModuleCard->headerHit.bottom > cropModuleCard->headerHit.top) {
@@ -5673,14 +6095,14 @@
                         }
                         SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(hx, hy));
                         waitRestoreIdleForEditTest(10000u);
-                        cropModuleHeaderResetOk = !CurrentEditSessionState().crop.flipHorizontal &&
-                            !CurrentEditSessionState().crop.flipVertical &&
+                        cropModuleHeaderResetOk = !EditorCropOrientation().flipHorizontal &&
+                            !EditorCropOrientation().flipVertical &&
                             nearF(cropRectImage_.left, 0.0f) &&
                             nearF(cropRectImage_.top, 0.0f) &&
                             nearF(cropRectImage_.right, imgW) &&
                             nearF(cropRectImage_.bottom, imgH) &&
                             nearF(cropRotationDegrees_, 0.0f) &&
-                            currentHistoryLabel() == L"重置裁剪";
+                            cropUncommitted() && !editorCanvasTransformDraft_;
                     }
                 }
                 check(cropModuleHeaderResetOk,
@@ -5697,7 +6119,9 @@
                 const bool confirmedCrop = ConfirmEditorCrop();
                 waitRestoreIdleForEditTest(10000u);
                 const auto& committedCrop = CurrentEditSessionState().crop;
-                check(confirmedCrop && committedCrop.enabled && committedCrop.flipHorizontal &&
+                check(confirmedCrop && editWorkspaceRuntime_.Session().CurrentHistoryIndex() == cropHistoryIndex + 1u &&
+                    editWorkspaceRuntime_.Session().StateVersion() == cropStateVersion + 1u &&
+                    !editorCanvasTransformDraft_ && committedCrop.enabled && committedCrop.flipHorizontal &&
                     !committedCrop.flipVertical &&
                     std::fabs(committedCrop.left - 0.10) < 0.005 &&
                     std::fabs(committedCrop.top - 0.20) < 0.005 &&
@@ -5706,7 +6130,7 @@
                     std::fabs(committedCrop.rotationDegrees - 12.0) < 0.05,
                     L"quality item4: ConfirmEditorCrop maps flipped selection back to Session space 1:1");
 
-                // Undo ConfirmEditorCrop + flip so Item 5 runs on the clean full image in CropTransform.
+                // Undo the single crop + flip checkpoint so Item 5 runs on the clean image.
                 while (editWorkspaceRuntime_.Session().CanUndo() &&
                        !CurrentEditSessionState().crop.IsIdentity()) {
                     UndoEditSessionState();
@@ -5805,17 +6229,54 @@
                     CropRotationFitsImage(18.0f, fittedRotated),
                     L"quality item5: crop frame stays upright during rotation and fits strictly inside rotated canvas");
 
-                // FixedSize progressive disclosure, instant apply, and canvas cursor stability.
+                // FixedSize progressive disclosure, isolated preview, and explicit confirmation.
                 cropHasSelection_ = false;
                 cropRotationDegrees_ = 0.0f;
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
                 waitRestoreIdleForEditTest(10000u);
+                // Hidden unit selectors must not carry centimetres into pixel-only modes.
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Expand canvas uses pixels after leaving centimetre resize mode");
+                SetTransformSizeUnit(TransformSizeUnit::Millimeters);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Hidden unit command cannot change canvas expansion units");
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::Crop);
+                check(editorTransformUnit_ == TransformSizeUnit::Pixels,
+                    L"Crop uses pixels after leaving centimetre resize mode");
+                SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
+                waitRestoreIdleForEditTest(10000u);
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformApply);
                 const bool initialFixedExactOk = editorTransformResizeLocked_ &&
                     !CurrentTransformResizeNeedsFitChoice() &&
                     transformFitContainButton_ && !IsWindowVisible(transformFitContainButton_) &&
-                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_));
+                    transformApplyButton_ && IsWindowVisible(transformApplyButton_);
                 check(initialFixedExactOk,
-                    L"FixedSize defaults to ratio-locked and hides fit/bg/apply controls when ratio matches");
+                    L"FixedSize defaults to ratio-locked, hides fit/bg and retains confirmation");
+                const auto dpiTestW = editorTransformResizeWidthPx_;
+                const auto dpiTestH = editorTransformResizeHeightPx_;
+                const auto dpiTestOriginal = EffectiveEditDpi();
+                check(SetValidatedTransformResize(301u, 201u, 100u), L"DPI test baseline accepted");
+                SetTransformSizeUnit(TransformSizeUnit::Centimeters);
+                check(SetValidatedTransformDpi(150u, 301u, 201u, 100u) &&
+                    editorTransformResizeWidthPx_ == 452u && editorTransformResizeHeightPx_ == 302u &&
+                    SetValidatedTransformDpi(100u, 301u, 201u, 100u) &&
+                    editorTransformResizeWidthPx_ == 301u && editorTransformResizeHeightPx_ == 201u,
+                    L"Physical-unit DPI scrub uses a stable gesture baseline without accumulated rounding");
+                SetTransformSizeUnit(TransformSizeUnit::Pixels);
+                check(SetValidatedTransformDpi(200u) && editorTransformResizeWidthPx_ == 301u &&
+                    editorTransformResizeHeightPx_ == 201u,
+                    L"Pixel-unit DPI changes metadata without changing pixel dimensions");
+                check(SetValidatedTransformResize(dpiTestW, dpiTestH, dpiTestOriginal), L"Restore original resize controls");
+                UpdateEditorTransformControlTexts();
+                const auto initialTransformCrop = CurrentEditSessionState().crop;
+                const auto initialTransformVersion = editWorkspaceRuntime_.Session().StateVersion();
+                const auto initialTransformHistory = editWorkspaceRuntime_.Session().History().size();
+                const auto initialTransformIndex = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const float fixedViewScale = CurrentScale();
 
                 const HCURSOR arrowCursor = LoadCursorW(nullptr, IDC_ARROW);
                 const auto viewportRect = ActiveImageViewportRect();
@@ -5826,10 +6287,21 @@
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor,
                     L"FixedSize canvas hover never flickers cursor back to IDC_CROSS");
 
+                if (fasticc::CanvasResizeNeedsFitChoice(static_cast<UINT>(cleanW), static_cast<UINT>(cleanH),
+                        static_cast<UINT>(cleanH), static_cast<UINT>(cleanW))) {
+                    SwapTransformOrientation();
+                    check(!editorTransformResizeLocked_ && CurrentTransformResizeNeedsFitChoice(),
+                        L"Nonmatching swapped dimensions automatically release original-aspect lock");
+                    ResetEditorCanvasTransformState();
+                    ToggleTransformResizeLock();
+                    ResetEditorCanvasTransformState();
+                    waitRestoreIdleForEditTest(10000u);
+                }
                 ToggleTransformResizeLock();
                 const UINT mismatchW = 1080u;
                 const UINT mismatchH = (static_cast<UINT>(cleanW) == static_cast<UINT>(cleanH)) ? 720u : 1080u;
                 const std::wstring mismatchDraft = std::to_wstring(mismatchH) + L".";
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformResizeHeight);
                 SetFocus(transformResizeHeightEdit_);
                 SetWindowTextW(transformResizeWidthEdit_, std::to_wstring(mismatchW).c_str());
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeWidth, EN_CHANGE),
@@ -5842,6 +6314,18 @@
                     return std::find_if(mismatchInspector.actions.begin(), mismatchInspector.actions.end(),
                         [actionId](const auto& item) { return item.id == actionId; });
                 };
+                const auto mismatchOutputAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformImageOutput);
+                const auto mismatchProposal = ProjectCurrentEditorCanvasTransform();
+                const auto mismatchSource = EditorTransformGroupSourceDimensions();
+                const auto mismatchOutput = mismatchProposal ? fasticc::ResolveCropOutputDimensions(
+                    mismatchSource.width, mismatchSource.height, *mismatchProposal) : fasticc::RecipeDimensions{};
+                const UINT mismatchDpi = mismatchProposal && mismatchProposal->outputDpi
+                    ? mismatchProposal->outputDpi : (editSourceDpi_ >= 1u && editSourceDpi_ <= 2400u ? editSourceDpi_ : 72u);
+                const std::wstring mismatchExpected = std::to_wstring(mismatchOutput.width) + L" × " +
+                    std::to_wstring(mismatchOutput.height) + L" px · " + std::to_wstring(mismatchDpi) + L" DPI";
+                check(mismatchProposal && mismatchOutputAct != mismatchInspector.actions.end() &&
+                    mismatchOutputAct->readOnlyValue == mismatchExpected && mismatchOutputAct->emphasizeValue,
+                    L"Image parameter output row agrees with validated live resize proposal before debounce");
                 const auto fitContainAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitContain);
                 const auto fitCoverAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformFitCover);
                 const auto bgWhiteAct = findMismatchAction(fasticc::EditorInspectorActionId::TransformExpandBgWhite);
@@ -5861,12 +6345,21 @@
                 waitRestoreIdleForEditTest(10000u);
                 wchar_t focusedDraftBuf[32]{};
                 GetWindowTextW(transformResizeHeightEdit_, focusedDraftBuf, static_cast<int>(std::size(focusedDraftBuf)));
-                check(CurrentEditSessionState().crop.HasResize() &&
-                    CurrentEditSessionState().crop.resizeWidthPx == mismatchW &&
-                    CurrentEditSessionState().crop.resizeHeightPx == mismatchH &&
+                check(editorCanvasTransformDraft_ && editorCanvasTransformDraft_->crop.HasResize() &&
+                    editorCanvasTransformDraft_->crop.resizeWidthPx == mismatchW &&
+                    editorCanvasTransformDraft_->crop.resizeHeightPx == mismatchH &&
+                    fasticc::CropStateEqual(initialTransformCrop, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformHistory &&
                     GetFocus() == transformResizeHeightEdit_ &&
                     std::wstring(focusedDraftBuf) == mismatchDraft,
-                    L"FixedSize instant apply commits via debounce timer without clobbering focused edit text");
+                    L"FixedSize debounce previews an independent draft without clobbering focused edit text or history");
+                const auto mismatchView = DestinationRect();
+                const auto mismatchPixels = ViewportImageSize();
+                check(!fitMode_ && std::fabs(CurrentScale() - fixedViewScale) < 0.0001f &&
+                    std::fabs(mismatchView.right - mismatchView.left - mismatchPixels.cx * fixedViewScale) < 0.1f &&
+                    mismatchPixels.cx == static_cast<float>(mismatchW) && mismatchPixels.cy == static_cast<float>(mismatchH),
+                    L"FixedSize accepted preview uses logical output pixels at the original view scale");
 
                 const UINT exactHalfW = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanW * 0.5f)));
                 const UINT exactHalfH = std::max<UINT>(2u, static_cast<UINT>(std::lround(cleanH * 0.5f)));
@@ -5892,18 +6385,69 @@
                     L"FixedSize hides fit/background controls even while unlocked when manually typed dimensions match source ratio");
                 SendMessageW(hwnd_, WM_TIMER, kEditorTransformInstantApplyTimerId, 0);
                 waitRestoreIdleForEditTest(10000u);
-                check(CurrentEditSessionState().crop.HasResize() &&
+                check(editorCanvasTransformDraft_ &&
+                    editorCanvasTransformDraft_->crop.resizeWidthPx == exactHalfW &&
+                    editorCanvasTransformDraft_->crop.resizeHeightPx == exactHalfH &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformHistory,
+                    L"FixedSize repeated input leaves the same committed history");
+                SetFocus(hwnd_);
+                check(ConfirmEditorCanvasTransform() && !editorCanvasTransformDraft_ &&
+                    CurrentEditSessionState().crop.HasResize() &&
                     CurrentEditSessionState().crop.resizeWidthPx == exactHalfW &&
-                    CurrentEditSessionState().crop.resizeHeightPx == exactHalfH,
-                    L"FixedSize instant apply commits manually typed exact-ratio dimensions");
+                    CurrentEditSessionState().crop.resizeHeightPx == exactHalfH &&
+                    editWorkspaceRuntime_.Session().StateVersion() == initialTransformVersion + 1u &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex() == initialTransformIndex + 1u &&
+                    editWorkspaceRuntime_.Session().History().size() == initialTransformIndex + 2u &&
+                    !editWorkspaceRuntime_.Session().CanRedo(),
+                    L"FixedSize confirmation commits exactly one history node and retires the redo branch");
+                const auto confirmedVersion = editWorkspaceRuntime_.Session().StateVersion();
+                check(ConfirmEditorCanvasTransform() && editWorkspaceRuntime_.Session().StateVersion() == confirmedVersion,
+                    L"FixedSize repeated unchanged confirmation does not create history");
+                waitRestoreIdleForEditTest(10000u);
 
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::ExpandMargins);
                 waitRestoreIdleForEditTest(10000u);
+                // Exercise the production value-input helpers without committing
+                // changes, then restore the original UI projection.
+                const auto validBefore = CurrentEditSessionState().crop;
+                const auto versionBefore = editWorkspaceRuntime_.Session().StateVersion();
+                const auto [expandW, expandH] = EditExpandBaseDimensions();
+                const bool asymmetricSet = SetValidatedTransformExpandMargins({3u, 4u, 5u, 6u});
+                const bool unchangedWidth = SetValidatedTransformExpandEdge(true, expandW + 8u);
+                const auto unchangedMargins = CurrentTransformExpandMargins();
+                const bool changedWidth = SetValidatedTransformExpandEdge(true, expandW + 161u);
+                const auto changedMargins = CurrentTransformExpandMargins();
+                const bool rejectedSize = !SetValidatedTransformExpandEdge(true, 65536u);
+                const bool rejectedPadding = !SetValidatedTransformPadding(0, 0xffffffffu);
+                const auto afterRejected = CurrentTransformExpandMargins();
+                check(expandW > 0u && expandH > 0u && asymmetricSet && unchangedWidth &&
+                    unchangedMargins.left == 3u && unchangedMargins.right == 5u && changedWidth &&
+                    changedMargins.left == 80u && changedMargins.right == 81u &&
+                    changedMargins.top == 4u && changedMargins.bottom == 6u &&
+                    rejectedSize && rejectedPadding && afterRejected.left == changedMargins.left &&
+                    afterRejected.right == changedMargins.right && afterRejected.top == changedMargins.top &&
+                    afterRejected.bottom == changedMargins.bottom &&
+                    fasticc::CropStateEqual(validBefore, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == versionBefore,
+                    L"Expand input preserves unchanged asymmetric margins and rejects oversize proposals before Session writes");
+                SyncTransformDraftFromSession(true);
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformApply);
                 SetCursor(arrowCursor);
                 HandleMouseMove(bgX, bgY, 0);
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor &&
-                    (!transformApplyButton_ || !IsWindowVisible(transformApplyButton_)),
-                    L"ExpandMargins canvas hover preserves IDC_ARROW and hides Apply button");
+                    transformApplyButton_ && IsWindowVisible(transformApplyButton_),
+                    L"ExpandMargins canvas hover preserves IDC_ARROW and retains confirmation");
+                const auto beforeCancelCrop = CurrentEditSessionState().crop;
+                const auto beforeCancelVersion = editWorkspaceRuntime_.Session().StateVersion();
+                check(SetValidatedTransformExpandMargins({7u, 9u, 11u, 13u}), L"Expand draft input accepted");
+                PreviewEditorCanvasTransformLive();
+                check(editorCanvasTransformDraft_.has_value(), L"Expand draft created for live preview");
+                ResetEditorCanvasTransformState();
+                check(!editorCanvasTransformDraft_ &&
+                    fasticc::CropStateEqual(beforeCancelCrop, CurrentEditSessionState().crop) &&
+                    editWorkspaceRuntime_.Session().StateVersion() == beforeCancelVersion,
+                    L"Expand reset discards the draft without changing earlier confirmed edits");
 
                 SetFocus(hwnd_);
                 ResetEditorCanvasTransformState();
@@ -5944,7 +6488,9 @@
                     MeasureSingleLineTextWidth(normalChrome.searchScopeLabel) - UiF(0.5f) &&
                 (normalChrome.sortButton.right - normalChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(normalChrome.sortLabel) - UiF(0.5f) &&
-                normalChrome.customFilterField.left >= normalChrome.popupPanel.left + UiF(88.0f),
+                normalChrome.customFilterResetButton.left >= normalChrome.popupPanel.left + UiF(12.0f) &&
+                normalChrome.customFilterApplyButton.left > normalChrome.customFilterResetButton.right &&
+                normalChrome.customFilterApplyButton.right <= normalChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: normal thumbnail browser & filter popup avoid wrapping and overlap");
 
             const auto compareChrome = BuildCompareThumbnailBrowserChromeLayout(0);
@@ -5953,7 +6499,10 @@
                     MeasureSingleLineTextWidth(compareChrome.searchScopeLabel) - UiF(0.5f) &&
                 (compareChrome.sortButton.right - compareChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(compareChrome.sortLabel) - UiF(0.5f) &&
-                compareChrome.customFilterField.left >= compareChrome.popupPanel.left + UiF(88.0f),
+                !compareChrome.showQuickFilterPills &&
+                compareChrome.customFilterResetButton.left >= compareChrome.popupPanel.left + UiF(12.0f) &&
+                compareChrome.customFilterApplyButton.left > compareChrome.customFilterResetButton.right &&
+                compareChrome.customFilterApplyButton.right <= compareChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: compare thumbnail browser & filter popup avoid wrapping and overlap");
 
             normalThumbnailFilterExpanded_ = savedFilterExpanded;
