@@ -459,6 +459,8 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.quickPngQuality = ClampInt(document, L"Compression", L"QuickPngQuality", 90, 1, 100);
     settings.sequenceAutoLoop = document.GetInt(L"Playback", L"AutoLoop", 1) != 0;
     settings.preferRasterCompanion = document.GetInt(L"General", L"PreferRasterCompanion", 1) != 0;
+    settings.openPreferredRawJpegMember = document.GetInt(L"General", L"OpenPreferredRawJpegMember", 1) != 0;
+    settings.rawJpegPreviewNoticeShown = document.GetInt(L"General", L"RawJpegPreviewNoticeShown", 0) != 0;
     const int defaultsRevision = document.GetInt(L"General", L"DefaultsRevision", 0);
     // Migrate the old opt-in default once. Later explicit opt-outs are retained.
     settings.rawJpegGroupBrowse = defaultsRevision < 540 ||
@@ -622,6 +624,8 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
     document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
     document.Set(L"General", L"RawJpegGroupBrowse", settings.rawJpegGroupBrowse ? L"1" : L"0");
+    document.Set(L"General", L"OpenPreferredRawJpegMember", settings.openPreferredRawJpegMember ? L"1" : L"0");
+    document.Set(L"General", L"RawJpegPreviewNoticeShown", settings.rawJpegPreviewNoticeShown ? L"1" : L"0");
     document.Set(L"General", L"DefaultsRevision", L"550");
     document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & AllAssociationExtensionMask()));
 #undef QIEWER_STORE
@@ -630,6 +634,8 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
 
 AppSettings MergeSettings(const AppSettings& current, const AppSettings* baseline, const AppSettings& disk) {
     AppSettings merged = baseline ? disk : current;
+    QIEWER_MERGE_FIELD(openPreferredRawJpegMember);
+    merged.rawJpegPreviewNoticeShown = current.rawJpegPreviewNoticeShown || disk.rawJpegPreviewNoticeShown;
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(rawJpegGroupBrowse); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(saveOpaqueAsJpeg); QIEWER_MERGE_FIELD(editDefaultSaveFormat); QIEWER_MERGE_FIELD(rotateAutoSave);
@@ -768,6 +774,15 @@ AppSettings SettingsPersistenceStore::Load() {
 }
 
 bool SettingsPersistenceStore::Save(AppSettings& settings, bool ocrSecretExplicitlyEdited) {
+    return SaveImpl(settings, ocrSecretExplicitlyEdited, nullptr);
+}
+
+bool SettingsPersistenceStore::ClaimRawJpegPreviewNotice(AppSettings& settings) {
+    bool claimed = false;
+    return SaveImpl(settings, false, &claimed) && claimed;
+}
+
+bool SettingsPersistenceStore::SaveImpl(AppSettings& settings, bool ocrSecretExplicitlyEdited, bool* noticeClaimed) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastError_ = ERROR_SUCCESS;
     saveCanRetry_ = true;
@@ -782,11 +797,17 @@ bool SettingsPersistenceStore::Save(AppSettings& settings, bool ocrSecretExplici
     const auto release = [&] { ReleaseMutex(namedMutex); CloseHandle(namedMutex); };
     const SettingsIniDocument diskDocument = ReadProfileDocument(options_.settingsPath);
     AppSettings disk = DecodeSettingsIni(diskDocument);
+    if (noticeClaimed && (disk.rawJpegPreviewNoticeShown || settings.rawJpegPreviewNoticeShown)) {
+        settings.rawJpegPreviewNoticeShown = true;
+        release();
+        return true;
+    }
     const std::wstring rawDiskSecret = diskDocument.Get(L"OCR", L"SecretKey");
     bool diskSecretDecodeFailed = false;
     disk.ocrSecretKey = UnprotectSecretFromStorage(
         rawDiskSecret, nullptr, &diskSecretDecodeFailed);
     AppSettings merged = MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
+    if (noticeClaimed) merged.rawJpegPreviewNoticeShown = true;
     if (ocrSecretExplicitlyEdited) merged.ocrSecretKey = settings.ocrSecretKey;
     std::wstring protectedSecret;
     const bool secretUnchanged = baseline_
@@ -963,6 +984,7 @@ bool SettingsPersistenceStore::Save(AppSettings& settings, bool ocrSecretExplici
     bool saved = writeOnce();
     if (!saved && !commitAttempted) { Sleep(10u); saved = writeOnce(); }
     if (saved) {
+        if (noticeClaimed) *noticeClaimed = true;
         settings = merged;
         baseline_ = merged;
         if (!commitDiagnostic) lastError_ = ERROR_SUCCESS;

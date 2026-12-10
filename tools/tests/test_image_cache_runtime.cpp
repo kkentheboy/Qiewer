@@ -552,6 +552,24 @@ int main() {
     request.maximumEdge = 720u;
     request.fitViewportWidth = 1280u;
     request.fitViewportHeight = 720u;
+    {
+        fasticc::ImageCacheRuntime cache;
+        auto speculative = request;
+        speculative.epoch = cache.CurrentPrefetchEpoch();
+        auto visible = speculative;
+        visible.maximumEdge = 384u;
+        visible.fitViewportWidth = visible.fitViewportHeight = 0u;
+        visible.parallelThumbnail = true;
+        assert(cache.QueuePrefetchCandidate(speculative, false, 0u, 8u));
+        assert(cache.QueuePrefetchCandidate(visible, false, 1u, 8u));
+        assert(!cache.QueuePrefetchCandidate(speculative, false, 2u, 8u));
+        assert(cache.PendingPrefetchCount() == 1u);
+        assert(cache.PendingThumbnailPrefetchCount() == 1u);
+        fasticc::PrefetchRequest next;
+        assert(cache.WaitTakePrefetch(next, [](const auto&) { return false; },
+            [](const auto&) { return true; }));
+        assert(next.parallelThumbnail && next.maximumEdge == 384u);
+    }
     assert(runtime.QueuePrefetchCandidate(
         request, false, 0u, 8u));
     assert(runtime.PendingPrefetchCount() == 1u);

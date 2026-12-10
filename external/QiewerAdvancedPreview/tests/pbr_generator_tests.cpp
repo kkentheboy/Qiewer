@@ -425,11 +425,15 @@ int main() {
         const auto gold = ModelMaterialParameters(ModelMaterialPreset::Gold);
         const auto silver = ModelMaterialParameters(ModelMaterialPreset::Silver);
         const auto skin = ModelMaterialParameters(ModelMaterialPreset::Skin);
+        const auto clay = ModelMaterialParameters(ModelMaterialPreset::Clay);
         assert(gray.red == 0.52f && gray.green == 0.54f && gray.blue == 0.57f && gray.roughness == 0.78f);
         assert(white.red == 0.82f && white.green == 0.82f && white.blue == 0.82f &&
                white.roughness == 0.68f && white.red > gray.red);
         assert(gold.metallic == 1.0f && silver.metallic == 1.0f && gold.roughness != silver.roughness);
         assert(skin.subsurface > 0.0f);
+        assert(clay.red > 4.0f * clay.green && clay.green > clay.blue);
+        assert(clay.metallic == 0.0f && clay.subsurface == 0.0f);
+        assert(clay.roughness > 0.3f && clay.roughness < 0.5f);
 
         ModelData model;
         model.materials.push_back({}); // loader placeholder

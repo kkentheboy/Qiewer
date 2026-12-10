@@ -2090,9 +2090,9 @@ def main() -> int:
         if token not in drop_4525 + extract_function(main_cpp, "bool CanReplaceCurrentSource("):
             failures.append(f"4.5.25 drag/drop workspace guard missing: {token}")
     for retired_command in ("kContextRefreshFolder", "kContextLastSessionImage",
-                            "kContextToggleViewLock", "kContextSortMenu",
+                            "kContextSortMenu",
                             "RefreshCurrentFolder(", "OpenLastSessionImage(",
-                            "NormalViewLock", "normalViewLock", "SetBrowseSortMode(",
+                            "SetBrowseSortMode(",
                             "ShowSortModeMenu(", "settings_.browseSortMode"):
         if retired_command in main_cpp:
             failures.append(f"retired viewer context-menu code remains: {retired_command}")

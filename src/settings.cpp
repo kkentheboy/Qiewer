@@ -97,6 +97,7 @@ constexpr UINT kIdShowModeHelpButton = 2087;
 constexpr UINT kIdRawJpegGroupBrowse = 2088;
 constexpr UINT kIdSaveOpaqueAsJpeg = 2089;
 constexpr UINT kIdEditDefaultSaveFormat = 2090;
+constexpr UINT kIdOpenPreferredRawJpegMember = 2091;
 constexpr UINT kIdShortcutBase = 2300;
 constexpr UINT kIdShortcutReset = 2400;
 constexpr UINT kIdShortcutStatus = 2401;
@@ -150,6 +151,7 @@ constexpr UINT kHelpNavCount = 8;
 constexpr UINT kIdAssociationGroupBase = 2100;
 constexpr UINT kSettingsEditorsDetected = WM_APP + 0x71;
 constexpr UINT kSettingsThumbnailCheckCompleted = WM_APP + 0x72;
+constexpr UINT kSettingsFocusRawJpegOpen = WM_APP + 0x73;
 constexpr DWORD kThumbnailSelfCheckTimeoutMs = 5000u;
 std::atomic<std::uint64_t> gSettingsWindowToken{1u};
 
@@ -174,6 +176,7 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     const std::wstring actual = FormatHelpKey(settings.shortcutActual);
     const std::wstring zoomIn = FormatHelpKey(settings.shortcutZoomIn);
     const std::wstring zoomOut = FormatHelpKey(settings.shortcutZoomOut);
+    const std::wstring lockZoom = FormatHelpKey(settings.shortcutLockZoom);
     const std::wstring fullscreen = FormatHelpKey(settings.shortcutFullscreen);
     const std::wstring invert = FormatHelpKey(settings.shortcutInvert);
     const std::wstring bw = FormatHelpKey(settings.shortcutBlackWhitePreview);
@@ -207,7 +210,8 @@ std::wstring BuildSettingsHelpText(const AppSettings& settings) {
     text += L"浏览\r\n";
     text += L"• 当前切换与视图：" + prev + L" / " + next + L" 上一张/下一张、" + first + L" / " + last +
         L" 首张/末张、" + rotL + L" / " + rotR + L" 向左/向右旋转、" + fit + L" 适应窗口、" + actual +
-        L" 实际大小、" + zoomIn + L" / " + zoomOut + L" 放大/缩小、" + fullscreen + L" 全屏。\r\n";
+        L" 实际大小、" + zoomIn + L" / " + zoomOut + L" 放大/缩小、" + lockZoom + L" 锁定当前比例、" +
+        fullscreen + L" 全屏。\r\n";
     text += L"• 画面效果与常用操作：" + invert + L" 反相、" + bw + L" 黑白预览、" + undo + L" / " + redo +
         L" 撤销/重做、" + thumb + L" 缩略图栏、" + details + L" 文件信息、" + rawJpg +
         L" 切换 RAW/JPEG、" + reload + L" 重新加载、" + del + L" 删除、" + help + L" 打开操作帮助。\r\n";
@@ -541,6 +545,7 @@ struct SettingsWindowState {
     HWND autoLoop = nullptr;
     HWND preferRaster = nullptr;
     HWND rawJpegGroupBrowse = nullptr;
+    HWND openPreferredRawJpegMember = nullptr;
     HWND overwriteOriginal = nullptr;
     HWND saveOpaqueAsJpeg = nullptr;
     HWND editDefaultSaveFormatLabel = nullptr;
@@ -2537,14 +2542,7 @@ void SetSettingsTooltip(SettingsWindowState& state, HWND control, const std::wst
         reinterpret_cast<LPARAM>(&tool));
 }
 
-void FocusOcrControl(SettingsWindowState& state) {
-    if (state.ocrEngine && state.edited.ocrEngine != 1) {
-        state.edited.ocrEngine = 1;
-        SendMessageW(state.ocrEngine, CB_SETCURSEL, 1, 0);
-        SyncOcrCredentialLayout(state, true);
-    }
-    HWND target = state.ocrFocus == OcrConfigFocus::SecretKey
-        ? state.ocrSecretKey : state.ocrSecretId;
+void ScrollToSettingsControl(SettingsWindowState& state, HWND target) {
     if (!target) return;
     for (const ControlPlacement& placement : state.measuredControls) {
         if (placement.hwnd != target) continue;
@@ -2562,9 +2560,20 @@ void FocusOcrControl(SettingsWindowState& state) {
             ScrollSettingsHorizontalTo(state, logicalLeft - contentStart);
         }
         SetFocus(target);
-        SendMessageW(target, EM_SETSEL, 0, -1);
         return;
     }
+}
+
+void FocusOcrControl(SettingsWindowState& state) {
+    if (state.ocrEngine && state.edited.ocrEngine != 1) {
+        state.edited.ocrEngine = 1;
+        SendMessageW(state.ocrEngine, CB_SETCURSEL, 1, 0);
+        SyncOcrCredentialLayout(state, true);
+    }
+    HWND target = state.ocrFocus == OcrConfigFocus::SecretKey
+        ? state.ocrSecretKey : state.ocrSecretId;
+    ScrollToSettingsControl(state, target);
+    if (target) SendMessageW(target, EM_SETSEL, 0, -1);
 }
 
 void AddLabel(SettingsWindowState& state, const wchar_t* text, int x, int y, int width) {
@@ -3102,6 +3111,7 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     setCheck(state.autoLoop, state.edited.sequenceAutoLoop);
     setCheck(state.preferRaster, state.edited.preferRasterCompanion);
     setCheck(state.rawJpegGroupBrowse, state.edited.rawJpegGroupBrowse);
+    setCheck(state.openPreferredRawJpegMember, state.edited.openPreferredRawJpegMember);
     setCheck(state.overwriteOriginal, state.edited.overwriteOriginal);
     setCheck(state.saveOpaqueAsJpeg, state.edited.saveOpaqueAsJpeg);
     if (state.editDefaultSaveFormat) {
@@ -3183,6 +3193,7 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.sequenceAutoLoop = isChecked(state.autoLoop, true);
     state.edited.preferRasterCompanion = isChecked(state.preferRaster, true);
     state.edited.rawJpegGroupBrowse = isChecked(state.rawJpegGroupBrowse, false);
+    state.edited.openPreferredRawJpegMember = isChecked(state.openPreferredRawJpegMember, true);
     state.edited.overwriteOriginal = isChecked(state.overwriteOriginal, true);
     state.edited.saveOpaqueAsJpeg = isChecked(state.saveOpaqueAsJpeg, true);
     if (state.editDefaultSaveFormat) {
@@ -3522,45 +3533,47 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Section 3: 文件与系统 (FilesSystem)
             state->creationTab = kSettingsFilesSystemTab;
-            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 70, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 106, kSettingsFilesSystemTab);
+            state->openPreferredRawJpegMember = AddSwitchControl(
+                *state, L"打开 RAW / JPG 时自动选用成组预览", 200, 76, 320, kIdOpenPreferredRawJpegMember);
             state->preferRaster = AddSwitchControl(
                 *state, L"RAW 有同名成片时优先显示成片", 200, 40, 300, kIdPreferRaster);
             state->rawJpegGroupBrowse = AddSwitchControl(
                 *state, L"RAW + JPG 成组浏览", 536, 40, 300, kIdRawJpegGroupBrowse);
 
-            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 94, 696, 134, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 130, 696, 134, kSettingsFilesSystemTab);
             constexpr std::array<int, 3> kAssociationColX{200, 444, 688};
             for (std::size_t index = 0; index < state->associationGroupChecks.size(); ++index) {
                 const int col = static_cast<int>(index % 3u);
                 const int row = static_cast<int>(index / 3u);
                 state->associationGroupChecks[index] = AddSwitchControl(
                     *state, AssociationGroupLabel(static_cast<AssociationGroup>(index)).data(),
-                    kAssociationColX[col], 122 + row * 36, 180,
+                    kAssociationColX[col], 158 + row * 36, 180,
                     kIdAssociationGroupBase + static_cast<UINT>(index));
             }
             HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 688, 158, 180, 30, kIdRegister);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 688, 194, 180, 30, kIdRegister);
             state->registerButton = registerButton;
 
-            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 240, 696, 150, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 276, 696, 150, kSettingsFilesSystemTab);
             AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
-                200, 264, 668);
+                200, 300, 668);
             state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
-                SS_LEFT | SS_CENTERIMAGE, 0, 200, 289, 668, 24, kIdThumbnailStatus);
+                SS_LEFT | SS_CENTERIMAGE, 0, 200, 325, 668, 24, kIdThumbnailStatus);
             state->thumbnailDetail = AddControl(*state, L"STATIC", L"",
-                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 314, 668, 24, 0);
+                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 350, 668, 24, 0);
             AddControl(*state, L"BUTTON", L"重新接管全部缩略图", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 347, 184, 28, kIdThumbnailRepair);
+                0, 200, 383, 184, 28, kIdThumbnailRepair);
             AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 396, 347, 126, 28, kIdThumbnailRefresh);
+                0, 396, 383, 126, 28, kIdThumbnailRefresh);
 
-            AddSectionCard(*state, L"系统", 184, 402, 696, 84, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"系统", 184, 438, 696, 84, kSettingsFilesSystemTab);
             AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 430, 126, 28, kIdUnregister);
+                0, 200, 466, 126, 28, kIdUnregister);
             AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 338, 430, 142, 28, kIdDefaultApps);
+                0, 338, 466, 142, 28, kIdDefaultApps);
             HWND clearCache = AddControl(*state, L"BUTTON", L"清空浏览缓存",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 430, 138, 28, kIdClearCache);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 466, 138, 28, kIdClearCache);
 
             // Section 4: 快捷键 (Shortcuts) — 分组卡片 + 双列「左功能、右快捷键框」
             state->creationTab = kSettingsShortcutTab;
@@ -3736,6 +3749,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
             return 0;
         }
+
+        case kSettingsFocusRawJpegOpen:
+            ScrollToSettingsControl(*state, state->openPreferredRawJpegMember);
+            return 0;
 
         case kSettingsEditorsDetected: {
             if (static_cast<std::uint64_t>(wParam) != state->windowToken) return 0;
@@ -4453,6 +4470,10 @@ bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited) {
     return SaveSettings(mutableSettings, ocrSecretExplicitlyEdited);
 }
 
+bool ClaimRawJpegPreviewNotice(AppSettings& settings) {
+    return ApplicationSettingsStore().ClaimRawJpegPreviewNotice(settings);
+}
+
 bool SettingsSaveCanRetry() noexcept {
     return ApplicationSettingsStore().saveCanRetry();
 }
@@ -4467,7 +4488,7 @@ bool SaveWindowPlacementState(const AppSettings& settings) {
 
 SettingsDialogResult ShowSettingsDialog(
     HWND owner, HINSTANCE instance, AppSettings& settings,
-    OcrConfigFocus focus, SettingsSection initialSection) {
+    OcrConfigFocus focus, SettingsSection initialSection, bool focusRawJpegOpen) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = SettingsWndProc;
@@ -4550,6 +4571,7 @@ SettingsDialogResult ShowSettingsDialog(
     // thread was still in synchronous initialization, which looked like a
     // blank/slow first load until the first parent paint completed.
     ShowWindow(hwnd, SW_SHOWNORMAL);
+    if (focusRawJpegOpen) SendMessageW(hwnd, kSettingsFocusRawJpegOpen, 0, 0);
     // ShowWindow can expose the card background before the owner-drawn row
     // HWNDs receive their low-priority paints. Complete this one initial frame
     // together, including every visible child, before entering the modal loop.

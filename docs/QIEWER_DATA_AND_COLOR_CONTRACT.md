@@ -39,6 +39,7 @@ Model3D material previews use the same scene-linear shading and display pass.
 `ModelMaterialPreset` and `ModelMaterialParameters` in `preview_api.h` define
 the preset constants. Gold and Silver use distinct roughness values; Skin adds
 a local backscatter approximation rather than a volumetric SSS simulation.
+Clay uses a red-brown dielectric base with a broad, soft specular highlight.
 Overrides bypass source texture sampling without rewriting imported materials
 or optimization/export inputs. Original reuses the current variant's materials.
 Models with usable source textures default to Original; otherwise they default
@@ -70,6 +71,10 @@ oriented source dimensions. It does not change source-file pixels, RAW authority
 or the existing caller-owned sRGB-to-monitor preparation. The same helper serves
 held feedback and the
 ordinary cheap first-frame fallback through DecodeEmbeddedThumbnailForFastBrowse.
+Cold JPEG startup reuses that helper only for verified geometry, carrying the
+source version through commit and preparing monitor color on the resolver.
+It retains real source dimensions and proxy quality; the normal decoder supplies
+the later viewport rendition and all unavailable/ambiguous/CMYK fallbacks.
 When a JPEG preview comes from the Explorer thumbnail cache, the cache bitmap
 is already in Shell display orientation, so the cache path reads the WIC source
 frame and EXIF direction only for geometry, swaps source axes for directions

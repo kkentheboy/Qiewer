@@ -381,8 +381,8 @@ displays a dash instead of an impossible size). Untransformed source dimensions
 are not limited by this output-allocation check.
 A previous full-resolution transform's output dimensions, rather than its
 original source provenance, determine full-resolution replay eligibility.
-The crop card uses its existing double-click header reset; the bottom row keeps
-only Cancel and Confirm rather than duplicating the reset action. Resize and
+The crop card's double-click header reset discards the draft without advancing
+the Session state version or history. The bottom row keeps Cancel and Confirm. Resize and
 expansion cards likewise use header double-click reset and expose the existing
 TransformApply action as bottom confirmation. Crop and expansion do not expose
 the standalone unit/DPI card; crop remains pixel-only and expansion inherits

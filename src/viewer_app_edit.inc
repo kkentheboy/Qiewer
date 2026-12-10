@@ -1075,8 +1075,15 @@
     bool ResetEditorCardParameters(fasticc::EditorCardId card) {
         if (!editWorkspaceRuntime_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
         using fasticc::EditorCardId;
-        if (card == EditorCardId::CanvasTransformModule) {
-            ResetEditorCanvasTransformState();
+        if (card == EditorCardId::CropModule || card == EditorCardId::CanvasTransformModule) {
+            // Draft reset must avoid the mutable Session accessor, which advances StateVersion.
+            if (card == EditorCardId::CropModule) {
+                ResetEditorCropDraft();
+                dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                UpdateTitle();
+            } else {
+                ResetEditorCanvasTransformState();
+            }
             editorCardResetFeedback_ = card;
             if (hwnd_ && IsWindow(hwnd_)) SetTimer(hwnd_, kEditorCardResetFeedbackTimerId, 1500u, nullptr);
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1125,9 +1132,6 @@
                 state.autoOptimize.intentValid = true;
                 session.Checkpoint(L"重置优化参数");
                 break;
-            case EditorCardId::CropModule:
-                ResetEditorCropDraft();
-                break;
             case EditorCardId::CropAspect:
                 cropAspectSelection_ = CropAspectPreset::Free;
                 SetControlTextIfChanged(cropAspectButton_, L"比例: 自由");
@@ -1166,8 +1170,7 @@
         dirty_ = session.HasUnsavedChanges();
         if (card == EditorCardId::CropAspect || card == EditorCardId::CropDimensions)
             preservePendingCropOverlayOnce_ = true;
-        if (card != EditorCardId::CropModule && card != EditorCardId::CropFlip)
-            RefreshEditSessionPreview();
+        if (card != EditorCardId::CropFlip) RefreshEditSessionPreview();
         UpdateEditorControlTexts();
         editorCardResetFeedback_ = card;
         if (hwnd_ && IsWindow(hwnd_)) {

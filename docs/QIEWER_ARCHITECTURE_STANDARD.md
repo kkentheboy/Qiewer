@@ -481,8 +481,8 @@ cancellation and the normal complete Fit result. For the same verified
 thumbnail presentation, a foreground JPEG Fit proxy may count the unchanged
 view time since the thumbnail's first full paint toward a 170 ms
 stable-presentation window and use the existing cooperative upload slot.
-View interaction uses the normal 400 ms timing, with a 200 ms quiet period
-from the last wheel zoom for ordinary non-CMYK JPEG quality replacement.
+View interaction uses the normal 400 ms timing, with a 100 ms quiet period
+from the last wheel zoom for ordinary raster quality replacement (including JPEG, PNG and RAW).
 Active manipulation still blocks upload turns and the swap. The same
 authority and atomic presentation checks govern the swap.
 During ordinary JPEG navigation, wheel zoom accepted before the selected
@@ -499,6 +499,11 @@ eligibility; a bounded Explorer view can group only members whose order is known
 within that view. Member selection opens the real source through the existing
 load path. The single-line format HUD is a switch button only for a proven pair.
 The HUD, menu and configured browse shortcut use the same member-switch command.
+The independent direct-open preference defaults on. Turning it off preserves
+the explicitly opened RAW or JPG through initial resolution and scan acceptance
+while leaving grouped navigation and its format switch available. On the first
+direct RAW open that paints the paired JPG, ViewerApp offers a shortcut to the
+exact toggle. The settings store persists the one-time acknowledgement.
 When a quick-edit preview still belongs to the displayed source, switching uses
 the ordinary navigation confirmation. Cancel keeps the edit and the session choice.
 JPG is the initial representative and an accepted switch shares the RAW/JPG
@@ -508,14 +513,30 @@ recovery checks, including manual-delete change review and native-recycle eviden
 
 ## 8. Color authority and fast-path protection
 
+Cold ordinary JPEG startup can publish a geometry-verified embedded preview
+through its existing initial-path result before the normal Fit rendition.
+The resolver carries its verified file identity into the existing UI commit;
+CMYK, unavailable/ambiguous previews and failed preparation use the normal decoder.
+The same load and cache owners retain subsequent quality promotion.
+
+ImageLoadRuntime retains the latest accepted Native-upgrade request through
+worker execution and UI handoff. An equivalent explicit zoom demand reuses
+that request and promotes its task priority instead of cancelling and decoding
+the source again. Foreground Fit work remains independent so useful clarity
+is not delayed behind Native. A late same-version, same-display-context Fit
+cannot replace an already-presented complete Native raster.
+
 External multi-file drops in Normal mode combine the current compare-eligible 2D
 image (if any) with the deduplicated dropped 2D images (counting the current
 image once if it is also in the dropped selection) and enter `CompareSessionRuntime`
 via `EnterExplicitMultiFileCompare` (mapping count to layout and populating the
 session candidate pool/strip when >4 items, or queuing startup multi-file
-compare on a blank window). Drops on Compare panes or the candidate strip retain
-their existing pane/role and candidate admission rules without replacing other
-panes or spawning many windows. `FolderBrowseRuntime` retains its explicit
+compare on a blank window). In Compare, ViewerApp resolves the drag preview
+and drop from the same canvas and strip hit tests. A single eligible image can
+expand a fully occupied layout at an outer edge when another pane can be added.
+Pane drops replace the target, and strip drops use candidate admission.
+The existing CompareSessionRuntime owns pane roles, layout and candidates.
+`FolderBrowseRuntime` retains its explicit
 ordered input primitive (`InstallExplicitInputSource`) as an internal browse
 projection when explicitly invoked by resolver/file-operation callers, without
 creating a second load generation or expanding into the containing directory.

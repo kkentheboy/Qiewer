@@ -164,6 +164,38 @@ double JpegTraceMilliseconds(JpegTraceClock::time_point started) noexcept {
         JpegTraceClock::now() - started).count();
 }
 
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+struct JpegTraceThreadCpuSample {
+    std::uint64_t ticks100ns = 0u;
+    bool valid = false;
+};
+
+JpegTraceThreadCpuSample JpegTraceSampleThreadCpu() noexcept {
+    FILETIME creationTime{};
+    FILETIME exitTime{};
+    FILETIME kernelTime{};
+    FILETIME userTime{};
+    if (!GetThreadTimes(
+            GetCurrentThread(), &creationTime, &exitTime, &kernelTime, &userTime)) {
+        return {};
+    }
+    const auto toTicks = [](const FILETIME& time) noexcept {
+        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) |
+            static_cast<std::uint64_t>(time.dwLowDateTime);
+    };
+    return {toTicks(kernelTime) + toTicks(userTime), true};
+}
+
+double JpegTraceThreadCpuMilliseconds(
+    const JpegTraceThreadCpuSample& started,
+    const JpegTraceThreadCpuSample& ended) noexcept {
+    if (!started.valid || !ended.valid || ended.ticks100ns < started.ticks100ns) {
+        return -1.0;
+    }
+    return static_cast<double>(ended.ticks100ns - started.ticks100ns) / 10000.0;
+}
+#endif
+
 struct JpegDecodeTrace {
     UINT requestedTargetEdge = 0u;
     UINT effectiveTargetEdge = 0u;
@@ -188,9 +220,11 @@ struct JpegDecodeTrace {
     double startDecompressMs = 0.0;
     double allocationMs = 0.0;
     double decodeBodyMs = 0.0;
+    double bodyThreadCpuMs = -1.0;
     double finishMs = 0.0;
     double orientationMs = 0.0;
     double totalMs = 0.0;
+    double totalThreadCpuMs = -1.0;
 };
 
 std::wstring JpegTraceFileName(const std::wstring& source) {
@@ -235,9 +269,13 @@ void EmitJpegDecodeTrace(
             L" startMs=" + std::to_wstring(trace.startDecompressMs) +
             L" allocMs=" + std::to_wstring(trace.allocationMs) +
             L" bodyMs=" + std::to_wstring(trace.decodeBodyMs) +
+            L" bodyThreadCpuMs=" + (trace.bodyThreadCpuMs >= 0.0
+                ? std::to_wstring(trace.bodyThreadCpuMs) : L"n/a") +
             L" finishMs=" + std::to_wstring(trace.finishMs) +
             L" orientMs=" + std::to_wstring(trace.orientationMs) +
-            L" totalMs=" + std::to_wstring(trace.totalMs);
+            L" totalMs=" + std::to_wstring(trace.totalMs) +
+            L" totalThreadCpuMs=" + (trace.totalThreadCpuMs >= 0.0
+                ? std::to_wstring(trace.totalThreadCpuMs) : L"n/a");
         AppendDiagnosticLog(L"JPEG_TRACE", message);
     } catch (...) {
     }
@@ -749,6 +787,10 @@ bool DecodeOpenedJpeg(
     const std::size_t fourChannelStride = static_cast<std::size_t>(decodedWidth) * 4u;
     constexpr UINT kJpegScanlineBatch = 16u;
     const auto decodeBodyStarted = JpegTraceClock::now();
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    const auto decodeBodyThreadCpuStarted = trace
+        ? JpegTraceSampleThreadCpu() : JpegTraceThreadCpuSample{};
+#endif
     if (useProgressiveStreaming) {
         while (info.input_scan_number == 0 || !jpeg_input_complete(&info)) {
             if (shouldCancel && shouldCancel()) {
@@ -986,6 +1028,12 @@ bool DecodeOpenedJpeg(
 #endif
     }
 
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    if (trace) {
+        trace->bodyThreadCpuMs = JpegTraceThreadCpuMilliseconds(
+            decodeBodyThreadCpuStarted, JpegTraceSampleThreadCpu());
+    }
+#endif
     if (trace) trace->decodeBodyMs = JpegTraceMilliseconds(decodeBodyStarted);
     if (info.output_scanline != info.output_height) {
         if (useProgressiveStreaming) jpeg_finish_output(&info);
@@ -1343,9 +1391,16 @@ bool DecodeJpegFast(
     jpeg_stdio_src(&info, file);
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    const auto traceTotalThreadCpuStarted = JpegTraceSampleThreadCpu();
+#endif
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
         onProgressiveDraft, fitViewportWidth, fitViewportHeight,
         rejectPathologicalProgressiveCmyk, canSkipProgressiveDraft, &trace);
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    trace.totalThreadCpuMs = JpegTraceThreadCpuMilliseconds(
+        traceTotalThreadCpuStarted, JpegTraceSampleThreadCpu());
+#endif
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
@@ -1419,8 +1474,15 @@ bool DecodeJpegFastMemory(
         static_cast<unsigned long>(encodedJpeg.size()));
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    const auto traceTotalThreadCpuStarted = JpegTraceSampleThreadCpu();
+#endif
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
         onProgressiveDraft, fitViewportWidth, fitViewportHeight, false, {}, &trace);
+#if defined(FASTICC_ENABLE_JPEG_TRACE) && defined(_WIN32)
+    trace.totalThreadCpuMs = JpegTraceThreadCpuMilliseconds(
+        traceTotalThreadCpuStarted, JpegTraceSampleThreadCpu());
+#endif
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);

@@ -52,16 +52,17 @@ require('!editWorkspaceExitVisualActive_' in layout_rail,
         'child controls must be hidden during exit from the first visual tick')
 
 # 3. Filter panel is larger and has a real custom expression path.
-require('kThumbnailCustomFilterEdit' in MAIN and 'EnsureThumbnailCustomFilterEdit()' in MAIN,
-        'custom filter needs a native editable control')
+require('kThumbnailCustomFilterEdit' in MAIN and 'EnsureThumbnailCustomFilterEdit()' in MAIN and
+        'EnsureThumbnailFilterPanelEdits()' in MAIN,
+        'filter panel needs native editable controls')
 require('ApplyThumbnailCustomFilterExpression' in MAIN and 'ApplyThumbnailCustomFilterFromControl' in MAIN,
         'custom filter expression must be parsed/applied')
 for token in ('宽>=2560', '大小>=5MB', '修改<=14天'):
     require(token in MAIN, f'custom filter cue/example missing: {token}')
 require('UiF(690.0f)' in MAIN or 'UiF(620.0f)' in MAIN,
         'filter surface must be materially larger than the old compact menu')
-require('customFilterApplyButton' in MAIN and 'L"应用"' in MAIN,
-        'custom filter needs an explicit apply action')
+require('customFilterApplyButton' in MAIN and ('L"应用筛选"' in MAIN or 'L"应用"' in MAIN),
+        'filter panel needs an explicit apply action')
 
 # 4. Sort criterion is compact; ascending/descending are two external mutually-exclusive controls.
 require('D2D1_RECT_F sortAscendingButton{};' in MAIN and 'D2D1_RECT_F sortDescendingButton{};' in MAIN and

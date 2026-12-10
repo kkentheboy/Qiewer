@@ -2819,9 +2819,9 @@
             GetWindowTextW(widgets.value, displayedValue, static_cast<int>(std::size(displayedValue)));
             check(control && EditorParameterForControl(control) == item.kind &&
                 EditorParameterValue(item.kind) == value &&
-                std::wstring(displayedValue) == std::to_wstring(static_cast<long long>(std::llround(value))) &&
+                std::wstring(displayedValue) == (item.kind == EditorParameterKind::Exposure ? L"0.5" : L"30") &&
                 PersistentEquivalent(expected, CurrentEditSessionState()),
-                L"color control maps exactly to its Session parameter and displays a rounded integer");
+                L"color control maps exactly to its Session parameter and displays the expected precision");
         }
         editWorkspaceRuntime_.Session().State() = mappingBefore;
         editorParameterScrubChanged_ = false;
@@ -4054,8 +4054,12 @@
 
         EnterRedactMode();
         SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
+        const int ocrBrushSlider = ActiveRedactBrushSliderValue();
+        // Keep a solid interior after the OCR JPEG's lossy chroma encoding.
+        SetRedactBrushDiameterPercent(kRedactBrushSliderMaximum);
         redactGesturePoints_ = {{0.20f, 0.20f}};
         ApplyCurrentRedactGesture();
+        SetRedactBrushDiameterPercent(ocrBrushSlider);
         const auto confirmedRedactState = CurrentEditSessionState();
         const auto confirmedRedactVersion = editWorkspaceRuntime_.Session().StateVersion();
         const auto confirmedRedactRevision = editWorkspaceRuntime_.Session().Revision();
@@ -4192,55 +4196,37 @@
                     preparedAttributes != INVALID_FILE_ATTRIBUTES
                     ? DecodeImageFile(wicFactory_, preparedRequestPath, L"", encodedOcrImage)
                     : E_FAIL;
-                if (SUCCEEDED(decodedPreparedImage) && encodedOcrImage && ocrAfterRedactImage &&
-                    !confirmedRedactState.annotation.objects.empty()) {
+                if (SUCCEEDED(decodedPreparedImage) && encodedOcrImage &&
+                    ocrBeforeRedactImage && ocrAfterRedactImage &&
+                    ocrBeforeRedactImage->width == ocrAfterRedactImage->width &&
+                    ocrBeforeRedactImage->height == ocrAfterRedactImage->height &&
+                    encodedOcrImage->width == ocrAfterRedactImage->width &&
+                    encodedOcrImage->height == ocrAfterRedactImage->height) {
+                    const auto& beforePixels = imagePixels(ocrBeforeRedactImage);
                     const auto& expectedPixels = imagePixels(ocrAfterRedactImage);
                     const auto& encodedPixels = imagePixels(encodedOcrImage);
-                    const auto& redaction = confirmedRedactState.annotation.objects.back();
-                    if (!redaction.points.empty() && ocrAfterRedactImage->width != 0u &&
-                        ocrAfterRedactImage->height != 0u && encodedOcrImage->width != 0u &&
-                        encodedOcrImage->height != 0u) {
-                        const fasticc::RedactPoint outputPoint = fasticc::MapOriginalPointToRendered(
-                            redaction.points.front().u, redaction.points.front().v,
-                            confirmedRedactState.crop);
-                        const auto sample = [](const std::vector<BYTE>& pixels, UINT width,
-                                UINT height, const fasticc::RedactPoint& point,
-                                BYTE* blue, BYTE* green, BYTE* red) {
-                            const UINT x = static_cast<UINT>(std::clamp<long long>(
-                                std::llround(std::clamp(point.u, 0.0f, 1.0f) *
-                                    static_cast<float>(width - 1u)), 0ll,
-                                static_cast<long long>(width - 1u)));
-                            const UINT y = static_cast<UINT>(std::clamp<long long>(
-                                std::llround(std::clamp(point.v, 0.0f, 1.0f) *
-                                    static_cast<float>(height - 1u)), 0ll,
-                                static_cast<long long>(height - 1u)));
-                            const std::uint64_t offset =
-                                (static_cast<std::uint64_t>(y) * width + x) * 4u;
-                            if (offset + 4u > pixels.size()) return false;
-                            *blue = pixels[static_cast<std::size_t>(offset)];
-                            *green = pixels[static_cast<std::size_t>(offset + 1u)];
-                            *red = pixels[static_cast<std::size_t>(offset + 2u)];
-                            return true;
-                        };
-                        BYTE expectedBlue = 0u, expectedGreen = 0u, expectedRed = 0u;
-                        BYTE encodedBlue = 0u, encodedGreen = 0u, encodedRed = 0u;
-                        const bool expectedSampled = sample(expectedPixels,
-                            ocrAfterRedactImage->width, ocrAfterRedactImage->height,
-                            outputPoint, &expectedBlue, &expectedGreen, &expectedRed);
-                        const bool encodedSampled = sample(encodedPixels,
-                            encodedOcrImage->width, encodedOcrImage->height,
-                            outputPoint, &encodedBlue, &encodedGreen, &encodedRed);
-                        const auto withinJpegTolerance = [](BYTE expected, BYTE encoded) {
-                            const int difference = static_cast<int>(expected) -
-                                static_cast<int>(encoded);
-                            return difference >= -60 && difference <= 60;
-                        };
-                        encodedJpegContainsRedaction = expectedSampled && encodedSampled &&
-                            expectedRed > 220u && expectedGreen < 35u && expectedBlue < 35u &&
-                            withinJpegTolerance(expectedRed, encodedRed) &&
-                            withinJpegTolerance(expectedGreen, encodedGreen) &&
-                            withinJpegTolerance(expectedBlue, encodedBlue) &&
-                            encodedRed > encodedGreen + 80u && encodedRed > encodedBlue + 80u;
+                    const auto pixelDistance = [](const BYTE* a, const BYTE* b) {
+                        return std::max({std::abs(int(a[0]) - int(b[0])),
+                            std::abs(int(a[1]) - int(b[1])), std::abs(int(a[2]) - int(b[2]))});
+                    };
+                    // Locate a pixel changed by the redaction in the full-source render.
+                    // Sampling the old normalized crop centre can miss the actual stroke.
+                    if (beforePixels.size() == expectedPixels.size() &&
+                        encodedPixels.size() == expectedPixels.size()) {
+                        for (std::size_t offset = 0; offset + 4 <= expectedPixels.size(); offset += 4) {
+                            const BYTE* before = beforePixels.data() + offset;
+                            const BYTE* expected = expectedPixels.data() + offset;
+                            const BYTE* encoded = encodedPixels.data() + offset;
+                            if (expected[2] > 220u && expected[1] < 35u && expected[0] < 35u &&
+                                pixelDistance(before, expected) > 100 &&
+                                pixelDistance(encoded, expected) <= 60 &&
+                                pixelDistance(before, encoded) > 60 &&
+                                int(encoded[2]) > int(encoded[1]) + 80 &&
+                                int(encoded[2]) > int(encoded[0]) + 80) {
+                                encodedJpegContainsRedaction = true;
+                                break;
+                            }
+                        }
                     }
                 }
             } else {
@@ -5582,17 +5568,17 @@
         SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == numericInputHistory + 1u && GetFocus() == hwnd_ &&
-            parameterValueText(exposureWidgets) == L"0",
+            parameterValueText(exposureWidgets) == L"0.37",
             L"parameter native numeric input commits exact decimals once on Enter");
-        check(currentHistoryLabel() == L"曝光 0",
-            L"numeric history uses integer presentation while Session retains its exact decimal value");
+        check(currentHistoryLabel() == L"曝光 0.37",
+            L"numeric history records the decimal exposure alongside the exact Session value");
         const auto preciseValueHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
         SetFocus(exposureWidgets.value);
         SetFocus(hwnd_);
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - 0.37f) < 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseValueHistory &&
-            parameterValueText(exposureWidgets) == L"0",
-            L"focusing and blurring an unchanged rounded parameter display cannot quantize Session precision");
+            parameterValueText(exposureWidgets) == L"0.37",
+            L"focusing and blurring an unchanged exposure display cannot quantize Session precision");
         UndoEditSessionState();
         check(std::fabs(EditorParameterValue(EditorParameterKind::Exposure) - afterLabel) < 0.0001f,
             L"parameter numeric input shares normal Session Undo");
@@ -5623,8 +5609,8 @@
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == typedHistory + 1u && exposureWidgets.expanded &&
             editorParameterScrubKind_ == EditorParameterKind::None && !editorParameterPreviewTimerArmed_,
             L"parameter trackbar release retains slider and settles one normal preview/history interaction");
-        check(currentHistoryLabel() == L"曝光 2",
-            L"trackbar history records an integer exposure label while Session retains the precise value");
+        check(currentHistoryLabel() == L"曝光 1.75",
+            L"trackbar history records the decimal exposure while Session retains the precise value");
         SetFocus(exposureWidgets.value);
         SetWindowTextW(exposureWidgets.value, L"100");
         SetFocus(hwnd_);
@@ -5638,8 +5624,8 @@
         SetFocus(hwnd_);
         check(EditorParameterValue(EditorParameterKind::Exposure) == 0.0001f &&
             editWorkspaceRuntime_.Session().CurrentHistoryIndex() == preciseHistory &&
-            parameterValueText(exposureWidgets) == L"0",
-            L"integer display survives focus and blur without quantizing the precise Session value or adding history");
+            parameterValueText(exposureWidgets) == L"0.0",
+            L"rounded exposure display survives focus and blur without quantizing the precise Session value or adding history");
         SetFocus(exposureWidgets.value);
         SetWindowTextW(exposureWidgets.value, L"5");
         SendMessageW(exposureWidgets.value, WM_KEYDOWN, VK_RETURN, 0);
@@ -5886,7 +5872,10 @@
             const auto overflowInspector = CurrentEditorInspectorLayout(overflowShell);
             SelectEditTool(fasticc::EditTool::CropTransform);
             LayoutToolbarButtons();
-            const auto nonOverflowShell = CurrentEditorShellLayout();
+            auto nonOverflowShell = CurrentEditorShellLayout();
+            // The shared image parameters can make even Crop scroll on a short desktop.
+            // Use the same width and enough height to exercise the non-scrolling layout.
+            nonOverflowShell.inspectorViewport.bottom += UiF(overflowInspector.contentHeightDip);
             const auto nonOverflowInspector = CurrentEditorInspectorLayout(nonOverflowShell);
             check(overflowInspector.maximumScrollOffsetPx > 0.0f &&
                 nonOverflowInspector.maximumScrollOffsetPx == 0.0f &&
@@ -5927,6 +5916,21 @@
             check(allEditsBorderlessCentered && roundedEdits.size() == 22u,
                 L"quality item3: all 2 crop + 20 parameter edits use borderless rounded centering");
 
+            const auto revealInspectorBounds = [&](const fasticc::ToolbarRectF& bounds,
+                    const fasticc::ToolbarRectF& clip) {
+                if (bounds.top < clip.top) {
+                    ScrollEditorInspector(bounds.top - clip.top - 1.0f);
+                } else if (bounds.bottom > clip.bottom) {
+                    ScrollEditorInspector(bounds.bottom - clip.bottom + 1.0f);
+                }
+            };
+            const auto revealInspectorAction = [&](fasticc::EditorInspectorActionId id) {
+                const auto inspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto action = std::find_if(inspector.actions.begin(), inspector.actions.end(),
+                    [id](const auto& item) { return item.id == id; });
+                if (action != inspector.actions.end()) revealInspectorBounds(action->bounds, inspector.controlClip);
+            };
+            revealInspectorAction(fasticc::EditorInspectorActionId::CropWidth);
             RECT widthWin{}, heightWin{}, lockWin{}, widthClient{};
             GetWindowRect(cropPixelWidthEdit_, &widthWin);
             GetWindowRect(cropPixelHeightEdit_, &heightWin);
@@ -6067,9 +6071,17 @@
                     L"quality item4: vertical flip toggles live and mirrors crop rect & rotation");
 
                 // Double-click CropModule card header to reset crop rect, rotation, and flips.
-                const auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
-                const auto cropModuleCard = std::find_if(cropInspector.cards.begin(), cropInspector.cards.end(),
-                    [](const auto& card) { return card.id == fasticc::EditorCardId::CropModule; });
+                auto cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                const auto findCropModule = [](const auto& inspector) {
+                    return std::find_if(inspector.cards.begin(), inspector.cards.end(),
+                        [](const auto& card) { return card.id == fasticc::EditorCardId::CropModule; });
+                };
+                const auto initialCropModule = findCropModule(cropInspector);
+                if (initialCropModule != cropInspector.cards.end()) {
+                    revealInspectorBounds(initialCropModule->headerHit, cropInspector.clip);
+                    cropInspector = CurrentEditorInspectorLayout(CurrentEditorShellLayout());
+                }
+                const auto cropModuleCard = findCropModule(cropInspector);
                 bool cropModuleHeaderResetOk = false;
                 if (cropModuleCard != cropInspector.cards.end() && cropModuleCard->canReset &&
                     cropModuleCard->headerHit.bottom > cropModuleCard->headerHit.top) {
@@ -6237,6 +6249,7 @@
                     L"Crop uses pixels after leaving centimetre resize mode");
                 SetEditorCropTransformSubMode(fasticc::CropTransformSubMode::FixedSize);
                 waitRestoreIdleForEditTest(10000u);
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformApply);
                 const bool initialFixedExactOk = editorTransformResizeLocked_ &&
                     !CurrentTransformResizeNeedsFitChoice() &&
                     transformFitContainButton_ && !IsWindowVisible(transformFitContainButton_) &&
@@ -6288,6 +6301,7 @@
                 const UINT mismatchW = 1080u;
                 const UINT mismatchH = (static_cast<UINT>(cleanW) == static_cast<UINT>(cleanH)) ? 720u : 1080u;
                 const std::wstring mismatchDraft = std::to_wstring(mismatchH) + L".";
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformResizeHeight);
                 SetFocus(transformResizeHeightEdit_);
                 SetWindowTextW(transformResizeWidthEdit_, std::to_wstring(mismatchW).c_str());
                 SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(kEditTransformResizeWidth, EN_CHANGE),
@@ -6418,6 +6432,7 @@
                     editWorkspaceRuntime_.Session().StateVersion() == versionBefore,
                     L"Expand input preserves unchanged asymmetric margins and rejects oversize proposals before Session writes");
                 SyncTransformDraftFromSession(true);
+                revealInspectorAction(fasticc::EditorInspectorActionId::TransformApply);
                 SetCursor(arrowCursor);
                 HandleMouseMove(bgX, bgY, 0);
                 check(!CropOverlayInteractive() && GetCursor() == arrowCursor &&
@@ -6473,7 +6488,9 @@
                     MeasureSingleLineTextWidth(normalChrome.searchScopeLabel) - UiF(0.5f) &&
                 (normalChrome.sortButton.right - normalChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(normalChrome.sortLabel) - UiF(0.5f) &&
-                normalChrome.customFilterField.left >= normalChrome.popupPanel.left + UiF(88.0f),
+                normalChrome.customFilterResetButton.left >= normalChrome.popupPanel.left + UiF(12.0f) &&
+                normalChrome.customFilterApplyButton.left > normalChrome.customFilterResetButton.right &&
+                normalChrome.customFilterApplyButton.right <= normalChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: normal thumbnail browser & filter popup avoid wrapping and overlap");
 
             const auto compareChrome = BuildCompareThumbnailBrowserChromeLayout(0);
@@ -6482,7 +6499,10 @@
                     MeasureSingleLineTextWidth(compareChrome.searchScopeLabel) - UiF(0.5f) &&
                 (compareChrome.sortButton.right - compareChrome.sortButton.left) - UiF(42.0f) >=
                     MeasureSingleLineTextWidth(compareChrome.sortLabel) - UiF(0.5f) &&
-                compareChrome.customFilterField.left >= compareChrome.popupPanel.left + UiF(88.0f),
+                !compareChrome.showQuickFilterPills &&
+                compareChrome.customFilterResetButton.left >= compareChrome.popupPanel.left + UiF(12.0f) &&
+                compareChrome.customFilterApplyButton.left > compareChrome.customFilterResetButton.right &&
+                compareChrome.customFilterApplyButton.right <= compareChrome.popupPanel.right - UiF(12.0f),
                 L"quality item1: compare thumbnail browser & filter popup avoid wrapping and overlap");
 
             normalThumbnailFilterExpanded_ = savedFilterExpanded;

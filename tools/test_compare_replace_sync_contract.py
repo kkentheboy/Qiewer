@@ -11,7 +11,7 @@ def block(text,start,end):
 
 fail=[]
 commit=block(runtime,'void CommitLoadedPane(','void CommitPaneFilePreview(')
-if 'if(!syncOperations_) ResetPaneView(index);' not in commit:
+if 'if(!syncOperations_ && layout_!=CompareLayout::SingleFlip) ResetPaneView(index);' not in commit:
     fail.append('replacement Fit reset is not guarded by sync-off')
 pan=block(runtime,'void ApplyPan(','void ApplyZoom(')
 if 'centerU_[index]=centerU_[sourceIndex]' not in pan or 'centerV_[index]=centerV_[sourceIndex]' not in pan:
