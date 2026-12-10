@@ -63,7 +63,7 @@
             static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum);
         // Exponential radius mapping gives the small-size end much finer control.
         // Radius is expressed as a fraction of the shorter displayed image edge.
-        constexpr float kMinimumRadius = 0.0025f;
+        constexpr float kMinimumRadius = 0.00035f;
         constexpr float kMaximumRadius = 0.1200f;
         return kMinimumRadius * std::pow(kMaximumRadius / kMinimumRadius, t);
     }
@@ -451,6 +451,11 @@
 // PR01_MOVED: EnsureRedactControls
     void EnsureRedactControls() {
         if (redactExitButton_) return;
+        // Initialize the first-use tool settings through the same slider mapping
+        // as subsequent user changes; a ~1 MP image needs a genuinely fine pen.
+        redactEffect_ = fasticc::RedactEffectKind::SolidRed;
+        redactBrushDiameterPercent_ = 60;
+        redactBrushRadius_ = RedactBrushRadiusFromSlider(redactBrushDiameterPercent_);
         redactExitButton_ = CreateOwnerButton(L"退出", kButtonRedactExit, 50);
         redactConfirmButton_ = CreateOwnerButton(L"确认", kButtonRedactConfirm, 54);
         redactFillButton_ = CreateOwnerButton(L"", kButtonRedactFill, 48);
